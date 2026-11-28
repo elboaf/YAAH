@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { getConversation, getConfig, listAgents, type ScheduledAgent, type StoredMessage } from './api'
+import { getConversation, getConfig, listAgents, summarizeObjectiveText, type ScheduledAgent, type StoredMessage } from './api'
 import { normalizeAskOptions } from './askOptions'
 
 let toastSeq = 0
@@ -339,7 +339,13 @@ interface AgentState {
    *  the chat loads, or from the first user message on a fresh turn (before
    *  metadata arrives). Drives the top-of-chat objective card. */
   objectiveByConv: Record<string, string>
-  setObjective: (key: string, objective: string) => void
+  setObjective: (key: string, objective: string, opts?: { model?: string }) => void
+  /** #893 (part 2): the model-produced goal SUMMARY per conversation, keyed
+   *  by conversation id. Display-only — the verbatim objectiveByConv is the
+   *  source of truth; this field holds only the rendered line (the overlay
+   *  falls back to summarizeObjective's 90-char cap when it is absent or
+   *  the call is still in flight). Ephemeral: nothing persists it. */
+  objectiveSummaryByConv: Record<string, string>
   /** #895: buffers with a run live RIGHT NOW (send() set it at run-start,
    *  clears it in its finally). The row-seed (ChatScopePickers) skips the
    *  objective for a live run — at run-start the row still holds the PREVIOUS
@@ -794,8 +800,46 @@ export const useAgent = create<AgentState>((set, get) => ({
   setTitle: (convId, title) =>
     set((s) => ({ titleByConv: { ...s.titleByConv, [String(convId)]: title } })),
   objectiveByConv: {},
-  setObjective: (key, objective) =>
-    set((s) => ({ objectiveByConv: { ...s.objectiveByConv, [key]: objective } })),
+  objectiveSummaryByConv: {},
+  setObjective: (key, objective, opts) => {
+    set((s) => {
+      // A new objective makes any cached summary STALE (the previous goal's
+      // line must not render under the new goal while the fresh call is in
+      // flight) — clear it so the cap shows in the gap. Re-setting the SAME
+      // objective (the row re-seed at run-end, the TodoWrite refresh) keeps
+      // the current line. A blank objective clears it outright.
+      const objectiveByConv = { ...s.objectiveByConv, [key]: objective }
+      const same = s.objectiveByConv[key] === objective
+      const objectiveSummaryByConv =
+        objective && same
+          ? s.objectiveSummaryByConv
+          : { ...s.objectiveSummaryByConv, [key]: '' }
+      return { objectiveByConv, objectiveSummaryByConv }
+    })
+    if (!objective.trim()) return
+    // #893 (part 2): fire-and-forget model summary. The overlay shows the
+    // deterministic cap until this lands (or keeps it forever on failure —
+    // the endpoint never errors, it returns the cap with fallback: true).
+    // Only DURABLE conversation objectives are summarized: the draft key
+    // and remote buffer keys are ephemeral (a draft's objective is re-homed
+    // to the real id at adoption, which re-sets it and fires the call then).
+    // The backend rides the conversation row's pinned model.
+    const asNumber = Number(key)
+    if (key === 'draft' || !Number.isInteger(asNumber)) return
+    const model = (opts?.model ?? '').trim()
+    void summarizeObjectiveText(objective, model, asNumber)
+      .then((res) => {
+        const line = (res.summary ?? '').trim()
+        if (!line) return
+        set((s) => ({
+          objectiveSummaryByConv: { ...s.objectiveSummaryByConv, [key]: line },
+        }))
+      })
+      .catch(() => {
+        // Backend unreachable / non-2xx: the cap stays. A decorative label
+        // never surfaces an error (same posture as the endpoint).
+      })
+  },
   runLiveByConv: {},
   setRunLive: (key, live) =>
     set((s) => ({

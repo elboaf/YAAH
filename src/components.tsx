@@ -1407,8 +1407,13 @@ function ExpandableAttachmentChip({
  *  the shared `lg-card` shell so it reads as part of the same ledger band; the
  *  objective text and iteration count are read from the store so the card is
  *  identical on the local and thin-client transcript paths. */
-export function ObjectiveCard({ objective, iteration, todos }: {
+export function ObjectiveCard({ objective, summary, iteration, todos }: {
   objective: string
+  /** #893 (part 2): the model-produced summary line. Display-only — the
+   *  verbatim objective is the source of truth. When absent (call still in
+   *  flight, or the model call fell back), the deterministic 90-char cap
+   *  (summarizeObjective) renders instead. */
+  summary?: string
   iteration: number
   todos?: TodoItem[]
 }) {
@@ -1427,8 +1432,9 @@ export function ObjectiveCard({ objective, iteration, todos }: {
       </div>
       {/* #893: display-only summary — the verbatim objective stays in the
           store / message history / agent context; only the rendered text is
-          shortened (see summarizeObjective). */}
-      <div className="px-1 pb-1 pt-1 text-xs leading-snug text-zinc-200">{summarizeObjective(objective)}</div>
+          shortened. #893 part 2: the model line (summary) wins when present;
+          the deterministic cap is the pending + fallback state. */}
+      <div className="px-1 pb-1 pt-1 text-xs leading-snug text-zinc-200">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
       {todos && todos.length > 0 && (
         <ul className="px-1 pb-2 pt-1 space-y-0.5">
           {todos.map((t, i) => (
@@ -1465,11 +1471,16 @@ export function ObjectiveCard({ objective, iteration, todos }: {
  */
 export function GoalOverlay({
   objective,
+  summary,
   iteration,
   todos,
   onClose,
 }: {
   objective: string
+  /** #893 (part 2): the model-produced summary line (display-only; the
+   *  verbatim objective is the source of truth). When absent — call in
+   *  flight or model fallback — the deterministic 90-char cap renders. */
+  summary?: string
   iteration: number
   todos: TodoItem[]
   onClose: () => void
@@ -1503,8 +1514,9 @@ export function GoalOverlay({
       </div>
       {/* #893: display-only summary — the verbatim objective stays in the
           store / message history / agent context; only the rendered text is
-          shortened (see summarizeObjective). */}
-      <div className="shrink-0 px-3 py-2 text-xs leading-snug text-zinc-200 overflow-x-auto whitespace-pre-wrap break-words">{summarizeObjective(objective)}</div>
+          shortened. #893 part 2: the model line (summary) wins when present;
+          the deterministic cap is the pending + fallback state. */}
+      <div className="shrink-0 px-3 py-2 text-xs leading-snug text-zinc-200 overflow-x-auto whitespace-pre-wrap break-words">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
       <ul className="shrink-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3 pt-1">
         {todos.map((t, i) => (
           <li key={i} className="flex items-start gap-2 text-[11px] leading-snug">
@@ -10151,6 +10163,11 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
   const objectiveText = useAgent(
     (s) => s.objectiveByConv[s.conversationId === null ? 'draft' : String(s.conversationId)],
   )
+  // #893 (part 2): the model-produced summary line for the goal overlay.
+  // Display-only; the cap (summarizeObjective) renders while it's absent.
+  const objectiveSummary = useAgent(
+    (s) => s.objectiveSummaryByConv[s.conversationId === null ? 'draft' : String(s.conversationId)] ?? '',
+  )
   // #855: the durable multi-goal checklist, reactive so the card updates as
   // TodoWrite tool_result events arrive.
   const todos = useAgent(
@@ -10637,6 +10654,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       {showGoalOverlay && todos && todos.length > 0 && (
         <GoalOverlay
           objective={objectiveText}
+          summary={objectiveSummary}
           iteration={goalIterationCount(messages)}
           todos={todos}
           onClose={() => setShowGoalOverlay(false)}
