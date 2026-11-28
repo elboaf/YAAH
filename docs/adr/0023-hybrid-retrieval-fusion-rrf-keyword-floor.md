@@ -1,7 +1,9 @@
 # ADR 0023: Hybrid retrieval fuses keyword and semantic legs by reciprocal rank fusion, with the keyword leg as the model-free floor
 
 Date: 2026-11-09
-Status: Accepted
+Status: Superseded by ADR-0026 (2026-11-28): the semantic leg and reranker
+it fused were decommissioned; the keyword floor it established is now the
+whole of conversation search. Accepted
 Driven by: Phase 3 gate of the retrieval roadmap (elboaf/YAAH#679), opened once
 Phases 1–2a/2b landed (FTS5 trigram keyword index, model-agnostic embeddings
 client, bundled local model server). Decisions settled in the 2026-11-09

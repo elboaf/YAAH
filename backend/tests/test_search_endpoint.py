@@ -78,6 +78,34 @@ async def test_search_empty_query_returns_400(client):
 
 
 @pytest.mark.anyio
+async def test_search_kw_prefix_only_returns_400(client):
+    """A query that is just the kw: prefix (ADR-0023 §4) leaves no search
+    text after the strip. It must 400 like a blank query -- the search
+    helpers return an error body (200) that the UI search box cannot
+    render (CodeRabbit, PR #906 review)."""
+    resp = await client.get("/api/search", params={"query": "kw:"})
+    assert resp.status_code == 400
+    assert "query" in resp.json()["detail"].lower()
+
+    # Whitespace after the prefix is the same case.
+    resp2 = await client.get("/api/search", params={"query": "kw:   "})
+    assert resp2.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_search_kw_prefix_still_searches(client):
+    """The kw: prefix (ADR-0023 §4) is stripped and the rest searches."""
+    await seed_conversation(
+        client, "Kw Prefix", "ws-a",
+        [{"role": "user", "content": "migration strategy notes"}],
+    )
+    resp = await client.get("/api/search", params={"query": "kw: migration"})
+    assert resp.status_code == 200
+    matches = resp.json()["matches"]
+    assert any("migration" in m["excerpt"].lower() for m in matches)
+
+
+@pytest.mark.anyio
 async def test_search_finds_chat_messages_across_workspaces(client):
     """Ranked matches across all workspaces, each result labeled."""
     conv_a = await seed_conversation(

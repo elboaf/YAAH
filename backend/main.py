@@ -21,13 +21,6 @@ from backend.db.database import get_db
 
 log = logging.getLogger("yaah.main")
 
-# Embeddings index rebuild state (#677): one rebuild at a time; progress
-# for the Settings display. Rebuilds are user-triggered ONLY (never at
-# boot); the globals live here because the endpoint owns the lifecycle.
-_embeddings_rebuild_running = False
-_embeddings_rebuild_progress: dict = {}
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db = await get_db()
@@ -52,25 +45,6 @@ async def lifespan(app: FastAPI):
     _residue = await run_legacy_residue_cleanup()
     if not _residue.get("skipped"):
         log.info("legacy residue cleanup: %s", _residue)
-    # #748 one-time repair: index builds made through the bundled server
-    # with a blank manual model field recorded an empty label, which
-    # readiness treats as no_index -- healthy vectors, degraded search.
-    # Re-labels in place; never re-embeds. Runs AFTER the db is ready and
-    # BEFORE the scheduler so agent searches see the repaired label.
-    from backend.agent.index_repair import repair_index_label
-
-    _label = await repair_index_label()
-    if not _label.get("skipped"):
-        log.info("index-label repair: %s", _label)
-    # #764 one-time pass: embeddings written before #764 are JSON text
-    # (~22 KB/row where packed float32 needs ~4 KB, and json.loads per
-    # row on every semantic query). Repacks in place, batch-by-batch;
-    # never re-embeds. AFTER the label repair, BEFORE the scheduler.
-    from backend.agent.embedding_blob_repair import repair_embedding_blobs
-
-    _blob = await repair_embedding_blobs()
-    if not _blob.get("skipped"):
-        log.info("embedding blob repair: %s", _blob)
     # Skills are scanned once at startup; the UI can force a rescan via
     # POST /api/skills/refresh. The directory is created on first run so
     # there is an obvious place to drop skills.
@@ -112,18 +86,6 @@ async def lifespan(app: FastAPI):
     if wake_mod.start_wake_watcher():
         log.info("wake bridge active")
     yield
-    # Managed local model servers are OUR child processes: a clean app
-    # shutdown must not orphan them (they would hold their ports until
-    # killed). Every tenant, not just embeddings (#760). Each stop is
-    # isolated (#760 CodeRabbit): one tenant's failure must not skip the
-    # next tenant's stop and leave it holding its port.
-    from backend.agent import modelserver as _modelserver
-
-    for _task in _modelserver.VALID_TASKS:
-        try:
-            await _modelserver.get_tenant(_task).stop()
-        except Exception:  # noqa: BLE001 - shutdown is best-effort
-            log.warning("model-server shutdown: task %s failed to stop", _task, exc_info=True)
     await mcp_client.manager.shutdown()
     wake_mod.stop_wake_watcher()
     scheduler.stop_scheduler()
@@ -1036,390 +998,19 @@ async def api_search(query: str = "", max_results: int = 10):
     Searches across all conversations in all workspaces. Results are
     classified by kind (chat / tool / sub-agent) and carry conversation
     identity so the UI can open the source conversation.
-
-    #677: semantic search layers over the keyword ranking when the
-    embeddings endpoint is configured, an index exists, and query-time
-    embedding succeeds -- any failure degrades to the keyword results
-    with semantic_state/semantic_unavailable explaining why.
     """
     if not query or not query.strip():
         raise HTTPException(status_code=400, detail="query must not be empty")
-    from backend.agent.search_semantic import search_with_semantic
-
-    async def keyword_fn(q: str, n: int) -> dict:
-        return await search_all_workspaces(q, n)
-
-    return await search_with_semantic(keyword_fn, query.strip(), max_results)
-
-
-@app.get("/api/embeddings/status")
-async def api_embeddings_status():
-    """Embeddings state for Settings (#677).
-
-    configured/available report the endpoint block and reachability;
-    index carries the stored build metadata (model, dimensions, last
-    build time); readiness is the degradation ladder state. A probe is
-    NOT fired here implicitly on every poll -- the UI calls POST
-    /api/embeddings/probe for a live reachability check -- because the
-    probe costs a real embedding round-trip.
-    """
-    from backend.agent import embeddings, vectorestore
-
-    emb_cfg = embeddings._embeddings_config()
-    configured = bool(emb_cfg["api_base"]) and bool(emb_cfg["model"])
-    meta = await vectorestore.get_index_metadata()
-    # What the runtime will ACTUALLY use (ADR-0021: the bundled local
-    # server is the default endpoint once running; ADR-0022 resolution
-    # order: local > manual). The manual block above stays reported for
-    # editing, but readiness follows the resolved model -- the one the
-    # embeds (and hence a rebuild) would really send.
-    local_endpoint = modelserver.get_effective_embeddings_endpoint()
-    resolved = embeddings._resolved_connection()
-    resolved_configured = bool(resolved["api_base"]) and bool(
-        resolved["model"]
-    )
-    return {
-        "configured": configured,
-        "api_base": emb_cfg["api_base"],
-        "api_key": "set" if emb_cfg["api_key"] else "",
-        "model": emb_cfg["model"],
-        "effective": {
-            "source": "local" if local_endpoint else (
-                "manual" if resolved_configured else "none"
-            ),
-            "api_base": resolved["api_base"],
-            "model": resolved["model"],
-            "configured": resolved_configured,
-        },
-        "index": {
-            "model": meta.get("model"),
-            "dimensions": meta.get("dimensions"),
-            "last_build": meta.get("last_build"),
-            "vectors": await vectorestore.get_vector_count(),
-        },
-        "readiness": vectorestore.semantic_readiness(
-            resolved["model"], meta
-        ),
-        "available": None,  # unknown until probed; see /api/embeddings/probe
-    }
-
-
-@app.post("/api/embeddings/probe")
-async def api_embeddings_probe():
-    """Live reachability probe for the configured endpoint (#677).
-
-    Sends a one-word embed to the configured endpoint and reports what
-    came back (dimensions, model) or why it failed. Never raises.
-    """
-    from backend.agent import embeddings
-
-    return await embeddings.check_embeddings_available()
-
-
-@app.post("/api/embeddings/rebuild")
-async def api_embeddings_rebuild():
-    """User-triggered index rebuild (#677).
-
-    One-click from Settings. Runs synchronously and returns the build
-    summary; never fires at boot or on config save. An in-flight build
-    rejects a second trigger (409) so two builds cannot interleave their
-    clears and stores.
-    """
-    from backend.agent import indexbuilder
-
-    global _embeddings_rebuild_running
-    if _embeddings_rebuild_running:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "rebuild_in_progress",
-                    "message": "an index rebuild is already running"},
-        )
-    _embeddings_rebuild_running = True
-    try:
-        def _track(phase: str, pct: int, msg: str):
-            _embeddings_rebuild_progress.clear()
-            _embeddings_rebuild_progress.update({
-                "running": True, "phase": phase, "percent": pct, "message": msg,
-            })
-            log.info("embeddings rebuild: %s %d%% %s", phase, pct, msg)
-
-        result = await indexbuilder.build_index(progress_callback=_track)
-        _embeddings_rebuild_progress.clear()
-        _embeddings_rebuild_progress.update({
-            "running": False, "phase": "done", "percent": 100,
-            "message": (
-                f"{'ok' if result.get('ok') else 'error'}: "
-                f"{result.get('vectors_stored', 0)} vectors stored"
-            ),
-            "result": result,
-        })
-        return result
-    except Exception as e:
-        # A crashed build must not leave "running: True" behind: the
-        # Settings card would poll a finished build forever and hide the
-        # Dismiss button. Report the failure and let the UI dismiss it.
-        _embeddings_rebuild_progress.clear()
-        _embeddings_rebuild_progress.update({
-            "running": False, "phase": "done", "percent": 100,
-            "message": f"error: rebuild failed: {e}",
-        })
-        raise
-    finally:
-        _embeddings_rebuild_running = False
-
-
-@app.get("/api/embeddings/rebuild/progress")
-async def api_embeddings_rebuild_progress():
-    """Last-known rebuild progress for the Settings progress display.
-
-    The rebuild itself runs in one request; while it runs this reports
-    the live phase/percent, after it finishes the final summary lingers
-    until the next build starts.
-    """
-    return dict(_embeddings_rebuild_progress)
-
-
-@app.post("/api/embeddings/rebuild/progress/reset")
-async def api_embeddings_rebuild_progress_reset():
-    """Clear the lingering progress summary (UI dismiss)."""
-    global _embeddings_rebuild_progress
-    _embeddings_rebuild_progress = {}
-    return {"ok": True}
-
-
-# ---- Local model server management (Phase 2b, issue #678) ----
-
-from backend.agent import modelserver
-
-_server_download_progress = {}
-
-
-def _resolve_task(body: dict | None) -> tuple[str | None, str | None]:
-    """Extract and validate the tenant task from a request body.
-
-    Strict validation (#760 CodeRabbit): an omitted task defaults to
-    "embedding"; any *supplied* value that is not an exact valid task id
-    is an error — never silently defaulted. Otherwise {"task": false} or
-    {"task": ""} on /api/server/stop would stop the embedding tenant
-    instead of being rejected. The reranking tenant is the second server
-    (ADR-0023 §9: --embeddings and --reranking flags are mutually
-    exclusive, so each task owns a process).
-    """
-    raw = (body or {}).get("task")
-    if raw is None:
-        return "embedding", None
-    if raw not in modelserver.VALID_TASKS:
-        return None, f"unknown task: {raw} (valid: {', '.join(modelserver.VALID_TASKS)})"
-    return raw, None
-
-
-@app.get("/api/server/status")
-async def api_server_status(task: str | None = None):
-    """Status of a local model server tenant (#760).
-
-    The `task` query selects the tenant ("embedding" default,
-    "reranking"); each is an independent llama-server process on its own
-    port (ADR-0022 one-model-per-process rule). `binary_ready` is false
-    only when nothing usable is on the system AND the pinned auto-install
-    would have to run (~25 MB one-time fetch); Start installs on demand
-    either way.
-    """
-    if task is None:
-        task = "embedding"
-    if task not in modelserver.VALID_TASKS:
-        return {"ok": False, "error": f"unknown task: {task} (valid: {', '.join(modelserver.VALID_TASKS)})"}
-    binary, model_id = modelserver.get_server_config(task)
-    gpu_offload = modelserver.get_server_gpu_offload(task)
-    saved_index = modelserver.get_server_gpu_index(task)
-    # enumerate_gpus() runs a blocking subprocess; keep it off the event
-    # loop so a stalled nvidia-smi cannot stall this status handler.
-    gpus = await asyncio.to_thread(modelserver.enumerate_gpus)
-    configured = bool(binary) or modelserver._find_server_binary() is not None
-    manager = modelserver.get_tenant(task)
-
-    status = {
-        "task": task,
-        "configured": configured,
-        "running": False,
-        "binary_ready": modelserver._find_server_binary() is not None,
-        "port": None,
-        "model": model_id,
-        "endpoint": None,
-        "healthy": False,
-        "gpu_offload": gpu_offload,
-        "gpu_index": saved_index,
-        "gpus": gpus,
-    }
-    if manager.is_running() and manager.port:
-        status.update({
-            "configured": True,
-            "running": True,
-            "binary_ready": True,
-            "port": manager.port,
-            "model": model_id,
-            "endpoint": f"http://localhost:{manager.port}/v1",
-            "healthy": await modelserver.health_check(manager.port),
-            "gpu_offload": gpu_offload,
-            "gpu_index": saved_index,
-            "gpus": gpus,
-        })
-    return status
-
-
-@app.get("/api/server/models")
-async def api_server_models():
-    """List available models from the manifest."""
-    return {"models": modelserver.list_models()}
-
-
-@app.post("/api/server/start")
-async def api_server_start(body: dict = None):
-    """Start the local model server.
-
-    Installs the pinned llama-server on demand when nothing is on the
-    system (ADR-0021/0022: the whole server is download-on-demand),
-    downloads the model if needed, then spawns the child.
-    """
-    body = body or {}
-    model_id = body.get("model") or None
-    task, err = _resolve_task(body)
-    if err:
-        return {"ok": False, "error": err}
-
-    binary_saved, configured_model = modelserver.get_server_config(task)
-    # Always ensure the binary BEFORE the model download (which can be
-    # a 600 MB pull): a saved path can point at a deleted exe, and the
-    # cheap install must fail before the big fetch. Off the event loop.
-    try:
-        binary = await asyncio.to_thread(modelserver.ensure_server_binary)
-    except RuntimeError as e:
-        return {"ok": False, "error": str(e)}
-    if binary_saved != binary:
-        # First run (nothing saved) or a healed stale/moved path.
-        modelserver.set_server_config(binary, configured_model, task)
-
-    manager = modelserver.get_tenant(task)
-    # Serialize concurrent start requests per tenant: the port pick +
-    # spawn must be one-at-a-time or two callers race two children onto
-    # one port.
-    async with modelserver.get_tenant_lock(task):
-        if manager.is_running():
-            return {"ok": True, "port": manager.port}
-
-        target_model = model_id or configured_model
-        if not target_model:
-            target_model = modelserver.default_model(task)["id"]
-
-        # #760 (CodeRabbit): the API twin of the dropdown fix. find_model
-        # accepts any manifest model; launching it would run the task's
-        # flags under the wrong tenant — an embedding model inside the
-        # reranking tenant runs --embeddings there and vice versa. The
-        # task must be listed in the model's manifest entry.
-        entry = modelserver.find_model(target_model)
-        if not entry:
-            return {"ok": False, "error": f"unknown model: {target_model}"}
-        if task not in entry.get("tasks", []):
-            return {
-                "ok": False,
-                "error": (
-                    f"model {target_model} does not support task "
-                    f"'{task}' (tasks: {entry.get('tasks')})"
-                ),
-            }
-
-        # Download if needed
-        if not modelserver.is_model_downloaded(entry):
-            try:
-                await asyncio.to_thread(modelserver.download_model, entry)
-            except Exception as e:
-                return {"ok": False, "error": f"download failed: {e}"}
-
-        try:
-            port = await manager.start(target_model)
-            return {"ok": True, "port": port}
-        except Exception as e:
-            # start() cleans up its own child; drop the manager state
-            # too so status doesn't report a half-dead server.
-            await manager.stop()
-            return {"ok": False, "error": str(e)}
-
-
-@app.post("/api/server/stop")
-async def api_server_stop(body: dict = None):
-    """Stop a local model server tenant (#760). "task" selects which."""
-    task, err = _resolve_task(body)
-    if err:
-        return {"ok": False, "error": err}
-    manager = modelserver.get_tenant(task)
-    await manager.stop()
-    return {"ok": True}
-
-
-@app.post("/api/server/gpu-offload")
-async def api_server_gpu_offload(body: dict = None):
-    """Persist the user's GPU-offload preference (ADR-0022).
-
-    The toggle is opt-in: True = offload model layers to the GPU when VRAM
-    has headroom at start; False = CPU only. start() re-probes VRAM on every
-    launch, so this only records the preference, not a one-time decision.
-    "task" selects the tenant (embedding default, reranking per #760).
-    """
-    body = body or {}
-    value = body.get("gpu_offload", False)
-    if not isinstance(value, bool):
-        return {"ok": False, "error": "gpu_offload must be a boolean"}
-    task, err = _resolve_task(body)
-    if err:
-        return {"ok": False, "error": err}
-    modelserver.set_server_gpu_offload(value, task)
-    return {"ok": True, "gpu_offload": value}
-
-
-@app.post("/api/server/gpu-index")
-async def api_server_gpu_index(body: dict = None):
-    """Persist the user's selected GPU index for a task's server.
-
-    value is an int (nvidia-smi GPU index) or null to clear the
-    selection. A running server must restart to apply the new index.
-    "task" selects the tenant (embedding default, reranking per #760).
-    """
-    body = body or {}
-    value = body.get("gpu_index")
-    task, err = _resolve_task(body)
-    if err:
-        return {"ok": False, "error": err}
-    if value is not None:
-        try:
-            value = int(value)
-        except (ValueError, TypeError):
-            return {"ok": False, "error": "gpu_index must be an integer"}
-    modelserver.set_server_gpu_index(value, task)
-    return {"ok": True, "gpu_index": value}
-
-
-@app.post("/api/server/download")
-async def api_server_download(body: dict = None):
-    """Download a tenant's model without starting the server (#760)."""
-    body = body or {}
-    task, err = _resolve_task(body)
-    if err:
-        return {"ok": False, "error": err}
-    model_id = body.get("model")
-    if not model_id:
-        model_id = modelserver.default_model(task)["id"]
-
-    entry = modelserver.find_model(model_id)
-    if not entry:
-        return {"ok": False, "error": f"unknown model: {model_id}"}
-
-    if modelserver.is_model_downloaded(entry):
-        return {"ok": True, "message": "already downloaded"}
-
-    try:
-        await asyncio.to_thread(modelserver.download_model, entry)
-        return {"ok": True, "message": "downloaded"}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+    q = query.strip()
+    # kw: prefix (kept from the hybrid-search contract, ADR-0023 §4)
+    if q.startswith("kw:"):
+        q = q[3:].strip()
+    # A "kw:"-only query leaves no search text after the strip: reject it
+    # with the same 400 as a blank query, because the search helpers return
+    # an error body (200) that the UI search box cannot render.
+    if not q:
+        raise HTTPException(status_code=400, detail="query must not be empty")
+    return await search_all_workspaces(q, max_results)
 
 
 @app.post("/api/conversations/{conversation_id}/messages")
@@ -1552,10 +1143,6 @@ class ConfigUpdate(BaseModel):
     # Wake bridge (issue #688): an external event file starts chat turns.
     # Partial-merged like the other blocks; None = untouched.
     wake: dict | None = None
-    # Embeddings endpoint block (#677): separate from chat providers.
-    # Merged like the other blocks; the api_key echoes "set"/"" the way
-    # the voice keys do (a mask never overwrites the stored key).
-    embeddings: dict | None = None
 
 
 @app.post("/api/agent/{conversation_id}")
@@ -1832,8 +1419,8 @@ from backend.agent import interceptor_install as _interceptor_install
 # must not run the flow in parallel or one deletes/rewrites the file the
 # other is hashing -- and a verified-then-swapped file would run bytes
 # the hash never saw. Serialize at the route layer (the flow itself has
-# no concurrency control), like the model-server start route does; a
-# request that waited sees the done marker and takes the repair path.
+# no concurrency control); a request that waited sees the done marker
+# and takes the repair path.
 _interceptor_install_lock = asyncio.Lock()
 
 
@@ -2975,11 +2562,6 @@ async def api_get_config():
         # Wake bridge (issue #688): the sanitized view — garbage fields
         # never reach the UI; edits sanitize on the way back in.
         "wake": wake_mod.read_wake_config(cfg),
-        # Embeddings endpoint block (#677), key masked like voice keys.
-        "embeddings": {
-            **(cfg.get("embeddings") or {}),
-            "api_key": "set" if (cfg.get("embeddings") or {}).get("api_key") else "",
-        },
     }
 
 
@@ -3092,34 +2674,6 @@ async def api_set_config(body: ConfigUpdate):
     wk = updates.get("wake")
     if isinstance(wk, dict):
         merge_block("wake", updates)
-    # Embeddings block (#677): masked-key merge. The GET view shows
-    # api_key as "set"/""; an echoed mask must never overwrite the stored
-    # key, a fresh value replaces it, and a blank does not clear.
-    # api_base/model are three-state like image_generation.api_base:
-    # absent = untouched, non-blank = the user's value, blank = clear.
-    # Blank MUST win over the merge or the configured flag lies: the
-    # contract is blank = unconfigured = keyword search only.
-    emb = updates.get("embeddings")
-    if isinstance(emb, dict):
-        existing_emb = load_config().get("embeddings") or {}
-        incoming_base = (
-            str(emb["api_base"]).strip() if "api_base" in emb else None
-        )
-        incoming_model = str(emb["model"]).strip() if "model" in emb else None
-        merged_emb = {
-            **existing_emb,
-            **{k: v for k, v in emb.items() if v not in (None, "")},
-        }
-        if incoming_base is not None:
-            merged_emb["api_base"] = incoming_base
-        if incoming_model is not None:
-            merged_emb["model"] = incoming_model
-        if emb.get("api_key") in ("set", ""):
-            # Echoed mask: the stored key survives untouched (a fresh
-            # non-empty value already rode the non-blank filter above;
-            # a blank key never clears -- same rule as the voice keys).
-            merged_emb["api_key"] = existing_emb.get("api_key") or ""
-        updates["embeddings"] = merged_emb
     # Interface scale is clamped to the shipped range (Settings offers a
     # 100–200% slider since #171; anything wilder would break the layout).
     if "ui_scale" in updates:

@@ -1,6 +1,7 @@
 # ADR 0022: The local model server is single-tenant, CPU-first with optional GPU offload, and the manifest names files over the wire
 
-Status: Accepted — owner-settled in the #678 triage session (2026-11-09); T6 (#678) implements it.
+Status: Superseded by ADR-0026 (2026-11-28): the local model server it
+designed was decommissioned. Accepted — owner-settled in the #678 triage session (2026-11-09); T6 (#678) implements it.
 
 Companion to ADR-0021. ADR-0021 decided YAAH bundles and manages a **local
 model server** (glossary term) and that the server, the model manifest, and
