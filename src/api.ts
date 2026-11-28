@@ -341,10 +341,6 @@ export interface AgentConfig {
   /** Image generation (sd-server): own Settings block; api_base doubles
    *  as the configured flag for the generate_image tool. */
   image_generation?: { provider: string; api_base: string; size: string }
-  /** Embeddings endpoint block (#677), separate from chat providers;
-   *  api_key arrives masked ("set" | ""). Blank endpoint = semantic
-   *  search off (keyword search only). */
-  embeddings?: { api_base: string; api_key: string; model: string }
   /** Per-model step budgets (issue #111; model id -> steps, 0 = unlimited). */
   model_steps?: Record<string, number>
   /** Voice dictation; cloud_api_key arrives masked ("set" | ""). */
@@ -433,159 +429,6 @@ export const probeImageProvider = (apiBase: string) =>
     body: JSON.stringify({ api_base: apiBase }),
   })
 
-// ---- Embeddings (issue #677): status, probe, rebuild + progress ----
-
-export type EmbeddingsStatus = {
-  configured: boolean
-  api_base: string
-  api_key: string
-  model: string
-  /** What the runtime actually uses (ADR-0021/0022): the running
-   *  built-in server wins over the manually typed block. */
-  effective: {
-    source: 'local' | 'manual' | 'none'
-    api_base: string
-    model: string
-    configured: boolean
-  }
-  index: {
-    model: string | null
-    dimensions: number | null
-    /** ISO 8601 timestamp of the last index build (vectorestore writes
-     *  datetime.now(timezone.utc).isoformat()). */
-    last_build: string | null
-    vectors: number
-  }
-  readiness: 'not_configured' | 'no_index' | 'mismatch' | 'ready'
-  available: boolean | null
-}
-
-export type EmbeddingsProbe = {
-  configured: boolean
-  available: boolean
-  error?: string
-  dimensions?: number
-  model?: string
-}
-
-export type RebuildProgress = {
-  running: boolean
-  phase: string
-  percent: number
-  message: string
-  result?: {
-    ok?: boolean
-    vectors_stored?: number
-    model?: string
-    dimensions?: number | null
-    error?: string
-  }
-}
-
-// Local model server (issue #730)
-export interface ModelServerGpu {
-  index: number
-  name: string
-  total_vram: number
-  free_vram: number
-}
-export interface ModelServerStatus {
-  configured: boolean
-  running: boolean
-  binary_ready: boolean
-  port: number | null
-  model: string
-  endpoint: string | null
-  healthy: boolean
-  gpu_offload: boolean
-  gpu_index: number | null
-  gpus: ModelServerGpu[]
-}
-export interface ModelServerModel {
-  id: string
-  name: string
-  tasks: string[]
-}
-export const getModelServerStatus = () => api<ModelServerStatus>('/api/server/status')
-// #760: per-tenant status for the multi-tenant server registry
-// ("embedding" | "reranking"; the no-arg default keeps old callers).
-export const getModelServerTaskStatus = (task: string) =>
-  api<ModelServerStatus>(`/api/server/status?task=${encodeURIComponent(task)}`)
-export const getModelServerModels = () => api<{ models: ModelServerModel[] }>('/api/server/models')
-export const startModelServer = (model?: string) =>
-  api<{ ok: boolean; port?: number; error?: string }>('/api/server/start', {
-    method: 'POST',
-    body: JSON.stringify({ model }),
-  })
-// #760: start a specific tenant; task defaults to "embedding" server-side.
-export const startModelServerTask = (model: string | undefined, task: string) =>
-  api<{ ok: boolean; port?: number; error?: string }>('/api/server/start', {
-    method: 'POST',
-    body: JSON.stringify({ model, task }),
-  })
-export const stopModelServer = () =>
-  api<{ ok: boolean }>('/api/server/stop', { method: 'POST' })
-export const stopModelServerTask = (task: string) =>
-  api<{ ok: boolean }>('/api/server/stop', {
-    method: 'POST',
-    body: JSON.stringify({ task }),
-  })
-export const setServerGpuOffload = (gpu_offload: boolean) =>
-  api<{ ok: boolean; gpu_offload?: boolean; error?: string }>('/api/server/gpu-offload', {
-    method: 'POST',
-    body: JSON.stringify({ gpu_offload }),
-  })
-// #760: GPU prefs are per-tenant (reranking_gpu_offload / reranking_gpu_index).
-export const setServerTaskGpuOffload = (gpu_offload: boolean, task: string) =>
-  api<{ ok: boolean; gpu_offload?: boolean; error?: string }>('/api/server/gpu-offload', {
-    method: 'POST',
-    body: JSON.stringify({ gpu_offload, task }),
-  })
-export const setServerGpuIndex = (gpu_index: number | null) =>
-  api<{ ok: boolean; gpu_index?: number | null; error?: string }>('/api/server/gpu-index', {
-    method: 'POST',
-    body: JSON.stringify({ gpu_index }),
-  })
-// #760: per-tenant GPU index selection.
-export const setServerTaskGpuIndex = (gpu_index: number | null, task: string) =>
-  api<{ ok: boolean; gpu_index?: number | null; error?: string }>('/api/server/gpu-index', {
-    method: 'POST',
-    body: JSON.stringify({ gpu_index, task }),
-  })
-export const downloadModelServer = (model?: string) =>
-  api<{ ok: boolean; message?: string; error?: string }>('/api/server/download', {
-    method: 'POST',
-    body: JSON.stringify({ model }),
-  })
-// #760: download a tenant's model without starting its server.
-export const downloadModelServerTask = (model: string | undefined, task: string) =>
-  api<{ ok: boolean; message?: string; error?: string }>('/api/server/download', {
-    method: 'POST',
-    body: JSON.stringify({ model, task }),
-  })
-
-export const getEmbeddingsStatus = () => api<EmbeddingsStatus>('/api/embeddings/status')
-
-export const probeEmbeddings = () =>
-  api<EmbeddingsProbe>('/api/embeddings/probe', { method: 'POST' })
-
-export const rebuildEmbeddings = () =>
-  api<{
-    ok: boolean
-    vectors_stored?: number
-    chunks_embedded?: number
-    total_chunks?: number
-    model?: string
-    dimensions?: number | null
-    error?: string
-  }>('/api/embeddings/rebuild', { method: 'POST' })
-
-export const getEmbeddingsRebuildProgress = () =>
-  api<RebuildProgress>('/api/embeddings/rebuild/progress')
-
-export const dismissEmbeddingsRebuildProgress = () =>
-  api<{ ok: boolean }>('/api/embeddings/rebuild/progress/reset', { method: 'POST' })
-
 /** Remember the workspace for the next app launch (stored in config.json). */
 export const updateLastWorkspace = (workspace: string) =>
   api<{ ok: boolean }>('/api/config/last-workspace', {
@@ -606,10 +449,6 @@ export const updateConfig = (
     /** Image generation block (sd-server): merged server-side, so a
      *  partial save never wipes sibling keys. */
     image_generation?: { provider?: string; api_base?: string; size?: string }
-    /** Embeddings endpoint block (#677): merged server-side with the
-     *  voice-key masking dance (an echoed "set" never overwrites the
-     *  stored key). api_base IS the configured flag: "" unconfigures. */
-    embeddings?: { api_base?: string; api_key?: string; model?: string }
     context_window_overrides: Record<string, number | null>
     /** Per-model context windows: the authoritative map when present. */
     model_context?: Record<string, { context_window: number | null }>
@@ -1725,3 +1564,4 @@ export async function streamAgentTurn(
   }
   await streamNdjson(res, onEvent, onModelCall)
 }
+

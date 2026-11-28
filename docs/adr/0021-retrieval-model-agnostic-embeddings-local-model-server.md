@@ -1,7 +1,8 @@
 # ADR 0021: Retrieval is model-agnostic over an OpenAI-compatible embeddings endpoint, with a bundled local model server as the default host
 
 Date: 2026-10-30
-Status: Accepted. Amended by ADR-0022 (2026-11-09): the out-of-box state of
+Status: Superseded by ADR-0026 (2026-11-28): the embeddings layer it
+designed was decommissioned. Accepted. Amended by ADR-0022 (2026-11-09): the out-of-box state of
 the local server is OFF — "the default embeddings endpoint is the bundled
 local server" applies once the user enables the server; nothing downloads
 and no process starts without that explicit consent. ADR-0022 also settles

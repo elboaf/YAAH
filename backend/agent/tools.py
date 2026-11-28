@@ -1512,7 +1512,16 @@ async def search_conversation_history(
     from backend.db.database import search_conversation_history as search
     from backend.db.database import search_conversations_in_workspace
     from backend.db.database import get_related_workspaces
-    from backend.agent.search_semantic import search_with_semantic
+
+    # kw: prefix (kept from the hybrid-search contract, ADR-0023 §4):
+    # strip it so a prefixed query still searches the plain text.
+    query = query.strip()
+    if query.startswith("kw:"):
+        query = query[3:].strip()
+    try:
+        max_results = max(1, min(int(max_results or 10), 50))
+    except (TypeError, ValueError):
+        max_results = 10
 
     if workspace_reach == "workspace":
         async def ws_keyword_fn(q: str, n: int) -> dict:
@@ -1538,10 +1547,7 @@ async def search_conversation_history(
                 "truncated": results["truncated"] or len(results["matches"]) > n,
             }
 
-        return await search_with_semantic(
-            ws_keyword_fn, query, max_results,
-            workspace_reach="workspace", workspace=workspace,
-        )
+        return await ws_keyword_fn(query, max_results)
     elif workspace_reach == "related":
         async def rel_keyword_fn(q: str, n: int) -> dict:
             related = await get_related_workspaces(workspace)
@@ -1564,26 +1570,10 @@ async def search_conversation_history(
                 "truncated": truncated or len(matches) > n,
             }
 
-        return await search_with_semantic(
-            rel_keyword_fn, query, max_results,
-            workspace_reach="related", workspace=workspace,
-        )
+        return await rel_keyword_fn(query, max_results)
 
-    # Default: single conversation search, with the semantic layer (#677)
-    # layered over it. search_with_semantic runs keyword_fn FIRST and adds
-    # the semantic ranking on top -- so an unreachable embeddings endpoint
-    # degrades to exactly the keyword results below, flagged in
-    # semantic_state/semantic_unavailable instead of failing the tool.
-    from backend.agent.search_semantic import search_with_semantic
-
-    async def keyword_fn(q: str, n: int) -> dict:
-        return await search(conversation_id, q, n)
-
-    return await search_with_semantic(
-        keyword_fn, query, max_results,
-        workspace_reach=None, workspace=None,
-        conversation_ids=[conversation_id],
-    )
+    # Default: single-conversation FTS5 keyword search.
+    return await search(conversation_id, query, max_results)
 
 
 async def search_files(
