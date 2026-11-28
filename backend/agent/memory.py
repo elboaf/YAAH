@@ -336,7 +336,12 @@ def _entry_type(idx_dir: Path, line: str, _cache: dict | None = None) -> str:
         meta = yaml.safe_load(fm.group(1)) or {}
     except Exception:
         return _finish("project")
-    t = ((meta or {}).get("metadata") or {}).get("type") if isinstance(meta, dict) else None
+    # metadata must be a mapping for the .get() below; `metadata: 123` or
+    # `metadata: [user]` would otherwise raise AttributeError OUTSIDE the
+    # partition's try (the prefix render calls _entry_type again), which
+    # would make index_for_prompt raise and drop the whole memory block.
+    md = meta.get("metadata") if isinstance(meta, dict) else None
+    t = md.get("type") if isinstance(md, dict) else None
     # Non-string type values (e.g. `type: 123`) would make .strip() raise;
     # the caller (index_for_prompt) is documented as never raising, and the
     # partition's broad except would silently unpin every user/feedback

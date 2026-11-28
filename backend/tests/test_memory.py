@@ -489,6 +489,31 @@ def test_entry_type_coerces_non_string_type_to_project():
     assert "[user] - [U](user-1.md)" in block  # pinned entry survived (no except)
 
 
+def test_entry_type_defaults_non_mapping_metadata_to_project():
+    # #891 (CodeRabbit): `metadata: 123` (or a list) made the chained
+    # .get("metadata").get("type") raise AttributeError OUTSIDE the partition
+    # try — the prefix render calls _entry_type again — so index_for_prompt
+    # raised and its callers dropped the whole memory block. Non-mapping
+    # metadata must classify as 'project' like missing metadata.
+    for fm_meta in ("metadata: 123", "metadata: [user]"):
+        memory.save_memory(WS, "badmeta", "Bad", "d", "project", "x")
+        d = memory.ensure_dir(WS)
+        (d / "badmeta.md").write_text(
+            f"---\nname: badmeta\ndescription: \"d\"\n{fm_meta}\n---\n\n# Bad\n",
+            encoding="utf-8",
+        )
+        memory.save_memory(WS, "user-1", "U", "u", "user", "content")
+        _write_index(
+            WS,
+            "# Persistent memory\n\n"
+            "- [Bad](badmeta.md) \u2014 d\n"
+            "- [U](user-1.md) \u2014 u\n",
+        )
+        assert memory._entry_type(d, "- [Bad](badmeta.md) \u2014 d") == "project"
+        block = memory.index_for_prompt(WS)
+        assert "[user] - [U](user-1.md)" in block  # pinned entry survived (no except)
+
+
 def test_index_for_prompt_char_cap_holds_exactly_with_shared_wrapper(monkeypatch):
     # #891 (CodeRabbit): the budget must measure the SAME strings the return
     # renders — a drifted wrapper copy let a body right at the budget overshoot
