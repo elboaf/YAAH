@@ -38,6 +38,14 @@ describe('summarizeObjective (#893) — display-only prompt summarization', () =
     expect(body.length).toBeLessThanOrEqual(OBJECTIVE_SUMMARY_LIMIT)
   })
 
+  it('keeps a single long token within the budget (no space at the cut)', () => {
+    // No space anywhere: a single long token. The head + ellipsis must stay
+    // at or under the budget, not 91 chars (issue #916).
+    const out = summarizeObjective('x'.repeat(200))
+    expect(out.endsWith('…')).toBe(true)
+    expect(out.length).toBeLessThanOrEqual(OBJECTIVE_SUMMARY_LIMIT)
+  })
+
   it('does not split a word when the boundary falls inside it', () => {
     // Force a situation where the last space before the limit is far back: a
     // run of one long token at the cut point.
