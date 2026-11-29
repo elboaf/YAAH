@@ -7793,8 +7793,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [providerModels, setProviderModels] = useState<Record<string, string[]>>({})
   // Resolved (detected) context windows per model id, for pre-filling.
   const [detectedWindows, setDetectedWindows] = useState<Record<string, number | null>>({})
-  /** Default per-provider max steps (0 = unlimited). */
-  const MAX_STEPS_DEFAULT = 200
+  // Global default max steps (0 = unlimited). The agent loop's shipped
+  // default is 200, but a user who sets `config.max_steps` (or the API
+  // /api/config that already returns the real value) owns the truth.
+  // #838: the per-model hint used to hardcode 200, so a raised global
+  // default still read "200 by default". Read it from config; fall back
+  // to 200 only when unset. State so the hint updates after loadConfig.
+  const [maxStepsDefault, setMaxStepsDefault] = useState(200)
   // Interface scale draft (100–200% slider, #171) — applied live on drag,
   // persisted on save.
   const [uiScale, setUiScale] = useState(1.0)
@@ -7990,6 +7995,11 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           )
           setUiScale(quantizeUiScale(Number(c.ui_scale) || 1.0))
           scaleSavedRef.current = quantizeUiScale(Number(c.ui_scale) || 1.0)
+          // #838: the per-model hint reads the real global default, not a
+          // hardcoded 200. Fall back to 200 only when the config omits it.
+          setMaxStepsDefault(
+            typeof c.max_steps === 'number' ? c.max_steps : 200,
+          )
           const v = c.voice
           setVoiceDraft({
             engine: v?.engine === 'cloud' ? 'cloud' : 'local',
@@ -8562,7 +8572,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                                 return next
                               })
                             }}
-                            maxStepsDefault={MAX_STEPS_DEFAULT}
+                            maxStepsDefault={maxStepsDefault}
                             inputCls={settingsInputCls}
                           />
                           <div className="mt-2 flex justify-end">

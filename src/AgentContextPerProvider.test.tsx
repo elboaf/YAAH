@@ -98,6 +98,21 @@ describe('per-model Agent & context editor (#111)', () => {
     expect(labels.length).toBe(1)
     expect(labels[0].closest('[data-model-entry]')).toBeTruthy()
   })
+
+  it('names the configured global default in the hint, not a hardcoded 200 (#838)', () => {
+    render(
+      <AgentContextPerProvider
+        {...base}
+        maxStepsDefault={42}
+        entries={[entry()]}
+        onAddModel={vi.fn()}
+      />,
+    )
+    // The hint reflects the prop the parent reads from /api/config, so a
+    // raised global default is not still read as "200 by default".
+    expect(screen.getByText(/42 by default/)).toBeTruthy()
+    expect(screen.queryByText(/200 by default/)).not.toBeTruthy()
+  })
 })
 
 describe('provider entry grouping', () => {
