@@ -8001,22 +8001,6 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
   // to a page so it can grow past four categories without cramping.
   return (
     <div className="flex h-full w-full bg-[#1e1e1e] text-[#d4d4d4]">
-      {/* Page chrome: title + Close, pinned to the top. Close is the page's
-          escape hatch — same as the modal's, minus the scrim. */}
-      <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-6 py-3">
-        <h2 className="text-sm font-semibold text-zinc-100">Settings</h2>
-        <button
-          type="button"
-          className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-          onClick={onClose}
-          aria-label="Close settings"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-            <path d="M18 6 6 18M6 6l12 12" />
-          </svg>
-        </button>
-      </div>
-
       {/* Left nav rail: the five groups. Active item is the single blue
           voice in the room — Action Blue on human action. Clicking a group
           scrolls its content into view. */}
