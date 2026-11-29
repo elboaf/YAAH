@@ -136,6 +136,12 @@ async def summarize_objective(
         )
     except (AttributeError, IndexError, TypeError):
         pass
+    # A provider may return content as a list of content blocks (or some
+    # other non-string shape); .split() below would raise outside the
+    # never-raises contract. Coerce to "" so the empty-line branch returns
+    # the fallback.
+    if not isinstance(line, str):
+        line = ""
     line = " ".join(line.split())
     # A model that ignored the one-line instruction still must not dump a
     # wall of text into a label — re-cap at the same budget the frontend

@@ -291,6 +291,39 @@ def test_malformed_reply_falls_back(client, monkeypatch):
     assert body["summary"] == objective_summary._fallback_line(LONG)
 
 
+def test_non_string_content_falls_back(client, monkeypatch):
+    # A provider that returns content as a list of content blocks (or any
+    # non-string shape) must not escape the never-raises contract — the
+    # endpoint returns the fallback, not an error.
+    async def _blocks(*a, **k):
+        return {
+            "choices": [{
+                "message": {"content": [{"type": "text", "text": "hi"}]},
+            }]
+        }
+
+    monkeypatch.setattr(objective_summary.model_client, "chat", _blocks)
+    r = _post(client, LONG)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["fallback"] is True
+    assert body["summary"] == objective_summary._fallback_line(LONG)
+
+
+def test_dict_content_falls_back(client, monkeypatch):
+    async def _dict(*a, **k):
+        return {
+            "choices": [{
+                "message": {"content": {"unexpected": "shape"}},
+            }]
+        }
+
+    monkeypatch.setattr(objective_summary.model_client, "chat", _dict)
+    r = _post(client, LONG)
+    assert r.status_code == 200
+    assert r.json()["fallback"] is True
+
+
 def test_fallback_line_matches_frontend_rule():
     # The backend cap must equal the frontend's summarizeObjective for the
     # cases that matter: >90 chars cuts at the word boundary + ellipsis;

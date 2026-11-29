@@ -346,6 +346,12 @@ interface AgentState {
    *  falls back to summarizeObjective's 90-char cap when it is absent or
    *  the call is still in flight). Ephemeral: nothing persists it. */
   objectiveSummaryByConv: Record<string, string>
+  /** #893 (part 2): what each stored summary line was produced FROM, keyed
+   *  by conversation id. The dedupe guard: a re-seed of the SAME objective
+   *  finds a matching entry and skips the model call; a completion is
+   *  accepted only while the objective still matches (out-of-order
+   *  responses for an older objective are discarded). */
+  objectiveSummaryOfByConv: Record<string, { objective: string; model: string }>
   /** #895: buffers with a run live RIGHT NOW (send() set it at run-start,
    *  clears it in its finally). The row-seed (ChatScopePickers) skips the
    *  objective for a live run — at run-start the row still holds the PREVIOUS
@@ -657,6 +663,13 @@ export function persistConversationId(id: number | null): void {
   }
 }
 
+/** #893 (part 2): in-flight model-summary requests, keyed by
+ *  `${convId}|${model}|${objective}`. A second setObjective for the same
+ *  conversation + objective + model while one is pending reuses the
+ *  promise instead of firing a duplicate request (CodeRabbit round 1,
+ *  PR #905: TodoWrite / row re-seeds re-set the same objective). */
+const objectiveSummaryInflight = new Map<string, Promise<void>>()
+
 export const useAgent = create<AgentState>((set, get) => ({
   conversationId: null,
   messagesByConv: { draft: [] },
@@ -801,20 +814,31 @@ export const useAgent = create<AgentState>((set, get) => ({
     set((s) => ({ titleByConv: { ...s.titleByConv, [String(convId)]: title } })),
   objectiveByConv: {},
   objectiveSummaryByConv: {},
+  objectiveSummaryOfByConv: {},
   setObjective: (key, objective, opts) => {
     set((s) => {
       // A new objective makes any cached summary STALE (the previous goal's
       // line must not render under the new goal while the fresh call is in
       // flight) — clear it so the cap shows in the gap. Re-setting the SAME
       // objective (the row re-seed at run-end, the TodoWrite refresh) keeps
-      // the current line. A blank objective clears it outright.
+      // the current line. A blank objective clears it outright. The "of"
+      // record is cleared with the line — it only ever describes the line.
       const objectiveByConv = { ...s.objectiveByConv, [key]: objective }
       const same = s.objectiveByConv[key] === objective
-      const objectiveSummaryByConv =
-        objective && same
-          ? s.objectiveSummaryByConv
-          : { ...s.objectiveSummaryByConv, [key]: '' }
-      return { objectiveByConv, objectiveSummaryByConv }
+      const keep = objective && same
+      const objectiveSummaryByConv = keep
+        ? s.objectiveSummaryByConv
+        : { ...s.objectiveSummaryByConv, [key]: '' }
+      // The "of" record only ever describes the displayed line, so it is
+      // dropped (not blanked) with the line.
+      const objectiveSummaryOfByConv = keep
+        ? s.objectiveSummaryOfByConv
+        : (() => {
+            const next = { ...s.objectiveSummaryOfByConv }
+            delete next[key]
+            return next
+          })()
+      return { objectiveByConv, objectiveSummaryByConv, objectiveSummaryOfByConv }
     })
     if (!objective.trim()) return
     // #893 (part 2): fire-and-forget model summary. The overlay shows the
@@ -827,18 +851,50 @@ export const useAgent = create<AgentState>((set, get) => ({
     const asNumber = Number(key)
     if (key === 'draft' || !Number.isInteger(asNumber)) return
     const model = (opts?.model ?? '').trim()
-    void summarizeObjectiveText(objective, model, asNumber)
+    // Dedupe (CodeRabbit round 1): a completed summary for this exact
+    // objective + model is already displayed — nothing to do. An in-flight
+    // request for the same triple is reused (TodoWrite / row re-seeds
+    // re-set the same objective every turn).
+    if (get().objectiveSummaryOfByConv[key]?.objective === objective &&
+        get().objectiveSummaryOfByConv[key]?.model === model) {
+      return
+    }
+    const inflightKey = `${asNumber}|${model}|${objective}`
+    const existing = objectiveSummaryInflight.get(inflightKey)
+    if (existing) {
+      void existing
+      return
+    }
+    const request = summarizeObjectiveText(objective, model, asNumber)
       .then((res) => {
         const line = (res.summary ?? '').trim()
         if (!line) return
-        set((s) => ({
-          objectiveSummaryByConv: { ...s.objectiveSummaryByConv, [key]: line },
-        }))
+        set((s) => {
+          // Guard (CodeRabbit round 1): the response is only valid while
+          // the objective it was produced for is still the one on screen —
+          // an out-of-order completion for an older objective is dropped,
+          // as is one that arrives after the objective was blanked.
+          if (s.objectiveByConv[key] !== objective) return {}
+          return {
+            objectiveSummaryByConv: { ...s.objectiveSummaryByConv, [key]: line },
+            objectiveSummaryOfByConv: {
+              ...s.objectiveSummaryOfByConv,
+              [key]: { objective, model },
+            },
+          }
+        })
       })
       .catch(() => {
-        // Backend unreachable / non-2xx: the cap stays. A decorative label
-        // never surfaces an error (same posture as the endpoint).
+        // Backend unreachable / non-2xx: the cap stays, and the request is
+        // ELIGIBLE FOR RETRY later — no summary was stored, so a re-set of
+        // the same objective will fire a fresh call (no dedupe entry).
+        // A decorative label never surfaces an error (endpoint posture).
       })
+      .finally(() => {
+        objectiveSummaryInflight.delete(inflightKey)
+      })
+    objectiveSummaryInflight.set(inflightKey, request)
+    void request
   },
   runLiveByConv: {},
   setRunLive: (key, live) =>
