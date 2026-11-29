@@ -41,7 +41,7 @@ def _split_commands(cmd):
         if ch == "\"" and not in_s:    # double quote
             in_d = not in_d; cur.append(ch); i += 1; continue
         if not in_s and not in_d:
-            if cmd[i:i+2] in _SEPS or ch in ";\n":
+            if cmd[i:i+2] in _SEPS or ch in ";\n&":
                 out.append("".join(cur)); cur = []; i += 1; continue
         cur.append(ch); i += 1
     if "".join(cur).strip():
@@ -52,8 +52,16 @@ def _git_sub(tokens):
     """Return the git subcommand after skipping global options, or None.
 
     tokens[0] must be the git executable. Global options are skipped:
-    -C <dir> (takes an argument), --opt=value (no separate arg),
-    --opt <value>, and other short/long options.
+    -C <dir> / -c <key>=<value> (both take a separate value token),
+    --opt=value (no separate arg), --opt <value>, and other options.
+
+    The old skip logic had three gaps that let a push slip past:
+    - lowercase -c fell into the generic "flag, skip 1" branch, so it
+      consumed only -c and returned the *config value* as the subcommand,
+      which matched none of the blocked set -> push ran.
+    - a valueless long global like --no-pager / --bare over-skipped two
+      tokens, landing past the real subcommand -> returned None -> push ran.
+    The table below treats every global option explicitly.
     """
     if not tokens or tokens[0] != "git":
         return None
@@ -62,13 +70,16 @@ def _git_sub(tokens):
         t = tokens[i]
         if t == "--":
             return tokens[i + 1] if i + 1 < n else None
-        if t.startswith("--"):
-            i += 2 if "=" not in t else 1
-            continue
-        if t == "-C":
+        base = t.split("=", 1)[0]
+        if t in ("-C", "-c") or base in ("--git-dir", "--work-tree",
+                                          "--namespace", "--super-prefix",
+                                          "--shallow-file"):
+            # These globals consume the NEXT token as their value; skip both.
             i += 2
             continue
-        if t.startswith("-") and len(t) > 1:
+        if t.startswith("-"):
+            # Valueless global (-p, --no-pager, --bare, --paginate, ...) or
+            # a value attached with '=' (--color=always). Skip just this token.
             i += 1
             continue
         return t
