@@ -676,7 +676,17 @@ function toolTarget(tc: ToolCall): string {
     ...(tc.name ?? '').startsWith('memory_') ? ['name'] : []) ?? '')
     .replace(/\s+/g, ' ')
     .trim()
-  return t.length > 48 ? t.slice(0, 48) + '…' : t
+  if (t.length <= 48) return t
+  // Cut at the last space before 48 so a word is never split mid-letter.
+  // When there is no space at all (a single long token like a long file path
+  // or URL), the head would otherwise be the full 48-char cut plus the
+  // ellipsis — 49 chars, over the budget. Cap the head at 47 in that case so
+  // the rendered body stays within 48 chars.
+  const cut = t.slice(0, 48)
+  const lastSpace = cut.lastIndexOf(' ')
+  const head =
+    lastSpace > 0 ? cut.slice(0, lastSpace).trimEnd() : cut.slice(0, 47).trimEnd()
+  return `${head}…`
 }
 
 /** One compact chip: glyph + name + target, counting while the call runs. */
