@@ -49,6 +49,16 @@ describe('Settings page opens from the settings-opened event (#896)', () => {
       errorByConv: {},
     })
     vi.clearAllMocks()
+    // The App renders a global health-poll overlay that hits /api/health and
+    // calls window.location.reload() on a 200. This test renders the real App
+    // but does not mock the backend, so a poll that resolves 200 (CI has a
+    // reachable backend; jsdom locally 404s) would reload and unmount the test
+    // tree mid-test, dropping the Settings heading mid-assertion. Stub reload
+    // so the poll cannot tear down the rendered tree.
+    vi.stubGlobal('location', {
+      ...location,
+      reload: vi.fn(),
+    })
   })
 
   afterEach(() => {
