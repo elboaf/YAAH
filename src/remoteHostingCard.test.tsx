@@ -122,7 +122,7 @@ describe('Remote hosting settings card (#889)', () => {
       />,
     )
     expect(
-      screen.getByText(/Workspace tools (shell, files, git) of a connected client/),
+      screen.getByText(/Workspace tools \(shell, files, git\) of a connected client/),
     ).toBeTruthy()
   })
 })
