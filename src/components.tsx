@@ -7449,6 +7449,58 @@ export function NotificationSoundsCard({
   )
 }
 
+/** Push-to-talk hotkey Settings card (issue #889): the Voice section's
+ *  "set hotkey" / "off" control, pulled out of the inline modal body into its
+ *  own testable card — the same precedent as SandboxSettingsCard,
+ *  SaySettingsCard and NotificationSoundsCard. Pure draft: renders from
+ *  `hotkey`, edits through `onSetHotkey` (which starts capture) and
+ *  `onClearHotkey` (never a callback prop). The live capture-phase keydown
+ *  listener stays in SettingsView, so the card is a dumb render + event pair. */
+export function PushToTalkCard({
+  hotkey,
+  capturing,
+  onSetHotkey,
+  onClearHotkey,
+}: {
+  hotkey: string
+  capturing: boolean
+  onSetHotkey: () => void
+  onClearHotkey: () => void
+}) {
+  return (
+    <div className="mt-2.5   pt-2.5">
+      <div className="mb-1.5 flex items-center gap-1.5">
+        <span className="text-[10px] text-zinc-500">Push-to-talk</span>
+        <button
+          type="button"
+          className={`shrink-0 rounded   px-2 py-1 font-mono text-xs ${
+            capturing
+              ? 'border-blue-600 bg-blue-950/40 text-blue-200'
+              : ' text-zinc-400 hover:bg-zinc-800'
+          }`}
+          onClick={onSetHotkey}
+          aria-label="Record push-to-talk hotkey"
+        >
+          {capturing ? 'press keys…' : (hotkey || 'set hotkey')}
+        </button>
+        <button
+          type="button"
+          className="rounded   px-2 py-1 text-xs text-zinc-500 hover:bg-zinc-800"
+          onClick={onClearHotkey}
+          aria-label="Disable push-to-talk hotkey"
+        >
+          off
+        </button>
+      </div>
+      <p className="text-[10px] leading-relaxed text-zinc-600">
+        Hold the key to record, release to transcribe and send — works system-wide, even
+        when YAAH is in the background. Pressing it stops a running turn first; with a
+        question card up, the transcript answers it. Esc cancels capture; "off" disables.
+      </p>
+    </div>
+  )
+}
+
 export function SettingsView({ onClose }: { onClose: () => void }) {
   // Local working copy of the providers map: blank key field = keep saved key
   const overlayPressed = useRef(false)
@@ -8353,36 +8405,12 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 </div>
               )}
 
-              <div className="mt-2.5   pt-2.5">
-                <div className="mb-1.5 flex items-center gap-1.5">
-                  <span className="text-[10px] text-zinc-500">Push-to-talk</span>
-                  <button
-                    type="button"
-                    className={`shrink-0 rounded   px-2 py-1 font-mono text-xs ${
-                      capturingHotkey
-                        ? 'border-blue-600 bg-blue-950/40 text-blue-200'
-                        : ' text-zinc-400 hover:bg-zinc-800'
-                    }`}
-                    onClick={() => setCapturingHotkey(true)}
-                    aria-label="Record push-to-talk hotkey"
-                  >
-                    {capturingHotkey ? 'press keys…' : voiceDraft.ptt_hotkey || 'set hotkey'}
-                  </button>
-                  <button
-                    type="button"
-                    className="rounded   px-2 py-1 text-xs text-zinc-500 hover:bg-zinc-800"
-                    onClick={() => setVoiceDraft((d) => ({ ...d, ptt_hotkey: '' }))}
-                    aria-label="Disable push-to-talk hotkey"
-                  >
-                    off
-                  </button>
-                </div>
-                <p className="text-[10px] leading-relaxed text-zinc-600">
-                  Hold the key to record, release to transcribe and send — works system-wide, even
-                  when YAAH is in the background. Pressing it stops a running turn first; with a
-                  question card up, the transcript answers it. Esc cancels capture; "off" disables.
-                </p>
-              </div>
+              <PushToTalkCard
+                hotkey={voiceDraft.ptt_hotkey}
+                capturing={capturingHotkey}
+                onSetHotkey={() => setCapturingHotkey(true)}
+                onClearHotkey={() => setVoiceDraft((d) => ({ ...d, ptt_hotkey: '' }))}
+              />
             </SettingsCard>
 
             <SettingsCard title="Notification sounds" className="col-span-2">
