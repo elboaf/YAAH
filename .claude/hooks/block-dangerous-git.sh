@@ -68,6 +68,12 @@ def _git_sub(tokens):
         if t == "-C":
             i += 2
             continue
+        if t == "-c":
+            # -c takes a single argument (e.g. -c core.pager=cat). Skipping
+            # only -c would return that argument as the subcommand and let a
+            # `git -c ... push` slip past the guard.
+            i += 2
+            continue
         if t.startswith("-") and len(t) > 1:
             i += 1
             continue
