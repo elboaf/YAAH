@@ -387,9 +387,6 @@ const ComposerInner = ({
           />
         </div>
       }
-      placeholder={
-        <div className="composer-placeholder px-0 text-sm text-zinc-500">{placeholder}</div>
-      }
       ErrorBoundary={ComposerErrorBoundary}
     />
   )
