@@ -13,10 +13,10 @@
 INPUT=$(cat)
 
 if command -v python3 >/dev/null 2>&1; then
-  python3 -c '
+  python3 - "$INPUT" <<'PYEOF'
 import json, shlex, sys
 
-raw = sys.stdin.read()
+raw = sys.argv[1]
 try:
     data = json.loads(raw)
     command = data.get("tool_input", {}).get("command", "")
@@ -48,14 +48,44 @@ def _split_commands(cmd):
         out.append("".join(cur))
     return out
 
+def _looks_like_subcmd(t):
+    """True if token reads as a git subcommand, not an option or argument.
+
+    Git subcommands are lowercase words (`push`, `status`, `log`). Options
+    start with `-`; arguments are paths or values (`/tmp`, `key=val`). A
+    token is subcommand-like when it starts with a lowercase letter and has
+    no dash or `=`.
+    """
+    return len(t) >= 2 and t[0].islower() and "-" not in t and "=" not in t
+
+
 def _git_sub(tokens):
     """Return the git subcommand after skipping global options, or None.
 
     tokens[0] must be the git executable. Global options are skipped:
-    -C <dir> (takes an argument), --opt=value (no separate arg),
-    --opt <value>, and other short/long options.
+    -C <dir> (takes an argument), --opt=value (inline value), --opt <value>
+    (argument unless the value is itself the subcommand), and other
+    short/long options.
+
+    A long option without `=` either takes a separate argument or is a
+    boolean flag (e.g. `--no-pager`, `--force`) — the guard cannot tell
+    which without a hardcoded list. Instead, look at the next token: if it
+    reads as a subcommand, it is the subcommand (so `--no-pager push`
+    resolves to push); otherwise it is the option's argument.
+
+    Leading subshell punctuation and a trailing ) are stripped from each
+    token so a subshell reads as its inner command: "(git push", "$(git
+    push", and "( git push )" all resolve to the "push" subcommand instead
+    of slipping past the guard on a "(git" executable.
     """
-    if not tokens or tokens[0] != "git":
+    tokens = [t.strip("($!") for t in tokens]
+    tokens = [t for t in tokens if t]
+    # Leading environment assignments (e.g. `GIT_TERMINAL_PROMPT=0 git push`)
+    # are stripped so the guard reads the inner git subcommand instead of
+    # treating the assignment as the executable and letting the push slip past.
+    while tokens and "=" in tokens[0] and not tokens[0].startswith("-"):
+        tokens = tokens[1:]
+    if not tokens or tokens[0] not in ("git", "git.exe"):
         return None
     i, n = 1, len(tokens)
     while i < n:
@@ -63,9 +93,23 @@ def _git_sub(tokens):
         if t == "--":
             return tokens[i + 1] if i + 1 < n else None
         if t.startswith("--"):
-            i += 2 if "=" not in t else 1
+            # `--opt=value` carries its value inline. `--opt value` takes a
+            # separate argument, unless that value is itself the subcommand
+            # (e.g. `--no-pager push` reads as push, not `--no-pager` eating
+            # it). This closes the `--no-pager/--verbose/--force/--dry-run`
+            # bypass where a boolean flag swallowed the push subcommand.
+            if "=" in t or (i + 1 < n and _looks_like_subcmd(tokens[i + 1])):
+                i += 1
+            else:
+                i += 2
             continue
         if t == "-C":
+            i += 2
+            continue
+        if t == "-c":
+            # -c takes a single argument (e.g. -c core.pager=cat). Skipping
+            # only -c would return that argument as the subcommand and let a
+            # `git -c ... push` slip past the guard.
             i += 2
             continue
         if t.startswith("-") and len(t) > 1:
@@ -107,7 +151,7 @@ except Exception as e:
     # through rather than failing the whole tool call.
     sys.exit(0)
 sys.exit(0)
-' <<<"$INPUT"
+PYEOF
 else
   # Fallback: no python3. Parse with a simple sed and substring-match the
   # first token after 'git'. This is less precise than the python path but
