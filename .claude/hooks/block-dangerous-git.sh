@@ -27,21 +27,33 @@ if not command:
     sys.exit(0)
 
 # Independent commands are separated by these shell operators.
-_SEPS = ("&&", "||", ";", "|")
+_SEPS = ("&&", "||")
 
 def _split_commands(cmd):
-    """Split on top-level shell operators, respecting single/double quotes."""
+    """Split on top-level shell operators, respecting single and double quotes.
+
+    Two-character operators are consumed whole so the next segment leading
+    token stays intact. The old code matched the two-char operator but
+    advanced only one character, leaving a stray trailing ampersand or pipe
+    as a prefix on the next command. That leading token of ampersand-git or
+    pipe-git fooled _git_sub, which needs the first token to be git, so the
+    chained push or reset slipped past the guard. Single-character operators
+    are split too.
+    """
     out, cur = [], []
     in_s = in_d = False
     i = 0
-    while i < len(cmd):
+    n = len(cmd)
+    while i < n:
         ch = cmd[i]
         if ch == "\x27" and not in_d:   # single quote
             in_s = not in_s; cur.append(ch); i += 1; continue
         if ch == "\"" and not in_s:    # double quote
             in_d = not in_d; cur.append(ch); i += 1; continue
         if not in_s and not in_d:
-            if cmd[i:i+2] in _SEPS or ch in ";\n":
+            if cmd[i:i+2] in _SEPS:
+                out.append("".join(cur)); cur = []; i += 2; continue
+            if ch in (";", "|"):
                 out.append("".join(cur)); cur = []; i += 1; continue
         cur.append(ch); i += 1
     if "".join(cur).strip():
