@@ -7501,6 +7501,45 @@ export function PushToTalkCard({
   )
 }
 
+/** Voice dictation engine card (issue #889): the Voice section's "local
+ *  whisper" / "cloud (BYOK)" engine toggle, pulled out of the inline modal
+ *  body into its own testable card — the same precedent as Sandbox/Say/
+ *  Interface/Notification/PTT cards. Pure draft: renders from `engine`,
+ *  edits only through `onEngine` (never a callback prop). Save/load stays
+ *  in SettingsView. */
+export function VoiceDictationEngineCard({
+  engine,
+  localReady,
+  localModel,
+  onEngine,
+}: {
+  engine: 'local' | 'cloud'
+  localReady: boolean
+  localModel: string | null
+  onEngine: (engine: 'local' | 'cloud') => void
+}) {
+  return (
+    <div className="mb-2.5 flex gap-1.5" role="radiogroup" aria-label="Transcription engine">
+      {(['local', 'cloud'] as const).map((opt) => (
+        <button
+          key={opt}
+          type="button"
+          role="radio"
+          aria-checked={engine === opt}
+          className={`flex-1 rounded   px-2 py-1.5 font-mono text-xs ${
+            engine === opt
+              ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
+              : ' text-zinc-400 hover:bg-zinc-800'
+          }`}
+          onClick={() => onEngine(opt)}
+        >
+          {opt === 'local' ? 'local whisper' : 'cloud (BYOK)'}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 /** Remote hosting card (issue #889): the System section's "let other YAAH
  *  instances on this network use this machine" control — the enable checkbox,
  *  passphrase and display-name fields pulled out of the inline modal body into
@@ -8423,24 +8462,12 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             {activeSection === 'voice' && (
               <div id="settings-section-voice" className="space-y-6">
                 <SettingsCard title="Voice dictation" className="w-full">
-              <div className="mb-2.5 flex gap-1.5" role="radiogroup" aria-label="Transcription engine">
-                {(['local', 'cloud'] as const).map((engine) => (
-                  <button
-                    key={engine}
-                    type="button"
-                    role="radio"
-                    aria-checked={voiceDraft.engine === engine}
-                    className={`flex-1 rounded   px-2 py-1.5 font-mono text-xs ${
-                      voiceDraft.engine === engine
-                        ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
-                        : ' text-zinc-400 hover:bg-zinc-800'
-                    }`}
-                    onClick={() => setVoiceDraft({ ...voiceDraft, engine })}
-                  >
-                    {engine === 'local' ? 'local whisper' : 'cloud (BYOK)'}
-                  </button>
-                ))}
-              </div>
+              <VoiceDictationEngineCard
+                engine={voiceDraft.engine}
+                localReady={voiceLocalReady}
+                localModel={voiceLocalModel}
+                onEngine={(engine) => setVoiceDraft({ ...voiceDraft, engine })}
+              />
               {voiceDraft.engine === 'local' ? (
                 <p className="text-[10px] leading-relaxed text-zinc-600">
                   {voiceLocalReady ? (
