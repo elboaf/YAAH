@@ -67,7 +67,7 @@ def _git_sub(tokens):
     # treating the assignment as the executable and letting the push slip past.
     while tokens and "=" in tokens[0] and not tokens[0].startswith("-"):
         tokens = tokens[1:]
-    if not tokens or tokens[0] != "git":
+    if not tokens or tokens[0] not in ("git", "git.exe"):
         return None
     i, n = 1, len(tokens)
     while i < n:
