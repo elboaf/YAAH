@@ -299,6 +299,13 @@ export function matchOptionLabel(
   for (const x of normed) {
     if (x.norm.split(' ').length !== 1) continue
     for (const w of t.split(' ')) {
+      // #911: a short transcript word can ride along at edit distance 1
+      // inside a longer utterance ("now write the file" -> "No"), exactly
+      // what step 3's length floor was written to prevent. Keep exact
+      // matches for short words ("no" said plainly); drop only the fuzzy
+      // ones from short noisy words so they fall through to the free-text
+      // answer path.
+      if (w.length < 4 && w !== x.norm) continue
       if (levenshtein(w, x.norm) <= 1) return x.raw
     }
   }
