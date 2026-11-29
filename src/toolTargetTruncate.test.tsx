@@ -11,7 +11,7 @@
 import { describe, it, expect } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { ToolCallRow } from './components'
-import type { ToolCall } from './api'
+import type { ToolCall } from './store'
 
 const longToken = 'a'.repeat(80)
 
