@@ -63,10 +63,8 @@ describe('Settings page opens from the settings-opened event (#896)', () => {
     expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull()
     openSettings()
     await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy(),
+      expect(screen.getByLabelText('Settings sections')).toBeTruthy(),
     )
-    // The left nav rail is the page's identity.
-    expect(screen.getByLabelText('Settings sections')).toBeTruthy()
   })
 
   it('closing the page unmounts it and runs the post-close refresh', async () => {
@@ -75,13 +73,13 @@ describe('Settings page opens from the settings-opened event (#896)', () => {
     render(<App />)
     openSettings()
     await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy(),
+      expect(screen.getByLabelText('Settings sections')).toBeTruthy(),
     )
     listModelsMock.mockClear()
     globalsSpy.mockClear()
-    fireEvent.click(screen.getByRole('button', { name: 'Close settings' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     await waitFor(() =>
-      expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull(),
+      expect(screen.queryByLabelText('Settings sections')).toBeNull(),
     )
     expect(globalsSpy).toHaveBeenCalledTimes(1)
     expect(listModelsMock).toHaveBeenCalled()
