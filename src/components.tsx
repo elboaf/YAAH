@@ -7469,6 +7469,11 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
   const [detectedWindows, setDetectedWindows] = useState<Record<string, number | null>>({})
   /** Default per-provider max steps (0 = unlimited). */
   const MAX_STEPS_DEFAULT = 200
+  // The real configured global max steps (0 = unlimited). This is the value
+  // the per-model hint names as the default, and the value the exhaust-budget
+  // message resolves from when no per-model/provider override is set (#838).
+  // Loaded from config so the hint never lies about a hardcoded 200.
+  const [globalMaxSteps, setGlobalMaxSteps] = useState(200)
   // Interface scale draft (100–200% slider, #171) — applied live on drag,
   // persisted on save.
   const [uiScale, setUiScale] = useState(1.0)
@@ -7650,6 +7655,11 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
           )
           setUiScale(quantizeUiScale(Number(c.ui_scale) || 1.0))
           scaleSavedRef.current = quantizeUiScale(Number(c.ui_scale) || 1.0)
+          setGlobalMaxSteps(
+            typeof (c as unknown as { max_steps?: number }).max_steps === 'number'
+              ? Number((c as unknown as { max_steps?: number }).max_steps!)
+              : MAX_STEPS_DEFAULT,
+          )
           const v = c.voice
           setVoiceDraft({
             engine: v?.engine === 'cloud' ? 'cloud' : 'local',
@@ -8173,7 +8183,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                                 return next
                               })
                             }}
-                            maxStepsDefault={MAX_STEPS_DEFAULT}
+                            maxStepsDefault={globalMaxSteps}
                             inputCls={settingsInputCls}
                           />
                           <div className="mt-2 flex justify-end">
