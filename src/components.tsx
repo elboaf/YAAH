@@ -7562,6 +7562,43 @@ export function RemoteHostingCard({
   )
 }
 
+/** Sub-agent routing Settings card (issue #889): the Voice section's inline
+ *  "Sub-agent model" select pulled out of the modal body into its own
+ *  testable card \u2014 the same precedent as Sandbox/Say/Interface/
+ *  Notification/PTT cards. Pure draft: renders from `value`, edits only
+ *  through `onChange` (never a callback prop). Save/load stays in
+ *  SettingsView. */
+export function SubAgentRoutingCard({
+  value,
+  byProvider,
+  onChange,
+}: {
+  value: string
+  byProvider: ReturnType<typeof useModelList>['byProvider']
+  onChange: (value: string) => void
+}) {
+  return (
+    <div className="space-y-1.5">
+      <select
+        className={`${settingsInputCls} w-64 shrink-0 truncate px-1 font-mono text-[11px] text-zinc-300`}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label="Sub-agent model"
+        title={value || 'Sub-agents inherit the parent chat model'}
+      >
+        <option value="">{SUBAGENT_AUTO_LABEL}</option>
+        <ModelOptions byProvider={byProvider} value={value} />
+      </select>
+      <p className="text-[10px] leading-relaxed text-zinc-600">
+        Model for sub-agents (spawn_agent) across all chats. Auto runs them on
+        the parent conversation's own model. A per-chat override in the chat's
+        model bar beats this; a scope naming a provider that is down or removed
+        fails that spawn with an error.
+      </p>
+    </div>
+  )
+}
+
 export function SettingsView({ onClose }: { onClose: () => void }) {
   // Local working copy of the providers map: blank key field = keep saved key
   const overlayPressed = useRef(false)
@@ -8375,24 +8412,11 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 value is a complete "provider::model" scope. Discovery comes
                 from the same grouped /models probe the chat pickers use. */}
             <SettingsCard title="Sub-agent routing" className="col-span-4">
-              <div className="flex items-center gap-2">
-                <select
-                  className={`${settingsInputCls} w-64 shrink-0 truncate px-1 font-mono text-[11px] text-zinc-300`}
-                  value={subagentProvider}
-                  onChange={(e) => setSubagentProvider(e.target.value)}
-                  aria-label="Sub-agent model"
-                  title={subagentProvider || 'Sub-agents inherit the parent chat model'}
-                >
-                  <option value="">{SUBAGENT_AUTO_LABEL}</option>
-                  <ModelOptions byProvider={subagentByProvider} value={subagentProvider} />
-                </select>
-              </div>
-              <p className="mt-1.5 text-[10px] leading-relaxed text-zinc-600">
-                Model for sub-agents (spawn_agent) across all chats. Auto runs them
-                on the parent conversation's own model. A per-chat override in the
-                chat's model bar beats this; a scope naming a provider that is down
-                or removed fails that spawn with an error.
-              </p>
+              <SubAgentRoutingCard
+                value={subagentProvider}
+                byProvider={subagentByProvider}
+                onChange={(v) => setSubagentProvider(v)}
+              />
             </SettingsCard>
               </div>
             )}
