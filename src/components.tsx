@@ -7540,6 +7540,66 @@ export function VoiceDictationEngineCard({
   )
 }
 
+/** Voice dictation cloud fields card (issue #889): the Voice section's cloud
+ *  (BYOK) transcription fields — endpoint / key / model and the explanatory
+ *  copy — pulled out of the inline modal body into its own testable card, the
+ *  same precedent as Sandbox/Say/Interface/Notification/PTT/VoiceDictation/
+ *  ReadAloudEngine cards. Pure draft: renders from `cloudEndpoint`,
+ *  `cloudKey`, `cloudKeySaved` and `cloudModel`, edits only through
+ *  `onChange` (never a callback prop). Save/load stays in SettingsView. */
+export function VoiceDictationCloudCard({
+  cloudEndpoint,
+  cloudKey,
+  cloudKeySaved,
+  cloudModel,
+  onChange,
+}: {
+  cloudEndpoint: string
+  cloudKey: string
+  cloudKeySaved: boolean
+  cloudModel: string
+  onChange: (patch: {
+    cloud_endpoint?: string
+    cloud_key?: string
+    cloud_key_saved?: boolean
+    cloud_model?: string
+  }) => void
+}) {
+  return (
+    <div className="space-y-1.5">
+      <input
+        className={`${settingsInputCls} w-full`}
+        value={cloudEndpoint}
+        onChange={(e) => onChange({ cloud_endpoint: e.target.value })}
+        placeholder="https://api.openai.com/v1  or  http://192.168.1.10:8080/inference"
+        aria-label="Cloud transcription endpoint"
+      />
+      <div className="flex gap-1.5">
+        <input
+          type="password"
+          className={`${settingsInputCls} min-w-0 flex-1`}
+          value={cloudKey}
+          onChange={(e) => onChange({ cloud_key: e.target.value })}
+          placeholder={cloudKeySaved ? 'key saved (optional)' : 'API key (optional)'}
+          aria-label="Cloud transcription API key"
+        />
+        <input
+          className={`${settingsInputCls} w-28 shrink-0`}
+          value={cloudModel}
+          onChange={(e) => onChange({ cloud_model: e.target.value })}
+          placeholder="model (optional)"
+          aria-label="Cloud transcription model"
+        />
+      </div>
+      <p className="text-[10px] leading-relaxed text-zinc-600">
+        OpenAI-compatible /audio/transcriptions endpoint (base URL is fine) or a
+        whisper.cpp server /inference URL. Key and model are optional. Recordings are
+        sent to that server.
+      </p>
+    </div>
+  )
+}
+
 /** Read-aloud engine Settings card (issue #889): the Read-aloud section's
  *  "local (on-device)" / "remote (OpenAI-compatible)" engine toggle, pulled
  *  out of the inline modal body into its own testable card — the same
@@ -7571,6 +7631,133 @@ export function ReadAloudEngineCard({
           {opt === 'local' ? 'local (on-device)' : 'remote (OpenAI-compatible)'}
         </button>
       ))}
+    </div>
+  )
+}
+
+/** Read-aloud remote fields card (issue #889): the Read-aloud section's
+ *  remote (OpenAI-compatible / MOSS) fields — dialect radio, endpoint, key +
+ *  model (openai) or language + voice (moss), and the explanatory copy —
+ *  pulled out of the inline modal body into its own testable card, the same
+ *  precedent as Sandbox/Say/Interface/Notification/PTT/VoiceDictation/
+ *  ReadAloudEngine cards. Uses the already-isolated RemoteModelField and
+ *  RemoteVoiceField helpers. Pure draft: renders from the remote draft values,
+ *  edits only through `onChange` (never a callback prop). Save/load stays in
+ *  SettingsView. */
+export function ReadAloudRemoteCard({
+  endpoint,
+  remoteApi,
+  apiKey,
+  apiKeySaved,
+  model,
+  mossLang,
+  mossRef,
+  probing,
+  remoteModelList,
+  remoteVoiceList,
+  onChange,
+}: {
+  endpoint: string
+  remoteApi: 'openai' | 'moss'
+  apiKey: string
+  apiKeySaved: boolean
+  model: string
+  mossLang: string
+  mossRef: string
+  probing: boolean
+  remoteModelList: string[]
+  remoteVoiceList: string[]
+  onChange: (patch: {
+    endpoint?: string
+    remote_api?: 'openai' | 'moss'
+    apiKey?: string
+    apiKeySaved?: boolean
+    model?: string
+    moss_lang?: string
+    moss_ref?: string
+  }) => void
+}) {
+  return (
+    <div className="mb-2.5 space-y-1.5">
+      <div className="flex gap-1.5" role="radiogroup" aria-label="Remote narration dialect">
+        {(['openai', 'moss'] as const).map((api) => (
+          <button
+            key={api}
+            type="button"
+            role="radio"
+            aria-checked={remoteApi === api}
+            className={`flex-1 rounded px-2 py-1 font-mono text-xs ${
+              remoteApi === api
+                ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
+                : 'text-zinc-400 hover:bg-zinc-800'
+            }`}
+            onClick={() => onChange({ remote_api: api })}
+          >
+            {api === 'openai' ? 'OpenAI-compatible' : 'MOSS'}
+          </button>
+        ))}
+      </div>
+      <input
+        className={`${settingsInputCls} w-full`}
+        value={endpoint}
+        onChange={(e) => onChange({ endpoint: e.target.value })}
+        placeholder={remoteApi === 'moss' ? 'http://herp.local' : 'http://herp.local:8081  or  https://api.openai.com'}
+        aria-label="Remote narration endpoint"
+      />
+      {remoteApi === 'openai' && (
+        <div className="flex gap-1.5">
+          <input
+            type="password"
+            className={`${settingsInputCls} min-w-0 flex-1`}
+            value={apiKey}
+            onChange={(e) => onChange({ apiKey: e.target.value })}
+            placeholder={apiKeySaved ? 'key saved (optional)' : 'API key (optional)'}
+            aria-label="Remote narration API key"
+          />
+          <RemoteModelField
+            modelDraft={model}
+            models={remoteModelList}
+            probing={probing}
+            onChange={(v) => onChange({ model: v })}
+          />
+        </div>
+      )}
+      {remoteApi === 'moss' && (
+        <div className="flex gap-1.5">
+          <select
+            className={`${settingsInputCls} w-full`}
+            value={mossLang}
+            onChange={(e) => onChange({ moss_lang: e.target.value })}
+            aria-label="MOSS language"
+          >
+            {[
+              ['en', 'English'],
+              ['zh', 'Chinese'],
+              ['nl', 'Dutch'],
+              ['fr', 'French'],
+              ['de', 'German'],
+              ['it', 'Italian'],
+              ['es', 'Spanish'],
+              ['pt', 'Portuguese'],
+              ['sv', 'Swedish'],
+              ['da', 'Danish'],
+            ].map(([code, label]) => (
+              <option key={code} value={code}>{label}</option>
+            ))}
+          </select>
+          <RemoteVoiceField
+            voiceDraft={mossRef}
+            voices={remoteVoiceList}
+            probing={probing}
+            onChange={(v) => onChange({ moss_ref: v })}
+          />
+        </div>
+      )}
+      <p className="text-[10px] leading-relaxed text-zinc-600">
+        {remoteApi === 'moss'
+          ? 'MOSS job API — the base URL is used as-is, with /api/moss paths appended. The voice picker lists reference clips from the server; an empty value is reference-less.'
+          : 'Standard OpenAI-compatible /v1/audio/speech endpoint — a base URL is fine (the path is appended). Sentence chunks are sent to that server; the key goes there and nowhere else. Voices (/voices) and models (/v1/models) are probed from the drafts above; CPU-served models can take minutes per chunk, so the first test may be slow.'}
+      </p>
     </div>
   )
 }
@@ -8519,37 +8706,13 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                   )}
                 </p>
               ) : (
-                <div className="space-y-1.5">
-                  <input
-                    className={`${settingsInputCls} w-full`}
-                    value={voiceDraft.cloud_endpoint}
-                    onChange={(e) => setVoiceDraft({ ...voiceDraft, cloud_endpoint: e.target.value })}
-                    placeholder="https://api.openai.com/v1  or  http://192.168.1.10:8080/inference"
-                    aria-label="Cloud transcription endpoint"
-                  />
-                  <div className="flex gap-1.5">
-                    <input
-                      type="password"
-                      className={`${settingsInputCls} min-w-0 flex-1`}
-                      value={voiceDraft.cloud_key}
-                      onChange={(e) => setVoiceDraft({ ...voiceDraft, cloud_key: e.target.value })}
-                      placeholder={voiceDraft.cloud_key_saved ? 'key saved (optional)' : 'API key (optional)'}
-                      aria-label="Cloud transcription API key"
-                    />
-                    <input
-                      className={`${settingsInputCls} w-28 shrink-0`}
-                      value={voiceDraft.cloud_model}
-                      onChange={(e) => setVoiceDraft({ ...voiceDraft, cloud_model: e.target.value })}
-                      placeholder="model (optional)"
-                      aria-label="Cloud transcription model"
-                    />
-                  </div>
-                  <p className="text-[10px] leading-relaxed text-zinc-600">
-                    OpenAI-compatible /audio/transcriptions endpoint (base URL is fine) or a
-                    whisper.cpp server /inference URL. Key and model are optional. Recordings are
-                    sent to that server.
-                  </p>
-                </div>
+                <VoiceDictationCloudCard
+                  cloudEndpoint={voiceDraft.cloud_endpoint}
+                  cloudKey={voiceDraft.cloud_key}
+                  cloudKeySaved={voiceDraft.cloud_key_saved}
+                  cloudModel={voiceDraft.cloud_model}
+                  onChange={(patch) => setVoiceDraft({ ...voiceDraft, ...patch })}
+                />
               )}
 
               <PushToTalkCard
@@ -8588,91 +8751,31 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 onEngine={(engine) => setTtsDraft({ ...ttsDraft, engine })}
               />
               {ttsDraft.engine === 'remote' && (
-                <div className="mb-2.5 space-y-1.5">
-                  <div className="flex gap-1.5" role="radiogroup" aria-label="Remote narration dialect">
-                    {(['openai', 'moss'] as const).map((api) => (
-                      <button
-                        key={api}
-                        type="button"
-                        role="radio"
-                        aria-checked={ttsDraft.remote_api === api}
-                        className={`flex-1 rounded px-2 py-1 font-mono text-xs ${
-                          ttsDraft.remote_api === api
-                            ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
-                            : 'text-zinc-400 hover:bg-zinc-800'
-                        }`}
-                        onClick={() => setTtsDraft({ ...ttsDraft, remote_api: api })}
-                      >
-                        {api === 'openai' ? 'OpenAI-compatible' : 'MOSS'}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    className={`${settingsInputCls} w-full`}
-                    value={ttsDraft.endpoint}
-                    onChange={(e) => setTtsDraft({ ...ttsDraft, endpoint: e.target.value })}
-                    placeholder={ttsDraft.remote_api === 'moss' ? 'http://herp.local' : 'http://herp.local:8081  or  https://api.openai.com'}
-                    aria-label="Remote narration endpoint"
-                  />
-                  {ttsDraft.remote_api === 'openai' && (
-                    <div className="flex gap-1.5">
-                      <input
-                        type="password"
-                        className={`${settingsInputCls} min-w-0 flex-1`}
-                        value={ttsDraft.key}
-                        onChange={(e) => setTtsDraft({ ...ttsDraft, key: e.target.value })}
-                        placeholder={ttsDraft.key_saved ? 'key saved (optional)' : 'API key (optional)'}
-                        aria-label="Remote narration API key"
-                      />
-                      <RemoteModelField
-                        modelDraft={ttsDraft.model}
-                        models={remoteModelList}
-                        probing={remoteProbing}
-                        onChange={(v) => setTtsDraft({ ...ttsDraft, model: v })}
-                      />
-                    </div>
-                  )}
-                  {ttsDraft.remote_api === 'moss' && (
-                    <div className="flex gap-1.5">
-                      <select
-                        className={`${settingsInputCls} w-full`}
-                        value={ttsDraft.moss_lang}
-                        onChange={(e) => setTtsDraft({ ...ttsDraft, moss_lang: e.target.value })}
-                        aria-label="MOSS language"
-                      >
-                        {[
-                          ['en', 'English'],
-                          ['zh', 'Chinese'],
-                          ['nl', 'Dutch'],
-                          ['fr', 'French'],
-                          ['de', 'German'],
-                          ['it', 'Italian'],
-                          ['es', 'Spanish'],
-                          ['pt', 'Portuguese'],
-                          ['sv', 'Swedish'],
-                          ['da', 'Danish'],
-                        ].map(([code, label]) => (
-                          <option key={code} value={code}>{label}</option>
-                        ))}
-                      </select>
-                      <RemoteVoiceField
-                        voiceDraft={ttsDraft.moss_ref}
-                        voices={remoteVoiceList}
-                        probing={remoteProbing}
-                        onChange={(v) => {
-                          setTtsDraft((d) => ({ ...d, moss_ref: v }))
-                          setTtsDraft((d) => ({ ...d, voice: v }))
-                        }}
-                      />
-                    </div>
-                  )}
-                  <p className="text-[10px] leading-relaxed text-zinc-600">
-                    {ttsDraft.remote_api === 'moss'
-                      ? 'MOSS job API — the base URL is used as-is, with /api/moss paths appended. The voice picker lists reference clips from the server; an empty value is reference-less.'
-                      : 'Standard OpenAI-compatible /v1/audio/speech endpoint — a base URL is fine (the path is appended). Sentence chunks are sent to that server; the key goes there and nowhere else. Voices (/voices) and models (/v1/models) are probed from the drafts above; CPU-served models can take minutes per chunk, so the first test may be slow.'}
-                  </p>
-
-                </div>
+                <ReadAloudRemoteCard
+                  endpoint={ttsDraft.endpoint}
+                  remoteApi={ttsDraft.remote_api}
+                  apiKey={ttsDraft.key}
+                  apiKeySaved={ttsDraft.key_saved}
+                  model={ttsDraft.model}
+                  mossLang={ttsDraft.moss_lang}
+                  mossRef={ttsDraft.moss_ref}
+                  probing={remoteProbing}
+                  remoteModelList={remoteModelList}
+                  remoteVoiceList={remoteVoiceList}
+                  onChange={(patch) =>
+                    setTtsDraft((d) => ({
+                      ...d,
+                      ...patch,
+                      // The moss voice picker drives the shared read-aloud
+                      // voice (the local select is the display for both), so a
+                      // moss_ref change also updates voice — same as before the
+                      // extraction.
+                      ...(patch.moss_ref !== undefined
+                        ? { voice: patch.moss_ref }
+                        : {}),
+                    }))
+                  }
+                />
               )}
               {!ttsModelReady && ttsDraft.engine === 'local' ? (
                 <div>
