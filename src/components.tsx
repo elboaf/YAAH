@@ -11,7 +11,6 @@ import {
   setActiveModel,
   getProviders,
   listAvailableModels,
-  getResolvedContextWindow,
   type ProviderModels,
   streamAgentTurn,
   type AgentEvent,
@@ -117,7 +116,7 @@ import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, 
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 import { useTts, splitSentences, liveProse, spokenLine, setKokoroShaping } from './speech'
-import { AgentContextPerProvider, providerEntryModels } from './AgentContextPerProvider'
+
 import { setSoundsEnabled } from './NotificationSounds'
 import { useRemote, nsWorkspace, parseNsWorkspace } from './remoteStore'
 import { diffLines, langOf, type DiffLine } from './codeview'
@@ -7496,20 +7495,6 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
   const [compMap, setCompMap] = useState<
     Record<string, { steps?: number }>
   >({})
-  /** Model ids manually added to a provider's editor this session (the
-   *  derived entry list starts from the saved map + the catalog). */
-  const [provEntryModels, setProvEntryModels] = useState<Record<string, string[]>>({})
-  /** Entries the user removed this session, per provider. Removal must be
-   *  remembered per-session because the entry list re-derives from the
-   *  saved map whenever the provider re-expands — without this, a removed
-   *  row resurrected on reopen (the reported phantom bug). */
-  const [removedEntries, setRemovedEntries] = useState<Record<string, string[]>>({})
-  // Model catalogs per provider (from /api/models/available, fetched once).
-  const [providerModels, setProviderModels] = useState<Record<string, string[]>>({})
-  // Resolved (detected) context windows per model id, for pre-filling.
-  const [detectedWindows, setDetectedWindows] = useState<Record<string, number | null>>({})
-  /** Default per-provider max steps (0 = unlimited). */
-  const MAX_STEPS_DEFAULT = 200
   // Interface scale draft (100–200% slider, #171) — applied live on drag,
   // persisted on save.
   const [uiScale, setUiScale] = useState(1.0)
@@ -7752,14 +7737,6 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
     }
     void loadConfig()
     getProviders().then(setPresets).catch(() => {})
-    // Model catalogs for the per-provider model dropdowns (Settings editors).
-    listAvailableModels()
-      .then((r) => {
-        const cats: Record<string, string[]> = {}
-        for (const [n, pm] of Object.entries(r.providers)) cats[n] = pm.models ?? []
-        setProviderModels(cats)
-      })
-      .catch(() => {})
     transcribeStatus()
       .then((s) => {
         setVoiceLocalReady(s.local_available)
@@ -7822,45 +7799,6 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
   // default model + session additions) and resolve detected context
   // windows. The compMap IS the draft — no seeding of overlay copies — so
   // untouched rows ship nothing and edits land in exactly one place.
-  useEffect(() => {
-    if (!expanded) return
-    const name = expanded
-    // Saved entries are the source of truth (#588 fault A): every
-    // compMap id whose family base belongs to THIS provider seeds an
-    // editor entry here, so a chat running any of those ids can see (and
-    // edit) its entry without the default-model keyhole. The provider's
-    // current default model stays listed even when it has no entry (the
-    // auto-fallback case, shown as such). A saved entry belongs to THIS
-    // provider when its family base matches the default model's OR any
-    // catalog model's (router-slot prefixes rotate, so the entry the
-    // default-model keyhole once saved may sit under a prefix the
-    // catalog no longer lists verbatim).
-    const entryModels = providerEntryModels(
-      Object.keys(compMap),
-      providers[name]?.model,
-      providerModels[name] ?? [],
-    )
-    // Derived entries ∪ session additions, minus session removals:
-    // removals must survive re-derivation (the pre-rebuild bug — derived
-    // rows resurrected on every reopen).
-    setProvEntryModels((s) => {
-      const removed = new Set(removedEntries[name] ?? [])
-      return {
-        ...s,
-        [name]: [...new Set([...entryModels, ...(s[name] ?? [])])].filter((m) => !removed.has(m)),
-      }
-    })
-    for (const model of entryModels) {
-      if (removedEntries[name]?.includes(model)) continue
-      const detected = detectedWindows[model]
-      if (detected === undefined) {
-        getResolvedContextWindow(model)
-          .then((r) => setDetectedWindows((d) => ({ ...d, [model]: r.context_window })))
-          .catch(() => setDetectedWindows((d) => ({ ...d, [model]: null })))
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expanded, providerModels])
 
   // Live hotkey capture: the next non-modifier keydown becomes the
   // accelerator. Capture-phase listener so Esc cancels the capture instead
@@ -8168,65 +8106,6 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                             aria-label={`${name} API key`}
                           />
                           {/* Static system prompt is now unconditional for all providers (issue #390). */}
-                          {/* Per-provider agent & context: one entry per
-                              configured model, each with its own max steps
-                              (issue #111). */}
-                          <AgentContextPerProvider
-                            name={name}
-                            models={providerModels[name] ?? []}
-                            entries={(provEntryModels[name] ?? []).filter((m) => m in compMap).map((m) => ({
-                              model: m,
-                              steps: compMap[m].steps ?? '',
-                              onSteps: (v: number | '') =>
-                                setCompMap((s) => {
-                                  const next = { ...s }
-                                  if (v === '') {
-                                    // Blank steps = "default applies": the row
-                                    // vanishes (absence is deletion).
-                                    delete next[m]
-                                  } else {
-                                    next[m] = { ...next[m], steps: v }
-                                  }
-                                  return next
-                                }),
-                              ctxAuto: detectedWindows[m] ?? null,
-                            }))}
-                            onAddModel={(id) => {
-                              // A new entry: a row in the editor. The add PERSISTS
-                              // on Save once a value is entered (pre-rebuild,
-                              // fresh rows were gated out of the save payload by
-                              // a stale overlay map).
-                              setProvEntryModels((s) => ({
-                                ...s,
-                                [name]: (s[name] ?? []).includes(id) ? (s[name] ?? []) : [...(s[name] ?? []), id],
-                              }))
-                              setRemovedEntries((s) => ({
-                                ...s,
-                                [name]: (s[name] ?? []).filter((m) => m !== id),
-                              }))
-                            }}
-                            onRemoveModel={(id) => {
-                              // Removal = absence (in the entry list and in the
-                              // map Save ships). The session-removals memory keeps
-                              // re-derivation from resurrecting the row on reopen.
-                              setProvEntryModels((s) => ({
-                                ...s,
-                                [name]: (s[name] ?? []).filter((m) => m !== id),
-                              }))
-                              setRemovedEntries((s) => ({
-                                ...s,
-                                [name]: [...new Set([...(s[name] ?? []), id])],
-                              }))
-                              setCompMap((s) => {
-                                if (!(id in s)) return s
-                                const next = { ...s }
-                                delete next[id]
-                                return next
-                              })
-                            }}
-                            maxStepsDefault={MAX_STEPS_DEFAULT}
-                            inputCls={settingsInputCls}
-                          />
                           <div className="mt-2 flex justify-end">
                             <button
                               type="button"
@@ -12546,299 +12425,592 @@ export function Composer({
         <span className="imp-composer-meta__right">{rightSlot}</span>
         {goalButton}
       </div>
-      <div
-        data-composer=""
-        className={`imp-composer rounded-lg border bg-zinc-800/50 transition-colors ${
-          dragOver
-            ? 'border-blue-500 border-dashed'
-            : ' border-zinc-800/50 focus-within:border-blue-500'
-        }`}
-      >
-        {images.length > 0 && (
-          <div className="flex flex-wrap gap-2 px-3 pt-3">
-            {images.map((img, i) => (
-              <span key={i} className="relative">
-                <img
-                  src={img.dataUrl}
-                  alt={img.name}
-                  title={img.name}
-                  className="h-16 rounded border border-zinc-700"
-                />
-                <button
-                  className="absolute -right-1.5 -top-1.5 h-4 w-4 rounded-full bg-zinc-700 text-[10px] leading-4 text-zinc-300 hover:bg-red-600 hover:text-white"
-                  onClick={() => setImages((arr) => arr.filter((_, j) => j !== i))}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-        {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-1 px-3 pt-3">
-            {attachments.map((a, i) => (
-              <span
-                key={i}
-                title={a.savedPath ?? a.name}
-                className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
-              >
-                {a.name}
-                {a.content !== undefined && <span className="text-zinc-500">· inline</span>}
-                {a.savedPath && (
-                  <span className="text-zinc-500">
-                    · {Math.max(1, Math.round(a.size / 1_000))} KB · staged
-                  </span>
-                )}
-                <button
-                  className="text-zinc-500 hover:text-red-400"
-                  onClick={() => setAttachments((arr) => arr.filter((_, j) => j !== i))}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-        {rejects.length > 0 && (
-          <div className="space-y-1 px-3 pt-3" aria-live="polite">
-            {rejects.map((msg, i) => (
-              <p
-                key={`${msg}-${i}`}
-                className="rounded   bg-zinc-800/60 px-2 py-1 text-[11px] text-zinc-300"
-              >
-                {msg}
-              </p>
-            ))}
-          </div>
-        )}
-        {sendError && (
-          <div
-            className="mx-3 mt-3 flex items-center justify-between gap-2 rounded border border-red-800/60 bg-red-950/40 px-2 py-1.5"
-            role="alert"
-          >
-            <p className="text-[11px] text-red-300">{sendError}</p>
-            <button
-              className="shrink-0 text-[10px] text-red-400 hover:text-red-200"
-              onClick={() => setSendError(null)}
-            >
-              dismiss
-            </button>
-          </div>
-        )}
-        {turnError && (
-          <div
-            className="mx-3 mt-3 flex items-center justify-between gap-2 rounded border border-red-800/60 bg-red-950/40 px-2 py-1.5"
-            role="alert"
-          >
-            <p className="min-w-0 flex-1 truncate text-[11px] text-red-300" title={turnError}>
-              The turn failed mid-stream — {turnError}
-            </p>
-            <button
-              className="shrink-0 rounded border border-red-700 px-2 py-0.5 text-[10px] text-red-300 hover:bg-red-950"
-              disabled={sending}
-              onClick={() => void resumeTurn()}
-            >
-              Resume turn
-            </button>
-            <button
-              className="shrink-0 text-[10px] text-red-400 hover:text-red-200"
-              onClick={() => setTurnError(screenKey, null)}
-            >
-              dismiss
-            </button>
-          </div>
-        )}
-        <ComposerEditor
-          ref={composerRef}
-          value={input}
-          onChange={setInput}
-          knownSkills={knownSkillNamesSet}
-          placeholder={
-            voiceState === 'recording'
-              ? pttHeldRef.current
-                ? 'Recording — release the hotkey to transcribe and send'
-                : 'Listening — speak your message (stops automatically on silence)'
-              : voiceState === 'transcribing'
-                ? 'Transcribing your message…'
-                : isAgentChat
-                  ? 'This is an agent chat — messages become standing instructions (they never start a run)'
-                  : 'Describe a task... (drop/paste/attach images or text files; type / to load a skill)'
-          }
-          onKeyDown={(e) => {
-            // IME safety: Enter confirming a CJK composition must never send
-            // or pick a skill (isComposing is true for the whole composition).
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return
-            if (skillMenuOpen && filteredSkills.length > 0) {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault()
-                setSkillIndex((i) => (i + 1) % filteredSkills.length)
-                setSkillNavigated(true)
-                return
-              }
-              if (e.key === 'ArrowUp') {
-                e.preventDefault()
-                setSkillIndex((i) => (i - 1 + filteredSkills.length) % filteredSkills.length)
-                setSkillNavigated(true)
-                return
-              }
-              if (e.key === 'Tab') {
-                // Tab completes the highlighted skill but never sends.
-                e.preventDefault()
-                pickSkill(filteredSkills[skillIndex] ?? filteredSkills[0])
-                return
-              }
-              if (e.key === 'Enter') {
-                e.preventDefault()
-                // Enter commits only an explicitly selected row; with no
-                // selection it closes the menu so the literal text sends —
-                // except a raw whole-message "/name" matching a skill,
-                // which auto-invokes (Q17): same send path a menu pick
-                // would take, with the typed text kept verbatim.
-                if (skillNavigated) {
-                  pickSkill(filteredSkills[skillIndex] ?? filteredSkills[0])
-                } else {
-                  setSkillMenuOpen(false)
-                  if (sendRawSlashInvocation()) return
-                  if (streaming && conversationId !== null) {
-                    if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
-                  } else {
-                    void send()
-                  }
-                }
-                return
-              }
-              if (e.key === 'Escape') {
-                e.preventDefault()
-                setSkillMenuOpen(false)
-                return
-              }
-            }
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault()
-              // Raw whole-message "/name" auto-invokes a matching skill
-              // even when the menu already closed (Esc) — same contract as
-              // the menu branch above (Q17).
-              if (!streaming && sendRawSlashInvocation()) return
-              if (streaming && conversationId !== null) {
-                if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
-                return
-              }
-              void send()
-            }
-          }}
-          onPasteFiles={addFiles}
-        />
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            addFiles(e.target.files ?? [])
-            e.target.value = ''
-          }}
-        />
-        <div className="imp-scope-rail">
-          <AccessModeControl />
-          <ChatScopePickers />
-          <div className="ml-auto flex items-center gap-1">
-            {!streaming && input.trim().length > 0 && (
-              <span className="imp-v2-hint" aria-hidden="true">↵ enter</span>
-            )}
-            <button
-              title="Attach files"
-              aria-label="Attach files"
-              className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 14 14"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                aria-hidden="true"
-              >
-                <path d="M7 2v10M2 7h10" />
-              </svg>
-            </button>
-            {micAvailable === true && (
-              <button
-                title={
-                  voiceState === 'recording'
-                    ? 'Stop and transcribe (auto-stops ~1.5s after you stop talking)'
-                    : voiceState === 'transcribing'
-                      ? 'Transcribing…'
-                      : 'Dictate (voice to text; stops automatically on silence)'
-                }
-                aria-label={
-                  voiceState === 'recording' ? 'Stop and transcribe' : 'Dictate (voice to text)'
-                }
-                aria-pressed={voiceState === 'recording'}
-                className={`rounded p-1.5 ${
-                  voiceState === 'recording'
-                    ? 'text-red-400'
-                    : voiceState === 'transcribing'
-                      ? 'text-amber-300'
-                      : 'text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200'
-                }`}
-                onClick={() => void toggleDictation()}
-              >
-                {voiceState === 'transcribing' ? (
-                  <span className="run-pulse inline-block text-[10px] leading-[14px]">●</span>
-                ) : (
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 14 14"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                    aria-hidden="true"
-                  >
-                    <rect x="5" y="1.25" width="4" height="7" rx="2" />
-                    <path d="M2.75 6.5a4.25 4.25 0 0 0 8.5 0M7 10.75v2" />
-                  </svg>
-                )}
-              </button>
-            )}
-            {streaming || sendingKey === (useAgent.getState().bufferKey()) ? (
-              <button
-                type="button"
-                className="imp-stop-square"
-                title="Stop streaming"
-                aria-label="Stop streaming"
-                onClick={stop}
-              >
-                <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
-                  <rect x="2" y="2" width="6" height="6" rx="1" />
-                </svg>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="imp-send"
-                title="Send — or press Enter"
-                aria-label="Send"
-                disabled={!input.trim() && attachments.length === 0 && images.length === 0}
-                onClick={() => void send()}
-              >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M12 19V6M5.5 12.5L12 6l6.5 6.5" />
-                </svg>
-              </button>
-            )}
-          </div>
-        </div>
-        {dragOver && (
-          <div className="imp-drop-note" aria-hidden="true">
-            <span>drop to attach</span>
-          </div>
-        )}
-      </div>
+      <div
+
+        data-composer=""
+
+        className={`imp-composer rounded-lg border bg-zinc-800/50 transition-colors ${
+
+          dragOver
+
+            ? 'border-blue-500 border-dashed'
+
+            : ' border-zinc-800/50 focus-within:border-blue-500'
+
+        }`}
+
+      >
+
+        {images.length > 0 && (
+
+          <div className="flex flex-wrap gap-2 px-3 pt-3">
+
+            {images.map((img, i) => (
+
+              <span key={i} className="relative">
+
+                <img
+
+                  src={img.dataUrl}
+
+                  alt={img.name}
+
+                  title={img.name}
+
+                  className="h-16 rounded border border-zinc-700"
+
+                />
+
+                <button
+
+                  className="absolute -right-1.5 -top-1.5 h-4 w-4 rounded-full bg-zinc-700 text-[10px] leading-4 text-zinc-300 hover:bg-red-600 hover:text-white"
+
+                  onClick={() => setImages((arr) => arr.filter((_, j) => j !== i))}
+
+                >
+
+                  ×
+
+                </button>
+
+              </span>
+
+            ))}
+
+          </div>
+
+        )}
+
+        {attachments.length > 0 && (
+
+          <div className="flex flex-wrap gap-1 px-3 pt-3">
+
+            {attachments.map((a, i) => (
+
+              <span
+
+                key={i}
+
+                title={a.savedPath ?? a.name}
+
+                className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+
+              >
+
+                {a.name}
+
+                {a.content !== undefined && <span className="text-zinc-500">· inline</span>}
+
+                {a.savedPath && (
+
+                  <span className="text-zinc-500">
+
+                    · {Math.max(1, Math.round(a.size / 1_000))} KB · staged
+
+                  </span>
+
+                )}
+
+                <button
+
+                  className="text-zinc-500 hover:text-red-400"
+
+                  onClick={() => setAttachments((arr) => arr.filter((_, j) => j !== i))}
+
+                >
+
+                  ×
+
+                </button>
+
+              </span>
+
+            ))}
+
+          </div>
+
+        )}
+
+        {rejects.length > 0 && (
+
+          <div className="space-y-1 px-3 pt-3" aria-live="polite">
+
+            {rejects.map((msg, i) => (
+
+              <p
+
+                key={`${msg}-${i}`}
+
+                className="rounded   bg-zinc-800/60 px-2 py-1 text-[11px] text-zinc-300"
+
+              >
+
+                {msg}
+
+              </p>
+
+            ))}
+
+          </div>
+
+        )}
+
+        {sendError && (
+
+          <div
+
+            className="mx-3 mt-3 flex items-center justify-between gap-2 rounded border border-red-800/60 bg-red-950/40 px-2 py-1.5"
+
+            role="alert"
+
+          >
+
+            <p className="text-[11px] text-red-300">{sendError}</p>
+
+            <button
+
+              className="shrink-0 text-[10px] text-red-400 hover:text-red-200"
+
+              onClick={() => setSendError(null)}
+
+            >
+
+              dismiss
+
+            </button>
+
+          </div>
+
+        )}
+
+        {turnError && (
+
+          <div
+
+            className="mx-3 mt-3 flex items-center justify-between gap-2 rounded border border-red-800/60 bg-red-950/40 px-2 py-1.5"
+
+            role="alert"
+
+          >
+
+            <p className="min-w-0 flex-1 truncate text-[11px] text-red-300" title={turnError}>
+
+              The turn failed mid-stream — {turnError}
+
+            </p>
+
+            <button
+
+              className="shrink-0 rounded border border-red-700 px-2 py-0.5 text-[10px] text-red-300 hover:bg-red-950"
+
+              disabled={sending}
+
+              onClick={() => void resumeTurn()}
+
+            >
+
+              Resume turn
+
+            </button>
+
+            <button
+
+              className="shrink-0 text-[10px] text-red-400 hover:text-red-200"
+
+              onClick={() => setTurnError(screenKey, null)}
+
+            >
+
+              dismiss
+
+            </button>
+
+          </div>
+
+        )}
+
+        <ComposerEditor
+
+          ref={composerRef}
+
+          value={input}
+
+          onChange={setInput}
+
+          knownSkills={knownSkillNamesSet}
+
+          placeholder={
+
+            voiceState === 'recording'
+
+              ? pttHeldRef.current
+
+                ? 'Recording — release the hotkey to transcribe and send'
+
+                : 'Listening — speak your message (stops automatically on silence)'
+
+              : voiceState === 'transcribing'
+
+                ? 'Transcribing your message…'
+
+                : isAgentChat
+
+                  ? 'This is an agent chat — messages become standing instructions (they never start a run)'
+
+                  : 'Describe a task... (drop/paste/attach images or text files; type / to load a skill)'
+
+          }
+
+          onKeyDown={(e) => {
+
+            // IME safety: Enter confirming a CJK composition must never send
+
+            // or pick a skill (isComposing is true for the whole composition).
+
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+
+            if (skillMenuOpen && filteredSkills.length > 0) {
+
+              if (e.key === 'ArrowDown') {
+
+                e.preventDefault()
+
+                setSkillIndex((i) => (i + 1) % filteredSkills.length)
+
+                setSkillNavigated(true)
+
+                return
+
+              }
+
+              if (e.key === 'ArrowUp') {
+
+                e.preventDefault()
+
+                setSkillIndex((i) => (i - 1 + filteredSkills.length) % filteredSkills.length)
+
+                setSkillNavigated(true)
+
+                return
+
+              }
+
+              if (e.key === 'Tab') {
+
+                // Tab completes the highlighted skill but never sends.
+
+                e.preventDefault()
+
+                pickSkill(filteredSkills[skillIndex] ?? filteredSkills[0])
+
+                return
+
+              }
+
+              if (e.key === 'Enter') {
+
+                e.preventDefault()
+
+                // Enter commits only an explicitly selected row; with no
+
+                // selection it closes the menu so the literal text sends —
+
+                // except a raw whole-message "/name" matching a skill,
+
+                // which auto-invokes (Q17): same send path a menu pick
+
+                // would take, with the typed text kept verbatim.
+
+                if (skillNavigated) {
+
+                  pickSkill(filteredSkills[skillIndex] ?? filteredSkills[0])
+
+                } else {
+
+                  setSkillMenuOpen(false)
+
+                  if (sendRawSlashInvocation()) return
+
+                  if (streaming && conversationId !== null) {
+
+                    if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
+
+                  } else {
+
+                    void send()
+
+                  }
+
+                }
+
+                return
+
+              }
+
+              if (e.key === 'Escape') {
+
+                e.preventDefault()
+
+                setSkillMenuOpen(false)
+
+                return
+
+              }
+
+            }
+
+            if (e.key === 'Enter' && !e.shiftKey) {
+
+              e.preventDefault()
+
+              // Raw whole-message "/name" auto-invokes a matching skill
+
+              // even when the menu already closed (Esc) — same contract as
+
+              // the menu branch above (Q17).
+
+              if (!streaming && sendRawSlashInvocation()) return
+
+              if (streaming && conversationId !== null) {
+
+                if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
+
+                return
+
+              }
+
+              void send()
+
+            }
+
+          }}
+
+          onPasteFiles={addFiles}
+
+        />
+
+        <input
+
+          ref={fileInputRef}
+
+          type="file"
+
+          multiple
+
+          className="hidden"
+
+          onChange={(e) => {
+
+            addFiles(e.target.files ?? [])
+
+            e.target.value = ''
+
+          }}
+
+        />
+
+        <div className="imp-scope-rail">
+
+          <AccessModeControl />
+
+          <ChatScopePickers />
+
+          <div className="ml-auto flex items-center gap-1">
+
+            {!streaming && input.trim().length > 0 && (
+
+              <span className="imp-v2-hint" aria-hidden="true">↵ enter</span>
+
+            )}
+
+            <button
+
+              title="Attach files"
+
+              aria-label="Attach files"
+
+              className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+
+              onClick={() => fileInputRef.current?.click()}
+
+            >
+
+              <svg
+
+                width="14"
+
+                height="14"
+
+                viewBox="0 0 14 14"
+
+                fill="none"
+
+                stroke="currentColor"
+
+                strokeWidth="1.5"
+
+                strokeLinecap="round"
+
+                aria-hidden="true"
+
+              >
+
+                <path d="M7 2v10M2 7h10" />
+
+              </svg>
+
+            </button>
+
+            {micAvailable === true && (
+
+              <button
+
+                title={
+
+                  voiceState === 'recording'
+
+                    ? 'Stop and transcribe (auto-stops ~1.5s after you stop talking)'
+
+                    : voiceState === 'transcribing'
+
+                      ? 'Transcribing…'
+
+                      : 'Dictate (voice to text; stops automatically on silence)'
+
+                }
+
+                aria-label={
+
+                  voiceState === 'recording' ? 'Stop and transcribe' : 'Dictate (voice to text)'
+
+                }
+
+                aria-pressed={voiceState === 'recording'}
+
+                className={`rounded p-1.5 ${
+
+                  voiceState === 'recording'
+
+                    ? 'text-red-400'
+
+                    : voiceState === 'transcribing'
+
+                      ? 'text-amber-300'
+
+                      : 'text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200'
+
+                }`}
+
+                onClick={() => void toggleDictation()}
+
+              >
+
+                {voiceState === 'transcribing' ? (
+
+                  <span className="run-pulse inline-block text-[10px] leading-[14px]">●</span>
+
+                ) : (
+
+                  <svg
+
+                    width="14"
+
+                    height="14"
+
+                    viewBox="0 0 14 14"
+
+                    fill="none"
+
+                    stroke="currentColor"
+
+                    strokeWidth="1.5"
+
+                    strokeLinecap="round"
+
+                    aria-hidden="true"
+
+                  >
+
+                    <rect x="5" y="1.25" width="4" height="7" rx="2" />
+
+                    <path d="M2.75 6.5a4.25 4.25 0 0 0 8.5 0M7 10.75v2" />
+
+                  </svg>
+
+                )}
+
+              </button>
+
+            )}
+
+            {streaming || sendingKey === (useAgent.getState().bufferKey()) ? (
+
+              <button
+
+                type="button"
+
+                className="imp-stop-square"
+
+                title="Stop streaming"
+
+                aria-label="Stop streaming"
+
+                onClick={stop}
+
+              >
+
+                <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+
+                  <rect x="2" y="2" width="6" height="6" rx="1" />
+
+                </svg>
+
+              </button>
+
+            ) : (
+
+              <button
+
+                type="button"
+
+                className="imp-send"
+
+                title="Send — or press Enter"
+
+                aria-label="Send"
+
+                disabled={!input.trim() && attachments.length === 0 && images.length === 0}
+
+                onClick={() => void send()}
+
+              >
+
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+
+                  <path d="M12 19V6M5.5 12.5L12 6l6.5 6.5" />
+
+                </svg>
+
+              </button>
+
+            )}
+
+          </div>
+
+        </div>
+
+        {dragOver && (
+
+          <div className="imp-drop-note" aria-hidden="true">
+
+            <span>drop to attach</span>
+
+          </div>
+
+        )}
+
+      </div>
+
       </div>
     </div>
   )
