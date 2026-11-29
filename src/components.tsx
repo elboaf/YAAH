@@ -7540,6 +7540,41 @@ export function VoiceDictationEngineCard({
   )
 }
 
+/** Read-aloud engine Settings card (issue #889): the Read-aloud section's
+ *  "local (on-device)" / "remote (OpenAI-compatible)" engine toggle, pulled
+ *  out of the inline modal body into its own testable card — the same
+ *  precedent as Sandbox/Say/Interface/Notification/PTT/VoiceDictation cards.
+ *  Pure draft: renders from `engine`, edits only through `onEngine` (never a
+ *  callback prop). Save/load stays in SettingsView. */
+export function ReadAloudEngineCard({
+  engine,
+  onEngine,
+}: {
+  engine: 'local' | 'remote'
+  onEngine: (engine: 'local' | 'remote') => void
+}) {
+  return (
+    <div className="mb-2.5 flex gap-1.5" role="radiogroup" aria-label="Narration engine">
+      {(['local', 'remote'] as const).map((opt) => (
+        <button
+          key={opt}
+          type="button"
+          role="radio"
+          aria-checked={engine === opt}
+          className={`flex-1 rounded   px-2 py-1.5 font-mono text-xs ${
+            engine === opt
+              ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
+              : ' text-zinc-400 hover:bg-zinc-800'
+          }`}
+          onClick={() => onEngine(opt)}
+        >
+          {opt === 'local' ? 'local (on-device)' : 'remote (OpenAI-compatible)'}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 /** Remote hosting card (issue #889): the System section's "let other YAAH
  *  instances on this network use this machine" control — the enable checkbox,
  *  passphrase and display-name fields pulled out of the inline modal body into
@@ -8548,24 +8583,10 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             />
 
             <SettingsCard title="Read aloud" className="w-full">
-              <div className="mb-2.5 flex gap-1.5" role="radiogroup" aria-label="Narration engine">
-                {(['local', 'remote'] as const).map((engine) => (
-                  <button
-                    key={engine}
-                    type="button"
-                    role="radio"
-                    aria-checked={ttsDraft.engine === engine}
-                    className={`flex-1 rounded   px-2 py-1.5 font-mono text-xs ${
-                      ttsDraft.engine === engine
-                        ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
-                        : ' text-zinc-400 hover:bg-zinc-800'
-                    }`}
-                    onClick={() => setTtsDraft({ ...ttsDraft, engine })}
-                  >
-                    {engine === 'local' ? 'local (on-device)' : 'remote (OpenAI-compatible)'}
-                  </button>
-                ))}
-              </div>
+              <ReadAloudEngineCard
+                engine={ttsDraft.engine}
+                onEngine={(engine) => setTtsDraft({ ...ttsDraft, engine })}
+              />
               {ttsDraft.engine === 'remote' && (
                 <div className="mb-2.5 space-y-1.5">
                   <div className="flex gap-1.5" role="radiogroup" aria-label="Remote narration dialect">
