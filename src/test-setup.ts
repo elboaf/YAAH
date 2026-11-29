@@ -15,6 +15,19 @@ if (typeof globalThis.DragEvent === 'undefined') {
   globalThis.DragEvent = DragEventPolyfill as unknown as typeof DragEvent
 }
 
+// jsdom does not implement ClipboardEvent, but Lexical's clipboard module
+// references it as a value (objectKlassEquals(event, ClipboardEvent)) and the
+// composer's paste listener types its event as ClipboardEvent. Absent a
+// polyfill that throws ReferenceError, which escapes as an uncaught exception
+// and fails the whole vitest run even though the asserting test passes. Provide
+// it as an Event subclass carrying the clipboardData the handlers read.
+if (typeof globalThis.ClipboardEvent === 'undefined') {
+  class ClipboardEventPolyfill extends Event {
+    clipboardData = { files: [] as File[], getData: () => '', setData: () => {} }
+  }
+  globalThis.ClipboardEvent = ClipboardEventPolyfill as unknown as typeof ClipboardEvent
+}
+
 // jsdom's Range has no getBoundingClientRect(), but Lexical's caret/selection
 // code calls it (getCaretRect → $updateDOMSelection) on every commit. Absent a
 // polyfill that throws TypeError as an uncaught exception and fails the whole
