@@ -15,6 +15,21 @@ if (typeof globalThis.DragEvent === 'undefined') {
   globalThis.DragEvent = DragEventPolyfill as unknown as typeof DragEvent
 }
 
+// jsdom does not implement ClipboardEvent, so it is undefined in the test
+// environment. React-dom's development build reads ClipboardEvent as a value
+// when it builds SyntheticClipboardEvent (createSyntheticEvent(ClipboardEventInterface)
+// inside getSynchronouslyInjectedHandlers), which runs when the composer mounts
+// its first clipboard listener (onPaste). Absent a polyfill that throws
+// ReferenceError, which escapes as an uncaught exception and fails the whole
+// vitest run even though the asserting test passes. Provide it as an Event
+// subclass carrying the clipboardData the composer's paste/copy handlers read.
+if (typeof globalThis.ClipboardEvent === 'undefined') {
+  class ClipboardEventPolyfill extends Event {
+    clipboardData = { files: [] as File[], getData: () => '', setData: () => {} }
+  }
+  globalThis.ClipboardEvent = ClipboardEventPolyfill as unknown as typeof ClipboardEvent
+}
+
 // jsdom's Range has no getBoundingClientRect(), but Lexical's caret/selection
 // code calls it (getCaretRect → $updateDOMSelection) on every commit. Absent a
 // polyfill that throws TypeError as an uncaught exception and fails the whole
