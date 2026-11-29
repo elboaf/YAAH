@@ -50,4 +50,14 @@ describe('summarizeObjective (#893) — display-only prompt summarization', () =
     const body = out.slice(0, -1)
     expect(input.startsWith(body)).toBe(true)
   })
+
+  it('never exceeds the budget for a single long token (no spaces)', () => {
+    // A run of one long token with no space at all: the cut has no last
+    // space, so the head must still be capped at the budget (minus the
+    // ellipsis). Without the cap the body would be the full 90-char token
+    // PLUS the ellipsis = 91 chars, over budget.
+    const out = summarizeObjective('x'.repeat(200))
+    expect(out.endsWith('…')).toBe(true)
+    expect(out.length).toBeLessThanOrEqual(OBJECTIVE_SUMMARY_LIMIT)
+  })
 })

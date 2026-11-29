@@ -35,6 +35,11 @@ export function summarizeObjective(text: string): string {
   // mid-letter; the ellipsis marks that more of the prompt follows.
   const cut = collapsed.slice(0, OBJECTIVE_SUMMARY_LIMIT)
   const lastSpace = cut.lastIndexOf(' ')
-  const head = (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd()
-  return `${head}…`
+  // A space near the limit keeps almost the whole (90-char) cut. No space
+  // (a single long token, e.g. a URL) would otherwise emit the full 90-char
+  // token PLUS the ellipsis — 91 chars, over budget. Cap the head at the
+  // budget then, so the truncated body never exceeds OBJECTIVE_SUMMARY_LIMIT.
+  const head =
+    lastSpace > 0 ? cut.slice(0, lastSpace) : cut.slice(0, OBJECTIVE_SUMMARY_LIMIT - 1)
+  return `${head.trimEnd()}…`
 }
