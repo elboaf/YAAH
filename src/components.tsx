@@ -7501,6 +7501,67 @@ export function PushToTalkCard({
   )
 }
 
+/** Remote hosting card (issue #889): the System section's "let other YAAH
+ *  instances on this network use this machine" control — the enable checkbox,
+ *  passphrase and display-name fields pulled out of the inline modal body into
+ *  its own testable card, the same precedent as Sandbox/Say/Interface/
+ *  Notification/PTT cards. Pure draft: renders from `hostingEnabled`,
+ *  `passphrase` and `displayName`, edits only through the three callbacks
+ *  (never a callback prop). Save/load stays in SettingsView. */
+export function RemoteHostingCard({
+  hostingEnabled,
+  passphrase,
+  displayName,
+  onToggle,
+  onPassphrase,
+  onDisplayName,
+}: {
+  hostingEnabled: boolean
+  passphrase: string
+  displayName: string
+  onToggle: (checked: boolean) => void
+  onPassphrase: (value: string) => void
+  onDisplayName: (value: string) => void
+}) {
+  return (
+    <div className="space-y-1.5">
+      <label className="flex items-center gap-2 text-xs text-zinc-300">
+        <input
+          type="checkbox"
+          className="accent-blue-600"
+          checked={hostingEnabled}
+          onChange={(e) => onToggle(e.target.checked)}
+        />
+        Let other YAAH instances on this network use this machine
+      </label>
+      {hostingEnabled && (
+        <div className="flex gap-1.5">
+          <input
+            className={`${settingsInputCls} min-w-0 flex-1`}
+            type="password"
+            value={passphrase}
+            onChange={(e) => onPassphrase(e.target.value)}
+            placeholder="passphrase (required to accept remote tools)"
+            aria-label="Hosting passphrase"
+          />
+          <input
+            className={`${settingsInputCls} w-32 shrink-0`}
+            value={displayName}
+            onChange={(e) => onDisplayName(e.target.value)}
+            placeholder="display name (optional)"
+            aria-label="Host display name"
+          />
+        </div>
+      )}
+      <p className="text-[10px] leading-relaxed text-zinc-600">
+        Workspace tools (shell, files, git) of a connected client run on this
+        machine's home directory — set a passphrase before accepting the firewall
+        prompt. Other devices appear next to the chatbox automatically.
+      </p>
+    </div>
+  )
+}
+
 export function SettingsView({ onClose }: { onClose: () => void }) {
   // Local working copy of the providers map: blank key field = keep saved key
   const overlayPressed = useRef(false)
@@ -8728,39 +8789,14 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 </SettingsCard>
 
                 <SettingsCard title="Remote hosting" className="col-span-2">
-              <div className="space-y-1.5">
-                <label className="flex items-center gap-2 text-xs text-zinc-300">
-                  <input
-                    type="checkbox"
-                    className="accent-blue-600"
-                    checked={remoteDraft.hosting_enabled}
-                    onChange={(e) => setRemoteDraft({ ...remoteDraft, hosting_enabled: e.target.checked })}
-                  />
-                  Let other YAAH instances on this network use this machine
-                </label>
-                <div className="flex gap-1.5">
-                  <input
-                    className={`${settingsInputCls} min-w-0 flex-1`}
-                    type="password"
-                    value={remoteDraft.passphrase}
-                    onChange={(e) => setRemoteDraft({ ...remoteDraft, passphrase: e.target.value })}
-                    placeholder="passphrase (required to accept remote tools)"
-                    aria-label="Hosting passphrase"
-                  />
-                  <input
-                    className={`${settingsInputCls} w-32 shrink-0`}
-                    value={remoteDraft.display_name}
-                    onChange={(e) => setRemoteDraft({ ...remoteDraft, display_name: e.target.value })}
-                    placeholder="display name (optional)"
-                    aria-label="Host display name"
-                  />
-                </div>
-                <p className="text-[10px] leading-relaxed text-zinc-600">
-                  Workspace tools (shell, files, git) of a connected client run on this machine's
-                  home directory — set a passphrase before accepting the firewall prompt. Other
-                  devices appear next to the chatbox automatically.
-                </p>
-              </div>
+              <RemoteHostingCard
+                hostingEnabled={remoteDraft.hosting_enabled}
+                passphrase={remoteDraft.passphrase}
+                displayName={remoteDraft.display_name}
+                onToggle={(checked) => setRemoteDraft({ ...remoteDraft, hosting_enabled: checked })}
+                onPassphrase={(value) => setRemoteDraft({ ...remoteDraft, passphrase: value })}
+                onDisplayName={(value) => setRemoteDraft({ ...remoteDraft, display_name: value })}
+              />
             </SettingsCard>
 
             <SettingsCard title="Interface" className="col-span-4">
