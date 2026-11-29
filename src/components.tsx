@@ -7415,6 +7415,40 @@ export function InterfaceScaleCard({
   )
 }
 
+/** Notification sounds Settings card (issue #889): the Voice section's
+ *  single "Chime on run/question" checkbox, pulled out of the inline modal
+ *  body into its own testable card — the same precedent as SandboxSettingsCard
+ *  and SaySettingsCard. Pure draft: renders from `enabled`, edits through
+ *  `onChange` (never a callback prop), and the runtime side effect (playing
+ *  the chime + persisting the flag) stays in NotificationSounds.setSoundsEnabled,
+ *  which the modal calls. Hidden on Linux: the Linux build omits the section. */
+export function NotificationSoundsCard({
+  enabled,
+  onChange,
+}: {
+  enabled: boolean
+  onChange: (checked: boolean) => void
+}) {
+  return (
+    <div className="space-y-1.5">
+      <label className="flex items-center gap-2 text-xs text-zinc-300">
+        <input
+          type="checkbox"
+          className="accent-blue-600"
+          checked={enabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        Chime when a run finishes and when a question needs an answer
+      </label>
+      <p className="text-[10px] leading-relaxed text-zinc-600">
+        Run-finished chimes for every chat, background ones included. The
+        question chime only plays while the window is unfocused — when
+        focused, the card itself is the signal.
+      </p>
+    </div>
+  )
+}
+
 export function SettingsView({ onClose }: { onClose: () => void }) {
   // Local working copy of the providers map: blank key field = keep saved key
   const overlayPressed = useRef(false)
@@ -8352,23 +8386,13 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             </SettingsCard>
 
             <SettingsCard title="Notification sounds" className="col-span-2">
-              <label className="flex items-center gap-2 text-xs text-zinc-300">
-                <input
-                  type="checkbox"
-                  className="accent-blue-600"
-                  checked={ttsDraft.sounds_enabled}
-                  onChange={(e) => {
-                    setSoundsEnabled(e.target.checked)
-                    setTtsDraft({ ...ttsDraft, sounds_enabled: e.target.checked })
-                  }}
-                />
-                Chime when a run finishes and when a question needs an answer
-              </label>
-              <p className="mt-1.5 text-[10px] leading-relaxed text-zinc-600">
-                Run-finished chimes for every chat, background ones included. The
-                question chime only plays while the window is unfocused — when
-                focused, the card itself is the signal.
-              </p>
+              <NotificationSoundsCard
+                enabled={ttsDraft.sounds_enabled}
+                onChange={(checked) => {
+                  setSoundsEnabled(checked)
+                  setTtsDraft({ ...ttsDraft, sounds_enabled: checked })
+                }}
+              />
             </SettingsCard>
               </div>
             )}
