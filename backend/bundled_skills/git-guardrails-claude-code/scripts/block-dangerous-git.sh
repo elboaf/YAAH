@@ -62,6 +62,11 @@ def _git_sub(tokens):
     """
     tokens = [t.strip("($!") for t in tokens]
     tokens = [t for t in tokens if t]
+    # Leading environment assignments (e.g. `GIT_TERMINAL_PROMPT=0 git push`)
+    # are stripped so the guard reads the inner git subcommand instead of
+    # treating the assignment as the executable and letting the push slip past.
+    while tokens and "=" in tokens[0] and not tokens[0].startswith("-"):
+        tokens = tokens[1:]
     if not tokens or tokens[0] != "git":
         return None
     i, n = 1, len(tokens)
