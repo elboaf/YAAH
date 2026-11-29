@@ -229,6 +229,25 @@ export const selectWorkspaceBranch = (workspace: string, branch: string) =>
 export const listConversations = () =>
   api<ConversationRow[]>('/api/conversations')
 
+/** #893 (part 2): a short model-produced line for the goal overlay.
+ *  Display-only — the backend never lets this touch the verbatim goal.
+ *  When `conversationId` is given, the backend rides that row's pinned
+ *  model (the model the turn runs on); `providerModel` is an explicit
+ *  override that wins. No conversation = the config's active model. */
+export const summarizeObjectiveText = (
+  text: string,
+  providerModel = '',
+  conversationId: number | null = null,
+) =>
+  api<{ summary: string; fallback: boolean }>('/api/summarize/objective', {
+    method: 'POST',
+    body: JSON.stringify({
+      text,
+      provider_model: providerModel,
+      conversation_id: conversationId,
+    }),
+  })
+
 /** One conversation row (404s throw; includes model/effort since #51/#76). */
 export const getConversation = (id: number) =>
   api<ConversationRow>(`/api/conversations/${id}`)

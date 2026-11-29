@@ -1012,6 +1012,38 @@ async def api_search(query: str = "", max_results: int = 10):
         raise HTTPException(status_code=400, detail="query must not be empty")
     return await search_all_workspaces(q, max_results)
 
+class SummarizeObjectiveBody(BaseModel):
+    """#893 (part 2): the goal text to summarize.
+
+    conversation_id: when the goal belongs to a conversation, that row's
+    pinned model names the brain the summary comes from (the same model
+    the turn runs on). provider_model: an explicit override for callers
+    that already know the model; wins over row resolution."""
+
+    text: str = ""
+    conversation_id: int | None = None
+    provider_model: str = ""
+
+
+@app.post("/api/summarize/objective")
+async def api_summarize_objective(body: SummarizeObjectiveBody):
+    """#893 (part 2): a short model-produced line for the goal overlay.
+
+    Display-only — the result never touches the conversation row,
+    session_goal, or message history. Never raises: every failure
+    (no provider, unknown model hint, provider error, timeout, empty
+    reply) returns the deterministic cap fallback with ``fallback:
+    true``. The caller fires it and-forgets; the overlay shows the cap
+    until this lands.
+    """
+    from backend.agent import objective_summary
+
+    return await objective_summary.summarize_objective(
+        body.text,
+        provider_model=body.provider_model or "",
+        conversation_id=body.conversation_id,
+    )
+
 
 @app.post("/api/conversations/{conversation_id}/messages")
 async def api_add_message(conversation_id: int, body: NewMessage):

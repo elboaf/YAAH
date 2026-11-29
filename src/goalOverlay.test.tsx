@@ -50,6 +50,55 @@ describe('goal checklist overlay (#855)', () => {
     expect(overlay.textContent).toContain('Please refactor the entire settings page')
   })
 
+  it('prefers the model-produced summary line over the cap when present (#893 part 2)', () => {
+    const longObjective =
+      'Please refactor the entire settings page so that providers, sub-agent ' +
+      'routing, sandbox, memory, remote hosting, interface, step budget, and ' +
+      'scheduled agents are grouped into logical tabs with a clear hierarchy, ' +
+      'and move the global max steps field out of the buried Advanced tab'
+    render(
+      <GoalOverlay
+        objective={longObjective}
+        summary="Group settings into logical tabs and unbury max steps"
+        iteration={1}
+        todos={[{ content: 'group the tabs', status: 'pending', priority: 'high' }]}
+        onClose={() => {}}
+      />
+    )
+    const overlay = screen.getByLabelText('Goal checklist')
+    // The model line renders...
+    expect(overlay.textContent).toContain(
+      'Group settings into logical tabs and unbury max steps',
+    )
+    // ...and the verbatim prompt (and its cap) do not.
+    expect(overlay.textContent).not.toContain(longObjective)
+    expect(overlay.textContent).not.toContain(
+      'Please refactor the entire settings page',
+    )
+  })
+
+  it('a model summary longer than the cap is itself capped (#893 part 2)', () => {
+    render(
+      <GoalOverlay
+        objective="a goal"
+        summary={
+          'word '.repeat(30).trim() +
+          ' and a long tail that must be capped because the model ignored the one-line instruction entirely'
+        }
+        iteration={1}
+        todos={[{ content: 'x', status: 'pending', priority: 'low' }]}
+        onClose={() => {}}
+      />
+    )
+    const overlay = screen.getByLabelText('Goal checklist')
+    // The uncapped model text must NOT appear whole...
+    expect(overlay.textContent).not.toContain(
+      'and a long tail that must be capped because the model ignored the one-line instruction entirely',
+    )
+    // ...only the capped line does.
+    expect(overlay.textContent).toContain('\u2026')
+  })
+
   it('leaves a short objective verbatim (#893)', () => {
     render(
       <GoalOverlay
