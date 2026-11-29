@@ -54,7 +54,8 @@ describe('Settings page opens from the settings-opened event (#896)', () => {
     // but does not mock the backend, so a poll that resolves 200 (CI has a
     // reachable backend; jsdom locally 404s) would reload and unmount the test
     // tree mid-test, dropping the Settings heading mid-assertion. Stub reload
-    // so the poll cannot tear down the rendered tree.
+    // so the poll cannot tear down the rendered tree (#912 same flaky root
+    // cause, different branch).
     vi.stubGlobal('location', {
       ...location,
       reload: vi.fn(),
