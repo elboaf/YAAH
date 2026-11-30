@@ -8058,15 +8058,23 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
           away — same as the modal's footer. */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* The scroll container is capped on height so it always clips and
-            shows a scrollbar when the list is taller than the panel. Before
-            #889 the settings was a modal capped at 85% of the viewport, which
-            forced a scrollbar whenever content was long. The inline view
-            fills the whole window (h-full), so with no height cap the
-            container grew to fit its content and never clipped — the
-            scrollbar vanished. A percentage cap (the app root is zoomed, so
-            viewport units double-zoom) restores the cap without fighting the
-            full-height layout. */}
-        <div className="min-h-0 flex-1 overflow-y-auto max-h-[85%]">
+            shows a scrollbar when the list is taller than the panel.
+
+            The standard pattern for a scrollable region with a pinned footer
+            is: the scroll child is `flex-1` (fill the definite space left
+            after the footer) with `overflow-y-auto` and `min-h-0`. That gives
+            it a definite height from the definite parent and lets it clip +
+            scroll when content overflows.
+
+            The old code put BOTH `flex-1` and `max-h-[85%]` on this div, which
+            is contradictory: `flex-1` grows the item to fill while the cap
+            tries to shrink it. Worse, the footer below carried no definite
+            height, so the flex column had no fixed total for the percentage to
+            resolve against — the cap never bit, the container grew to fit its
+            content, and the list flowed unclipped with no scrollbar. That is
+            the "cuts off items, can't scroll" bug. Drop the max-h cap and let
+            flex-1 size the container against the definite parent. */}
+        <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-3xl px-8 py-6">
             {/* Flat list: every section stacked in one scroll, no section
                 switching. Each group carries a match string so the filter
@@ -8730,8 +8738,12 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
-        {/* Pinned footer: errors and the save state never scroll away */}
-        <div className="flex shrink-0 items-center justify-between gap-3   px-4 py-3">
+        {/* Pinned footer: errors and the save state never scroll away.
+            A definite height is required: the flex column must have a fixed
+            total so the scroll container (flex-1) is sized against it and
+            clips when content overflows. A fixed footer height is what makes
+            the column have a definite total in the first place. */}
+        <div className="flex h-14 shrink-0 items-center justify-between gap-3   px-4 py-3">
           <div className="min-w-0 flex-1">
             {err && <p className="text-xs leading-relaxed text-red-400">{err}</p>}
           </div>
