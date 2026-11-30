@@ -8057,7 +8057,16 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
           The footer (Save/Cancel) is pinned to the bottom so it never scrolls
           away — same as the modal's footer. */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        {/* The scroll container is capped on height so it always clips and
+            shows a scrollbar when the list is taller than the panel. Before
+            #889 the settings was a modal capped at 85% of the viewport, which
+            forced a scrollbar whenever content was long. The inline view
+            fills the whole window (h-full), so with no height cap the
+            container grew to fit its content and never clipped — the
+            scrollbar vanished. A percentage cap (the app root is zoomed, so
+            viewport units double-zoom) restores the cap without fighting the
+            full-height layout. */}
+        <div className="min-h-0 flex-1 overflow-y-auto max-h-[85%]">
           <div className="mx-auto max-w-3xl px-8 py-6">
             {/* Flat list: every section stacked in one scroll, no section
                 switching. Each group carries a match string so the filter
