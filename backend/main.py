@@ -288,6 +288,8 @@ from backend.db.database import (
     queue_remote_commit,
     acknowledge_remote_commit,
     RemoteProtocolError,
+    open_db,
+    _revision_token,
 )
 
 
@@ -3310,15 +3312,23 @@ async def api_remote_info():
 
 @app.get("/api/remote/conversations")
 async def api_remote_conversations():
-    """Read host-owned conversation metadata for an authenticated client."""
-    rows = await list_conversations()
+    """Read host-owned conversation metadata for an authenticated client.
+
+    The thin client renders a grouped list (title, workspace, last-updated)
+    and opens a conversation detail screen on tap, which fetches the full
+    message history through the per-conversation messages/snapshot endpoints.
+    So this list must stay tiny: it returns only the lightweight metadata
+    columns, not each row's full message history or system-prompt blobs.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id, title, workspace, created_at, updated_at, chat_type, "
+            "model, effort, remote_revision_counter FROM conversations "
+            "ORDER BY updated_at DESC"
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
     for row in rows:
-        snapshot = await get_remote_conversation_snapshot(row["id"])
-        row["revision"] = snapshot["revision"]
-        row.pop("remote_revision_counter", None)
-        row.pop("system_prompt_override", None)
-        row.pop("context_tokens", None)
-        row.pop("context_model", None)
+        row["revision"] = _revision_token(row.pop("remote_revision_counter"))
     return rows
 
 
