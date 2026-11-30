@@ -2,6 +2,7 @@ package com.yaah.client.ui.screens
 
 import android.util.Log
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -401,8 +402,51 @@ fun FormattedMessageBubble(msg: com.yaah.client.model.MessageItem, isUser: Boole
             Spacer(modifier = Modifier.height(4.dp))
             ContentBubble(msg.content, bg, text, isUser)
         }
+    } else if (msg.role == "tool") {
+        // A tool-result message carries its raw output as `content`. Fold it
+        // into a single compact row instead of rendering the raw JSON/blob as
+        // a full bubble: a labeled header with a one-line preview, expandable
+        // to the full result on tap.
+        ToolResultRow(msg.content)
     } else {
         ContentBubble(msg.content, bg, text, isUser)
+    }
+}
+
+/** A tool-result message: a compact labeled row with a collapsed preview that
+ * expands to the full result on tap, instead of dumping the raw payload. */
+@Composable
+private fun ToolResultRow(content: String) {
+    var expanded by remember { mutableStateOf(false) }
+    val toolName = remember(content) {
+        val raw = content.trim()
+        val first = raw.takeWhile { it.isLetterOrDigit() || it == '_' || it == ':' || it == '.' || it == '-' }
+        if (first.startsWith("{") || first.startsWith("[")) "tool result" else first.take(24)
+    }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clickable { expanded = !expanded },
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (expanded) "▾ $toolName" else "▸ $toolName",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (content.length <= 60) content.trim() else content.trim().take(60) + "…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (expanded) Int.MAX_VALUE else 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 
