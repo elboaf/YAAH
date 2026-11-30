@@ -8028,8 +8028,10 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
   // tabs, no left rail. A title row with a filter field sits above the flat
   // list of groups; the footer (Save/Cancel) stays pinned to the bottom.
   // Every option keeps its existing SettingsCard; only the frame changes.
+  // flex-col: the title row sits on top and the content fills the page below
+  // it (centered by the mx-auto below), not side by side with empty space.
   return (
-    <div className="flex h-full w-full bg-[#1e1e1e] text-[#d4d4d4]">
+    <div className="flex flex-col h-full w-full bg-[#1e1e1e] text-[#d4d4d4]">
       {/* Title row: filter field + keyboard hints. '/' focuses the field;
           Esc clears the filter. The hint is cosmetic — the real binding is
           the useEffect below. */}
