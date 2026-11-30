@@ -476,7 +476,15 @@ HELP_DOCS: dict = {
         "Returns JSON with content, truncated and total_lines. When "
         "truncated is true, page with start_line/end_line rather than "
         "assuming the file is short. Binary files come back "
-        "replacement-char mangled - use view_image for images."
+        "replacement-char mangled - use view_image for images. Use "
+        "show_image to put an image OUT to the user so it renders inline."
+    ),
+    "show_image": (
+        "Shows an image inline in the chat for the user. Same sources as "
+        "view_image (http(s) URL, file:/// URL, LOCAL path, or image-store "
+        "handle). Returns display:inline so the artwork appears in the "
+        "message. view_image is for the model to SEE; show_image is for the "
+        "user to SEE."
     ),
     "write_file": (
         "Overwrites the entire file - read it first if you need to "
@@ -771,6 +779,34 @@ TOOLS_SCHEMA += [
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "show_image",
+            "description": (
+                "Show an image inline in the chat so the user sees it "
+                "without opening anything. Same sources as view_image: an "
+                "http(s) URL (downloaded), a file:/// URL, a LOCAL image "
+                "path (host absolute, or a path relative to the workspace "
+                "root), or an image-store handle like "
+                "generate_image/<hash>.png. Returns display:\"inline\" so the "
+                "artwork appears in the message the moment it lands. This is "
+                "view_image in the opposite direction: view_image puts an "
+                "image INTO the model's context; show_image puts one OUT to "
+                "the user. Use it whenever you produce or find an image the "
+                "user should see - renders, screenshots, diagrams, charts."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "url": {"type": "string"},
+                },
+                "required": [],
+                "anyOf": [{"required": ["path"]}, {"required": ["url"]}],
             },
         },
     },
@@ -1635,7 +1671,7 @@ async def search_files(
 # ---------------------------------------------------------------- dispatch
 
 from backend.agent.loras import apply_to_body, load_scan
-from backend.agent.webtools import view_image, web_fetch, web_search
+from backend.agent.webtools import show_image, view_image, web_fetch, web_search
 
 
 async def _install_git_executor(workspace: str) -> dict:
@@ -3609,6 +3645,7 @@ EXECUTORS = {
     "web_search": web_search,
     "web_fetch": web_fetch,
     "view_image": view_image,
+    "show_image": show_image,
     "read_file": read_file,
     "write_file": write_file,
     "edit_file": edit_file,
@@ -3672,7 +3709,7 @@ SCHEMAS = {s["function"]["name"]: s for s in TOOLS_SCHEMA}
 
 _READ_TOOLS = {
     "read_file", "search_files",
-    "web_search", "web_fetch", "view_image", "load_skill",
+    "web_search", "web_fetch", "view_image", "show_image", "load_skill",
     # pure observation: availability, enabled, session state
     "sandbox_status",
     # pure observation: the backend's own registry of detached processes

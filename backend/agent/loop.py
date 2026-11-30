@@ -992,7 +992,7 @@ def _default_system_prompt(workspace: str = "") -> str:
     # below previously existed only as schemas (search_conversation_history
     # was never mentioned anywhere); annotations keep the useful pointers.
     core_tools += [
-        "web_search", "web_fetch", "view_image", "read_file", "write_file",
+        "web_search", "web_fetch", "view_image", "show_image", "read_file", "write_file",
         "create_file", "edit_file", "delete_file", "move_file",
         "search_files",
         "get_help (full docs for any tool; call with no argument to list them)",

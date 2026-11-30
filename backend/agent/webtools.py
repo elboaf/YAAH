@@ -372,3 +372,92 @@ async def view_image(url, workspace=None):
         "url": s,
         "note": f"Image {src_note} and attached below for viewing.",
     }
+
+
+async def show_image(path=None, url=None, workspace=None):
+    """Show an image inline in the chat so the user sees it without
+    opening anything. Sources are the same as view_image - an http(s) URL
+    (downloaded), a file:/// URL, a LOCAL image path (host absolute, or a
+    path resolved against the workspace root), or an image-store handle
+    like generate_image/<hash>.png. The result carries display:"inline",
+    so the frontend renders the artwork in the message flow the moment it
+    lands. This is view_image in the opposite direction: view_image puts an
+    image INTO the agent's context for it to reason about; show_image puts
+    one OUT to the user. 5 MB cap, same as view_image."""
+    import re
+    import urllib.parse
+    import urllib.request
+    from pathlib import Path
+
+    from backend.agent.imagedata import save_bytes
+
+    s = (str(url) if url is not None else None) or (
+        str(path) if path is not None else "")
+    s = s.strip()
+    raw = b""
+    ctype = ""
+
+    def _download():
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            rtype = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+            return rtype, resp.read(6_000_001)
+
+    def _read_local(p: Path) -> bytes:
+        return p.read_bytes()[:6_000_001]
+
+    if re.match(r"^https?://", s):
+        req = urllib.request.Request(s, headers={
+            "User-Agent": _WEB_UA,
+            "Accept": "image/*,*/*;q=0.8",
+        })
+        ctype, raw = await asyncio.to_thread(_download)
+    else:
+        if s.startswith("file:///") or s.startswith("file:"):
+            p = Path(urllib.request.url2pathname(
+                urllib.parse.urlparse(s).path))
+        else:
+            p = Path(s).expanduser()
+            if not p.is_absolute():
+                try:
+                    from backend.agent.tools import workspace_root
+
+                    cand = Path(workspace_root(workspace)) / p
+                    if cand.is_file():
+                        p = cand
+                except Exception:  # noqa: BLE001 - resolution is best-effort
+                    pass
+            if not p.is_file():
+                try:
+                    from backend.agent import imagedata
+
+                    cand = Path(imagedata.IMAGES_ROOT) / s
+                    if cand.is_file():
+                        p = cand
+                except Exception:  # noqa: BLE001 - store fallback is best-effort
+                    pass
+            if not p.is_file():
+                return {"error": f"local image file not found: {s}", "url": s}
+        raw = await asyncio.to_thread(_read_local, p)
+
+    if len(raw) > 5_000_000:
+        return {"error": "image larger than 5 MB", "url": s}
+    if not ctype.startswith("image/"):
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            ctype = "image/png"
+        elif raw[:3] == b"\xff\xd8\xff":
+            ctype = "image/jpeg"
+        elif raw[:6] in (b"GIF87a", b"GIF89a"):
+            ctype = "image/gif"
+        else:
+            return {"error": f"not an image (content-type {ctype or 'unknown'!r})",
+                    "url": s}
+    ctype = ctype.split("/")[1].lower()
+    rel = save_bytes(raw, "jpg" if ctype == "jpeg" else ctype, subdir="agent")
+    src_note = ("loaded from the local file" if not re.match(r"^https?://", s)
+                else "downloaded from the URL above")
+    return {
+        "image": rel,
+        "display": "inline",
+        "url": s,
+        "note": f"Image {src_note}; shown below.",
+    }
