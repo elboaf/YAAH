@@ -6823,6 +6823,37 @@ function SettingsCard({
   )
 }
 
+/** A flat-settings group: a mono uppercase label above the cards it leads.
+ *  Used by the SettingsView command-palette layout, where every section is
+ *  stacked in one scroll (no rail, no section-switching). `match` carries
+ *  the searchable text for the filter bar (group label + card titles); the
+ *  group hides entirely when the filter matches neither. */
+function SettingsGroup({
+  title,
+  match,
+  filter,
+  children,
+}: {
+  title: string
+  match: string
+  filter: string
+  children: React.ReactNode
+}) {
+  const visible =
+    !filter ||
+    title.toLowerCase().includes(filter.toLowerCase()) ||
+    match.toLowerCase().includes(filter.toLowerCase())
+  if (!visible) return null
+  return (
+    <div className="mb-6 last:mb-0">
+      <div className="mb-2.5 font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-zinc-600">
+        {title}
+      </div>
+      {children}
+    </div>
+  )
+}
+
 /** Pull the backend's actionable message out of a failed install call.
  *  The api() layer throws `"<status>: <raw body>"`; the install route's
  *  expected failures carry {detail: {code, message}} (hash mismatch,
@@ -7472,18 +7503,27 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
   // #383: model discovery for the sub-agent scope — the same grouped list
   // the primary selectors render from.
   const { byProvider: subagentByProvider } = useModelList()
-  const [activeSection, setActiveSection] = useState<string>('connections')
-  // The five groups the left nav rail lists. Each carries the accent color
-  // its section's controls already own, and the DOM id its content scrolls
-  // into view. 'Read aloud' is its own group (not buried in Talk) so it is
-  // findable without digging — issue #889.
-  const navGroups = [
-    { id: 'connections', label: 'Connections', color: '#2563eb' },
-    { id: 'voice', label: 'Voice', color: '#38bdf8' },
-    { id: 'read-aloud', label: 'Read aloud', color: '#a78bfa' },
-    { id: 'agents', label: 'Agents', color: '#34d399' },
-    { id: 'system', label: 'System', color: '#8a8a8a' },
-  ] as const
+  // Command-palette filter: narrows the flat list below by section label.
+  // Empty shows everything. Bound to the filter field via filterRef.
+  const [filter, setFilter] = useState('')
+  const filterRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      // Only while the Settings modal is mounted (it unmounts on Close).
+      const active = document.activeElement
+      if (!active) return
+      const tag = (active as HTMLElement).tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (e.key === '/') {
+        e.preventDefault()
+        filterRef.current?.focus()
+      } else if (e.key === 'Escape') {
+        if (filter) { e.preventDefault(); setFilter('') }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [filter])
   // Per-model agent settings (#111, rebuilt after the draft-overlay
   // regression): ONE authoritative map — model id -> { steps? } —
   // loaded from config and shipped as-is on Save. Absence IS deletion:
@@ -7984,55 +8024,45 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
     }
   }
 
-  // Full-width page (issue #889): no floating overlay, no tabs. A left nav
-  // rail lists the five groups; the active one scrolls in the column beside
-  // it. This is the same left-rail language the app already uses, scaled up
-  // to a page so it can grow past four categories without cramping.
+  // Command-palette layout (issue #889 follow-up): no floating overlay, no
+  // tabs, no left rail. A title row with a filter field sits above the flat
+  // list of groups; the footer (Save/Cancel) stays pinned to the bottom.
+  // Every option keeps its existing SettingsCard; only the frame changes.
   return (
     <div className="flex h-full w-full bg-[#1e1e1e] text-[#d4d4d4]">
-      {/* Left nav rail: the five groups. Active item is the single blue
-          voice in the room — Action Blue on human action. Clicking a group
-          scrolls its content into view. */}
-      <nav
-        className="shrink-0 border-r border-zinc-800 bg-zinc-900/60 p-3"
-        aria-label="Settings sections"
-      >
-        <div className="flex flex-col gap-0.5">
-          {navGroups.map((g) => (
-            <button
-              key={g.id}
-              type="button"
-              onClick={() => {
-                setActiveSection(g.id)
-                document.getElementById(`settings-section-${g.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-              }}
-              aria-current={activeSection === g.id}
-              className={`flex items-center gap-3 rounded px-3 py-2 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500 ${
-                activeSection === g.id
-                  ? 'bg-blue-600/15 text-zinc-100'
-                  : 'text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300'
-              }`}
-            >
-              <span
-                className="h-2 w-2 shrink-0 rounded-sm"
-                style={{ backgroundColor: g.color }}
-                aria-hidden="true"
-              />
-              <span className="font-mono text-[11px] uppercase tracking-[0.08em]">{g.label}</span>
-            </button>
-          ))}
+      {/* Title row: filter field + keyboard hints. '/' focuses the field;
+          Esc clears the filter. The hint is cosmetic — the real binding is
+          the useEffect below. */}
+      <div className="shrink-0 border-b border-zinc-800 bg-zinc-900/60 px-4 py-3">
+        <div className="flex items-center gap-3">
+          <h1 className="text-sm font-semibold text-zinc-100">Settings</h1>
+          <div className="relative flex-1">
+            <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[11px] text-zinc-600">▸</span>
+            <input
+              ref={filterRef}
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="filter settings…"
+              aria-label="Filter settings"
+              className="w-full rounded border border-zinc-800 bg-[#252525] py-1.5 pl-8 pr-2 font-mono text-[11px] text-zinc-200 outline-none focus:border-blue-600"
+            />
+          </div>
+          <span className="shrink-0 font-mono text-[10px] text-zinc-600">↑↓ navigate · ⏎ edit</span>
         </div>
-      </nav>
+      </div>
 
-      {/* Content column: the five groups stacked, each scrolling into view
-          when its nav item is chosen. The footer (Save/Cancel) is pinned to
-          the bottom so it never scrolls away — same as the modal's footer. */}
+      {/* Content column: the flat list of groups, each scrolling into view.
+          The footer (Save/Cancel) is pinned to the bottom so it never scrolls
+          away — same as the modal's footer. */}
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-3xl px-8 py-6">
+            {/* Flat list: every section stacked in one scroll, no section
+                switching. Each group carries a match string so the filter
+                bar can hide whole groups at once. */}
+            <SettingsGroup title="Connections" match="connections providers sub-agent routing custom" filter={filter}>
             {/* providers: collapsed rows; fields behind one open row */}
-            {activeSection === 'connections' && (
-              <div id="settings-section-connections" className="space-y-6">
+            <div id="settings-section-connections" className="space-y-6">
               <ImageGenSettingsCard imageGen={imageGen} onChange={setImageGen} />
               <SettingsCard title="Providers" className="col-span-4">
               {providerOrder.length === 0 && (
@@ -8178,8 +8208,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </p>
             </SettingsCard>
               </div>
-            )}
-            {activeSection === 'voice' && (
+            </SettingsGroup>
+
+            <SettingsGroup title="Voice" match="voice dictation whisper transcription push-to-talk hotkey cloud notification sounds" filter={filter}>
               <div id="settings-section-voice" className="space-y-6">
                 <SettingsCard title="Voice dictation" className="w-full">
               <div className="mb-2.5 flex gap-1.5" role="radiogroup" aria-label="Transcription engine">
@@ -8301,8 +8332,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </p>
             </SettingsCard>
               </div>
-            )}
-            {activeSection === 'read-aloud' && (
+            </SettingsGroup>
+
+            <SettingsGroup title="Read aloud" match="read aloud narration kokoro voice model speech preview speed test" filter={filter}>
               <div id="settings-section-read-aloud" className="space-y-6">
             <SaySettingsCard
               sayEmissions={ttsDraft.say_emissions}
@@ -8591,9 +8623,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               )}
             </SettingsCard>
               </div>
-            )}
+            </SettingsGroup>
 
-            {activeSection === 'system' && (
+            <SettingsGroup title="System" match="system sandbox memory remote hosting interface step budget" filter={filter}>
               <div id="settings-section-system" className="space-y-6">
                 {!isWindowsPlatform() ? null : (
                   <SettingsCard title="Windows Sandbox" className="w-full">
@@ -8670,9 +8702,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               onChange={setMaxStepsDraft}
             />
               </div>
-            )}
+            </SettingsGroup>
 
-            {activeSection === 'agents' && (
+            <SettingsGroup title="Agents" match="agents scheduled mcp tool servers browser control" filter={filter}>
               <div id="settings-section-agents" className="space-y-6">
             <SettingsCard title="Scheduled agents" className="w-full">
               <AgentsSettingsSection />
@@ -8683,7 +8715,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             {/* Windows-only (#635): the Linux build omits the section. */}
             <BrowserControlSettingsCard />
               </div>
-            )}
+            </SettingsGroup>
           </div>
         </div>
 
