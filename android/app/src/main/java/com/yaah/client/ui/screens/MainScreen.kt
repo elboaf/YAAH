@@ -62,8 +62,15 @@ fun MainScreen() {
                 // against the desktop that created it. Storing the passed
                 // host (not selectedHost) keeps the binding if the user
                 // switches hosts while the create request is in flight.
-                selectedConversation = conv
-                selectedConversationHost = host
+                // HostEntry is a data class, so equality is the connection
+                // (name, baseUrl, passphrase). A create that finishes after
+                // the user moved to another host must not replace the chat
+                // they opened there: write the selection only when the host
+                // that made the create is still the active one.
+                if (host == selectedHost) {
+                    selectedConversation = conv
+                    selectedConversationHost = host
+                }
             }
         )
     }

@@ -357,10 +357,22 @@ fun ConversationDetailScreen(
                                                     scope.launch {
                                                         // Each event reaches the screen as the desktop writes it.
                                                         streamedKind = ev.kind
-                                                        if (ev.type == "text" && !ev.text.isNullOrBlank()) {
-                                                            liveRows = liveRows + TranscriptRow.Live(
-                                                                ++liveId, "text", ev.text
-                                                            )
+                                                        if (ev.type == "text" && !ev.text.isNullOrEmpty()) {
+                                                            // The desktop streams text as incremental deltas.
+                                                            // Append each to the current text row (same id,
+                                                            // so its key stays stable); start a new row only
+                                                            // after a different kind, such as a tool row.
+                                                            // A whitespace-only delta is real content here:
+                                                            // dropping a " " would eat the word boundary.
+                                                            val last = liveRows.lastOrNull()
+                                                            liveRows = if (last != null && last.kind == "text") {
+                                                                liveRows.dropLast(1) +
+                                                                    last.copy(text = last.text + ev.text)
+                                                            } else {
+                                                                liveRows + TranscriptRow.Live(
+                                                                    ++liveId, "text", ev.text
+                                                                )
+                                                            }
                                                         } else if (ev.type == "tool_start") {
                                                             liveRows = liveRows + TranscriptRow.Live(
                                                                 ++liveId, "tool", "Running a tool..."
