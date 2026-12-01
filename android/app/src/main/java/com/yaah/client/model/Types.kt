@@ -1,11 +1,14 @@
 package com.yaah.client.model
 
 data class HostInfo(
-    val instance_id: String,
-    val host_id: String,
-    val os: String,
-    val protocol_version: Int,
-    val auth_required: Boolean,
+    val instance_id: String? = null,
+    val host_id: String? = null,
+    val os: String? = null,
+    // The live backend sends `protocol` (an int) but not `protocol_version`.
+    @com.google.gson.annotations.SerializedName("protocol")
+    val protocol_version: Int = 0,
+    // Not sent by the backend today; nullable so an absent key cannot crash.
+    val auth_required: Boolean? = null,
     val display_name: String? = null
 )
 
@@ -94,45 +97,66 @@ data class FunctionCallItem(
 )
 
 data class MessageItem(
-    val message_id: Int,
-    val role: String,
-    val content: String,
-    val created_at: String,
+    // The backend's message row key is `id` (messages.id, e.g. 292230). It
+    // never sends a `message_id` key, so a plain field of that name was always
+    // 0, and every row got the same LazyColumn key ("m_0") -> crash. Map the
+    // real key here so each message has a stable, unique identity.
+    @com.google.gson.annotations.SerializedName("id")
+    val message_id: Long,
+    // Nullable on purpose: Gson fills data classes WITHOUT the Kotlin
+    // constructor, so a missing or null JSON key leaves a "non-null" field
+    // really null at runtime, and the first use throws. Read these through
+    // the safe accessors.
+    val role: String? = null,
+    val content: String? = null,
+    val created_at: String? = null,
     val tool_calls: List<ToolCallItem>? = null
+) {
+    val safeRole: String get() = role ?: ""
+    val safeContent: String get() = content ?: ""
+}
+
+/** One row of the desktop's workspace registry (GET api/workspaces/local).
+ *  `path` is null for the Default pseudo-workspace (no folder). */
+data class WorkspaceRow(
+    val id: Long? = null,
+    val path: String? = null,
+    val name: String? = null
 )
 
-data class LeaseRequest(
-    val revision: String,
-    val holder_id: String
+// ---- Thin-client host surface (#842) ---------------------------------------
+
+/** Body of POST api/remote/host/conversations. A null workspace is the
+ *  desktop's Default pseudo-workspace (no folder). */
+data class NewConversationRequest(
+    val title: String = "New chat",
+    val workspace: String? = null,
+    val model: String = "",
+    val effort: String = ""
 )
 
-data class LeaseResponse(
-    val lease_token: String,
-    val revision: String
+/** {"id": 12} from the create route. */
+data class CreatedConversation(val id: Int)
+
+/** Body of POST api/remote/host/conversations/{id}/turns. An empty
+ *  model_override uses the chat's own pinned model on the desktop. */
+data class HostTurnRequest(
+    val message: String,
+    val model_override: String = ""
 )
 
-/** Running-turn state for a device: which conversations are mid-turn and which
- * are parked on a pending ask_user answer. */
-data class RunningAgents(
-    val status: String = "unknown",
-    val running: List<String> = emptyList(),
-    val pending: List<String> = emptyList()
-)
+/** {"running": [12, 40]} from GET api/remote/host/running. */
+data class HostRunning(val running: List<Int> = emptyList())
 
-/** {"ok": Boolean, "cancelled": Boolean} returned by the cancel endpoint. */
-data class CancelResponse(
-    val ok: Boolean = false,
-    val cancelled: Boolean = false
-)
-
-data class TurnRequest(
-    val workspace: String = "",
-    val model_override: String? = null,
-    val effort_override: String? = null,
-    val message: String
-)
-
-data class TurnResponse(
-    val turn_id: String,
-    val status: String
-)
+/** One parsed NDJSON line of a host turn stream. The desktop emits the same
+ *  events to its own window; the phone reads only the fields it shows. */
+data class TurnEvent(
+    val type: String,
+    val text: String? = null,
+    val message: String? = null,
+    val kind: String? = null
+) {
+    /** The error text when this event is a failure the user must see. */
+    val errorText: String? get() = if (type == "error") (message ?: text ?: "The run failed.") else null
+    val isDone: Boolean get() = type == "done"
+}

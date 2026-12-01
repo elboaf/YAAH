@@ -27,14 +27,29 @@ fun MainScreen() {
     var showHostPicker by remember { mutableStateOf(true) }
     var selectedHost by remember { mutableStateOf<HostEntry?>(null) }
     var selectedConversation by remember { mutableStateOf<ConversationItem?>(null) }
+    // The host a pending conversation was created under. A created chat must
+    // open only against that host, so a create that finishes after the user
+    // switched hosts does not open that chat on the wrong desktop.
+    var selectedConversationHost by remember { mutableStateOf<HostEntry?>(null) }
+    // Auto-connect with the saved host ONLY on the first screen of the app.
+    // Without this flag the picker's auto-connect fired again each time the
+    // user opened it with the back arrow, and it jumped straight back to the
+    // list, so the host and passphrase could never be changed.
+    var autoConnected by remember { mutableStateOf(false) }
 
     if (showHostPicker) {
         HostPickerScreen(
             context,
             scope = scope,
+            autoConnect = !autoConnected,
             onHostSelected = { host ->
                 selectedHost = host
+                autoConnected = true
                 showHostPicker = false
+                // A new host was chosen: drop any pending creation bound to the
+                // old host so it cannot open that chat on the wrong desktop.
+                selectedConversation = null
+                selectedConversationHost = null
             }
         )
     } else {
@@ -42,18 +57,43 @@ fun MainScreen() {
             scope = scope,
             host = selectedHost!!,
             onBack = { showHostPicker = true },
-            onConversationSelected = { conv -> selectedConversation = conv }
+            onConversationSelected = { conv, host ->
+                // The list passes its own host so a created chat opens only
+                // against the desktop that created it. Storing the passed
+                // host (not selectedHost) keeps the binding if the user
+                // switches hosts while the create request is in flight.
+                // HostEntry is a data class, so equality is the connection
+                // (name, baseUrl, passphrase). A create that finishes after
+                // the user moved to another host must not replace the chat
+                // they opened there: write the selection only when the host
+                // that made the create is still the active one.
+                if (host == selectedHost) {
+                    selectedConversation = conv
+                    selectedConversationHost = host
+                }
+            }
         )
     }
 
-    if (selectedConversation != null && selectedHost != null) {
-        ConversationDetailScreen(
-            scope = scope,
-            convId = selectedConversation!!.id.toString(),
-            workspaceId = "",
-            host = selectedHost!!,
-            onBack = { selectedConversation = null }
-        )
+    val creatingForCurrentHost =
+        selectedConversation != null && selectedConversationHost == selectedHost
+    if (creatingForCurrentHost) {
+        val conv = selectedConversation!!
+        // key(conv.id): each conversation gets its OWN state (transcript,
+        // chosen model, scroll position, live rows). Without it, opening a
+        // second chat reused the first chat's state, and a model picked in
+        // chat A was sent from chat B.
+        key(conv.id) {
+            ConversationDetailScreen(
+                scope = scope,
+                convId = conv.id.toString(),
+                // The chat's workspace, straight from the list row. The detail
+                // screen also reads it from the snapshot.
+                workspaceId = conv.workspace ?: "",
+                host = selectedHost!!,
+                onBack = { selectedConversation = null; selectedConversationHost = null }
+            )
+        }
     }
 }
 
@@ -68,6 +108,7 @@ data class HostEntry(
 fun HostPickerScreen(
     context: android.content.Context,
     scope: CoroutineScope,
+    autoConnect: Boolean,
     onHostSelected: (HostEntry) -> Unit
 ) {
     val manualHostState = remember { mutableStateOf("") }
@@ -75,13 +116,17 @@ fun HostPickerScreen(
     val connectingState = remember { mutableStateOf(false) }
     val errorState = remember { mutableStateOf<String?>(null) }
 
-    // Restore saved connection settings so they survive app restarts.
+    // Restore saved connection settings so they survive app restarts. On the
+    // first screen of the app (autoConnect) also connect at once; when the
+    // user opened this screen to CHANGE host, only fill the fields and wait.
     LaunchedEffect(Unit) {
         val (savedHost, savedPass) = Store.load(context)
         if (savedHost.isNotBlank()) {
             manualHostState.value = savedHost
             manualPassphraseState.value = savedPass
-            connect(context, scope, savedHost, savedPass, connectingState, errorState, onHostSelected)
+            if (autoConnect) {
+                connect(context, scope, savedHost, savedPass, connectingState, errorState, onHostSelected)
+            }
         }
     }
 
@@ -109,10 +154,31 @@ fun HostPickerScreen(
         )
         Spacer(modifier = Modifier.height(8.dp))
 
+        // The passphrase is a secret: mask it by default, with a toggle to
+        // show it while typing. It was shown in clear text before, readable
+        // from a distance on the connection screen.
+        var showPassphrase by remember { mutableStateOf(false) }
         OutlinedTextField(
             value = manualPassphraseState.value,
             onValueChange = { manualPassphraseState.value = it },
             placeholder = { Text("Passphrase (if required)") },
+            singleLine = true,
+            visualTransformation = if (showPassphrase) {
+                androidx.compose.ui.text.input.VisualTransformation.None
+            } else {
+                androidx.compose.ui.text.input.PasswordVisualTransformation()
+            },
+            trailingIcon = {
+                // A text toggle, not an icon: the eye icons live in the
+                // material-icons-extended library, which this app does not
+                // ship (several MB for two glyphs).
+                TextButton(onClick = { showPassphrase = !showPassphrase }) {
+                    Text(if (showPassphrase) "Hide" else "Show")
+                }
+            },
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Password
+            ),
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -137,6 +203,14 @@ fun HostPickerScreen(
                 Text("Connect")
             }
         }
+
+        // Build stamp: lets the user confirm which build is on the phone.
+        Spacer(modifier = Modifier.height(24.dp))
+        Text(
+            text = "YAAH thin client ${com.yaah.client.BuildConfig.VERSION_NAME} — built ${com.yaah.client.BuildConfig.BUILD_TIME}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

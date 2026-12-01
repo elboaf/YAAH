@@ -24,7 +24,7 @@ vi.mock('./api', async (importOriginal) => {
           resolveUpdate = () => resolve({ ok: true })
         }),
     ),
-    listAvailableModels: vi.fn(() => Promise.resolve({ models: [] })),
+    listAvailableModels: vi.fn(() => Promise.resolve({ providers: {}, active_provider: '' })),
     setTtsKey: vi.fn(() => Promise.resolve({ ok: true })),
   }
 })
@@ -43,8 +43,6 @@ describe('scale slider is inert while Save is pending (#171 return trip)', () =>
     window.addEventListener('ui-scale-changed', onEvt)
     try {
       render(<SettingsView onClose={() => {}} />)
-      // Interface lives on the System section (left nav rail)
-      fireEvent.click(screen.getByRole('button', { name: 'System' }))
       const slider = () =>
         screen.getByRole('slider', { name: /interface scale/i }) as HTMLInputElement
       await waitFor(() => expect(slider().disabled).toBe(false)) // loaded

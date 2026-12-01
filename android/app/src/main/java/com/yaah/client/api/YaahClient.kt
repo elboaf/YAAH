@@ -1,7 +1,5 @@
 package com.yaah.client.api
 
-import com.yaah.client.model.LeaseRequest
-import com.yaah.client.model.TurnRequest
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
@@ -12,8 +10,13 @@ class YaahClient(baseUrl: String, private var passphrase: String?) {
     private val retrofit: Retrofit
 
     init {
+        // Level.BASIC: method, URL, status, byte count. NOT Level.BODY: at
+        // that level the interceptor reads the WHOLE response body to log it,
+        // which blocks a streamed turn until the run ends (okhttp issue 4298),
+        // so live text would never reach the screen during a run. BASIC never
+        // touches the body, so the stream stays live.
         val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
+            level = HttpLoggingInterceptor.Level.BASIC
         }
 
         val client = OkHttpClient.Builder()
@@ -26,10 +29,10 @@ class YaahClient(baseUrl: String, private var passphrase: String?) {
                 }
                 chain.proceed(request.build())
             }
-            // `sendTurn` is a streaming NDJSON turn that runs on the owner
-            // machine; a model can take minutes to produce its first byte, so
-            // the read timeout must not fire mid-run. connectTimeout still
-            // bounds connection stalls; reads are left unbounded.
+            // A turn is a streaming NDJSON response that runs on the desktop;
+            // a model can take minutes to produce its first byte, so the read
+            // timeout must not fire mid-run. connectTimeout still bounds
+            // connection stalls; reads are left unbounded.
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .build()

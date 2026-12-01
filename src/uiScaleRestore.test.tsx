@@ -23,7 +23,7 @@ vi.mock('./api', async (importOriginal) => {
       return Promise.resolve(structuredClone(config))
     }),
     updateConfig: vi.fn(() => Promise.resolve({ ok: true })),
-    listAvailableModels: vi.fn(() => Promise.resolve({ models: [] })),
+    listAvailableModels: vi.fn(() => Promise.resolve({ providers: {}, active_provider: '' })),
     setTtsKey: vi.fn(() => Promise.resolve({ ok: true })),
   }
 })
@@ -59,8 +59,6 @@ describe('settings modal restores the persisted zoom synchronously (#171 return 
   it('re-emits the persisted scale on unmount after an unsaved drag — synchronously, without re-fetching config', async () => {
     listen()
     const { unmount } = render(<SettingsView onClose={() => {}} />)
-    // Interface lives on the System section (left nav rail)
-    fireEvent.click(screen.getByRole('button', { name: 'System' }))
     await waitFor(() =>
       expect(screen.getByRole('slider', { name: /interface scale/i })).toBeTruthy(),
     )
@@ -79,8 +77,6 @@ describe('settings modal restores the persisted zoom synchronously (#171 return 
   it('does not re-emit a stale restore after Save → close', async () => {
     listen()
     const { unmount } = render(<SettingsView onClose={() => {}} />)
-    // Interface lives on the System section (left nav rail)
-    fireEvent.click(screen.getByRole('button', { name: 'System' }))
     await waitFor(() =>
       expect(screen.getByRole('slider', { name: /interface scale/i })).toBeTruthy(),
     )

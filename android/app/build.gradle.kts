@@ -1,3 +1,5 @@
+import java.time.LocalDateTime
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,6 +15,11 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
+        // Build stamp shown in the app's host picker footer, so a user can
+        // see which build is on the phone without trusting the installer
+        // (the APK is a debug build with no version number in its UI).
+        val buildStamp = LocalDateTime.now().withNano(0).toString().replace("T", " ")
+        buildConfigField("String", "BUILD_TIME", "\"" + buildStamp + "\"")
     }
 
     buildTypes {
@@ -27,6 +34,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     composeOptions {

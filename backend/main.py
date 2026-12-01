@@ -3418,6 +3418,110 @@ async def api_remote_conversation_snapshot(conversation_id: int):
     return snapshot
 
 
+# ---- Thin-client host surface (#842) ----------------------------------------
+#
+# The routes above let a PAIRED DESKTOP mirror this host. The routes below let
+# a THIN CLIENT (the Android app) drive it. A thin client has no agent, no
+# model, and no tools: it is a screen and a keyboard. So a turn it sends must
+# run HERE, through the same local loop the desktop window uses. That is
+# feature parity with the desktop it connects to.
+#
+# These paths are NOT under /api/agent or /api/conversations, so the remote
+# peer gates above (which correctly refuse those namespaces) stay in force.
+# The passphrase guard in the middleware still covers every one of them.
+
+
+class RemoteHostConversation(BaseModel):
+    title: str = "New chat"
+    # null = the Default pseudo-workspace (same meaning as the desktop's
+    # POST /api/conversations).
+    workspace: str | None = None
+    model: str = ""
+    effort: str = ""
+
+
+class RemoteHostTurn(BaseModel):
+    message: str
+    # Empty = use the conversation's own pinned model (the desktop default).
+    model_override: str = ""
+
+
+@app.post("/api/remote/host/conversations")
+async def api_remote_host_create_conversation(body: RemoteHostConversation):
+    """Create a conversation on this host, in a workspace this host owns."""
+    workspace = body.workspace
+    if workspace is not None:
+        # A thin client sends the raw path from its conversation list. Accept
+        # a namespaced form too, in case one travels back, but never file a
+        # host chat under another device's namespace.
+        ns = remote_mod.parse_ns(workspace)
+        if ns is not None:
+            workspace = ns[1]
+        workspace = workspace.strip()
+        if not workspace:
+            workspace = None
+    cid = await create_conversation(
+        body.title, workspace, model=body.model, effort=body.effort,
+    )
+    return {"id": cid}
+
+
+@app.get("/api/remote/host/running")
+async def api_remote_host_running():
+    """Local conversation IDs with a turn in flight on THIS host."""
+    from backend.agent.loop import _running_convs
+
+    return {"running": sorted(_running_convs)}
+
+
+@app.post("/api/remote/host/conversations/{conversation_id}/turns")
+async def api_remote_host_turn(conversation_id: int, body: RemoteHostTurn):
+    """Run one turn on THIS host through the local agent loop.
+
+    Same run as the desktop window: model, tools, skills, sub-agents, memory,
+    title generation, and the transcript tables are all the host's. Streaming
+    NDJSON with the same event shapes as /api/agent/{id}, so a thin client
+    reads the stream the same way the desktop does.
+    """
+    from backend.agent.loop import agent_is_running
+
+    if agent_is_running(conversation_id):
+        raise HTTPException(status_code=409, detail="conversation already running")
+    conv = await get_conversation(conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    turn_workspace = conv.get("workspace") or ""
+    # Agent-pinned chats resolve model/effort/sub-agent scope through their
+    # owning agent (#51/#76), exactly like the desktop turn route. The
+    # conversation row stores empty model/effort for these chats, so resolving
+    # from the row alone would fall back to the global defaults.
+    agent = None
+    if (conv.get("chat_type") or "chat") == "agent":
+        agent = await get_agent_for_conversation(conversation_id)
+    turn_model, turn_effort, subagent_scope = _resolve_turn_scope(conv, agent)
+    # The thin client's model picker sends a complete "provider::model" key.
+    # An explicit pick replaces the chat's pinned model for this turn only.
+    turn_model = qualify_model_scope(body.model_override) or turn_model
+    set_last_workspace(turn_workspace)
+    await touch_workspace(turn_workspace or None)
+    return StreamingResponse(
+        run_agent(conversation_id, body.message, turn_workspace,
+                  model_override=turn_model, effort_override=turn_effort,
+                  subagent_scope=subagent_scope),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/remote/host/conversations/{conversation_id}/cancel")
+async def api_remote_host_cancel(conversation_id: int):
+    """Ask a turn that runs on this host to stop after its current step."""
+    from backend.agent.loop import cancel_agent
+
+    cancel_agent(conversation_id)
+    return {"ok": True}
+
+
 @app.post("/api/remote/exec")
 async def api_remote_exec(body: RemoteExec):
     """Execute one workspace tool on THIS host, in the workspace the client

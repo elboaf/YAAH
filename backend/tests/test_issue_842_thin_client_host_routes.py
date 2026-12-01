@@ -1,0 +1,378 @@
+"""Thin-client host surface for the Android app (#842).
+
+A thin client has no agent, no model, and no tools. It is a screen and a
+keyboard for a desktop YAAH. So a turn it sends must run ON THE DESKTOP,
+through the same local agent loop the desktop window uses.
+
+Before these routes the app called ``/api/remote/devices/local/turns/{id}``.
+That route runs the model on the CALLER and asks an OWNER for a lease, and no
+session is ever registered under the id ``local``. The turn failed inside the
+stream with ``remote owner 'local' is not connected`` under an HTTP 200, so the
+phone showed no error and the desktop showed no run.
+
+Tested through the real app with the remote-peer marker header, so the
+passphrase guard and the namespace gates run exactly as they do for the phone.
+"""
+
+import asyncio
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from backend.agent import remote as remote_mod
+from backend.agent.config import load_config, save_config
+from backend.main import app
+
+PASSPHRASE = "thin-client-secret"
+HEADERS = {"X-Yaah-Remote": "1", "X-Yaah-Passphrase": PASSPHRASE}
+
+
+@pytest.fixture
+def _host():
+    """Set a passphrase, start with no remote sessions, restore config after."""
+    remote_mod.clear_remote()
+    saved = load_config()
+    save_config({"remote": {"passphrase": PASSPHRASE}})
+    yield
+    remote_mod.clear_remote()
+    save_config(saved)
+
+
+@pytest.fixture
+def _no_running():
+    """Start and end with no local run claims, whatever the test did."""
+    from backend.agent import loop
+
+    before = set(loop._running_convs)
+    loop._running_convs.clear()
+    yield
+    loop._running_convs.clear()
+    loop._running_convs.update(before)
+
+
+async def _client():
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+def _stub_runner(monkeypatch, events, *, hold_open=False):
+    """Replace run_agent with a generator that records its call, emits
+    ``events``, and holds the run claim the way the real runner does (so the
+    running/cancel routes read a claim this process actually holds)."""
+    from backend.agent import loop
+
+    calls = []
+
+    async def fake_run_agent(conversation_id, user_text, workspace, **kwargs):
+        calls.append({
+            "conversation_id": conversation_id,
+            "message": user_text,
+            "workspace": workspace,
+            **kwargs,
+        })
+        loop._running_convs.add(conversation_id)
+        try:
+            for event in events:
+                yield event
+            if hold_open:
+                await asyncio.sleep(30)
+        finally:
+            loop._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    return calls
+
+
+# ---- create conversation ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_thin_client_creates_a_conversation_in_a_workspace(_host):
+    from backend.db.database import get_conversation
+
+    async with await _client() as c:
+        res = await c.post(
+            "/api/remote/host/conversations",
+            json={"title": "Phone chat", "workspace": "C:\\Users\\me\\repo"},
+            headers=HEADERS,
+        )
+    assert res.status_code == 200, res.text
+    cid = res.json()["id"]
+
+    row = await get_conversation(cid)
+    assert row is not None, "the new conversation must be stored on the host"
+    assert row["title"] == "Phone chat"
+    assert row["workspace"] == "C:\\Users\\me\\repo"
+
+
+@pytest.mark.asyncio
+async def test_thin_client_creates_a_default_workspace_conversation(_host):
+    from backend.db.database import get_conversation
+
+    async with await _client() as c:
+        res = await c.post(
+            "/api/remote/host/conversations", json={"title": "No folder"},
+            headers=HEADERS,
+        )
+    assert res.status_code == 200, res.text
+    row = await get_conversation(res.json()["id"])
+    # No workspace sent = the Default pseudo-workspace (NULL), the same
+    # meaning the desktop's POST /api/conversations gives it.
+    assert row is not None and not row["workspace"]
+
+
+@pytest.mark.asyncio
+async def test_thin_client_create_refuses_a_wrong_passphrase(_host):
+    async with await _client() as c:
+        res = await c.post(
+            "/api/remote/host/conversations",
+            json={"title": "intruder"},
+            headers={"X-Yaah-Remote": "1", "X-Yaah-Passphrase": "wrong"},
+        )
+    assert res.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_thin_client_create_refuses_a_host_with_no_passphrase():
+    save_config({"remote": {"passphrase": ""}})
+    try:
+        async with await _client() as c:
+            res = await c.post(
+                "/api/remote/host/conversations", json={"title": "x"},
+                headers={"X-Yaah-Remote": "1", "X-Yaah-Passphrase": ""},
+            )
+        # No passphrase configured = remote access stays off entirely. The
+        # new surface must not be the way around that.
+        assert res.status_code == 401
+        assert "no passphrase set" in res.json()["detail"]
+    finally:
+        save_config({"remote": {"passphrase": ""}})
+
+
+# ---- start a turn -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_thin_client_turn_runs_the_host_agent_loop(_host, monkeypatch):
+    """The send must reach the HOST's agent loop with the host conversation's
+    own workspace. This is the defect the user saw: a send that started no
+    run on the desktop."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("Phone chat", "C:\\Users\\me\\repo")
+    calls = _stub_runner(monkeypatch, ['{"type": "text", "text": "hi"}\\n',
+                                       '{"type": "done"}\\n'])
+
+    async with await _client() as c:
+        res = await c.post(
+            f"/api/remote/host/conversations/{cid}/turns",
+            json={"message": "list the files"}, headers=HEADERS,
+        )
+        assert res.status_code == 200, res.text
+        body = await res.aread()
+
+    # The run went through the local loop, for this conversation, with this
+    # message, inside the chat's own workspace.
+    assert len(calls) == 1, calls
+    assert calls[0]["conversation_id"] == cid
+    assert calls[0]["message"] == "list the files"
+    assert calls[0]["workspace"] == "C:\\Users\\me\\repo"
+    # The caller did not pin a model: the chat's own pinned model is used.
+    assert calls[0]["model_override"] == ""
+    # The stream is the desktop's event stream, read by the phone.
+    assert b'"type": "text"' in body and b'"type": "done"' in body
+
+
+@pytest.mark.asyncio
+async def test_thin_client_turn_honours_an_explicit_model_pick(_host, monkeypatch):
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("Phone chat", "C:\\repo", model="prov-a::m1")
+    calls = _stub_runner(monkeypatch, ['{"type": "done"}\\n'])
+
+    async with await _client() as c:
+        res = await c.post(
+            f"/api/remote/host/conversations/{cid}/turns",
+            json={"message": "hi", "model_override": "prov-b::m2"},
+            headers=HEADERS,
+        )
+    assert res.status_code == 200, res.text
+    assert calls[0]["model_override"] == "prov-b::m2"
+
+
+@pytest.mark.asyncio
+async def test_thin_client_turn_resolves_an_agent_pinned_chat_through_its_agent(_host, monkeypatch):
+    """An agent-pinned chat must run on the agent's model/effort, exactly like
+    the desktop turn route. The conversation row stores empty model/effort for
+    these chats, so resolving from the row alone would fall back to the global
+    defaults and ignore the agent's settings."""
+    import uuid
+
+    from backend.db.database import (
+        create_agent,
+        create_conversation,
+        get_agent_for_conversation,
+    )
+    from backend.tests.test_scheduler import make_agent
+
+    cid = await create_conversation("agent chat", chat_type="agent", model="", effort="")
+    await create_agent(make_agent(
+        workspace="C:/ws",
+        conversation_id=cid,
+        model="groq::llama-3.3-70b",
+        effort="high",
+        subagent_model="groq::llama-3.3-70b",
+    ))
+    calls = _stub_runner(monkeypatch, ['{"type": "done"}\n'])
+
+    async with await _client() as c:
+        res = await c.post(
+            f"/api/remote/host/conversations/{cid}/turns",
+            json={"message": "hi"}, headers=HEADERS,
+        )
+    assert res.status_code == 200, res.text
+    assert len(calls) == 1, calls
+    assert calls[0]["model_override"] == "groq::llama-3.3-70b"
+    assert calls[0]["effort_override"] == "high"
+    assert calls[0]["subagent_scope"] == "groq::llama-3.3-70b"
+    # The agent that owns the chat must still be the one resolved.
+    assert (await get_agent_for_conversation(cid))["conversation_id"] == cid
+
+
+@pytest.mark.asyncio
+async def test_thin_client_turn_404s_for_an_unknown_conversation(_host, monkeypatch):
+    calls = _stub_runner(monkeypatch, [])
+    async with await _client() as c:
+        res = await c.post(
+            "/api/remote/host/conversations/987654/turns",
+            json={"message": "hi"}, headers=HEADERS,
+        )
+    assert res.status_code == 404
+    assert res.json()["detail"] == "conversation not found"
+    assert calls == [], "an unknown conversation must not start a run"
+
+
+@pytest.mark.asyncio
+async def test_thin_client_turn_409s_while_a_run_is_live(_host, _no_running, monkeypatch):
+    from backend.agent import loop
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("Phone chat", "C:\\repo")
+    calls = _stub_runner(monkeypatch, [])
+    # A run is already in flight for this chat (started from the desktop
+    # window, say). A second send must be refused, not interleaved.
+    loop._running_convs.add(cid)
+    try:
+        async with await _client() as c:
+            res = await c.post(
+                f"/api/remote/host/conversations/{cid}/turns",
+                json={"message": "second"}, headers=HEADERS,
+            )
+    finally:
+        loop._running_convs.discard(cid)
+    assert res.status_code == 409
+    assert res.json()["detail"] == "conversation already running"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_thin_client_turn_refuses_a_wrong_passphrase(_host, monkeypatch):
+    calls = _stub_runner(monkeypatch, [])
+    async with await _client() as c:
+        res = await c.post(
+            "/api/remote/host/conversations/1/turns",
+            json={"message": "hi"},
+            headers={"X-Yaah-Remote": "1", "X-Yaah-Passphrase": "nope"},
+        )
+    assert res.status_code == 401
+    assert calls == [], "a refused request must never start a run"
+
+
+# ---- running state and cancel -----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_running_reports_a_live_host_run_and_cancel_stops_it(_host, _no_running, monkeypatch):
+    from backend.agent import loop
+
+    cid = 4242
+    seen = []
+    monkeypatch.setattr(loop, "cancel_agent", seen.append)
+
+    async with await _client() as c:
+        # No run yet.
+        assert (await c.get("/api/remote/host/running", headers=HEADERS)).json() == {
+            "running": []
+        }
+
+        # Cancel before any run: still ok (the desktop route answers the
+        # same way), and the loop is told the id.
+        res = await c.post(f"/api/remote/host/conversations/{cid}/cancel", headers=HEADERS)
+        assert res.status_code == 200 and res.json() == {"ok": True}
+        assert seen == [cid]
+
+        # A run goes live: the running list names THIS host's local id, so
+        # the phone can flip its send control to a stop control.
+        loop._running_convs.add(cid)
+        try:
+            res = await c.get("/api/remote/host/running", headers=HEADERS)
+            assert res.status_code == 200
+            assert res.json()["running"] == [cid]
+        finally:
+            loop._running_convs.discard(cid)
+
+
+@pytest.mark.asyncio
+async def test_running_and_cancel_refuse_a_wrong_passphrase(_host, monkeypatch):
+    from backend.agent import loop
+
+    seen = []
+    monkeypatch.setattr(loop, "cancel_agent", seen.append)
+    bad = {"X-Yaah-Remote": "1", "X-Yaah-Passphrase": "nope"}
+    async with await _client() as c:
+        assert (await c.get("/api/remote/host/running", headers=bad)).status_code == 401
+        assert (
+            await c.post("/api/remote/host/conversations/1/cancel", headers=bad)
+        ).status_code == 401
+    assert seen == [], "a refused cancel must not stop a run"
+
+
+# ---- the gates that must still hold -----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_old_devices_local_turn_route_still_starts_no_host_run(_host, monkeypatch):
+    """Guards the diagnosis: the route the app used before cannot run a turn
+    here. No session is registered as 'local', so it must fail, and it must
+    NOT fall through to the local agent loop."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("Phone chat", "C:\\repo")
+    local_calls = _stub_runner(monkeypatch, [])
+
+    async with await _client() as c:
+        res = await c.post(
+            f"/api/remote/devices/local/turns/{cid}",
+            json={"message": "hi", "workspace": "C:\\repo"}, headers=HEADERS,
+        )
+        # HTTP 200 with an error INSIDE the stream: the silent failure the
+        # user reported as "sending does not start a run".
+        assert res.status_code == 200
+        body = (await res.aread()).decode("utf-8")
+
+    assert '"type": "error"' in body
+    assert "not connected" in body
+    assert local_calls == [], "the local agent loop must never be reached this way"
+
+
+@pytest.mark.asyncio
+async def test_thin_client_still_cannot_use_the_local_agent_routes(_host, monkeypatch):
+    """The new surface is a set of specific host-owned routes. It does not
+    open the raw local agent namespace to a remote peer."""
+    calls = _stub_runner(monkeypatch, [])
+    async with await _client() as c:
+        res = await c.post(
+            "/api/agent/731", json={"message": "hi", "workspace": ""}, headers=HEADERS,
+        )
+        assert res.status_code == 409
+        assert res.json()["detail"]["code"] == "remote_turns_not_enabled"
+    assert calls == []
