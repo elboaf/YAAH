@@ -4,6 +4,7 @@ The fake model (installed on the loop's own module reference, the same
 pattern test_agent.py uses) drives multi-step turns so the tests can
 queue mid-run, steer, and assert the event tape + persisted transcript."""
 
+import asyncio
 import json
 
 import pytest
@@ -30,9 +31,10 @@ class _FakeStream:
 class FakeClient:
     """Two model steps: step 1 calls a bash tool, step 2 answers final."""
 
-    def __init__(self, hook=None):
+    def __init__(self, hook=None, step1_tools=True):
         self.calls = 0
         self.hook = hook  # async fn(client) run before step 1's stream opens
+        self.step1_tools = step1_tools
 
     async def chat(self, messages, tools=None, stream=False, **kw):
         if self.calls == 0 and self.hook:
@@ -42,7 +44,7 @@ class FakeClient:
         else:
             self.calls += 1
             step1 = False
-        if step1:
+        if step1 and self.step1_tools:
             return _FakeStream(
                 [
                     {
@@ -52,8 +54,10 @@ class FakeClient:
                                 "id": "c1",
                                 "type": "function",
                                 "function": {
-                                    "name": "web_fetch",
-                                    "arguments": json.dumps({"url": "about:blank"}),
+                                    "name": "bash",
+                                    "arguments": json.dumps(
+                                        {"command": "echo tool ran"}
+                                    ),
                                 },
                             }
                         ],
@@ -137,6 +141,91 @@ async def test_steer_flag_is_per_conversation(tmp_path):
     finally:
         loop._cancel_events.pop(cid, None)
         loop._steer_flags.pop(cid, None)
+
+
+@pytest.mark.asyncio
+async def test_steer_keeps_real_tool_result_and_labels_injection(patch_model, tmp_path):
+    """#949: steering mid-tool must NOT kill the tool or fabricate an error
+    result. The tool runs to its natural end, its REAL result is returned to
+    the model, and the queued message lands right after it, framed as a
+    labeled steer (re-prioritization, not a failure to recover from)."""
+    from backend.db.database import create_conversation, get_messages
+
+    cid = await create_conversation("q7-steer-real-result")
+
+    async def steer_mid_run(client):
+        loop.enqueue_message(cid, "switch to the other approach")
+        loop.steer_agent(cid)
+
+    patch_model(FakeClient(hook=steer_mid_run))
+
+    events = await _collect(loop.run_agent(cid, "go", str(tmp_path)))
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert len(results) == 1
+    res = results[0]["result"]
+    # The real result survives: no fabricated steer error.
+    assert "error" not in res
+    assert res.get("exit_code") == 0
+    assert "tool ran" in res.get("output", "")
+    inj = next(e for e in events if e["type"] == "user_injected")
+    assert inj["text"] == "switch to the other approach"
+    assert inj["steered"] is True
+    assert [e["type"] for e in events][-1] == "done"
+
+    # Persisted user row carries the steer marker so replay reframes it.
+    rows = await get_messages(cid)
+    steered_rows = [
+        r for r in rows
+        if r["role"] == "user" and (r.get("meta") or {}).get("steer")
+    ]
+    assert len(steered_rows) == 1
+    assert steered_rows[0]["content"] == "switch to the other approach"
+
+
+@pytest.mark.asyncio
+async def test_steer_mid_tool_keeps_result_then_injects(patch_model, monkeypatch, tmp_path):
+    """#949, the exact reported wound: the steer lands while a tool is
+    RUNNING. The tool must not be killed - its real result returns to the
+    model - and the queued message lands right after the result, labeled as
+    a steer."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("q7-steer-mid-tool")
+
+    async def _noop(client):
+        return None
+
+    real_execute = loop.execute_tool
+    armed = {"done": False}
+
+    async def steer_while_tool_runs(name, args, workspace, **kw):
+        # Fire the steer while the (still-running) tool is in flight, then
+        # let the real tool complete normally.
+        if not armed["done"]:
+            armed["done"] = True
+            loop.enqueue_message(cid, "change of plan mid-tool")
+            loop.steer_agent(cid)
+            await asyncio.sleep(0.05)
+        return await real_execute(name, args, workspace, **kw)
+
+    monkeypatch.setattr(loop, "execute_tool", steer_while_tool_runs)
+    patch_model(FakeClient(hook=_noop))
+
+    events = await _collect(loop.run_agent(cid, "go", str(tmp_path)))
+    types = [e["type"] for e in events]
+    tr_idx = types.index("tool_result")
+    inj_idx = types.index("user_injected")
+    # The REAL tool result comes first, the injection after it - never a
+    # fabricated error replacing the result.
+    assert tr_idx < inj_idx
+    res = events[tr_idx]["result"]
+    assert "error" not in res
+    assert res.get("exit_code") == 0
+    assert "tool ran" in res.get("output", "")
+    inj = events[inj_idx]
+    assert inj["text"] == "change of plan mid-tool"
+    assert inj["steered"] is True
+    assert types[-1] == "done"
 
 
 @pytest.mark.asyncio
