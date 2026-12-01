@@ -1197,9 +1197,11 @@ def cancel_agent(conversation_id: int):
 # Messages typed while a run is in flight, held server-side per conversation
 # (in-memory, same lifetime as the run itself). The loop drains the queue at
 # step boundaries - soft injection: the run continues with full context. A
-# steer interrupts the current in-flight gated tool so the boundary arrives
-# NOW. Endings: natural completion and errors auto-send whatever is left
-# (queued meant "this matters regardless"); a hard Stop holds the queue.
+# steer (#949, pause-and-resume) does NOT touch the in-flight tool: it marks
+# the next step boundary urgent - the tool runs to its natural end, keeps its
+# real result, and the queue drains there framed as a labeled steer. Endings:
+# natural completion and errors auto-send whatever is left (queued meant
+# "this matters regardless"); a hard Stop holds the queue.
 _message_queues: dict[int, list[dict]] = {}
 _steer_flags: dict[int, asyncio.Event] = {}
 _queue_seq = 0
@@ -1240,8 +1242,9 @@ def remove_queued(conversation_id: int, item_id: int) -> bool:
 
 
 def steer_agent(conversation_id: int) -> bool:
-    """Interrupt the current in-flight step so the next boundary lands now.
-    False when the conversation has no run to steer."""
+    """Mark the next step boundary as a steer (#949): the in-flight tool is
+    left alone and the queue drains at the boundary, framed as a labeled
+    steer. False when the conversation has no run to steer."""
     ev = _steer_flags.get(conversation_id)
     if ev is None:
         return False
@@ -1256,16 +1259,20 @@ def _drain_queue(conversation_id: int) -> list[dict]:
     return items
 
 
-async def _take_injections(conversation_id: int) -> list[dict]:
+async def _take_injections(
+    conversation_id: int, *, steered: bool = False
+) -> list[dict]:
     """Drain queued messages at a step boundary and persist each as a user
     row (the transcript reads chronologically; replay feeds them to the
     model in order). Caller emits the user_injected events and appends the
-    in-memory messages entries."""
+    in-memory messages entries. `steered` stamps each row with the steer
+    marker (#949) so replay frames it as a labeled steer."""
     items = _drain_queue(conversation_id)
     for it in items:
         await add_message(
             conversation_id, "user", it["text"], images=it.get("images") or None,
             attachments=it.get("attachments") or None,
+            meta=STEER_META if steered else None,
         )
     return items
 
@@ -1276,6 +1283,31 @@ def _reinline(item: dict) -> str:
     from backend.agent.attachments import reinline_attachments
 
     return reinline_attachments(item.get("text", ""), item.get("attachments"))
+
+
+def steer_framing(user_text: str) -> str:
+    """The labeled-steer frame (#949) around a mid-run injected message:
+    tells the model this is the user re-prioritizing mid-turn - address the
+    new message as you continue, NOT a failed/interrupted action to recover
+    from. Shared so the live injection and the history replay frame the row
+    byte-identically (the strict template replays past steers verbatim; a
+    live-only frame would shift context the next turn)."""
+    return (
+        "The user sent a new message while you were working. This is a "
+        "re-prioritization, not an interruption: nothing has failed, keep "
+        "what you were doing unless the new message changes the plan.\n"
+        f"{user_text}"
+    )
+
+
+STEER_META = {"steer": True}
+"""Marker stamped on injected user rows when a hard steer delivered them
+(#949). Persisted on the row so replay frames the row with the same
+steer_framing wrapper the live turn used."""
+
+
+def _is_steer_row(row: dict) -> bool:
+    return isinstance(row.get("meta"), dict) and bool(row["meta"].get("steer"))
 
 
 def invoked_skills_wrapper(block: str) -> str:
@@ -1673,7 +1705,8 @@ async def _execute_with_progress(
     consume alongside `async for`. When `cancel_ev` fires mid-tool the tool
     task is killed and the result is discarded — Stop must not have to wait
     out a long-running command; the turn loop sees the cancelled event next
-    and ends the turn."""
+    and ends the turn. The steer flag (#949) is deliberately not raced
+    here: a steered tool is left to finish and its real result is kept."""
     queue: asyncio.Queue = asyncio.Queue()
     _DONE = object()
 
@@ -1718,60 +1751,43 @@ async def _execute_with_progress(
     cancel_waiter = (
         asyncio.create_task(cancel_ev.wait()) if cancel_ev is not None else None
     )
-    steer_waiter = (
-        asyncio.create_task(steer_ev.wait()) if steer_ev is not None else None
-    )
+    # #949 (pause-and-resume steer): the steer flag is NOT a waiter here.
+    # The in-flight tool runs to its natural end and keeps its real result -
+    # the flag only makes the step boundary right after this tool urgent.
+    # (Before #949 a steer cancelled the task and replaced its result with a
+    # fabricated "interrupted by the user (steered)" error, forcing the
+    # model to recover from a failure that never happened.) `steer_ev`
+    # stays a parameter so the loop's call sites stay uniform.
     cancelled = False
-    steered = False
     try:
         while True:
             get_task = asyncio.create_task(queue.get())
             waiters = [get_task]
             if cancel_waiter:
                 waiters.append(cancel_waiter)
-            if steer_waiter:
-                waiters.append(steer_waiter)
             done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             if cancel_waiter is not None and cancel_waiter in done:
                 get_task.cancel()
                 cancelled = True
-                break
-            if steer_waiter is not None and steer_waiter in done:
-                get_task.cancel()
-                cancelled = True
-                steered = True
                 break
             item = get_task.result()
             if item is _DONE:
                 break
             yield {"type": "tool_progress", "call_id": call_id, "chunk": item}
         if cancelled:
-            # A steer (#7) interrupts the tool but NOT the turn: the result
-            # tells the model the user stepped in; the caller continues to
-            # the injection boundary. A plain Stop (cancel_ev) still ends
-            # the turn.
+            # A plain Stop (cancel_ev) ends the turn: the tool task is
+            # killed and the result is discarded. Steer never lands here
+            # anymore (#949) - it no longer interrupts the tool.
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, finisher, return_exceptions=True)
-            box["result"] = (
-                {
-                    "error": (
-                        "interrupted by the user (steered): the user has queued a "
-                        "message that will be delivered now - expect it next."
-                    )
-                }
-                if steered
-                else {"error": "tool stopped by user (run cancelled)"}
-            )
-            box["steered"] = steered
+            box["result"] = {"error": "tool stopped by user (run cancelled)"}
             return
         await finisher
         box["result"] = task.result()
     finally:
         if cancel_waiter is not None:
             cancel_waiter.cancel()
-        if steer_waiter is not None:
-            steer_waiter.cancel()
         # If the turn is torn down mid-tool (client disconnect, Stop),
         # don't leak a running tool task the way a bare create_task would.
         if not task.done():
@@ -1865,6 +1881,10 @@ def _replay_rows(
                 from backend.agent.attachments import reinline_attachments
 
                 content = reinline_attachments(content, r["attachments"])
+            if _is_steer_row(r):
+                # #949: a hard-steered injection replays with the same
+                # labeled-steer frame the live turn appended.
+                content = steer_framing(content)
             images = r.get("images")
             if images:
                 content = (
@@ -3228,19 +3248,24 @@ async def _run_agent_claimed(
                 }
             )
 
-            # Steer boundary (#7): a steer with no tool calls in flight
+            # Steer boundary (#7/#949): a steer with no tool calls in flight
             # (the model went straight to tools / the step ended early)
             # lands here - before the next model call. Same persistence
             # + announcement as the tool-result boundary.
-            for inj in await _take_injections(conversation_id):
+            _steered_no_tool = steer_ev.is_set()
+            if _steered_no_tool:
+                steer_ev.clear()
+            for inj in await _take_injections(
+                conversation_id, steered=_steered_no_tool
+            ):
                 yield _ndjson(
-                    {"type": "user_injected", "text": inj["text"], "id": inj["id"], "images": inj.get("images", []), "attachments": inj.get("attachments", []), "skills": inj.get("skills", [])}
+                    {"type": "user_injected", "text": inj["text"], "id": inj["id"], "images": inj.get("images", []), "attachments": inj.get("attachments", []), "skills": inj.get("skills", []), **({"steered": True} if _steered_no_tool else {})}
                 )
                 for ev in await _apply_injected_skills(
                     inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace
                 ):
                     yield _ndjson(ev)
-                messages.append({"role": "user", "content": _parts_with_images(_reinline(inj), inj.get("images", []))})
+                messages.append({"role": "user", "content": _parts_with_images(steer_framing(_reinline(inj)) if _steered_no_tool else _reinline(inj), inj.get("images", []))})
                 # #439: the steered message is the newest user request -
                 # it becomes the auto-apply match corpus from here on.
                 turn_user_text = (inj.get("text") or "").strip() or turn_user_text
@@ -3443,23 +3468,15 @@ async def _run_agent_claimed(
                                     yield _ndjson(pev)
                                 result = box.get("result")
 
-                # Steering (#7): a steer interrupt lands the queued message
-                # NOW. Replace the tool result's error text, clear the flag,
-                # and skip the old cancel check below so the run continues
-                # to the injection boundary. `box` only exists on the paths
-                # that ran _execute_with_progress; the gated-tool path that
-                # never reached execution carries its result dict directly.
-                _steered_here = bool(box.get("steered")) if "box" in dir() else False
+                # Steering (#949, pause-and-resume): the in-flight tool (if
+                # any) was left to finish with its real result. Clear the
+                # flag here so the boundary right after THIS call drains the
+                # queue as a steered injection - and so a steer that arrives
+                # during a LATER call still gets its own boundary (a flag
+                # cleared once must not relabel two boundaries).
+                _steered_here = steer_ev.is_set()
                 if _steered_here:
                     steer_ev.clear()
-                elif steer_ev.is_set():
-                    steer_ev.clear()
-                    result = {
-                        "error": (
-                            "interrupted by the user (steered): the user has queued "
-                            "a message that will be delivered now - expect it next."
-                        )
-                    }
 
                 # #445: duration_ms = the server-measured wall time of
                 # this tool call (gate wait included). Malformed-args
@@ -3512,11 +3529,15 @@ async def _run_agent_claimed(
                     duration_ms=duration_ms,
                 )
 
-                # Steer boundary (#7): the queued message lands after the
-                # interrupted (or completed) tool result, before the next
-                # model call. Injected rows are real user turns - persisted,
-                # replayed from history, announced to the UI.
-                for inj in await _take_injections(conversation_id):
+                # Steer boundary (#7/#949): the queued message lands after
+                # the tool result (real result kept - a steer no longer
+                # interrupts the tool), before the next model call.
+                # Injected rows are real user turns - persisted, replayed
+                # from history, announced to the UI. When the boundary was
+                # steered, the row is stamped and framed as a labeled steer.
+                for inj in await _take_injections(
+                    conversation_id, steered=_steered_here
+                ):
                     yield _ndjson(
                         {
                             "type": "user_injected",
@@ -3525,6 +3546,7 @@ async def _run_agent_claimed(
                             "images": inj.get("images", []),
                             "attachments": inj.get("attachments", []),
                             "skills": inj.get("skills", []),
+                            **({"steered": True} if _steered_here else {}),
                         }
                     )
                     for ev in await _apply_injected_skills(
@@ -3535,7 +3557,12 @@ async def _run_agent_claimed(
                         {
                             "role": "user",
                             "content": _parts_with_images(
-                                _reinline(inj), inj.get("images", [])
+                                (
+                                    steer_framing(_reinline(inj))
+                                    if _steered_here
+                                    else _reinline(inj)
+                                ),
+                                inj.get("images", []),
                             ),
                         }
                     )
