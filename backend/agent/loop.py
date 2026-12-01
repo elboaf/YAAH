@@ -3468,16 +3468,6 @@ async def _run_agent_claimed(
                                     yield _ndjson(pev)
                                 result = box.get("result")
 
-                # Steering (#949, pause-and-resume): the in-flight tool (if
-                # any) was left to finish with its real result. Clear the
-                # flag here so the boundary right after THIS call drains the
-                # queue as a steered injection - and so a steer that arrives
-                # during a LATER call still gets its own boundary (a flag
-                # cleared once must not relabel two boundaries).
-                _steered_here = steer_ev.is_set()
-                if _steered_here:
-                    steer_ev.clear()
-
                 # #445: duration_ms = the server-measured wall time of
                 # this tool call (gate wait included). Malformed-args
                 # paths never started a timer and carry no duration.
@@ -3535,6 +3525,12 @@ async def _run_agent_claimed(
                 # Injected rows are real user turns - persisted, replayed
                 # from history, announced to the UI. When the boundary was
                 # steered, the row is stamped and framed as a labeled steer.
+                # Capture the flag immediately before the drain (no awaits in
+                # between) so a steer arriving during the persistence above
+                # is still labeled here.
+                _steered_here = steer_ev.is_set()
+                if _steered_here:
+                    steer_ev.clear()
                 for inj in await _take_injections(
                     conversation_id, steered=_steered_here
                 ):
