@@ -735,6 +735,61 @@ def _warm_candidate(ledger: dict, base_name: str) -> str | None:
     return base_name if base_entry else None
 
 
+async def record_post_task(
+    model: str = "",
+    effort: str | None = "",
+    conversation_id: int = 0,
+    system_prompt: str = "",
+    tools: list | None = None,
+) -> None:
+    """Turn-end bookkeeping without a bin save (issue #953 follow-up).
+
+    After the turn's last model call, refresh the slot's recorded id_task so
+    the NEXT gate's hot check still matches and preserves the resident prefix.
+    With no code recording the task ID post-turn, the completions advance the
+    slot's id_task and every following gate went cold (BASE fallback + full
+    re-prefill). This re-reads the slot under its lock, confirms this
+    conversation still owns it, and records the observation - no bin, so the
+    ~712 GB of conv bins stay gone. Best-effort: never raises. tools is the
+    same list gate() got - it keys the prompt head (base_name), so a
+    tools-less call would not match the next gate and is skipped.
+    """
+    if tools is None:
+        log.warning(
+            "slotcache: record_post_task without tools - skipping "
+            "(prompt-key integrity)",
+        )
+        return
+    from backend.agent import model_client
+    from backend.agent.config import load_config
+
+    cfg = model_client._resolve_call_cfg(dict(load_config()), model, effort)
+    preset = resolve_preset(cfg)
+    if not preset:
+        return
+    api_base = cfg["api_base"].rstrip("/")
+    key = _state_key(api_base, preset)
+    if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
+        # This conversation never gated on this slot (subagent turn, busy
+        # skip, other conversation owns the fingerprint) - nothing to refresh.
+        return
+    lock = slot_lock(api_base, preset)
+    async with lock:
+        # Re-check ownership inside the lock: a sibling gate can claim the
+        # slot while this waits; the pre-lock check above is then stale.
+        if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
+            return
+        base_name = base_bin_name(api_base, preset, system_prompt, tools)
+        recorded = await _record_post_task(
+            api_base, preset, conversation_id, base_name
+        )
+        log.info(
+            "slotcache: conv %s post-task id_task=%s",
+            conversation_id,
+            f"{recorded['id_task']}" if recorded else "n/a",
+        )
+
+
 async def _record_post_task(
     api_base: str, preset: str, conversation_id: int, prompt_key: str | None
 ) -> dict | None:

@@ -3185,6 +3185,25 @@ async def _run_agent_claimed(
                 )
                 if title:
                     yield _ndjson({"type": "title", "title": title})
+                # Issue #953 follow-up / slotcache review: refresh the slot's
+                # recorded id_task now that the turn's model activity is done
+                # (the last call + the verifier + the title all advanced it).
+                # The next turn's gate hot-check matches on this, so a
+                # continuing conversation keeps its resident prefix instead of
+                # going cold and re-prefilling. No bin saved - the conv-bin
+                # removal stands. Best-effort, detached: never delays or fails
+                # the turn (the verifier/title above already ran).
+                if include_history:
+                    _slot_refresh = asyncio.create_task(
+                        slotcache.record_post_task(
+                            model=model_override,
+                            effort=effort_override,
+                            conversation_id=conversation_id,
+                            system_prompt=system_prompt,
+                            tools=tools,
+                        )
+                    )
+                    _slot_refresh.add_done_callback(_extract_done)
                 # Background memory extraction (#341/#345): detached beside
                 # the title call - never delays or fails the turn (the
                 # scheduler swallows its own errors; the callback below

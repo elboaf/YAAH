@@ -437,37 +437,89 @@ async def test_probe_hits_router_surface_not_api_base(monkeypatch, clean_env):
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_aux_carries_turn_tools(
+async def test_record_post_task_keeps_next_gate_hot(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """ROUND6 live regression (2026-10-25/26): the gate's aux prefill used
-    to send tools=None. The chat template renders the tools block at the
-    HEAD of the prompt, so the banked BASE shared ~no prefix with any real
-    call (which always carries the tool schemas) - sys restores landed and
-    still matched ~0 tokens, every new conversation paid full prefill.
-    Controlled probe on the live router: identical system text matched
-    1181/1192 tokens tool-less, 0/1448 once tools rode along.
+    """Issue #953 follow-up / CodeRabbit Major regression: removing the
+    turn-end flush left no code recording the slot's id_task AFTER the
+    turn's completions ran. The completions advance id_task, so the next
+    gate's hot-check (boot + id_task + conversation + prompt_key match)
+    failed and the conversation went cold (BASE fallback, full re-prefill).
 
-    The aux bootstrap (and the warm-up) must therefore carry the SAME
-    tools list the turn's real calls will send."""
+    record_post_task() must refresh the recorded id_task post-turn so the
+    next gate stays hot - WITHOUT saving a bin."""
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Seed the persona BASE so a non-hot next gate falls back to base-fallback
+    # (distinguishable from "hot"), never bootstraps.
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # Turn 1: gate establishes the record at the slot's initial id_task.
     chats: list = []
     _fake_chat(monkeypatch, chats)
-
-    turn_tools = [
-        {"type": "function", "function": {"name": "bash",
-                                          "description": "shell"}},
-        {"type": "function", "function": {"name": "read_file"}},
-    ]
     await sc.gate(
-        model="", effort="", conversation_id=43,
-        is_new_conversation=True, system_prompt="S" * 2000,
-        tools=turn_tools,
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
     )
-    assert len(chats) == 1
-    assert chats[0]["tools"] == turn_tools
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    pre = sc._SLOT_STATE[key]
+
+    # The turn's completions advanced the slot's id_task.
+    ADVANCED = 99
+    router.slot = _slot_payload(ADVANCED)
+
+    # BEFORE record_post_task: the recorded id_task is the pre-turn value,
+    # so the next gate's hot-check fails -> the bug (goes cold).
+    from backend.agent import slotcache as _sc_mod
+    base_name = _sc_mod.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    before = _sc_mod.decide(
+        {"id_task": ADVANCED}, pre, boot, {}, 42, False, base_name
+    )
+    assert before["reason"] != "hot"
+
+    # record_post_task refreshes the recorded id_task to the post-turn value.
+    await sc.record_post_task(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    after = sc._SLOT_STATE[key]
+    assert after["id_task"] == ADVANCED
+    assert after["conversation_id"] == 42
+    assert after["prompt_key"] == base_name
+
+    # AFTER record_post_task: the next gate's hot-check matches -> hot.
+    after_decision = _sc_mod.decide(
+        {"id_task": ADVANCED}, after, boot, {}, 42, False, base_name
+    )
+    assert after_decision["reason"] == "hot"
+
+    # No bin was saved by record_post_task (the conv-bin removal stands).
+    assert not any("action=save" in u for u, _ in router.posts)
+
+
+@pytest.mark.asyncio
+async def test_record_post_task_requires_tools(
+    monkeypatch, clean_env, router_cfg,
+):
+    """record_post_task() mirrors gate(): tools key the prompt head, so a
+    tools-less call is skipped (a tools-less prompt_key would not match the
+    next gate)."""
+    router = _Router()
+    router.install(monkeypatch)
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    sc._SLOT_STATE[sc._state_key("http://h:8080/v1", "x2.m")] = {
+        "boot": "bootA", "conversation_id": 42, "id_task": 5, "prompt_key": "sys-x.bin",
+    }
+    await sc.record_post_task(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=None,
+    )
+    # No probe ran (tools-less => skip before re-probe).
+    assert router.gets == []
 
 
 @pytest.mark.asyncio
