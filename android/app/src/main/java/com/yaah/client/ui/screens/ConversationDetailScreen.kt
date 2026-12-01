@@ -60,7 +60,13 @@ fun ConversationDetailScreen(
     var details by remember { mutableStateOf<RemoteSnapshot?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    // Duplicate-send guard: a send request is in flight, so a second tap is
+    // ignored. Reset once the stream starts (the run is then live and the
+    // button acts as Stop, not Send).
     var sending by remember { mutableStateOf(false) }
+    // True while a cancel request is in flight, so the button shows progress
+    // and cannot be tapped twice.
+    var canceling by remember { mutableStateOf(false) }
     var running by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -69,6 +75,14 @@ fun ConversationDetailScreen(
     var liveRows by remember { mutableStateOf<List<TranscriptRow.Live>>(emptyList()) }
     var lastError by remember { mutableStateOf<String?>(null) }
     var liveId by remember { mutableStateOf(0) }
+    // The `kind` of the last streamed event, so the send handler can restore
+    // the draft after a completed stream that actually refused the turn
+    // (claim_refused or busy). The completed outcome carries no kind.
+    var streamedKind by remember { mutableStateOf<String?>(null) }
+    // Number of stored messages before the current send. Any stored message
+    // saved during the stream is a duplicate of a live row, so buildRows drops
+    // those while the live rows are still displayed.
+    var preStreamStoredCount by remember { mutableStateOf(0) }
 
     // The model chosen for this conversation. Start from what was persisted
     // last session; once a snapshot loads, fall back to the server's model so
@@ -137,15 +151,31 @@ fun ConversationDetailScreen(
         }
     }
 
+    // Whether the reader is pinned to the bottom of the transcript. True when
+    // the last visible row is the last row. Read from the last layout.
+    val atBottom by remember(listState) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            info.totalItemCount > 0 &&
+                info.visibleItemsInfo.lastOrNull()?.index == info.totalItemCount - 1
+        }
+    }
+    // Whether the transcript has ever loaded, so the first load can always
+    // land on the newest message even though the reader starts at the top.
+    var hasLoaded by remember { mutableStateOf(false) }
+
     // Auto-scroll to the newest message whenever the transcript GROWS: a new
-    // message arrives, or the desktop streams new output. Keyed on the row
-    // count, so reading older messages (same count) never yanks the view back
-    // to the bottom. On first load this also lands the view on the newest
-    // message instead of the oldest.
-    val rows = remember(details, liveRows) { buildRows(details?.messages, liveRows) }
+    // message arrives, or the desktop streams new output. On first load this
+    // lands the view on the newest message. Later updates follow the bottom
+    // only when the reader is already at the bottom, so reading older
+    // messages is never yanked back down.
+    val rows = remember(details, liveRows) { buildRows(details?.messages, liveRows, preStreamStoredCount) }
     LaunchedEffect(rows.size) {
         if (rows.isEmpty()) return@LaunchedEffect
         val target = rows.lastIndex
+        val isInitialLoad = !hasLoaded
+        hasLoaded = true
+        if (!isInitialLoad && !atBottom) return@LaunchedEffect
         // Step 1: bring the newest row into the measured window. This needs
         // no prior layout: it asks the list to place that index at the top.
         var attempts = 0
@@ -285,7 +315,7 @@ fun ConversationDetailScreen(
                                     onClick = {
                                         if (running) {
                                             // A turn is live: stop it on the desktop.
-                                            sending = true
+                                            canceling = true
                                             scope.launch {
                                                 try {
                                                     val resp = withContext(Dispatchers.IO) {
@@ -299,7 +329,7 @@ fun ConversationDetailScreen(
                                                     Log.e("YaahClient", "Failed to cancel turn: ${e.message}")
                                                     lastError = "Failed to stop the run: ${e.message}"
                                                 } finally {
-                                                    sending = false
+                                                    canceling = false
                                                 }
                                             }
                                             return@IconButton
@@ -308,6 +338,12 @@ fun ConversationDetailScreen(
                                         val msg = input
                                         input = ""
                                         sending = true
+                                        // Count stored messages now so
+                                        // buildRows can drop any that the
+                                        // stream saves (duplicates of the
+                                        // live rows it is showing).
+                                        preStreamStoredCount = details?.messages?.size ?: 0
+                                        streamedKind = null
                                         lastError = null
                                         liveRows = emptyList()
                                         scope.launch {
@@ -320,6 +356,7 @@ fun ConversationDetailScreen(
                                                     // Compose state on the main thread.
                                                     scope.launch {
                                                         // Each event reaches the screen as the desktop writes it.
+                                                        streamedKind = ev.kind
                                                         if (ev.type == "text" && !ev.text.isNullOrBlank()) {
                                                             liveRows = liveRows + TranscriptRow.Live(
                                                                 ++liveId, "text", ev.text
@@ -342,6 +379,17 @@ fun ConversationDetailScreen(
                                                 }) {
                                                     is TurnOutcome.Completed -> {
                                                         if (o.errors.isNotEmpty()) lastError = o.errors.last()
+                                                        // A completed stream can still have
+                                                        // refused the turn after the 200
+                                                        // stream started (claim_refused or
+                                                        // busy). The message was not used,
+                                                        // so restore the draft — but only
+                                                        // if the composer is still empty;
+                                                        // a newer draft typed in the
+                                                        // meantime wins.
+                                                        if (streamedKind == "claim_refused" || streamedKind == "busy") {
+                                                            if (input.isBlank()) input = msg
+                                                        }
                                                         // One immediate reload: the desktop has saved
                                                         // the messages when the stream ended.
                                                         fetchSnapshot(host, convId)?.let {
@@ -357,8 +405,11 @@ fun ConversationDetailScreen(
                                                             0 -> "Could not reach the desktop: ${o.detail}"
                                                             else -> "The desktop refused the message (HTTP ${o.status}): ${o.detail}"
                                                         }
-                                                        // A refused turn did not use the message. Put it back so the user does not lose it.
-                                                        input = msg
+                                                        // A refused turn did not use the message. Put it
+                                                        // back so the user does not lose it — but only
+                                                        // if the composer is still empty; a newer draft
+                                                        // typed in the meantime wins.
+                                                        if (input.isBlank()) input = msg
                                                     }
                                                 }
                                             } catch (e: Exception) {
@@ -368,13 +419,18 @@ fun ConversationDetailScreen(
                                             } finally {
                                                 sending = false
                                                 liveRows = emptyList()
+                                                // The stream is over and the
+                                                // snapshot has caught up, so
+                                                // stop holding back stored
+                                                // messages.
+                                                preStreamStoredCount = 0
                                             }
                                         }
                                     },
-                                    enabled = if (running) !sending else input.isNotBlank() && !sending
+                                    enabled = if (running) !(sending || canceling) else input.isNotBlank() && !sending
                                 ) {
                                     when {
-                                        sending -> CircularProgressIndicator(
+                                        sending || canceling -> CircularProgressIndicator(
                                             modifier = Modifier.size(20.dp),
                                             strokeWidth = 2.dp
                                         )
@@ -417,13 +473,27 @@ fun ConversationDetailScreen(
     }
 }
 
-/** The stored transcript, then any live rows the desktop is streaming. */
+/** One stored message, then any live rows the desktop is streaming. While a
+ *  turn is live, stored messages saved during the stream (the newest ones,
+ *  indices at or after [preStreamStoredCount]) are duplicates of the live
+ *  rows already shown, so they are held back until the live rows clear and
+ *  the snapshot catches up. */
 private fun buildRows(
     messages: List<MessageItem>?,
-    live: List<TranscriptRow.Live>
+    live: List<TranscriptRow.Live>,
+    preStreamStoredCount: Int = 0
 ): List<TranscriptRow> {
     val stored = messages?.map { TranscriptRow.Stored(it) } ?: emptyList()
-    return if (live.isEmpty()) stored else stored + live
+    // Hold back the stored messages saved during the current stream (the
+    // newest ones, indices at or after preStreamStoredCount) while live rows
+    // are still displayed; the snapshot will replace them.
+    val liveNow = live.isNotEmpty()
+    val keptStored = if (liveNow && preStreamStoredCount in 0..stored.size) {
+        stored.take(preStreamStoredCount)
+    } else {
+        stored
+    }
+    return if (live.isEmpty()) keptStored else keptStored + live
 }
 
 /** A row the desktop streamed while the turn is live. */

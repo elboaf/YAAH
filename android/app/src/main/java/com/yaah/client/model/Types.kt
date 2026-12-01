@@ -153,7 +153,8 @@ data class HostRunning(val running: List<Int> = emptyList())
 data class TurnEvent(
     val type: String,
     val text: String? = null,
-    val message: String? = null
+    val message: String? = null,
+    val kind: String? = null
 ) {
     /** The error text when this event is a failure the user must see. */
     val errorText: String? get() = if (type == "error") (message ?: text ?: "The run failed.") else null

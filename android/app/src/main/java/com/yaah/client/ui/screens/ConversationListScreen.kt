@@ -28,7 +28,7 @@ fun ConversationListScreen(
     scope: CoroutineScope,
     host: HostEntry,
     onBack: () -> Unit,
-    onConversationSelected: (ConversationItem) -> Unit
+    onConversationSelected: (ConversationItem, HostEntry) -> Unit
 ) {
     var conversations by remember { mutableStateOf<List<ConversationItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
@@ -182,7 +182,7 @@ fun ConversationListScreen(
                                                 val conv = createConversationIn(host, groups, key)
                                                 // Open the new chat right away, the
                                                 // same way a tap on a row does.
-                                                onConversationSelected(conv)
+                                                onConversationSelected(conv, host)
                                             } catch (e: Exception) {
                                                 createError = e.message ?: "Could not create the chat."
                                             } finally {
@@ -200,7 +200,7 @@ fun ConversationListScreen(
                                 )
                             }
                             is ListEntry.Row ->
-                                ConversationRow(entry.conv, onClick = { onConversationSelected(entry.conv) })
+                                ConversationRow(entry.conv, onClick = { onConversationSelected(entry.conv, host) })
                         }
                     }
                 }

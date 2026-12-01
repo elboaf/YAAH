@@ -27,6 +27,10 @@ fun MainScreen() {
     var showHostPicker by remember { mutableStateOf(true) }
     var selectedHost by remember { mutableStateOf<HostEntry?>(null) }
     var selectedConversation by remember { mutableStateOf<ConversationItem?>(null) }
+    // The host a pending conversation was created under. A created chat must
+    // open only against that host, so a create that finishes after the user
+    // switched hosts does not open that chat on the wrong desktop.
+    var selectedConversationHost by remember { mutableStateOf<HostEntry?>(null) }
     // Auto-connect with the saved host ONLY on the first screen of the app.
     // Without this flag the picker's auto-connect fired again each time the
     // user opened it with the back arrow, and it jumped straight back to the
@@ -42,6 +46,10 @@ fun MainScreen() {
                 selectedHost = host
                 autoConnected = true
                 showHostPicker = false
+                // A new host was chosen: drop any pending creation bound to the
+                // old host so it cannot open that chat on the wrong desktop.
+                selectedConversation = null
+                selectedConversationHost = null
             }
         )
     } else {
@@ -49,11 +57,18 @@ fun MainScreen() {
             scope = scope,
             host = selectedHost!!,
             onBack = { showHostPicker = true },
-            onConversationSelected = { conv -> selectedConversation = conv }
+            onConversationSelected = { conv ->
+                // The list passes its own host so a created chat opens only
+                // against the desktop that created it.
+                selectedConversation = conv
+                selectedConversationHost = selectedHost
+            }
         )
     }
 
-    if (selectedConversation != null && selectedHost != null) {
+    val creatingForCurrentHost =
+        selectedConversation != null && selectedConversationHost == selectedHost
+    if (creatingForCurrentHost) {
         val conv = selectedConversation!!
         // key(conv.id): each conversation gets its OWN state (transcript,
         // chosen model, scroll position, live rows). Without it, opening a
@@ -67,7 +82,7 @@ fun MainScreen() {
                 // screen also reads it from the snapshot.
                 workspaceId = conv.workspace ?: "",
                 host = selectedHost!!,
-                onBack = { selectedConversation = null }
+                onBack = { selectedConversation = null; selectedConversationHost = null }
             )
         }
     }

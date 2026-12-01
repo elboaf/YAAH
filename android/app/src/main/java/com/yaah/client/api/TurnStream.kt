@@ -92,7 +92,8 @@ internal fun parseTurnEvent(line: String): TurnEvent? = try {
     else TurnEvent(
         type = type,
         text = obj.optString("text", "").ifBlank { null },
-        message = obj.optString("message", "").ifBlank { null }
+        message = obj.optString("message", "").ifBlank { null },
+        kind = obj.optString("kind", "").ifBlank { null }
     )
 } catch (e: Exception) {
     null
