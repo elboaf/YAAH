@@ -3101,28 +3101,6 @@ async def _run_agent_claimed(
                 # (the turn completes) so a flaky provider never wedges it.
                 # (The per-model-call `usage` emission above already covered
                 # the turn's final call — this spot used to re-emit it.)
-                # Issue #557: checkpoint the just-finished prefix as
-                # this conversation's single slot-cache bin (the persona's
-                # BASE was already banked at the gate's bootstrap) - BEFORE the
-                # auxiliary completions below (verifier, then title), each of
-                # which would otherwise overwrite slot 0's content ahead of the
-                # save and wedge the prefix cache on the next gate restore.
-                # Run before the verifier so the bin holds the clean
-                # conversation prefix, not the verifier's prompt. Awaited
-                # INLINE - the next turn's gate must observe the post-save
-                # fingerprint; a detached save would race a fast follow-up
-                # turn. Runs on every natural stop (each verifier-loop
-                # iteration too), so the bin is refreshed before each auxiliary
-                # call. Best-effort: failures log, the turn still completes.
-                if include_history:
-                    await slotcache.flush(
-                        model=model_override,
-                        effort=effort_override,
-                        conversation_id=conversation_id,
-                        system_prompt=system_prompt,
-                        usage=state.get("usage"),
-                        tools=tools,
-                    )
                 # #844 Stage C: gate completion on the post-turn verifier. The
                 # model marks its own stop (no more tool calls); the verifier
                 # independently audits the durable objective against real
