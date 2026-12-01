@@ -1,8 +1,10 @@
-"""Issue #557: slot-cache spec rework - two cache points.
+"""Issue #557: slot-cache spec rework - BASE bin only (issue #953).
 
 1. BASE bin bootstrapped at the gate (aux [system] prefill + save) on the
    first message that needs it - independent of run completion.
-2. ONE per-conversation bin (conv-<id>.bin), overwritten at each turn end.
+
+No per-conversation bins: they were saved every turn-end and never reused
+(issue #953).
 
 No network: every server touch is faked. The live-API behavior itself was
 verified against the real router during fact-checking (see the issue);
@@ -18,7 +20,7 @@ import pytest
 from backend.agent import slotcache as sc
 
 
-# The turn's real tool list: every gate/flush call in this file passes it,
+# The turn's real tool list: every gate call in this file passes it,
 # because the aux bootstrap MUST carry the same tools the real calls will
 # (round-6: the template's tools block leads the rendered prompt).
 TOOLS = [{"type": "function", "function": {"name": "bash"}}]
@@ -32,18 +34,6 @@ TOOLS = [{"type": "function", "function": {"name": "bash"}}]
 def _led(*bins):
     return {"bins": list(bins)}
 
-
-CONV = {
-    "file": "conv-42.bin",
-    "kind": "turn",
-    "conversation_id": 42,
-    "n_tokens": 100,
-    "n_written": 1000,
-    "boot": "bootA",
-    "id_task_at_save": 7,
-    "prompt_key": "sys-x.bin",
-    "ts": 1,
-}
 
 BASE = {
     "file": "sys-x.bin",
@@ -71,42 +61,42 @@ def test_gate_skips_when_no_slot_info():
 
 def test_hot_when_boot_id_task_conversation_and_prompt_match():
     d = sc.decide(
-        {"id_task": 9}, dict(HOT_RECORD), "bootA", _led(CONV), 42, False, "sys-x.bin"
+        {"id_task": 9}, dict(HOT_RECORD), "bootA", _led(BASE), 42, False, "sys-x.bin"
     )
     assert d["action"] == "skip" and d["reason"] == "hot"
 
 
-def test_cold_on_id_task_change_restores_own_conv_bin():
+def test_cold_on_id_task_change_restores_base():
     d = sc.decide(
-        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV), 42, False, "sys-x.bin"
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(BASE), 42, False, "sys-x.bin"
     )
-    assert d == {"action": "restore", "bin": "conv-42.bin", "reason": "conv-bin"}
+    assert d == {"action": "restore", "bin": "sys-x.bin", "reason": "base-fallback"}
 
 
 def test_cold_on_boot_change_child_restart():
     d = sc.decide(
-        {"id_task": 9}, dict(HOT_RECORD), "bootB", _led(CONV), 42, False, "sys-x.bin"
+        {"id_task": 9}, dict(HOT_RECORD), "bootB", _led(BASE), 42, False, "sys-x.bin"
     )
-    assert d == {"action": "restore", "bin": "conv-42.bin", "reason": "conv-bin"}
+    assert d == {"action": "restore", "bin": "sys-x.bin", "reason": "base-fallback"}
 
 
 def test_recorded_task_id_none_is_cold():
     # A fresh child omits id_task entirely (verified live) - never hot.
     recorded = dict(HOT_RECORD, id_task=None)
     d = sc.decide(
-        {"id_task": None}, recorded, "bootA", _led(CONV), 42, False, "sys-x.bin"
+        {"id_task": None}, recorded, "bootA", _led(BASE), 42, False, "sys-x.bin"
     )
     assert d["action"] == "restore"
 
 
 def test_hot_rejected_when_prompt_head_changed():
     """Issue #557 review: a rebuilt system prompt (workspace move, prompt
-    edit) must break hotness AND conv-bin eligibility."""
+    edit) must break hotness AND base-bin eligibility."""
     d = sc.decide(
         {"id_task": 9},
         dict(HOT_RECORD, prompt_key="sys-old.bin"),
         "bootA",
-        _led(CONV),
+        _led(),
         42,
         False,
         "sys-new.bin",
@@ -119,7 +109,7 @@ def test_stale_prompt_head_falls_back_to_current_base():
         {"id_task": 9},
         dict(HOT_RECORD, prompt_key="sys-old.bin"),
         "bootA",
-        _led(CONV, dict(BASE, file="sys-new.bin", prompt_key="sys-new.bin")),
+        _led(dict(BASE, file="sys-new.bin", prompt_key="sys-new.bin")),
         42,
         False,
         "sys-new.bin",
@@ -127,13 +117,13 @@ def test_stale_prompt_head_falls_back_to_current_base():
     assert d == {"action": "restore", "bin": "sys-new.bin", "reason": "base-fallback"}
 
 
-def test_conv_bin_of_other_prompt_head_is_invisible():
-    """A conv bin baked under an old prompt head must not be restored."""
+def test_base_bin_of_other_prompt_head_is_invisible():
+    """A BASE bin baked under an old prompt head must not be restored."""
     d = sc.decide(
         {"id_task": 9},
         dict(HOT_RECORD, prompt_key="sys-old.bin"),
         "bootA",
-        _led(dict(CONV, prompt_key="sys-old.bin")),
+        _led(dict(BASE, file="sys-old.bin", prompt_key="sys-old.bin")),
         42,
         False,
         "sys-new.bin",
@@ -149,11 +139,11 @@ def test_new_conversation_never_hot_restores_base():
 
 
 def test_new_conversation_without_base_bootstraps():
-    d = sc.decide({"id_task": 9}, None, "bootA", _led(CONV), 77, True, "sys-none.bin")
+    d = sc.decide({"id_task": 9}, None, "bootA", _led(), 77, True, "sys-none.bin")
     assert d == {"action": "bootstrap", "bin": "sys-none.bin", "reason": "need-base"}
 
 
-def test_existing_conversation_without_conv_bin_falls_back_to_base():
+def test_existing_conversation_falls_back_to_base():
     d = sc.decide(
         {"id_task": 9}, None, "bootA", _led(BASE), 42, False, "sys-x.bin"
     )
@@ -235,22 +225,10 @@ def test_base_bin_name_ignores_volatile_tail():
     )
 
 
-def test_conv_bin_name_is_one_stable_file_per_conversation():
-    assert sc.conv_bin_name(42) == "conv-42.bin"
-    assert sc.conv_bin_name("42") == "conv-42.bin"
-
-
 def test_upsert_replaces_same_name():
-    ledger = sc._upsert_bin(_led(), dict(CONV))
-    ledger = sc._upsert_bin(ledger, dict(CONV, n_tokens=999))
+    ledger = sc._upsert_bin(_led(), dict(BASE))
+    ledger = sc._upsert_bin(ledger, dict(BASE, n_tokens=999))
     assert len(ledger["bins"]) == 1 and ledger["bins"][0]["n_tokens"] == 999
-
-
-def test_cached_tokens_from_usage_blob():
-    assert sc.cached_tokens({"prompt_tokens_details": {"cached_tokens": 8}}) == 8
-    assert sc.cached_tokens({"prompt_tokens_details": {"cached_tokens": 0}}) == 0
-    assert sc.cached_tokens(None) is None
-    assert sc.cached_tokens({}) is None
 
 
 # ---------------------------------------------------------------------------
@@ -459,37 +437,89 @@ async def test_probe_hits_router_surface_not_api_base(monkeypatch, clean_env):
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_aux_carries_turn_tools(
+async def test_record_post_task_keeps_next_gate_hot(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """ROUND6 live regression (2026-10-25/26): the gate's aux prefill used
-    to send tools=None. The chat template renders the tools block at the
-    HEAD of the prompt, so the banked BASE shared ~no prefix with any real
-    call (which always carries the tool schemas) - sys restores landed and
-    still matched ~0 tokens, every new conversation paid full prefill.
-    Controlled probe on the live router: identical system text matched
-    1181/1192 tokens tool-less, 0/1448 once tools rode along.
+    """Issue #953 follow-up / CodeRabbit Major regression: removing the
+    turn-end flush left no code recording the slot's id_task AFTER the
+    turn's completions ran. The completions advance id_task, so the next
+    gate's hot-check (boot + id_task + conversation + prompt_key match)
+    failed and the conversation went cold (BASE fallback, full re-prefill).
 
-    The aux bootstrap (and the warm-up) must therefore carry the SAME
-    tools list the turn's real calls will send."""
+    record_post_task() must refresh the recorded id_task post-turn so the
+    next gate stays hot - WITHOUT saving a bin."""
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Seed the persona BASE so a non-hot next gate falls back to base-fallback
+    # (distinguishable from "hot"), never bootstraps.
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # Turn 1: gate establishes the record at the slot's initial id_task.
     chats: list = []
     _fake_chat(monkeypatch, chats)
-
-    turn_tools = [
-        {"type": "function", "function": {"name": "bash",
-                                          "description": "shell"}},
-        {"type": "function", "function": {"name": "read_file"}},
-    ]
     await sc.gate(
-        model="", effort="", conversation_id=43,
-        is_new_conversation=True, system_prompt="S" * 2000,
-        tools=turn_tools,
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
     )
-    assert len(chats) == 1
-    assert chats[0]["tools"] == turn_tools
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    pre = sc._SLOT_STATE[key]
+
+    # The turn's completions advanced the slot's id_task.
+    ADVANCED = 99
+    router.slot = _slot_payload(ADVANCED)
+
+    # BEFORE record_post_task: the recorded id_task is the pre-turn value,
+    # so the next gate's hot-check fails -> the bug (goes cold).
+    from backend.agent import slotcache as _sc_mod
+    base_name = _sc_mod.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    before = _sc_mod.decide(
+        {"id_task": ADVANCED}, pre, boot, {}, 42, False, base_name
+    )
+    assert before["reason"] != "hot"
+
+    # record_post_task refreshes the recorded id_task to the post-turn value.
+    await sc.record_post_task(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    after = sc._SLOT_STATE[key]
+    assert after["id_task"] == ADVANCED
+    assert after["conversation_id"] == 42
+    assert after["prompt_key"] == base_name
+
+    # AFTER record_post_task: the next gate's hot-check matches -> hot.
+    after_decision = _sc_mod.decide(
+        {"id_task": ADVANCED}, after, boot, {}, 42, False, base_name
+    )
+    assert after_decision["reason"] == "hot"
+
+    # No bin was saved by record_post_task (the conv-bin removal stands).
+    assert not any("action=save" in u for u, _ in router.posts)
+
+
+@pytest.mark.asyncio
+async def test_record_post_task_requires_tools(
+    monkeypatch, clean_env, router_cfg,
+):
+    """record_post_task() mirrors gate(): tools key the prompt head, so a
+    tools-less call is skipped (a tools-less prompt_key would not match the
+    next gate)."""
+    router = _Router()
+    router.install(monkeypatch)
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    sc._SLOT_STATE[sc._state_key("http://h:8080/v1", "x2.m")] = {
+        "boot": "bootA", "conversation_id": 42, "id_task": 5, "prompt_key": "sys-x.bin",
+    }
+    await sc.record_post_task(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=None,
+    )
+    # No probe ran (tools-less => skip before re-probe).
+    assert router.gets == []
 
 
 @pytest.mark.asyncio
@@ -523,7 +553,7 @@ async def test_stale_sys_bin_dropped_and_fresh_base_bootstrapped(
     """ROUND6C live regression (2026-10-26): the user deleted the bins on
     the router; the ledger still listed one. Every new conversation then
     restored a nonexistent file (HTTP 500), returned, and NOTHING ever
-    bootstrapped again - and the turn-end flush skipped the conv save.
+    bootstrapped again.
     Permanent bankless state + full prefill forever. The gate must drop
     the dead entry AND bootstrap a fresh BASE in the same turn."""
     router = _Router()
@@ -568,25 +598,22 @@ async def test_stale_sys_bin_dropped_and_fresh_base_bootstrapped(
 
 
 @pytest.mark.asyncio
-async def test_stale_conv_bin_falls_back_to_live_base(
+async def test_stale_base_bin_dropped_and_bootstrapped(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """A stale CONV bin must not cost a bootstrap prefill when the persona
-    BASE is intact: drop the conv entry, restore the BASE instead."""
+    """A stale BASE bin: the restore is attempted once, the dead entry is
+    dropped, and the turn bootstraps a fresh BASE in the same turn."""
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
     sc._write_ledger(
         "http://h:8080/v1", "x2.m",
-        {"bins": [
-            dict(BASE, file=base, prompt_key=base),
-            dict(CONV, file="conv-46.bin", prompt_key=base),
-        ]},
+        {"bins": [dict(BASE, file=base, prompt_key=base)]},
     )
     chats: list = []
     _fake_chat(monkeypatch, chats)
-    router.fail_restores.add("conv-46.bin")
+    router.fail_restores.add(base)
 
     await sc.gate(
         model="", effort="", conversation_id=46,
@@ -594,12 +621,13 @@ async def test_stale_conv_bin_falls_back_to_live_base(
         tools=TOOLS,
     )
 
-    assert ("http://h:8080/slots/0?action=restore", "conv-46.bin") in router.posts
     assert ("http://h:8080/slots/0?action=restore", base) in router.posts
-    assert chats == []  # no aux prefill: the BASE fallback sufficed
+    # The aux bootstrap ran in the SAME turn and saved a fresh BASE.
+    assert len(chats) == 1
+    saves = [f for u, f in router.posts if "action=save" in u]
+    assert saves and saves[0] == base
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    files = [b["file"] for b in ledger["bins"]]
-    assert "conv-46.bin" not in files and base in files
+    assert [b["file"] for b in ledger["bins"]] == [base]
 
 
 def test_build_payload_max_tokens_opt_in():
@@ -650,84 +678,8 @@ async def test_bootstrap_prefill_failure_is_contained(monkeypatch, tmp_path, cle
         is_new_conversation=True, system_prompt="S" * 2000,
                   tools=TOOLS)
     assert router.posts == []  # nothing was saved
-    # But the observation IS recorded: the turn-end flush must still run
-    # (round-4: a failed bootstrap used to disable the conv save too).
+    # But the observation IS recorded, so hotness bookkeeping survives.
     assert sc._SLOT_STATE
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_failure_still_allows_turn_end_flush(monkeypatch, tmp_path, clean_env, router_cfg):
-    """Live diagnosis 2026-10-25: a failed BASE bootstrap used to leave no
-    observation record, which silently disabled the turn-end conv save.
-    The flush must still checkpoint the conversation."""
-    router = _Router()
-    router.install(monkeypatch)
-    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
-    _fake_chat(monkeypatch, [], raise_exc=RuntimeError("template on fire"))
-
-    await sc.gate(model="", effort="", conversation_id=42,
-                  is_new_conversation=True, system_prompt="S" * 2000,
-                  tools=TOOLS)
-    # The probe succeeded, so the conversation is recorded for the flush
-    # even though the bootstrap degraded.
-    assert sc._SLOT_STATE
-
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000, usage=None,
-                  tools=TOOLS)
-    assert any(f.startswith("conv-") for _, f in router.posts)
-    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert any(b["kind"] == "turn" for b in ledger["bins"])
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_failure_still_allows_turn_end_flush(monkeypatch, tmp_path, clean_env, router_cfg):
-    """Live diagnosis 2026-10-25: a failed BASE bootstrap used to leave no
-    observation record, which silently disabled the turn-end conv save.
-    The flush must still checkpoint the conversation."""
-    router = _Router()
-    router.install(monkeypatch)
-    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
-    _fake_chat(monkeypatch, [], raise_exc=RuntimeError("template on fire"))
-
-    await sc.gate(model="", effort="", conversation_id=42,
-                  is_new_conversation=True, system_prompt="S" * 2000,
-                  tools=TOOLS)
-    # The probe succeeded, so the conversation is recorded for the flush
-    # even though the bootstrap degraded.
-    assert sc._SLOT_STATE
-
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000, usage=None,
-                  tools=TOOLS)
-    assert any(f.startswith("conv-") for _, f in router.posts)
-    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert any(b["kind"] == "turn" for b in ledger["bins"])
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_failure_still_allows_turn_end_flush(monkeypatch, tmp_path, clean_env, router_cfg):
-    """Live diagnosis 2026-10-25: a failed BASE bootstrap used to leave no
-    observation record, which silently disabled the turn-end conv save.
-    The flush must still checkpoint the conversation."""
-    router = _Router()
-    router.install(monkeypatch)
-    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
-    _fake_chat(monkeypatch, [], raise_exc=RuntimeError("template on fire"))
-
-    await sc.gate(model="", effort="", conversation_id=42,
-                  is_new_conversation=True, system_prompt="S" * 2000,
-                  tools=TOOLS)
-    # The probe succeeded, so the conversation is recorded for the flush
-    # even though the bootstrap degraded.
-    assert sc._SLOT_STATE
-
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000, usage=None,
-                  tools=TOOLS)
-    assert any(f.startswith("conv-") for _, f in router.posts)
-    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert any(b["kind"] == "turn" for b in ledger["bins"])
 
 
 @pytest.mark.asyncio
@@ -743,8 +695,7 @@ async def test_bootstrap_skips_short_system_prompt(monkeypatch, tmp_path, clean_
         is_new_conversation=True, system_prompt="S" * 100,
                   tools=TOOLS)
     assert chats == [] and router.posts == []
-    # But the gate still recorded the observation so the turn-end flush
-    # is allowed to checkpoint the conversation.
+    # But the gate still recorded the observation for hotness bookkeeping.
     assert sc._SLOT_STATE
 
 
@@ -828,7 +779,7 @@ async def test_new_conversation_restores_base_without_prefill(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_turn_end_flush_saves_and_stays_hot(monkeypatch, tmp_path, clean_env, router_cfg):
+async def test_hot_skip_after_restore_stays_hot(monkeypatch, tmp_path, clean_env, router_cfg):
     router = _Router()
     router.install(monkeypatch)
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
@@ -840,11 +791,6 @@ async def test_turn_end_flush_saves_and_stays_hot(monkeypatch, tmp_path, clean_e
                   tools=TOOLS)
     # The persona BASE already existed: the gate restored it, no prefill.
     assert chats == []
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000,
-                   usage={"prompt_tokens_details": {"cached_tokens": 5}},
-                  tools=TOOLS)
-
     # Same conversation continues: gate must SKIP (recorded fingerprint
     # matches) and not restore over the fresher hot tail.
     posts_after_t1 = len(router.posts)
@@ -852,27 +798,6 @@ async def test_turn_end_flush_saves_and_stays_hot(monkeypatch, tmp_path, clean_e
                   is_new_conversation=False, system_prompt="S" * 2000,
                   tools=TOOLS)
     assert len(router.posts) == posts_after_t1  # hot: nothing posted
-    # The turn-2 flush then re-saves THE SAME bin name.
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000,
-                   usage={"prompt_tokens_details": {"cached_tokens": 5}},
-                  tools=TOOLS)
-    saves = [f for _, f in router.posts if f.startswith("conv-")]
-    assert saves == ["conv-42.bin", "conv-42.bin"]
-    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    convs = [b for b in ledger["bins"] if b["kind"] == "turn"]
-    assert len(convs) == 1  # overwritten in the ledger, not accumulated
-
-
-@pytest.mark.asyncio
-async def test_flush_without_gate_is_noop(monkeypatch, tmp_path, clean_env, router_cfg):
-    router = _Router()
-    router.install(monkeypatch)
-    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000, usage=None,
-                  tools=TOOLS)
-    assert router.posts == []
 
 
 @pytest.mark.asyncio
@@ -885,9 +810,6 @@ async def test_degrade_paths_never_raise(monkeypatch, tmp_path, clean_env, route
     _fake_chat(monkeypatch, [], raise_exc=RuntimeError("prefill on fire"))
     await sc.gate(model="", effort="", conversation_id=1,
                   is_new_conversation=True, system_prompt="S" * 2000,
-                  tools=TOOLS)
-    await sc.flush(model="", effort="", conversation_id=1,
-                   system_prompt="S" * 2000, usage=None,
                   tools=TOOLS)
 
 
@@ -917,7 +839,7 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
     bins wiped) -> the gate still warms the child and bootstraps the
     BASE from the same load the turn's real call would trigger anyway.
     Before the fix this gate returned silently, the turn paid the full
-    ~11.5k-token head prefill, and the flush skipped too - so every
+    ~11.5k-token head prefill, so every
     subsequent cold start paid it again."""
     router = _Router()
     router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
@@ -962,12 +884,8 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
     assert ("http://h:8080/slots/0?action=save", base) in router.posts
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
     assert any(b["file"] == base and b["kind"] == "base" for b in ledger["bins"])
-    # The gate recorded ownership, so the turn-end flush checkpoints this
-    # conversation (the costliest turn banks the conv bin too).
+    # The gate recorded ownership for the conversation.
     assert sc._SLOT_STATE
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000, usage=None, tools=TOOLS)
-    assert any(f == "conv-42.bin" for _, f in router.posts)
 
 
 @pytest.mark.asyncio
@@ -1017,8 +935,8 @@ async def test_unloaded_preset_with_seed_warms_and_restores(
 async def test_unloaded_cold_warmup_fails_degrades(monkeypatch, tmp_path, clean_env, router_cfg):
     """Issue #699 scope guard: if the child never comes up (re-probe
     after the warm load still says unloaded), the gate degrades exactly
-    as before - no bootstrap, no BASE, no gate record, so the turn-end
-    flush skips and the turn proceeds uncached."""
+    as before - no bootstrap, no BASE, no gate record, so the turn
+    proceeds uncached."""
     router = _Router()
     router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
     router.install(monkeypatch)
@@ -1042,10 +960,6 @@ async def test_unloaded_cold_warmup_fails_degrades(monkeypatch, tmp_path, clean_
     assert not router.posts
     assert sc._SLOT_STATE == {}
     assert not (tmp_path / "led.json").exists()
-    # And the flush skips: no gate ownership record was made.
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000, usage=None, tools=TOOLS)
-    assert not router.posts
 
 
 @pytest.mark.asyncio
@@ -1144,50 +1058,12 @@ async def test_unloaded_preset_router_error_stays_silent(
     assert chats == []
 
 
-@pytest.mark.asyncio
-async def test_flush_survives_one_probe_blip(
-    monkeypatch, tmp_path, clean_env, router_cfg,
-):
-    """ROUND5: a transient probe failure at turn end must not erase the
-    save this turn earned (one bounded retry, then the save lands)."""
-    router = _Router()
-    router.install(monkeypatch)
-    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
-    await sc.gate(model="", effort="", conversation_id=42,
-                  is_new_conversation=True, system_prompt="S" * 2000,
-                  tools=TOOLS)
-    assert any("action=restore" in u for u, _ in router.posts)
-
-    real_probe = sc._probe
-    state = {"calls": 0}
-
-    async def flaky(api_base, preset):
-        state["calls"] += 1
-        if state["calls"] == 1:
-            return None  # one blip
-        return await real_probe(api_base, preset)
-
-    monkeypatch.setattr(sc, "_probe", flaky)
-    await sc.flush(model="", effort="", conversation_id=42,
-                   system_prompt="S" * 2000,
-                  tools=TOOLS)
-    assert state["calls"] >= 2
-    conv = sc.conv_bin_name(42)
-    assert any(fn == conv for u, fn in router.posts if "action=save" in u)
-
-
 def test_warm_candidate_matrix():
     base = dict(BASE, file="sys-x.bin", prompt_key="sys-x.bin")
-    conv = dict(CONV, prompt_key="sys-x.bin")
-    # New conversation: the seed is the warm target.
-    assert sc._warm_candidate(_led(base), 42, True, "sys-x.bin") == "sys-x.bin"
-    assert sc._warm_candidate(_led(base), 42, True, "sys-other.bin") is None
-    # Existing conversation: its own conv bin wins.
-    assert sc._warm_candidate(_led(base, conv), 42, False, "sys-x.bin") == "conv-42.bin"
-    # Existing conversation, no conv bin: seed-fallback.
-    assert sc._warm_candidate(_led(base), 42, False, "sys-x.bin") == "sys-x.bin"
+    assert sc._warm_candidate(_led(base), "sys-x.bin") == "sys-x.bin"
+    assert sc._warm_candidate(_led(base), "sys-other.bin") is None
     # Nothing banked: not worth a load cycle.
-    assert sc._warm_candidate(_led(), 42, False, "sys-x.bin") is None
+    assert sc._warm_candidate(_led(), "sys-x.bin") is None
 
 
 @pytest.mark.asyncio
