@@ -2,6 +2,7 @@ package com.yaah.client.api
 
 import com.yaah.client.model.*
 import retrofit2.http.*
+import retrofit2.http.Streaming
 import retrofit2.Response
 import retrofit2.http.Body
 
@@ -54,7 +55,11 @@ interface YaahApiService {
     @GET("api/remote/host/running")
     suspend fun hostRunning(): Response<HostRunning>
 
-    /** Run one turn on the desktop. Streams NDJSON; read with [streamTurn]. */
+    /** Run one turn on the desktop. Streams NDJSON; read with [streamTurn].
+     *  @Streaming is load-bearing: without it Retrofit buffers the whole
+     *  response before returning, so the read loop in [streamTurn] would
+     *  never see events until the desktop run ends. */
+    @Streaming
     @POST("api/remote/host/conversations/{conversationId}/turns")
     suspend fun startHostTurn(
         @Path("conversationId") conversationId: Int,

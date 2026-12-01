@@ -3491,7 +3491,14 @@ async def api_remote_host_turn(conversation_id: int, body: RemoteHostTurn):
     if conv is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     turn_workspace = conv.get("workspace") or ""
-    turn_model, turn_effort, subagent_scope = _resolve_turn_scope(conv, None)
+    # Agent-pinned chats resolve model/effort/sub-agent scope through their
+    # owning agent (#51/#76), exactly like the desktop turn route. The
+    # conversation row stores empty model/effort for these chats, so resolving
+    # from the row alone would fall back to the global defaults.
+    agent = None
+    if (conv.get("chat_type") or "chat") == "agent":
+        agent = await get_agent_for_conversation(conversation_id)
+    turn_model, turn_effort, subagent_scope = _resolve_turn_scope(conv, agent)
     # The thin client's model picker sends a complete "provider::model" key.
     # An explicit pick replaces the chat's pinned model for this turn only.
     turn_model = qualify_model_scope(body.model_override) or turn_model

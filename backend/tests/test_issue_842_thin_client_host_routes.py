@@ -200,6 +200,45 @@ async def test_thin_client_turn_honours_an_explicit_model_pick(_host, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_thin_client_turn_resolves_an_agent_pinned_chat_through_its_agent(_host, monkeypatch):
+    """An agent-pinned chat must run on the agent's model/effort, exactly like
+    the desktop turn route. The conversation row stores empty model/effort for
+    these chats, so resolving from the row alone would fall back to the global
+    defaults and ignore the agent's settings."""
+    import uuid
+
+    from backend.db.database import (
+        create_agent,
+        create_conversation,
+        get_agent_for_conversation,
+    )
+    from backend.tests.test_scheduler import make_agent
+
+    cid = await create_conversation("agent chat", chat_type="agent", model="", effort="")
+    await create_agent(make_agent(
+        workspace="C:/ws",
+        conversation_id=cid,
+        model="groq::llama-3.3-70b",
+        effort="high",
+        subagent_model="groq::llama-3.3-70b",
+    ))
+    calls = _stub_runner(monkeypatch, ['{"type": "done"}\n'])
+
+    async with await _client() as c:
+        res = await c.post(
+            f"/api/remote/host/conversations/{cid}/turns",
+            json={"message": "hi"}, headers=HEADERS,
+        )
+    assert res.status_code == 200, res.text
+    assert len(calls) == 1, calls
+    assert calls[0]["model_override"] == "groq::llama-3.3-70b"
+    assert calls[0]["effort_override"] == "high"
+    assert calls[0]["subagent_scope"] == "groq::llama-3.3-70b"
+    # The agent that owns the chat must still be the one resolved.
+    assert (await get_agent_for_conversation(cid))["conversation_id"] == cid
+
+
+@pytest.mark.asyncio
 async def test_thin_client_turn_404s_for_an_unknown_conversation(_host, monkeypatch):
     calls = _stub_runner(monkeypatch, [])
     async with await _client() as c:
