@@ -18,10 +18,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.yaah.client.api.TurnOutcome
 import com.yaah.client.api.YaahClient
-import com.yaah.client.model.ModelOption
-import com.yaah.client.model.RemoteSnapshot
-import com.yaah.client.model.TurnRequest
+import com.yaah.client.api.streamTurn
+import com.yaah.client.model.*
 import com.yaah.client.util.Store
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +30,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val POLL_INTERVAL_MS = 5_000L
+private const val RUNNING_POLL_MS = 2_000L
+
+/** One row of the transcript: a stored message, or a live note from the
+ *  desktop's turn stream (streamed text, an error, a tool name). */
+sealed class TranscriptRow {
+    abstract val key: String
+
+    data class Stored(val message: MessageItem) : TranscriptRow() {
+        override val key: String get() = "m_${message.message_id}"
+    }
+
+    data class Live(val id: Int, val kind: String, val text: String) : TranscriptRow() {
+        override val key: String get() = "live_$id"
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -40,6 +55,7 @@ fun ConversationDetailScreen(
     host: HostEntry,
     onBack: () -> Unit
 ) {
+    val convNum = convId.toIntOrNull() ?: -1
     var workspace by remember { mutableStateOf(workspaceId) }
     var details by remember { mutableStateOf<RemoteSnapshot?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -48,6 +64,11 @@ fun ConversationDetailScreen(
     var running by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
+    // Rows the desktop streams while a turn is live. Cleared when the stored
+    // transcript catches up (the desktop saves each message when it ends).
+    var liveRows by remember { mutableStateOf<List<TranscriptRow.Live>>(emptyList()) }
+    var lastError by remember { mutableStateOf<String?>(null) }
+    var liveId by remember { mutableStateOf(0) }
 
     // The model chosen for this conversation. Start from what was persisted
     // last session; once a snapshot loads, fall back to the server's model so
@@ -97,39 +118,60 @@ fun ConversationDetailScreen(
         }
     }
 
-    // Poll the authoritative running-turn list so the send control can flip to
-    // a stop button while a run is live for this conversation. Keyed on
-    // convId+host so reconnecting restarts it. Independent of the snapshot
-    // poller: a failed status fetch must not tear the screen down.
+    // Poll the desktop for its live runs (by local conversation id) so the
+    // send control flips to a stop control while a turn is live. This also
+    // sees runs started from the desktop window itself.
     LaunchedEffect(convId, host) {
         while (true) {
-            try {
-                val resp = withContext(Dispatchers.IO) {
-                    YaahClient(host.baseUrl, host.passphrase)
-                        .getService().runningAgents("local")
+            if (convNum > 0) {
+                try {
+                    val resp = withContext(Dispatchers.IO) {
+                        YaahClient(host.baseUrl, host.passphrase).getService().hostRunning()
+                    }
+                    running = resp.body()?.running?.contains(convNum) ?: false
+                } catch (e: Exception) {
+                    Log.e("YaahClient", "Failed to load running state: ${e.message}")
                 }
-                running = resp.body()?.running?.any { it.toString() == convId } ?: false
-            } catch (e: Exception) {
-                Log.e("YaahClient", "Failed to load running state: ${e.message}")
             }
-            delay(4_000L)
+            delay(RUNNING_POLL_MS)
         }
     }
 
-    // Auto-scroll to the newest message whenever the list grows. Keyed on the
-    // message count so reading older messages (same count) doesn't yank the
-    // user back to the bottom. Poll until the newest item has laid out, then
-    // jump to it — avoids an experimental-API dependency.
-    LaunchedEffect(details?.messages?.size) {
-        val count = details?.messages?.size ?: 0
-        if (count == 0) return@LaunchedEffect
+    // Auto-scroll to the newest message whenever the transcript GROWS: a new
+    // message arrives, or the desktop streams new output. Keyed on the row
+    // count, so reading older messages (same count) never yanks the view back
+    // to the bottom. On first load this also lands the view on the newest
+    // message instead of the oldest.
+    val rows = remember(details, liveRows) { buildRows(details?.messages, liveRows) }
+    LaunchedEffect(rows.size) {
+        if (rows.isEmpty()) return@LaunchedEffect
+        val target = rows.lastIndex
+        // Step 1: bring the newest row into the measured window. This needs
+        // no prior layout: it asks the list to place that index at the top.
         var attempts = 0
-        while (attempts++ < 100) {
-            if (listState.layoutInfo?.visibleItemsInfo?.any { it.index == count - 1 } == true) {
-                listState.animateScrollToItem(index = count - 1)
+        while (attempts++ < 50) {
+            try {
+                listState.scrollToItem(target)
+                break
+            } catch (e: Exception) {
+                delay(20)
+            }
+        }
+        // Step 2: the newest row is now at the TOP of the view. For a chat
+        // the view must show the BOTTOM of the transcript. Scroll forward by
+        // the newest row's measured height; the list stops at its true end,
+        // which is exactly the bottom when the last row is shorter than the
+        // view. (Older rows above keep their position, so history is intact.)
+        attempts = 0
+        while (attempts++ < 50) {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull { it.index == target }
+            if (last != null) {
+                // Re-request with the offset so the list clamps at its end.
+                listState.scrollToItem(target, last.size)
                 break
             }
-            delay(30)
+            delay(20)
         }
     }
 
@@ -202,13 +244,20 @@ fun ConversationDetailScreen(
                     }
                 }
 
-                // Messages area
+                // Messages area. state = listState is what lets the scroll
+                // commands above reach the list the user sees.
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(8.dp)
                 ) {
-                    itemsIndexed(details?.messages ?: emptyList(), key = { i, msg -> "${i}_${msg.message_id}" }) { _, msg ->
-                        FormattedMessageBubble(msg, isUser = msg.role == "user")
+                    itemsIndexed(rows, key = { _, row -> row.key }) { _, row ->
+                        when (row) {
+                            is TranscriptRow.Stored ->
+                                FormattedMessageBubble(row.message, isUser = row.message.safeRole == "user")
+                            is TranscriptRow.Live ->
+                                LiveRow(row)
+                        }
                         Spacer(modifier = Modifier.height(4.dp))
                     }
                 }
@@ -234,33 +283,21 @@ fun ConversationDetailScreen(
                             trailingIcon = {
                                 IconButton(
                                     onClick = {
-                                        // A turn is live for this conversation: stop
-                                        // it instead of starting a new one (the
-                                        // backend would reject a second turn with
-                                        // 409). Flip the control via the running
-                                        // poller above.
                                         if (running) {
+                                            // A turn is live: stop it on the desktop.
                                             sending = true
                                             scope.launch {
                                                 try {
                                                     val resp = withContext(Dispatchers.IO) {
                                                         YaahClient(host.baseUrl, host.passphrase)
-                                                            .getService().cancelTurn("local", convId)
+                                                            .getService().cancelHostTurn(convNum)
                                                     }
-                                                    if (!resp.isSuccessful || resp.body()?.cancelled != true) {
-                                                        android.widget.Toast.makeText(
-                                                            context,
-                                                            "Failed to stop the run.",
-                                                            android.widget.Toast.LENGTH_LONG
-                                                        ).show()
+                                                    if (!resp.isSuccessful) {
+                                                        lastError = "Failed to stop the run (HTTP ${resp.code()})."
                                                     }
                                                 } catch (e: Exception) {
                                                     Log.e("YaahClient", "Failed to cancel turn: ${e.message}")
-                                                    android.widget.Toast.makeText(
-                                                        context,
-                                                        "Failed to stop the run: ${e.message}",
-                                                        android.widget.Toast.LENGTH_LONG
-                                                    ).show()
+                                                    lastError = "Failed to stop the run: ${e.message}"
                                                 } finally {
                                                     sending = false
                                                 }
@@ -271,25 +308,66 @@ fun ConversationDetailScreen(
                                         val msg = input
                                         input = ""
                                         sending = true
+                                        lastError = null
+                                        liveRows = emptyList()
                                         scope.launch {
                                             try {
-                                                sendChatMessage(host, convId, msg, workspace, model)
-                                                // One immediate reload for feedback, then the
-                                                // poller keeps the thread live.
-                                                fetchSnapshot(host, convId)?.let {
-                                                    details = it
-                                                    it.conversation.workspace?.let { w -> workspace = w }
+                                                val service = YaahClient(host.baseUrl, host.passphrase).getService()
+                                                when (val o = streamTurn(
+                                                    service, convNum, msg, model
+                                                ) { ev ->
+                                                    // This callback runs on the IO thread. Write the
+                                                    // Compose state on the main thread.
+                                                    scope.launch {
+                                                        // Each event reaches the screen as the desktop writes it.
+                                                        if (ev.type == "text" && !ev.text.isNullOrBlank()) {
+                                                            liveRows = liveRows + TranscriptRow.Live(
+                                                                ++liveId, "text", ev.text
+                                                            )
+                                                        } else if (ev.type == "tool_start") {
+                                                            liveRows = liveRows + TranscriptRow.Live(
+                                                                ++liveId, "tool", "Running a tool..."
+                                                            )
+                                                        } else if (ev.type == "error") {
+                                                            lastError = ev.message ?: "The run failed."
+                                                        } else if (ev.type == "title" && !ev.text.isNullOrBlank()) {
+                                                            // The desktop names the chat after its first
+                                                            // successful turn. Show it at once; the next
+                                                            // snapshot poll carries the same value.
+                                                            details = details?.copy(
+                                                                conversation = details!!.conversation.copy(title = ev.text)
+                                                            )
+                                                        }
+                                                    }
+                                                }) {
+                                                    is TurnOutcome.Completed -> {
+                                                        if (o.errors.isNotEmpty()) lastError = o.errors.last()
+                                                        // One immediate reload: the desktop has saved
+                                                        // the messages when the stream ended.
+                                                        fetchSnapshot(host, convId)?.let {
+                                                            details = it
+                                                            it.conversation.workspace?.let { w -> workspace = w }
+                                                        }
+                                                    }
+                                                    is TurnOutcome.Refused -> {
+                                                        lastError = when (o.status) {
+                                                            409 -> "The desktop says this chat is already running. Wait for it to finish, then send again."
+                                                            404 -> "The desktop does not know this conversation any more."
+                                                            401 -> "The desktop refused the passphrase."
+                                                            0 -> "Could not reach the desktop: ${o.detail}"
+                                                            else -> "The desktop refused the message (HTTP ${o.status}): ${o.detail}"
+                                                        }
+                                                        // A refused turn did not use the message. Put it back so the user does not lose it.
+                                                        input = msg
+                                                    }
                                                 }
                                             } catch (e: Exception) {
                                                 Log.e("YaahClient", "Failed to send message: ${e.message}")
-                                                android.widget.Toast.makeText(
-                                                    context,
-                                                    "Failed to send: ${e.message}",
-                                                    android.widget.Toast.LENGTH_LONG
-                                                ).show()
+                                                lastError = "Failed to send: ${e.message}"
+                                                input = msg
                                             } finally {
-                                                loading = false
                                                 sending = false
+                                                liveRows = emptyList()
                                             }
                                         }
                                     },
@@ -307,6 +385,19 @@ fun ConversationDetailScreen(
                             }
                         )
                     }
+                }
+
+                // A failure is never silent: it shows under the composer until
+                // the next send clears it.
+                if (lastError != null) {
+                    Text(
+                        text = lastError!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
                 }
             }
         }
@@ -326,6 +417,36 @@ fun ConversationDetailScreen(
     }
 }
 
+/** The stored transcript, then any live rows the desktop is streaming. */
+private fun buildRows(
+    messages: List<MessageItem>?,
+    live: List<TranscriptRow.Live>
+): List<TranscriptRow> {
+    val stored = messages?.map { TranscriptRow.Stored(it) } ?: emptyList()
+    return if (live.isEmpty()) stored else stored + live
+}
+
+/** A row the desktop streamed while the turn is live. */
+@Composable
+private fun LiveRow(row: TranscriptRow.Live) {
+    val isText = row.kind == "text"
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+        )
+    ) {
+        Text(
+            text = if (isText) row.text else "⚙ ${row.text}",
+            style = if (isText) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(10.dp)
+        )
+    }
+}
+
 /** Fetch a conversation snapshot, or null if the request failed. */
 suspend fun fetchSnapshot(host: HostEntry, convId: String): RemoteSnapshot? {
     try {
@@ -340,38 +461,32 @@ suspend fun fetchSnapshot(host: HostEntry, convId: String): RemoteSnapshot? {
     }
 }
 
-suspend fun sendChatMessage(
-    host: HostEntry,
-    convId: String,
-    message: String,
-    workspaceId: String,
-    model: String?
-) {
-    val client = YaahClient(host.baseUrl, host.passphrase)
-    val turn = TurnRequest(
-        workspace = workspaceId,
-        model_override = model?.ifBlank { null },
-        message = message
-    )
-    withContext(Dispatchers.IO) {
-        val response = client.getService().sendTurn("local", convId, turn)
-        if (!response.isSuccessful) {
-            throw java.io.IOException("turn failed: HTTP ${response.code()} ${response.message().trim()}")
-        }
-    }
-}
-
 @Composable
 fun FormattedMessageBubble(msg: com.yaah.client.model.MessageItem, isUser: Boolean) {
     val bg = if (isUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface
     val text = if (isUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+
+    // System rows are machine lines, never agent messages (same rule as the
+    // desktop MessageView): the loop writes role='system' for the run's file
+    // summary and for failure markers. Before this, the file summary showed
+    // on the phone as a raw JSON bubble labelled "Agent".
+    if (msg.safeRole == "system") {
+        val content = msg.safeContent
+        val fileChanges = parseFileChanges(content)
+        if (fileChanges != null) {
+            FileChangesRow(fileChanges)
+        } else if (content.isNotBlank()) {
+            MachineLine(content)
+        }
+        return
+    }
 
     // Structured tool calls render as compact chips; tapping one inspects its
     // arguments, instead of dumping them as a big blob of text.
     val toolCalls = msg.tool_calls
     // Chips render on the assistant's tool *calls* (which carry the arguments);
     // tool-result messages show their result text instead, avoiding duplicate chips.
-    if (msg.role == "assistant" && !toolCalls.isNullOrEmpty()) {
+    if (msg.safeRole == "assistant" && !toolCalls.isNullOrEmpty()) {
         var selectedTool by remember { mutableStateOf<com.yaah.client.model.ToolCallItem?>(null) }
         ToolCallChips(toolCalls = toolCalls, onClick = { selectedTool = it })
         if (selectedTool != null) {
@@ -398,19 +513,117 @@ fun FormattedMessageBubble(msg: com.yaah.client.model.MessageItem, isUser: Boole
                 }
             )
         }
-        if (msg.content.isNotBlank()) {
+        if (msg.safeContent.isNotBlank()) {
             Spacer(modifier = Modifier.height(4.dp))
-            ContentBubble(msg.content, bg, text, isUser)
+            ContentBubble(msg.safeContent, bg, text, isUser)
         }
-    } else if (msg.role == "tool") {
+    } else if (msg.safeRole == "tool") {
         // A tool-result message carries its raw output as `content`. Fold it
         // into a single compact row instead of rendering the raw JSON/blob as
         // a full bubble: a labeled header with a one-line preview, expandable
         // to the full result on tap.
-        ToolResultRow(msg.content)
+        ToolResultRow(msg.safeContent)
     } else {
-        ContentBubble(msg.content, bg, text, isUser)
+        ContentBubble(msg.safeContent, bg, text, isUser)
     }
+}
+
+/** The run's net file changes, as the loop stores them: a system row whose
+ *  content is `{"file_changes": {files, added, deleted, commit, ...}}`. */
+internal data class FileChangesSummary(
+    val files: List<String>,
+    val added: Int,
+    val deleted: Int,
+    val commit: String?
+)
+
+/** Parse a system row's content as a file-change summary, or null when the
+ *  row is something else (a failure marker, for example). Mirrors the
+ *  desktop rule: JSON object with a truthy `file_changes` object. */
+internal fun parseFileChanges(content: String): FileChangesSummary? {
+    return try {
+        val obj = org.json.JSONObject(content.trim())
+        val fc = obj.optJSONObject("file_changes") ?: return null
+        val files = mutableListOf<String>()
+        fc.optJSONArray("files")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.optString("path", "")?.takeIf { it.isNotBlank() }?.let { files += it }
+            }
+        }
+        FileChangesSummary(
+            files = files,
+            added = fc.optInt("added", 0),
+            deleted = fc.optInt("deleted", 0),
+            commit = fc.optString("commit", "").ifBlank { null }
+        )
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/** Compact, collapsible file-change summary for one run (files, +/- counts,
+ *  commit). Same information as the desktop's FileChangesSummary, sized for
+ *  a phone. */
+@Composable
+private fun FileChangesRow(summary: FileChangesSummary) {
+    var expanded by remember { mutableStateOf(false) }
+    val label = buildString {
+        append("${summary.files.size} file")
+        if (summary.files.size != 1) append("s")
+        append(" changed")
+        if (summary.added > 0 || summary.deleted > 0) append("  +${summary.added} −${summary.deleted}")
+    }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clickable { expanded = !expanded },
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Text(
+                text = (if (expanded) "▾ " else "▸ ") + label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (expanded) {
+                if (summary.files.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    for (path in summary.files) {
+                        Text(
+                            text = path,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                summary.commit?.let {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "commit $it",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Any other system row (a failure marker): a slim machine line, not a
+ *  fake agent bubble. */
+@Composable
+private fun MachineLine(content: String) {
+    Text(
+        text = content,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+    )
 }
 
 /** A tool-result message: a compact labeled row with a collapsed preview that
