@@ -55,7 +55,7 @@ vi.mock('./api', async (importOriginal) => {
         downloading: false,
       }),
     ),
-    ttsVoices: vi.fn(() => Promise.resolve(['mes', 'ardy'])),
+    ttsVoices: vi.fn(() => Promise.resolve({ voices: ['mes', 'ardy'], models: [] })),
     getResolvedContextWindow: vi.fn(() => Promise.resolve({ context_window: 100000 })),
   }
 })
@@ -68,7 +68,6 @@ afterEach(() => cleanup())
 describe('#443 remote narration dialect', () => {
   it('hydrates the MOSS dialect and ref-clip picker, hiding OpenAI-only fields', async () => {
     render(<SettingsView onClose={() => {}} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Read aloud' }))
     await waitFor(() => expect(screen.getByRole('radiogroup', { name: 'Remote narration dialect' })).toBeTruthy())
     expect(screen.getByRole('radio', { name: 'MOSS' }).getAttribute('aria-checked')).toBe('true')
     expect(screen.getByRole('combobox', { name: 'MOSS language' })).toBeTruthy()
@@ -79,10 +78,11 @@ describe('#443 remote narration dialect', () => {
 
   it('saves the selected dialect and MOSS fields', async () => {
     render(<SettingsView onClose={() => {}} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Read aloud' }))
     await waitFor(() => expect(screen.getByRole('radiogroup', { name: 'Remote narration dialect' })).toBeTruthy())
     fireEvent.click(screen.getByRole('radio', { name: 'OpenAI-compatible' }))
-    fireEvent.click(screen.getByRole('button', { name: /^Save$/ }))
+    fireEvent.click(
+      screen.getAllByRole('button', { name: /^Save$/ }).find((b) => b.className.includes('bg-blue-600'))!,
+    )
     await waitFor(() => expect(updateConfig).toHaveBeenCalled())
     const calls = (updateConfig as ReturnType<typeof vi.fn>).mock.calls
     const args = calls[calls.length - 1]?.[0] as {

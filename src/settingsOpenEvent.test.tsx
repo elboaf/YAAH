@@ -74,7 +74,7 @@ describe('Settings page opens from the settings-opened event (#896)', () => {
     expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull()
     openSettings()
     await waitFor(() =>
-      expect(screen.getByLabelText('Settings sections')).toBeTruthy(),
+      expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy(),
     )
   })
 
@@ -84,13 +84,13 @@ describe('Settings page opens from the settings-opened event (#896)', () => {
     render(<App />)
     openSettings()
     await waitFor(() =>
-      expect(screen.getByLabelText('Settings sections')).toBeTruthy(),
+      expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy(),
     )
     listModelsMock.mockClear()
     globalsSpy.mockClear()
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     await waitFor(() =>
-      expect(screen.queryByLabelText('Settings sections')).toBeNull(),
+      expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull(),
     )
     expect(globalsSpy).toHaveBeenCalledTimes(1)
     expect(listModelsMock).toHaveBeenCalled()
