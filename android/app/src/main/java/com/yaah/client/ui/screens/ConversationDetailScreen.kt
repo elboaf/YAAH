@@ -156,8 +156,8 @@ fun ConversationDetailScreen(
     val atBottom by remember(listState) {
         derivedStateOf {
             val info = listState.layoutInfo
-            info.totalItemCount > 0 &&
-                info.visibleItemsInfo.lastOrNull()?.index == info.totalItemCount - 1
+            info.totalItemsCount > 0 &&
+                info.visibleItemsInfo.lastOrNull()?.index == info.totalItemsCount - 1
         }
     }
     // Whether the transcript has ever loaded, so the first load can always
@@ -484,12 +484,24 @@ private fun buildRows(
     preStreamStoredCount: Int = 0
 ): List<TranscriptRow> {
     val stored = messages?.map { TranscriptRow.Stored(it) } ?: emptyList()
-    // Hold back the stored messages saved during the current stream (the
-    // newest ones, indices at or after preStreamStoredCount) while live rows
-    // are still displayed; the snapshot will replace them.
+    // While live rows are displayed, hold back the stored messages saved
+    // during the current stream (the newest ones, indices at or after
+    // preStreamStoredCount) — they are duplicates the snapshot will replace.
+    // Exception: a user message saved at turn start has no live counterpart
+    // (liveRows only carries assistant text and tool notices), so it must
+    // stay visible. Keep every stored row up to and including the newest
+    // user message; hold back only the rows after it (assistant/system rows
+    // the stream is showing live).
     val liveNow = live.isNotEmpty()
     val keptStored = if (liveNow && preStreamStoredCount in 0..stored.size) {
-        stored.take(preStreamStoredCount)
+        val lastUser = stored.indexOfLast { it.message.safeRole == "user" }
+        if (lastUser >= preStreamStoredCount) {
+            // The sent message is persisted: show through it, suppress only
+            // the rows after it.
+            stored.take(lastUser + 1)
+        } else {
+            stored.take(preStreamStoredCount)
+        }
     } else {
         stored
     }

@@ -57,11 +57,13 @@ fun MainScreen() {
             scope = scope,
             host = selectedHost!!,
             onBack = { showHostPicker = true },
-            onConversationSelected = { conv ->
+            onConversationSelected = { conv, host ->
                 // The list passes its own host so a created chat opens only
-                // against the desktop that created it.
+                // against the desktop that created it. Storing the passed
+                // host (not selectedHost) keeps the binding if the user
+                // switches hosts while the create request is in flight.
                 selectedConversation = conv
-                selectedConversationHost = selectedHost
+                selectedConversationHost = host
             }
         )
     }
