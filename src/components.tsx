@@ -8056,7 +8056,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
       {/* Content column: the flat list of groups, each scrolling into view.
           The footer (Save/Cancel) is pinned to the bottom so it never scrolls
           away — same as the modal's footer. */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* The scroll container is capped on height so it always clips and
             shows a scrollbar when the list is taller than the panel.
 
