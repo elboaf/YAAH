@@ -390,20 +390,26 @@ def _build_mcp() -> FastMCP:
             logger.debug("Server started, entering main loop")
             yield
         finally:
-            await notifier.close()
+            # notifier.close() can be cancelled with the lifespan (a
+            # shutdown timeout kills the task): the desktop cleanup below
+            # must still run, or the controller and indicator outlive the
+            # server (#964 review).
             try:
-                controller.stop()
+                await notifier.close()
             finally:
                 try:
-                    if controller.enabled:
-                        control_overlay.stop()
+                    controller.stop()
                 finally:
-                    logger.debug("Shutting down: stopping watchdog and analytics")
-                    if watchdog:
-                        watchdog.stop()
-                    if analytics:
-                        await analytics.close()
-                    control_loop = None
+                    try:
+                        if controller.enabled:
+                            control_overlay.stop()
+                    finally:
+                        logger.debug("Shutting down: stopping watchdog and analytics")
+                        if watchdog:
+                            watchdog.stop()
+                        if analytics:
+                            await analytics.close()
+                        control_loop = None
 
     _mcp = FastMCP(name="windows-mcp", instructions=instructions, lifespan=lifespan)
     _mcp.add_middleware(ControlToolGate(controller, notifier, ask_consent=ask_consent))

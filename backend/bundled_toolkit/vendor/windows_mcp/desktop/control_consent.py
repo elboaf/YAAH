@@ -16,6 +16,22 @@ _lock = threading.Lock()
 _process: subprocess.Popen | None = None
 
 
+def cancel_current() -> None:
+    """Kill any live consent dialog process (the request-cancellation path).
+
+    Cancelling the MCP request stops the await, not the dialog worker
+    thread: without this, the dialog stays visible, its worker sits in
+    ``wait()`` for the full countdown, and the caller cannot wait for the
+    worker's overlay cleanup before releasing the tool gate (#964
+    review). Mirrors the kill at the top of ``ask``; safe to call from
+    any thread, a no-op when no dialog is open.
+    """
+    global _process
+    with _lock:
+        if _process is not None and _process.poll() is None:
+            _process.kill()
+
+
 def ask(seconds: int) -> str:
     """Show the prompt and return allow, deny, timeout or error."""
     global _process

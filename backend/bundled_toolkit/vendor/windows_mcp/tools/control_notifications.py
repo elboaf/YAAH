@@ -225,10 +225,39 @@ class ControlToolGate(Middleware):
         if self.ask_consent is None or not self.controller.open_consent():
             return
         answer = "error"
+        worker: asyncio.Future | None = None
         try:
-            answer = await asyncio.to_thread(
-                self.ask_consent, self.controller.consent_countdown_seconds
+            worker = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self.ask_consent, self.controller.consent_countdown_seconds
+                )
             )
+            # Shielded: a request cancellation must NOT propagate into
+            # the worker future, or the join below would return on a
+            # future that was cancelled (thread still running) instead
+            # of waiting out the thread.
+            answer = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # The request is dead but the dialog worker thread is not: it
+            # is still showing the consent dialog. Kill the dialog so the
+            # worker returns promptly, then WAIT for it — its cleanup
+            # (overlay consent state) must land before close_consent()
+            # releases the gate, or it can clear the NEXT request's
+            # indicator (#964 review).
+            from windows_mcp.desktop import control_consent
+
+            control_consent.cancel_current()
+            if worker is not None:
+                try:
+                    await asyncio.wait({worker})
+                    # Report what the person actually clicked, when the
+                    # worker got that far (a deny must still mark the
+                    # coordinator declined).
+                    if worker.done() and not worker.cancelled():
+                        answer = worker.result()
+                except BaseException:  # noqa: BLE001 — a second cancel must not skip the wait
+                    pass
+            raise
         except Exception:
             logger.exception("AI control consent prompt failed")
         finally:

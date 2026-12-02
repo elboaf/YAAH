@@ -43,7 +43,18 @@ def _snapshot_profile_enabled() -> bool:
 def _as_region(value: list | str | None) -> list | None:
     if value is None or isinstance(value, list):
         return value
-    return json.loads(value)
+    decoded = json.loads(value)
+    if decoded is None:
+        # The string "null" decodes to None, which parse_region_selection
+        # treats as omission — an explicit-but-invalid region string must
+        # REJECT, not silently widen to a full-desktop capture (#964
+        # review). An actual omitted argument stays a valid full capture.
+        raise ValueError(
+            "region must be an array of integers [left, top, right, bottom]"
+        )
+    if not isinstance(decoded, list):
+        raise ValueError("region must be an array of integers [left, top, right, bottom]")
+    return decoded
 
 
 WINDOWS_NOT_LISTED = "Not listed: Screenshot skips window enumeration. Call Snapshot for windows."

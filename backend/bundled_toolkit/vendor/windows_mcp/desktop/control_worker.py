@@ -5,20 +5,34 @@ import time
 from typing import Any, Callable
 
 
-def refresh_deadline(owner: Any, now: float, fault=None) -> None:
+def refresh_deadline(owner: Any, now: float, fault=None, *, sampled_at: float | None = None) -> None:
     """Renew suppression only from a live, healthy coordinator proof."""
     fault = owner._fault_token if fault is None else fault
+    # Freshness is measured from the oldest observation backing this
+    # refresh (#964 review): the worker passes the time its visual probe
+    # ran, so a probe that succeeded before a slow desktop read cannot
+    # renew suppression for evidence older than 250 ms.
+    if sampled_at is None:
+        sampled_at = now
 
     def current():
         return (
             fault is owner._fault_token
             and not owner._emergency
             and not owner._stop.is_set()
-            and time.monotonic() - now < 0.25
+            and time.monotonic() - sampled_at < 0.25
         )
 
+    def deadline_expired() -> bool:
+        # Missed refreshes only matter while some suppression remains to
+        # expire: when the deadline is already past, fail-open here (the
+        # suppression would lapse anyway) instead of abandoning AI
+        # ownership for one contended cycle (#964 review).
+        return owner._deadline <= now
+
     if not owner._lock.acquire(blocking=False):
-        owner._fail_open()
+        if deadline_expired():
+            owner._fail_open()
         return
     try:
         if current() and owner._state == "ai" and owner._visual_armed and not owner._fast_takeover:
@@ -117,11 +131,17 @@ def run_control_worker(owner: Any, interactive_desktop: Callable[[], bool]) -> N
             if health_done is not None and time.monotonic() < health_done + _health_interval(owner):
                 continue
             try:
-                healthy = (
-                    owner._health_probe is None or owner._health_probe()
-                ) and interactive_desktop()
+                # Sample the VISUAL probe FIRST: `healthy` and the freshness
+                # timestamp must come from the oldest observation in the pair
+                # (#964 review). Dating both from after the desktop probe let
+                # an indicator that died during a slow desktop read pass as
+                # fresh; sampling visual first means a stale visual result
+                # can never be renewed past its own observation time.
+                visual_ok = owner._health_probe is None or owner._health_probe()
+                healthy = visual_ok and interactive_desktop()
             finally:
-                health_done = time.monotonic()
+                sampled_at = time.monotonic()
+                health_done = sampled_at
             now = time.monotonic()
             if (
                 not healthy
@@ -133,9 +153,9 @@ def run_control_worker(owner: Any, interactive_desktop: Callable[[], bool]) -> N
                 owner._mark_unavailable()
                 continue
             if owner._emergency and can_recover:
-                owner._recover_after_rehook(fault, healthy=True, sampled_at=now)
+                owner._recover_after_rehook(fault, healthy=True, sampled_at=sampled_at)
             if not owner._emergency:
-                refresh_deadline(owner, now, fault)
+                refresh_deadline(owner, now, fault, sampled_at=sampled_at)
         except Exception:
             owner._fail_open()
             owner._mark_unavailable()

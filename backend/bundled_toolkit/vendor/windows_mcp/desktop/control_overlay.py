@@ -329,7 +329,6 @@ class _Indicator:
             prior_active = self.active
             prior_pending = self.pending
             prior_consent = self.consent
-            prior_suspended = self.suspended
             if generation is not None:
                 self.generation = generation
             if active is not None:
@@ -360,17 +359,18 @@ class _Indicator:
                 requested_active = self.active
                 requested_pending = self.pending
                 requested_generation = self.generation
-                # Roll back this capture's suspension independently of the
-                # version bump below: the hide already ran, so the counter
-                # must return to its prior value or the indicator stays
-                # suspended forever after the capture exits.
-                self.suspended = prior_suspended
+                # The hide already ran, so this request's suspension
+                # DECREMENT is kept even though its ack timed out (#964
+                # review): restoring the counter re-armed a suspension the
+                # owner no longer holds, leaving the indicator hidden
+                # while the owner reported healthy. Only the visible
+                # state fields roll back, with a version bump so the
+                # owner redraws the restored state and a late apply of
+                # the dropped request is never taken as its ack.
                 if self.version == version:
                     self.active = prior_active
                     self.pending = prior_pending
                     self.consent = prior_consent
-                    # Bump the version so the owner redraws the restored state and a late apply
-                    # of the dropped request is never taken as its ack.
                     self.version += 1
                 self.missed_ack = True
                 self.condition.notify_all()

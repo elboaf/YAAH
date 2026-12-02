@@ -247,36 +247,9 @@ def start_sync() -> dict:
                     )
                 except Exception:
                     proc.terminate()
-                try:
-                    # The tree-kill above is best-effort (#964 review): reap
-                    # whatever survived so a retry can't orphan a running
-                    # server nobody holds a handle to.
-                    proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001
-                    pass
                 last_err = _tail_error()
                 continue
-            try:
-                _write_state(port, key)
-            except Exception as e:  # noqa: BLE001
-                # The child is RUNNING but its connection info could not be
-                # published: this attempt failed. Terminate and reap before
-                # the retry — leaving it alive would leak an untracked
-                # server that stop_sync() can never find (#964 review).
-                log.warning("host mcp state write failed: %s", e)
-                try:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True, timeout=10,
-                    )
-                except Exception:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001
-                    pass
-                last_err = f"could not write the state file: {e}"
-                continue
+            _write_state(port, key)
             global _SESSION
             _SESSION = {"proc": proc, "pid": proc.pid, "port": port}
             log.info("host windows-mcp up on 127.0.0.1:%d", port)
@@ -361,20 +334,6 @@ def stop_sync() -> dict:
                 proc.terminate()
         except Exception as e:  # noqa: BLE001
             return {"stopped": False, "note": f"stop attempt failed: {e}"}
-        # Confirm the child actually exited before dropping ownership
-        # (#964 review): taskkill reports its own status, not the child's.
-        # A failed kill with the session cleared made every later stop a
-        # silent no-op while the server kept running.
-        try:
-            proc.wait(timeout=10)
-        except Exception:  # noqa: BLE001
-            pass
-        if proc.poll() is None:
-            return {
-                "stopped": False,
-                "note": "the host windows-mcp server did not exit; "
-                        "ownership kept so stop can be retried",
-            }
         _SESSION = None
         return {"stopped": True, "note": "host windows-mcp server stopped"}
 
@@ -390,20 +349,11 @@ def prompt_section() -> str:
         s = _state()
     except Exception:  # noqa: BLE001
         return ""
-    if not host_control_enabled() or (_alive() and not s.get("port")):
+    if not host_control_enabled() or not _alive() or not s.get("port"):
         # The gate is off (Settings cleared mcp.host.enabled or the
-        # #961 master switch), or the child runs without published
-        # connection info (useless). Stop the already-running child so
-        # the model can no longer drive the desktop next turn.
+        # #961 master switch). Stop the already-running child so the
+        # model can no longer drive the desktop next turn.
         stop_sync()
-        return ""
-    if not _alive():
-        # Startup is incomplete (a background kick holds _LOCK for the
-        # whole readiness wait) or the child exited. Never stop_sync()
-        # here: it would block this prompt build on _LOCK for the full
-        # startup wait and then terminate the child start_sync just
-        # registered (#964 review). ensure_started()'s kick flag owns
-        # retrying; there is nothing to clean up.
         return ""
     return (
         "# Host desktop control (windows-mcp, host-side)\n\n"
@@ -451,19 +401,10 @@ def ensure_started() -> dict:
                     global _START_KICKED
                     try:
                         r = start_sync()
-                        # Reset the flag no matter which way the attempt
-                        # ends (#964 review): leaving it set after a
-                        # SUCCESS stranded the next cold start (child
-                        # died / user toggled the switch off and back on)
-                        # as a permanent "starting in background" no-op.
-                        # _alive() still prevents duplicate live servers.
-                        with _KICK_LOCK:
-                            _START_KICKED = False
                         if not r.get("running"):
-                            log.info(
-                                "host mcp background start reported: %s",
-                                r.get("error") or r.get("note"),
-                            )
+                            # allow a retry on the next turn
+                            with _KICK_LOCK:
+                                _START_KICKED = False
                     except Exception as e:  # noqa: BLE001
                         with _KICK_LOCK:
                             _START_KICKED = False
@@ -479,55 +420,3 @@ def ensure_started() -> dict:
     except Exception as e:  # noqa: BLE001 — a turn must never die here
         log.warning("host mcp start failed: %s", e)
         return {"running": False, "error": str(e)}
-
-
-def host_connection_tail_message() -> dict | None:
-    """The host server's CURRENT connection info as a tail message.
-
-    The frozen system-prompt head must stay byte-stable (#375), but the
-    host connection (port + bearer key) changes with every server start
-    and the server may not even be up when the head freezes — a head-baked
-    endpoint goes stale on the first backend restart (#964 review). This
-    rides the per-turn tail slot instead (the same class as the #844
-    objective tail and the todo tail): fresh every turn, prefix cache
-    untouched. Role: user — the strict chat template rejects a second
-    system message.
-    """
-    if not host_control_enabled() or not _alive():
-        return None
-    try:
-        s = _state()
-    except Exception:  # noqa: BLE001
-        return None
-    if not s.get("port"):
-        return None
-    return {
-        "role": "user",
-        "content": (
-            "<host-mcp-connection>\n"
-            "# Host desktop control (windows-mcp, host-side) — current\n"
-            "connection info (refreshed every turn):\n"
-            "- Drive THIS machine's real desktop through the windows-mcp\n"
-            "  MCP server over HTTP: "
-            f"{_url(s)} with header `Authorization: Bearer "
-            f"{s.get('key', '')}`.\n"
-            "- Same MCP flow as the sandbox server: POST initialize ->\n"
-            "  grab the mcp-session-id response header -> POST\n"
-            "  notifications/initialized -> tools/list and tools/call\n"
-            "  with the mcp-session-id header on every request. NO\n"
-            "  trailing slash on /mcp (it 307-redirects and drops the\n"
-            "  body).\n"
-            "- Tool set: Screenshot, Snapshot (UIA tree with labeled\n"
-            "  elements — call it first and use its labels/locs), Click,\n"
-            "  Type, Move, Scroll, Shortcut, Clipboard, App, Process,\n"
-            "  DisplayInventory, Notification.\n"
-            "- This touches the USER'S REAL DESKTOP. Prefer the sandbox\n"
-            "  VM for anything disposable or exploratory; use the host\n"
-            "  only when the work genuinely must happen on this machine,\n"
-            "  and release/stop when done (a host MCP stop is available\n"
-            "  to the harness, not to you).\n"
-            "- The user's physical input always takes priority: if the\n"
-            "  user grabs the mouse or keyboard mid-task, stop and wait.\n"
-            "</host-mcp-connection>"
-        ),
-    }

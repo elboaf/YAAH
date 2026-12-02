@@ -80,6 +80,7 @@ class ControlCoordinator:
         self._generation = 0
         self._active_calls = 0
         self._active_call_since: float | None = None
+        self._active_call_generation: int | None = None
         self._last_user = 0.0
         self._last_physical_event = 0.0  # Written before hook events enter the queue.
         self._last_point: tuple[int, int] | None = None  # Cursor baseline for activity.
@@ -225,12 +226,25 @@ class ControlCoordinator:
         if not self.enabled:
             # A read must not tick ownership or release holds between MCP calls.
             return self._snapshot_locked(time.monotonic())
-        if self._emergency:
-            self._mark_unavailable()
         now = time.monotonic()
         with self._lock:
-            changed = self._set_locked("unavailable") if self._emergency else self._tick_locked(now)
-            result = self._snapshot_locked(now)
+            # Validate the observed fault under the same lock the worker
+            # uses to commit recovery (#964 review): a pre-lock read of
+            # _emergency let a delayed reader flip a session the worker
+            # had just recovered, blocking fresh input with nobody left
+            # to recover it. Holds clear before the state set, matching
+            # _mark_unavailable's order.
+            if self._emergency:
+                self.input_ledger.block_new()
+                try:
+                    self.input_ledger.release_all()
+                except Exception:
+                    pass  # Keep failed holds for the next watchdog attempt.
+                changed = self._set_locked("unavailable")
+                result = self._snapshot_locked(now)
+            else:
+                changed = self._tick_locked(now)
+                result = self._snapshot_locked(now)
         if changed:
             self._notify(result)
         return result
@@ -394,7 +408,12 @@ class ControlCoordinator:
                 raise ControlBlocked("CONTROL_UNAVAILABLE", self._snapshot_locked(now))
             changed = self._set_locked("ai") or changed
             self._active_calls += 1
-            if self._active_call_since is None:
+            # Track the stalled-call timer per ownership generation
+            # (#964 review): call B entering after call A's lease expired
+            # must not inherit A's expired timestamp, or the next tick
+            # revokes B before its first input step.
+            if self._active_call_generation != self._generation:
+                self._active_call_generation = self._generation
                 self._active_call_since = now
             token = self._generation
             result = self._snapshot_locked(now)
@@ -459,8 +478,12 @@ class ControlCoordinator:
     def end_call(self, token: int) -> None:
         with self._lock:
             self._active_calls = max(0, self._active_calls - 1)
-            if self._active_calls == 0:
+            # Only the CURRENT generation's last completion clears the
+            # timer (#964 review): a stale call's end must not reset the
+            # new generation's stall clock.
+            if self._active_calls == 0 and self._active_call_generation == self._generation:
                 self._active_call_since = None
+                self._active_call_generation = None
 
     def release_generation(self, token: int, prev_generation: int) -> None:
         """Release an AI ownership period a cancelled call opened.

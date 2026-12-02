@@ -515,4 +515,8 @@ def register(
                 raise TimeoutError(
                     f"Timed out after {timeout:.2f}s waiting for '{normalized}': {last_detail}."
                 )
-            time.sleep(min(interval, remaining))
+            # Async sleep (#964 review): wait_for_tool runs on the event
+            # loop, so a blocking time.sleep here stalled EVERY concurrent
+            # MCP request for the full interval (up to 120 s on a
+            # timeout-length final poll).
+            await asyncio.sleep(min(interval, remaining))

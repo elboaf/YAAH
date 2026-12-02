@@ -333,13 +333,26 @@ def run_input_monitor(owner: Any) -> None:
             # Only this thread mutates physical sets. Never wait for business
             # locks here: a sender may hold them while Windows calls our hooks.
             recovery.sample(owner, time.monotonic(), lambda vk: _user32.GetAsyncKeyState(vk))
+            # Rotation retry, INSIDE the running pump (#964 review): the
+            # old shape let a single failed _install_hooks() escape to the
+            # outer handler, kill the pump, and strand control
+            # unavailable. Bounded in-place retry with short backoff,
+            # suppression already off for the whole rotation; a persistent
+            # failure re-raises onto the startup error path. The initial
+            # install (before the loop) still fails fast, unchanged.
             if owner._rotate or time.monotonic() - last_rotate >= _ROTATE_SECONDS:
                 owner._rotating = True  # Pause AI without letting physical down leak.
                 try:
-                    # Clear before installation so a new fault can request another.
                     owner._rotate = False
                     fault = owner._fault_token
-                    owner._install_hooks(instance)
+                    for attempt in range(3):
+                        try:
+                            owner._install_hooks(instance)
+                            break
+                        except Exception:
+                            if attempt == 2:
+                                raise
+                            time.sleep(0.2 * (attempt + 1))
                     last_rotate = time.monotonic()
                     owner._rehook_completed = fault
                     owner._release_requested.set()
