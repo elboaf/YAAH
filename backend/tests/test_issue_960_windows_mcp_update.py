@@ -219,13 +219,20 @@ def test_seed_partial_refresh_stays_retryable(isolated, monkeypatch):
     (tk / "vendor" / "windows_mcp-0.8.5.dist-info" / "METADATA").write_text(
         "Version: 0.8.5\n", encoding="utf-8")
 
-    # Simulate a failed delete: Windows refuses to remove the dist-info
-    # (e.g. a locked file). rmtree swallows it with ignore_errors=True, so
-    # the dir survives.
+    # Simulate a failed delete: Windows refuses to remove the stale vendor
+    # tree (a locked file), and rmtree is called with ignore_errors=True so
+    # it swallows the error and leaves the dirs in place. The mock must
+    # mirror that: with ignore_errors it no-ops on the stale tree (survives)
+    # instead of deleting it, so the "refresh didn't complete" state is the
+    # same on every platform. (Otherwise on a platform where the dirs delete
+    # cleanly the stale version vanishes and the copy loop lands 0.9.0.)
     real_rmtree = sb.shutil.rmtree
 
     def failing_rmtree(path, *args, **kwargs):
-        if str(path).endswith("windows_mcp-0.8.5.dist-info"):
+        if (str(path).endswith("windows_mcp-0.8.5.dist-info")
+                or str(path).endswith("windows_mcp")):
+            if kwargs.get("ignore_errors"):
+                return  # locked: the dir survives the ignored error
             raise OSError("simulated locked file")
         return real_rmtree(path, *args, **kwargs)
 

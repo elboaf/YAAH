@@ -17,6 +17,7 @@ host: the UIA layer (``windows_mcp.uia``) and the input-control ledger
   allocation.
 """
 
+import platform
 import sys
 from pathlib import Path
 from unittest import mock
@@ -26,6 +27,16 @@ import pytest
 VENDOR = Path(__file__).resolve().parents[1] / "bundled_toolkit" / "vendor"
 if str(VENDOR) not in sys.path:
     sys.path.insert(0, str(VENDOR))
+
+# The vendored service only runs inside the Windows sandbox VM; its import
+# chain needs pywin32 (pywintypes) + comtypes, which are not installed on the
+# Linux CI runners. The logic under test is Windows-specific, so the whole
+# module is Windows-only.
+pytestmark = pytest.mark.skipif(
+    platform.system() != "Windows",
+    reason="vendored windows_mcp service imports Windows-only "
+    "(pywintypes/comtypes); it runs in the Windows sandbox VM",
+)
 
 
 @pytest.fixture()
