@@ -9,6 +9,9 @@ backend/data/
 node_modules/
 dist/
 
+# AI generated images (runtime output of generate_image / upscale_image)
+ai-images/
+
 # Tauri
 src-tauri/target/
 
