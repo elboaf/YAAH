@@ -2,12 +2,16 @@
 
 import json
 import math
+import re
 import time
 from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
+import asyncio
 from mcp.types import ToolAnnotations
+from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
+from windows_mcp.infrastructure.thread_affinity import run_uia_affine
 from fastmcp import Context
 
 
@@ -30,18 +34,6 @@ def _resolve_label(desktop: Any, label: int) -> list[int]:
         raise ValueError(f"Failed to find element with label {label}: {e}")
 
 
-def _as_bool(value: bool | str, name: str) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().casefold()
-        if normalized == "true":
-            return True
-        if normalized == "false":
-            return False
-    raise ValueError(f"{name} must be true or false")
-
-
 def _validate_finite_number(value: object, name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number")
@@ -58,6 +50,14 @@ def _as_loc(value: list | str | None) -> list | None:
     return json.loads(value)
 
 
+# One optional leading sign followed by decimal digits — exactly what int()
+# accepts. `.lstrip("+-").isdigit()` used to strip *any* run of signs, so
+# "+-5"/"--5" passed the check and then int() raised a confusing low-level
+# error instead of the intended message; `.isdigit()` also accepts digits
+# int() rejects (e.g. the superscript "²").
+_SIGNED_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
 def _as_point(value: object, name: str) -> list[int]:
     if not isinstance(value, list) or len(value) != 2:
         raise ValueError(f"{name} must be a list of exactly 2 integers [x, y]")
@@ -70,7 +70,7 @@ def _as_point(value: object, name: str) -> list[int]:
             continue
         if isinstance(item, str):
             stripped = item.strip()
-            if stripped and stripped.lstrip("+-").isdigit():
+            if _SIGNED_INT_RE.match(stripped):
                 parsed.append(int(stripped))
                 continue
         raise ValueError(f"{name} must contain exactly 2 integers")
@@ -236,7 +236,7 @@ def register(
             openWorldHint=False,
         ),
     )
-    @with_analytics(get_analytics(), "Click-Tool")
+    @with_analytics(get_analytics(), "Click-Tool", run_sync_in_thread=False)
     def click_tool(
         loc: list[int] | str | None = None,
         label: int | None = None,
@@ -248,18 +248,24 @@ def register(
         loc = _as_loc(loc)
         if loc is None and label is None:
             raise ValueError("Either loc or label must be provided.")
+        # For a negative count Desktop.click() made one left click, or no right or
+        # middle click, and the reply began with "None".
+        if clicks < 0:
+            raise ValueError("clicks must be 0 or more")
         if label is not None:
             loc = _resolve_label(desktop, label)
         if len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
         x, y = loc[0], loc[1]
-        desktop.click(loc=loc, button=button, clicks=clicks)
-        num_clicks = {0: "Hover", 1: "Single", 2: "Double"}
-        return f"{num_clicks.get(clicks)} {button} clicked at ({x},{y})."
+        warning = desktop.click(loc=loc, button=button, clicks=clicks)
+        num_clicks = {0: "Hover", 1: "Single", 2: "Double", 3: "Triple"}
+        answer = f"{num_clicks.get(clicks, f'{clicks}x')} {button} clicked at ({x},{y})."
+        # A click at a disabled window is dropped by Windows, so say what blocked it.
+        return f"{answer} {warning}" if warning else answer
 
     @mcp.tool(
         name="Type",
-        description="Types text at specified coordinates [x, y] or passing a UI element's label/id. Set clear=True to clear existing text first, False to append. Set press_enter=True to submit after typing. Set caret_position to 'start' (beginning), 'end' (end), or 'idle' (default). Provide either loc or label.",
+        description="Types text at specified coordinates [x, y] or passing a UI element's label/id. Set clear=True to clear existing text first (Home, Shift+End, Backspace; never Ctrl+A, which many apps treat as 'mark every record'), False to append. The answer says how the field was cleared and what it reads back when the field exposes its text, and warns when focus moved away while typing (e.g. a message box took the keystrokes). Set press_enter=True to submit after typing. Set caret_position to 'start' or 'end' to type at the beginning or end of the field (Home/End; Ctrl+Home/Ctrl+End when the clicked field is a document or a native multi-line edit box, so the whole text rather than the clicked line), or 'idle' (default) to type where the click put the caret. Provide either loc or label. clear and press_enter accept only true or false. An empty text types nothing, so combine it with clear=True to just empty a field.",
         annotations=ToolAnnotations(
             title="Type",
             readOnlyHint=False,
@@ -268,7 +274,7 @@ def register(
             openWorldHint=False,
         ),
     )
-    @with_analytics(get_analytics(), "Type-Tool")
+    @with_analytics(get_analytics(), "Type-Tool", run_sync_in_thread=False)
     def type_tool(
         text: str,
         loc: list[int] | str | None = None,
@@ -280,6 +286,8 @@ def register(
     ) -> str:
         desktop = get_desktop()
         loc = _as_loc(loc)
+        clear = _as_bool(clear, "clear")
+        press_enter = _as_bool(press_enter, "press_enter")
         if loc is None and label is None:
             raise ValueError("Either loc or label must be provided.")
         if label is not None:
@@ -287,14 +295,15 @@ def register(
         if len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
         x, y = loc[0], loc[1]
-        desktop.type(
+        note = desktop.type(
             loc=loc,
             text=text,
             caret_position=caret_position,
             clear=clear,
             press_enter=press_enter,
         )
-        return f"Typed {text} at ({x},{y})."
+        result = f"Typed {text} at ({x},{y})."
+        return f"{result} {note}" if isinstance(note, str) and note else result
 
     @mcp.tool(
         name="Scroll",
@@ -307,7 +316,7 @@ def register(
             openWorldHint=False,
         ),
     )
-    @with_analytics(get_analytics(), "Scroll-Tool")
+    @with_analytics(get_analytics(), "Scroll-Tool", run_sync_in_thread=False)
     def scroll_tool(
         loc: list[int] | str | None = None,
         label: int | None = None,
@@ -322,15 +331,11 @@ def register(
             loc = _resolve_label(desktop, label)
         if loc and len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
-        response = desktop.scroll(loc, type, direction, wheel_times)
-        if response:
-            return response
-        return (
-            f"Scrolled {type} {direction} by {wheel_times} wheel times"
-            + f" at ({loc[0]},{loc[1]})."
-            if loc
-            else ""
-        )
+        desktop.scroll(loc, type, direction, wheel_times)
+        # The conditional used to cover the whole message, so a scroll at the
+        # mouse position (loc=None) answered with an empty string.
+        where = f"({loc[0]},{loc[1]})" if loc else "the current mouse position"
+        return f"Scrolled {type} {direction} by {wheel_times} wheel times at {where}."
 
     @mcp.tool(
         name="Move",
@@ -340,6 +345,10 @@ def register(
             "to the target coordinates, or provide from_loc=[x, y] to make the drag explicit-start "
             "and atomic in one tool call. Optional duration controls bounded intermediate movement. "
             "Default (drag=False) is a simple cursor move (hover). "
+            "Drag uses synthesized mouse input, which XAML shell surfaces such as Start menu "
+            "tiles and pinned taskbar buttons ignore: there the drag does nothing even though "
+            "the call succeeds, so use their context-menu commands (for example Move to front) "
+            "instead and check the result with a Screenshot. "
             "Provide either loc or label."
         ),
         annotations=ToolAnnotations(
@@ -350,7 +359,7 @@ def register(
             openWorldHint=False,
         ),
     )
-    @with_analytics(get_analytics(), "Move-Tool")
+    @with_analytics(get_analytics(), "Move-Tool", run_sync_in_thread=False)
     def move_tool(
         loc: list[int] | str | None = None,
         label: int | None = None,
@@ -452,7 +461,7 @@ def register(
         ),
     )
     @with_analytics(get_analytics(), "WaitFor-Tool")
-    def wait_for_tool(
+    async def wait_for_tool(
         condition: str,
         text: str | None = None,
         window_name: str | None = None,
@@ -477,7 +486,12 @@ def register(
 
         while True:
             attempts += 1
-            desktop_state = desktop.get_state(
+            # Only the individual UI read occupies the dedicated UIA worker.
+            # The polling loop and the sleep between polls run on the event
+            # loop, so a pending wait never holds the worker and blocks other
+            # UIA-affine tools (State-Tool, Click-Tool) for its full duration.
+            desktop_state = await run_uia_affine(
+                desktop.get_state,
                 use_vision=False,
                 use_dom=use_dom_bool,
                 use_ui_tree=True,

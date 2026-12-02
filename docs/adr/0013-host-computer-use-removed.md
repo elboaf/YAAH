@@ -1,8 +1,15 @@
 # ADR 0013: Host computer use removed — GUI control only via sandbox + windows-mcp
 
 Date: 2026-10-05
-Status: Accepted
+Status: Superseded by ADR 0027 (2026-12-01)
 Driven by: #299 (cursor hitches during test runs), #339 (spec), maintainer decision
+
+> **Superseded:** the user has since decided YAAH's goal is to control
+> the PC it runs on (#958/#959). ADR 0027 re-introduces host control
+> through the vendored windows-mcp server (separate process, loopback +
+> bearer, opt-in, `control.enabled=false` so no LL hooks at rest). This
+> ADR's core constraint — no resident hook-hosting process in the
+> backend — stands and is inherited by 0027.
 
 ## Context
 

@@ -49,6 +49,167 @@ ProcessTime()  # need to call it once if python version <= 3.6
 TreeNode = Any
 
 
+class _ViewWalkerState:
+    """Tracks whether this process's UIA tree walker actually returns children.
+
+    On some configurations — Windows ARM64 running x86-emulated Python is the
+    reported one — `RawViewWalker.GetFirstChildElement` returns NULL for every
+    element while `IUIAutomationElement::FindAll` on the same element enumerates
+    its children normally. That turns every window into an apparent leaf and
+    empties out window enumeration and the whole accessibility tree.
+
+    Rather than pay for a redundant `FindAll` on every genuinely childless leaf,
+    cross-check only the first few empty walks. One `FindAll` that finds children
+    where the walker found none is proof the walker is broken, and from then on
+    `GetChildren` skips the walker entirely.
+    """
+
+    #: How many empty walks to cross-check before concluding the walker is fine.
+    #: On a healthy system this costs at most this many extra `FindAll` calls for
+    #: the lifetime of the process; on a broken one the first probe latches.
+    MAX_PROBES = 3
+
+    _lock = threading.Lock()
+    _broken = False
+    _probes = 0
+
+    @classmethod
+    def is_broken(cls) -> bool:
+        """Return True once the walker has been proven to return no children."""
+        return cls._broken
+
+    @classmethod
+    def should_probe(cls) -> bool:
+        """Return True if an empty walk is still worth cross-checking with FindAll."""
+        return not cls._broken and cls._probes < cls.MAX_PROBES
+
+    @classmethod
+    def record_probe(cls, walker_is_broken: bool) -> None:
+        """Record the outcome of one cross-check.
+
+        walker_is_broken: bool, True if FindAll returned children the walker missed.
+        """
+        with cls._lock:
+            cls._probes += 1
+            if walker_is_broken:
+                cls._broken = True
+
+    @classmethod
+    def reset(cls) -> None:
+        """Clear the latched state. For tests."""
+        with cls._lock:
+            cls._broken = False
+            cls._probes = 0
+
+
+class _PropertyNotSupported:
+    """Sentinel type for a UI Automation property the provider does not implement.
+
+    Distinct from `None`: `None` is a legitimate value for several properties (an
+    unset `LabeledBy`, for instance), whereas this means the provider never
+    implemented the property at all.
+    """
+
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "PROPERTY_NOT_SUPPORTED"
+
+
+PROPERTY_NOT_SUPPORTED = _PropertyNotSupported()
+
+# Properties whose value is an IUIAutomationElementArray behind a POINTER(IUnknown).
+ELEMENT_ARRAY_PROPERTY_IDS = frozenset(
+    [
+        PropertyId.AnnotationObjectsProperty,
+        PropertyId.ControllerForProperty,
+        PropertyId.DescribedByProperty,
+        PropertyId.DragGrabbedItemsProperty,
+        PropertyId.FlowsFromProperty,
+        PropertyId.FlowsToProperty,
+        PropertyId.LegacyIAccessibleSelectionProperty,
+        PropertyId.SelectionSelectionProperty,
+        PropertyId.SpreadsheetItemAnnotationObjectsProperty,
+        PropertyId.TableColumnHeadersProperty,
+        PropertyId.TableItemColumnHeaderItemsProperty,
+        PropertyId.TableItemRowHeaderItemsProperty,
+        PropertyId.TableRowHeadersProperty,
+    ]
+)
+
+# Properties whose value is a single IUIAutomationElement behind a POINTER(IUnknown).
+ELEMENT_PROPERTY_IDS = frozenset(
+    [
+        PropertyId.LabeledByProperty,
+        PropertyId.SelectionItemSelectionContainerProperty,
+    ]
+)
+
+_reservedNotSupportedAddress: Optional[int] = None
+
+
+def _get_reserved_not_supported_address() -> int:
+    """
+    Return int, the address of UI Automation's shared "not supported" sentinel.
+
+    `GetCurrentPropertyValueEx(pid, 1)` returns this exact singleton pointer for every
+    unimplemented property, so identity by address is the reliable test -- the object
+    itself is an opaque IUnknown with no comparable value. Cached on first use.
+    """
+    global _reservedNotSupportedAddress
+    if _reservedNotSupportedAddress is None:
+        try:
+            reserved = _AutomationClient.instance().IUIAutomation.ReservedNotSupportedValue
+            _reservedNotSupportedAddress = (
+                ctypes.cast(reserved, ctypes.c_void_p).value or 0
+            )
+        except (COMError, AttributeError, ValueError):
+            _reservedNotSupportedAddress = 0
+    return _reservedNotSupportedAddress
+
+
+def _is_reserved_value(value: Any, reservedAddress: int) -> bool:
+    """Return bool, True if `value` is the shared "not supported" sentinel pointer."""
+    if not reservedAddress or not isinstance(value, ctypes.POINTER(comtypes.IUnknown)):
+        return False
+    try:
+        return ctypes.cast(value, ctypes.c_void_p).value == reservedAddress
+    except (ctypes.ArgumentError, ValueError):
+        return False
+
+
+def _normalize_property_value(propertyId: int, value: Any, resolveElements: bool) -> Any:
+    """
+    Convert a raw UI Automation property value into a friendly Python value.
+
+    Handles the three raw shapes that are not already plain Python: the 4-double
+    bounding rectangle tuple, element arrays, and single element references.
+    """
+    if propertyId == PropertyId.BoundingRectangleProperty and isinstance(value, tuple):
+        if len(value) == 4:
+            left, top, width, height = value
+            return Rect(
+                left=int(left),
+                top=int(top),
+                right=int(left) + int(width),
+                bottom=int(top) + int(height),
+            )
+        return value
+    if resolveElements and propertyId in ELEMENT_ARRAY_PROPERTY_IDS:
+        return Control.CreateControlsFromRawElementArray(value)
+    if resolveElements and propertyId in ELEMENT_PROPERTY_IDS:
+        return Control.CreateControlFromRawElement(value)
+    return value
+
+
 class Control:
     ValidKeys = set(
         [
@@ -191,6 +352,61 @@ class Control:
             else:
                 pass
         return None
+
+    @staticmethod
+    def CreateControlsFromRawElementArray(rawValue: Any) -> List["Control"]:
+        """
+        Convert a raw element-array property value into a list of `Control`.
+
+        Element-array properties (`SelectionSelectionProperty`, `ControllerForProperty`,
+        `FlowsToProperty`, `TableRowHeadersProperty`, ...) come back from
+        `GetPropertyValue`/`GetCachedPropertyValue` as a bare `POINTER(IUnknown)` that
+        still needs a QueryInterface to `IUIAutomationElementArray`. Note the pointer is
+        non-NULL even when the array is empty, so truthiness of the raw value says
+        nothing about whether the property actually has entries.
+
+        rawValue: the raw property value, or None.
+        Return List[Control], empty if rawValue is None, not an element array, or empty.
+        """
+        if not rawValue:
+            return []
+        try:
+            elementArray = rawValue.QueryInterface(
+                _AutomationClient.instance().UIAutomationCore.IUIAutomationElementArray
+            )
+        except (COMError, ValueError, AttributeError):
+            return []
+        controls: List["Control"] = []
+        for i in range(elementArray.Length):
+            try:
+                control = Control.CreateControlFromElement(elementArray.GetElement(i))
+            except COMError:
+                continue
+            if control:
+                controls.append(control)
+        return controls
+
+    @staticmethod
+    def CreateControlFromRawElement(rawValue: Any) -> "Control" | None:
+        """
+        Convert a raw single-element property value (e.g. `LabeledByProperty`) into a
+        `Control`, QueryInterface-ing the `POINTER(IUnknown)` to `IUIAutomationElement`.
+
+        rawValue: the raw property value, or None.
+        Return `Control` or None if rawValue is None or is not an element.
+        """
+        if not rawValue:
+            return None
+        try:
+            element = rawValue.QueryInterface(
+                _AutomationClient.instance().UIAutomationCore.IUIAutomationElement
+            )
+        except (COMError, ValueError, AttributeError):
+            return None
+        try:
+            return Control.CreateControlFromElement(element)
+        except COMError:
+            return None
 
     @staticmethod
     def CreateControlFromControl(control: "Control") -> "Control" | None:
@@ -338,6 +554,54 @@ class Control:
     def CachedHasKeyboardFocus(self) -> bool:
         """Get the cached has keyboard focus."""
         return self.Element.CachedHasKeyboardFocus
+
+    @property
+    def CachedHeadingLevel(self) -> HeadingLevel:
+        """
+        Get the cached heading level, as a `HeadingLevel`.
+
+        Unlike the neighbouring accessors this cannot read `Element.CachedHeadingLevel`:
+        that member only exists on `IUIAutomationElement6` and later, while `Element` is a
+        plain `IUIAutomationElement`. Going through `GetCachedPropertyValue` keeps it
+        working regardless of the interface version comtypes generated.
+
+        Requires `PropertyId.HeadingLevelProperty` in the `CacheRequest`.
+        Return `HeadingLevel`, `HeadingLevel.None_` when the element is not a heading.
+        """
+        value = self.GetCachedPropertyValue(PropertyId.HeadingLevelProperty)
+        try:
+            return HeadingLevel(value)
+        except ValueError:
+            return HeadingLevel.None_
+
+    @property
+    def CachedIsDialog(self) -> bool:
+        """
+        Get whether the element is a dialog, from the cache.
+
+        Read via `GetCachedPropertyValue` because `Element.CachedIsDialog` only exists on
+        `IUIAutomationElement9` and later.
+
+        Requires `PropertyId.IsDialogProperty` in the `CacheRequest`.
+        """
+        return bool(self.GetCachedPropertyValue(PropertyId.IsDialogProperty))
+
+    @property
+    def CachedLandmarkType(self) -> LandmarkType:
+        """
+        Get the cached landmark type, as a `LandmarkType`.
+
+        Read via `GetCachedPropertyValue` because `Element.CachedLandmarkType` only exists
+        on `IUIAutomationElement6` and later.
+
+        Requires `PropertyId.LandmarkTypeProperty` in the `CacheRequest`.
+        Return `LandmarkType`, `LandmarkType.None_` when the element is not a landmark.
+        """
+        value = self.GetCachedPropertyValue(PropertyId.LandmarkTypeProperty)
+        try:
+            return LandmarkType(value)
+        except ValueError:
+            return LandmarkType.None_
 
     @property
     def CachedHelpText(self) -> str:
@@ -1156,6 +1420,75 @@ class Control:
         """
         return self.Element.GetCurrentPropertyValueEx(propertyId, ignoreDefaultValue)
 
+    def GetAllPropertyValues(
+        self,
+        cached: bool = False,
+        includeUnsupported: bool = False,
+        resolveElements: bool = True,
+        propertyIds: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Read every UI Automation property this element exposes, keyed by property name.
+
+        Unsupported properties are the norm, not the exception -- a typical element
+        supports ~30 of the ~175 defined properties. They are resolved with
+        `GetCurrentPropertyValueEx(propertyId, ignoreDefaultValue=1)` so that a provider
+        that does not implement a property yields the reserved "not supported" sentinel
+        instead of a *type default* that is indistinguishable from a real value. Using
+        plain `GetCurrentPropertyValue` here would be actively misleading: a plain Pane
+        reports `ToggleToggleState=2` and `GridItemRowSpan=1` despite supporting neither
+        pattern.
+
+        cached: bool, read from the element's cache instead of live. Only properties
+            added to the `CacheRequest` used to build this element are available; the
+            rest are reported as not supported. Cached reads cannot use the `Ex` variant,
+            so defaults cannot be filtered out -- prefer live reads when you need to know
+            what is genuinely supported.
+        includeUnsupported: bool, if True, unsupported properties are included with the
+            value `PROPERTY_NOT_SUPPORTED`. If False (default) they are omitted.
+        resolveElements: bool, if True, element-valued and element-array-valued
+            properties are converted to `Control` / List[`Control`]. If False they are
+            left as the raw `POINTER(IUnknown)`.
+        propertyIds: optional list of `PropertyId` values to restrict the query to.
+            Defaults to every property in `PropertyIdNames`.
+
+        Return Dict[str, Any], mapping property name (e.g. 'NameProperty') to value.
+
+        NOTE: each property is a separate cross-process COM call, so a full live read is
+        ~175 round-trips (tens of milliseconds). This is a diagnostic/introspection API
+        -- do not call it per node during a tree traversal; add the handful of properties
+        you need to a `CacheRequest` instead.
+        """
+        ids = propertyIds if propertyIds is not None else list(PropertyIdNames.keys())
+        notSupported = _get_reserved_not_supported_address()
+        values: Dict[str, Any] = {}
+        for propertyId in ids:
+            name = PropertyIdNames.get(propertyId, str(propertyId))
+            try:
+                if cached:
+                    value = self.Element.GetCachedPropertyValue(propertyId)
+                else:
+                    value = self.Element.GetCurrentPropertyValueEx(propertyId, 1)
+            except (COMError, ValueError):
+                if includeUnsupported:
+                    values[name] = PROPERTY_NOT_SUPPORTED
+                continue
+
+            if _is_reserved_value(value, notSupported):
+                if includeUnsupported:
+                    values[name] = PROPERTY_NOT_SUPPORTED
+                continue
+
+            values[name] = _normalize_property_value(propertyId, value, resolveElements)
+        return values
+
+    def GetSupportedPropertyNames(self) -> List[str]:
+        """
+        Return List[str], the names of the UI Automation properties this element actually
+        implements, sorted alphabetically. Thin wrapper over `GetAllPropertyValues`.
+        """
+        return sorted(self.GetAllPropertyValues().keys())
+
     def GetRuntimeId(self) -> List[int]:
         """
         Call IUIAutomationElement::GetRuntimeId.
@@ -1308,12 +1641,35 @@ class Control:
         """
         Return List[Control], a list of `Control` subclasses.
         """
+        if _ViewWalkerState.is_broken():
+            return self._FindChildren()
         children = []
         child = self.GetFirstChildControl()
         while child:
             children.append(child)
             child = child.GetNextSiblingControl()
+        if not children and _ViewWalkerState.should_probe():
+            # The RawViewWalker returns nothing for every element on some
+            # configurations (observed on Windows ARM64 running x86-emulated
+            # Python), while FindAll on the same element returns the children
+            # normally. Cross-check with FindAll the first few times a walk
+            # comes back empty, and latch onto whichever path works so the
+            # steady-state cost is one walk per element either way.
+            children = self._FindChildren()
+            _ViewWalkerState.record_probe(walker_is_broken=bool(children))
         return children
+
+    def _FindChildren(self) -> List["Control"]:
+        """
+        Enumerate direct children via IUIAutomationElement::FindAll instead of
+        the tree walker. Used as the fallback path when the walker is broken.
+
+        Return List[Control], a list of `Control` subclasses.
+        """
+        try:
+            return self.FindAll(TreeScope.TreeScope_Children, CreateTrueCondition())
+        except COMError:
+            return []
 
     def _CompareFunction(self, control: "Control", depth: int) -> bool:
         """

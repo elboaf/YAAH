@@ -1032,6 +1032,18 @@ def _default_system_prompt(workspace: str = "") -> str:
         # opens with a markdown H1, which would glue mid-line otherwise.
         prompt += "\n\n---\n\n" + sandbox_section
 
+    # 6b. Host desktop control (#959): connection info for the host-side
+    # windows-mcp server, only while it is (or just became) running.
+    # Windows-local only — a remote target has no host desktop to drive,
+    # and the server never runs on non-Windows hosts.
+    if windows and host is None:
+        from backend.agent import host_mcp
+
+        host_mcp.ensure_started()  # idempotent; first turn boots it
+        host_section = host_mcp.prompt_section()
+        if host_section:
+            prompt += "\n\n---\n\n" + host_section
+
     # 7. Skills index (conditional: plugin registry).
     skill_index = skill_registry.index_for_prompt()
     if skill_index:
