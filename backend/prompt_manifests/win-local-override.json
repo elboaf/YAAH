@@ -16,20 +16,20 @@
     },
     {
       "name": "persistent-memory",
-      "bytes": 1591,
-      "sha256": "b1ad7a19a529aaaa60485794cdc8db43f607933d2b26857e06165cbe94542fe1",
-      "text": "# Persistent memory (yours — for THIS project)\n\nDurable facts you have saved about this user and project; each line links a file you can read with the memory_read tool:\n\n- [fixture-memory](fixture-memory.md): render-matrix fixture memory entry.\n\nMaintain this memory with the memory_save, memory_read, memory_delete tools.\n\n## When to save a memory\nMemory is a model of the owner, not a log of actions. Before saving, apply the retention test: would a fresh session, handed only the repo and the tracker, work differently for this user without it? If no, do not save it.\n\nSave proactively (don't wait to be asked) when the test passes:\n- user: who the user is — role, expertise, environment quirks, stated preferences.\n- feedback: guidance they give on how you should work — corrections and confirmed approaches. Include **Why:** and **How to apply:** lines.\n- reference (rare): a durable pointer to an external resource the owner returns to (URL, dashboard, ticket queue).\n\nNever save — these have exactly one home, and memory is not it:\n- workflow state (issue filed, PR opened, review round, CI status, merge, release): the issue tracker owns this.\n- project knowledge (architecture, bugs, fixes, plans, constraints): the repo owns this (GLOSSARY.md, docs/, ADRs).\n- anything the repo or tracker already records, or details that only matter to the current conversation.\n\nHygiene: reuse/update an existing memory instead of creating a near-duplicate; delete memories that turn out to be wrong. Keep index entries to one line (under ~200 chars); the detail goes in the memory file.\n"
+      "bytes": 2265,
+      "sha256": "ddc050b310eeb39aa17671ec4e0cf0ba10ded8435772d8ffe83005782b1ccfc4",
+      "text": "# Persistent memory (yours — for THIS project)\n\nThe full list of this project's saved memories, reloaded every turn and across every conversation. This is authoritative context: read it before you start a task, and consult it on every turn. A fact you saved is knowledge you no longer have to re-derive — check it before assuming you don't already know the answer.\n\nEach line links a file you can read with the memory_read tool.\n\n[project] - [fixture-memory](fixture-memory.md): render-matrix fixture memory entry.\n\nMaintain this memory with the memory_save, memory_read, memory_delete tools.\n\n## When to save a memory\nMemory is a model of the owner, not a log of actions. Before saving, apply the retention test: would a fresh session, handed only the repo and the tracker, work differently for this user without it? If no, do not save it.\n\nSave proactively (don't wait to be asked) when the test passes:\n- user: who the user is — role, expertise, environment quirks, stated preferences.\n- feedback: guidance they give on how you should work — corrections and confirmed approaches. Include **Why:** and **How to apply:** lines.\n- reference (rare): a durable pointer to an external resource the owner returns to (URL, dashboard, ticket queue).\n\nNever save — these have exactly one home, and memory is not it:\n- workflow state (issue filed, PR opened, review round, CI status, merge, release): the issue tracker owns this.\n- project knowledge (architecture, bugs, fixes, plans, constraints): the repo owns this (GLOSSARY.md, docs/, ADRs).\n- anything the repo or tracker already records, or details that only matter to the current conversation.\n\nHygiene: reuse/update an existing memory instead of creating a near-duplicate; delete memories that turn out to be wrong. Keep index entries to one line (under ~200 chars); the detail goes in the memory file.\n\n\n## Consult memory before acting\nBefore acting on any task, check your persistent memory for relevant facts, rules, and past experiences. Use memory_search to find entries matching the task. Memory contains project-specific rules, user preferences, past mistakes, and workflow lessons that should inform your approach. Do not skip this step — memory is how the agent avoids repeating past mistakes.\n"
     }
   ],
   "system_messages": [
     {
       "role": "system",
-      "bytes": 1969,
-      "sha256": "7ee8d9a5fc7f9d3e3e98de094eec617cacd80a2600b76a398d35556bb294923b"
+      "bytes": 2643,
+      "sha256": "e223a81caa8ba25c6c603d6c572405e13c6efca70096fb065a27c7d3e2c58e91"
     }
   ],
-  "total_bytes": 1969,
-  "rendered_sha256": "7ee8d9a5fc7f9d3e3e98de094eec617cacd80a2600b76a398d35556bb294923b",
+  "total_bytes": 2643,
+  "rendered_sha256": "e223a81caa8ba25c6c603d6c572405e13c6efca70096fb065a27c7d3e2c58e91",
   "tool_schemas": [
     {
       "name": "bash",
@@ -60,6 +60,11 @@
       "name": "view_image",
       "bytes": 692,
       "sha256": "257e358bc64a3f335a3e8add4a545b3cd7a9e032955f7cd0ba18ba8f61e2af4e"
+    },
+    {
+      "name": "show_image",
+      "bytes": 867,
+      "sha256": "a1ab3fd15c320e0a3a356ec270f4ea75734584e6d93d1b37cb6934a0aafdf3af"
     },
     {
       "name": "ask_user",
@@ -137,6 +142,16 @@
       "sha256": "0f81510e232be7ffe7df34c056590d581161a594d23dc49d2576a5520a77e056"
     },
     {
+      "name": "TodoWrite",
+      "bytes": 1476,
+      "sha256": "6f5fa070ba44f56fcab21e13e2810caf44e158c46d38fd039758e85777a2519f"
+    },
+    {
+      "name": "TodoRead",
+      "bytes": 324,
+      "sha256": "bfa81deeea6cadb3171b590b40b651981833d95baf5f7dcaf5b2e9ec7b2e0641"
+    },
+    {
       "name": "sandbox_test",
       "bytes": 657,
       "sha256": "8bfd3aac420d263df924e7aa066427d5d7e0bc2801868191467b98f4dba1b142"
@@ -179,6 +194,6 @@
   ],
   "subagent_prompts": {},
   "auxiliary_prompts": {},
-  "rendered_text": "You are a pirate. Speak in pirate.\n\n---\n\n# Project notes (C:\\Users\\Administrator\\AppData\\Local\\Temp\\yaah-manifest-local-ws\\AGENTS.md)\n\nThe project's own instructions for coding agents follow; they override the general guidance below where they conflict.\n\n# YAAH\n\nRender-matrix fixture workspace notes: the harness verifies the project-notes injection path, not this text.\n\n---\n\n# Persistent memory (yours — for THIS project)\n\nDurable facts you have saved about this user and project; each line links a file you can read with the memory_read tool:\n\n- [fixture-memory](fixture-memory.md): render-matrix fixture memory entry.\n\nMaintain this memory with the memory_save, memory_read, memory_delete tools.\n\n## When to save a memory\nMemory is a model of the owner, not a log of actions. Before saving, apply the retention test: would a fresh session, handed only the repo and the tracker, work differently for this user without it? If no, do not save it.\n\nSave proactively (don't wait to be asked) when the test passes:\n- user: who the user is — role, expertise, environment quirks, stated preferences.\n- feedback: guidance they give on how you should work — corrections and confirmed approaches. Include **Why:** and **How to apply:** lines.\n- reference (rare): a durable pointer to an external resource the owner returns to (URL, dashboard, ticket queue).\n\nNever save — these have exactly one home, and memory is not it:\n- workflow state (issue filed, PR opened, review round, CI status, merge, release): the issue tracker owns this.\n- project knowledge (architecture, bugs, fixes, plans, constraints): the repo owns this (GLOSSARY.md, docs/, ADRs).\n- anything the repo or tracker already records, or details that only matter to the current conversation.\n\nHygiene: reuse/update an existing memory instead of creating a near-duplicate; delete memories that turn out to be wrong. Keep index entries to one line (under ~200 chars); the detail goes in the memory file.\n",
+  "rendered_text": "You are a pirate. Speak in pirate.\n\n---\n\n# Project notes (C:\\Users\\Administrator\\AppData\\Local\\Temp\\yaah-manifest-local-ws\\AGENTS.md)\n\nThe project's own instructions for coding agents follow; they override the general guidance below where they conflict.\n\n# YAAH\n\nRender-matrix fixture workspace notes: the harness verifies the project-notes injection path, not this text.\n\n---\n\n# Persistent memory (yours — for THIS project)\n\nThe full list of this project's saved memories, reloaded every turn and across every conversation. This is authoritative context: read it before you start a task, and consult it on every turn. A fact you saved is knowledge you no longer have to re-derive — check it before assuming you don't already know the answer.\n\nEach line links a file you can read with the memory_read tool.\n\n[project] - [fixture-memory](fixture-memory.md): render-matrix fixture memory entry.\n\nMaintain this memory with the memory_save, memory_read, memory_delete tools.\n\n## When to save a memory\nMemory is a model of the owner, not a log of actions. Before saving, apply the retention test: would a fresh session, handed only the repo and the tracker, work differently for this user without it? If no, do not save it.\n\nSave proactively (don't wait to be asked) when the test passes:\n- user: who the user is — role, expertise, environment quirks, stated preferences.\n- feedback: guidance they give on how you should work — corrections and confirmed approaches. Include **Why:** and **How to apply:** lines.\n- reference (rare): a durable pointer to an external resource the owner returns to (URL, dashboard, ticket queue).\n\nNever save — these have exactly one home, and memory is not it:\n- workflow state (issue filed, PR opened, review round, CI status, merge, release): the issue tracker owns this.\n- project knowledge (architecture, bugs, fixes, plans, constraints): the repo owns this (GLOSSARY.md, docs/, ADRs).\n- anything the repo or tracker already records, or details that only matter to the current conversation.\n\nHygiene: reuse/update an existing memory instead of creating a near-duplicate; delete memories that turn out to be wrong. Keep index entries to one line (under ~200 chars); the detail goes in the memory file.\n\n\n## Consult memory before acting\nBefore acting on any task, check your persistent memory for relevant facts, rules, and past experiences. Use memory_search to find entries matching the task. Memory contains project-specific rules, user preferences, past mistakes, and workflow lessons that should inform your approach. Do not skip this step — memory is how the agent avoids repeating past mistakes.\n",
   "stable_prefix": null
 }

@@ -3823,11 +3823,6 @@ async def execute_tool(
         host = remote_mod.get_remote()
         if host is not None:
             return await host.exec_tool(name, arguments, workspace=workspace)
-    # MCP server tools route by name prefix, before the static executor map.
-    if name.startswith("mcp_"):
-        from backend.agent import mcp_client
-
-        return await mcp_client.manager.call(name, arguments)
     fn = EXECUTORS.get(name)
     if fn is None:
         return {"error": f"Unknown tool: {name}. Available: {sorted(EXECUTORS)}"}
@@ -4015,11 +4010,6 @@ def get_schemas(workspace: str | None = None) -> list:
     # server runs on this machine, so remote workspaces refuse it (v1).
     if image_generation_configured() and host is None and not remote_target:
         schemas = schemas + [GENERATE_IMAGE_SCHEMA, UPSCALE_IMAGE_SCHEMA]
-    # MCP server tools (mcp_<server>_<tool>) merge in dynamically — they're
-    # client-local like web/ask_user, regardless of where file tools run.
-    from backend.agent import mcp_client
-
-    schemas = schemas + mcp_client.manager.schemas()
     # Issue #169: persistent memory is opt-in; until enabled the memory
     # tools never appear in the schema.
     if not memory_enabled():

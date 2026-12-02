@@ -164,11 +164,6 @@ DEFAULTS = {
         "passphrase": "",
         "display_name": "",
     },
-    # MCP tool servers (see backend/agent/mcp_client.py): name ->
-    # {"command": ..., "args": [...], "env": {...}}. Same shape as Claude
-    # Desktop / Cursor configs. Registration is trust: a registered server
-    # runs arbitrary local code and its tools are always available.
-    "mcpServers": {},
     # Per-model context-window overrides (model id -> tokens). Wins over the
     # provider-reported value and the built-in table; set from Settings.
     # `model_context` (model id -> {context_window}) is the newer per-model

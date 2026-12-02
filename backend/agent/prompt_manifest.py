@@ -222,8 +222,7 @@ def _schema_names_for(windows: bool, remote_target: bool, host_windows: bool) ->
     real import-time append (tools.py:1316-1334). On a posix box the
     Windows-only schemas (powershell + 11 computer + 4 sandbox) are absent
     from TOOLS_SCHEMA, so the win-* matrix removes them; everything else
-    passes through get_schemas() itself (MCP manager.schemas() is empty with
-    no servers configured; install_git is included iff git is missing --
+    passes through get_schemas() itself (install_git is included iff git is missing --
     recorded as observed)."""
     from backend.agent.tools import TOOLS_SCHEMA
 
@@ -258,7 +257,7 @@ def _schemas_for_platform(windows: bool, remote_target: bool, host_windows: bool
 
     workspace = None
     if remote_target:
-        # get_schemas(workspace=None) would hit MCP + gitenv on the local
+        # get_schemas(workspace=None) would hit gitenv on the local
         # path and needs a resolvable host for the remote path; pass the
         # real remote workspace string and register the fixture host first.
         workspace = REMOTE_WS if _registered_fixture_host() else "remote:offline-host:"
