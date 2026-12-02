@@ -186,6 +186,10 @@ class ControlToolGate(Middleware):
 
     async def _begin_call(self, name: str) -> int:
         """Wait for the visible lease off-loop, retaining ownership on cancel."""
+        # Generation before this request: a cancelled begin_call that opened a
+        # new ownership period must release it, preserving any period that
+        # existed before.
+        prev_generation = self.controller.current_generation()
         worker = asyncio.create_task(asyncio.to_thread(self.controller.begin_call, name))
         try:
             return await asyncio.shield(worker)
@@ -206,6 +210,14 @@ class ControlToolGate(Middleware):
                     pass  # A failed begin_call never created a usable lease.
                 else:
                     self.controller.end_call(token)
+                    # begin_call may have opened a new AI ownership period
+                    # before cancellation reached it. end_call only decrements
+                    # the active-call count, so if this call advanced the
+                    # generation and the desktop is still under that
+                    # generation's AI control, release it here — otherwise the
+                    # desktop would stay under AI control until the stalled-call
+                    # timeout, even though no tool ran.
+                    self.controller.release_generation(token, prev_generation)
             raise
 
     async def _request_consent(self) -> None:

@@ -4,6 +4,7 @@ import logging
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +23,29 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def _has_console() -> bool:
+    """Whether the current process owns a Windows console.
+
+    Detecting this avoids importing ctypes at module import time: a process
+    launched without a console (the usual case when YAAH runs as an MCP
+    extension host) has no console to give a child, so suppressing the child
+    window would also remove the console CTRL_BREAK_EVENT needs to reach it.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        # GetStdHandle(STD_OUTPUT_HANDLE) returns NULL for a process with no
+        # console; a valid non-NULL handle means the process owns a console.
+        STD_OUTPUT_HANDLE = -11
+        handle = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
+        return bool(handle) and handle != -1
+    except Exception:
+        return False
 
 
 # PowerShell ends a single-quoted string at the typographic single quotes U+2018 to
@@ -359,14 +383,20 @@ def run_with_graceful_timeout(
     # rather than the current process (which would cause it to exit).
     #
     # CREATE_NO_WINDOW suppresses the console the child would otherwise get.
-    # When the server has no console of its own — the usual case when it runs
-    # as an MCP extension host — Windows allocates a *new* console for a
-    # console child, which flashes on screen and steals keyboard focus from
-    # whatever the user is typing in. Redirecting the streams does not prevent
-    # the allocation; only this flag does. It composes with the process-group
-    # flag, so CTRL_BREAK_EVENT and the graceful-stop path are unaffected.
+    # When the server has a console of its own and we suppress the child's,
+    # the child shares the server's console and CTRL_BREAK_EVENT reaches it.
+    # When the server has NO console (the usual case when it runs as an MCP
+    # extension host), suppressing the window also removes the child's console,
+    # so CTRL_BREAK_EVENT (which only reaches processes that share the sender's
+    # console) can no longer reach it and the graceful shutdown at the timeout
+    # path silently falls through to the force kill. In that case leave the
+    # child a console of its own so CTRL_BREAK_EVENT delivered to its process
+    # group still reaches it; the window flash only happens when a console
+    # exists to flash, which is exactly the case we are not suppressing here.
     creationflags = kwargs.get("creationflags", 0)
-    creationflags |= subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    creationflags |= subprocess.CREATE_NEW_PROCESS_GROUP
+    if not _has_console():
+        creationflags |= subprocess.CREATE_NO_WINDOW
     kwargs["creationflags"] = creationflags
 
     with subprocess.Popen(*popenargs, **kwargs) as process:

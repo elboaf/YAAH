@@ -451,11 +451,40 @@ class ControlCoordinator:
     def physical_mouse_down(self, button: str) -> bool:
         return {"left": 1, "right": 2, "middle": 3}[button] in self._delivered_mouse
 
+    def current_generation(self) -> int:
+        """The active ownership generation, or 0 when none is in effect."""
+        with self._lock:
+            return self._generation
+
     def end_call(self, token: int) -> None:
         with self._lock:
             self._active_calls = max(0, self._active_calls - 1)
             if self._active_calls == 0:
                 self._active_call_since = None
+
+    def release_generation(self, token: int, prev_generation: int) -> None:
+        """Release an AI ownership period a cancelled call opened.
+
+        A request cancelled after ``begin_call`` opened a new period would
+        otherwise stay under AI control until the stalled-call timeout:
+        ``end_call`` only decrements the active-call count. Release the
+        period here only when this call advanced the generation and the
+        desktop is still under that generation's AI control, so a newer
+        call is never interrupted and a pre-existing AI period survives.
+        ``end_call`` remains responsible for the active-call count.
+        """
+        with self._lock:
+            if not (
+                self._state == "ai"
+                and token > prev_generation
+                and self._generation == token
+            ):
+                return
+            now = time.monotonic()
+            changed = self._set_locked("ready")
+            result = self._snapshot_locked(now)
+        if changed:
+            self._notify(result)
 
     def release(self) -> dict:
         """End AI control at the agent's request; a running call stops at its next checkpoint."""

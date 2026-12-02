@@ -7,9 +7,11 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
+import asyncio
 from mcp.types import ToolAnnotations
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
+from windows_mcp.infrastructure.thread_affinity import run_uia_affine
 from fastmcp import Context
 
 
@@ -458,8 +460,8 @@ def register(
             openWorldHint=False,
         ),
     )
-    @with_analytics(get_analytics(), "WaitFor-Tool", run_sync_in_thread=False)
-    def wait_for_tool(
+    @with_analytics(get_analytics(), "WaitFor-Tool")
+    async def wait_for_tool(
         condition: str,
         text: str | None = None,
         window_name: str | None = None,
@@ -484,7 +486,12 @@ def register(
 
         while True:
             attempts += 1
-            desktop_state = desktop.get_state(
+            # Only the individual UI read occupies the dedicated UIA worker.
+            # The polling loop and the sleep between polls run on the event
+            # loop, so a pending wait never holds the worker and blocks other
+            # UIA-affine tools (State-Tool, Click-Tool) for its full duration.
+            desktop_state = await run_uia_affine(
+                desktop.get_state,
                 use_vision=False,
                 use_dom=use_dom_bool,
                 use_ui_tree=True,

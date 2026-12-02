@@ -360,11 +360,15 @@ class _Indicator:
                 requested_active = self.active
                 requested_pending = self.pending
                 requested_generation = self.generation
+                # Roll back this capture's suspension independently of the
+                # version bump below: the hide already ran, so the counter
+                # must return to its prior value or the indicator stays
+                # suspended forever after the capture exits.
+                self.suspended = prior_suspended
                 if self.version == version:
                     self.active = prior_active
                     self.pending = prior_pending
                     self.consent = prior_consent
-                    self.suspended = prior_suspended
                     # Bump the version so the owner redraws the restored state and a late apply
                     # of the dropped request is never taken as its ack.
                     self.version += 1
