@@ -310,22 +310,38 @@ async def run_compaction(
     if last_compacted_tokens == prompt_tokens:
         return None, None
 
-    model = model_override or conv.get("model") or cfg.get("model") or ""
-    # #884: pass the bare model id (the model part of a scoped "provider::model"
-    # route), not the provider. get_context_window resolves by model id and has
-    # no provider-name resolution, so the old code could return None and skip
-    # compaction silently for scoped models.
-    window = await _cw.get_context_window(
-        _cw.split_model_route(model, cfg)[0],
-        cfg,
+    # #950: resolve the window against context_model (the model the prompt
+    # size was MEASURED on, stamped by the loop), not the pinned conv["model"].
+    # The two diverge when the global default moves after the first stamp, and
+    # the budget math must compare the measured size against the window of the
+    # model that produced it -- the UI chip resolves the same way (main.py
+    # /api/conversations/{id}/context). model_override (the loop's per-turn
+    # model) still wins.
+    model = (
+        model_override
+        or conv.get("context_model")
+        or conv.get("model")
+        or cfg.get("model")
+        or ""
     )
+    # #884: split the route to the (bare, base, key) triple so a scoped
+    # "provider::model" resolves by bare id. #950: pass the owning provider's
+    # api_base/api_key into get_context_window so the Ollama / llama.cpp-router
+    # probes actually run instead of bailing on an empty base (mirrors the UI
+    # chip path, main.py:574-582). Without the endpoint only the built-in table
+    # could resolve, so an unknown model id returned None and the fold silently
+    # never fired.
+    bare, api_base, api_key = _cw.split_model_route(model, cfg)
+    window = await _cw.get_context_window(bare, cfg, api_base=api_base, api_key=api_key)
     if not window:
         return None, None
 
     eff = _policy.effective_context_window(
         window, policy.output_reserve_tokens, policy.output_safety_margin_tokens
     )
-    trigger = _policy.compaction_trigger(eff, policy.buffer_tokens)
+    trigger = _policy.compaction_trigger(
+        eff, policy.buffer_tokens, policy.threshold_percent
+    )
     if not _policy.should_compact(int(prompt_tokens), trigger):
         return None, None
     if circuit_breaker.is_open:

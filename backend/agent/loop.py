@@ -2446,8 +2446,17 @@ async def _run_agent_claimed(
     # on the per-conversation circuit breaker and the turn proceeds with the
     # full history, never raising.
     _compaction_cfg = dict(load_config())
+    # #950: resolve the compaction model from context_model (the model the
+    # prompt size was measured on) first, matching the engine's fallback chain.
+    # The old chain read the pinned conv["model"], which diverges from the
+    # running model after the global default moves -- so the window resolved
+    # against the wrong model's entry.
     _compaction_model = (
-        model_override or (conv or {}).get("model") or _compaction_cfg.get("model") or ""
+        model_override
+        or (conv or {}).get("context_model")
+        or (conv or {}).get("model")
+        or _compaction_cfg.get("model")
+        or ""
     )
     # #884: the measured prompt size from the conversation's last *successful*
     # fold, so the engine's monotonic gate compares the next turn's measurement

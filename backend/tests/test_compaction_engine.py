@@ -290,3 +290,139 @@ async def test_run_compaction_monotonic_gate():
     assert summary is None
     assert watermark is None
     assert calls["n"] == 0
+
+
+# ------------------------------------------------------- #950 resolution
+
+
+class _FakeMC:
+    """A summarizer that returns a non-empty summary on demand."""
+
+    def __init__(self):
+        self.n = 0
+
+    async def chat(self, messages, **kwargs):
+        self.n += 1
+        return {"choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]}
+
+
+def _long_rows():
+    """Rows sized so the keep budget forces a fold once the trigger fires."""
+    long_content = "x " * 1000  # ~500 tokens per round of content
+    return [
+        _row(1, "user", "task one"),
+        _row(2, "assistant", long_content),
+        _row(3, "tool", "tool result one"),
+        _row(4, "assistant", long_content),
+        _row(5, "user", "task two"),
+        _row(6, "assistant", long_content),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_compaction_passes_router_endpoint(monkeypatch):
+    # #950 fix 1 (fatal): the compaction path must hand get_context_window the
+    # owning provider's api_base/api_key so the Ollama / llama.cpp-router
+    # probes actually run, instead of bailing on an empty base and leaving only
+    # the built-in table (which returns None for an unknown id -> no fold).
+    cid = await create_conversation("endpoint")
+    await set_conversation_usage(cid, 120_000, "prov::model")
+    captured = {}
+
+    async def fake_window(model, cfg=None, api_base=None, api_key=None):
+        captured["model"] = model
+        captured["api_base"] = api_base
+        captured["api_key"] = api_key
+        return 10_000
+
+    monkeypatch.setattr(_engine._cw, "get_context_window", fake_window)
+    cfg = {
+        "providers": {
+            "prov": {"api_base": "http://192.168.1.170:8080/v1", "api_key": "k"}
+        }
+    }
+    rows = _long_rows()
+    summary, watermark = await _engine.run_compaction(
+        cid,
+        _FakeMC(),
+        cfg,
+        "prov::model",
+        rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=_policy.CircuitBreaker(),
+        last_compacted_tokens=None,
+        cancel_ev=None,
+        emit_status=None,
+    )
+    # The probe ran against the OWNING provider's endpoint, with the bare id.
+    assert captured["api_base"] == "http://192.168.1.170:8080/v1"
+    assert captured["api_key"] == "k"
+    assert captured["model"] == "model"  # bare id, provider part stripped
+    # ...and a resolvable window produced a fold.
+    assert summary == "<summary>FOLDED</summary>"
+    assert watermark is not None
+
+
+@pytest.mark.asyncio
+async def test_run_compaction_resolves_context_model(monkeypatch):
+    # #950 fix 2: the window is resolved from context_model (the model the
+    # prompt size was measured on), not the pinned conv["model"] -- which
+    # diverges after the global default moves. The loop's per-turn override
+    # still wins.
+    cid = await create_conversation("ctx-model")
+    await set_conversation_usage(cid, 120_000, "stamped")
+    # Pin a DIFFERENT model on the row (the old code read this one).
+    await update_conversation(cid, touch_updated_at=False, model="pinned")
+    captured = {}
+
+    async def fake_window(model, cfg=None, api_base=None, api_key=None):
+        captured["model"] = model
+        return 10_000
+
+    monkeypatch.setattr(_engine._cw, "get_context_window", fake_window)
+    rows = _long_rows()
+    summary, watermark = await _engine.run_compaction(
+        cid,
+        _FakeMC(),
+        {},  # no model key -> the conv row is the source
+        "",  # no per-turn override -> conv["context_model"] wins
+        rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=_policy.CircuitBreaker(),
+        last_compacted_tokens=None,
+        cancel_ev=None,
+        emit_status=None,
+    )
+    assert captured["model"] == "stamped"
+    assert summary == "<summary>FOLDED</summary>"
+    assert watermark is not None
+
+
+@pytest.mark.asyncio
+async def test_run_compaction_override_wins_over_context_model(monkeypatch):
+    # The loop's per-turn model_override (a model picked this turn) takes
+    # precedence over the stamped context_model.
+    cid = await create_conversation("override")
+    await set_conversation_usage(cid, 120_000, "stamped")
+    captured = {}
+
+    async def fake_window(model, cfg=None, api_base=None, api_key=None):
+        captured["model"] = model
+        return 10_000
+
+    monkeypatch.setattr(_engine._cw, "get_context_window", fake_window)
+    rows = _long_rows()
+    summary, _ = await _engine.run_compaction(
+        cid,
+        _FakeMC(),
+        {},
+        "override",  # bare per-turn model: the source, not the conv row
+        rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=_policy.CircuitBreaker(),
+        last_compacted_tokens=None,
+        cancel_ev=None,
+        emit_status=None,
+    )
+    assert captured["model"] == "override"
+    assert summary == "<summary>FOLDED</summary>"

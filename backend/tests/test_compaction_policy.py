@@ -36,9 +36,30 @@ class TestEffectiveWindow:
 
 
 class TestTrigger:
-    def test_fires_below_effective_window(self):
+    def test_fires_at_threshold_fraction_of_effective_window(self):
+        # #950: the default drip fires at 90% of the effective window, which
+        # is EARLIER than the old eff - buffer cliff -- so the fold engages
+        # progressively instead of only at the ceiling.
         eff = effective_context_window(128_000)
+        assert compaction_trigger(eff) == int(eff * 0.90)
+        # And it is strictly earlier than the legacy cliff.
+        assert compaction_trigger(eff) < eff - 4_096
+
+    def test_buffer_edge_wins_when_threshold_is_loose(self):
+        # On a tiny window the buffer edge is tighter than 90%, so the reply
+        # still fits: trigger degrades to eff - buffer.
+        eff = effective_context_window(10_000)  # 5_392
         assert compaction_trigger(eff) == eff - 4_096
+
+    def test_threshold_percent_one_reproduces_legacy_cliff(self):
+        # 1.0 disables the drip: the trigger is the old eff - buffer edge.
+        eff = effective_context_window(128_000)
+        assert compaction_trigger(eff, threshold_percent=1.0) == eff - 4_096
+
+    def test_invalid_threshold_percent_falls_back_to_default(self):
+        eff = effective_context_window(128_000)
+        for bad in (0.0, -1.0, 1.5):
+            assert compaction_trigger(eff, threshold_percent=bad) == int(eff * 0.90)
 
     def test_non_positive_effective_window(self):
         assert compaction_trigger(0) == 0
@@ -128,3 +149,4 @@ class TestCircuitBreaker:
         assert p.output_safety_margin_tokens == 512
         assert p.buffer_tokens == 4_096
         assert p.keep_fraction == 0.6
+        assert p.threshold_percent == 0.90
