@@ -6157,7 +6157,7 @@ export function McpSettingsCard() {
           type="checkbox"
           className="mt-0.5 accent-amber-500"
           checked={hostEnabled}
-          disabled={!enabled || pending}
+          disabled={!loaded || !enabled || pending}
           onChange={(e) => void toggleHost(e.target.checked)}
         />
         <span>
