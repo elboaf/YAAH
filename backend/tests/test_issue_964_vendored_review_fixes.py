@@ -3,10 +3,9 @@
 Same import discipline as test_issue_962 (the vendored copy drags
 mss/dxcam into sys.modules, tripping the #339 guard elsewhere): the
 fixture scopes imports per-test and scrubs sys.modules afterwards. The
-logic under test is platform-neutral (state machines, freshness
-windows, queues, region parsing), so these tests run on ANY runner —
-verified: every imported module loads clean on Linux, and the
-coordinator objects are pure Python until start().
+module is skipif'd off non-Windows: the vendored import chain pulls
+fastmcp/mcp at module scope, which the Linux CI runners do not
+install, so collection would error before any test ran.
 
 Findings fixed here (each verified live on the #964 squash):
 
@@ -34,6 +33,7 @@ Findings fixed here (each verified live on the #964 squash):
 """
 
 import asyncio
+import platform
 import sys
 import threading
 import time
@@ -46,9 +46,17 @@ VENDOR = Path(__file__).resolve().parents[1] / "bundled_toolkit" / "vendor"
 if str(VENDOR) not in sys.path:
     sys.path.insert(0, str(VENDOR))
 
-# NOT skipif'd off non-Windows: everything these tests touch imports and
-# runs anywhere; the genuinely Windows-only surfaces (LL hooks, the
-# overlay's owner thread) are never instantiated here.
+# The import chain is NOT platform-neutral: control_ledger imports
+# fastmcp and tools/input imports fastmcp + mcp at module scope (both
+# vendored-only requirements), and the first of these to load raises
+# ModuleNotFoundError on the Linux CI runners before any test can run.
+# The logic under test only executes inside the Windows sandbox VM, so
+# follow test_issue_962 and skip the whole module off-Windows.
+pytestmark = pytest.mark.skipif(
+    platform.system() != "Windows",
+    reason="vendored windows_mcp import chain needs fastmcp/mcp "
+    "(windows-mcp-requirements.txt), not installed off-Windows",
+)
 
 
 @pytest.fixture()

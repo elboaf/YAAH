@@ -23,6 +23,7 @@ Findings verified live on the #964 squash and fixed here:
 
 import asyncio
 import json
+from unittest import mock
 
 import pytest
 
@@ -178,12 +179,21 @@ def test_prompt_section_stops_child_when_gate_turned_off(cfg, monkeypatch, tmp_p
     section is withheld AND the child is stopped."""
     monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
-    host_mcp._SESSION = {"proc": _FakeProc(), "pid": 42, "port": 12345}
+    proc = _FakeProc()
+    host_mcp._SESSION = {"proc": proc, "pid": 42, "port": 12345}
     host_mcp.state_file().write_text(
         json.dumps({"port": 12345, "key": "sek"}), encoding="utf-8"
     )
-    assert host_mcp.prompt_section() == ""
-    assert host_mcp._SESSION is None
+    # Stub taskkill (a Windows binary absent from the Linux CI runners);
+    # the kill must still be attempted against THIS child.
+    with mock.patch.object(
+        host_mcp.subprocess, "run", return_value=mock.Mock(returncode=0)
+    ) as run:
+        assert host_mcp.prompt_section() == ""
+        assert host_mcp._SESSION is None
+        assert any(
+            str(proc.pid) in map(str, c.args[0]) for c in run.call_args_list
+        ), "taskkill never targeted the live child"
 
 
 # ---------------------------------------------------------------- kick flag
