@@ -26,9 +26,17 @@ from backend.agent import config, sandbox as sb
 
 @pytest.fixture()
 def isolated(tmp_path, monkeypatch):
-    """Redirect every global the seed path touches into tmp_path."""
-    monkeypatch.setenv("YAAH_TOOLKIT_DIR", str(tmp_path / "toolkit"))
+    """The test_sandbox.py isolation contract: redirect every host-side
+    location, a fake WindowsSandbox.exe via the YAAH_SANDBOX_EXE seam, a
+    pristine module session, and no live VMs (adoption tests override)."""
+    monkeypatch.setenv("YAAH_SANDBOX_EXE", str(tmp_path / "WindowsSandbox.exe"))
+    (tmp_path / "WindowsSandbox.exe").write_bytes(b"fake")
+    monkeypatch.setattr(sb, "_base_dir", lambda: tmp_path / "sb")
     monkeypatch.setattr(sb, "toolkit_dir", lambda: tmp_path / "toolkit")
+    monkeypatch.setattr(sb, "_SESSION", None)
+    monkeypatch.setattr(sb, "_start_preview", lambda: None)
+    monkeypatch.setattr(sb, "_stop_preview", lambda: None)
+    monkeypatch.setattr(sb, "_sandbox_pids", list)
     yield tmp_path
 
 
@@ -134,7 +142,6 @@ def test_start_sync_removes_stale_mcp_json_when_mcp_disabled(
                      "mcp": {"enabled": False}})
     sdir = isolated / "sb" / "ws"
     monkeypatch.setattr(sb, "session_dir", lambda ws: sdir)
-    monkeypatch.setattr(sb, "_sandbox_pids", list)
     monkeypatch.setattr(sb, "POLL_INTERVAL", 0.01)
 
     logs = sdir / "logs"
