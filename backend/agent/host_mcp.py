@@ -32,10 +32,9 @@ Design (see docs/adr/0027-host-windows-mcp-control.md):
 import json
 import logging
 import os
-import random
-import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -52,7 +51,13 @@ MAX_START_ATTEMPTS = 2
 
 
 def _base_dir() -> Path:
-    return Path.home() / ".yaah"
+    # HOME-less environments (the CI Linux runners): fall back to a
+    # temp-backed root so the module stays importable and startable —
+    # host control is a no-op there anyway (Windows-only).
+    try:
+        return Path.home() / ".yaah"
+    except RuntimeError:
+        return Path(os.environ.get("TEMPDIR", tempfile.gettempdir())) / "yaah-host-mcp"
 
 
 def state_file() -> Path:
@@ -146,15 +151,35 @@ def start_sync() -> dict:
                 "note": "host control is disabled (Settings > Windows-MCP)"}
     with _LOCK:
         if _alive():
-            s = _state()
+            try:
+                s = _state()
+            except Exception:  # noqa: BLE001
+                s = {}
             return {"running": True, "url": _url(s), "key": s.get("key", "")}
 
-        py = _toolkit_python()
-        vendor = _vendor_dir()
+        # Environment lookups (toolkit dir, vendor tree) live in other
+        # modules and may hit Path.home(); a failure there is an
+        # environment error, reported — never raised. A turn must not
+        # die because host control can't resolve its paths. Resolve and
+        # check EACH dependency independently so a missing Python
+        # short-circuits before the vendor lookup is even attempted
+        # (and vice versa).
+        try:
+            py = _toolkit_python()
+        except Exception as e:  # noqa: BLE001
+            log.warning("host mcp python lookup failed: %s", e)
+            return {"running": False,
+                    "error": f"cannot resolve the toolkit Python: {e}"}
         if py is None:
             return {"running": False,
                     "error": "no toolkit Python found for the host "
                              "windows-mcp server"}
+        try:
+            vendor = _vendor_dir()
+        except Exception as e:  # noqa: BLE001
+            log.warning("host mcp vendor lookup failed: %s", e)
+            return {"running": False,
+                    "error": f"cannot resolve the vendored windows_mcp: {e}"}
         if vendor is None:
             return {"running": False,
                     "error": "no vendored windows_mcp in the toolkit "
@@ -306,8 +331,13 @@ def prompt_section() -> str:
     """Host-control guidance, appended to the system prompt only while
     the server is running (or starts on the first turn). Mirrors the
     sandbox's prompt_section shape (H1 opener, --- separator added by
-    the caller)."""
-    s = _state()
+    the caller). Never raises: prompt build is a turn-critical path and
+    must survive environments where the home dir (and therefore the
+    state file) is unreadable — the section is simply absent."""
+    try:
+        s = _state()
+    except Exception:  # noqa: BLE001
+        return ""
     if not _alive() or not s.get("port"):
         return ""
     return (
