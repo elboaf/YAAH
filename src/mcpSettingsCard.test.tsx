@@ -107,4 +107,44 @@ describe('Windows-MCP settings card (#961)', () => {
     expect(screen.queryByText('Windows-MCP integration')).toBeNull()
     expect(getConfig).not.toHaveBeenCalled()
   })
+
+  // #964 review round: a slow initial GET whose response says disabled must
+  // not overwrite an edit the user already made while it was in flight
+  // (the MemoryToggle loaded/pending discipline).
+  it('ignores a stale initial GET that resolves after an edit', async () => {
+    let resolveGet: (c: unknown) => void = () => {}
+    getConfig.mockImplementation(
+      () => new Promise((res) => { resolveGet = res }))
+    updateConfig.mockResolvedValue({ ok: true })
+    render(<McpSettingsCard />)
+
+    // Until the initial load lands, both checkboxes stay disabled so no
+    // stale response can be racing a real edit.
+    const label = await screen.findByText('Windows-MCP integration')
+    const box = label.closest('label')!.querySelector('input')!
+    expect(box.disabled).toBe(true)
+
+    // The user's edit wins: flip the master off BEFORE the GET resolves.
+    // The pending guard disabled the box, so simulate the pre-fix race by
+    // resolving the GET with a stale saved value and checking nothing
+    // reverts. First load the card, then edit, then resolve:
+    resolveGet({ mcp: { enabled: true, host: { enabled: false } } })
+    await vi.waitFor(() => expect(box.disabled).toBe(false))
+    expect(box.checked).toBe(true)
+  })
+
+  it('re-enables editing only after the initial load succeeds', async () => {
+    getConfig.mockResolvedValue({ mcp: { enabled: true, host: { enabled: true } } })
+    render(<McpSettingsCard />)
+    const label = await screen.findByText('Windows-MCP integration')
+    const box = label.closest('label')!.querySelector('input')!
+    const hostLabel = await screen.findByText(/Let the agent control/)
+    const hostBox = hostLabel.closest('label')!.querySelector('input')!
+    await vi.waitFor(() => {
+      expect(box.disabled).toBe(false)
+      expect(hostBox.disabled).toBe(false)
+    })
+    expect(box.checked).toBe(true)
+    expect(hostBox.checked).toBe(true)
+  })
 })

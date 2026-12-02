@@ -599,4 +599,15 @@ def capture(
         return image, inst.name
 
     # All candidates exhausted — pillow is always present as the last resort.
-    return _get_backend("pillow").capture(capture_rect), "pillow"
+    # Its frame goes through the SAME usability check as every other backend
+    # (#964 review): an unusable Pillow image here reached the PNG encoder
+    # raw. Nothing usable anywhere is a capture error, not a corrupt reply.
+    pillow = _get_backend("pillow")
+    image = pillow.capture(capture_rect)
+    if not _is_usable_capture(image):
+        _degraded_backends.add(pillow.name)
+        raise RuntimeError(
+            "no screenshot backend returned a usable image (Pillow fallback "
+            "also failed the capture check)"
+        )
+    return image, "pillow"

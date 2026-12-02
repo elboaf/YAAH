@@ -39,11 +39,14 @@ def _has_console() -> bool:
         import ctypes
 
         kernel32 = ctypes.windll.kernel32
-        # GetStdHandle(STD_OUTPUT_HANDLE) returns NULL for a process with no
-        # console; a valid non-NULL handle means the process owns a console.
-        STD_OUTPUT_HANDLE = -11
-        handle = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
-        return bool(handle) and handle != -1
+        # Console ATTACHMENT, not stdout redirection state (#964 review):
+        # GetStdHandle returns the redirected handle when stdout is a pipe
+        # or file — under the stdio MCP transport that is the pipe to the
+        # client, so a valid handle proved nothing about a console.
+        # GetConsoleProcessList returns 0 when the process is not
+        # attached to any console.
+        pids = (ctypes.c_uint * 1)()
+        return kernel32.GetConsoleProcessList(pids, 1) > 0
     except Exception:
         return False
 
@@ -395,7 +398,11 @@ def run_with_graceful_timeout(
     # exists to flash, which is exactly the case we are not suppressing here.
     creationflags = kwargs.get("creationflags", 0)
     creationflags |= subprocess.CREATE_NEW_PROCESS_GROUP
-    if not _has_console():
+    # Suppress only when the child would genuinely share OUR console: with a
+    # real attachment check (#964 review), a redirected-stdout server (the
+    # stdio MCP transport) reads as no-console even though it owns none, so
+    # the child keeps a console of its own and CTRL_BREAK_EVENT reaches it.
+    if _has_console():
         creationflags |= subprocess.CREATE_NO_WINDOW
     kwargs["creationflags"] = creationflags
 

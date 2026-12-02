@@ -65,10 +65,14 @@ def _show(seconds: int) -> str:
     except Exception:
         pass
     answer = "timeout"
+    done = False
     root = tk.Tk()
 
     def finish(value: str) -> None:
-        nonlocal answer
+        nonlocal answer, done
+        if done:
+            return  # A click and a key release can both land; first wins.
+        done = True
         answer = value
         root.destroy()
 
@@ -90,16 +94,21 @@ def _show(seconds: int) -> str:
     ).pack(pady=(0, 14))
     buttons = tk.Frame(root)
     buttons.pack()
-    # takefocus=0: answer by click only, so no key is still held when control begins.
+    # Buttons take focus (default takefocus) so keyboard-only users can Tab
+    # to either action; activation runs on KEY RELEASE (#964 review) so the
+    # activation key is no longer held when AI control begins.
     for text, value in (("Allow now", "allow"), ("Deny", "deny")):
-        tk.Button(
+        btn = tk.Button(
             buttons,
             text=text,
             width=12,
-            takefocus=0,
             font=("Segoe UI", 10),
             command=lambda value=value: finish(value),
-        ).pack(side="left", padx=8)
+        )
+        btn.bind("<KeyRelease-space>", lambda _e, value=value: finish(value))
+        btn.bind("<KeyRelease-Return>", lambda _e, value=value: finish(value))
+        btn.bind("<KeyRelease-Enter>", lambda _e, value=value: finish(value))
+        btn.pack(side="left", padx=8)
 
     def tick(left: int) -> None:
         if left <= 0:

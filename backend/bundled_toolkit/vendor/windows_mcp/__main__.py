@@ -996,6 +996,20 @@ def _gen_tls(host: str, cert_path, key_path) -> None:
     else:
         click.echo("mkcert not found — falling back to openssl (self-signed)...")
         click.echo("  Tip: winget install FiloSottile.mkcert  for auto-trusted certs next time.")
+        # The self-signed cert must match the identity the client URL uses
+        # (_client_host): a wildcard bind is reached on its loopback address,
+        # so the cert carries IP SANs for the literal addresses and a DNS SAN
+        # for real hostnames (#964 review). CN alone made e.g. `--host ::`
+        # generate a cert for "::" while the client connects to "[::1]" —
+        # trusting the file never fixed that hostname mismatch.
+        if host in ("0.0.0.0", ""):
+            san = "IP:127.0.0.1,DNS:localhost"
+        elif host == "::":
+            san = "IP:::1,DNS:localhost"
+        elif ":" in host and not host.startswith("["):
+            san = f"IP:{host}"
+        else:
+            san = f"DNS:{host or 'windows-mcp'}"
         result = subprocess.run(
             [
                 "openssl",
@@ -1012,6 +1026,8 @@ def _gen_tls(host: str, cert_path, key_path) -> None:
                 "-nodes",
                 "-subj",
                 f"/CN={host or 'windows-mcp'}",
+                "-addext",
+                f"subjectAltName={san}",
             ],
             capture_output=True,
             text=True,
@@ -1022,6 +1038,7 @@ def _gen_tls(host: str, cert_path, key_path) -> None:
         click.echo(
             f'    Import-Certificate -FilePath "{cert_path}" -CertStoreLocation Cert:\\LocalMachine\\Root'
         )
+        click.echo(f"  The cert covers: {san} (the same identity the printed URL uses).")
 
     click.echo(f"  cert → {cert_path}")
     click.echo(f"  key  → {key_path}")

@@ -65,9 +65,15 @@ Concretely:
    kills the server and revokes its key).
 5. **Lifecycle:** per-backend-process, not per-turn. Started lazily
    on the first turn after enabling (background, non-blocking), lives
-   until the backend exits or the user stops it. A config flip takes
-   effect at the next backend start — the same "power switch"
-   semantics as `sandbox.enabled`.
+   until the backend exits or the user stops it. Config switches are
+   NOT cached: `load_config()` rereads the saved file on every call,
+   and both host startup and prompt construction recheck them — so a
+   flip takes effect at the NEXT EVALUATION, not the next backend
+   start. Enabling starts the server on a later turn; disabling
+   stops a running host server when the next prompt is built. The
+   sandbox VM is different: its bootstrap (and therefore whether the
+   sandbox-side windows-mcp server runs at all) is written at spawn
+   time, so the sandbox master switch is a per-boot power switch.
 
 ## Threat model (explicit, per #959's request)
 

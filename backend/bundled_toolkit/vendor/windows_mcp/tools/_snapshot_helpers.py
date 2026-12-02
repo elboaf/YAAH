@@ -269,7 +269,13 @@ def build_snapshot_response(
     if desktop_state.screenshot_backend:
         metadata_text += f"Screenshot Backend: {desktop_state.screenshot_backend}\n"
     if saved_path:
-        metadata_text += f"Screenshot Saved To: {saved_path}\n"
+        # saved_path rides the same response text as every other metadata
+        # string, so it needs the same surrogate repair (#964 review): a
+        # lone surrogate from the tool arguments reached the encoder raw
+        # and failed the whole response AFTER the file had been saved.
+        # Unpaired remnants become U+FFFD (the one glyph we cannot know);
+        # a paired surrogate comes back as its real character.
+        metadata_text += f"Screenshot Saved To: {repair_surrogates(saved_path)}\n"
     if ui_detail_note:
         metadata_text += f"{ui_detail_note}\n"
 

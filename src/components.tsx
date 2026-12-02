@@ -6063,17 +6063,33 @@ export function McpSettingsCard() {
 
   const [enabled, setEnabled] = useState(true)
   const [hostEnabled, setHostEnabled] = useState(false)
+  // Not-loaded-yet and in-flight-save guard (the MemoryToggle pattern): a
+  // slow initial GET whose response says disabled must not overwrite an
+  // edit the user already made while it was in flight (#964 review).
+  const [loaded, setLoaded] = useState(false)
+  const [pending, setPending] = useState(false)
 
   useEffect(() => {
     getConfig()
       .then((c) => {
-        setEnabled(c.mcp?.enabled !== false)
-        setHostEnabled(c.mcp?.host?.enabled === true)
+        // An edit that raced this response already won: keep the current
+        // (optimistic) values, but the card is still usable from now on.
+        if (!pending) {
+          setEnabled(c.mcp?.enabled !== false)
+          setHostEnabled(c.mcp?.host?.enabled === true)
+        }
+        setLoaded(true)
       })
       .catch(() => {})
+    // `pending` is read once at mount: an edit cannot happen before the
+    // first render, and it disables both checkboxes for the rest of the
+    // flight, so no re-subscription is needed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const toggle = async (next: boolean) => {
+    if (pending) return
+    setPending(true)
     setEnabled(next)
     try {
       await updateConfig({ mcp: { enabled: next } })
@@ -6089,10 +6105,14 @@ export function McpSettingsCard() {
       } catch {
         setEnabled(!next)
       }
+    } finally {
+      setPending(false)
     }
   }
 
   const toggleHost = async (next: boolean) => {
+    if (pending) return
+    setPending(true)
     setHostEnabled(next)
     try {
       await updateConfig({ mcp: { host: { enabled: next } } })
@@ -6103,6 +6123,8 @@ export function McpSettingsCard() {
       } catch {
         setHostEnabled(!next)
       }
+    } finally {
+      setPending(false)
     }
   }
 
@@ -6113,6 +6135,7 @@ export function McpSettingsCard() {
           type="checkbox"
           className="accent-blue-600"
           checked={enabled}
+          disabled={!loaded || pending}
           onChange={(e) => void toggle(e.target.checked)}
         />
         Windows-MCP integration
@@ -6121,8 +6144,9 @@ export function McpSettingsCard() {
         Lets the agent drive the Windows GUI over the windows-mcp MCP server —
         the sandbox VM's GUI layer and host-side control. Only you can change
         this from the Settings window; the agent is not given this toggle.
-        A sandbox server that is already running keeps running; a host-control
-        server stops on the agent's next turn.
+        Turning it off does not stop an already-running sandbox server; a
+        host-control server stops on the agent's next turn (the host gate is
+        rechecked when each prompt is built).
       </p>
       <label
         className={`flex items-start gap-2 text-xs ${
@@ -6133,7 +6157,7 @@ export function McpSettingsCard() {
           type="checkbox"
           className="mt-0.5 accent-amber-500"
           checked={hostEnabled}
-          disabled={!enabled}
+          disabled={!enabled || pending}
           onChange={(e) => void toggleHost(e.target.checked)}
         />
         <span>

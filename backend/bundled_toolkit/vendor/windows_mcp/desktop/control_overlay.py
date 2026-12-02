@@ -68,6 +68,7 @@ _kernel32.SetEvent.restype = wintypes.BOOL
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
 _INFINITE = 0xFFFFFFFF
+_WAIT_FAILED = 0xFFFFFFFF
 _QS_ALLINPUT = 0x04FF  # Includes sent messages, so broadcasts to hidden layers never hang.
 _PING_SECONDS = 1.0
 
@@ -415,13 +416,18 @@ class _Indicator:
         milliseconds = _INFINITE if timeout is None else max(0, int(timeout * 1000))
         self.idle = timeout is None
         try:
-            _wait_user32.MsgWaitForMultipleObjectsEx(
+            wait_result = _wait_user32.MsgWaitForMultipleObjectsEx(
                 1, ctypes.byref(handle), milliseconds, _QS_ALLINPUT, 0
             )
         finally:
             # Beat before clearing idle: is_healthy reads idle first, then the beat.
             self.heartbeat = time.monotonic()
             self.idle = False
+        if wait_result == _WAIT_FAILED:
+            # A persistent wait failure previously refreshed the heartbeat and
+            # looked healthy while doing nothing (#964 review). Surface it so
+            # _run()'s handler records the failure instead of a busy spin.
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def _beat(self) -> None:
         # A float store is atomic; the watchdog only reads it.

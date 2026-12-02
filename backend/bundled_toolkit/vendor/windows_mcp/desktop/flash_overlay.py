@@ -564,20 +564,19 @@ def _push_bitmap(
         _user32.ReleaseDC(None, screen_dc)
 
 
-def _set_window_opacity(hwnd: int, opacity: int) -> None:
-    """Fade a layered window's already-uploaded per-pixel bitmap.
+def _set_window_opacity(hwnd: int, opacity: int, bgra: bytes, x: int, y: int, width: int, height: int) -> None:
+    """Modulate a layered window's cached per-pixel bitmap by re-pushing it.
 
-    ``UpdateLayeredWindow`` keeps the current surface when ``hdcSrc`` (and
-    the position and size) are NULL, so only the blend function changes and
-    no pixels are copied. ``SetLayeredWindowAttributes`` is not used: it can
-    switch the window away from its per-pixel bitmap.
+    ``UpdateLayeredWindow`` documents "if hdcSrc is NULL, dwFlags should be
+    zero" (#964 review): the old blend-only NULL-DC call passed ULW_ALPHA,
+    and a kernel build that enforces it would reject every fade step, so the
+    strips stayed at their initial opacity of zero and the flash silently
+    showed nothing. Re-pushing the cached strip pixels through the regular
+    bitmap path is the same pattern control_overlay._Layer.set_opacity uses,
+    and it degrades identically to the upload that already worked at
+    creation time.
     """
-    blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, opacity, _AC_SRC_ALPHA)
-    ok = _user32.UpdateLayeredWindow(
-        hwnd, None, None, None, None, None, 0, ctypes.byref(blend), _ULW_ALPHA
-    )
-    if not ok:
-        raise OSError(f"UpdateLayeredWindow failed: {ctypes.get_last_error()}")
+    _push_bitmap(hwnd, x, y, width, height, bgra, opacity=opacity)
 
 
 def _pump_messages(hwnd: int) -> None:
@@ -619,7 +618,7 @@ def _run_overlay(
         overlay.closed_event.set()
         return
 
-    windows: list[tuple[int, int | None, str]] = []
+    windows: list[tuple[int, int | None, str, object]] = []
     class_prefix = f"WindowsMCPFlash_{id(overlay):x}"
 
     try:
@@ -634,7 +633,7 @@ def _run_overlay(
             hwnd, h_instance = _create_layered_window(
                 class_name, strip.x, strip.y, strip.width, strip.height
             )
-            windows.append((hwnd, h_instance, class_name))
+            windows.append((hwnd, h_instance, class_name, strip))
             # The only pixel upload of this flash, made fully transparent so
             # showing the window cannot flash the glow at full strength.
             _push_bitmap(hwnd, strip.x, strip.y, strip.width, strip.height, strip.bgra, opacity=0)
@@ -664,8 +663,10 @@ def _run_overlay(
                 # A late last frame can leave the fade short of zero; finish it
                 # so the windows never vanish at a visible level.
                 if level != 0:
-                    for hwnd, _, _ in windows:
-                        _set_window_opacity(hwnd, 0)
+                    for hwnd, _, _, strip in windows:
+                        _set_window_opacity(
+                            hwnd, 0, strip.bgra, strip.x, strip.y,
+                            strip.width, strip.height)
                 break
             intensity = _intensity_at(elapsed_ms / _DURATION_MS, full_screen)
             target = round(intensity * _OPACITY_LEVELS)
@@ -676,17 +677,19 @@ def _run_overlay(
             target = max(level - 1, min(level + 1, target))
             if target != level:
                 opacity = round(target * 255 / _OPACITY_LEVELS)
-                for hwnd, _, _ in windows:
-                    _set_window_opacity(hwnd, opacity)
+                for hwnd, _, _, strip in windows:
+                    _set_window_opacity(
+                        hwnd, opacity, strip.bgra, strip.x, strip.y,
+                        strip.width, strip.height)
                 level = target
-            for hwnd, _, _ in windows:
+            for hwnd, _, _, _strip in windows:
                 _pump_messages(hwnd)
             # Waiting on the stop event lets a newer capture end the flash at once.
             overlay.stop_event.wait(_FRAME_INTERVAL_MS / 1000)
     except Exception:
         logger.debug("screenshot flash overlay failed", exc_info=True)
     finally:
-        for hwnd, h_instance, class_name in reversed(windows):
+        for hwnd, h_instance, class_name, _strip in reversed(windows):
             try:
                 _user32.DestroyWindow(hwnd)
             except Exception:

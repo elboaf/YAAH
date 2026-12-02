@@ -36,6 +36,20 @@ import win32process
 import win32gui
 import win32con
 import requests
+
+
+def _clipboard_sequence() -> int:
+    """Current Win32 clipboard sequence number (0 on any failure).
+
+    Moves on every successful SetClipboardData; used to prove a paste's
+    clipboard write is still the most recent one before restoring the
+    prior snapshot (#964 review).
+    """
+    try:
+        return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+    except Exception:  # noqa: BLE001 - best-effort guard only
+        return 0
+
 import logging
 import random
 import ctypes
@@ -797,12 +811,34 @@ class Desktop:
                 f"Coordinates ({x},{y}) are outside the desktop bounds "
                 f"x={left}..{right}, y={top}..{bottom}"
             )
+        # The virtual-rect check above passes points in the gaps of staggered
+        # monitor layouts (#964 review): with a secondary display starting at
+        # (1920, 500), (2300, 100) sits inside the union but on no display,
+        # and SetCursorPos silently leaves the cursor where it was. Require
+        # the point to be inside ONE monitor's rect instead (negative
+        # coordinates stay valid where a monitor covers them).
+        if not any(
+            m.left <= x <= m.right and m.top <= y <= m.bottom
+            for m in uia.GetMonitorsRect()
+        ):
+            raise ValueError(
+                f"Coordinates ({x},{y}) are inside the virtual desktop but not "
+                f"on any display (staggered monitor gap)"
+            )
 
     @staticmethod
     def _modal_dialog_warning(x: int, y: int) -> str:
         """Name the modal dialog that would swallow a click at (x, y), if any (#557)."""
         try:
-            root = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), win32con.GA_ROOT)
+            # ChildWindowFromPointEx against the desktop root with CWP_ALL
+            # (no skip flags) instead of WindowFromPoint (#964 review): the
+            # plain hit test skips disabled windows, so a click on a disabled
+            # dialog's owner inspected an enabled window underneath and
+            # warned about nothing.
+            hwnd = win32gui.ChildWindowFromPointEx(
+                win32gui.GetDesktopWindow(), (x, y), win32con.CWP_ALL
+            )
+            root = win32gui.GetAncestor(hwnd, win32con.GA_ROOT)
             if not root or win32gui.IsWindowEnabled(root):
                 return ""
             popup = win32gui.GetWindow(root, win32con.GW_ENABLEDPOPUP)
@@ -922,23 +958,38 @@ class Desktop:
             # move focus to a dialog mid-edit (no physical input), so a blind
             # Enter would submit that dialog instead of the field. Compare
             # element identity, not just control type, and report the change.
+            # Enter requires a CONFIRMED match (#964 review): a missing focus
+            # probe or a failed identity comparison is inconclusive, and an
+            # inconclusive check skips Enter exactly like a confirmed move —
+            # the old code read inconclusive as "not moved" and submitted
+            # whatever held focus.
             owner.checkpoint_current()
             now = self._focused_control()
+            confirmed_same = False
+            note = ""
             if edited is None or now is None:
-                moved = edited is not now
+                note = (
+                    "Warning: could not confirm the edited field still has "
+                    "focus; skipped Enter."
+                )
             else:
                 try:
-                    moved = not uia.ControlsAreSame(edited, now)
+                    confirmed_same = uia.ControlsAreSame(edited, now)
                 except Exception:
-                    moved = False
-            if moved:
+                    note = (
+                        "Warning: could not verify focus identity; "
+                        "skipped Enter."
+                    )
+            if note:
+                notes.append(note)
+            elif confirmed_same:
+                uia.SendKeys("{Enter}", waitTime=0.05)
+                owner.record_step_current()
+            else:
                 notes.append(
                     "Warning: focus moved while typing; "
                     "skipped Enter. Check where the text landed."
                 )
-            else:
-                uia.SendKeys("{Enter}", waitTime=0.05)
-                owner.record_step_current()
         return " ".join(note for note in notes if note)
 
     # Win32 Edit styles (WinUser.h) used to tell multi-line and password fields apart.
@@ -1166,6 +1217,7 @@ class Desktop:
         except Exception:
             pass
         uia.SetClipboardText(text)
+        paste_write_seq = _clipboard_sequence()
         # Tiny pause so the OS clipboard write settles before Ctrl+V reads.
         sleep(0.05)
         try:
@@ -1173,10 +1225,16 @@ class Desktop:
             uia.SendKeys("{Ctrl}v", waitTime=0.05)
             owner.record_step_current()
         finally:
-            # Do not overwrite a clipboard value changed by the user.
+            # Do not overwrite a clipboard value changed by the user: restore
+            # only when the most recent clipboard write is still OURS (the
+            # text match alone was never proof — a same-text copy with extra
+            # formats would pass it and clobber the newer data).
             if prior is not None:
                 try:
-                    if uia.GetClipboardText() == text:
+                    if (
+                        uia.GetClipboardText() == text
+                        and _clipboard_sequence() == paste_write_seq
+                    ):
                         uia.SetClipboardSnapshot(prior)
                 except Exception:
                     pass

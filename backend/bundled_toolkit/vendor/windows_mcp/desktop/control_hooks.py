@@ -33,10 +33,18 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
         button = _mouse_button(wparam, data.mouseData)
         # Some wireless receivers stream WM_MOUSEMOVE at an unchanged position
         # for as long as they are powered. Counting that as user activity keeps
-        # the coordinator in "user" forever, so only a button or real cursor
-        # displacement counts. Motion is still swallowed, but does not interrupt
-        # AI until the raw accumulator confirms a deliberate takeover.
-        active = button is not None or point != owner._last_point
+        # the coordinator in "user" forever, so only a button, real cursor
+        # displacement, or a wheel tick counts (#964 review): the user can
+        # scroll without moving the pointer, and a wheel tick is a deliberate
+        # physical act even though it carries no X/Y motion. Stationary
+        # WM_MOUSEMOVE reports are still ignored. Motion is still swallowed,
+        # but does not interrupt AI until the raw accumulator confirms a
+        # deliberate takeover.
+        active = (
+            button is not None
+            or int(wparam) == 0x020A  # WM_MOUSEWHEEL.
+            or point != owner._last_point
+        )
         owner._last_point = point
         if active:
             owner._last_physical_event = time.monotonic()

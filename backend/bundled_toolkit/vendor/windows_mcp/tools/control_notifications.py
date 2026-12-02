@@ -156,7 +156,12 @@ class ControlNotifier:
                 logger="windows-mcp.control",
             )
         except Exception:
-            self._sessions.pop(key, None)
+            # Remove only OUR entry: a request that raced this send may have
+            # re-registered the session via remember(), and evicting by key
+            # alone would cut the active session off until its next request
+            # (#964 review).
+            if self._sessions.get(key) is entry:
+                self._sessions.pop(key, None)
             logger.debug("MCP control notification failed; session removed", exc_info=True)
 
 

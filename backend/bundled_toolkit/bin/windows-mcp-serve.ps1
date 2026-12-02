@@ -1,8 +1,10 @@
 # windows-mcp-serve.ps1 - start the windows-mcp MCP server inside the Windows
 # Sandbox VM from YAAH's VENDORED copy (backend/bundled_toolkit/vendor/
 # windows_mcp), so it works even if the upstream project disappears from PyPI.
-# launcher-version: 5  (seeder force-syncs this file when the app ships a
-#  newer stamp; the file holds no user state, so overwriting is safe)
+# launcher-version: 6  (seeder force-syncs this file when the app ships a
+#  newer stamp; the file holds no user state, so overwriting is safe.
+#  Stamp 6: the #964 Minor round changed the vendored windows_mcp tree —
+#  the stamp bump is what makes already-seeded toolkits re-sync it.)
 # Run INSIDE the VM via sandbox_run:
 #   powershell -ExecutionPolicy Bypass -File <toolkit>\bin\windows-mcp-serve.ps1
 #

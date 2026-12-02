@@ -38,7 +38,12 @@ def refresh_deadline(owner: Any, now: float, fault=None, *, sampled_at: float | 
         if current() and owner._state == "ai" and owner._visual_armed and not owner._fast_takeover:
             owner._deadline = now + 1.0
             owner._suppress = True
-            if not current():
+            if not current() or owner._fast_takeover:
+                # Re-read the takeover flag: the Win32 hook sets it and
+                # clears _suppress without the coordinator lock, so a
+                # hotkey firing between the two writes above must undo
+                # this re-arming (#964 review) or the hook swallows the
+                # user's keys for up to the full second.
                 owner._suppress = False
                 owner._deadline = 0.0
                 owner.input_ledger.block_new()
@@ -58,6 +63,10 @@ _FAULT_INTERVAL = 1.0
 _IDLE_INTERVAL = 2.0
 _FIRST_WAIT = 0.01
 _PUMP_PING_SECONDS = 1.0
+# Bounded retry cadence for emergency cleanup while a rehook is still
+# pending (#964 review): keeps the worker off the 1 ms spin floor without
+# delaying recovery by more than this interval.
+_CLEANUP_RETRY_INTERVAL = 0.25
 
 
 def _health_interval(owner: Any) -> float:
@@ -102,8 +111,19 @@ def _pump_alive(owner: Any, now: float) -> bool:
 def run_control_worker(owner: Any, interactive_desktop: Callable[[], bool]) -> None:
     """Reuse the watchdog for ordered events; throttle expensive health probes."""
     health_done: float | None = None
+    # While a fault waits for its rehook, cleanup retries run on a bounded
+    # cadence instead of the 1 ms _wait_seconds floor (#964 review).
+    cleanup_retry_at = 0.0
     while True:
-        owner._release_requested.wait(_wait_seconds(owner, health_done))
+        wait = _wait_seconds(owner, health_done)
+        now_ = time.monotonic()
+        if owner._emergency and now_ < cleanup_retry_at:
+            # Rehook still pending and the next cleanup retry is not due:
+            # stretch the 1 ms floor to the retry cadence. Any queued
+            # event, shutdown, or the rehook completion itself still wakes
+            # the worker immediately through _release_requested.
+            wait = max(wait, cleanup_retry_at - now_)
+        owner._release_requested.wait(wait)
         owner._release_requested.clear()
         if owner._stop.is_set():
             return
@@ -127,6 +147,7 @@ def run_control_worker(owner: Any, interactive_desktop: Callable[[], bool]) -> N
             fault = owner._fault_token
             can_recover = owner._rehook_completed is fault and not owner._rotating
             if owner._emergency and not can_recover:
+                cleanup_retry_at = time.monotonic() + _CLEANUP_RETRY_INTERVAL
                 continue
             if health_done is not None and time.monotonic() < health_done + _health_interval(owner):
                 continue

@@ -134,6 +134,12 @@ def load_config(path: Path | None) -> WindowsMCPConfig:
     tools = data.get("tools", {})
     control = data.get("control", {})
 
+    # A non-table `control` ([[control]] parses as a list of tables) would
+    # slip past every key check below and silently leave defaults (#964
+    # review). Absent is valid; a table is valid; anything else rejects.
+    if not isinstance(control, dict):
+        raise ValueError(f"control must be a TOML table, not {type(control).__name__}")
+
     _VALID_TRANSPORTS = {"stdio", "sse", "streamable-http"}
     if "transport" in server:
         t = _strict_string(server["transport"], "server.transport")

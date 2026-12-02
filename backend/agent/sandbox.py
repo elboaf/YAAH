@@ -238,10 +238,18 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
                 tk / _LAUNCHER_SYNC[0]["rel"])
             if (installed_ver != wm_bundle_ver
                     or installed_stamp < wm_bundle_stamp):
-                for d in tk_vendor_dir.glob("windows_mcp-*.dist-info"):
-                    shutil.rmtree(d, ignore_errors=True)
-                shutil.rmtree(tk_vendor_dir / "windows_mcp",
-                              ignore_errors=True)
+                try:
+                    for d in tk_vendor_dir.glob("windows_mcp-*.dist-info"):
+                        shutil.rmtree(d, ignore_errors=True)
+                    shutil.rmtree(tk_vendor_dir / "windows_mcp",
+                                  ignore_errors=True)
+                except OSError:
+                    # ignore_errors already swallows per-item failures; a
+                    # raise here is environmental (e.g. the whole tree
+                    # locked) and is still an INCOMPLETE refresh (#964
+                    # review): hold the launcher stamp back with the
+                    # vendor tree so the next seed retries.
+                    _vendor_refresh_failed = True
                 # Record refresh completion only after replacement actually
                 # succeeded: if Windows refused to delete one old file, the
                 # dir still exists and the copy loop below would land a mixed
@@ -280,32 +288,37 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
     # obsolete launcher (e.g. one hardcoding a python dir the toolkit no
     # longer carries) across app upgrades. Runs BEFORE the file loop's
     # early return so a vendor-copy hiccup can't skip a launcher update.
-    for entry in _LAUNCHER_SYNC:
-        rel = entry["rel"]
-        try:
-            s, t = src / rel, tk / rel
-            if not s.is_file():
-                continue
-            if _launcher_version(s) > _launcher_version(t):
-                _sync_launcher = True
-            else:
-                # Stamps equal (both 0 or both N): an unstamped toolkit
-                # copy is replaced ONLY when it provably predates the
-                # stamp feature (carries a legacy marker). A stamped
-                # current copy is never touched.
-                _sync_launcher = (
-                    _launcher_version(t) == 0
-                    and t.is_file()
-                    and any(
-                        m in t.read_text(encoding="utf-8-sig")
-                        for m in entry.get("legacy_markers", ())))
-            if _sync_launcher:
-                t.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(s, t)
-                if rel not in written:
-                    written.append(rel)
-        except OSError:
-            pass  # best-effort, same as the rest of seeding
+    # Skipped while a vendor refresh is incomplete (#964 review): the
+    # launcher ships with the vendor tree, and advancing its completion
+    # stamp now would make the next seed see version+stamp both current
+    # and never retry the refresh. Both advance together on success.
+    if not _vendor_refresh_failed:
+        for entry in _LAUNCHER_SYNC:
+            rel = entry["rel"]
+            try:
+                s, t = src / rel, tk / rel
+                if not s.is_file():
+                    continue
+                if _launcher_version(s) > _launcher_version(t):
+                    _sync_launcher = True
+                else:
+                    # Stamps equal (both 0 or both N): an unstamped toolkit
+                    # copy is replaced ONLY when it provably predates the
+                    # stamp feature (carries a legacy marker). A stamped
+                    # current copy is never touched.
+                    _sync_launcher = (
+                        _launcher_version(t) == 0
+                        and t.is_file()
+                        and any(
+                            m in t.read_text(encoding="utf-8-sig")
+                            for m in entry.get("legacy_markers", ())))
+                if _sync_launcher:
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(s, t)
+                    if rel not in written:
+                        written.append(rel)
+            except OSError:
+                pass  # best-effort, same as the rest of seeding
 
     try:
         for p in sorted(src.rglob("*")):
@@ -984,6 +997,16 @@ def start_sync(workspace: str) -> dict:
         # spawning so readiness detection reads THIS boot's log only.
         try:
             (logs / "init.log").unlink()
+        except OSError:
+            pass
+        # #961/#964 review: connection info from an earlier ENABLED boot
+        # must not survive a boot whose mcp.enabled switch is off (the
+        # bootstrap then writes no mcp.json, and the logs dir is shared
+        # across sessions of this workspace) — the sandbox prompt still
+        # points the agent at mcp.json, and the stale file would send it
+        # to a server that no longer exists.
+        try:
+            (logs / "mcp.json").unlink()
         except OSError:
             pass
         proc = _spawn(exe, wsb, logs)

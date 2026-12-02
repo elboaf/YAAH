@@ -41,27 +41,27 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture()
 def windows_mcp():
-    """Import the vendored service lazily, inside the test.
+    """Import the vendored service lazily, and scrub sys.modules at teardown.
 
     The vendored copy lives outside the backend package, so it is not on
     the import path by default. Importing it drags ``mss`` and ``dxcam``
     into ``sys.modules`` (the screenshot backend imports ``mss`` at module
     scope), which would trip test_issue_339's "no hook libraries loaded"
-    guard. Importing inside the fixture (function-scoped) keeps the whole
-    thing contained: the autouse cleanup below removes every module the
-    import pulled in before the next test runs.
+    guard. The service module is imported once, YIELDED to the test, and
+    every module the import pulled in is removed AFTER the test (#964
+    review round): the old finally-block scrub ran before the test body,
+    so a lazy import inside a service method re-imported a fresh module
+    copy instead of seeing the cached one the test patches.
     """
     import sys
 
     before = set(sys.modules)
-    try:
-        from windows_mcp.desktop import service
+    from windows_mcp.desktop import service
 
-        return service
-    finally:
-        for name in list(sys.modules):
-            if name not in before:
-                sys.modules.pop(name, None)
+    yield service
+    for name in list(sys.modules):
+        if name not in before:
+            sys.modules.pop(name, None)
 
 
 @pytest.fixture()
@@ -173,3 +173,16 @@ def test_parse_region_unchanged_for_in_bounds(svc, windows_mcp):
         assert result.top == 20
         assert result.right == 100
         assert result.bottom == 200
+
+
+def test_parse_region_rejects_no_overlap(svc, windows_mcp):
+    """A region with zero overlap with the virtual screen raises instead of
+    producing a zero-area capture rect (the ValueError branch the other
+    tests never hit)."""
+    desktop, owner = svc
+    uia = make_fake_uia()
+    uia.GetVirtualScreenRect.return_value = (0, 0, 1920, 1080)
+
+    with mock.patch.object(windows_mcp, "uia", uia):
+        with pytest.raises(ValueError, match="does not overlap"):
+            desktop.parse_region_selection([5000, 5000, 6000, 6000])
