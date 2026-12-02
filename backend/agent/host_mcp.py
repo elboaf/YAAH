@@ -82,9 +82,16 @@ def _cfg() -> dict:
     }
 
 
+def _is_windows() -> bool:
+    """The platform check, isolated so tests can patch THIS (not the
+    global os.name — mutating os.name flips pathlib.Path to Windows
+    flavor process-wide, which breaks Path resolution on Linux runners)."""
+    return os.name == "nt"
+
+
 def host_control_enabled() -> bool:
     """The full gate: the #961 umbrella switch AND the host sub-flag."""
-    return os.name == "nt" and _cfg()["enabled"] and _cfg()["host"]["enabled"]
+    return _is_windows() and _cfg()["enabled"] and _cfg()["host"]["enabled"]
 
 
 def _free_port() -> int:
@@ -314,7 +321,7 @@ def stop_sync() -> dict:
             return {"stopped": False, "note": "no host MCP server running"}
         proc = _SESSION.get("proc")
         try:
-            if os.name == "nt" and proc is not None:
+            if _is_windows() and proc is not None:
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                     capture_output=True, timeout=15,

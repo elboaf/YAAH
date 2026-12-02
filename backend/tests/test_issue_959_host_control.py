@@ -58,7 +58,7 @@ def test_host_control_off_by_default(cfg):
 
 
 def test_gate_requires_both_flags(cfg, monkeypatch):
-    monkeypatch.setattr(host_mcp.os, "name", "nt")
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     assert host_mcp.host_control_enabled() is False  # host sub-flag off
     cfg.save_config({"mcp": {"host": {"enabled": True}}})
     assert host_mcp.host_control_enabled() is True
@@ -70,7 +70,7 @@ def test_gate_requires_both_flags(cfg, monkeypatch):
 
 def test_gate_is_windows_only(cfg, monkeypatch):
     cfg.save_config({"mcp": {"host": {"enabled": True}}})
-    monkeypatch.setattr(host_mcp.os, "name", "posix")
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: False)
     assert host_mcp.host_control_enabled() is False
 
 
@@ -110,7 +110,7 @@ def _wire_start_deps(monkeypatch, tmp_path, *, probe_up=True):
 
 
 def test_start_is_loopback_bearer_hookfree(cfg, monkeypatch, tmp_path):
-    monkeypatch.setattr(host_mcp.os, "name", "nt")
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     cfg.save_config({"mcp": {"host": {"enabled": True}}})
     captured = _wire_start_deps(monkeypatch, tmp_path)
 
@@ -125,8 +125,11 @@ def test_start_is_loopback_bearer_hookfree(cfg, monkeypatch, tmp_path):
     assert r["url"] == f"http://127.0.0.1:{port}/mcp"
     key = cmd[cmd.index("--auth-key") + 1]
     assert key == r["key"]
-    # No LL hooks at rest: the generated config keeps control off.
-    cfg_file = Path(cmd[cmd.index("--config") + 1])
+    # No LL hooks at rest: the generated config keeps control off. Read it
+    # through the module's own path helper (a real in-test PosixPath) rather
+    # than re-parsing the --config string into a Path.
+    cfg_file = host_mcp._host_config_file()
+    assert str(cfg_file) == cmd[cmd.index("--config") + 1]
     assert "enabled = false" in cfg_file.read_text(encoding="utf-8")
     # The connection info is persisted for the prompt section.
     state = json.loads(host_mcp.state_file().read_text(encoding="utf-8"))
@@ -134,14 +137,14 @@ def test_start_is_loopback_bearer_hookfree(cfg, monkeypatch, tmp_path):
 
 
 def test_start_refused_when_disabled(cfg, monkeypatch, tmp_path):
-    monkeypatch.setattr(host_mcp.os, "name", "nt")
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     r = host_mcp.start_sync()
     assert r["running"] is False
     assert "disabled" in r["note"]
 
 
 def test_start_reports_missing_dependencies(cfg, monkeypatch, tmp_path):
-    monkeypatch.setattr(host_mcp.os, "name", "nt")
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     cfg.save_config({"mcp": {"host": {"enabled": True}}})
     monkeypatch.setattr(host_mcp, "_toolkit_python", lambda: None)
     r = host_mcp.start_sync()
@@ -152,7 +155,7 @@ def test_start_reports_missing_dependencies(cfg, monkeypatch, tmp_path):
 def test_start_retry_on_dead_process(cfg, monkeypatch, tmp_path):
     """A process that dies during readiness is reaped and retried; two
     consecutive failures surface the error, never a hung turn."""
-    monkeypatch.setattr(host_mcp.os, "name", "nt")
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     cfg.save_config({"mcp": {"host": {"enabled": True}}})
     (tmp_path / "vendor" / "windows_mcp").mkdir(parents=True)
     py = tmp_path / "python" / "python.exe"
