@@ -41,10 +41,10 @@ def cfg(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_session(monkeypatch, tmp_path):
-    """Isolate the module's process registry + state file per test."""
-    monkeypatch.setattr(host_mcp, "STATE_FILE", tmp_path / "mcp-host.json")
-    monkeypatch.setattr(host_mcp, "LOG_DIR", tmp_path / "logs")
-    monkeypatch.setattr(host_mcp, "_BASE", tmp_path)
+    """Isolate the module's process registry + state file per test. The
+    path helpers resolve lazily (no Path.home() at import time), so
+    redirecting _base_dir is enough — and works on home-less CI runners."""
+    monkeypatch.setattr(host_mcp, "_base_dir", lambda: tmp_path)
     monkeypatch.setattr(host_mcp, "_SESSION", None)
     monkeypatch.setattr(host_mcp, "_START_KICKED", False)
     yield
@@ -129,7 +129,7 @@ def test_start_is_loopback_bearer_hookfree(cfg, monkeypatch, tmp_path):
     cfg_file = Path(cmd[cmd.index("--config") + 1])
     assert "enabled = false" in cfg_file.read_text(encoding="utf-8")
     # The connection info is persisted for the prompt section.
-    state = json.loads(host_mcp.STATE_FILE.read_text(encoding="utf-8"))
+    state = json.loads(host_mcp.state_file().read_text(encoding="utf-8"))
     assert state == {"port": port, "key": key}
 
 
@@ -188,7 +188,7 @@ def test_prompt_section_only_when_running(monkeypatch, tmp_path):
     assert host_mcp.prompt_section() == ""
 
     monkeypatch.setattr(host_mcp, "_alive", lambda: True)
-    host_mcp.STATE_FILE.write_text(
+    host_mcp.state_file().write_text(
         json.dumps({"port": 12345, "key": "sek"}), encoding="utf-8")
     text = host_mcp.prompt_section()
     assert "Host desktop control" in text

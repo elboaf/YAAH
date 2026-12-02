@@ -45,10 +45,22 @@ from backend.agent import config as config_mod
 
 log = logging.getLogger(__name__)
 
-_BASE = Path.home() / ".yaah"
-STATE_FILE = _BASE / "mcp-host.json"
-LOG_DIR = _BASE / "logs"
+# Path helpers, NOT module-level Path constants: Path.home() is resolved
+# lazily so the module imports cleanly in environments without a home
+# dir (the CI Linux runners), and tests redirect per test.
 MAX_START_ATTEMPTS = 2
+
+
+def _base_dir() -> Path:
+    return Path.home() / ".yaah"
+
+
+def state_file() -> Path:
+    return _base_dir() / "mcp-host.json"
+
+
+def log_dir() -> Path:
+    return _base_dir() / "logs"
 
 _SESSION: dict | None = None
 _LOCK = threading.Lock()
@@ -104,17 +116,18 @@ def _vendor_dir() -> Path | None:
 
 
 def _state() -> dict:
-    if not STATE_FILE.exists():
+    f = state_file()
+    if not f.exists():
         return {}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
 def _write_state(port: int, key: str) -> None:
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(
+    state_file().parent.mkdir(parents=True, exist_ok=True)
+    state_file().write_text(json.dumps(
         {"port": port, "key": key}), encoding="utf-8")
 
 
@@ -151,10 +164,10 @@ def start_sync() -> dict:
         for _ in range(MAX_START_ATTEMPTS):
             port = _free_port()
             key = uuid.uuid4().hex
-            log_dir = LOG_DIR
-            log_dir.mkdir(parents=True, exist_ok=True)
-            out = open(log_dir / "mcp-host.out.log", "ab")
-            err = open(log_dir / "mcp-host.err.log", "ab")
+            logs = log_dir()
+            logs.mkdir(parents=True, exist_ok=True)
+            out = open(logs / "mcp-host.out.log", "ab")
+            err = open(logs / "mcp-host.err.log", "ab")
             env = dict(os.environ)
             # PYTHONPATH is the VENDOR ROOT (the dir containing the
             # package) and cwd is NOT the package dir: a package-dir cwd
@@ -214,9 +227,10 @@ def _host_config_file() -> Path:
     """A per-install windows-mcp config with control disabled (the
     takeover/consent overlay and its LL hooks stay off — see the module
     docstring). Written next to the state file, never user-facing."""
-    f = _BASE / "mcp-host.toml"
+    f = _base_dir() / "mcp-host.toml"
     try:
         if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(
                 "[control]\n"
                 "enabled = false\n"
@@ -238,7 +252,7 @@ def _probe(port: int) -> bool:
 
 
 def _tail_error() -> str:
-    f = LOG_DIR / "mcp-host.err.log"
+    f = log_dir() / "mcp-host.err.log"
     try:
         text = f.read_text(encoding="utf-8", errors="replace")
     except OSError:
