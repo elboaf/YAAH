@@ -215,6 +215,16 @@ DEFAULTS = {
         # yaah's client area and follows the yaah window (user round 3);
         # there is no pin toggle anymore.
     },
+    # Windows-MCP integration (#961): master on/off switch for the
+    # windows-mcp MCP surface, which spans both the sandbox GUI layer
+    # (the vendored server auto-started inside each VM) and host-side
+    # control (#959). True by default; false short-circuits every MCP
+    # code path, mirroring how the sandbox tools gate on `sandbox.enabled`.
+    # This is a power switch, NOT a user-registered-MCP-server surface
+    # (the removed #957 feature) — no server registration lives here.
+    "mcp": {
+        "enabled": True,
+    },
 }
 
 DEFAULT_PROVIDER = {

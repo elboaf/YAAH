@@ -419,6 +419,12 @@ export interface AgentConfig {
   memory?: {
     enabled: boolean
   }
+  /** Windows-MCP integration block (#961); Settings toggles only `enabled`.
+   *  Master switch for the MCP surface (sandbox GUI layer + host-side
+   *  control). Default ON; a power switch, not a server-registration form. */
+  mcp?: {
+    enabled: boolean
+  }
 }
 
 export const getConfig = () => api<AgentConfig>('/api/config')
@@ -477,6 +483,7 @@ export const updateConfig = (
     remote?: Partial<AgentConfig['remote']>
     sandbox?: Partial<AgentConfig['sandbox']>
     memory?: Partial<AgentConfig['memory']>
+    mcp?: Partial<AgentConfig['mcp']>
   }>,
 ) =>
   api<{ ok: boolean }>('/api/config', {

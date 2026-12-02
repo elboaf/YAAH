@@ -110,6 +110,16 @@ def _cfg() -> dict:
     return {**_SANDBOX_DEFAULTS, **(raw or {})}
 
 
+def mcp_enabled() -> bool:
+    """Top-level ``mcp.enabled`` flag (#961): the master switch for the
+    windows-mcp MCP surface (sandbox GUI layer + host-side control).
+    Defaults True; a partial user ``mcp`` block must not lose the key, so
+    the default lives here (config.load_config replaces nested dicts
+    wholesale, same reason for _SANDBOX_DEFAULTS)."""
+    raw = (config_mod.load_config().get("mcp") or {})
+    return bool((raw or {}).get("enabled", True))
+
+
 def toolkit_dir() -> Path:
     """The persistent dev toolkit. Created lazily on first sandbox start."""
     raw = str(_cfg().get("toolkit_dir") or "").strip()
@@ -493,11 +503,14 @@ def _hud_script_b64() -> str:
     return base64.b64encode(encoded.encode("utf-8")).decode("ascii")
 
 
-def _bootstrap_script() -> str:
+def _bootstrap_script(mcp_enabled: bool = True) -> str:
     """Runs inside the sandbox (started by LogonCommand). Prepends the
     toolkit to PATH, signals readiness on init.log, then polls the mapped
     logs dir for cmd.<n>.ps1 files and executes them one at a time,
-    writing output.txt + res.<n>.json + done.<n> back for the host."""
+    writing output.txt + res.<n>.json + done.<n> back for the host.
+    ``mcp_enabled`` (#961) gates the windows-mcp auto-start + mcp.json:
+    when False the GUI layer is off and the host gets no connection info."""
+    mcp_gate = "true" if mcp_enabled else "false"
     return f"""$ErrorActionPreference = 'Continue'
 $dir = '{SB_LOGS}'
 $tk  = '{SB_TOOLKIT}'
@@ -537,22 +550,29 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
 # sandbox user is admin without UAC, so this needs no elevation
 # (verified live: all three profiles go OFF, exit 0).
 netsh advfirewall set allprofiles state off | Out-Null
-# Auto-start the vendored windows-mcp GUI server (the PRIMARY GUI control
-# layer: the host drives the VM's GUI over MCP/HTTP). Detached so a slow
-# first-run pip install never delays the ready signal; failure is
-# non-fatal (the session can start it manually via
-# toolkit\\bin\\windows-mcp-serve.ps1).
-Start-Process -FilePath "$PSHOME\\powershell.exe" `
-  -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$tk\\bin\\windows-mcp-serve.ps1" `
-  -WindowStyle Hidden
-# Connection info for the host (readable from the mapped logs dir).
-$mcpIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-  Where-Object {{ $_.IPAddress -notmatch '^127\\.|^169\\.254\\.' }} |
-  Select-Object -First 1).IPAddress
-$mcpKey = if ($env:WMCP_KEY) {{ $env:WMCP_KEY }} else {{ 'sandbox-demo-key' }}
-$mcpPort = if ($env:WMCP_PORT) {{ $env:WMCP_PORT }} else {{ '8000' }}
-('{{' + '"url": "http://' + $mcpIp + ':' + $mcpPort + '/mcp", "auth": "Bearer ' + $mcpKey + '"}}') |
-  Out-File -FilePath "$dir\\mcp.json" -Encoding utf8
+# windows-mcp auto-start + connection info (#961): gated on the top-level
+# mcp.enabled flag, threaded from the host into this bootstrap at start.
+# When off, no server is launched and no mcp.json is written, so the host
+# loop has no GUI surface to drive.
+$mcpOn = {mcp_gate}
+if ($mcpOn) {{
+  # Auto-start the vendored windows-mcp GUI server (the PRIMARY GUI control
+  # layer: the host drives the VM's GUI over MCP/HTTP). Detached so a slow
+  # first-run pip install never delays the ready signal; failure is
+  # non-fatal (the session can start it manually via
+  # toolkit\\bin\\windows-mcp-serve.ps1).
+  Start-Process -FilePath "$PSHOME\\powershell.exe" `
+    -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$tk\\bin\\windows-mcp-serve.ps1" `
+    -WindowStyle Hidden
+  # Connection info for the host (readable from the mapped logs dir).
+  $mcpIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.IPAddress -notmatch '^127\\.|^169\\.254\\.' }} |
+    Select-Object -First 1).IPAddress
+  $mcpKey = if ($env:WMCP_KEY) {{ $env:WMCP_KEY }} else {{ 'sandbox-demo-key' }}
+  $mcpPort = if ($env:WMCP_PORT) {{ $env:WMCP_PORT }} else {{ '8000' }}
+  ('{{' + '"url": "http://' + $mcpIp + ':' + $mcpPort + '/mcp", "auth": "Bearer ' + $mcpKey + '"}}') |
+    Out-File -FilePath "$dir\\mcp.json" -Encoding utf8
+}}
 # Always-visible activity indicator (issue #119): before anything else the
 # VM shows a HUD. Ship the overlay script base64 (it contains braces that
 # would fight the f-string) and start it detached so a render problem can
@@ -742,7 +762,11 @@ def _write_session_files(sdir: Path, workspace_root: Path) -> tuple[Path, Path, 
     # The bootstrap must live INSIDE the mapped logs dir: the .wsb
     # LogonCommand targets it there, and the session dir itself is not
     # mapped into the VM at all.
-    (logs / BOOTSTRAP_NAME).write_text(_bootstrap_script(), encoding="utf-8")
+    # #961: the windows-mcp auto-start is gated on mcp.enabled, read at
+    # session start (a flag flip mid-session takes effect next boot, which
+    # is correct for a power switch).
+    (logs / BOOTSTRAP_NAME).write_text(
+        _bootstrap_script(mcp_enabled=mcp_enabled()), encoding="utf-8")
     (logs / "runtime.json").write_text(
         json.dumps({"command_timeout_seconds": MAX_RUN_TIMEOUT}),
         encoding="utf-8")

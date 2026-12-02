@@ -1153,6 +1153,10 @@ class ConfigUpdate(BaseModel):
     # Persistent-memory block (issue #169): Settings toggles only
     # `enabled`; the rest of the block merges through untouched.
     memory: dict | None = None
+    # Windows-MCP integration block (#961): Settings toggles only `enabled`
+    # — the master switch for the MCP surface (sandbox GUI layer + host-side
+    # control). Validated as a strict boolean in the merge.
+    mcp: dict | None = None
     ui_scale: float | None = None
     context_window_overrides: dict[str, int | None] | None = None
     model_context: dict[str, dict[str, int | None]] | None = None
@@ -2378,6 +2382,8 @@ async def api_get_config():
         "sandbox": cfg.get("sandbox") or {},
         # Persistent-memory block (Settings toggles memory.enabled, #169).
         "memory": cfg.get("memory") or {},
+        # Windows-MCP master switch (Settings toggles mcp.enabled, #961).
+        "mcp": cfg.get("mcp") or {},
         # Per-model context-window overrides (Settings edits these).
         "context_window_overrides": cfg.get("context_window_overrides") or {},
         # Per-model context windows (the per-model Settings editor).
@@ -2510,6 +2516,19 @@ async def api_set_config(body: ConfigUpdate):
         merged_mem = merge_block("memory", updates)
         if "enabled" in merged_mem:
             merged_mem["enabled"] = bool(merged_mem["enabled"])
+    # Windows-MCP master switch (#961): same strict-boolean treatment as the
+    # memory block. bool("false") is True in Python, so a non-bool enabled
+    # value is rejected rather than silently coerced.
+    mcp_blk = updates.get("mcp")
+    if isinstance(mcp_blk, dict):
+        if "enabled" in mcp_blk and not isinstance(mcp_blk["enabled"], bool):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_mcp_enabled", "message": "mcp.enabled must be a boolean"},
+            )
+        merged_mcp = merge_block("mcp", updates)
+        if "enabled" in merged_mcp:
+            merged_mcp["enabled"] = bool(merged_mcp["enabled"])
     wk = updates.get("wake")
     if isinstance(wk, dict):
         merge_block("wake", updates)
