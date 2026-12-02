@@ -69,6 +69,10 @@ def log_dir() -> Path:
 
 _SESSION: dict | None = None
 _LOCK = threading.Lock()
+# Guards only the kick flag, never held during a cold start: the turn
+# loop's ensure_started must return immediately while a start runs on a
+# background thread (start_sync holds _LOCK for the whole start).
+_KICK_LOCK = threading.Lock()
 _START_KICKED = False
 
 
@@ -345,7 +349,11 @@ def prompt_section() -> str:
         s = _state()
     except Exception:  # noqa: BLE001
         return ""
-    if not _alive() or not s.get("port"):
+    if not host_control_enabled() or not _alive() or not s.get("port"):
+        # The gate is off (Settings cleared mcp.host.enabled or the
+        # #961 master switch). Stop the already-running child so the
+        # model can no longer drive the desktop next turn.
+        stop_sync()
         return ""
     return (
         "# Host desktop control (windows-mcp, host-side)\n\n"
@@ -383,7 +391,7 @@ def ensure_started() -> dict:
     try:
         if _alive():
             return {"running": True}
-        with _LOCK:
+        with _KICK_LOCK:
             if _alive():
                 return {"running": True}
             if not _START_KICKED:
@@ -395,15 +403,20 @@ def ensure_started() -> dict:
                         r = start_sync()
                         if not r.get("running"):
                             # allow a retry on the next turn
-                            _START_KICKED = False
+                            with _KICK_LOCK:
+                                _START_KICKED = False
                     except Exception as e:  # noqa: BLE001
-                        _START_KICKED = False
+                        with _KICK_LOCK:
+                            _START_KICKED = False
                         log.warning("host mcp start failed: %s", e)
 
                 t = threading.Thread(
                     target=_kick, name="yaah-host-mcp-start", daemon=True)
                 t.start()
                 return {"running": False, "note": "starting in background"}
+            # A start is already in flight (kicked by a prior call):
+            # report it without blocking on _LOCK.
+            return {"running": False, "note": "starting in background"}
     except Exception as e:  # noqa: BLE001 — a turn must never die here
         log.warning("host mcp start failed: %s", e)
         return {"running": False, "error": str(e)}

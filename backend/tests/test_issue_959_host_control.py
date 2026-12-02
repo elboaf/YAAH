@@ -21,7 +21,10 @@ test:
 import importlib
 import json
 import sys
+import threading
 from pathlib import Path
+
+stop_event = threading.Event()
 
 import pytest
 
@@ -183,16 +186,72 @@ def test_start_retry_on_dead_process(cfg, monkeypatch, tmp_path):
     assert calls["n"] == host_mcp.MAX_START_ATTEMPTS
 
 
+# ------------------------------------------------------------------ ensure_started (non-blocking)
+
+
+def test_ensure_started_nonblocking_while_start_runs(cfg, monkeypatch, tmp_path):
+    """The second ensure_started must return immediately while a cold
+    start holds _LOCK: the kick flag is guarded by a separate short-lived
+    lock, so a running start never stalls a later turn's build."""
+    import time
+
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
+    cfg.save_config({"mcp": {"host": {"enabled": True}}})
+    monkeypatch.setattr(host_mcp, "_alive", lambda: False)
+
+    started = threading.Event()
+
+    def slow_start_sync():
+        # Hold _LOCK to simulate the real start (start_sync owns it for
+        # the whole cold start). Block until the test releases us.
+        with host_mcp._LOCK:
+            started.set()
+            stop_event.wait(timeout=5)
+        return {"running": True}
+
+    monkeypatch.setattr(host_mcp, "start_sync", slow_start_sync)
+
+    # First call kicks the background start and returns promptly.
+    first = host_mcp.ensure_started()
+    assert first["running"] is False
+    assert started.wait(timeout=5)  # the kick actually entered start_sync
+
+    # Second call must NOT block on _LOCK for the duration of the start.
+    t0 = time.monotonic()
+    second = host_mcp.ensure_started()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0  # returned promptly, never waited out the start
+    assert second["running"] is False  # start still in flight
+    stop_event.set()  # let the blocked start finish
+
+
 # ------------------------------------------------------------------ prompt
 
 
-def test_prompt_section_only_when_running(monkeypatch, tmp_path):
+def test_prompt_section_only_when_running(cfg, monkeypatch, tmp_path):
+    # The gate must be on for the section to appear: both a dead server
+    # and a disabled gate yield no section.
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
+    cfg.save_config({"mcp": {"host": {"enabled": True}}})
     monkeypatch.setattr(host_mcp, "_alive", lambda: False)
     assert host_mcp.prompt_section() == ""
 
-    monkeypatch.setattr(host_mcp, "_alive", lambda: True)
+    # Disabled gate (master switch off) with a still-running server:
+    # the section must NOT be advertised, and the stale child is stopped.
+    cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
+    host_mcp._SESSION = {"proc": _FakeProc(), "pid": 42, "port": 12345}
     host_mcp.state_file().write_text(
         json.dumps({"port": 12345, "key": "sek"}), encoding="utf-8")
+    assert host_mcp.prompt_section() == ""
+    # The still-running child was stopped by the disabled gate.
+    assert host_mcp._SESSION is None
+
+    # Enabled + alive: the section appears with the connection info.
+    # Reset _alive (the first sub-case monkeypatched it to False) so the
+    # real _SESSION check reads as running again.
+    cfg.save_config({"mcp": {"enabled": True, "host": {"enabled": True}}})
+    monkeypatch.setattr(host_mcp, "_alive", lambda: True)
+    host_mcp._SESSION = {"proc": _FakeProc(), "pid": 42, "port": 12345}
     text = host_mcp.prompt_section()
     assert "Host desktop control" in text
     assert "http://127.0.0.1:12345/mcp" in text

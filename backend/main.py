@@ -83,6 +83,16 @@ async def lifespan(app: FastAPI):
     wake_mod.stop_wake_watcher()
     scheduler.stop_scheduler()
     discovery.stop_advertising()
+    # #959 host-side windows-mcp: the server is a child process of the
+    # backend. On graceful exit, stop it so it does not outlive the
+    # backend and leave an orphaned desktop-control process behind (its
+    # lifetime must match the backend's).
+    from backend.agent import host_mcp as host_mcp_mod
+
+    try:
+        host_mcp_mod.stop_sync()
+    except Exception as e:  # noqa: BLE001 — shutdown must never die here
+        log.warning("host mcp stop on shutdown failed: %s", e)
 
 
 # The sidecar always serves on this port (backend_entry.py, lib.rs spawn).
