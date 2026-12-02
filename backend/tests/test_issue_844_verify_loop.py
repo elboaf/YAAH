@@ -469,3 +469,78 @@ async def test_failed_verifier_persists_goal_row(tmp_path, monkeypatch):
         "goal" in row and row["goal"].get("phase") == "verification_failed"
         for row in goal_rows
     ), "failed-verification goal row must be persisted"
+
+
+async def _drain_until(agent_gen, last_types):
+    """Collect events until one of `last_types` arrives, then close the
+    generator (releasing the conversation claim) and return the events."""
+    out = []
+    try:
+        async for e in agent_gen:
+            ev = json.loads(e)
+            out.append(ev)
+            if ev["type"] in last_types:
+                break
+    finally:
+        await agent_gen.aclose()
+    return out
+
+
+@pytest.mark.asyncio
+async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
+    tmp_path, monkeypatch,
+):
+    """A Stop pressed during the turn-end slotcache checkpoint must settle
+    the turn as `stopped` right away. The checkpoint save POST runs with a
+    30 s timeout and probes add more delay - an UNRACED inline await holds
+    the run hostage past Stop. Successful checkpoints must stay awaited,
+    and the cancelled save attempt must be torn down, not orphaned."""
+    import backend.agent.slotcache as slotcache
+    from backend.db.database import create_conversation, update_conversation
+
+    cid = await create_conversation("stop during checkpoint")
+    await update_conversation(cid, session_goal="do the thing")
+    ws = str(tmp_path)
+
+    calls = {"flush": 0, "flush_done": 0}
+    in_checkpoint = asyncio.Event()
+
+    async def fake_flush(**kwargs):
+        calls["flush"] += 1
+        in_checkpoint.set()
+        # Only a Stop (cancellation of the awaited task) can end this -
+        # production's save POST behaves the same way (30 s timeout).
+        await asyncio.sleep(3600)
+        calls["flush_done"] += 1
+
+    # The loop calls through its own module global (backend.agent.slotcache).
+    monkeypatch.setattr(loop.slotcache, "flush", fake_flush)
+
+    async def fake_verifier(*a, **k):
+        raise AssertionError("verifier must not run past a cancelled checkpoint")
+
+    monkeypatch.setattr(loop.verify, "run_completion_verifier", fake_verifier)
+
+    async def fake_chat(messages, tools=None, stream=True, model="",
+                        effort=None, max_tokens=None):
+        return FakeStream(
+            [{"type": "content", "text": "Done"}, {"type": "finish"}]
+        )
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+
+    agent_gen = loop.run_agent(cid, "Fix bug A", ws)
+    drained = asyncio.create_task(_drain_until(agent_gen, {"done", "stopped"}))
+    # Deterministic ordering: stop only once the turn is INSIDE the
+    # checkpoint await (a fixed sleep races the turn's setup latency and
+    # the cancel gets consumed by the earlier model-call race instead).
+    await asyncio.wait_for(in_checkpoint.wait(), 5)
+    loop._cancel_events[cid].set()
+    events = await asyncio.wait_for(drained, 5)
+
+    types = [e["type"] for e in events]
+    # The turn settles as a user stop - no done, no verifier, no hang.
+    assert types.count("stopped") == 1
+    assert "done" not in types
+    assert calls["flush"] == 1, "checkpoint must have been reached"
+    assert calls["flush_done"] == 0, "the save attempt must be torn down"

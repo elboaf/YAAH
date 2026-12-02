@@ -3142,16 +3142,26 @@ async def _run_agent_claimed(
                 # fingerprint; a detached save would race a fast follow-up
                 # turn. Runs on every natural stop (each verifier-loop
                 # iteration too), so the bin is refreshed before each
-                # auxiliary call. Best-effort: failures log, the turn
-                # still completes.
+                # auxiliary call. Raced against cancel_ev (#965 review) so
+                # a Stop pressed mid-save settles the turn as `stopped`
+                # immediately: the save POST carries a 30 s timeout and
+                # probes add more delay, and an unraced inline await held
+                # the run hostage past Stop. A checkpoint that finishes
+                # first is still fully awaited (the next gate depends on
+                # it); the loser of the race is torn down.
                 if include_history:
-                    await slotcache.flush(
-                        model=model_override,
-                        effort=effort_override,
-                        conversation_id=conversation_id,
-                        system_prompt=system_prompt,
-                        usage=state.get("usage"),
-                        tools=tools,
+                    await _race_model_call(
+                        asyncio.create_task(
+                            slotcache.flush(
+                                model=model_override,
+                                effort=effort_override,
+                                conversation_id=conversation_id,
+                                system_prompt=system_prompt,
+                                usage=state.get("usage"),
+                                tools=tools,
+                            )
+                        ),
+                        cancel_ev,
                     )
                 # #844 Stage C: gate completion on the post-turn verifier. The
                 # model marks its own stop (no more tool calls); the verifier
