@@ -78,7 +78,7 @@ One situation justifies a full `python -m pytest backend/tests -q`:
 
 - **Shared test-infrastructure changes**: anything under
   `backend/tests/conftest.py`, `backend/tests/gitutil.py`,
-  `support_say.py`, `mcp_fixtures/`, or pytest.ini. Conftest changes
+  `support_say.py`, or pytest.ini. Conftest changes
   affect every test; only a full run verifies that.
 
 A change so broad it defies file-level targeting is rarer than it

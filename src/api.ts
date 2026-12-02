@@ -865,65 +865,6 @@ export const listSkills = () => api<{ skills: SkillInfo[] }>('/api/skills')
 export const refreshSkills = () =>
   api<{ skills: SkillInfo[] }>('/api/skills/refresh', { method: 'POST' })
 
-// ---- MCP tool servers ----
-
-export interface McpToolInfo {
-  name: string
-  description: string
-}
-
-export interface McpServerInfo {
-  name: string
-  status: 'starting' | 'connected' | 'failed' | 'stopped' | `failed (won't retry)`
-  error: string
-  command: string
-  args: string[]
-  url: string
-  transport: string
-  headers: Record<string, string>
-  env: Record<string, string>
-  protocol_version: string
-  tools: McpToolInfo[]
-}
-
-export const listMcpServers = () =>
-  api<{ servers: McpServerInfo[] }>('/api/mcp/servers')
-
-export interface McpServerBody {
-  name: string
-  command?: string
-  args?: string[]
-  env?: Record<string, string>
-  url?: string
-  headers?: Record<string, string>
-  transport?: string
-  previous_name?: string
-}
-
-export const addMcpServer = (body: McpServerBody) =>
-  api<{ servers: McpServerInfo[] }>('/api/mcp/servers', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
-
-export const removeMcpServer = (name: string) =>
-  api<{ servers: McpServerInfo[] }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {
-    method: 'DELETE',
-  })
-
-export const reloadMcpServers = (name?: string) =>
-  api<{ servers: McpServerInfo[] }>('/api/mcp/reload', {
-    method: 'POST',
-    ...(name
-      ? { body: JSON.stringify({ name }) }
-      : {}),
-  })
-
-export const checkMcpCommand = (command: string) =>
-  api<{ command: string; found: boolean }>(
-    `/api/mcp/command-check?command=${encodeURIComponent(command)}`,
-  )
-
 // ---- Scheduled agents (issue #41) ----
 
 export type AgentPolicy = 'sandbox-only' | 'autonomous'

@@ -62,6 +62,11 @@
       "sha256": "257e358bc64a3f335a3e8add4a545b3cd7a9e032955f7cd0ba18ba8f61e2af4e"
     },
     {
+      "name": "show_image",
+      "bytes": 867,
+      "sha256": "a1ab3fd15c320e0a3a356ec270f4ea75734584e6d93d1b37cb6934a0aafdf3af"
+    },
+    {
       "name": "ask_user",
       "bytes": 885,
       "sha256": "c0add842fd95e8c286d64988f1e4a817e24e417fea2bf301c869e47fca5b4ce1"
@@ -115,6 +120,16 @@
       "name": "load_skill",
       "bytes": 493,
       "sha256": "f24564c9ad287f9729635966b715fcbd5f357222cf0a856b758639bf75613dcc"
+    },
+    {
+      "name": "TodoWrite",
+      "bytes": 1476,
+      "sha256": "6f5fa070ba44f56fcab21e13e2810caf44e158c46d38fd039758e85777a2519f"
+    },
+    {
+      "name": "TodoRead",
+      "bytes": 324,
+      "sha256": "bfa81deeea6cadb3171b590b40b651981833d95baf5f7dcaf5b2e9ec7b2e0641"
     },
     {
       "name": "sandbox_test",
