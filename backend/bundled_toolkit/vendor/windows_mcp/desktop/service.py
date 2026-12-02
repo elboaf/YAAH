@@ -895,6 +895,9 @@ class Desktop:
             uia.SendKeys(key, waitTime=0.05)
             owner.record_step_current()
         notes: list[str] = []
+        # The field the click just focused: the reference the Enter check
+        # below compares against to see whether focus moved while typing.
+        edited = self._focused_control()
         target = None
         if clear:
             sleep(0.5)
@@ -915,9 +918,27 @@ class Desktop:
         if clear or text:
             notes.append(self._read_back(target, text, clear, has_control_chars))
         if press_enter:
+            # Only send Enter if the edited field still has focus. An app can
+            # move focus to a dialog mid-edit (no physical input), so a blind
+            # Enter would submit that dialog instead of the field. Compare
+            # element identity, not just control type, and report the change.
             owner.checkpoint_current()
-            uia.SendKeys("{Enter}", waitTime=0.05)
-            owner.record_step_current()
+            now = self._focused_control()
+            if edited is None or now is None:
+                moved = edited is not now
+            else:
+                try:
+                    moved = not uia.ControlsAreSame(edited, now)
+                except Exception:
+                    moved = False
+            if moved:
+                notes.append(
+                    "Warning: focus moved while typing; "
+                    "skipped Enter. Check where the text landed."
+                )
+            else:
+                uia.SendKeys("{Enter}", waitTime=0.05)
+                owner.record_step_current()
         return " ".join(note for note in notes if note)
 
     # Win32 Edit styles (WinUser.h) used to tell multi-line and password fields apart.
@@ -1048,14 +1069,23 @@ class Desktop:
         exposes a writable UIA ValuePattern, the value is set to "" directly.
         """
         owner = get_controller()
-        if control is not None and not self._is_text_field(control):
+        if control is None:
+            # UIA could not identify the focused element, so we cannot know
+            # which field to empty. Sending Home/Shift+End/Backspace would
+            # act on whichever window happens to have focus. Stop rather than
+            # risk deleting elsewhere, and never report success.
+            return (
+                "Warning: did not clear: could not identify the focused "
+                "element. Check what was focused before typing."
+            )
+        if not self._is_text_field(control):
             # Home, Shift+End and Backspace would move or extend a selection in a grid
             # or list and might delete from whatever the app routes them to.
             return (
                 f"Warning: did not clear: the focused element is {self._describe(control)},"
                 " not a text field. The text was typed there; check where it landed."
             )
-        if control is not None and self._is_multiline(control):
+        if self._is_multiline(control):
             keys = ("{Ctrl}{Home}", "{Ctrl}{Shift}{End}", "{Back}")
             how = "Ctrl+Home, Ctrl+Shift+End, Backspace"
         else:
@@ -1065,8 +1095,6 @@ class Desktop:
             owner.checkpoint_current()
             uia.SendKeys(key, waitTime=0.05)
             owner.record_step_current()
-        if control is None:
-            return f"Cleared with {how} (focused element unknown)."
         remaining = self._read_value(control)
         if remaining:
             try:
@@ -1660,9 +1688,9 @@ class Desktop:
         if right <= left or bottom <= top:
             raise ValueError("region must satisfy right > left and bottom > top")
 
-        candidate = uia.Rect(left, top, right, bottom)
         screen_box = self.get_screen_box()
         screen_rect = uia.Rect(screen_box.left, screen_box.top, screen_box.right, screen_box.bottom)
+        candidate = uia.Rect(left, top, right, bottom)
         overlap = candidate.intersect(screen_rect)
         if overlap.width() <= 0 or overlap.height() <= 0:
             raise ValueError(
@@ -1670,7 +1698,13 @@ class Desktop:
                 f"{screen_box.xyxy_to_string()}"
             )
 
-        return candidate
+        # Clip the region to the screen bounds before returning it. A region
+        # that only partially overlaps the screen can still extend thousands
+        # of pixels beyond it; without clipping the capture allocates an image
+        # at the requested size before any size limit can apply. Use the
+        # clipped rectangle so the allocation matches what actually gets
+        # captured. In-bounds regions are unchanged.
+        return overlap
 
     @staticmethod
     def get_displays() -> list[uia.DisplayInfo]:
