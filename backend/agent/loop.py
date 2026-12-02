@@ -3129,6 +3129,40 @@ async def _run_agent_claimed(
                             "Try shortening the request or splitting it into smaller steps.]",
                         }
                     )
+                # Issue #557 (restored by #963): checkpoint the
+                # just-finished prefix as this conversation's single
+                # slot-cache bin (the persona's BASE was already banked at
+                # the gate's bootstrap) - BEFORE the auxiliary completions
+                # below (verifier, then title), each of which would
+                # otherwise overwrite slot 0's content ahead of the save
+                # and wedge the prefix cache on the next gate restore.
+                # Run before the verifier so the bin holds the clean
+                # conversation prefix, not the verifier's prompt. Awaited
+                # INLINE - the next turn's gate must observe the post-save
+                # fingerprint; a detached save would race a fast follow-up
+                # turn. Runs on every natural stop (each verifier-loop
+                # iteration too), so the bin is refreshed before each
+                # auxiliary call. Raced against cancel_ev (#965 review) so
+                # a Stop pressed mid-save settles the turn as `stopped`
+                # immediately: the save POST carries a 30 s timeout and
+                # probes add more delay, and an unraced inline await held
+                # the run hostage past Stop. A checkpoint that finishes
+                # first is still fully awaited (the next gate depends on
+                # it); the loser of the race is torn down.
+                if include_history:
+                    await _race_model_call(
+                        asyncio.create_task(
+                            slotcache.flush(
+                                model=model_override,
+                                effort=effort_override,
+                                conversation_id=conversation_id,
+                                system_prompt=system_prompt,
+                                usage=state.get("usage"),
+                                tools=tools,
+                            )
+                        ),
+                        cancel_ev,
+                    )
                 # #844 Stage C: gate completion on the post-turn verifier. The
                 # model marks its own stop (no more tool calls); the verifier
                 # independently audits the durable objective against real
@@ -3223,25 +3257,9 @@ async def _run_agent_claimed(
                 )
                 if title:
                     yield _ndjson({"type": "title", "title": title})
-                # Issue #953 follow-up / slotcache review: refresh the slot's
-                # recorded id_task now that the turn's model activity is done
-                # (the last call + the verifier + the title all advanced it).
-                # The next turn's gate hot-check matches on this, so a
-                # continuing conversation keeps its resident prefix instead of
-                # going cold and re-prefilling. No bin saved - the conv-bin
-                # removal stands. Best-effort, detached: never delays or fails
-                # the turn (the verifier/title above already ran).
-                if include_history:
-                    _slot_refresh = asyncio.create_task(
-                        slotcache.record_post_task(
-                            model=model_override,
-                            effort=effort_override,
-                            conversation_id=conversation_id,
-                            system_prompt=system_prompt,
-                            tools=tools,
-                        )
-                    )
-                    _slot_refresh.add_done_callback(_extract_done)
+                # (The turn-end slot-cache checkpoint - conv bin save +
+                # post-task id_task refresh - ran INLINE before the
+                # verifier above, so the next gate observes it; #963.)
                 # Background memory extraction (#341/#345): detached beside
                 # the title call - never delays or fails the turn (the
                 # scheduler swallows its own errors; the callback below

@@ -1,10 +1,11 @@
-"""Issue #557: slot-cache spec rework - BASE bin only (issue #953).
+"""Issue #557: slot-cache spec rework - two cache points.
 
 1. BASE bin bootstrapped at the gate (aux [system] prefill + save) on the
    first message that needs it - independent of run completion.
-
-No per-conversation bins: they were saved every turn-end and never reused
-(issue #953).
+2. ONE per-conversation bin (conv-<id>.bin), overwritten at each turn
+   end. Issue #953 removed the conv bins for disk; issue #963 restored
+   them (they are what kept multi-chat prefill low) WITH a per-persona
+   byte cap (_prune_conv_bins) so the disk cost stays bounded.
 
 No network: every server touch is faked. The live-API behavior itself was
 verified against the real router during fact-checking (see the issue);
@@ -35,6 +36,18 @@ def _led(*bins):
     return {"bins": list(bins)}
 
 
+CONV = {
+    "file": "conv-42.bin",
+    "kind": "turn",
+    "conversation_id": 42,
+    "n_tokens": 100,
+    "n_written": 1000,
+    "boot": "bootA",
+    "id_task_at_save": 7,
+    "prompt_key": "sys-x.bin",
+    "ts": 1,
+}
+
 BASE = {
     "file": "sys-x.bin",
     "kind": "base",
@@ -61,42 +74,42 @@ def test_gate_skips_when_no_slot_info():
 
 def test_hot_when_boot_id_task_conversation_and_prompt_match():
     d = sc.decide(
-        {"id_task": 9}, dict(HOT_RECORD), "bootA", _led(BASE), 42, False, "sys-x.bin"
+        {"id_task": 9}, dict(HOT_RECORD), "bootA", _led(CONV), 42, False, "sys-x.bin"
     )
     assert d["action"] == "skip" and d["reason"] == "hot"
 
 
-def test_cold_on_id_task_change_restores_base():
+def test_cold_on_id_task_change_restores_own_conv_bin():
     d = sc.decide(
-        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(BASE), 42, False, "sys-x.bin"
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV), 42, False, "sys-x.bin"
     )
-    assert d == {"action": "restore", "bin": "sys-x.bin", "reason": "base-fallback"}
+    assert d == {"action": "restore", "bin": "conv-42.bin", "reason": "conv-bin"}
 
 
 def test_cold_on_boot_change_child_restart():
     d = sc.decide(
-        {"id_task": 9}, dict(HOT_RECORD), "bootB", _led(BASE), 42, False, "sys-x.bin"
+        {"id_task": 9}, dict(HOT_RECORD), "bootB", _led(CONV), 42, False, "sys-x.bin"
     )
-    assert d == {"action": "restore", "bin": "sys-x.bin", "reason": "base-fallback"}
+    assert d == {"action": "restore", "bin": "conv-42.bin", "reason": "conv-bin"}
 
 
 def test_recorded_task_id_none_is_cold():
     # A fresh child omits id_task entirely (verified live) - never hot.
     recorded = dict(HOT_RECORD, id_task=None)
     d = sc.decide(
-        {"id_task": None}, recorded, "bootA", _led(BASE), 42, False, "sys-x.bin"
+        {"id_task": None}, recorded, "bootA", _led(CONV), 42, False, "sys-x.bin"
     )
     assert d["action"] == "restore"
 
 
 def test_hot_rejected_when_prompt_head_changed():
     """Issue #557 review: a rebuilt system prompt (workspace move, prompt
-    edit) must break hotness AND base-bin eligibility."""
+    edit) must break hotness AND conv-bin eligibility."""
     d = sc.decide(
         {"id_task": 9},
         dict(HOT_RECORD, prompt_key="sys-old.bin"),
         "bootA",
-        _led(),
+        _led(CONV),
         42,
         False,
         "sys-new.bin",
@@ -109,7 +122,7 @@ def test_stale_prompt_head_falls_back_to_current_base():
         {"id_task": 9},
         dict(HOT_RECORD, prompt_key="sys-old.bin"),
         "bootA",
-        _led(dict(BASE, file="sys-new.bin", prompt_key="sys-new.bin")),
+        _led(CONV, dict(BASE, file="sys-new.bin", prompt_key="sys-new.bin")),
         42,
         False,
         "sys-new.bin",
@@ -117,13 +130,13 @@ def test_stale_prompt_head_falls_back_to_current_base():
     assert d == {"action": "restore", "bin": "sys-new.bin", "reason": "base-fallback"}
 
 
-def test_base_bin_of_other_prompt_head_is_invisible():
-    """A BASE bin baked under an old prompt head must not be restored."""
+def test_conv_bin_of_other_prompt_head_is_invisible():
+    """A conv bin baked under an old prompt head must not be restored."""
     d = sc.decide(
         {"id_task": 9},
         dict(HOT_RECORD, prompt_key="sys-old.bin"),
         "bootA",
-        _led(dict(BASE, file="sys-old.bin", prompt_key="sys-old.bin")),
+        _led(dict(CONV, prompt_key="sys-old.bin")),
         42,
         False,
         "sys-new.bin",
@@ -139,11 +152,11 @@ def test_new_conversation_never_hot_restores_base():
 
 
 def test_new_conversation_without_base_bootstraps():
-    d = sc.decide({"id_task": 9}, None, "bootA", _led(), 77, True, "sys-none.bin")
+    d = sc.decide({"id_task": 9}, None, "bootA", _led(CONV), 77, True, "sys-none.bin")
     assert d == {"action": "bootstrap", "bin": "sys-none.bin", "reason": "need-base"}
 
 
-def test_existing_conversation_falls_back_to_base():
+def test_existing_conversation_without_conv_bin_falls_back_to_base():
     d = sc.decide(
         {"id_task": 9}, None, "bootA", _led(BASE), 42, False, "sys-x.bin"
     )
@@ -225,10 +238,84 @@ def test_base_bin_name_ignores_volatile_tail():
     )
 
 
+def test_conv_bin_name_is_one_stable_file_per_conversation():
+    assert sc.conv_bin_name(42) == "conv-42.bin"
+    assert sc.conv_bin_name("42") == "conv-42.bin"
+
+
 def test_upsert_replaces_same_name():
-    ledger = sc._upsert_bin(_led(), dict(BASE))
-    ledger = sc._upsert_bin(ledger, dict(BASE, n_tokens=999))
+    ledger = sc._upsert_bin(_led(), dict(CONV))
+    ledger = sc._upsert_bin(ledger, dict(CONV, n_tokens=999))
     assert len(ledger["bins"]) == 1 and ledger["bins"][0]["n_tokens"] == 999
+
+
+def test_cached_tokens_from_usage_blob():
+    assert sc.cached_tokens({"prompt_tokens_details": {"cached_tokens": 8}}) == 8
+    assert sc.cached_tokens({"prompt_tokens_details": {"cached_tokens": 0}}) == 0
+    assert sc.cached_tokens(None) is None
+    assert sc.cached_tokens({}) is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #963: conv-bin pruning (the #953 disk bound, restored with the bins)
+# ---------------------------------------------------------------------------
+
+
+def _conv(entry_id: str, n_written: int, ts: int = 1) -> dict:
+    return {
+        "file": f"conv-{entry_id}.bin",
+        "kind": "turn",
+        "conversation_id": int(entry_id),
+        "n_tokens": 10,
+        "n_written": n_written,
+        "boot": "bootA",
+        "id_task_at_save": 7,
+        "prompt_key": "sys-x.bin",
+        "ts": ts,
+    }
+
+
+def test_prune_conv_bins_keeps_newest_under_ceiling():
+    """Oldest first, newest last (the ledger is ts-ascending). The ceiling
+    is BYTES (n_written), not a count."""
+    ledger = _led(
+        dict(BASE),
+        _conv("1", 10),
+        _conv("2", 10, ts=2),
+        _conv("3", 10, ts=3),
+    )
+    # Total 30 bytes: 10+10+10. Ceiling 15 -> drop conv-1, then conv-2.
+    pruned = sc._prune_conv_bins(ledger, max_bytes=15)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "conv-1.bin" not in files
+    assert "conv-2.bin" not in files
+    assert "conv-3.bin" in files
+    # BASE is never touched by the prune.
+    assert dict(BASE, file="sys-x.bin") in pruned["bins"] or "sys-x.bin" in files
+
+
+def test_prune_conv_bins_noop_when_under_ceiling():
+    ledger = _led(dict(BASE), _conv("1", 10), _conv("2", 10, ts=2))
+    assert sc._prune_conv_bins(ledger, max_bytes=100) is None
+
+
+def test_prune_conv_bins_noop_when_no_conv_bins():
+    ledger = _led(dict(BASE))
+    assert sc._prune_conv_bins(ledger) is None
+
+
+def test_prune_conv_bins_never_drops_base():
+    # Even with a huge BASE entry, the prune only considers conv bins.
+    ledger = _led(
+        dict(BASE, n_written=10**12, ts=0),
+        _conv("1", 10),
+    )
+    pruned = sc._prune_conv_bins(ledger, max_bytes=1)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "sys-x.bin" in files
+    assert "conv-1.bin" not in files
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +377,9 @@ class _Router:
         # ROUND6C: names in this set make action=restore return 500, the
         # way the real router fails on a bin file that no longer exists.
         self.fail_restores: set[str] = set()
+        # #965 review: names in this set make action=save return 500
+        # (the save POST fails; nothing is written, id_task unchanged).
+        self.fail_saves: set[str] = set()
 
     async def get(self, url, **kw):
         self.gets.append(url)
@@ -304,6 +394,8 @@ class _Router:
         self.posts.append((url, fname))
         if "action=restore" in url and fname in self.fail_restores:
             return _FakeResp(500, {"error": "Unable to restore slot"})
+        if "action=save" in url and fname in self.fail_saves:
+            return _FakeResp(500, {"error": "Unable to save slot"})
         if self.task_bump:
             self.slot = _slot_payload((self.slot[0].get("id_task") or 0) + 1)
         return _FakeResp(200, {"id_slot": 0, "n_saved": 120, "n_written": 4096})
@@ -437,17 +529,53 @@ async def test_probe_hits_router_surface_not_api_base(monkeypatch, clean_env):
 
 
 @pytest.mark.asyncio
-async def test_record_post_task_keeps_next_gate_hot(
+async def test_bootstrap_aux_carries_turn_tools(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """Issue #953 follow-up / CodeRabbit Major regression: removing the
-    turn-end flush left no code recording the slot's id_task AFTER the
-    turn's completions ran. The completions advance id_task, so the next
-    gate's hot-check (boot + id_task + conversation + prompt_key match)
-    failed and the conversation went cold (BASE fallback, full re-prefill).
+    """ROUND6 live regression (2026-10-25/26): the gate's aux prefill used
+    to send tools=None. The chat template renders the tools block at the
+    HEAD of the prompt, so the banked BASE shared ~no prefix with any real
+    call (which always carries the tool schemas) - sys restores landed and
+    still matched ~0 tokens, every new conversation paid full prefill.
+    Controlled probe on the live router: identical system text matched
+    1181/1192 tokens tool-less, 0/1448 once tools rode along.
 
-    record_post_task() must refresh the recorded id_task post-turn so the
-    next gate stays hot - WITHOUT saving a bin."""
+    The aux bootstrap (and the warm-up) must therefore carry the SAME
+    tools list the turn's real calls will send."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+
+    turn_tools = [
+        {"type": "function", "function": {"name": "bash",
+                                          "description": "shell"}},
+        {"type": "function", "function": {"name": "read_file"}},
+    ]
+    await sc.gate(
+        model="", effort="", conversation_id=43,
+        is_new_conversation=True, system_prompt="S" * 2000,
+        tools=turn_tools,
+    )
+    assert len(chats) == 1
+    assert chats[0]["tools"] == turn_tools
+
+
+@pytest.mark.asyncio
+async def test_flush_saves_conv_bin_and_keeps_next_gate_hot(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #953 follow-up / CodeRabbit Major regression, re-pinned for
+    #963: the turn-end flush bundles TWO coupled things - the conv-bin
+    save (restored by this issue) AND the post-task id_task record (the
+    #955 hotness fix). The completions of a turn advance the slot's
+    id_task; without the record the next gate's hot-check (boot +
+    id_task + conversation + prompt_key match) fails and the
+    conversation goes cold (BASE fallback, full re-prefill).
+
+    flush() must save conv-<id>.bin AND refresh the recorded id_task so
+    the next gate stays hot."""
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
@@ -471,7 +599,7 @@ async def test_record_post_task_keeps_next_gate_hot(
     ADVANCED = 99
     router.slot = _slot_payload(ADVANCED)
 
-    # BEFORE record_post_task: the recorded id_task is the pre-turn value,
+    # BEFORE flush: the recorded id_task is the pre-turn value,
     # so the next gate's hot-check fails -> the bug (goes cold).
     from backend.agent import slotcache as _sc_mod
     base_name = _sc_mod.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
@@ -480,31 +608,94 @@ async def test_record_post_task_keeps_next_gate_hot(
     )
     assert before["reason"] != "hot"
 
-    # record_post_task refreshes the recorded id_task to the post-turn value.
-    await sc.record_post_task(
+    # flush saves the conv bin AND refreshes the recorded id_task. The
+    # save bumps id_task itself (verified live: saves/restores bump
+    # id_task), so the recorded value is the post-SAVE one, not ADVANCED.
+    await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000, tools=TOOLS,
     )
+    # The conv bin was saved (the #963 revert).
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
     after = sc._SLOT_STATE[key]
-    assert after["id_task"] == ADVANCED
+    assert after["id_task"] == router.slot[0]["id_task"]
     assert after["conversation_id"] == 42
     assert after["prompt_key"] == base_name
 
-    # AFTER record_post_task: the next gate's hot-check matches -> hot.
+    # The ledger records the conv bin entry (kind "turn").
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(
+        b["file"] == "conv-42.bin" and b["kind"] == "turn"
+        for b in ledger["bins"]
+    )
+
+    # AFTER flush: the next gate's hot-check matches -> hot (the slot
+    # still holds the post-save id_task the record read back).
     after_decision = _sc_mod.decide(
-        {"id_task": ADVANCED}, after, boot, {}, 42, False, base_name
+        {"id_task": router.slot[0]["id_task"]}, after, boot, {}, 42, False, base_name
     )
     assert after_decision["reason"] == "hot"
 
-    # No bin was saved by record_post_task (the conv-bin removal stands).
-    assert not any("action=save" in u for u, _ in router.posts)
+
+@pytest.mark.asyncio
+async def test_flush_records_post_task_even_when_save_fails(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#965 review: a FAILED conv save must not skip the post-task
+    record. The turn's completions already advanced the slot's id_task;
+    an early return on save failure left the pre-turn record, so the
+    next gate's hot-check failed and the conversation went cold (BASE
+    fallback + full re-prefill) even though the turn itself succeeded.
+    The record is bookkeeping about the SLOT, independent of whether
+    the checkpoint file landed."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # Turn: gate establishes the record, completions advance id_task.
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    ADVANCED = 99
+    router.slot = _slot_payload(ADVANCED)
+
+    # The save POST fails this turn (router 500).
+    router.fail_saves.add("conv-42.bin")
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+
+    # The post-task record was refreshed anyway: it read back the slot's
+    # CURRENT id_task (ADVANCED - a failed save bumps nothing), so the
+    # next gate's hot-check matches and the conversation stays hot.
+    after = sc._SLOT_STATE[key]
+    assert after["id_task"] == ADVANCED
+    assert after["conversation_id"] == 42
+    from backend.agent import slotcache as _sc_mod
+    base_name = _sc_mod.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    decision = _sc_mod.decide(
+        {"id_task": ADVANCED}, after, boot, {}, 42, False, base_name
+    )
+    assert decision["reason"] == "hot"
+    # The failed save wrote no ledger entry.
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert not any(b["file"] == "conv-42.bin" for b in ledger["bins"])
 
 
 @pytest.mark.asyncio
-async def test_record_post_task_requires_tools(
+async def test_flush_requires_tools(
     monkeypatch, clean_env, router_cfg,
 ):
-    """record_post_task() mirrors gate(): tools key the prompt head, so a
+    """flush() mirrors gate(): tools key the prompt head, so a
     tools-less call is skipped (a tools-less prompt_key would not match the
     next gate)."""
     router = _Router()
@@ -514,9 +705,9 @@ async def test_record_post_task_requires_tools(
     sc._SLOT_STATE[sc._state_key("http://h:8080/v1", "x2.m")] = {
         "boot": "bootA", "conversation_id": 42, "id_task": 5, "prompt_key": "sys-x.bin",
     }
-    await sc.record_post_task(
+    await sc.flush(
         model="", effort="", conversation_id=42,
-        system_prompt="S" * 2000, tools=None,
+        system_prompt="S" * 2000, usage=None, tools=None,
     )
     # No probe ran (tools-less => skip before re-probe).
     assert router.gets == []
@@ -595,6 +786,41 @@ async def test_stale_sys_bin_dropped_and_fresh_base_bootstrapped(
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
     files = [b["file"] for b in ledger["bins"]]
     assert saves[0] in files
+
+
+@pytest.mark.asyncio
+async def test_stale_conv_bin_falls_back_to_live_base(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """A stale CONV bin must not cost a bootstrap prefill when the persona
+    BASE is intact: drop the conv entry, restore the BASE instead."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    sc._write_ledger(
+        "http://h:8080/v1", "x2.m",
+        {"bins": [
+            dict(BASE, file=base, prompt_key=base),
+            dict(CONV, file="conv-46.bin", prompt_key=base),
+        ]},
+    )
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    router.fail_restores.add("conv-46.bin")
+
+    await sc.gate(
+        model="", effort="", conversation_id=46,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+
+    assert ("http://h:8080/slots/0?action=restore", "conv-46.bin") in router.posts
+    assert ("http://h:8080/slots/0?action=restore", base) in router.posts
+    assert chats == []  # no aux prefill: the BASE fallback sufficed
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    files = [b["file"] for b in ledger["bins"]]
+    assert "conv-46.bin" not in files and base in files
 
 
 @pytest.mark.asyncio
@@ -678,8 +904,35 @@ async def test_bootstrap_prefill_failure_is_contained(monkeypatch, tmp_path, cle
         is_new_conversation=True, system_prompt="S" * 2000,
                   tools=TOOLS)
     assert router.posts == []  # nothing was saved
-    # But the observation IS recorded, so hotness bookkeeping survives.
+    # But the observation IS recorded, so the turn-end flush can still
+    # checkpoint this conversation (round-4: a failed bootstrap used to
+    # disable the conv save too).
     assert sc._SLOT_STATE
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_failure_still_allows_turn_end_flush(monkeypatch, tmp_path, clean_env, router_cfg):
+    """Live diagnosis 2026-10-25: a failed BASE bootstrap used to leave no
+    observation record, which silently disabled the turn-end conv save.
+    The flush must still checkpoint the conversation (restored by #963)."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _fake_chat(monkeypatch, [], raise_exc=RuntimeError("template on fire"))
+
+    await sc.gate(model="", effort="", conversation_id=42,
+                  is_new_conversation=True, system_prompt="S" * 2000,
+                  tools=TOOLS)
+    # The probe succeeded, so the conversation is recorded for the flush
+    # even though the bootstrap degraded.
+    assert sc._SLOT_STATE
+
+    await sc.flush(model="", effort="", conversation_id=42,
+                   system_prompt="S" * 2000, usage=None,
+                   tools=TOOLS)
+    assert any(f.startswith("conv-") for _, f in router.posts)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["kind"] == "turn" for b in ledger["bins"])
 
 
 @pytest.mark.asyncio
@@ -1060,10 +1313,20 @@ async def test_unloaded_preset_router_error_stays_silent(
 
 def test_warm_candidate_matrix():
     base = dict(BASE, file="sys-x.bin", prompt_key="sys-x.bin")
-    assert sc._warm_candidate(_led(base), "sys-x.bin") == "sys-x.bin"
-    assert sc._warm_candidate(_led(base), "sys-other.bin") is None
+    conv = dict(CONV, file="conv-42.bin", prompt_key="sys-x.bin")
+    # New conversation: only the BASE is worth a load cycle.
+    assert sc._warm_candidate(_led(base), 77, True, "sys-x.bin") == "sys-x.bin"
+    assert sc._warm_candidate(_led(base), 77, True, "sys-other.bin") is None
+    # Existing conversation with its own conv bin: restore the conv bin.
+    assert sc._warm_candidate(_led(conv, base), 42, False, "sys-x.bin") == "conv-42.bin"
+    # Existing conversation, no conv bin: fall back to the BASE.
+    assert sc._warm_candidate(_led(base), 42, False, "sys-x.bin") == "sys-x.bin"
+    # Conv bin baked under another prompt head is invisible.
+    assert sc._warm_candidate(
+        _led(dict(conv, prompt_key="sys-old.bin"), base), 42, False, "sys-x.bin"
+    ) == "sys-x.bin"
     # Nothing banked: not worth a load cycle.
-    assert sc._warm_candidate(_led(), "sys-x.bin") is None
+    assert sc._warm_candidate(_led(), 42, False, "sys-x.bin") is None
 
 
 @pytest.mark.asyncio
