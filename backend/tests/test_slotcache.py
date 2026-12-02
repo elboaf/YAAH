@@ -377,6 +377,9 @@ class _Router:
         # ROUND6C: names in this set make action=restore return 500, the
         # way the real router fails on a bin file that no longer exists.
         self.fail_restores: set[str] = set()
+        # #965 review: names in this set make action=save return 500
+        # (the save POST fails; nothing is written, id_task unchanged).
+        self.fail_saves: set[str] = set()
 
     async def get(self, url, **kw):
         self.gets.append(url)
@@ -391,6 +394,8 @@ class _Router:
         self.posts.append((url, fname))
         if "action=restore" in url and fname in self.fail_restores:
             return _FakeResp(500, {"error": "Unable to restore slot"})
+        if "action=save" in url and fname in self.fail_saves:
+            return _FakeResp(500, {"error": "Unable to save slot"})
         if self.task_bump:
             self.slot = _slot_payload((self.slot[0].get("id_task") or 0) + 1)
         return _FakeResp(200, {"id_slot": 0, "n_saved": 120, "n_written": 4096})
@@ -630,6 +635,60 @@ async def test_flush_saves_conv_bin_and_keeps_next_gate_hot(
         {"id_task": router.slot[0]["id_task"]}, after, boot, {}, 42, False, base_name
     )
     assert after_decision["reason"] == "hot"
+
+
+@pytest.mark.asyncio
+async def test_flush_records_post_task_even_when_save_fails(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#965 review: a FAILED conv save must not skip the post-task
+    record. The turn's completions already advanced the slot's id_task;
+    an early return on save failure left the pre-turn record, so the
+    next gate's hot-check failed and the conversation went cold (BASE
+    fallback + full re-prefill) even though the turn itself succeeded.
+    The record is bookkeeping about the SLOT, independent of whether
+    the checkpoint file landed."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # Turn: gate establishes the record, completions advance id_task.
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    ADVANCED = 99
+    router.slot = _slot_payload(ADVANCED)
+
+    # The save POST fails this turn (router 500).
+    router.fail_saves.add("conv-42.bin")
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+
+    # The post-task record was refreshed anyway: it read back the slot's
+    # CURRENT id_task (ADVANCED - a failed save bumps nothing), so the
+    # next gate's hot-check matches and the conversation stays hot.
+    after = sc._SLOT_STATE[key]
+    assert after["id_task"] == ADVANCED
+    assert after["conversation_id"] == 42
+    from backend.agent import slotcache as _sc_mod
+    base_name = _sc_mod.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    decision = _sc_mod.decide(
+        {"id_task": ADVANCED}, after, boot, {}, 42, False, base_name
+    )
+    assert decision["reason"] == "hot"
+    # The failed save wrote no ledger entry.
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert not any(b["file"] == "conv-42.bin" for b in ledger["bins"])
 
 
 @pytest.mark.asyncio

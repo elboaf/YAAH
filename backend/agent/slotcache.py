@@ -37,9 +37,13 @@ One cache point per (router, model, system prompt) "persona":
    bins) but measured value by disk only - the conv bins were what kept
    MULTI-CHAT prefill low (issue #963): with BASE-only, every resumed
    conversation re-prefills its full history and concurrent chats evict
-   one another. This revert restores the conv checkpoint AND bounds it:
-   the ledger is pruned per persona (newest-first, CONV_BIN_MAX_BYTES
-   ceiling) so the accumulation that motivated #953 does not return.
+   one another. This revert restores the conv checkpoint AND bounds the
+   LEDGER per persona (oldest-first, CONV_BIN_MAX_BYTES ceiling). That
+   is a ledger-only guarantee (the PR's wording): pruning ledger-orphans
+   bins - the router exposes no delete action (#557) and the files live
+   on the router host - so the checkpoint FILES stay behind and the disk
+   accumulation that motivated #953 can still return; the cap bounds
+   what is ever RESTORED, not the router's disk usage.
 
 The gate runs BEFORE the turn's first model call - never mid-run - and
 the flush only after the turn's model activity is done. Both are
@@ -65,10 +69,12 @@ log = logging.getLogger(__name__)
 BASE_MIN_SYSTEM_CHARS = 1024
 
 # Issue #963 (revert of #953): the conv-bin cap, in BYTES, per persona
-# (one llama.cpp preset). After each turn-end conv save the ledger is
-# pruned newest-first down to this ceiling, so the ~712 GB accumulation
-# that motivated #953 cannot return. 64 GiB holds ~20 live checkpoints
-# at the ~3 GB size a 35B-class model's conv bins run at.
+# (one llama.cpp preset). After each turn-end conv save the LEDGER is
+# pruned oldest-first down to this ceiling. A LEDGER-ONLY guarantee: the
+# dropped bins stay on disk (no delete API, #557 - orphaning is the only
+# cleanup), so this bounds what is ever restored, NOT the router's disk
+# usage. 64 GiB holds ~20 live checkpoints at the ~3 GB size a 35B-class
+# model's conv bins run at.
 CONV_BIN_MAX_BYTES = 64 * 1024 * 1024 * 1024
 
 
@@ -226,14 +232,15 @@ def _prune_conv_bins(ledger: dict, max_bytes: int = CONV_BIN_MAX_BYTES) -> dict:
     """Issue #963: bound the per-persona conv-bin accumulation.
 
     Drops the OLDEST conv entries (kind == "turn") first until their
-    combined on-disk bytes fit under the ceiling. BASE entries are never
-    touched - the BASE is the persona's bootstrap and its bytes are small
-    and constant. Returns the updated ledger, or None when nothing was
-    dropped (nothing to write). Orphaning is the only cleanup available:
-    the router exposes no bin-delete action (#557) and the bin files live
-    on the router host, so a dropped ledger entry makes the bin
-    unreachable - the file itself is the user's to sweep (or a future
-    #557 delete API reclaims it)."""
+    combined recorded bytes fit under the ceiling. A LEDGER-ONLY bound:
+    dropping an entry orphans the checkpoint file - it can no longer be
+    restored - but the file itself stays on the router (there is no
+    bin-delete action, #557, and the files live on the router host), so
+    the disk the files occupy is NOT reclaimed by this; the files are
+    the user's to sweep (or a future #557 delete API reclaims them).
+    BASE entries are never touched - the BASE is the persona's
+    bootstrap and its bytes are small and constant. Returns the updated
+    ledger, or None when nothing was dropped (nothing to write)."""
     convs = [
         b for b in ledger.get("bins", [])
         if b.get("kind") == "turn" and str(b.get("file", "")).startswith("conv-")
@@ -853,8 +860,10 @@ async def flush(
     without recording it the NEXT gate's hot-check (boot + id_task +
     conversation + prompt_key) fails and the conversation goes cold
     (BASE fallback + full re-prefill). The conv-bin save (issue #963
-    revert) is bounded by _prune_conv_bins so the #953 disk cost does not
-    return.
+    revert) is bounded by _prune_conv_bins - a LEDGER-ONLY bound: pruned
+    bins stay on the router's disk (no delete API, #557), so the #953
+    disk ACCUMULATION can still return; the cap bounds what is ever
+    restored, not disk usage.
 
     tools: the same list gate() got - it keys the prompt head (base_name).
     None skips the save: a flush-recorded prompt_key computed without the
@@ -927,12 +936,31 @@ async def _flush_inner(
                 router_base, 0, "save", preset, filename=bin_name
             )
         except (_Degraded, httpx.HTTPError) as e:
+            # #965 review: the SAVE is best-effort, the bookkeeping is
+            # not - an early return here skipped _record_post_task and
+            # left the pre-turn id_task on record, so the next gate's
+            # hot-check failed and a successful turn still went cold
+            # (BASE fallback + full re-prefill). A failed save bumps
+            # nothing, so the record read back below is exactly the
+            # post-completion id_task the next turn needs.
             log.warning("slotcache: save %s failed: %s", bin_name, e)
+            save_resp = None
+        if save_resp is not None and int(save_resp.get("n_saved") or 0) <= 0:
+            # Same cold-next-turn symptom as a failed save: keep the
+            # bookkeeping, just record nothing in the ledger.
+            log.info(
+                "slotcache: save %s reported 0 tokens, not recorded",
+                bin_name,
+            )
+            save_resp = None
+        if save_resp is None:
+            await _record_post_task(api_base, preset, conversation_id, base_name)
+            log.info(
+                "slotcache: conv %s flushed bookkeeping without a checkpoint",
+                conversation_id,
+            )
             return
         n_saved = int(save_resp.get("n_saved") or 0)
-        if n_saved <= 0:
-            log.info("slotcache: save %s reported 0 tokens, not recorded", bin_name)
-            return
         entry = {
             "file": bin_name,
             "kind": "turn",
