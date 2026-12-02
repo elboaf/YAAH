@@ -25,15 +25,25 @@ One cache point per (router, model, system prompt) "persona":
    matched 1181/1192 tokens tool-less, 0/1448 with tools). The tools
    fingerprint is therefore part of the BASE bin's identity.
 
-No per-conversation bins: they were saved every turn-end and never
-reused (a stale conv bin only restores while its prompt head still
-matches, and it is overwritten every turn, so at most ONE conv bin per
-conversation ever exists) - ~712 GB of orphaned bins vs ~76 GB of BASE
-bins (issue #953). Only the BASE bin is banked and restored.
+2. Per-conversation bin - ONE stable file per conversation
+   (conv-<id>.bin), OVERWRITTEN by the turn-end flush. Verified against
+   llama.cpp source: the state save opens "wb" (truncate) and appends
+   only its own checkpoint/draft appendix, so re-saving a name replaces
+   the checkpoint cleanly. A conversation that went cold (child swap,
+   restart, sibling eviction) restores its own last checkpoint instead
+   of re-prefilling its whole history from the BASE.
+
+   Issue #953 removed this (disk: ~712 GB of conv bins vs ~76 GB of BASE
+   bins) but measured value by disk only - the conv bins were what kept
+   MULTI-CHAT prefill low (issue #963): with BASE-only, every resumed
+   conversation re-prefills its full history and concurrent chats evict
+   one another. This revert restores the conv checkpoint AND bounds it:
+   the ledger is pruned per persona (newest-first, CONV_BIN_MAX_BYTES
+   ceiling) so the accumulation that motivated #953 does not return.
 
 The gate runs BEFORE the turn's first model call - never mid-run - and
-is best-effort by contract: any doubt degrades to "no cache", never
-raises.
+the flush only after the turn's model activity is done. Both are
+best-effort by contract: any doubt degrades to "no cache", never raises.
 """
 
 from __future__ import annotations
@@ -53,6 +63,13 @@ log = logging.getLogger(__name__)
 # Personas with a shorter system prompt are not worth a disk round-trip:
 # the BASE is only bootstrapped when the head is at least this big.
 BASE_MIN_SYSTEM_CHARS = 1024
+
+# Issue #963 (revert of #953): the conv-bin cap, in BYTES, per persona
+# (one llama.cpp preset). After each turn-end conv save the ledger is
+# pruned newest-first down to this ceiling, so the ~712 GB accumulation
+# that motivated #953 cannot return. 64 GiB holds ~20 live checkpoints
+# at the ~3 GB size a 35B-class model's conv bins run at.
+CONV_BIN_MAX_BYTES = 64 * 1024 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +192,10 @@ def base_bin_name(
     )
 
 
+def conv_bin_name(conversation_id: int) -> str:
+    return f"conv-{int(conversation_id)}.bin"
+
+
 def _bin_entry(ledger: dict, name: str) -> dict | None:
     for entry in ledger.get("bins", []):
         if entry.get("file") == name:
@@ -199,6 +220,41 @@ def _upsert_bin(ledger: dict, entry: dict) -> dict:
     bins.sort(key=lambda b: b.get("ts") or 0)
     ledger["bins"] = bins
     return ledger
+
+
+def _prune_conv_bins(ledger: dict, max_bytes: int = CONV_BIN_MAX_BYTES) -> dict:
+    """Issue #963: bound the per-persona conv-bin accumulation.
+
+    Drops the OLDEST conv entries (kind == "turn") first until their
+    combined on-disk bytes fit under the ceiling. BASE entries are never
+    touched - the BASE is the persona's bootstrap and its bytes are small
+    and constant. Returns the updated ledger, or None when nothing was
+    dropped (nothing to write). Orphaning is the only cleanup available:
+    the router exposes no bin-delete action (#557) and the bin files live
+    on the router host, so a dropped ledger entry makes the bin
+    unreachable - the file itself is the user's to sweep (or a future
+    #557 delete API reclaims it)."""
+    convs = [
+        b for b in ledger.get("bins", [])
+        if b.get("kind") == "turn" and str(b.get("file", "")).startswith("conv-")
+    ]
+    if not convs:
+        return None
+    total = sum(int(b.get("n_written") or 0) for b in convs)
+    if total <= max_bytes:
+        return None
+    # Drop oldest first: sort by ts ascending (a hand-edited or torn
+    # ledger must not break the order).
+    dropped: list[str] = []
+    for b in sorted(convs, key=lambda b: b.get("ts") or 0):
+        if total <= max_bytes:
+            break
+        total -= int(b.get("n_written") or 0)
+        dropped.append(b["file"])
+    updated = ledger
+    for name in dropped:
+        updated = _drop_bin(updated, name) or updated
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -339,9 +395,12 @@ def decide(
     recorded post-save observation AND that observation was for THIS
     conversation under the CURRENT prompt head (prompt_key) AND the turn
     continues an existing conversation. A new conversation is never "hot"
-    (its prefix has no shared tail to protect beyond the BASE). Either
-    way, the gate restores the BASE bin when one exists, or asks for a
-    bootstrap when the persona has none.
+    (its prefix has no shared tail to protect beyond the BASE) and
+    restores the BASE bin when one exists, or asks for a bootstrap when
+    the persona has none. An existing conversation restores its own
+    conv bin, falling back to the BASE (issue #963: that is what keeps
+    multi-chat prefill low - the conv bin holds the conversation's
+    accumulated history, the BASE does not).
     """
     if slot is None:
         return {"action": "skip", "bin": None, "reason": "no-slot-info"}
@@ -362,6 +421,16 @@ def decide(
         if base_entry:
             return {"action": "restore", "bin": base_name, "reason": "seed"}
         return {"action": "bootstrap", "bin": base_name, "reason": "need-base"}
+    # A conv bin is only eligible while its prompt head still matches
+    # (issue #557 review round 1): a bin baked under an old system prompt
+    # must never be restored under a rebuilt one.
+    conv_entry = _bin_entry(ledger, conv_bin_name(conversation_id))
+    if conv_entry and conv_entry.get("prompt_key") == base_name:
+        return {
+            "action": "restore",
+            "bin": conv_entry.get("file"),
+            "reason": "conv-bin",
+        }
     if base_entry:
         return {"action": "restore", "bin": base_name, "reason": "base-fallback"}
     # No checkpoint of any kind: bootstrapping the persona BASE also warms
@@ -388,6 +457,18 @@ def resolve_preset(cfg: dict) -> str | None:
     if not (host.endswith(":8080") or ":8080/" in base):
         return None
     return model
+
+
+def cached_tokens(usage: dict | None) -> int | None:
+    """Cached-prefix token count from an OpenAI-style usage blob.
+    llama.cpp fills prompt_tokens_details.cached_tokens (verified live on
+    blocking and streamed responses)."""
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), (int, float)):
+        return int(details["cached_tokens"])
+    return None
 
 
 async def gate(
@@ -469,7 +550,9 @@ async def _gate_inner(
             if not (await _preset_not_loaded(api_base, preset)):
                 return
             ledger = read_ledger(api_base, preset)
-            warm_bin = _warm_candidate(ledger, base_name)
+            warm_bin = _warm_candidate(
+                ledger, conversation_id, is_new_conversation, base_name
+            )
             if warm_bin is None:
                 # Issue #699: no bin worth restoring (first-ever turn on
                 # the persona, or bins wiped). Skipping here made the
@@ -556,11 +639,16 @@ async def _gate_inner(
             # dead child). Dropping the entry is necessary but not
             # sufficient: returning here left the persona permanently
             # bankless (every new conversation retried the same dead
-            # restore, nothing bootstrapped - live: "no bins EVER, full
-            # prefill"). So a failed restore drops its entry, and only
-            # when it is stale does the turn fall through to the bootstrap
-            # branch, which prefills + saves a fresh BASE this same turn.
+            # restore, nothing bootstrapped, and the flush skipped the
+            # conv save - live: "no bins EVER, full prefill"). So each
+            # failed restore drops its entry, tries the next candidate
+            # (a stale CONV bin falls back to the persona BASE - cheaper
+            # than a bootstrap prefill), and only when every candidate is
+            # stale does the turn fall through to the bootstrap branch,
+            # which prefills + saves a fresh BASE this same turn.
             candidates = [decision["bin"]]
+            if decision["bin"] != base_name and _bin_entry(ledger, base_name):
+                candidates.append(base_name)
             restored = None
             for cand in candidates:
                 try:
@@ -661,9 +749,9 @@ async def _gate_inner(
                 return
             except Exception as e:  # noqa: BLE001 - degrade, never raise
                 # Bootstrap degraded - but the probe SUCCEEDED, so record
-                # the observation anyway: the gate record keeps the
-                # conversation's hotness bookkeeping alive (a failed BASE
-                # bootstrap used to silently disable it - live
+                # the observation anyway: the turn-end flush must still
+                # checkpoint this conversation (a failed BASE bootstrap
+                # used to silently disable the conv save too - live
                 # diagnosis 2026-10-25: zero bins ever landed).
                 _SLOT_STATE[key] = {
                     "boot": boot,
@@ -712,9 +800,10 @@ async def _gate_inner(
             )
             return
         # Plain skip. The probe succeeded: record the observation even on
-        # skip, so the fingerprint is fresh for the next turn's hot-check.
-        # Only a hot decision extends hotness under this prompt head; any
-        # other skip must not.
+        # skip, so (a) the turn-end flush knows this conversation went
+        # through the gate (its precondition), and (b) the fingerprint is
+        # fresh for the next turn's hot-check. Only a hot decision extends
+        # hotness under this prompt head; any other skip must not.
         _SLOT_STATE[key] = {
             "boot": boot,
             "conversation_id": conversation_id,
@@ -727,39 +816,71 @@ async def _gate_inner(
         )
 
 
-def _warm_candidate(ledger: dict, base_name: str) -> str | None:
+def _warm_candidate(
+    ledger: dict,
+    conversation_id: int,
+    is_new_conversation: bool,
+    base_name: str,
+) -> str | None:
     """The bin this turn would restore if the child were loaded - the
-    BASE restore branch of decide() minus the hot path (an unloaded child
-    is never hot). None = nothing worth a load cycle."""
+    restore branches of decide() minus the hot path (an unloaded child is
+    never hot). None = nothing worth a load cycle."""
     base_entry = _bin_entry(ledger, base_name)
+    if is_new_conversation:
+        return base_name if base_entry else None
+    conv_entry = _bin_entry(ledger, conv_bin_name(conversation_id))
+    if conv_entry and conv_entry.get("prompt_key") == base_name:
+        return conv_entry.get("file")
     return base_name if base_entry else None
 
 
-async def record_post_task(
+async def flush(
     model: str = "",
     effort: str | None = "",
     conversation_id: int = 0,
     system_prompt: str = "",
+    usage: dict | None = None,
     tools: list | None = None,
 ) -> None:
-    """Turn-end bookkeeping without a bin save (issue #953 follow-up).
+    """Turn-end checkpoint: save the slot (holding the just-finished turn's
+    prefix) as this conversation's ONE bin, overwriting the previous one,
+    and refresh the slot's recorded id_task. Best-effort, never raises.
+    Call ONLY after the turn's model activity is done (same rule as gate:
+    never while a completion is in flight).
 
-    After the turn's last model call, refresh the slot's recorded id_task so
-    the NEXT gate's hot check still matches and preserves the resident prefix.
-    With no code recording the task ID post-turn, the completions advance the
-    slot's id_task and every following gate went cold (BASE fallback + full
-    re-prefill). This re-reads the slot under its lock, confirms this
-    conversation still owns it, and records the observation - no bin, so the
-    ~712 GB of conv bins stay gone. Best-effort: never raises. tools is the
-    same list gate() got - it keys the prompt head (base_name), so a
-    tools-less call would not match the next gate and is skipped.
-    """
+    The post-task record is the coupled half of this call (issue #953
+    incident): the completions of the turn advance the slot's id_task, so
+    without recording it the NEXT gate's hot-check (boot + id_task +
+    conversation + prompt_key) fails and the conversation goes cold
+    (BASE fallback + full re-prefill). The conv-bin save (issue #963
+    revert) is bounded by _prune_conv_bins so the #953 disk cost does not
+    return.
+
+    tools: the same list gate() got - it keys the prompt head (base_name).
+    None skips the save: a flush-recorded prompt_key computed without the
+    tools fingerprint would not match the next gate's, silently demoting
+    every later turn to base-fallback."""
     if tools is None:
         log.warning(
-            "slotcache: record_post_task without tools - skipping "
-            "(prompt-key integrity)",
+            "slotcache: flush without tools - skipping (prompt-key "
+            "integrity, round-6)",
         )
         return
+    try:
+        await _flush_inner(model, effort, conversation_id, system_prompt, usage,
+                           tools)
+    except Exception as e:  # noqa: BLE001 - degrade silently, always
+        log.warning("slotcache: flush degraded: %s", e)
+
+
+async def _flush_inner(
+    model: str,
+    effort: str | None,
+    conversation_id: int,
+    system_prompt: str,
+    usage: dict | None,
+    tools: list | None = None,
+) -> None:
     from backend.agent import model_client
     from backend.agent.config import load_config
 
@@ -771,22 +892,76 @@ async def record_post_task(
     key = _state_key(api_base, preset)
     if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
         # This conversation never gated on this slot (subagent turn, busy
-        # skip, other conversation owns the fingerprint) - nothing to refresh.
+        # skip, other conversation owns the fingerprint) - nothing to save.
         return
+    cached = cached_tokens(usage)
+    if cached is not None:
+        log.info(
+            "slotcache: conv %s last call cached_tokens=%s",
+            conversation_id, cached,
+        )
     lock = slot_lock(api_base, preset)
     async with lock:
-        # Re-check ownership inside the lock: a sibling gate can claim the
-        # slot while this waits; the pre-lock check above is then stale.
+        # Re-check ownership INSIDE the lock (issue #557 review): a sibling
+        # gate can claim the slot while this flush waits for the lock; the
+        # pre-lock check above is then stale. Re-read fresh.
         if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
             return
+        probed = await _probe(api_base, preset)
+        if probed is None:
+            # ROUND5: one bounded retry - a transient probe blip must not
+            # erase a save this turn earned (live: conv-1047's 08:13:35
+            # save only survived because its gate record did).
+            await asyncio.sleep(0.5)
+            probed = await _probe(api_base, preset)
+            if probed is None:
+                return
+        models_entry, slot = probed
+        boot = boot_fingerprint(models_entry)
+        ledger = read_ledger(api_base, preset)
+        bin_name = conv_bin_name(conversation_id)
         base_name = base_bin_name(api_base, preset, system_prompt, tools)
+        router_base = _router_base(api_base)
+        try:
+            save_resp = await _post_action(
+                router_base, 0, "save", preset, filename=bin_name
+            )
+        except (_Degraded, httpx.HTTPError) as e:
+            log.warning("slotcache: save %s failed: %s", bin_name, e)
+            return
+        n_saved = int(save_resp.get("n_saved") or 0)
+        if n_saved <= 0:
+            log.info("slotcache: save %s reported 0 tokens, not recorded", bin_name)
+            return
+        entry = {
+            "file": bin_name,
+            "kind": "turn",
+            "conversation_id": conversation_id,
+            "n_tokens": n_saved,
+            "n_written": int(save_resp.get("n_written") or 0),
+            "boot": boot,
+            "id_task_at_save": slot.get("id_task"),
+            "prompt_key": base_name,
+            "ts": time.time(),
+        }
+        ledger = _upsert_bin(ledger, entry)
+        # Issue #963: keep the conv-bin set bounded (issue #953's disk
+        # motivation). Prune BEFORE writing so a single atomic write both
+        # lands the new entry and drops the oldest entries over the cap.
+        pruned = _prune_conv_bins(ledger)
+        if pruned is not None:
+            ledger = pruned
+        _write_ledger(api_base, preset, ledger)
         recorded = await _record_post_task(
             api_base, preset, conversation_id, base_name
         )
         log.info(
-            "slotcache: conv %s post-task id_task=%s",
+            "slotcache: saved %s (%d tokens, %d bytes) for conv %s%s",
+            bin_name,
+            n_saved,
+            entry["n_written"],
             conversation_id,
-            f"{recorded['id_task']}" if recorded else "n/a",
+            f" id_task={recorded['id_task']}" if recorded else "",
         )
 
 
