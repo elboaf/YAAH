@@ -6078,7 +6078,17 @@ export function McpSettingsCard() {
     try {
       await updateConfig({ mcp: { enabled: next } })
     } catch {
-      setEnabled(!next)
+      // The PUT may have landed even though its response was lost;
+      // reconcile against the persisted value instead of assuming
+      // failure (#964 review, same treatment as MemoryToggle). If the
+      // read also fails, fall back to the optimistic value rather than
+      // asserting the opposite of what may be persisted.
+      try {
+        const c = await getConfig()
+        setEnabled(c.mcp?.enabled !== false)
+      } catch {
+        setEnabled(!next)
+      }
     }
   }
 
@@ -6087,7 +6097,12 @@ export function McpSettingsCard() {
     try {
       await updateConfig({ mcp: { host: { enabled: next } } })
     } catch {
-      setHostEnabled(!next)
+      try {
+        const c = await getConfig()
+        setHostEnabled(c.mcp?.host?.enabled === true)
+      } catch {
+        setHostEnabled(!next)
+      }
     }
   }
 
@@ -6106,7 +6121,8 @@ export function McpSettingsCard() {
         Lets the agent drive the Windows GUI over the windows-mcp MCP server —
         the sandbox VM's GUI layer and host-side control. Only you can change
         this from the Settings window; the agent is not given this toggle.
-        Turning this off never stops a server that is already running.
+        A sandbox server that is already running keeps running; a host-control
+        server stops on the agent's next turn.
       </p>
       <label
         className={`flex items-start gap-2 text-xs ${
@@ -6125,8 +6141,9 @@ export function McpSettingsCard() {
           <span className="block text-[10px] leading-relaxed text-zinc-600">
             Host-side control: the agent can take screenshots of your real
             desktop, list windows, and click/type on it. Off by default; the
-            agent's physical-input safety is the user always taking priority,
-            and the stop button ends its access.
+            user's physical input always has priority. It stays available
+            until the server is stopped from the MCP host status (or the
+            feature is turned off) — ending a chat turn does not stop it.
           </span>
         </span>
       </label>

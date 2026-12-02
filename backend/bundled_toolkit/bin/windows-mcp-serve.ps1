@@ -1,7 +1,7 @@
 # windows-mcp-serve.ps1 - start the windows-mcp MCP server inside the Windows
 # Sandbox VM from YAAH's VENDORED copy (backend/bundled_toolkit/vendor/
 # windows_mcp), so it works even if the upstream project disappears from PyPI.
-# launcher-version: 4  (seeder force-syncs this file when the app ships a
+# launcher-version: 5  (seeder force-syncs this file when the app ships a
 #  newer stamp; the file holds no user state, so overwriting is safe)
 # Run INSIDE the VM via sandbox_run:
 #   powershell -ExecutionPolicy Bypass -File <toolkit>\bin\windows-mcp-serve.ps1
@@ -55,7 +55,13 @@ $ver = if ($distInfo) { $distInfo.Name -replace '^windows_mcp-(\d+\..+)\.dist-in
 # python version so each environment reinstates its own deps.
 $pyVersion = (& $py -c "import sys; print('{}.{}'.format(sys.version_info.major, sys.version_info.minor))" 2>$null)
 if (-not $pyVersion) { $pyVersion = 'unknown' }
-$marker = Join-Path $toolkit "vendor\.windows-mcp-deps-ok-$ver-$pyVersion"
+# The tag encodes the resolved interpreter PATH: two same-version
+# environments selected through WMCP_PYTHON have separate site-packages,
+# so a version-only marker let the second env skip pip with no MCP deps.
+# The path makes each environment install its own deps; repeats in the
+# SAME environment still hit the fast path.
+$pyTag = ($py -replace '[^A-Za-z0-9]', '-').ToLowerInvariant()
+$marker = Join-Path $toolkit "vendor\.windows-mcp-deps-ok-$ver-$pyVersion-$pyTag"
 
 if (-not (Test-Path $marker)) {
     Write-Host "[1/3] Installing pinned windows-mcp $ver dependencies (first run for this version)..."

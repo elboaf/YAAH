@@ -54,11 +54,15 @@ Concretely:
    `control.enabled = false` in its config, so 0.9.0's control
    coordinator never installs `WH_MOUSE_LL` / `WH_KEYBOARD_LL` at
    boot — the exact machinery behind #299 is not present. The
-   takeover overlay and consent flow are OUT OF SCOPE for this ADR;
-   the user's safety nets are: physical input always preempts (the
-   user grabs the mouse and the agent's session is over), the chat
-   stop button, and Settings (uncheck host control, or Stop from the
-   MCP host status).
+   takeover overlay and consent flow are OUT OF SCOPE for this ADR.
+   Because the coordinator is disabled, there is NO automatic
+   physical-input takeover: moving the mouse or typing does NOT end
+   an agent session by itself. The safety nets while host control
+   runs are: the agent's own instruction to stop and wait when the
+   user works on the desktop (prompt section), the chat stop button
+   (ends the TURN; it does not stop the server), and Settings
+   (uncheck host control, or Stop from the MCP host status — that
+   kills the server and revokes its key).
 5. **Lifecycle:** per-backend-process, not per-turn. Started lazily
    on the first turn after enabling (background, non-blocking), lives
    until the backend exits or the user stops it. A config flip takes
@@ -80,8 +84,11 @@ Concretely:
 - **Failure modes:** a confused agent can click the wrong thing, close
   a window, or type into the wrong app. Mitigations: (a) the prompt
   section steers disposable/exploratory work to the sandbox VM first;
-  (b) the user's physical input always preempts; (c) the stop button
-  ends the turn and the harness can stop the server; (d) everything
+  (b) the user's physical input takes priority in practice — the agent
+  is instructed to stop when the user works on the desktop, but no
+  hook-driven takeover ends the session (the control coordinator is
+  disabled); (c) the chat stop button ends the TURN (not the server;
+  the harness or Settings stops the server); (d) everything
   the agent does is visible in the chat transcript (tool calls +
   results), so a wrong action is auditable after the fact.
 - **Residual risk accepted:** the agent is NOT confined to a single
