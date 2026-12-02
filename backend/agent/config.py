@@ -215,6 +215,26 @@ DEFAULTS = {
         # yaah's client area and follows the yaah window (user round 3);
         # there is no pin toggle anymore.
     },
+    # Windows-MCP integration (#961): master on/off switch for the
+    # windows-mcp MCP surface, which spans both the sandbox GUI layer
+    # (the vendored server auto-started inside each VM) and host-side
+    # control (#959). True by default; false short-circuits every MCP
+    # code path, mirroring how the sandbox tools gate on `sandbox.enabled`.
+    # This is a power switch, NOT a user-registered-MCP-server surface
+    # (the removed #957 feature) — no server registration lives here.
+    "mcp": {
+        # Master switch (sandbox GUI layer + host-side control). True by
+        # default: the sandbox GUI layer has always auto-started.
+        "enabled": True,
+        # Host-side control (#959, ADR-0020): the agent may drive THIS
+        # machine's real desktop. OFF by default — it is a high-risk
+        # capability by design, so the first enable is an explicit user
+        # act in Settings. The sandbox GUI layer is NOT affected by this
+        # sub-flag (it rides on the master switch).
+        "host": {
+            "enabled": False,
+        },
+    },
 }
 
 DEFAULT_PROVIDER = {

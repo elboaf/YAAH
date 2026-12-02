@@ -6051,6 +6051,130 @@ export function SandboxSettingsCard() {
   )
 }
 
+/** Settings card: the Windows-MCP integration master switch (#961).
+ *  Mirrors the saved `mcp.enabled` config flag. Windows-only: the MCP
+ *  surface (the sandbox GUI layer and host-side control) is a Windows
+ *  capability, so on other platforms the section does not exist — the
+ *  guard sits BEFORE the hooks so a Linux/macOS mount never registers
+ *  them. This is a power switch, not a server-registration form: it
+ *  turns the whole MCP surface off, it does not register servers. */
+export function McpSettingsCard() {
+  if (!isWindowsPlatform()) return null
+
+  const [enabled, setEnabled] = useState(true)
+  const [hostEnabled, setHostEnabled] = useState(false)
+  // Not-loaded-yet and in-flight-save guard (the MemoryToggle pattern): a
+  // slow initial GET whose response says disabled must not overwrite an
+  // edit the user already made while it was in flight (#964 review).
+  const [loaded, setLoaded] = useState(false)
+  const [pending, setPending] = useState(false)
+
+  useEffect(() => {
+    getConfig()
+      .then((c) => {
+        // An edit that raced this response already won: keep the current
+        // (optimistic) values, but the card is still usable from now on.
+        if (!pending) {
+          setEnabled(c.mcp?.enabled !== false)
+          setHostEnabled(c.mcp?.host?.enabled === true)
+        }
+        setLoaded(true)
+      })
+      .catch(() => {})
+    // `pending` is read once at mount: an edit cannot happen before the
+    // first render, and it disables both checkboxes for the rest of the
+    // flight, so no re-subscription is needed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const toggle = async (next: boolean) => {
+    if (pending) return
+    setPending(true)
+    setEnabled(next)
+    try {
+      await updateConfig({ mcp: { enabled: next } })
+    } catch {
+      // The PUT may have landed even though its response was lost;
+      // reconcile against the persisted value instead of assuming
+      // failure (#964 review, same treatment as MemoryToggle). If the
+      // read also fails, fall back to the optimistic value rather than
+      // asserting the opposite of what may be persisted.
+      try {
+        const c = await getConfig()
+        setEnabled(c.mcp?.enabled !== false)
+      } catch {
+        setEnabled(!next)
+      }
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const toggleHost = async (next: boolean) => {
+    if (pending) return
+    setPending(true)
+    setHostEnabled(next)
+    try {
+      await updateConfig({ mcp: { host: { enabled: next } } })
+    } catch {
+      try {
+        const c = await getConfig()
+        setHostEnabled(c.mcp?.host?.enabled === true)
+      } catch {
+        setHostEnabled(!next)
+      }
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <label className="flex items-center gap-2 text-xs text-zinc-300">
+        <input
+          type="checkbox"
+          className="accent-blue-600"
+          checked={enabled}
+          disabled={!loaded || pending}
+          onChange={(e) => void toggle(e.target.checked)}
+        />
+        Windows-MCP integration
+      </label>
+      <p className="text-[10px] leading-relaxed text-zinc-600">
+        Lets the agent drive the Windows GUI over the windows-mcp MCP server —
+        the sandbox VM's GUI layer and host-side control. Only you can change
+        this from the Settings window; the agent is not given this toggle.
+        Turning it off does not stop an already-running sandbox server; a
+        host-control server stops on the agent's next turn (the host gate is
+        rechecked when each prompt is built).
+      </p>
+      <label
+        className={`flex items-start gap-2 text-xs ${
+          enabled ? 'text-zinc-300' : 'text-zinc-600'
+        }`}
+      >
+        <input
+          type="checkbox"
+          className="mt-0.5 accent-amber-500"
+          checked={hostEnabled}
+          disabled={!loaded || !enabled || pending}
+          onChange={(e) => void toggleHost(e.target.checked)}
+        />
+        <span>
+          Let the agent control <b>this PC's</b> desktop
+          <span className="block text-[10px] leading-relaxed text-zinc-600">
+            Host-side control: the agent can take screenshots of your real
+            desktop, list windows, and click/type on it. Off by default; the
+            user's physical input always has priority. It stays available
+            until the server is stopped from the MCP host status (or the
+            feature is turned off) — ending a chat turn does not stop it.
+          </span>
+        </span>
+      </label>
+    </div>
+  )
+}
+
 /** Settings card: the GLOBAL persistent-memory toggle (issue #169). Memory
  *  is opt-in (default OFF): enabling exposes memory_save/read/delete and the
  *  prompt block. Disabling preserves the on-disk store under ~/.yaah/memory/. */
@@ -8142,12 +8266,17 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </div>
             </SettingsGroup>
 
-            <SettingsGroup title="System" match="system sandbox memory remote hosting interface step budget" filter={filter}>
+            <SettingsGroup title="System" match="system sandbox memory remote hosting interface step budget windows-mcp mcp" filter={filter}>
               <div id="settings-section-system" className="space-y-6">
                 {!isWindowsPlatform() ? null : (
-                  <SettingsCard title="Windows Sandbox" className="w-full">
-                    <SandboxSettingsCard />
-                  </SettingsCard>
+                  <>
+                    <SettingsCard title="Windows Sandbox" className="w-full">
+                      <SandboxSettingsCard />
+                    </SettingsCard>
+                    <SettingsCard title="Windows-MCP" className="w-full">
+                      <McpSettingsCard />
+                    </SettingsCard>
+                  </>
                 )}
 
                 <SettingsCard title="Memory" className="col-span-2">

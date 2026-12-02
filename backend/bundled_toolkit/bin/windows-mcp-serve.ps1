@@ -1,6 +1,10 @@
 # windows-mcp-serve.ps1 - start the windows-mcp MCP server inside the Windows
 # Sandbox VM from YAAH's VENDORED copy (backend/bundled_toolkit/vendor/
 # windows_mcp), so it works even if the upstream project disappears from PyPI.
+# launcher-version: 6  (seeder force-syncs this file when the app ships a
+#  newer stamp; the file holds no user state, so overwriting is safe.
+#  Stamp 6: the #964 Minor round changed the vendored windows_mcp tree —
+#  the stamp bump is what makes already-seeded toolkits re-sync it.)
 # Run INSIDE the VM via sandbox_run:
 #   powershell -ExecutionPolicy Bypass -File <toolkit>\bin\windows-mcp-serve.ps1
 #
@@ -18,21 +22,56 @@ $ErrorActionPreference = 'Stop'
 $toolkit = 'C:\Users\WDAGUtilityAccount\Desktop\toolkit'
 $port    = if ($env:WMCP_PORT) { $env:WMCP_PORT } else { '8000' }
 $key     = if ($env:WMCP_KEY)  { $env:WMCP_KEY }  else { 'sandbox-demo-key' }
-$py      = Join-Path $toolkit 'python312\python.exe'
 $vendor  = Join-Path $toolkit 'vendor\windows_mcp'
-$marker  = Join-Path $toolkit 'vendor\.windows-mcp-deps-ok'
-
-if (-not (Test-Path $py)) { throw "toolkit python not found at $py" }
 if (-not (Test-Path $vendor)) { throw "vendored windows_mcp not found at $vendor" }
 
-# 1. Dependencies: install pinned deps once (marker file skips re-install).
+# Python interpreter: the toolkit may carry it under any of a few names
+# (python312 was the original pin; python314/python313/python appear as
+# toolkits evolve). First hit wins; WMCP_PYTHON overrides everything.
+# Upstream windows-mcp 0.9.0 declares requires-python >=3.14, but the
+# vendored copy runs from source (PYTHONPATH), so a 3.12/3.13 toolkit
+# python still boots it — verified live.
+$candidates = @('python314\python.exe', 'python313\python.exe', 'python312\python.exe', 'python\python.exe')
+$py = if ($env:WMCP_PYTHON) { $env:WMCP_PYTHON } else {
+    $found = $null
+    foreach ($c in $candidates) {
+        $p = Join-Path $toolkit $c
+        if (Test-Path $p) { $found = $p; break }
+    }
+    if (-not $found) { throw "no toolkit python found (tried: $($candidates -join ', '))" }
+    $found
+}
+Write-Host "Using python: $py"
+
+# 1. Dependencies: install pinned deps once. The marker encodes the vendored
+#    VERSION, so a vendored-copy update (0.8.5 -> 0.9.0) forces a fresh
+#    install instead of silently reusing the old deps. The dist-info is a
+#    SIBLING of the package dir (vendor\windows_mcp-0.9.0.dist-info).
+$distInfo = Get-ChildItem -Path (Split-Path $vendor -Parent) -Directory -Filter 'windows_mcp-*.dist-info' -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+$ver = if ($distInfo) { $distInfo.Name -replace '^windows_mcp-(\d+\..+)\.dist-info$','$1' } else { 'unknown' }
+# Scope the marker to the SELECTED interpreter too: a marker keyed only on
+# the vendored version stays valid if deps were installed with python313 and
+# WMCP_PYTHON later selects python312 (a different site-packages), so the
+# fast path would skip pip for an interpreter with no MCP deps. Add the
+# python version so each environment reinstates its own deps.
+$pyVersion = (& $py -c "import sys; print('{}.{}'.format(sys.version_info.major, sys.version_info.minor))" 2>$null)
+if (-not $pyVersion) { $pyVersion = 'unknown' }
+# The tag encodes the resolved interpreter PATH: two same-version
+# environments selected through WMCP_PYTHON have separate site-packages,
+# so a version-only marker let the second env skip pip with no MCP deps.
+# The path makes each environment install its own deps; repeats in the
+# SAME environment still hit the fast path.
+$pyTag = ($py -replace '[^A-Za-z0-9]', '-').ToLowerInvariant()
+$marker = Join-Path $toolkit "vendor\.windows-mcp-deps-ok-$ver-$pyVersion-$pyTag"
+
 if (-not (Test-Path $marker)) {
-    Write-Host '[1/3] Installing pinned windows-mcp dependencies (first run)...'
+    Write-Host "[1/3] Installing pinned windows-mcp $ver dependencies (first run for this version)..."
     & $py -m pip install --quiet -r (Join-Path $toolkit 'vendor\windows-mcp-requirements.txt')
     if ($LASTEXITCODE -ne 0) { throw 'pip install of windows-mcp deps failed' }
     New-Item -ItemType File -Path $marker -Force | Out-Null
 } else {
-    Write-Host '[1/3] Dependencies already installed.'
+    Write-Host "[1/3] Dependencies already installed for $ver."
 }
 
 # 2. Restart clean, then launch from the vendored source.
@@ -42,7 +81,11 @@ Get-Process windows-mcp, python -ErrorAction SilentlyContinue |
 Start-Sleep -Seconds 1
 
 $env:WINDOWS_MCP_AUTH_KEY = $key
-$env:PYTHONPATH = $vendor
+# PYTHONPATH must be the VENDOR ROOT (the directory that CONTAINS the
+# windows_mcp package), not the package dir itself — a package-dir path
+# makes `python -m windows_mcp` fail with 'No module named windows_mcp'
+# (verified live; the 0.8.5 launcher carried this bug too).
+$env:PYTHONPATH = Split-Path $vendor -Parent
 Start-Process -FilePath $py `
     -ArgumentList '-m','windows_mcp','serve','--transport','streamable-http',`
         '--host','0.0.0.0','--port',$port `

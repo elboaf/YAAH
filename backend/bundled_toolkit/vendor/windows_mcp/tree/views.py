@@ -20,6 +20,22 @@ def _action_for(control_type: str) -> str:
     return _ACTION_MAP.get(control_type.lower(), "click")
 
 
+def _escape_line_breaks(text: str) -> str:
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
+# Same preview length as the Clipboard tool's confirmation. The walk stores the whole
+# selection, so without a cap a long one would be printed into the tree in full.
+_SELECTION_PREVIEW_CHARS = 100
+
+
+def _selection_preview(text: str) -> str:
+    if len(text) > _SELECTION_PREVIEW_CHARS:
+        text = text[:_SELECTION_PREVIEW_CHARS] + "..."
+    # A selection can span lines; escape the breaks so it stays on its element's tree line.
+    return _escape_line_breaks(text)
+
+
 def _node_meta_str(metadata: dict[str, Any]) -> str:
     parts = []
     if metadata.get("has_focused"):
@@ -27,8 +43,28 @@ def _node_meta_str(metadata: dict[str, Any]) -> str:
     if metadata.get("is_password"):
         parts.append("password")
     value = metadata.get("value")
-    if value and value != "(empty)":
+    # Compare against None rather than testing truthiness: a slider sitting at its
+    # minimum reports value 0.0, which is falsy, so a plain `if value` silently hides
+    # the value of every zeroed volume/brightness/zoom control.
+    if value is not None and value not in ("", "(empty)"):
         parts.append(f'value:"{value}"')
+    # Range bounds are meaningless for most controls but essential for a slider -- without
+    # them an agent knows the current value yet has no idea how far it can be moved.
+    minimum, maximum = metadata.get("min"), metadata.get("max")
+    if minimum is not None and maximum is not None:
+        parts.append(f"range:{minimum}-{maximum}")
+    # The walk records a text selection only when something is really selected, never a
+    # bare caret. Showing it lets an agent check what Ctrl+A or a Shift+arrow selection
+    # covers before typing over it; a whole-document selection reads as "all".
+    selected_text = metadata.get("selected_text")
+    if metadata.get("all_selected"):
+        parts.append("selected:all")
+    elif selected_text:
+        parts.append(f'selected:"{_selection_preview(selected_text)}"')
+    # The chosen radio button, tab or list/tree item; without the flag it reads exactly
+    # like the options next to it.
+    if metadata.get("is_selected"):
+        parts.append("selected")
     toggle = metadata.get("toggle_state")
     if toggle:
         parts.append(f"toggle:{toggle}")
@@ -110,12 +146,17 @@ class SemanticNode:
     bounding_box: Optional["BoundingBox"] = None
     metadata: dict[str, Any] = field(default_factory=dict)
     children: list["SemanticNode"] = field(default_factory=list)
+    # The interactive_nodes or scrollable_nodes entry this node stands for: its place in
+    # those lists is the label the tree shows.
+    element: "TreeElementNode | ScrollElementNode | None" = field(
+        default=None, repr=False, compare=False
+    )
 
     def add_child(self, child: "SemanticNode") -> None:
         self.children.append(child)
 
 
-def _format_semantic_node(node: SemanticNode) -> str:
+def _format_semantic_node(node: SemanticNode, label: int | None = None) -> str:
     ctrl = node.control_type.lower()
     name = node.name
     if node.element_type == "window":
@@ -126,16 +167,24 @@ def _format_semantic_node(node: SemanticNode) -> str:
         coords = node.center.to_string() if node.center else "(?)"
         action = _action_for(ctrl)
         meta = _node_meta_str(node.metadata) if node.element_type == "interactive" else _scroll_meta_str(node.metadata)
-        return f'{coords} {ctrl} "{name}"  [action: {action}]{meta}'
+        label_str = f"[#{label}] " if label is not None else ""
+        return f'{label_str}{coords} {ctrl} "{name}"  [action: {action}]{meta}'
     return f'{ctrl} "{name}"'
 
 
-def _render_semantic_node(node: SemanticNode, lines: list[str], prefix: str, is_last: bool) -> None:
+def _render_semantic_node(
+    node: SemanticNode, lines: list[str], prefix: str, is_last: bool, labels: dict[int, int]
+) -> None:
     if node.element_type == "desktop":
         lines.append("desktop")
     else:
         connector = "└── " if is_last else "├── "
-        lines.append(f"{prefix}{connector}{_format_semantic_node(node)}")
+        label = labels.get(id(node.element)) if node.element is not None else None
+        # A name or value can span lines too (a multi-line field's text, say); escape the
+        # breaks so each element keeps one tree line.
+        lines.append(
+            f"{prefix}{connector}{_escape_line_breaks(_format_semantic_node(node, label))}"
+        )
 
     if not node.children:
         return
@@ -143,7 +192,7 @@ def _render_semantic_node(node: SemanticNode, lines: list[str], prefix: str, is_
     extension = "    " if is_last else "│   "
     new_prefix = prefix + extension
     for i, child in enumerate(node.children):
-        _render_semantic_node(child, lines, new_prefix, i == len(node.children) - 1)
+        _render_semantic_node(child, lines, new_prefix, i == len(node.children) - 1, labels)
 
 
 def _prune_structural(node: SemanticNode) -> bool:
@@ -177,8 +226,13 @@ class TreeState:
     def semantic_tree_to_string(self) -> str:
         if not self.semantic_tree_root:
             return "No elements"
+        # Label N is interactive_nodes[N], and the scrollable nodes are numbered on after
+        # them (Desktop.get_coordinates_from_label); the annotated screenshot draws the
+        # same numbers on the interactive nodes. The tree lists elements in another order.
+        elements = [*self.interactive_nodes, *self.scrollable_nodes]
+        labels = {id(element): label for label, element in enumerate(elements)}
         lines: list[str] = []
-        _render_semantic_node(self.semantic_tree_root, lines, "", is_last=True)
+        _render_semantic_node(self.semantic_tree_root, lines, "", is_last=True, labels=labels)
         text = "\n".join(lines)
         if self.truncated:
             text += "\n\n" + _truncation_note(self.element_limit)

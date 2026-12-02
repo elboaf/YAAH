@@ -1032,6 +1032,16 @@ def _default_system_prompt(workspace: str = "") -> str:
         # opens with a markdown H1, which would glue mid-line otherwise.
         prompt += "\n\n---\n\n" + sandbox_section
 
+    # 6b. Host desktop control (#959): its connection info used to ride
+    # HERE, inside the frozen head — wrong slot (#964 review): the head
+    # freezes on the first model call and refreezes only on a
+    # workspace/voice change, while the host endpoint (port + bearer key)
+    # changes with every server start, so a restart replayed a stale key
+    # and a first turn that raced the background start froze without the
+    # section at all. The loop now injects it as a per-turn tail message
+    # (host_mcp.host_connection_tail_message), where it stays fresh
+    # without breaking the prefix cache. ensure_started() moved there too.
+
     # 7. Skills index (conditional: plugin registry).
     skill_index = skill_registry.index_for_prompt()
     if skill_index:
@@ -2548,6 +2558,25 @@ async def _run_agent_claimed(
         _todo_tail = todo_mod.todo_state_message(session_todos)
         if _todo_tail:
             messages.append(_todo_tail)
+    # #959/#964: the host desktop-control connection info rides a tail
+    # message too, NOT the frozen head. The head freezes on the first
+    # model call and only refreezes on a workspace/voice change, but the
+    # host endpoint (port + bearer key) changes with every server start:
+    # a head-baked endpoint went stale after a backend restart, and a
+    # first turn that raced the background start froze WITHOUT the
+    # section forever. Fresh every turn here; a changed endpoint only
+    # costs a tail re-prefill, like growing history. Kept out of the
+    # frozen head so the prefix cache stays byte-stable.
+    if os.name == "nt" and remote_mod.parse_ns(turn_workspace) is None:
+        try:
+            from backend.agent import host_mcp
+
+            host_mcp.ensure_started()  # idempotent; also re-kicks a dead child
+            _host_tail = host_mcp.host_connection_tail_message()
+            if _host_tail:
+                messages.append(_host_tail)
+        except Exception:  # noqa: BLE001 — a turn must never die here
+            log.warning("host_mcp_tail_failed")
     # Static mode, invoked skills: the this-turn-only instruction bodies ride
     # a tail message AFTER the history so the chip block is the last message.
     # Being after the history (and after the stable objective/todo tails) means

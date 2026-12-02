@@ -110,6 +110,16 @@ def _cfg() -> dict:
     return {**_SANDBOX_DEFAULTS, **(raw or {})}
 
 
+def mcp_enabled() -> bool:
+    """Top-level ``mcp.enabled`` flag (#961): the master switch for the
+    windows-mcp MCP surface (sandbox GUI layer + host-side control).
+    Defaults True; a partial user ``mcp`` block must not lose the key, so
+    the default lives here (config.load_config replaces nested dicts
+    wholesale, same reason for _SANDBOX_DEFAULTS)."""
+    raw = (config_mod.load_config().get("mcp") or {})
+    return bool((raw or {}).get("enabled", True))
+
+
 def toolkit_dir() -> Path:
     """The persistent dev toolkit. Created lazily on first sandbox start."""
     raw = str(_cfg().get("toolkit_dir") or "").strip()
@@ -157,8 +167,110 @@ def ensure_toolkit_seed() -> list[str]:
     return written
 
 
+# App-owned launcher scripts that must track the bundled copy: when the app
+# ships a newer launcher-version stamp, the seeder OVERWRITES the toolkit
+# copy (copy-once would freeze an obsolete launcher forever — e.g. one
+# pointing at a python dir the toolkit no longer has). These files carry no
+# user state, so overwriting is safe. `legacy_markers` name content that
+# provably dates a copy to before the stamp feature: an UNSTAMPED file
+# carrying one is replaced; an unstamped file without one is left alone
+# (it may be a current copy that predates the stamp).
+_LAUNCHER_SYNC = [
+    {
+        "rel": "bin/windows-mcp-serve.ps1",
+        "legacy_markers": ("python312\\python.exe",),
+    },
+]
+
+
+def _launcher_version(path: Path) -> int:
+    """The ``launcher-version: N`` stamp in a launcher script (0 when the
+    file predates the stamp or lacks it)."""
+    try:
+        for line in path.read_text(encoding="utf-8-sig").splitlines()[:10]:
+            m = re.search(r"launcher-version:\s*(\d+)", line)
+            if m:
+                return int(m.group(1))
+    except OSError:
+        pass
+    return 0
+
+
+def _dist_version(vendor_dir: Path) -> str:
+    """The vendored windows_mcp version, read from the ``*.dist-info``
+    directory name (0.9.0 from windows_mcp-0.9.0.dist-info). Empty string
+    when no dist-info is present."""
+    for d in vendor_dir.glob("*.dist-info"):
+        m = re.match(r"windows_mcp-([\d.]+)\.dist-info$", d.name)
+        if m:
+            return m.group(1)
+    return ""
+
+
 def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
     """Seeding body of ensure_toolkit_seed(); the manifest mutex is held."""
+    # The vendored windows_mcp is an app-owned library, not a user tool:
+    # when the bundle ships a newer version than the toolkit holds, the
+    # stale tree is removed and re-copied (the copy-once rule below would
+    # otherwise freeze the old version in place forever, and the launcher's
+    # versioned dep-marker would then reinstall deps for a stale source).
+    # windows-mcp is app-owned, not a user tool: when the bundle ships a
+    # newer version than the toolkit holds, the stale tree is cleared so
+    # the copy-once pass below lands the current one (and the state.json
+    # merge below force-updates that one entry). Same version = leave it.
+    wm_replaced = False
+    _vendor_refresh_failed = False
+    try:
+        # The launcher stamp doubles as the vendor-tree version marker:
+        # any launcher bump (new version OR a vendor patch at the same
+        # version, e.g. the 0.9.0 comtypes.gen guard) forces a full
+        # re-sync of the vendored windows_mcp, because the launcher and
+        # the vendor tree ship and evolve together. The toolkit stamp is
+        # read BEFORE the launcher sync below, which would already have
+        # bumped it.
+        wm_bundle_ver = _dist_version(src / "vendor")
+        wm_bundle_stamp = _launcher_version(src / _LAUNCHER_SYNC[0]["rel"])
+        tk_vendor_dir = tk / "vendor"
+        if (wm_bundle_ver and tk_vendor_dir.exists()
+                and (tk_vendor_dir / "windows_mcp").exists()):
+            installed_ver = _dist_version(tk_vendor_dir)
+            installed_stamp = _launcher_version(
+                tk / _LAUNCHER_SYNC[0]["rel"])
+            if (installed_ver != wm_bundle_ver
+                    or installed_stamp < wm_bundle_stamp):
+                try:
+                    for d in tk_vendor_dir.glob("windows_mcp-*.dist-info"):
+                        shutil.rmtree(d, ignore_errors=True)
+                    shutil.rmtree(tk_vendor_dir / "windows_mcp",
+                                  ignore_errors=True)
+                except OSError:
+                    # ignore_errors already swallows per-item failures; a
+                    # raise here is environmental (e.g. the whole tree
+                    # locked) and is still an INCOMPLETE refresh (#964
+                    # review): hold the launcher stamp back with the
+                    # vendor tree so the next seed retries.
+                    _vendor_refresh_failed = True
+                # Record refresh completion only after replacement actually
+                # succeeded: if Windows refused to delete one old file, the
+                # dir still exists and the copy loop below would land a mixed
+                # tree (the new dist-info copies in, the stale file survives).
+                # A partial refresh must stay retryable, so skip the vendor
+                # copy entirely and leave the stale dist-info in place \u2014 the
+                # next seed sees installed_ver != wm_bundle_ver and retries
+                # the clear-and-re-copy. Copy-once behavior for user tools is
+                # unchanged.
+                # A partial refresh must stay retryable: if the copy loop
+                # below also copied the new dist-info in, we'd land a mixed
+                # vendor tree (new dist-info + stale package file surviving),
+                # and copy-once would never retry it. Skip the vendor copy
+                # and leave the stale dist-info in place so the next seed
+                # sees installed_ver != wm_bundle_ver and retries the
+                # clear-and-re-copy. Copy-once behavior for user tools is
+                # unchanged.
+                _vendor_refresh_failed = (tk_vendor_dir / "windows_mcp").exists()
+                wm_replaced = not _vendor_refresh_failed
+    except OSError:
+        pass  # best-effort; copy-once still keeps a working toolkit
 
     def _copy(rel: str) -> None:
         s, t = src / rel, tk / rel
@@ -171,10 +283,54 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
         except OSError:
             pass  # best-effort; the VM is still perfectly usable
 
+    # App-owned launcher scripts: force-sync when the bundle's version
+    # stamp is newer than the toolkit's. Copy-once alone would keep an
+    # obsolete launcher (e.g. one hardcoding a python dir the toolkit no
+    # longer carries) across app upgrades. Runs BEFORE the file loop's
+    # early return so a vendor-copy hiccup can't skip a launcher update.
+    # Skipped while a vendor refresh is incomplete (#964 review): the
+    # launcher ships with the vendor tree, and advancing its completion
+    # stamp now would make the next seed see version+stamp both current
+    # and never retry the refresh. Both advance together on success.
+    if not _vendor_refresh_failed:
+        for entry in _LAUNCHER_SYNC:
+            rel = entry["rel"]
+            try:
+                s, t = src / rel, tk / rel
+                if not s.is_file():
+                    continue
+                if _launcher_version(s) > _launcher_version(t):
+                    _sync_launcher = True
+                else:
+                    # Stamps equal (both 0 or both N): an unstamped toolkit
+                    # copy is replaced ONLY when it provably predates the
+                    # stamp feature (carries a legacy marker). A stamped
+                    # current copy is never touched.
+                    _sync_launcher = (
+                        _launcher_version(t) == 0
+                        and t.is_file()
+                        and any(
+                            m in t.read_text(encoding="utf-8-sig")
+                            for m in entry.get("legacy_markers", ())))
+                if _sync_launcher:
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(s, t)
+                    if rel not in written:
+                        written.append(rel)
+            except OSError:
+                pass  # best-effort, same as the rest of seeding
+
     try:
         for p in sorted(src.rglob("*")):
-            if p.is_file():
-                _copy(p.relative_to(src).as_posix())
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src).as_posix()
+            # A failed vendor refresh leaves the stale dist-info in place;
+            # don't copy the new tree on top of it (that would make a mixed
+            # vendor tree copy-once never retries). The next seed retries.
+            if _vendor_refresh_failed and rel.startswith("vendor/"):
+                continue
+            _copy(rel)
     except OSError:
         return
 
@@ -186,7 +342,21 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
         current = (json.loads(state.read_text(encoding="utf-8"))
                    if state.exists() else {})
         tools = dict(current.get("tools") or {})
+        # The vendored windows-mcp manifest row is app-owned: after a
+        # version bump it must track the bundle. wm_recovered covers the
+        # case where the tree is already current but the row is stale
+        # (e.g. a previous seed swapped the tree but lost the manifest
+        # write) — the row is regenerated from the tree on disk.
+        wm_tree_now = _dist_version(tk / "vendor") if (tk / "vendor").exists() else ""
+        wm_recovered = wm_replaced or (
+            wm_tree_now == wm_bundle_ver
+            and tools.get("windows-mcp", {}).get("version") != wm_bundle_ver)
         for name, meta in (bundled.get("tools") or {}).items():
+            if (name == "windows-mcp" and wm_recovered
+                    and tools.get(name, {}).get("version")
+                    != meta.get("version")):
+                tools[name] = meta
+                continue
             if name not in tools:
                 tools[name] = meta
         if tools != (current.get("tools") or {}):
@@ -493,11 +663,17 @@ def _hud_script_b64() -> str:
     return base64.b64encode(encoded.encode("utf-8")).decode("ascii")
 
 
-def _bootstrap_script() -> str:
+def _bootstrap_script(mcp_enabled: bool = True) -> str:
     """Runs inside the sandbox (started by LogonCommand). Prepends the
     toolkit to PATH, signals readiness on init.log, then polls the mapped
     logs dir for cmd.<n>.ps1 files and executes them one at a time,
-    writing output.txt + res.<n>.json + done.<n> back for the host."""
+    writing output.txt + res.<n>.json + done.<n> back for the host.
+    ``mcp_enabled`` (#961) gates the windows-mcp auto-start + mcp.json:
+    when False the GUI layer is off and the host gets no connection info."""
+    # PowerShell 5.1 parses bare `true`/`false` as command names, not
+    # booleans (about_Parsing): `$mcpOn = true` runs `true` as a command.
+    # Emit `$true`/`$false` so the gate is a real boolean assignment.
+    mcp_gate = "$true" if mcp_enabled else "$false"
     return f"""$ErrorActionPreference = 'Continue'
 $dir = '{SB_LOGS}'
 $tk  = '{SB_TOOLKIT}'
@@ -537,22 +713,29 @@ if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}
 # sandbox user is admin without UAC, so this needs no elevation
 # (verified live: all three profiles go OFF, exit 0).
 netsh advfirewall set allprofiles state off | Out-Null
-# Auto-start the vendored windows-mcp GUI server (the PRIMARY GUI control
-# layer: the host drives the VM's GUI over MCP/HTTP). Detached so a slow
-# first-run pip install never delays the ready signal; failure is
-# non-fatal (the session can start it manually via
-# toolkit\\bin\\windows-mcp-serve.ps1).
-Start-Process -FilePath "$PSHOME\\powershell.exe" `
-  -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$tk\\bin\\windows-mcp-serve.ps1" `
-  -WindowStyle Hidden
-# Connection info for the host (readable from the mapped logs dir).
-$mcpIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-  Where-Object {{ $_.IPAddress -notmatch '^127\\.|^169\\.254\\.' }} |
-  Select-Object -First 1).IPAddress
-$mcpKey = if ($env:WMCP_KEY) {{ $env:WMCP_KEY }} else {{ 'sandbox-demo-key' }}
-$mcpPort = if ($env:WMCP_PORT) {{ $env:WMCP_PORT }} else {{ '8000' }}
-('{{' + '"url": "http://' + $mcpIp + ':' + $mcpPort + '/mcp", "auth": "Bearer ' + $mcpKey + '"}}') |
-  Out-File -FilePath "$dir\\mcp.json" -Encoding utf8
+# windows-mcp auto-start + connection info (#961): gated on the top-level
+# mcp.enabled flag, threaded from the host into this bootstrap at start.
+# When off, no server is launched and no mcp.json is written, so the host
+# loop has no GUI surface to drive.
+$mcpOn = {mcp_gate}
+if ($mcpOn) {{
+  # Auto-start the vendored windows-mcp GUI server (the PRIMARY GUI control
+  # layer: the host drives the VM's GUI over MCP/HTTP). Detached so a slow
+  # first-run pip install never delays the ready signal; failure is
+  # non-fatal (the session can start it manually via
+  # toolkit\\bin\\windows-mcp-serve.ps1).
+  Start-Process -FilePath "$PSHOME\\powershell.exe" `
+    -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$tk\\bin\\windows-mcp-serve.ps1" `
+    -WindowStyle Hidden
+  # Connection info for the host (readable from the mapped logs dir).
+  $mcpIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.IPAddress -notmatch '^127\\.|^169\\.254\\.' }} |
+    Select-Object -First 1).IPAddress
+  $mcpKey = if ($env:WMCP_KEY) {{ $env:WMCP_KEY }} else {{ 'sandbox-demo-key' }}
+  $mcpPort = if ($env:WMCP_PORT) {{ $env:WMCP_PORT }} else {{ '8000' }}
+  ('{{' + '"url": "http://' + $mcpIp + ':' + $mcpPort + '/mcp", "auth": "Bearer ' + $mcpKey + '"}}') |
+    Out-File -FilePath "$dir\\mcp.json" -Encoding utf8
+}}
 # Always-visible activity indicator (issue #119): before anything else the
 # VM shows a HUD. Ship the overlay script base64 (it contains braces that
 # would fight the f-string) and start it detached so a render problem can
@@ -742,7 +925,11 @@ def _write_session_files(sdir: Path, workspace_root: Path) -> tuple[Path, Path, 
     # The bootstrap must live INSIDE the mapped logs dir: the .wsb
     # LogonCommand targets it there, and the session dir itself is not
     # mapped into the VM at all.
-    (logs / BOOTSTRAP_NAME).write_text(_bootstrap_script(), encoding="utf-8")
+    # #961: the windows-mcp auto-start is gated on mcp.enabled, read at
+    # session start (a flag flip mid-session takes effect next boot, which
+    # is correct for a power switch).
+    (logs / BOOTSTRAP_NAME).write_text(
+        _bootstrap_script(mcp_enabled=mcp_enabled()), encoding="utf-8")
     (logs / "runtime.json").write_text(
         json.dumps({"command_timeout_seconds": MAX_RUN_TIMEOUT}),
         encoding="utf-8")
@@ -810,6 +997,16 @@ def start_sync(workspace: str) -> dict:
         # spawning so readiness detection reads THIS boot's log only.
         try:
             (logs / "init.log").unlink()
+        except OSError:
+            pass
+        # #961/#964 review: connection info from an earlier ENABLED boot
+        # must not survive a boot whose mcp.enabled switch is off (the
+        # bootstrap then writes no mcp.json, and the logs dir is shared
+        # across sessions of this workspace) — the sandbox prompt still
+        # points the agent at mcp.json, and the stale file would send it
+        # to a server that no longer exists.
+        try:
+            (logs / "mcp.json").unlink()
         except OSError:
             pass
         proc = _spawn(exe, wsb, logs)
