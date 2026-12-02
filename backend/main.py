@@ -2540,6 +2540,16 @@ async def api_set_config(body: ConfigUpdate):
         # shallow merge so a future sibling key can't be wiped by a
         # host-only save (the top-level merge below replaces `host` whole).
         host_blk = mcp_blk.get("host")
+        if "host" in mcp_blk and not isinstance(host_blk, dict):
+            # A non-object host value (e.g. PUT {"mcp":{"host":true}}) must
+            # not persist: host_mcp._cfg() calls .get("enabled") on the
+            # stored value, so a saved `true` raises AttributeError during
+            # prompt construction on every later turn (#964 review).
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_mcp_host",
+                        "message": "mcp.host must be an object"},
+            )
         if isinstance(host_blk, dict):
             if "enabled" in host_blk and not isinstance(host_blk["enabled"], bool):
                 raise HTTPException(
