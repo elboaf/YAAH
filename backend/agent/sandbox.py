@@ -241,7 +241,14 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
                     shutil.rmtree(d, ignore_errors=True)
                 shutil.rmtree(tk_vendor_dir / "windows_mcp",
                               ignore_errors=True)
-                wm_replaced = True
+                # Record refresh completion only after replacement actually
+                # succeeded: if Windows refused to delete one old file, the
+                # dir still exists and the new tree would be a mixed copy
+                # (the new dist-info lands, the stale file survives). A
+                # partial refresh must stay retryable so the next seed
+                # re-clears and re-copies; copy-once behavior for user tools
+                # is unchanged.
+                wm_replaced = not (tk_vendor_dir / "windows_mcp").exists()
     except OSError:
         pass  # best-effort; copy-once still keeps a working toolkit
 
@@ -631,7 +638,10 @@ def _bootstrap_script(mcp_enabled: bool = True) -> str:
     writing output.txt + res.<n>.json + done.<n> back for the host.
     ``mcp_enabled`` (#961) gates the windows-mcp auto-start + mcp.json:
     when False the GUI layer is off and the host gets no connection info."""
-    mcp_gate = "true" if mcp_enabled else "false"
+    # PowerShell 5.1 parses bare `true`/`false` as command names, not
+    # booleans (about_Parsing): `$mcpOn = true` runs `true` as a command.
+    # Emit `$true`/`$false` so the gate is a real boolean assignment.
+    mcp_gate = "$true" if mcp_enabled else "$false"
     return f"""$ErrorActionPreference = 'Continue'
 $dir = '{SB_LOGS}'
 $tk  = '{SB_TOOLKIT}'

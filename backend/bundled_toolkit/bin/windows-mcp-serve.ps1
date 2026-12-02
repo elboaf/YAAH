@@ -48,7 +48,14 @@ Write-Host "Using python: $py"
 $distInfo = Get-ChildItem -Path (Split-Path $vendor -Parent) -Directory -Filter 'windows_mcp-*.dist-info' -ErrorAction SilentlyContinue |
     Select-Object -First 1
 $ver = if ($distInfo) { $distInfo.Name -replace '^windows_mcp-(\d+\..+)\.dist-info$','$1' } else { 'unknown' }
-$marker = Join-Path $toolkit "vendor\.windows-mcp-deps-ok-$ver"
+# Scope the marker to the SELECTED interpreter too: a marker keyed only on
+# the vendored version stays valid if deps were installed with python313 and
+# WMCP_PYTHON later selects python312 (a different site-packages), so the
+# fast path would skip pip for an interpreter with no MCP deps. Add the
+# python version so each environment reinstates its own deps.
+$pyVersion = (& $py -c "import sys; print('{}.{}'.format(sys.version_info.major, sys.version_info.minor))" 2>$null)
+if (-not $pyVersion) { $pyVersion = 'unknown' }
+$marker = Join-Path $toolkit "vendor\.windows-mcp-deps-ok-$ver-$pyVersion"
 
 if (-not (Test-Path $marker)) {
     Write-Host "[1/3] Installing pinned windows-mcp $ver dependencies (first run for this version)..."

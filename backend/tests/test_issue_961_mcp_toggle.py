@@ -113,10 +113,27 @@ def test_bootstrap_skips_mcp_server_when_disabled(isolated, monkeypatch):
     script = sb._bootstrap_script(mcp_enabled=False)
     # The gate must evaluate to false and the launcher/mcp.json must sit
     # behind it.
-    assert "$mcpOn = false" in script
-    assert script.index("$mcpOn = false") < script.index("windows-mcp-serve.ps1")
+    # PowerShell 5.1 parses bare `true`/`false` as command names, not
+    # booleans: emit `$true`/`$false` so the gate is a real boolean.
+    assert "$mcpOn = $false" in script
+    assert script.index("$mcpOn = $false") < script.index("windows-mcp-serve.ps1")
     assert "yaah-sandbox-ready" in script
     assert "cmd." in script  # command polling still there
+
+
+def test_bootstrap_emits_powershell_booleans_not_command_names(isolated, monkeypatch):
+    """PowerShell 5.1 parses bare `true`/`false` as command names, not
+    booleans (about_Parsing). `$mcpOn = true` runs `true` as a command
+    and the condition is never true, so the server never starts. Emit
+    `$true`/`$false`; bare `true`/`false` must not appear."""
+    enabled = sb._bootstrap_script(mcp_enabled=True)
+    assert "$mcpOn = $true" in enabled
+    assert "$mcpOn = true" not in enabled
+    assert "$mcpOn = false" not in enabled
+    disabled = sb._bootstrap_script(mcp_enabled=False)
+    assert "$mcpOn = $false" in disabled
+    assert "$mcpOn = true" not in disabled
+    assert "$mcpOn = false" not in disabled
 
 
 def test_write_session_files_threads_flag(isolated, monkeypatch):
@@ -131,7 +148,7 @@ def test_write_session_files_threads_flag(isolated, monkeypatch):
 
     wsb, boot, logs = sb._write_session_files(sdir, isolated)
     text = boot.read_text(encoding="utf-8")
-    assert "$mcpOn = false" in text
+    assert "$mcpOn = $false" in text
     assert "windows-mcp-serve.ps1" in text  # behind the gate, not at top level
 
     monkeypatch.setattr(sb.config_mod, "load_config",
@@ -139,7 +156,7 @@ def test_write_session_files_threads_flag(isolated, monkeypatch):
     sb._clean_logs(logs)
     sb._write_session_files(sdir, isolated)
     text = boot.read_text(encoding="utf-8")
-    assert "$mcpOn = true" in text
+    assert "$mcpOn = $true" in text
 
 
 # ---------------------------------------------------------------- settings API
