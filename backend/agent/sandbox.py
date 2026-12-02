@@ -167,8 +167,83 @@ def ensure_toolkit_seed() -> list[str]:
     return written
 
 
+# App-owned launcher scripts that must track the bundled copy: when the app
+# ships a newer launcher-version stamp, the seeder OVERWRITES the toolkit
+# copy (copy-once would freeze an obsolete launcher forever — e.g. one
+# pointing at a python dir the toolkit no longer has). These files carry no
+# user state, so overwriting is safe. `legacy_markers` name content that
+# provably dates a copy to before the stamp feature: an UNSTAMPED file
+# carrying one is replaced; an unstamped file without one is left alone
+# (it may be a current copy that predates the stamp).
+_LAUNCHER_SYNC = [
+    {
+        "rel": "bin/windows-mcp-serve.ps1",
+        "legacy_markers": ("python312\\python.exe",),
+    },
+]
+
+
+def _launcher_version(path: Path) -> int:
+    """The ``launcher-version: N`` stamp in a launcher script (0 when the
+    file predates the stamp or lacks it)."""
+    try:
+        for line in path.read_text(encoding="utf-8-sig").splitlines()[:10]:
+            m = re.search(r"launcher-version:\s*(\d+)", line)
+            if m:
+                return int(m.group(1))
+    except OSError:
+        pass
+    return 0
+
+
+def _dist_version(vendor_dir: Path) -> str:
+    """The vendored windows_mcp version, read from the ``*.dist-info``
+    directory name (0.9.0 from windows_mcp-0.9.0.dist-info). Empty string
+    when no dist-info is present."""
+    for d in vendor_dir.glob("*.dist-info"):
+        m = re.match(r"windows_mcp-([\d.]+)\.dist-info$", d.name)
+        if m:
+            return m.group(1)
+    return ""
+
+
 def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
     """Seeding body of ensure_toolkit_seed(); the manifest mutex is held."""
+    # The vendored windows_mcp is an app-owned library, not a user tool:
+    # when the bundle ships a newer version than the toolkit holds, the
+    # stale tree is removed and re-copied (the copy-once rule below would
+    # otherwise freeze the old version in place forever, and the launcher's
+    # versioned dep-marker would then reinstall deps for a stale source).
+    # windows-mcp is app-owned, not a user tool: when the bundle ships a
+    # newer version than the toolkit holds, the stale tree is cleared so
+    # the copy-once pass below lands the current one (and the state.json
+    # merge below force-updates that one entry). Same version = leave it.
+    wm_replaced = False
+    try:
+        # The launcher stamp doubles as the vendor-tree version marker:
+        # any launcher bump (new version OR a vendor patch at the same
+        # version, e.g. the 0.9.0 comtypes.gen guard) forces a full
+        # re-sync of the vendored windows_mcp, because the launcher and
+        # the vendor tree ship and evolve together. The toolkit stamp is
+        # read BEFORE the launcher sync below, which would already have
+        # bumped it.
+        wm_bundle_ver = _dist_version(src / "vendor")
+        wm_bundle_stamp = _launcher_version(src / _LAUNCHER_SYNC[0]["rel"])
+        tk_vendor_dir = tk / "vendor"
+        if (wm_bundle_ver and tk_vendor_dir.exists()
+                and (tk_vendor_dir / "windows_mcp").exists()):
+            installed_ver = _dist_version(tk_vendor_dir)
+            installed_stamp = _launcher_version(
+                tk / _LAUNCHER_SYNC[0]["rel"])
+            if (installed_ver != wm_bundle_ver
+                    or installed_stamp < wm_bundle_stamp):
+                for d in tk_vendor_dir.glob("windows_mcp-*.dist-info"):
+                    shutil.rmtree(d, ignore_errors=True)
+                shutil.rmtree(tk_vendor_dir / "windows_mcp",
+                              ignore_errors=True)
+                wm_replaced = True
+    except OSError:
+        pass  # best-effort; copy-once still keeps a working toolkit
 
     def _copy(rel: str) -> None:
         s, t = src / rel, tk / rel
@@ -180,6 +255,38 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
             written.append(rel)
         except OSError:
             pass  # best-effort; the VM is still perfectly usable
+
+    # App-owned launcher scripts: force-sync when the bundle's version
+    # stamp is newer than the toolkit's. Copy-once alone would keep an
+    # obsolete launcher (e.g. one hardcoding a python dir the toolkit no
+    # longer carries) across app upgrades. Runs BEFORE the file loop's
+    # early return so a vendor-copy hiccup can't skip a launcher update.
+    for entry in _LAUNCHER_SYNC:
+        rel = entry["rel"]
+        try:
+            s, t = src / rel, tk / rel
+            if not s.is_file():
+                continue
+            if _launcher_version(s) > _launcher_version(t):
+                _sync_launcher = True
+            else:
+                # Stamps equal (both 0 or both N): an unstamped toolkit
+                # copy is replaced ONLY when it provably predates the
+                # stamp feature (carries a legacy marker). A stamped
+                # current copy is never touched.
+                _sync_launcher = (
+                    _launcher_version(t) == 0
+                    and t.is_file()
+                    and any(
+                        m in t.read_text(encoding="utf-8-sig")
+                        for m in entry.get("legacy_markers", ())))
+            if _sync_launcher:
+                t.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(s, t)
+                if rel not in written:
+                    written.append(rel)
+        except OSError:
+            pass  # best-effort, same as the rest of seeding
 
     try:
         for p in sorted(src.rglob("*")):
@@ -196,7 +303,21 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
         current = (json.loads(state.read_text(encoding="utf-8"))
                    if state.exists() else {})
         tools = dict(current.get("tools") or {})
+        # The vendored windows-mcp manifest row is app-owned: after a
+        # version bump it must track the bundle. wm_recovered covers the
+        # case where the tree is already current but the row is stale
+        # (e.g. a previous seed swapped the tree but lost the manifest
+        # write) — the row is regenerated from the tree on disk.
+        wm_tree_now = _dist_version(tk / "vendor") if (tk / "vendor").exists() else ""
+        wm_recovered = wm_replaced or (
+            wm_tree_now == wm_bundle_ver
+            and tools.get("windows-mcp", {}).get("version") != wm_bundle_ver)
         for name, meta in (bundled.get("tools") or {}).items():
+            if (name == "windows-mcp" and wm_recovered
+                    and tools.get(name, {}).get("version")
+                    != meta.get("version")):
+                tools[name] = meta
+                continue
             if name not in tools:
                 tools[name] = meta
         if tools != (current.get("tools") or {}):

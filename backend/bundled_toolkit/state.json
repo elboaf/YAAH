@@ -13,7 +13,7 @@
       "installed_at": "bundled"
     },
     "windows-mcp": {
-      "version": "0.8.5",
+      "version": "0.9.0",
       "kind": "vendored",
       "check": "Test-Path '<toolkit>\\vendor\\windows_mcp\\__init__.py'",
       "installed_at": "bundled",

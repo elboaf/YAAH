@@ -1,4 +1,5 @@
 from windows_mcp.desktop.utils import (
+    as_bool,
     resolve_known_folder_guid_path,
 )
 from windows_mcp.powershell.utils import ps_quote
@@ -9,13 +10,20 @@ from windows_mcp.vdm.core import (
     is_window_on_current_desktop,
 )
 from windows_mcp.desktop.views import DesktopState, Window, Browser, Status, Size, Display
-from windows_mcp.tree.views import BoundingBox, TreeElementNode, TreeState, SemanticNode
-from concurrent.futures import ThreadPoolExecutor
+from windows_mcp.tree.views import (
+    BoundingBox,
+    TreeElementNode,
+    TreeState,
+    SemanticNode,
+    ScrollElementNode,
+)
 from PIL import ImageFont, ImageDraw, Image
-from windows_mcp.tree.service import Tree
+from windows_mcp.tree.service import Tree, _excluded_process_names, _window_process_name
 from windows_mcp.desktop import screenshot as screenshot_capture
+from windows_mcp.desktop.control import get_controller
 from windows_mcp.desktop import flash_overlay
-from windows_mcp.infrastructure import validate_url
+from windows_mcp.infrastructure import safe_get
+from windows_mcp.desktop import control_overlay
 from urllib.parse import urljoin
 from locale import getpreferredencoding
 from typing import Literal
@@ -49,7 +57,61 @@ _KEY_ALIASES = {
     "windows": "Win",
     "command": "Win",
     "option": "Alt",
+    # Natural names for punctuation keys (US layout).
+    "comma": ",",
+    "period": ".",
+    "dot": ".",
+    "minus": "-",
+    "dash": "-",
+    "hyphen": "-",
+    "equal": "=",
+    "equals": "=",
+    # "+" itself needs Shift and would be typed as a Unicode packet, not a key chord;
+    # the "=/+" key is what apps bind for Ctrl+Plus (zoom in).
+    "plus": "=",
+    "semicolon": ";",
+    "slash": "/",
+    "backslash": "\\",
+    "grave": "`",
+    "backtick": "`",
+    "bracketleft": "[",
+    "lbracket": "[",
+    "bracketright": "]",
+    "rbracket": "]",
+    "apostrophe": "'",
+    "quote": "'",
 }
+
+# Characters with a meaning in SendKeys syntax; they must be braced to be literal.
+_SENDKEYS_SYNTAX_CHARS = set("{}()")
+
+# Scrape converts only these to Markdown; any other body is returned as fetched.
+_HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+
+def _shortcut_to_sendkeys(shortcut: str) -> str:
+    """Translate "ctrl+shift+comma" style input into a SendKeys string.
+
+    Natural names such as "comma" or "bracketleft" map to their character, and
+    SendKeys syntax characters are braced so "alt+(" is a key, not a group.
+    Raises ValueError for empty parts (e.g. "ctrl++"; use "plus") so nothing is
+    pressed. Unknown multi-character names are rejected by SendKeys itself before
+    any input is sent.
+    """
+    parts = [part.strip() for part in shortcut.split("+")]
+    if not shortcut.strip() or any(not part for part in parts):
+        raise ValueError(
+            f"Invalid shortcut {shortcut!r}: empty key name. "
+            'Use names such as "plus", "comma", "minus" for punctuation keys.'
+        )
+    sendkeys_str = ""
+    for key in parts:
+        name = _KEY_ALIASES.get(key.lower(), key)
+        if len(name) == 1:
+            sendkeys_str += "{" + name + "}" if name in _SENDKEYS_SYNTAX_CHARS else name
+        else:
+            sendkeys_str += "{" + name + "}"
+    return sendkeys_str
 
 
 def _snapshot_profile_enabled() -> bool:
@@ -92,6 +154,7 @@ class Desktop:
         scale: float = 1.0,
         grid_lines: tuple[int, int] | None = None,
         display_indices: list[int] | None = None,
+        region: list[int] | tuple[int, ...] | None = None,
         max_image_size: Size | None = None,
     ) -> DesktopState:
         use_annotation = use_annotation is True or (
@@ -121,8 +184,13 @@ class Desktop:
         state_build_ms = 0.0
         displays = self.get_displays()
         available_displays = [self._display_to_view(display) for display in displays]
+        region_rect = self.parse_region_selection(region)
         capture_rect = (
-            self.get_display_union_rect(display_indices, displays) if display_indices else None
+            region_rect
+            if region_rect is not None
+            else (
+                self.get_display_union_rect(display_indices, displays) if display_indices else None
+            )
         )
         screenshot_region = self._rect_to_bounding_box(capture_rect) if capture_rect else None
 
@@ -135,18 +203,19 @@ class Desktop:
             active_window = self.get_active_window(windows=windows)  # Active Window
             active_window_handle = active_window.handle if active_window else None
         else:
-            controls_handles = set()
+            controls_handles = []
             windows = []
             windows_handles = set()
             active_window = None
             active_window_handle = None
 
-        cursor_position = self.get_cursor_location()
-
         try:
             active_desktop = get_current_desktop()
             all_desktops = get_all_desktops()
-        except RuntimeError:
+        except Exception:
+            # The virtual desktop calls raise COMError, not RuntimeError, for example after
+            # explorer.exe restarts. Report the default desktop instead of failing the capture.
+            logger.warning("Could not read the virtual desktops", exc_info=True)
             active_desktop = {
                 "id": "00000000-0000-0000-0000-000000000000",
                 "name": "Default Desktop",
@@ -164,7 +233,7 @@ class Desktop:
         logger.debug(f"Windows: {windows}")
 
         if use_ui_tree:
-            other_windows_handles = set(controls_handles - windows_handles)
+            other_windows_handles = set(controls_handles) - windows_handles
             if active_window_handle is not None:
                 other_windows_handles.discard(active_window_handle)
             tree_active_window_handle = active_window_handle
@@ -180,8 +249,13 @@ class Desktop:
                     for window in windows
                     if self._filter_window_to_region(window, screenshot_region) is not None
                 )
+            # controls_handles is in z-order, front first. Keep that order: the tree walks the
+            # windows in the order given and skips the rest once the element limit is reached.
+            z_order = {handle: index for index, handle in enumerate(controls_handles)}
             tree_state = self.tree.get_state(
-                tree_active_window_handle, list(other_windows_handles), use_dom=use_dom
+                tree_active_window_handle,
+                sorted(other_windows_handles, key=lambda h: z_order.get(h, len(z_order))),
+                use_dom=use_dom,
             )
         else:
             root_box = screenshot_region or self.tree.screen_box
@@ -206,8 +280,12 @@ class Desktop:
             windows = self._filter_windows_to_region(windows, screenshot_region)
             if use_ui_tree:
                 tree_state = self._filter_tree_state_to_region(tree_state, screenshot_region)
-            if cursor_position and not self._point_in_region(cursor_position, screenshot_region):
-                cursor_position = None
+
+        # Desktop queries and UI tree traversal can be slow. Sample the cursor
+        # afterwards to keep the metadata and annotation close to capture time.
+        cursor_position = self.get_cursor_location()
+        if screenshot_region and not self._point_in_region(cursor_position, screenshot_region):
+            cursor_position = None
 
         if profile_enabled:
             region_filter_ms = (perf_counter() - stage_started_at) * 1000
@@ -226,6 +304,10 @@ class Desktop:
                 )
             else:
                 screenshot = self.get_screenshot(capture_rect=capture_rect)
+                if grid_lines:
+                    # use_annotation=False leaves out the element boxes, not a requested grid.
+                    screenshot = screenshot.copy()
+                    self._draw_grid_lines(screenshot, grid_lines)
 
             screenshot_original_size = Size(width=screenshot.width, height=screenshot.height)
 
@@ -324,6 +406,7 @@ class Desktop:
         command = "Get-StartApps | ConvertTo-Csv -NoTypeInformation"
         apps_info, status = PowerShellExecutor.execute_command(command)
 
+        apps: dict[str, str] = {}
         if status == 0 and apps_info and apps_info.strip():
             try:
                 reader = csv.DictReader(io.StringIO(apps_info.strip()))
@@ -332,14 +415,39 @@ class Desktop:
                     for row in reader
                     if row.get("Name") and row.get("AppID")
                 }
-                if apps:
-                    return apps
             except Exception as e:
                 logger.warning(f"Error parsing Get-StartApps output: {e}")
 
-        # Fallback: scan Start Menu shortcut folders (works on all Windows versions)
-        logger.info("Get-StartApps unavailable, falling back to Start Menu folder scan")
-        return self._get_apps_from_shortcuts()
+        if not apps:
+            # Fallback: scan Start Menu shortcut folders (works on all Windows versions)
+            logger.info("Get-StartApps unavailable, falling back to Start Menu folder scan")
+            apps = self._get_apps_from_shortcuts()
+
+        # AppsFolder supplies the display name rendered for the current Windows locale.
+        for name, appid in self._get_apps_folder_display_names().items():
+            apps.setdefault(name, appid)
+        return apps
+
+    def _get_apps_folder_display_names(self) -> dict[str, str]:
+        """Return localized Start Menu display names mapped to AppUserModelIDs."""
+        command = (
+            "(New-Object -ComObject Shell.Application)."
+            "NameSpace('shell:::{4234d49b-0245-4df3-b780-3893943456e1}').Items() "
+            "| Select-Object Name,@{n='AppID';e={$_.Path}} | ConvertTo-Csv -NoTypeInformation"
+        )
+        apps_info, status = PowerShellExecutor.execute_command(command)
+
+        if status == 0 and apps_info and apps_info.strip():
+            try:
+                reader = csv.DictReader(io.StringIO(apps_info.strip()))
+                return {
+                    row.get("Name", "").lower(): row.get("AppID", "")
+                    for row in reader
+                    if row.get("Name") and row.get("AppID")
+                }
+            except Exception as e:
+                logger.warning(f"Error parsing AppsFolder display names: {e}")
+        return {}
 
     def _get_apps_from_shortcuts(self) -> dict[str, str]:
         """Scan Start Menu folders for .lnk shortcuts as a fallback for Get-StartApps."""
@@ -384,19 +492,20 @@ class Desktop:
         """Find a window by fuzzy name match. Returns (window, error_msg).
         If the returned window is None, error_msg describes the failure reason.
 
-        If refresh_state is True, always refresh desktop_state before searching;
-        otherwise refresh only when desktop_state is absent or empty.
+        If refresh_state is True, always list the windows again before searching;
+        otherwise do so only when desktop_state is absent or empty.
         """
         if refresh_state or self.desktop_state is None or not self.desktop_state.windows:
-            self.get_state()
-        if self.desktop_state is None:
-            return None, "Failed to get desktop state. Please try again."
-
-        window_list = [
-            w
-            for w in [self.desktop_state.active_window] + (self.desktop_state.windows or [])
-            if w is not None
-        ]
+            # Matching a title needs only the top-level windows. get_state() would also walk
+            # the UI tree of every window, and one app that does not answer a UIA request
+            # can hold that walk for minutes (#577).
+            window_list, _ = self.get_windows()
+        else:
+            window_list = [
+                w
+                for w in [self.desktop_state.active_window] + (self.desktop_state.windows or [])
+                if w is not None
+            ]
         if not window_list:
             return None, "No windows found on the desktop."
 
@@ -415,8 +524,10 @@ class Desktop:
             if target_window is None:
                 return error, 1
         else:
-            # If no name provided, try to resize the active window
-            target_window = self.desktop_state.active_window if self.desktop_state else None
+            # No name: resize the window in front now. The last capture's active window
+            # is out of date after a switch or launch, and before any capture or after a
+            # Screenshot (which does not list windows) there is none.
+            target_window = self.get_active_window()
 
             if target_window is None:
                 return "No active window found", 1
@@ -480,7 +591,7 @@ class Desktop:
             case "switch":
                 response, status = self.switch_app(name)
                 if status != 0:
-                    return response
+                    raise ValueError(response)
                 else:
                     return response
 
@@ -524,7 +635,9 @@ class Desktop:
 
     def switch_app(self, name: str):
         try:
-            window, error = self._find_window_by_name(name)
+            # Match against the windows open now, as resize does. The last capture's list misses
+            # windows opened or reopened since, and everything outside a display/region capture.
+            window, error = self._find_window_by_name(name, refresh_state=True)
             if window is None:
                 return error, 1
 
@@ -532,6 +645,15 @@ class Desktop:
 
             was_minimized = uia.IsIconic(target_handle)
             self.bring_window_to_top(target_handle)
+            # Windows can deny activation without raising; verify the foreground HWND.
+            deadline = perf_counter() + 1.0
+            while win32gui.GetForegroundWindow() != target_handle:
+                if perf_counter() >= deadline:
+                    return (
+                        f"Failed to bring {window.name} to the foreground within 1 second.",
+                        1,
+                    )
+                sleep(0.05)
             if was_minimized:
                 content = f"Restored {window.name.title()} from minimized and switched to it."
             else:
@@ -619,6 +741,8 @@ class Desktop:
 
     def get_coordinates_from_label(self, label: int) -> tuple[int, int]:
         tree_state = self.desktop_state.tree_state
+        if label < 0:
+            raise IndexError(f"Label {label} out of range")
         if label < len(tree_state.interactive_nodes):
             element_node = tree_state.interactive_nodes[label]
         else:
@@ -638,6 +762,8 @@ class Desktop:
 
         results = []
         for label in labels:
+            if label < 0:
+                raise IndexError(f"Label {label} out of range")
             if label < interactive_len:
                 element_node = interactive_nodes[label]
             else:
@@ -649,28 +775,81 @@ class Desktop:
             results.append((element_node.center.x, element_node.center.y))
         return results
 
-    def click(self, loc: tuple[int, int] | list[int], button: str = "left", clicks: int = 1):
+    @staticmethod
+    def _validate_screen_point(x: int, y: int) -> None:
+        """Reject a point no window can receive input at.
+
+        SetCursorPos and absolute mouse events both clamp an out-of-range
+        point to the nearest reachable pixel, so input aimed past the edge of
+        the desktop lands somewhere else entirely while the tool still reports
+        success. Bounds come from the virtual desktop rather than the primary
+        monitor, so a secondary monitor left of or above the primary one keeps
+        its legitimate negative coordinates.
+
+        Raises:
+            ValueError: If (x, y) falls outside the virtual desktop.
+        """
+        left, top, width, height = uia.GetVirtualScreenRect()
+        right = left + width - 1
+        bottom = top + height - 1
+        if not (left <= x <= right and top <= y <= bottom):
+            raise ValueError(
+                f"Coordinates ({x},{y}) are outside the desktop bounds "
+                f"x={left}..{right}, y={top}..{bottom}"
+            )
+
+    @staticmethod
+    def _modal_dialog_warning(x: int, y: int) -> str:
+        """Name the modal dialog that would swallow a click at (x, y), if any (#557)."""
+        try:
+            root = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), win32con.GA_ROOT)
+            if not root or win32gui.IsWindowEnabled(root):
+                return ""
+            popup = win32gui.GetWindow(root, win32con.GW_ENABLEDPOPUP)
+            title = win32gui.GetWindowText(popup) if popup != root else ""
+            dialog = f"the modal dialog '{title}'" if title else "an open modal dialog"
+            return f"Warning: the window there is disabled by {dialog}, so the click went nowhere."
+        except Exception:
+            return ""
+
+    def click(self, loc: tuple[int, int] | list[int], button: str = "left", clicks: int = 1) -> str:
+        owner = get_controller()
+        owner.checkpoint_current()
         if isinstance(loc, list):
             x, y = loc[0], loc[1]
         else:
             x, y = loc
+        self._validate_screen_point(x, y)
         if clicks == 0:
+            owner.checkpoint_current()
             uia.SetCursorPos(x, y)
-            return
+            return ""
+        # Ask before clicking: a click that opens its own dialog must not look blocked.
+        blocked = self._modal_dialog_warning(x, y)
+        control_overlay.ripple(x, y)
         match button:
             case "left":
                 if clicks >= 2:
                     dbl_wait = uia.GetDoubleClickTime() / 2000.0
                     for i in range(clicks):
+                        owner.checkpoint_current()
                         uia.Click(x, y, waitTime=dbl_wait if i < clicks - 1 else 0.5)
+                        owner.record_step_current()
                 else:
+                    owner.checkpoint_current()
                     uia.Click(x, y)
+                    owner.record_step_current()
             case "right":
                 for _ in range(clicks):
+                    owner.checkpoint_current()
                     uia.RightClick(x, y)
+                    owner.record_step_current()
             case "middle":
                 for _ in range(clicks):
+                    owner.checkpoint_current()
                     uia.MiddleClick(x, y)
+                    owner.record_step_current()
+        return blocked
 
     # Strings longer than this typed via clipboard paste instead of
     # per-key SendKeys. SendKeys at high cadence loses keystrokes on
@@ -689,51 +868,290 @@ class Desktop:
         caret_position: Literal["start", "idle", "end"] = "idle",
         clear: bool | str = False,
         press_enter: bool | str = False,
-    ):
+    ) -> str:
+        """Click a field, optionally empty it, type the text and report what landed.
+
+        Returns a short note for the tool's answer: how the field was cleared and
+        what it reads back, when the focused element exposes its text.
+        """
+        clear = as_bool(clear, "clear")
+        press_enter = as_bool(press_enter, "press_enter")
+        owner = get_controller()
+        owner.checkpoint_current()
         x, y = loc
+        self._validate_screen_point(x, y)
         uia.Click(x, y)
-        if caret_position == "start":
-            uia.SendKeys("{Home}", waitTime=0.05)
-        elif caret_position == "end":
-            uia.SendKeys("{End}", waitTime=0.05)
-        if clear is True or (isinstance(clear, str) and clear.lower() == "true"):
+        owner.record_step_current()
+        if caret_position in ("start", "end"):
+            key = "{Home}" if caret_position == "start" else "{End}"
+            # In a multi-line field Home and End stop at the ends of the clicked
+            # line; Ctrl+Home and Ctrl+End reach the start and end of the text.
+            # Ctrl+End means something else in a grid or list, so only use it
+            # once the focused element is the multi-line one that was clicked.
+            field = self._focused_element_at(x, y)
+            if field is not None and self._is_multiline(field):
+                key = "{Ctrl}" + key
+            owner.checkpoint_current()
+            uia.SendKeys(key, waitTime=0.05)
+            owner.record_step_current()
+        notes: list[str] = []
+        target = None
+        if clear:
             sleep(0.5)
-            uia.SendKeys("{Ctrl}a", waitTime=0.05)
-            uia.SendKeys("{Back}", waitTime=0.05)
+            target = self._focused_control()
+            notes.append(self._clear_field(target))
         # Per-key SendKeys for short text (so escape sequences keep working);
         # clipboard paste for long text (so the scan-code queue can't race).
         has_control_chars = any(c in text for c in ("\n", "\t", "{", "}"))
         if len(text) >= self._LONG_TEXT_PASTE_THRESHOLD and not has_control_chars:
             self._paste_text(text)
         else:
-            escaped_text = _escape_text_for_sendkeys(text)
             # Bump interval from 0.02 → 0.04. Keeps short-text speed acceptable
-            # while reducing key-loss on slower systems.
-            uia.SendKeys(escaped_text, interval=0.04, waitTime=0.05)
-        if press_enter is True or (isinstance(press_enter, str) and press_enter.lower() == "true"):
+            # while reducing key-loss; each character is a cancellation point.
+            for ch in text:
+                owner.checkpoint_current()
+                uia.SendKeys(_escape_text_for_sendkeys(ch), interval=0.04, waitTime=0.05)
+                owner.record_step_current()
+        if clear or text:
+            notes.append(self._read_back(target, text, clear, has_control_chars))
+        if press_enter:
+            owner.checkpoint_current()
             uia.SendKeys("{Enter}", waitTime=0.05)
+            owner.record_step_current()
+        return " ".join(note for note in notes if note)
+
+    # Win32 Edit styles (WinUser.h) used to tell multi-line and password fields apart.
+    _ES_MULTILINE = 0x0004
+    _ES_PASSWORD = 0x0020
+    _READ_BACK_LIMIT = 200
+
+    @staticmethod
+    def _focused_control():
+        """The element with keyboard focus, or None when UIA cannot say."""
+        try:
+            return uia.GetFocusedControl()
+        except Exception:
+            return None
+
+    # How long a click may take to move keyboard focus before Type stops
+    # waiting to learn which element it reached.
+    _FOCUS_SETTLE_SECONDS = 0.5
+
+    def _focused_element_at(self, x: int, y: int) -> "uia.Control | None":
+        """The focused element once it is the element at (x, y), else None.
+
+        UIA can still report the element focused before the click. That may be
+        a document that contains the point (a whole web page) while the click
+        went to a grid inside it.
+        """
+        try:
+            clicked = uia.ControlFromPoint(x, y)
+        except Exception:
+            return None
+        if clicked is None:
+            return None
+        deadline = perf_counter() + self._FOCUS_SETTLE_SECONDS
+        while True:
+            focused = self._focused_control()
+            try:
+                if focused is not None and uia.ControlsAreSame(focused, clicked):
+                    return focused
+            except Exception:
+                return None
+            if perf_counter() >= deadline:
+                return None
+            sleep(0.05)
+
+    @staticmethod
+    def _describe(control) -> str:
+        try:
+            kind = control.ControlTypeName
+            name = control.Name
+        except Exception:
+            return "an unknown element"
+        return f"{kind} '{name[:40]}'" if name else kind
+
+    def _edit_style(self, control) -> int | None:
+        """Window style of a native Win32 Edit (any class name containing 'Edit'), else None."""
+        try:
+            handle = control.NativeWindowHandle
+            class_name = control.ClassName
+        except Exception:
+            return None
+        if not handle or "edit" not in (class_name or "").lower():
+            return None
+        try:
+            return uia.GetWindowLong(handle, win32con.GWL_STYLE)
+        except Exception:
+            return None
+
+    def _is_password(self, control) -> bool:
+        try:
+            if control.IsPassword:
+                return True
+        except Exception:
+            pass
+        style = self._edit_style(control)
+        return bool(style is not None and style & self._ES_PASSWORD)
+
+    def _is_multiline(self, control) -> bool:
+        try:
+            if control.ControlType == uia.ControlType.DocumentControl:
+                return True
+        except Exception:
+            pass
+        style = self._edit_style(control)
+        return bool(style is not None and style & self._ES_MULTILINE)
+
+    def _is_text_field(self, control) -> bool:
+        """Whether the element takes text: an edit, a document, or anything with a writable value."""
+        try:
+            if control.ControlType in (
+                uia.ControlType.EditControl,
+                uia.ControlType.DocumentControl,
+            ):
+                return True
+        except Exception:
+            pass
+        if self._edit_style(control) is not None:
+            return True
+        try:
+            pattern = control.GetPattern(uia.PatternId.ValuePattern)
+            return pattern is not None and not pattern.IsReadOnly
+        except Exception:
+            return False
+
+    def _read_value(self, control) -> str | None:
+        """The field's text through UIA ValuePattern, else WM_GETTEXT for a native Edit."""
+        if control is None or self._is_password(control):
+            return None
+        try:
+            pattern = control.GetPattern(uia.PatternId.ValuePattern)
+            if pattern is not None:
+                return pattern.Value
+        except Exception:
+            pass
+        if self._edit_style(control) is not None:
+            try:
+                return uia.GetEditText(control.NativeWindowHandle)
+            except Exception:
+                return None
+        return None
+
+    def _clear_field(self, control) -> str:
+        """Empty the focused field without Ctrl+A.
+
+        Ctrl+A is an application shortcut in many programs (in list views it often
+        means "mark every record"), so it is never sent. The caret goes to the start,
+        Shift+End (Ctrl+Shift+End for multi-line fields) selects to the end, and
+        Backspace deletes the selection. If the field still holds text afterwards and
+        exposes a writable UIA ValuePattern, the value is set to "" directly.
+        """
+        owner = get_controller()
+        if control is not None and not self._is_text_field(control):
+            # Home, Shift+End and Backspace would move or extend a selection in a grid
+            # or list and might delete from whatever the app routes them to.
+            return (
+                f"Warning: did not clear: the focused element is {self._describe(control)},"
+                " not a text field. The text was typed there; check where it landed."
+            )
+        if control is not None and self._is_multiline(control):
+            keys = ("{Ctrl}{Home}", "{Ctrl}{Shift}{End}", "{Back}")
+            how = "Ctrl+Home, Ctrl+Shift+End, Backspace"
+        else:
+            keys = ("{Home}", "{Shift}{End}", "{Back}")
+            how = "Home, Shift+End, Backspace"
+        for key in keys:
+            owner.checkpoint_current()
+            uia.SendKeys(key, waitTime=0.05)
+            owner.record_step_current()
+        if control is None:
+            return f"Cleared with {how} (focused element unknown)."
+        remaining = self._read_value(control)
+        if remaining:
+            try:
+                pattern = control.GetPattern(uia.PatternId.ValuePattern)
+                if pattern is not None and not pattern.IsReadOnly:
+                    owner.checkpoint_current()
+                    pattern.SetValue("", waitTime=0.05)
+                    owner.record_step_current()
+                    remaining = self._read_value(control)
+                    how += ", then UIA ValuePattern"
+            except Exception:
+                pass
+        if remaining:
+            return f"Warning: {self._describe(control)} still held text after clearing ({how})."
+        return f"Cleared {self._describe(control)} with {how}."
+
+    def _read_back(self, control, text: str, clear: bool, has_control_chars: bool) -> str:
+        """Say what the field holds after typing, and whether focus moved away.
+
+        control is the element focused before typing (known only after a clear, which
+        waits for focus to settle); without it the element focused now is read.
+        """
+        now = self._focused_control()
+        if control is None:
+            control = now
+            if control is None:
+                return ""
+        elif now is not None:
+            try:
+                moved = not uia.ControlsAreSame(control, now)
+            except Exception:
+                moved = False
+            if moved:
+                return (
+                    f"Warning: focus moved to {self._describe(now)} while typing;"
+                    " some keystrokes may have gone there."
+                )
+        if self._is_password(control) or (not clear and self._is_multiline(control)):
+            return ""
+        value = self._read_value(control)
+        if value is None:
+            if clear or self._is_text_field(control):
+                return ""
+            return (
+                f"Could not read the text back: the focused element is {self._describe(control)}."
+            )
+        limit = self._READ_BACK_LIMIT
+        shown = value if len(value) <= limit else value[:limit] + "…"
+        if has_control_chars:
+            return f"Field reads back '{shown}'."
+        if (clear and value != text) or (not clear and text not in value):
+            return f"Warning: the field reads back '{shown}', not the typed text."
+        return f"Field reads back '{shown}'."
 
     def _paste_text(self, text: str):
         """Stash text on the clipboard, Ctrl+V, restore prior clipboard.
         Plain-text only — control chars (newlines, tabs, braces) need to
         route through SendKeys instead so escape sequences are honored.
+
+        The prior clipboard is restored in every format held in memory, not
+        just as text: an image or files copied in Explorer read as "" through
+        GetClipboardText, so the user's clipboard was left holding empty text.
         """
         prior = None
+        owner = get_controller()
+        owner.checkpoint_current()
         try:
-            prior = uia.GetClipboardText()
+            prior = uia.GetClipboardSnapshot()
         except Exception:
             pass
         uia.SetClipboardText(text)
         # Tiny pause so the OS clipboard write settles before Ctrl+V reads.
         sleep(0.05)
-        uia.SendKeys("{Ctrl}v", waitTime=0.05)
-        # Restore prior clipboard so we don't surprise other tools.
-        if prior is not None:
-            sleep(0.05)
-            try:
-                uia.SetClipboardText(prior)
-            except Exception:
-                pass
+        try:
+            owner.checkpoint_current()
+            uia.SendKeys("{Ctrl}v", waitTime=0.05)
+            owner.record_step_current()
+        finally:
+            # Do not overwrite a clipboard value changed by the user.
+            if prior is not None:
+                try:
+                    if uia.GetClipboardText() == text:
+                        uia.SetClipboardSnapshot(prior)
+                except Exception:
+                    pass
 
     def scroll(
         self,
@@ -741,35 +1159,65 @@ class Desktop:
         type: Literal["horizontal", "vertical"] = "vertical",
         direction: Literal["up", "down", "left", "right"] = "down",
         wheel_times: int = 1,
-    ) -> str | None:
+    ) -> None:
+        owner = get_controller()
+        owner.checkpoint_current()
+        # Check the request before the pointer moves. A direction that does not
+        # fit the type was answered with a successful reply after hovering loc,
+        # and a count below 1 hovered loc without scrolling.
+        directions = {"vertical": ("up", "down"), "horizontal": ("left", "right")}
+        if type not in directions:
+            raise ValueError('Invalid type. Use "horizontal" or "vertical".')
+        if direction not in directions[type]:
+            first, second = directions[type]
+            raise ValueError(f'Invalid direction. Use "{first}" or "{second}".')
+        if wheel_times < 1:
+            raise ValueError("wheel_times must be 1 or more")
         if loc:
             self.move(loc)
         match type:
             case "vertical":
                 match direction:
                     case "up":
-                        uia.WheelUp(wheel_times)
+                        for _ in range(wheel_times):
+                            owner.checkpoint_current()
+                            uia.WheelUp(1)
+                            owner.record_step_current()
                     case "down":
-                        uia.WheelDown(wheel_times)
-                    case _:
-                        return 'Invalid direction. Use "up" or "down".'
+                        for _ in range(wheel_times):
+                            owner.checkpoint_current()
+                            uia.WheelDown(1)
+                            owner.record_step_current()
             case "horizontal":
                 match direction:
                     case "left":
-                        uia.PressKey(uia.Keys.VK_SHIFT, waitTime=0.05)
-                        uia.WheelUp(wheel_times)
-                        sleep(0.05)
-                        uia.ReleaseKey(uia.Keys.VK_SHIFT, waitTime=0.05)
+                        try:
+                            owner.input_ledger.press(
+                                "key:shift",
+                                lambda: uia.PressKey(uia.Keys.VK_SHIFT, waitTime=0.05),
+                                lambda: uia.ReleaseKey(uia.Keys.VK_SHIFT, waitTime=0.05),
+                                lambda: owner.physical_key_down(uia.Keys.VK_SHIFT),
+                            )
+                            for _ in range(wheel_times):
+                                owner.checkpoint_current()
+                                uia.WheelUp(1)
+                                owner.record_step_current()
+                        finally:
+                            owner.input_ledger.release("key:shift")
                     case "right":
-                        uia.PressKey(uia.Keys.VK_SHIFT, waitTime=0.05)
-                        uia.WheelDown(wheel_times)
-                        sleep(0.05)
-                        uia.ReleaseKey(uia.Keys.VK_SHIFT, waitTime=0.05)
-                    case _:
-                        return 'Invalid direction. Use "left" or "right".'
-            case _:
-                return 'Invalid type. Use "horizontal" or "vertical".'
-        return None
+                        try:
+                            owner.input_ledger.press(
+                                "key:shift",
+                                lambda: uia.PressKey(uia.Keys.VK_SHIFT, waitTime=0.05),
+                                lambda: uia.ReleaseKey(uia.Keys.VK_SHIFT, waitTime=0.05),
+                                lambda: owner.physical_key_down(uia.Keys.VK_SHIFT),
+                            )
+                            for _ in range(wheel_times):
+                                owner.checkpoint_current()
+                                uia.WheelDown(1)
+                                owner.record_step_current()
+                        finally:
+                            owner.input_ledger.release("key:shift")
 
     def _normalize_drag_duration(self, duration: float | int | str | None) -> float | None:
         if duration is None:
@@ -801,68 +1249,123 @@ class Desktop:
         from_loc: tuple[int, int] | list[int] | None = None,
         duration: float | int | str | None = None,
     ) -> dict[str, object]:
+        owner = get_controller()
         x, y = self._normalize_drag_point(loc, "loc")
         normalized_from_loc = (
             None if from_loc is None else self._normalize_drag_point(from_loc, "from_loc")
         )
         effective_duration = self._normalize_drag_duration(duration)
+        # Check both ends before the wait and the button press: SetCursorPos would
+        # clamp a point off the desktop to its edge.
+        if normalized_from_loc is not None:
+            self._validate_screen_point(*normalized_from_loc)
+        self._validate_screen_point(x, y)
+        owner.checkpoint_current()
         sleep(0.5)
+        owner.checkpoint_current()
         if normalized_from_loc is None:
             cx, cy = uia.GetCursorPos()
         else:
             cx, cy = normalized_from_loc
-        uia.DragDrop(cx, cy, x, y, moveSpeed=1, duration=effective_duration)
-        return {
-            "start": [cx, cy],
-            "end": [x, y],
-            "duration": effective_duration,
-        }
+        try:
+            owner.input_ledger.press(
+                "mouse:left",
+                lambda: uia.PressMouse(cx, cy, waitTime=0.05),
+                lambda: uia.ReleaseMouse(waitTime=0.05),
+                lambda: owner.physical_mouse_down("left"),
+            )
+            owner.record_step_current()
+            # Keep both the legacy drag and duration-based drag interruptible.
+            steps = (
+                max(1, min(80, max(abs(x - cx), abs(y - cy)) // 20))
+                if effective_duration is None
+                else max(1, min(200, math.ceil(effective_duration / 0.01)))
+            )
+            interval = 0.01 if effective_duration is None else effective_duration / steps
+            for step in range(1, steps + 1):
+                owner.checkpoint_current()
+                uia.SetCursorPos(
+                    cx + round((x - cx) * step / steps), cy + round((y - cy) * step / steps)
+                )
+                owner.record_step_current()
+                if interval:
+                    sleep(interval)
+        finally:
+            owner.input_ledger.release("mouse:left")
+        return {"start": [cx, cy], "end": [x, y], "duration": effective_duration}
 
     def move(self, loc: tuple[int, int]):
+        owner = get_controller()
         x, y = loc
-        uia.MoveTo(x, y, moveSpeed=10)
+        self._validate_screen_point(x, y)
+        owner.checkpoint_current()
+        cx, cy = uia.GetCursorPos()
+        steps = max(1, min(80, max(abs(x - cx), abs(y - cy)) // 20))
+        for step in range(1, steps + 1):
+            owner.checkpoint_current()
+            uia.SetCursorPos(cx + (x - cx) * step // steps, cy + (y - cy) * step // steps)
+            owner.record_step_current()
+            sleep(0.003)
 
     def shortcut(self, shortcut: str):
-        keys = shortcut.split("+")
-        sendkeys_str = ""
-        for key in keys:
-            key = key.strip()
-            if len(key) == 1:
-                sendkeys_str += key
-            else:
-                name = _KEY_ALIASES.get(key.lower(), key)
-                sendkeys_str += "{" + name + "}"
+        sendkeys_str = _shortcut_to_sendkeys(shortcut)
+        owner = get_controller()
+        owner.checkpoint_current()
         uia.SendKeys(sendkeys_str, interval=0.01)
+        owner.record_step_current()
 
     def multi_select(self, press_ctrl: bool | str = False, locs: list[tuple[int, int]] = []):
+        owner = get_controller()
+        owner.checkpoint_current()
         press_ctrl = press_ctrl is True or (
             isinstance(press_ctrl, str) and press_ctrl.lower() == "true"
         )
-        if press_ctrl:
-            uia.PressKey(uia.Keys.VK_CONTROL, waitTime=0.05)
-        for loc in locs:
-            x, y = loc
-            uia.Click(x, y, waitTime=0.2)
-            sleep(0.5)
-        uia.ReleaseKey(uia.Keys.VK_CONTROL, waitTime=0.05)
+        # Validate every point before Ctrl goes down, so bad input fails without
+        # touching the keyboard (and without clicking half of the list).
+        points = [self._normalize_drag_point(loc, f"locs[{i}]") for i, loc in enumerate(locs)]
+        for x, y in points:
+            self._validate_screen_point(x, y)
+        try:
+            if press_ctrl:
+                owner.input_ledger.press(
+                    "key:ctrl",
+                    lambda: uia.PressKey(uia.Keys.VK_CONTROL, waitTime=0.05),
+                    lambda: uia.ReleaseKey(uia.Keys.VK_CONTROL, waitTime=0.05),
+                    lambda: owner.physical_key_down(uia.Keys.VK_CONTROL),
+                )
+            for x, y in points:
+                owner.checkpoint_current()
+                uia.Click(x, y, waitTime=0.2)
+                owner.record_step_current()
+                sleep(0.5)
+        finally:
+            if press_ctrl:
+                owner.input_ledger.release("key:ctrl")
 
-    def multi_edit(self, locs: list[tuple[int, int, str]]):
+    def multi_edit(self, locs: list[tuple[int, int, str]]) -> list[str]:
+        # Check every field first. Type checks its own point too, but only after
+        # the fields before it have been cleared and retyped, and it fails on a
+        # text that is not a string only after clicking and clearing its field.
+        for x, y, text in locs:
+            if not isinstance(text, str):
+                raise ValueError(f"Text for the field at ({x},{y}) must be a string, not {text!r}")
+            self._validate_screen_point(x, y)
+        notes = []
         for loc in locs:
+            get_controller().checkpoint_current()
             x, y, text = loc
-            self.type((x, y), text=text, clear=True)
+            note = self.type((x, y), text=text, clear=True)
+            notes.append(note.replace("Warning:", f"Warning at ({x},{y}):"))
+        return notes
 
     def scrape(self, url: str) -> str:
         current_url = url
         try:
             for _ in range(5):
-                validate_url(current_url)
-                response = requests.get(current_url, timeout=10, allow_redirects=False)
+                response = safe_get(current_url, timeout=10)
                 if not response.is_redirect:
                     break
-                location = response.headers.get("Location")
-                if not location:
-                    raise ValueError(f"Redirect from {current_url} has no Location header")
-                current_url = urljoin(current_url, location)
+                current_url = urljoin(current_url, response.headers["Location"])
             else:
                 raise ValueError("Too many redirects while fetching URL")
             response.raise_for_status()
@@ -872,17 +1375,47 @@ class Desktop:
             raise ConnectionError(f"Failed to connect to {current_url}: {e}") from e
         except requests.exceptions.Timeout as e:
             raise TimeoutError(f"Request timed out for {current_url}: {e}") from e
-        html = response.text
-        content = markdownify(html=html)
-        return content
+        has_charset = "charset" in response.headers.get("content-type", "").lower()
+        if not has_charset and response.encoding == "ISO-8859-1":
+            # requests assumes ISO-8859-1 for ``text/*`` without a charset
+            # (RFC 2616) and ignores the in-document ``<meta charset>``, so
+            # non-ASCII pages come back as mojibake. Sniff the body instead.
+            response.encoding = response.apparent_encoding or "utf-8"
+        # markdownify reads any other body as one HTML text node: it collapses
+        # line breaks and indentation and escapes "_" and "*", which mangles
+        # JSON, source files and plain text. A missing type keeps the old path.
+        media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if media_type and media_type not in _HTML_MEDIA_TYPES:
+            return response.text
+        return markdownify(html=response.text)
 
     def is_overlay_window(self, element: uia.Control) -> bool:
-        no_children = len(element.GetChildren()) == 0
-        is_name = "Overlay" in element.Name.strip()
-        return no_children or is_name
+        """Return True if the window is a decorative overlay rather than a real app window.
 
-    def get_controls_handles(self, optimized: bool = False):
-        handles = set()
+        "No children" alone is deliberately not enough. When UIA child
+        enumeration degrades — as it does on Windows ARM64 under x86-emulated
+        Python — every window looks childless, and treating that as an overlay
+        filters out the entire desktop and leaves the caller blind. A real app
+        window always has a title, so require both signals.
+        """
+        name = element.Name.strip()
+        if "Overlay" in name:
+            return True
+        return not name and len(element.GetChildren()) == 0
+
+    def get_controls_handles(self, optimized: bool = False) -> list[int]:
+        handles = []
+        own_pid = os.getpid()
+
+        def owned_by_this_server(hwnd) -> bool:
+            # The control overlay (7 WindowsMCPControl_* windows) and the click flashes live in this
+            # process. They are never a target, and the tree walk spends about a second on each one,
+            # which made every Snapshot and every after-state take ~15 s. A handle whose owner cannot
+            # be read is kept, as before.
+            try:
+                return win32process.GetWindowThreadProcessId(hwnd)[1] == own_pid
+            except Exception:
+                return False
 
         # For even more faster results (still under development)
         def callback(hwnd, _):
@@ -892,8 +1425,9 @@ class Desktop:
                     win32gui.IsWindow(hwnd)
                     and win32gui.IsWindowVisible(hwnd)
                     and is_window_on_current_desktop(hwnd)
+                    and not owned_by_this_server(hwnd)
                 ):
-                    handles.add(hwnd)
+                    handles.append(hwnd)
             except Exception:
                 # Skip invalid handles without logging (common during window enumeration)
                 pass
@@ -901,12 +1435,15 @@ class Desktop:
         win32gui.EnumWindows(callback, None)
 
         if desktop_hwnd := win32gui.FindWindow("Progman", None):
-            handles.add(desktop_hwnd)
+            handles.append(desktop_hwnd)
         if taskbar_hwnd := win32gui.FindWindow("Shell_TrayWnd", None):
-            handles.add(taskbar_hwnd)
+            handles.append(taskbar_hwnd)
         if secondary_taskbar_hwnd := win32gui.FindWindow("Shell_SecondaryTrayWnd", None):
-            handles.add(secondary_taskbar_hwnd)
-        return handles
+            handles.append(secondary_taskbar_hwnd)
+        # EnumWindows reports the windows in z-order (front first), and get_windows() takes the
+        # position as each window's depth. The shell windows are usually reported by EnumWindows
+        # too, so keep each handle at its first position only.
+        return list(dict.fromkeys(handles))
 
     # Tuned retry envelope for transient UIA empty results. The OS
     # briefly returns NULL from GetForegroundWindow during focus
@@ -964,6 +1501,10 @@ class Desktop:
                 )
             except Exception as ex:
                 last_error = ex
+                if uia.is_timeout_exception(ex):
+                    # The foreground window is not answering UI Automation; a retry
+                    # would only wait out the same timeout again.
+                    break
                 # Same retry policy for transient exceptions —
                 # ControlFromHandle(NULL) raises during focus transitions
                 # and the next attempt usually succeeds.
@@ -971,7 +1512,7 @@ class Desktop:
                 continue
         if last_error is not None:
             logger.error(
-                f"Error in get_active_window after {self._UIA_RETRIES} retries: {last_error}"
+                f"Error in get_active_window after {attempt + 1} attempt(s): {last_error}"
             )
         return None
 
@@ -981,6 +1522,11 @@ class Desktop:
         # don't pass that into ControlFromHandle, which would raise.
         if not handle:
             return None
+        excluded_processes = _excluded_process_names()
+        if excluded_processes:
+            process_name = _window_process_name(handle)
+            if process_name and process_name.casefold() in excluded_processes:
+                return None
         return self.get_window_from_element_handle(handle)
 
     def get_window_from_element_handle(self, element_handle: int) -> uia.Control:
@@ -994,13 +1540,19 @@ class Desktop:
             current = parent
 
     def get_windows(
-        self, controls_handles: set[int] | None = None
+        self, controls_handles: list[int] | None = None
     ) -> tuple[list[Window], set[int]]:
         try:
             windows = []
             window_handles = set()
-            controls_handles = controls_handles or self.get_controls_handles()
+            if controls_handles is None:
+                controls_handles = self.get_controls_handles()
+            excluded_processes = _excluded_process_names()
             for depth, hwnd in enumerate(controls_handles):
+                if excluded_processes:
+                    process_name = _window_process_name(hwnd)
+                    if process_name and process_name.casefold() in excluded_processes:
+                        continue
                 try:
                     child = uia.ControlFromHandle(hwnd)
                 except Exception:
@@ -1015,34 +1567,33 @@ class Desktop:
                     if window_pattern is None:
                         continue
 
-                    if window_pattern.CanMinimize and window_pattern.CanMaximize:
-                        status = self.get_window_status(child)
+                    status = self.get_window_status(child)
 
-                        bounding_rect = child.BoundingRectangle
-                        if bounding_rect.isempty() and status != Status.MINIMIZED:
-                            continue
+                    bounding_rect = child.BoundingRectangle
+                    if bounding_rect.isempty() and status != Status.MINIMIZED:
+                        continue
 
-                        windows.append(
-                            Window(
-                                **{
-                                    "name": child.Name,
-                                    "depth": depth,
-                                    "status": status,
-                                    "bounding_box": BoundingBox(
-                                        left=bounding_rect.left,
-                                        top=bounding_rect.top,
-                                        right=bounding_rect.right,
-                                        bottom=bounding_rect.bottom,
-                                        width=bounding_rect.width(),
-                                        height=bounding_rect.height(),
-                                    ),
-                                    "handle": child.NativeWindowHandle,
-                                    "process_id": child.ProcessId,
-                                    "is_browser": self.is_window_browser(child),
-                                }
-                            )
+                    windows.append(
+                        Window(
+                            **{
+                                "name": child.Name,
+                                "depth": depth,
+                                "status": status,
+                                "bounding_box": BoundingBox(
+                                    left=bounding_rect.left,
+                                    top=bounding_rect.top,
+                                    right=bounding_rect.right,
+                                    bottom=bounding_rect.bottom,
+                                    width=bounding_rect.width(),
+                                    height=bounding_rect.height(),
+                                ),
+                                "handle": child.NativeWindowHandle,
+                                "process_id": child.ProcessId,
+                                "is_browser": self.is_window_browser(child),
+                            }
                         )
-                        window_handles.add(child.NativeWindowHandle)
+                    )
+                    window_handles.add(child.NativeWindowHandle)
         except Exception as ex:
             logger.error(f"Error in get_windows: {ex}")
             windows = []
@@ -1086,11 +1637,40 @@ class Desktop:
 
         unique_values: list[int] = []
         for value in values:
-            if not isinstance(value, int) or value < 0:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError("display must contain only zero-based active display indices")
             if value not in unique_values:
                 unique_values.append(value)
         return unique_values or None
+
+    def parse_region_selection(self, region: list[int] | tuple[int, ...] | None) -> uia.Rect | None:
+        if region is None or region == "":
+            return None
+
+        if not isinstance(region, (list, tuple)) or len(region) != 4:
+            raise ValueError("region must be a JSON array of 4 integers [left, top, right, bottom]")
+
+        values = []
+        for item in region:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError("region must contain only integers [left, top, right, bottom]")
+            values.append(item)
+
+        left, top, right, bottom = values
+        if right <= left or bottom <= top:
+            raise ValueError("region must satisfy right > left and bottom > top")
+
+        candidate = uia.Rect(left, top, right, bottom)
+        screen_box = self.get_screen_box()
+        screen_rect = uia.Rect(screen_box.left, screen_box.top, screen_box.right, screen_box.bottom)
+        overlap = candidate.intersect(screen_rect)
+        if overlap.width() <= 0 or overlap.height() <= 0:
+            raise ValueError(
+                f"region {region} does not overlap the virtual screen bounds "
+                f"{screen_box.xyxy_to_string()}"
+            )
+
+        return candidate
 
     @staticmethod
     def get_displays() -> list[uia.DisplayInfo]:
@@ -1139,11 +1719,36 @@ class Desktop:
         )
 
     def get_screenshot(self, capture_rect: uia.Rect | None = None) -> Image.Image:
-        flash_overlay.cancel_active_flash()
-        image, used_backend = screenshot_capture.capture(capture_rect)
-        self._last_screenshot_backend = used_backend
+        # The persistent AI indicator is hidden and acknowledged before any
+        # screenshot backend reads pixels. Physical input is released first so
+        # a stalled capture cannot leave the user blocked by an invisible AI.
+        controller = get_controller()
+        capture_generation = controller.pause_for_capture()
+        restored = False
+        try:
+            with control_overlay.suspend_for_capture():
+                if not flash_overlay.cancel_active_flash():
+                    raise RuntimeError("Previous screenshot flash did not close before capture")
+                image, used_backend = screenshot_capture.capture(capture_rect)
+                self._last_screenshot_backend = used_backend
+            restored = True
+        finally:
+            controller.resume_after_capture(capture_generation, restored=restored)
         flash_overlay.show_capture_flash(capture_rect)
         return image
+
+    @staticmethod
+    def _draw_grid_lines(image: Image.Image, grid_lines: tuple[int, int]) -> None:
+        """Divide the image into grid_lines = (columns, rows) equal cells with light gray lines."""
+        draw = ImageDraw.Draw(image)
+        image_width, image_height = image.size
+        w_count, h_count = grid_lines
+        for i in range(1, w_count):
+            x = image_width * i // w_count
+            draw.line([(x, 0), (x, image_height)], fill=(200, 200, 200, 128), width=1)
+        for i in range(1, h_count):
+            y = image_height * i // h_count
+            draw.line([(0, y), (image_width, y)], fill=(200, 200, 200, 128), width=1)
 
     def get_annotated_screenshot(
         self,
@@ -1189,13 +1794,7 @@ class Desktop:
 
         # Draw grid lines if requested
         if grid_lines:
-            w_count, h_count = grid_lines
-            for i in range(1, w_count):
-                x = image_width * i // w_count
-                draw.line([(x, 0), (x, image_height)], fill=(200, 200, 200, 128), width=1)
-            for i in range(1, h_count):
-                y = image_height * i // h_count
-                draw.line([(0, y), (image_width, y)], fill=(200, 200, 200, 128), width=1)
+            self._draw_grid_lines(annotated_screenshot, grid_lines)
 
         def draw_annotation(label, node: TreeElementNode):
             box = node.bounding_box
@@ -1225,9 +1824,10 @@ class Desktop:
                 label_y = bottom + 2
             draw_label(label_text, label_x, label_y, color)
 
-        # Draw annotations in parallel
-        with ThreadPoolExecutor() as executor:
-            executor.map(draw_annotation, range(len(nodes)), nodes)
+        # Draw annotations sequentially: PIL ImageDraw is not thread-safe and
+        # drawing is GIL-bound, so parallel execution adds risk without speed.
+        for i, node in enumerate(nodes):
+            draw_annotation(i, node)
 
         # Draw cursor highlight if pos provided
         if cursor_pos:
@@ -1342,6 +1942,7 @@ class Desktop:
         self,
         node: SemanticNode | None,
         region: BoundingBox,
+        clipped_elements: dict[int, TreeElementNode | ScrollElementNode],
     ) -> SemanticNode | None:
         if node is None:
             return None
@@ -1354,7 +1955,7 @@ class Desktop:
 
         filtered_children = []
         for child in node.children:
-            filtered_child = self._filter_semantic_node_to_region(child, region)
+            filtered_child = self._filter_semantic_node_to_region(child, region, clipped_elements)
             if filtered_child is not None:
                 filtered_children.append(filtered_child)
 
@@ -1370,21 +1971,28 @@ class Desktop:
             bounding_box=clipped_box,
             metadata=dict(node.metadata),
         )
+        if node.element is not None:
+            # Its element's clipped copy, whose place in the filtered lists is its label.
+            filtered_node.element = clipped_elements.get(id(node.element))
         filtered_node.children = filtered_children
         return filtered_node
 
     def _filter_tree_state_to_region(self, tree_state, region: BoundingBox):
+        # Each kept element's clipped copy, by the original's id(), for the filtered UI tree.
+        clipped_elements = {}
         filtered_interactive_nodes = []
         for node in tree_state.interactive_nodes:
             filtered_node = self._filter_tree_node_to_region(node, region)
             if filtered_node is not None:
                 filtered_interactive_nodes.append(filtered_node)
+                clipped_elements[id(node)] = filtered_node
 
         filtered_scrollable_nodes = []
         for node in tree_state.scrollable_nodes:
             filtered_node = self._filter_scroll_node_to_region(node, region)
             if filtered_node is not None:
                 filtered_scrollable_nodes.append(filtered_node)
+                clipped_elements[id(node)] = filtered_node
 
         filtered_dom_node = None
         if tree_state.dom_node is not None:
@@ -1393,6 +2001,7 @@ class Desktop:
         filtered_semantic_root = self._filter_semantic_node_to_region(
             tree_state.semantic_tree_root,
             region,
+            clipped_elements,
         )
         if filtered_semantic_root is not None:
             filtered_semantic_root.bounding_box = region

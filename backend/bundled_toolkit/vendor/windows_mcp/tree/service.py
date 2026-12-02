@@ -1,16 +1,24 @@
 from __future__ import annotations
-from windows_mcp.uia import Control, ComboBoxControl, DocumentControl, CheckBoxControl, EditControl, ButtonControl, SliderControl, ScrollPattern, WindowControl, ImageControl, Rect, ExpandCollapseState, ToggleState, PatternId, PropertyId, AccessibleRoleNames, TreeScope, ControlFromHandle, UIADeadElementError, from_com_error
+from windows_mcp.uia import Control, ComboBoxControl, DocumentControl, CheckBoxControl, EditControl, ButtonControl, SliderControl, ScrollPattern, WindowControl, ImageControl, Rect, ExpandCollapseState, ToggleState, PatternId, PropertyId, AccessibleRoleNames, TreeScope, ControlFromHandle, UIADeadElementError, from_com_error, is_timeout_exception, TextPatternRangeEndpoint
 from windows_mcp.tree.config import INTERACTIVE_CONTROL_TYPE_NAMES, DOCUMENT_CONTROL_TYPE_NAMES, INFORMATIVE_CONTROL_TYPE_NAMES, DEFAULT_ACTIONS, INTERACTIVE_ROLES, THREAD_MAX_RETRIES, STRUCTURAL_CONTROL_TYPE_NAMES
 from windows_mcp.tree.views import TreeElementNode, ScrollElementNode, TextElementNode, Center, BoundingBox, TreeState, SemanticNode, _prune_structural, _reverse_children_order
-from windows_mcp.tree.cache_utils import CacheRequestFactory, CachedControlHelper
+from windows_mcp.tree.cache_utils import (
+    CacheRequestFactory,
+    CachedControlHelper,
+    is_uia_dead_element_error,
+)
 from windows_mcp.tree.budget import TreeElementBudget, resolve_max_tree_elements
 from windows_mcp.tree.utils import random_point_within_bounding_box
+from windows_mcp.tree.word_runs import merge_word_nodes_enabled, merge_word_runs
 from windows_mcp.tree import ia2 as ia2_traversal
 from typing import TYPE_CHECKING,Optional,Any
 from time import sleep,perf_counter
 from _ctypes import COMError
+from psutil import Process
 import logging
 import weakref
+import win32process
+import win32gui
 import os
 
 logger = logging.getLogger(__name__)
@@ -23,6 +31,43 @@ _COMTYPES_AUTOMATION_PATH_FRAGMENT = "comtypes/automation.py"
 def _snapshot_profile_enabled() -> bool:
     value = os.getenv("WINDOWS_MCP_PROFILE_SNAPSHOT", "")
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _excluded_process_names(env: "os._Environ[str] | dict[str, str] | None" = None) -> set[str]:
+    """Read the UI Automation traversal exclusion list from the environment.
+
+    Args:
+        env: Mapping to read from. Defaults to ``os.environ``.
+
+    Returns:
+        Case-folded process basenames listed in
+        ``WINDOWS_MCP_EXCLUDE_PROCESSES``, or an empty set when the variable is
+        unset or holds no non-blank entry.
+    """
+    source = os.environ if env is None else env
+    raw = source.get("WINDOWS_MCP_EXCLUDE_PROCESSES", "")
+    return {part.strip().casefold() for part in raw.split(",") if part.strip()}
+
+
+def _window_process_name(handle: int) -> Optional[str]:
+    """Return the executable basename that owns `handle`.
+
+    Resolves HWND -> PID -> process name using Win32 and psutil only, never UI
+    Automation: an excluded window's accessibility provider must not be entered
+    just to decide whether to skip it.
+
+    Returns:
+        The process name, or None when no owning process can be resolved. A None
+        result is treated as "not excluded" so traversal falls back to its
+        previous behaviour.
+    """
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(handle)
+        if not pid:
+            return None
+        return Process(pid).name()
+    except Exception:
+        return None
 
 
 def _is_comtypes_variant_ord_typeerror(error: TypeError) -> bool:
@@ -38,6 +83,19 @@ def _is_comtypes_variant_ord_typeerror(error: TypeError) -> bool:
         traceback_ref = traceback_ref.tb_next
 
     return False
+
+
+def _runtime_identity(node: Any) -> Optional[tuple[int, ...]]:
+    """Return a hashable UIA RuntimeId for `node`, or None when none can be read.
+
+    RuntimeId is already part of the tree-traversal cache request, so this reads a
+    value cached in-process instead of issuing another cross-process UIA round-trip.
+    """
+    try:
+        parts = tuple(int(part) for part in node.GetCachedPropertyValue(PropertyId.RuntimeIdProperty))
+    except (TypeError, ValueError, COMError):
+        return None
+    return parts or None
 
 if TYPE_CHECKING:
     from windows_mcp.desktop.service import Desktop
@@ -59,6 +117,9 @@ class Tree:
         self.dom = None
         self.dom_bounding_box = None
         self.dom_is_ia2 = False
+        # Clip to the virtual screen as it is now: it can change while the server runs
+        # (a monitor plugged in or rearranged, an RDP reconnect at another size).
+        self.screen_box = self.desktop.get_screen_box()
         # Fresh budget per capture — huge lists/grids (e.g. thousands of rows) must not
         # stall UI Automation or blow up the serialized response.
         self.element_budget = TreeElementBudget(resolve_max_tree_elements())
@@ -103,9 +164,10 @@ class Tree:
                 logger.debug(f"Failed to get DOM scroll pattern: {e}")
                 dom_node=None
         elif self.dom_is_ia2 and self.dom_bounding_box is not None:
-            # Firefox / IA2 path — no UIA scroll pattern, so emit a stub ScrollElementNode
-            # with scrolling disabled. Downstream consumers (Scrape) only need a truthy
-            # dom_node and the bounding box.
+            # Firefox / IA2 path — no UIA scroll pattern, so emit a stub ScrollElementNode.
+            # Downstream consumers (Scrape) only need a truthy dom_node and the bounding
+            # box. The scroll state is unknown, so vertical_scrollable is None: False
+            # would tell Scrape that the page fits on screen.
             dom_node=ScrollElementNode(**{
                 'name':'DOM',
                 'control_type':'DocumentControl',
@@ -116,7 +178,7 @@ class Tree:
                     'has_focused': False,
                     'horizontal_scrollable': False,
                     'horizontal_scroll_percent': 0,
-                    'vertical_scrollable': False,
+                    'vertical_scrollable': None,
                     'vertical_scroll_percent': 0,
                 }
             })
@@ -175,21 +237,55 @@ class Tree:
         causing cross-apartment marshaling deadlocks when the main thread also does
         COM operations (ControlFromHandle, is_window_browser). Sequential processing
         keeps all UIA COM calls in the main thread's STA.
+
+        Windows whose owning process is listed in ``WINDOWS_MCP_EXCLUDE_PROCESSES``
+        are skipped before any UIA call, so their accessibility providers are never
+        entered. Skipped windows are neither traversed nor reported as failures.
+
+        A window that closes after the window list was taken (a dialog, menu or
+        notification going away) fails every UIA call. When a window's capture fails
+        and ``IsWindow`` reports that it is gone, it is neither retried nor reported
+        as a failure.
+
+        A window that still exists and fails with an error other than a timeout is
+        retried up to ``THREAD_MAX_RETRIES`` times. The wait before a retry starts at
+        0.5 seconds and doubles each time.
         """
         interactive_nodes, scrollable_nodes, dom_informative_nodes = [], [], []
         failed_handles = []
         window_sem_nodes: list[SemanticNode] = []
 
+        excluded_processes = _excluded_process_names()
         task_inputs = []
         for handle in windows_handles:
+            if excluded_processes:
+                # Resolve the owning process before any UIA call: entering an
+                # excluded provider is the very thing this skip exists to avoid.
+                process_name = _window_process_name(handle)
+                if process_name and process_name.casefold() in excluded_processes:
+                    logger.debug(
+                        "[Tree] Skipping UIA traversal for excluded process %s",
+                        process_name,
+                    )
+                    continue
             is_browser = False
             try:
                 temp_node = ControlFromHandle(handle)
                 if active_window_flag and temp_node.ClassName == "Progman":
                     continue
                 is_browser = self.desktop.is_window_browser(temp_node)
-            except Exception:
-                pass
+            except Exception as e:
+                if is_timeout_exception(e):
+                    logger.warning(
+                        f"Window handle {handle} is not responding to UI Automation; "
+                        f"skipping it for this capture. Error: {e}"
+                    )
+                    failed_handles.append(handle)
+                    continue
+                if not win32gui.IsWindow(handle):
+                    # Closed since the window list was taken: nothing to walk, and not a failure.
+                    logger.debug(f"Window handle {handle} has closed; skipping it for this capture")
+                    continue
             task_inputs.append((handle, is_browser))
 
         retry_counts = {handle: 0 for handle in windows_handles}
@@ -203,7 +299,7 @@ class Tree:
                 break
             for attempt in range(THREAD_MAX_RETRIES + 1):
                 try:
-                    result = self.get_nodes(handle, is_browser, wait_time=0.5 * (2 ** (attempt - 1)) if attempt > 0 else 0, use_dom=use_dom)
+                    result = self.get_nodes(handle, is_browser, use_dom=use_dom)
                     if result:
                         element_nodes, scroll_nodes, info_nodes, win_sem_node = result
                         interactive_nodes.extend(element_nodes)
@@ -213,6 +309,22 @@ class Tree:
                             window_sem_nodes.append(win_sem_node)
                     break
                 except Exception as e:
+                    if is_timeout_exception(e):
+                        # The window's UI thread is not answering. Retrying, or even reading
+                        # its Name for the log line, would pay the full timeout again.
+                        logger.warning(
+                            f"Window handle {handle} is not responding to UI Automation; "
+                            f"skipping it for this capture. Error: {e}"
+                        )
+                        failed_handles.append(handle)
+                        break
+                    if not win32gui.IsWindow(handle):
+                        # The window closed before or during its walk. No retry can reach it,
+                        # and a window that is gone is not a failed capture.
+                        logger.debug(
+                            f"Window handle {handle} has closed; skipping it for this capture"
+                        )
+                        break
                     retry_counts[handle] = attempt + 1
                     try:
                         window_name = ControlFromHandle(handle).Name
@@ -249,6 +361,8 @@ class Tree:
     def _append_word_nodes(self, word_elements:list[tuple[str,Rect]], reference_box:Rect, window_name:str,
                             target_nodes:list[TreeElementNode], current_semantic_node:'Optional[SemanticNode]'=None):
         """Append one interactive `TreeElementNode` (control_type='Word') per (word, rect) pair."""
+        if merge_word_nodes_enabled():
+            word_elements = merge_word_runs(word_elements)
         for word, rect in word_elements:
             if not self.element_budget.try_consume():
                 break
@@ -274,6 +388,7 @@ class Tree:
                     center=center,
                     bounding_box=bounding_box,
                     metadata={},
+                    element=word_node,
                 ))
 
 
@@ -377,7 +492,8 @@ class Tree:
                     dom_interactive_nodes:Optional[list[TreeElementNode]]=None, dom_informative_nodes:Optional[list[TextElementNode]]=None,
                     is_dom:bool=False, is_dialog:bool=False,
                     element_cache_req:Optional[Any]=None, children_cache_req:Optional[Any]=None,
-                    current_semantic_node:'Optional[SemanticNode]'=None):
+                    current_semantic_node:'Optional[SemanticNode]'=None,
+                    ancestor_runtime_ids:Optional[frozenset[tuple[int, ...]]]=None):
         try:
             # Build cached control if caching is enabled
             if not hasattr(node, '_is_cached') and element_cache_req:
@@ -388,6 +504,25 @@ class Tree:
             control_type_name = node.CachedControlTypeName
             # class_name = node.CachedClassName
             semantic_added = False
+
+            # A provider can hand back a child whose RuntimeId equals one of its own
+            # ancestors (seen with an expanded Edge <select>), which sends this recursion
+            # around in circles. The element budget cannot catch that: a cyclic pane
+            # appends no output nodes, so it never consumes budget and never trips the
+            # limit — the walk just runs until RecursionError, and Snapshot never returns.
+            # This sits after the property reads above so stale elements keep taking the
+            # established dead-element path instead of failing on a missing accessor.
+            runtime_id = _runtime_identity(node)
+            if runtime_id is not None:
+                if ancestor_runtime_ids is not None and runtime_id in ancestor_runtime_ids:
+                    logger.warning(
+                        "[Tree] Cutting cyclic UIA branch in '%s': element %s repeats an "
+                        "ancestor's RuntimeId",
+                        window_name,
+                        runtime_id,
+                    )
+                    return
+                ancestor_runtime_ids = (ancestor_runtime_ids or frozenset()) | {runtime_id}
 
             # Scrollable check
             if scrollable_nodes is not None:
@@ -410,7 +545,7 @@ class Tree:
 
                             sem_scroll_name = name.strip() or automation_id or localized_control_type.capitalize() or "''"
                             self.element_budget.try_consume()
-                            scrollable_nodes.append(ScrollElementNode(**{
+                            scroll_node=ScrollElementNode(**{
                                 'name':sem_scroll_name,
                                 'control_type':localized_control_type.title(),
                                 'bounding_box':BoundingBox(**{
@@ -424,7 +559,8 @@ class Tree:
                                 'center':center,
                                 'window_name':window_name,
                                 'metadata':metadata
-                            }))
+                            })
+                            scrollable_nodes.append(scroll_node)
                             if current_semantic_node is not None and not is_dom:
                                 current_semantic_node.add_child(SemanticNode(
                                     control_type=localized_control_type.title(),
@@ -437,6 +573,7 @@ class Tree:
                                         width=box.width(), height=box.height()
                                     ),
                                     metadata=dict(metadata),
+                                    element=scroll_node,
                                 ))
                                 semantic_added = True
                     except Exception:
@@ -517,6 +654,19 @@ class Tree:
                         if isinstance(node,DocumentControl):
                             is_interactive=True
 
+                        # An edit field scrolled out of view passes the visibility check above,
+                        # which keeps edits that UIA reports off-screen. Clipped to its page or
+                        # window and to the screen, its box is empty: its center would be (0,0),
+                        # the top-left corner of the primary display, where Click and Type with
+                        # its label would go. Leave out what has nothing on screen, as the IA2
+                        # walk and the word nodes do.
+                        if is_interactive:
+                            clip_box = window_bounding_box
+                            if is_browser and is_dom:
+                                clip_box = self.dom_bounding_box
+                            visible_box = self.iou_bounding_box(clip_box, element_bounding_box)
+                            is_interactive = visible_box.width > 0 and visible_box.height > 0
+
                         if is_interactive:
                             is_focused = node.CachedHasKeyboardFocus
                             name = node.CachedName.strip()
@@ -534,6 +684,16 @@ class Tree:
                                 help_text = node.CachedHelpText
                                 if help_text:
                                     metadata['help_text']=help_text.encode('ascii', 'ignore').decode('ascii')
+                            except Exception:
+                                pass
+
+                            # Mark the selected radio button, tab or list/tree item. IsSelected is in
+                            # the walk's cache request; elements without SelectionItem report its
+                            # default, False.
+                            try:
+                                is_selected = node.GetCachedPropertyValue(PropertyId.SelectionItemIsSelectedProperty)
+                                if is_selected is True:
+                                    metadata['is_selected'] = True
                             except Exception:
                                 pass
 
@@ -571,6 +731,31 @@ class Tree:
                                 except Exception:
                                     pass
 
+                                # Selection state, reported only when there is a real (non-empty)
+                                # selection — a bare caret is the resting state of every focused
+                                # field and would be noise on every node.
+                                if not is_password:
+                                    try:
+                                        text_pattern = node.GetPattern(PatternId.TextPattern)
+                                        if text_pattern is not None:
+                                            selection = text_pattern.GetSelection()
+                                            if selection:
+                                                selected_range = selection[0]
+                                                selected_text = selected_range.GetText()
+                                                if selected_text:
+                                                    metadata['selected_text'] = selected_text
+                                                    document_range = text_pattern.DocumentRange
+                                                    starts_at_doc_start = selected_range.CompareEndpoints(
+                                                        TextPatternRangeEndpoint.Start, document_range, TextPatternRangeEndpoint.Start
+                                                    ) == 0
+                                                    ends_at_doc_end = selected_range.CompareEndpoints(
+                                                        TextPatternRangeEndpoint.End, document_range, TextPatternRangeEndpoint.End
+                                                    ) == 0
+                                                    if starts_at_doc_start and ends_at_doc_end:
+                                                        metadata['all_selected'] = True
+                                    except Exception:
+                                        pass
+
                             if isinstance(node,ComboBoxControl):
                                 try:
                                     value = node.GetCachedPropertyValue(PropertyId.LegacyIAccessibleValueProperty)
@@ -601,12 +786,6 @@ class Tree:
                                 try:
                                     is_selection_required=node.GetCachedPropertyValue(PropertyId.SelectionIsSelectionRequiredProperty)
                                     metadata['is_selection_required']=is_selection_required
-                                except Exception:
-                                    pass
-
-                                try:
-                                    is_selected=node.GetCachedPropertyValue(PropertyId.SelectionItemIsSelectedProperty)
-                                    metadata['is_selected']=is_selected
                                 except Exception:
                                     pass
 
@@ -671,6 +850,7 @@ class Tree:
                                             center=tree_node.center,
                                             bounding_box=tree_node.bounding_box,
                                             metadata=dict(tree_node.metadata),
+                                            element=tree_node,
                                         ))
                                         semantic_added = True
                                 self._append_word_nodes(word_elements, window_bounding_box, window_name, interactive_nodes, current_semantic_node)
@@ -741,7 +921,7 @@ class Tree:
                         height=bounding_box.height())
                         self.dom=child
                         # enter DOM subtree
-                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=True, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=None)
+                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=True, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=None, ancestor_runtime_ids=ancestor_runtime_ids)
                     # Check if the child is a dialog
                     elif isinstance(child,WindowControl):
                         if not child.CachedIsOffscreen:
@@ -761,10 +941,10 @@ class Tree:
                                 if is_modal:
                                     interactive_nodes.clear()
                         # enter dialog subtree
-                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=True, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent)
+                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=True, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent, ancestor_runtime_ids=ancestor_runtime_ids)
                     else:
                         # normal non-dialog children
-                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent)
+                        self.tree_traversal(child, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=is_dom, is_dialog=is_dialog, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=semantic_parent, ancestor_runtime_ids=ancestor_runtime_ids)
                 except TypeError as e:
                     if not _is_comtypes_variant_ord_typeerror(e):
                         raise
@@ -786,6 +966,9 @@ class Tree:
                 e,
             )
         except Exception as e:
+            if is_uia_dead_element_error(e):
+                logger.debug("Skipping dead UIA subtree in '%s': %s", window_name, e)
+                return
             logger.error(f"Error in tree_traversal: {e}", exc_info=True)
             raise
 
@@ -821,16 +1004,17 @@ class Tree:
             window_name=node.Name.strip()
             window_name=self.app_name_correction(window_name)
 
-            window_sem_node: Optional[SemanticNode] = None
-            if not is_browser:
-                window_sem_node = SemanticNode(
-                    control_type='Window',
-                    element_type='window',
-                    name=window_name,
-                    window_name=window_name,
-                )
+            window_sem_node = SemanticNode(
+                control_type='Window',
+                element_type='window',
+                name=window_name,
+                window_name=window_name,
+            )
+            # A browser's own controls (tabs, address bar, toolbar buttons, its dialogs) join the
+            # tree like any app's. use_dom=True leaves them out and keeps the page alone.
+            traversal_parent = None if is_browser and use_dom else window_sem_node
 
-            self.tree_traversal(node, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=False, is_dialog=False, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=window_sem_node)
+            self.tree_traversal(node, window_bounding_box, window_name, is_browser, interactive_nodes, scrollable_nodes, dom_interactive_nodes, dom_informative_nodes, is_dom=False, is_dialog=False, element_cache_req=element_cache_req, children_cache_req=children_cache_req, current_semantic_node=traversal_parent)
 
             # IA2 fallback: Firefox doesn't expose RootWebArea via UIA, so the traversal
             # above finds no DOM content. If this is a browser window and UIA gave us no
@@ -891,17 +1075,11 @@ class Tree:
                 logger.debug(f'DOM informative nodes:{len(dom_informative_nodes)}')
             logger.debug(f'Scrollable nodes:{len(scrollable_nodes)}')
 
-            if not is_browser and window_sem_node is not None:
-                # tree_traversal visits reversed(children) for native apps — fix ordering now
-                _reverse_children_order(window_sem_node)
-            elif is_browser:
-                # Build browser window semantic tree post-hoc from flat DOM lists
-                window_sem_node = SemanticNode(
-                    control_type='Window',
-                    element_type='window',
-                    name=window_name,
-                    window_name=window_name,
-                )
+            # tree_traversal visits reversed(children) for native apps — fix ordering now
+            _reverse_children_order(window_sem_node)
+            if is_browser:
+                # The page comes from the flat DOM lists, in page order, after the browser's own
+                # controls. The walk enters RootWebArea without a semantic parent.
                 for n in dom_interactive_nodes:
                     window_sem_node.add_child(SemanticNode(
                         control_type=n.control_type,
@@ -911,6 +1089,7 @@ class Tree:
                         center=n.center,
                         bounding_box=n.bounding_box,
                         metadata=dict(n.metadata),
+                        element=n,
                     ))
                 for text_node in dom_informative_nodes:
                     if text_node.text:
