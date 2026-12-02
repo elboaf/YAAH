@@ -2526,6 +2526,30 @@ async def api_set_config(body: ConfigUpdate):
                 status_code=422,
                 detail={"code": "invalid_mcp_enabled", "message": "mcp.enabled must be a boolean"},
             )
+        # Host sub-block (#959): strict boolean on host.enabled too, and a
+        # shallow merge so a future sibling key can't be wiped by a
+        # host-only save (the top-level merge below replaces `host` whole).
+        host_blk = mcp_blk.get("host")
+        if isinstance(host_blk, dict):
+            if "enabled" in host_blk and not isinstance(host_blk["enabled"], bool):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "invalid_mcp_host_enabled",
+                            "message": "mcp.host.enabled must be a boolean"},
+                )
+            existing_host = (load_config().get("mcp") or {}).get("host") or {}
+            mcp_blk["host"] = {
+                **existing_host,
+                **{k: v for k, v in host_blk.items() if v is not None},
+            }
+            if "enabled" in mcp_blk["host"]:
+                mcp_blk["host"]["enabled"] = bool(mcp_blk["host"]["enabled"])
+        elif "mcp" in updates:
+            # The top-level merge below REPLACES the stored mcp block
+            # wholesale: an umbrella-only save ({"enabled": X}) must not
+            # wipe the host sub-block back to default.
+            updates["mcp"] = {**((load_config().get("mcp") or {})),
+                              **mcp_blk}
         merged_mcp = merge_block("mcp", updates)
         if "enabled" in merged_mcp:
             merged_mcp["enabled"] = bool(merged_mcp["enabled"])
@@ -2615,6 +2639,26 @@ async def api_sandbox_status():
             "start otherwise, even with the Windows feature installed."
         )
     return status
+
+
+@app.get("/api/mcp-host/status")
+async def api_mcp_host_status():
+    """Host-side windows-mcp control (#959): whether the sub-flag is on
+    and whether the host server is currently running (with its loopback
+    connection info, for diagnostics)."""
+    from backend.agent import host_mcp
+
+    return host_mcp.status_sync()
+
+
+@app.post("/api/mcp-host/stop")
+async def api_mcp_host_stop():
+    """Stop the host windows-mcp server (Settings surface: the user can
+    cut the agent's host-control access without flipping the config
+    flag). Never an error when nothing is running."""
+    from backend.agent import host_mcp
+
+    return host_mcp.stop_sync()
 
 
 # ---- Detached processes panel (issue #770, stage 2) ----

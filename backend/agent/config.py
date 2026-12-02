@@ -223,7 +223,17 @@ DEFAULTS = {
     # This is a power switch, NOT a user-registered-MCP-server surface
     # (the removed #957 feature) — no server registration lives here.
     "mcp": {
+        # Master switch (sandbox GUI layer + host-side control). True by
+        # default: the sandbox GUI layer has always auto-started.
         "enabled": True,
+        # Host-side control (#959, ADR-0020): the agent may drive THIS
+        # machine's real desktop. OFF by default — it is a high-risk
+        # capability by design, so the first enable is an explicit user
+        # act in Settings. The sandbox GUI layer is NOT affected by this
+        # sub-flag (it rides on the master switch).
+        "host": {
+            "enabled": False,
+        },
     },
 }
 

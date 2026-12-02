@@ -1,7 +1,7 @@
 # windows-mcp-serve.ps1 - start the windows-mcp MCP server inside the Windows
 # Sandbox VM from YAAH's VENDORED copy (backend/bundled_toolkit/vendor/
 # windows_mcp), so it works even if the upstream project disappears from PyPI.
-# launcher-version: 3  (seeder force-syncs this file when the app ships a
+# launcher-version: 4  (seeder force-syncs this file when the app ships a
 #  newer stamp; the file holds no user state, so overwriting is safe)
 # Run INSIDE the VM via sandbox_run:
 #   powershell -ExecutionPolicy Bypass -File <toolkit>\bin\windows-mcp-serve.ps1
@@ -66,7 +66,11 @@ Get-Process windows-mcp, python -ErrorAction SilentlyContinue |
 Start-Sleep -Seconds 1
 
 $env:WINDOWS_MCP_AUTH_KEY = $key
-$env:PYTHONPATH = $vendor
+# PYTHONPATH must be the VENDOR ROOT (the directory that CONTAINS the
+# windows_mcp package), not the package dir itself — a package-dir path
+# makes `python -m windows_mcp` fail with 'No module named windows_mcp'
+# (verified live; the 0.8.5 launcher carried this bug too).
+$env:PYTHONPATH = Split-Path $vendor -Parent
 Start-Process -FilePath $py `
     -ArgumentList '-m','windows_mcp','serve','--transport','streamable-http',`
         '--host','0.0.0.0','--port',$port `

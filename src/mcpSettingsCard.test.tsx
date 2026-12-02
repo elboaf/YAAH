@@ -52,6 +52,38 @@ describe('Windows-MCP settings card (#961)', () => {
     expect(box.checked).toBe(false)
   })
 
+  it('shows the host-control checkbox, off by default, disabled with the master', async () => {
+    getConfig.mockResolvedValue({ mcp: { enabled: true } })
+    render(<McpSettingsCard />)
+    const hostLabel = await screen.findByText(/Let the agent control/)
+    const hostBox = hostLabel.closest('label')!.querySelector('input')!
+    // off by default (opt-in capability)
+    expect(hostBox.checked).toBe(false)
+    // master is on: the host box is interactive
+    expect(hostBox.disabled).toBe(false)
+  })
+
+  it('host checkbox reflects the saved flag and saves on toggle', async () => {
+    getConfig.mockResolvedValue({ mcp: { enabled: true, host: { enabled: true } } })
+    updateConfig.mockResolvedValue({ ok: true })
+    render(<McpSettingsCard />)
+    const hostLabel = await screen.findByText(/Let the agent control/)
+    const hostBox = hostLabel.closest('label')!.querySelector('input')!
+    expect(hostBox.checked).toBe(true)
+    hostBox.click()
+    await vi.waitFor(() => {
+      expect(updateConfig).toHaveBeenCalledWith({ mcp: { host: { enabled: false } } })
+    })
+  })
+
+  it('host checkbox is inert when the master is off', async () => {
+    getConfig.mockResolvedValue({ mcp: { enabled: false, host: { enabled: true } } })
+    render(<McpSettingsCard />)
+    const hostLabel = await screen.findByText(/Let the agent control/)
+    const hostBox = hostLabel.closest('label')!.querySelector('input')!
+    expect(hostBox.disabled).toBe(true)
+  })
+
   it('toggles the config flag and rolls back on failure', async () => {
     getConfig.mockResolvedValue({ mcp: { enabled: true } })
     updateConfig.mockRejectedValue(new Error('nope'))

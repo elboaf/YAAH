@@ -6062,10 +6062,14 @@ export function McpSettingsCard() {
   if (!isWindowsPlatform()) return null
 
   const [enabled, setEnabled] = useState(true)
+  const [hostEnabled, setHostEnabled] = useState(false)
 
   useEffect(() => {
     getConfig()
-      .then((c) => setEnabled(c.mcp?.enabled !== false))
+      .then((c) => {
+        setEnabled(c.mcp?.enabled !== false)
+        setHostEnabled(c.mcp?.host?.enabled === true)
+      })
       .catch(() => {})
   }, [])
 
@@ -6075,6 +6079,15 @@ export function McpSettingsCard() {
       await updateConfig({ mcp: { enabled: next } })
     } catch {
       setEnabled(!next)
+    }
+  }
+
+  const toggleHost = async (next: boolean) => {
+    setHostEnabled(next)
+    try {
+      await updateConfig({ mcp: { host: { enabled: next } } })
+    } catch {
+      setHostEnabled(!next)
     }
   }
 
@@ -6095,6 +6108,28 @@ export function McpSettingsCard() {
         this from the Settings window; the agent is not given this toggle.
         Turning this off never stops a server that is already running.
       </p>
+      <label
+        className={`flex items-start gap-2 text-xs ${
+          enabled ? 'text-zinc-300' : 'text-zinc-600'
+        }`}
+      >
+        <input
+          type="checkbox"
+          className="mt-0.5 accent-amber-500"
+          checked={hostEnabled}
+          disabled={!enabled}
+          onChange={(e) => void toggleHost(e.target.checked)}
+        />
+        <span>
+          Let the agent control <b>this PC's</b> desktop
+          <span className="block text-[10px] leading-relaxed text-zinc-600">
+            Host-side control: the agent can take screenshots of your real
+            desktop, list windows, and click/type on it. Off by default; the
+            agent's physical-input safety is the user always taking priority,
+            and the stop button ends its access.
+          </span>
+        </span>
+      </label>
     </div>
   )
 }
