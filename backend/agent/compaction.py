@@ -50,6 +50,20 @@ DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS = 512
 DEFAULT_BUFFER_TOKENS = 4_096
 DEFAULT_MIN_FAILURES_TO_OPEN = 3
 DEFAULT_KEEP_FRACTION = 0.6
+# #950: the fold fires at a fraction of the effective window (a progressive
+# drip) instead of only at the ceiling. 0.90 gives a real margin before the
+# reply budget is exhausted on large windows; 1.0 reproduces the old
+# buffer-only trigger.
+DEFAULT_THRESHOLD_PERCENT = 0.90
+
+
+def _clamp_threshold_percent(pct: float) -> float:
+    """Validate a threshold_percent knob into (0, 1]; out-of-range falls back
+    to the default so a bad setting can never push the trigger past the edge
+    or below zero."""
+    if not (0.0 < pct <= 1.0):
+        return DEFAULT_THRESHOLD_PERCENT
+    return pct
 
 
 @dataclass(frozen=True)
@@ -65,6 +79,7 @@ class CompactionPolicy:
     buffer_tokens: int = DEFAULT_BUFFER_TOKENS
     min_failures_to_open: int = DEFAULT_MIN_FAILURES_TO_OPEN
     keep_fraction: float = DEFAULT_KEEP_FRACTION
+    threshold_percent: float = DEFAULT_THRESHOLD_PERCENT
 
     @classmethod
     def defaults(cls) -> "CompactionPolicy":
@@ -91,16 +106,27 @@ def effective_context_window(
 def compaction_trigger(
     effective_window: int,
     buffer_tokens: int = DEFAULT_BUFFER_TOKENS,
+    threshold_percent: float = DEFAULT_THRESHOLD_PERCENT,
 ) -> int:
     """The token count above which compaction fires.
 
-    Fires against the measured prompt size minus a buffer, so compaction
-    engages before the reply is generated and the reply still fits. Never
-    negative.
+    Fires at the EARLIER of two guards, so compaction engages progressively
+    (a drip) rather than only right at the hard ceiling (#950):
+
+    - a *threshold* fraction of the effective window (the drip); and
+    - the effective window minus a buffer (the reply must still fit).
+
+    `min(...)` picks the earlier of the two. At ``threshold_percent=1.0`` the
+    threshold guard is ``eff`` (never tighter than the buffer), so the trigger
+    degrades to the legacy ``eff - buffer`` cliff. A non-positive window or an
+    out-of-range threshold_percent (falls back to the default) never yields a
+    negative trigger.
     """
     if effective_window <= 0:
         return 0
-    return max(0, effective_window - max(0, buffer_tokens))
+    threshold = int(effective_window * _clamp_threshold_percent(threshold_percent))
+    buffer_edge = max(0, effective_window - max(0, buffer_tokens))
+    return max(0, min(threshold, buffer_edge))
 
 
 def should_compact(prompt_tokens: int, trigger: int) -> bool:
