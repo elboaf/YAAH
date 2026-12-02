@@ -200,6 +200,44 @@ def test_seed_keeps_stamped_launcher(isolated, monkeypatch):
     assert "bin/windows-mcp-serve.ps1" not in written
 
 
+def test_seed_partial_refresh_stays_retryable(isolated, monkeypatch):
+    """If the old tree cannot be fully deleted (a surviving dist-info),
+    the refresh must not be marked complete: wm_replaced reflects reality
+    so the next seed retries the clear-and-re-copy instead of leaving a
+    mixed vendor tree."""
+    src = isolated / "bundled"
+    _make_bundle(src, "0.9.0")
+    monkeypatch.setattr(sb, "bundled_toolkit_source", lambda: src)
+
+    tk = sb.toolkit_dir()
+    tk.mkdir(parents=True, exist_ok=True)
+    (tk / "vendor").mkdir()
+    (tk / "vendor" / "windows_mcp").mkdir()
+    (tk / "vendor" / "windows_mcp" / "__init__.py").write_text(
+        "STALE-0.8.5", encoding="utf-8")
+    (tk / "vendor" / "windows_mcp-0.8.5.dist-info").mkdir()
+    (tk / "vendor" / "windows_mcp-0.8.5.dist-info" / "METADATA").write_text(
+        "Version: 0.8.5\n", encoding="utf-8")
+
+    # Simulate a failed delete: Windows refuses to remove the dist-info
+    # (e.g. a locked file). rmtree swallows it with ignore_errors=True, so
+    # the dir survives.
+    real_rmtree = sb.shutil.rmtree
+
+    def failing_rmtree(path, *args, **kwargs):
+        if str(path).endswith("windows_mcp-0.8.5.dist-info"):
+            raise OSError("simulated locked file")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(sb.shutil, "rmtree", failing_rmtree)
+
+    sb.ensure_toolkit_seed()
+
+    # The refresh didn't complete, so the toolkit still reports the stale
+    # version (the retry condition stays true for the next seed).
+    assert sb._dist_version(tk / "vendor") == "0.8.5"
+
+
 def test_launcher_uses_versioned_dep_marker():
     """The launcher's pip marker must encode the vendored version, so a
     version bump forces a fresh dep install instead of reusing the old

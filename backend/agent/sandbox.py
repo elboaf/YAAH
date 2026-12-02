@@ -219,6 +219,7 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
     # the copy-once pass below lands the current one (and the state.json
     # merge below force-updates that one entry). Same version = leave it.
     wm_replaced = False
+    _vendor_refresh_failed = False
     try:
         # The launcher stamp doubles as the vendor-tree version marker:
         # any launcher bump (new version OR a vendor patch at the same
@@ -243,12 +244,23 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
                               ignore_errors=True)
                 # Record refresh completion only after replacement actually
                 # succeeded: if Windows refused to delete one old file, the
-                # dir still exists and the new tree would be a mixed copy
-                # (the new dist-info lands, the stale file survives). A
-                # partial refresh must stay retryable so the next seed
-                # re-clears and re-copies; copy-once behavior for user tools
-                # is unchanged.
-                wm_replaced = not (tk_vendor_dir / "windows_mcp").exists()
+                # dir still exists and the copy loop below would land a mixed
+                # tree (the new dist-info copies in, the stale file survives).
+                # A partial refresh must stay retryable, so skip the vendor
+                # copy entirely and leave the stale dist-info in place \u2014 the
+                # next seed sees installed_ver != wm_bundle_ver and retries
+                # the clear-and-re-copy. Copy-once behavior for user tools is
+                # unchanged.
+                # A partial refresh must stay retryable: if the copy loop
+                # below also copied the new dist-info in, we'd land a mixed
+                # vendor tree (new dist-info + stale package file surviving),
+                # and copy-once would never retry it. Skip the vendor copy
+                # and leave the stale dist-info in place so the next seed
+                # sees installed_ver != wm_bundle_ver and retries the
+                # clear-and-re-copy. Copy-once behavior for user tools is
+                # unchanged.
+                _vendor_refresh_failed = (tk_vendor_dir / "windows_mcp").exists()
+                wm_replaced = not _vendor_refresh_failed
     except OSError:
         pass  # best-effort; copy-once still keeps a working toolkit
 
@@ -297,8 +309,15 @@ def _seed_locked(src: Path, tk: Path, written: list[str]) -> None:
 
     try:
         for p in sorted(src.rglob("*")):
-            if p.is_file():
-                _copy(p.relative_to(src).as_posix())
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src).as_posix()
+            # A failed vendor refresh leaves the stale dist-info in place;
+            # don't copy the new tree on top of it (that would make a mixed
+            # vendor tree copy-once never retries). The next seed retries.
+            if _vendor_refresh_failed and rel.startswith("vendor/"):
+                continue
+            _copy(rel)
     except OSError:
         return
 
