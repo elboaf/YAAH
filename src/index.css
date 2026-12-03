@@ -710,13 +710,22 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
   margin-left: 2px;
   cursor: pointer;
   color: #8a8a8a;
-  opacity: 0;
+  /* Touch devices have no hover: the x stays dimmed but visible (CodeRabbit
+     minor, PR #982). Hover-capable devices hide it at rest below. */
+  opacity: 0.5;
   transition: opacity 0.12s ease-out, color 0.12s ease-out;
   font-size: 0.9em;
 }
-.skill-chip:hover .skill-chip__remove,
 .skill-chip__remove:focus-visible {
   opacity: 0.7;
+}
+@media (hover: hover) {
+  .skill-chip__remove {
+    opacity: 0;
+  }
+  .skill-chip:hover .skill-chip__remove {
+    opacity: 0.7;
+  }
 }
 .skill-chip__remove:hover {
   opacity: 1;
