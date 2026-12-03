@@ -23,6 +23,15 @@ class RemoteTurnError(RuntimeError):
     """Base error for a turn that cannot safely proceed or persist."""
 
 
+class RemoteTurnIdentityError(RemoteTurnError, ValueError):
+    """The requested turn fails the identity/ownership checks (#976).
+
+    Also a ``ValueError`` so non-stream callers keep the historical type;
+    the runner catches ``RemoteTurnError`` and surfaces the refusal as a
+    clean error event instead of severing the stream.
+    """
+
+
 class RemoteTurnUnavailable(RemoteTurnError):
     """The explicit owner is unknown, offline, or returned an invalid response."""
 
@@ -273,13 +282,16 @@ async def begin_remote_turn(
     if parsed_workspace is not None:
         derived_workspace_owner = parsed_workspace[0]
         if not derived_workspace_owner:
-            raise ValueError("remote workspace must include an owner")
+            # #976: 'remote:' / 'remote::' parse to an empty owner; refuse
+            # here so the runner's fail-closed guards never see a "valid"
+            # namespace that routes tools nowhere.
+            raise RemoteTurnIdentityError("remote workspace must include an owner")
         if workspace_owner_id is not None and workspace_owner_id != derived_workspace_owner:
-            raise ValueError("workspace owner does not match workspace namespace")
+            raise RemoteTurnIdentityError("workspace owner does not match workspace namespace")
     else:
         derived_workspace_owner = workspace_owner_id or "local"
         if derived_workspace_owner != "local":
-            raise ValueError("workspace owner must match a remote:<host-id>: namespace")
+            raise RemoteTurnIdentityError("workspace owner must match a remote:<host-id>: namespace")
 
     identity = RemoteTurnIdentity(
         owner_id=owner_id,

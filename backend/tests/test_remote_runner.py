@@ -941,3 +941,34 @@ async def test_claimed_false_still_claims_and_releases(_isolate_db):
         "host-owner", "731", "hi", "remote:host-ws:C:/repo"))
     assert _types(stream)[-1] == "done"
     assert not await runs.is_running("host-owner", "731")
+
+
+@pytest.mark.asyncio
+async def test_empty_owner_workspace_fails_closed_with_a_clean_error_event(_isolate_db):
+    """#976 end-to-end: workspace='remote:' parses to ('', ''), so neither
+    the runner's nor the handler's 'parse_ns(...) is None' guard fires, and
+    begin_remote_turn's bare-ValueError refusal used to escape the generator
+    before any event -- a severed stream (HTTP 500), no clean error on the
+    wire. The runner must fail closed with the same error-event shape as an
+    empty workspace and release the caller's claim."""
+    from backend.agent.remote_run_state import remote_runs as runs
+
+    session = FakeSession("host-owner")
+    _register(session)
+    for workspace in ("remote:", "remote::"):
+        # The caller holds the claim (claimed=True); the runner must return
+        # it. Acquire first so the is_running assertion below can actually
+        # fail if release is ever dropped (CodeRabbit round on PR #978).
+        assert await runs.claim("host-owner", "731")
+        stream = await _collect(run_remote_turn(
+            "host-owner", "731", "hi", workspace, claimed=True))
+        events = _events(stream)
+        assert len(events) == 1
+        assert events[0]["type"] == "error"
+        assert "cannot start remote turn" in events[0]["message"]
+        assert "must include an owner" in events[0]["message"]
+        # The caller's claim is returned: the slot is free again.
+        assert not await runs.is_running("host-owner", "731")
+    # Nothing reached the owner: no snapshot, no lease, no commit.
+    assert session.calls == []
+    assert _isolate_db["queued"] == []

@@ -38,7 +38,11 @@ from typing import AsyncIterator
 from backend.agent import remote as remote_mod
 from backend.agent import remote_turn
 from backend.agent.remote_run_state import remote_runs
-from backend.agent.remote_turn import RemoteTurn, RemoteTurnError
+from backend.agent.remote_turn import (
+    RemoteTurn,
+    RemoteTurnError,
+    RemoteTurnIdentityError,
+)
 from backend.db.database import (
     acknowledge_remote_commit,
     queue_remote_commit,
@@ -261,7 +265,13 @@ async def _run_claimed(
             owner_id, conversation_id,
             workspace=workspace, holder_id=f"remote-turn:{remote_mod.INSTANCE_ID}",
         )
-    except RemoteTurnError as exc:
+    # #976: the identity checks in begin_remote_turn historically raised a
+    # bare ValueError, outside this runner's error contract — a crafted
+    # 'remote:' workspace severed the stream (HTTP 500) before the first
+    # event. They now raise RemoteTurnIdentityError; the ValueError in the
+    # tuple is defense-in-depth so any future refusal of the same shape
+    # still becomes a clean error event instead of a severed stream.
+    except (RemoteTurnError, ValueError) as exc:
         yield _ndjson({
             "type": "error",
             "message": f"cannot start remote turn: {exc}",
