@@ -138,6 +138,37 @@ async def test_view_image_empty_argument_gets_self_correcting_error(images_root)
         assert "not found" not in out["error"], (url, out["error"])
 
 
+def test_show_image_schema_has_no_anyof():
+    """Issue #986 follow-up: the anyOf keyword inside show_image's
+    parameters made small local models emit EMPTY arguments deterministically
+    (6/6 empty-{}/6 on Cyber-Tiel-Coder-35B, 6/6 real args once removed;
+    z.ai::glm handled both shapes fine). view_image - plain required:["url"]
+    - always worked on the same model, which is how the model ended up
+    'falling back' to it. The executor accepts path OR url regardless, so
+    the schema now pins required:["path"] and the anyOf never comes back."""
+    import json
+
+    from backend.agent.tools import TOOLS_SCHEMA
+
+    show = [s for s in TOOLS_SCHEMA if s["function"]["name"] == "show_image"]
+    assert len(show) == 1
+    params = show[0]["function"]["parameters"]
+    assert "anyOf" not in params, (
+        "anyOf re-introduced into show_image schema - small local models "
+        "emit empty-{} arguments for anyOf-shaped schemas (issue #986)"
+    )
+    assert params["required"] == ["path"]
+    # The url alternative spelling stays available (same source, executor
+    # treats them identically).
+    assert set(params["properties"]) == {"path", "url"}
+    # No OTHER tool schema carries anyOf either - this repo's schemas stay
+    # in the plain-JSON-Schema subset small models handle.
+    for s in TOOLS_SCHEMA:
+        assert "anyOf" not in s["function"].get("parameters", {}), s["function"]["name"]
+    # And the schema serializes to pure JSON Schema (no Python-ism leaking).
+    json.dumps(show[0])
+
+
 async def test_local_non_image_bytes_rejected_by_sniff(images_root, tmp_path):
     p = tmp_path / "junk.bin"
     p.write_bytes(b"this is not an image at all")
