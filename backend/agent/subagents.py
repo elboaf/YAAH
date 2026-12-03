@@ -85,6 +85,55 @@ class AgentDef:
     disallowed_tools: list[str] = field(default_factory=list)
     max_turns: int = DEFAULT_MAX_TURNS
     builtin: bool = False
+    # True when the definition came bundled inside a skill folder
+    # (skill-shipped agents; see scan_skill_agents).
+    from_skill: bool = False
+
+
+# Skill-shipped definitions may name tools in another harness's dialect
+# (the Agent Skills ecosystem: Claude's Read/Glob/Grep, etc.). Translate
+# known names at parse time; keys are lowercase, values are YAAH's
+# canonical tool names (a tuple when one dialect tool splits into two —
+# Claude's Write covers both create_file and write_file). Unmapped names
+# are dropped, and an allowlist that translates to nothing degrades to
+# inherit-all — a dialect miss must leave the agent capable (inherit)
+# rather than dead (empty toolset).
+_TOOL_ALIASES: dict[str, tuple[str, ...]] = {
+    # YAAH's own canonical names pass through unchanged
+    "read_file": ("read_file",),
+    "write_file": ("write_file",),
+    "create_file": ("create_file",),
+    "edit_file": ("edit_file",),
+    "search_files": ("search_files",),
+    "bash": ("bash",),
+    "powershell": ("powershell",),
+    "web_fetch": ("web_fetch",),
+    "web_search": ("web_search",),
+    "view_image": ("view_image",),
+    "load_skill": ("load_skill",),
+    "todowrite": ("TodoWrite",),
+    "todoread": ("TodoRead",),
+    # other harnesses' dialects (Claude Code / Agent Skills ecosystem)
+    "read": ("read_file",),
+    "glob": ("search_files",),
+    "grep": ("search_files",),
+    "write": ("write_file", "create_file"),
+    "edit": ("edit_file",),
+    "notebookedit": ("edit_file",),
+    "webfetch": ("web_fetch",),
+    "websearch": ("web_search",),
+}
+
+
+def _translate_tools(names: list[str]) -> list[str]:
+    """Map harness-dialect tool names to YAAH's (case-insensitive);
+    drop anything unmapped. Order preserved, duplicates removed."""
+    out: list[str] = []
+    for n in names:
+        for mapped in _TOOL_ALIASES.get(n.strip().lower(), ()):
+            if mapped not in out:
+                out.append(mapped)
+    return out
 
 
 # Tool sets for the built-ins. Sub-agents never get ask_user (they cannot
@@ -211,31 +260,83 @@ def parse_agent_md(path: Path) -> AgentDef | None:
         name=name,
         description=str(meta.get("description") or "").strip(),
         body=body.strip(),
-        tools=_str_list(meta.get("tools")) or None,
-        disallowed_tools=_str_list(meta.get("disallowedTools")),
+        tools=_translated_tools_or_none(_str_list(meta.get("tools"))),
+        disallowed_tools=_translate_tools(_str_list(meta.get("disallowedTools"))),
         max_turns=max_turns,
     )
 
 
+def _translated_tools_or_none(names: list[str]) -> list[str] | None:
+    """Translate a definition's tools list; an empty RESULT (no names, or
+    none surviving translation) becomes None = inherit all, so dialect
+    misses degrade to capable rather than to a dead empty toolset."""
+    translated = _translate_tools(names)
+    return translated or None
+
+
 def scan_agents() -> dict[str, AgentDef]:
-    """Rescan AGENTS_DIR and replace the cache. Idempotent; never raises.
-    Built-ins always win over a user file with the same name."""
+    """Rescan AGENTS_DIR plus every skill's shipped agents/ folder and
+    replace the cache. Idempotent; never raises.
+
+    Precedence when the same name appears in multiple sources:
+    built-ins > skill-shipped > user files. A skill's definition wins
+    over a same-name user override (skill upgrades re-tune behavior),
+    mirroring how skill seeding leaves an existing install alone but a
+    bundled skill always describes its own agents.
+    """
     global _agents, _scanned
-    found: dict[str, AgentDef] = {}
+    user: dict[str, AgentDef] = {}
     if AGENTS_DIR.is_dir():
         try:
             entries = sorted(AGENTS_DIR.iterdir())
         except OSError:
             entries = []
         for child in entries[: MAX_AGENTS * 4]:
-            if len(found) >= MAX_AGENTS:
+            if len(user) >= MAX_AGENTS:
                 break
             if child.is_file() and child.suffix == ".md":
                 agent = parse_agent_md(child)
                 if agent is not None and agent.name not in _BUILTINS:
-                    found[agent.name] = agent
+                    agent.from_skill = False
+                    user[agent.name] = agent
+    skill_agents = _scan_skill_agents()
+    found: dict[str, AgentDef] = dict(user)
+    found.update(skill_agents)  # skill defs beat user files
     _agents = found
     _scanned = True
+    return found
+
+
+def _scan_skill_agents() -> dict[str, AgentDef]:
+    """Agent definitions shipped INSIDE skill folders: any registered
+    skill directory may carry an agents/ subdir of .md defs (the same
+    convention upstream harnesses and impeccable's own Codex layout
+    use). Registered under the definition's own name, so the skill's
+    spawn instructions ("spawn the shipped impeccable-motion-reviewer")
+    resolve without prefixing. Built-ins are never shadowed; per-source
+    files, later-sorted skill dirs win within the skill tier."""
+    found: dict[str, AgentDef] = {}
+    for skill in sorted(skill_registry.list_skills(), key=lambda s: s["path"]):
+        base = Path(skill["path"])
+        # The registry's path field points at the skill's SKILL.md file;
+        # defs live in the skill FOLDER's agents/ subdir.
+        if base.is_file() or base.suffix == ".md":
+            base = base.parent
+        agents_dir = base / "agents"
+        if not agents_dir.is_dir():
+            continue
+        try:
+            entries = sorted(agents_dir.iterdir())
+        except OSError:
+            continue
+        for child in entries:
+            if len(found) >= MAX_AGENTS:
+                return found
+            if child.is_file() and child.suffix == ".md":
+                agent = parse_agent_md(child)
+                if agent is not None and agent.name not in _BUILTINS:
+                    agent.from_skill = True
+                    found[agent.name] = agent
     return found
 
 

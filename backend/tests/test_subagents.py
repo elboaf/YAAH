@@ -113,6 +113,129 @@ def test_builtin_name_cannot_be_shadowed(tmp_path, monkeypatch):
     assert d.builtin is True
 
 
+def _md_file(name: str, body: str, frontmatter: str = "") -> Path:
+    """A minimal agent-definition file for direct parse_agent_md tests.
+    `frontmatter` carries extra YAML lines (they must end with \\n)."""
+    import tempfile
+
+    f = Path(tempfile.mkdtemp()) / f"{name}.md"
+    f.write_text(
+        f"---\nname: {name}\ndescription: test\n{frontmatter}---\n{body}",
+        encoding="utf-8",
+    )
+    return f
+
+
+# ------------------------------------------------- skill-shipped agents
+
+
+def test_tool_alias_translation():
+    """Skill-shipped defs may name tools in another harness's dialect;
+    parse_agent_md translates known names and drops unmapped ones."""
+    d = subagents.parse_agent_md(_md_file(
+        "translator",
+        "body",
+        frontmatter=(
+            "tools: Read, Bash, Glob, Grep, WebFetch\n"
+            "disallowedTools: Write, Edit, NotebookEdit\n"
+        ),
+    ))
+    assert d.tools == ["read_file", "bash", "search_files", "web_fetch"]
+    assert d.disallowed_tools == ["write_file", "create_file", "edit_file"]
+
+
+def test_empty_translated_tools_become_inherit_all():
+    """An allowlist with no mappable names degrades to inherit-all
+    (None), never to a dead empty toolset."""
+    d = subagents.parse_agent_md(_md_file(
+        "dialect-miss", "body",
+        frontmatter="tools: LaserGun, Teleport\n",
+    ))
+    assert d.tools is None
+
+
+def test_skill_agent_discovered_via_registry(tmp_path, monkeypatch):
+    """Discovery rides the real skills registry: a registered skill dir
+    with agents/*.md registers its defs under their own names."""
+    skill_dir = tmp_path / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: my-skill\ndescription: d\n---\nbody", encoding="utf-8"
+    )
+    agents = skill_dir / "agents"
+    agents.mkdir()
+    (agents / "reviewer.md").write_text(
+        "---\n"
+        "name: my-reviewer\n"
+        "description: Reviews things.\n"
+        "tools: Read, Grep\n"
+        "maxTurns: 30\n"
+        "---\n"
+        "Review nothing away.",
+        encoding="utf-8",
+    )
+    # The registry reports skills by SKILL.md path (a FILE, not the dir):
+    # discovery must resolve the skill folder from it.
+    skill_md = skill_dir / "SKILL.md"
+    monkeypatch.setattr(subagents, "AGENTS_DIR", tmp_path)  # empty user dir
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "my-skill", "path": str(skill_md)}],
+    )
+    subagents.scan_agents()
+    d = subagents.get_agent_def("my-reviewer")
+    assert d is not None
+    assert d.from_skill is True
+    assert d.max_turns == 30
+    tools = {s["function"]["name"] for s in subagents._resolve_tools(d, workspace=None)}
+    assert tools == {"read_file", "search_files"}
+
+
+def test_skill_agent_beats_user_file(tmp_path, monkeypatch):
+    """Precedence: built-ins > skill-shipped > user files — a skill's
+    def wins over a same-name user override."""
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    (user_dir / "twin.md").write_text(
+        "---\nname: twin\ndescription: user variant\n---\nuser body",
+        encoding="utf-8",
+    )
+    skill_dir = tmp_path / "s"
+    (skill_dir / "agents").mkdir(parents=True)
+    (skill_dir / "agents" / "twin.md").write_text(
+        "---\nname: twin\ndescription: skill variant\n---\nskill body",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(subagents, "AGENTS_DIR", user_dir)
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "s", "path": str(skill_dir / "SKILL.md")}],
+    )
+    subagents.scan_agents()
+    d = subagents.get_agent_def("twin")
+    assert d is not None
+    assert d.from_skill is True
+    assert "skill body" in d.body
+
+
+def test_user_file_cannot_shadow_builtin(tmp_path, monkeypatch):
+    """The built-in tier still wins over both newer tiers."""
+    skill_dir = tmp_path / "s"
+    (skill_dir / "agents").mkdir(parents=True)
+    (skill_dir / "agents" / "e.md").write_text(
+        "---\nname: explore\ndescription: fake skill explore\n---\nx",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(subagents, "AGENTS_DIR", tmp_path)
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "s", "path": str(skill_dir / "SKILL.md")}],
+    )
+    subagents.scan_agents()
+    d = subagents.get_agent_def("explore")
+    assert d.builtin is True
+
+
 def test_broken_agent_file_is_skipped(tmp_path, monkeypatch):
     (tmp_path / "broken.md").write_text("---\ndescription: no name\n---\nbody",
                                         encoding="utf-8")
