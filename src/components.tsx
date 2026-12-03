@@ -985,20 +985,24 @@ export function ToolCallRow({ tc }: { tc: ToolCall }) {
   const [open, setOpen] = useState(false)
   const args = (tc.args ?? {}) as Record<string, unknown>
 
-  // Generated/enlarged images (generate_image, upscale_image): the image
-  // IS the message. Render it directly in the tape instead of behind the
-  // [+] expander - the user should see the artwork the moment it lands,
-  // not a collapsed tool row. Backend marks these results display:"inline";
-  // the fallback name check covers generate_image results streamed before
-  // the marker existed.
+  // Generated/enlarged/shown images (generate_image, upscale_image,
+  // show_image): the image IS the message. Render it directly in the tape
+  // instead of behind the [+] expander - the user should see the artwork
+  // the moment it lands, not a collapsed tool row. Marker-driven: the
+  // backend marks these results display:"inline"; the name fallback covers
+  // generate_image results streamed before the marker existed.
   const resultObjInline = tc.result && typeof tc.result === 'object' ? (tc.result as Record<string, unknown>) : null
-  const inlineTool = tc.name === 'generate_image' || tc.name === 'upscale_image'
+  const inlineTool =
+    (resultObjInline?.display === 'inline') ||
+    tc.name === 'generate_image' ||
+    tc.name === 'upscale_image'
   if (inlineTool && resultObjInline && !resultObjInline.error) {
     const inlineRel = typeof resultObjInline.image === 'string' ? resultObjInline.image : ''
     const inlineRels = Array.isArray(resultObjInline.images) ? resultObjInline.images.filter((v): v is string => typeof v === 'string' && !!v) : []
     const inlineImages = inlineRel ? [inlineRel, ...inlineRels] : inlineRels
     if (inlineImages.length > 0) {
       const savedTo = typeof resultObjInline.saved_to === 'string' ? resultObjInline.saved_to : ''
+      const inlineAlt = tc.name === 'show_image' ? 'shown image' : 'generated image'
       return (
         <div className="my-1 font-mono text-[11px] terminal-text">
           {/* Audit parity with every other tool row: the chip toggles an
@@ -1016,7 +1020,7 @@ export function ToolCallRow({ tc }: { tc: ToolCall }) {
               <img
                 key={i}
                 src={imageSrc(imgRel)}
-                alt="generated image"
+                alt={inlineAlt}
                 title="click to open full size"
                 className="max-h-64 cursor-zoom-in rounded"
                 onClick={() => useAgent.getState().setLightboxSrc(imgRel)}

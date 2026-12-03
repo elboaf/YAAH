@@ -26,17 +26,21 @@ export interface EmissionSegment {
   anchor?: ToolCall
 }
 
-/** #401: a FINISHED generate_image / upscale_image result anchors inline in
- *  the message flow - the artwork IS the message, exactly like an answered
- *  ask_user card. Only successful results that carry at least one stored
- *  image rel qualify; running calls, failures, and non-image payloads stay
- *  in the collapsed trace (where ToolCallRow's own inline branch still
- *  reaches them through the expander). */
+/** #401: a FINISHED inline-marked image result anchors in the message flow
+ *  - the artwork IS the message, exactly like an answered ask_user card.
+ *  Marker-driven: any tool the backend marks display:"inline"
+ *  (generate_image, upscale_image, show_image - and future tools) qualifies;
+ *  the name fallback covers generate_image results streamed before the
+ *  marker existed. Only successful results that carry at least one stored
+ *  image rel qualify - a marker without an image never anchors (no phantom
+ *  artwork) - and running calls, failures, and non-inline payloads (a
+ *  view_image observation) stay in the collapsed trace, where ToolCallRow's
+ *  own inline branch or the #50 expander render still reaches them. */
 export function isInlineImageAnchor(t: ToolCall): boolean {
-  if (t.name !== 'generate_image' && t.name !== 'upscale_image') return false
   if (t.result === undefined || t.result === null || typeof t.result !== 'object') return false
   const r = t.result as Record<string, unknown>
   if (r.error) return false
+  if (r.display !== 'inline' && t.name !== 'generate_image' && t.name !== 'upscale_image') return false
   const one = typeof r.image === 'string' && r.image ? 1 : 0
   const many = Array.isArray(r.images)
     ? r.images.filter((v) => typeof v === 'string' && !!v).length
