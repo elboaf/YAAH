@@ -113,6 +113,131 @@ def test_builtin_name_cannot_be_shadowed(tmp_path, monkeypatch):
     assert d.builtin is True
 
 
+def _md_file(name: str, body: str, frontmatter: str = "") -> Path:
+    """A minimal agent-definition file for direct parse_agent_md tests.
+    `frontmatter` carries extra YAML lines (they must end with \\n)."""
+    import tempfile
+
+    f = Path(tempfile.mkdtemp()) / f"{name}.md"
+    f.write_text(
+        f"---\nname: {name}\ndescription: test\n{frontmatter}---\n{body}",
+        encoding="utf-8",
+    )
+    return f
+
+
+# ------------------------------------------------- skill-shipped agents
+
+
+def test_tool_alias_translation():
+    """Skill-shipped defs may name tools in another harness's dialect;
+    parse_agent_md translates known names and drops unmapped ones."""
+    d = subagents.parse_agent_md(_md_file(
+        "translator",
+        "body",
+        frontmatter=(
+            "tools: Read, Bash, Glob, Grep, WebFetch\n"
+            "disallowedTools: Write, Edit, NotebookEdit\n"
+        ),
+    ))
+    assert d.tools == ["read_file", "view_image", "bash", "search_files", "web_fetch"]
+    assert d.disallowed_tools == ["write_file", "create_file", "edit_file"]
+
+
+def test_empty_translated_tools_become_inherit_all():
+    """An allowlist with no mappable names degrades to inherit-all
+    (None), never to a dead empty toolset."""
+    d = subagents.parse_agent_md(_md_file(
+        "dialect-miss", "body",
+        frontmatter="tools: LaserGun, Teleport\n",
+    ))
+    assert d.tools is None
+
+
+def test_skill_agent_discovered_via_registry(tmp_path, monkeypatch):
+    """Discovery rides the real skills registry: a registered skill dir
+    with agents/*.md registers its defs under their own names."""
+    skill_dir = tmp_path / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: my-skill\ndescription: d\n---\nbody", encoding="utf-8"
+    )
+    agents = skill_dir / "agents"
+    agents.mkdir()
+    (agents / "reviewer.md").write_text(
+        "---\n"
+        "name: my-reviewer\n"
+        "description: Reviews things.\n"
+        "tools: Read, Grep\n"
+        "maxTurns: 30\n"
+        "---\n"
+        "Review nothing away.",
+        encoding="utf-8",
+    )
+    # The registry reports skills by SKILL.md path (a FILE, not the dir):
+    # discovery must resolve the skill folder from it.
+    skill_md = skill_dir / "SKILL.md"
+    monkeypatch.setattr(subagents, "AGENTS_DIR", tmp_path)  # empty user dir
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "my-skill", "path": str(skill_md)}],
+    )
+    subagents.scan_agents()
+    d = subagents.get_agent_def("my-reviewer")
+    assert d is not None
+    assert d.from_skill is True
+    assert d.max_turns == 30
+    tools = {s["function"]["name"] for s in subagents._resolve_tools(d, workspace=None)}
+    # `read` maps to read_file + view_image (Claude's Read renders local
+    # images too — the image channel rides the text one)
+    assert tools == {"read_file", "view_image", "search_files"}
+
+
+def test_skill_agent_beats_user_file(tmp_path, monkeypatch):
+    """Precedence: built-ins > skill-shipped > user files — a skill's
+    def wins over a same-name user override."""
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    (user_dir / "twin.md").write_text(
+        "---\nname: twin\ndescription: user variant\n---\nuser body",
+        encoding="utf-8",
+    )
+    skill_dir = tmp_path / "s"
+    (skill_dir / "agents").mkdir(parents=True)
+    (skill_dir / "agents" / "twin.md").write_text(
+        "---\nname: twin\ndescription: skill variant\n---\nskill body",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(subagents, "AGENTS_DIR", user_dir)
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "s", "path": str(skill_dir / "SKILL.md")}],
+    )
+    subagents.scan_agents()
+    d = subagents.get_agent_def("twin")
+    assert d is not None
+    assert d.from_skill is True
+    assert "skill body" in d.body
+
+
+def test_user_file_cannot_shadow_builtin(tmp_path, monkeypatch):
+    """The built-in tier still wins over both newer tiers."""
+    skill_dir = tmp_path / "s"
+    (skill_dir / "agents").mkdir(parents=True)
+    (skill_dir / "agents" / "e.md").write_text(
+        "---\nname: explore\ndescription: fake skill explore\n---\nx",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(subagents, "AGENTS_DIR", tmp_path)
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "s", "path": str(skill_dir / "SKILL.md")}],
+    )
+    subagents.scan_agents()
+    d = subagents.get_agent_def("explore")
+    assert d.builtin is True
+
+
 def test_broken_agent_file_is_skipped(tmp_path, monkeypatch):
     (tmp_path / "broken.md").write_text("---\ndescription: no name\n---\nbody",
                                         encoding="utf-8")
@@ -210,6 +335,162 @@ async def test_sub_agent_runs_tools(fake_model, tmp_path):
     tool_entry = result["transcript"][2]
     assert tool_entry["tool_call_id"] == "c1"
     assert "hello" in tool_entry["content"]
+
+
+def _seed_test_image() -> str:
+    """A 1x1 PNG under IMAGES_ROOT; returns its store rel path (the
+    shape a view_image result carries under result["image"])."""
+    import base64
+
+    from backend.agent import imagedata
+
+    imagedata.IMAGES_ROOT.mkdir(parents=True, exist_ok=True)
+    rel = "subagent-test-1x1.png"
+    (imagedata.IMAGES_ROOT / rel).write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
+        "YPj/HwADAgH/eL9GkQAAAABJRU5ErkJggg=="
+    ))
+    return rel
+
+
+def _view_image_script(fake_model, monkeypatch, rel):
+    """Two-turn script: the sub calls view_image, then answers. The
+    executor is faked to return the view_image result shape."""
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "v1", "type": "function",
+            "function": {"name": "view_image", "arguments": json.dumps({"url": rel})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    ])
+    fake_model.append([
+        {"type": "content", "text": "seen it"},
+        {"type": "finish"},
+    ])
+
+    async def fake_exec(name, args, path, **kw):
+        assert name == "view_image"
+        return {"note": "attached", "image": rel}
+
+    monkeypatch.setattr(subagents, "execute_tool", fake_exec)
+
+
+def _last_tool_message(fake_model):
+    return [
+        m for m in fake_model.messages[-1] if m["role"] == "tool"
+    ][-1]
+
+
+@pytest.mark.asyncio
+async def test_tool_result_image_becomes_image_part(fake_model, tmp_path, monkeypatch):
+    """Text-only tool messages made every sub-agent blind to images:
+    a result carrying an image (view_image shape) must reach the sub's
+    LLM call as a multimodal parts list, or image-reviewing skill agents
+    (impeccable motion reviewer) review nothing (CodeRabbit on #969)."""
+    rel = _seed_test_image()
+    _view_image_script(fake_model, monkeypatch, rel)
+
+    async def fake_cap(api_base, model):
+        return True  # vision-capable provider
+
+    monkeypatch.setattr("backend.agent.vision.capability_capped", fake_cap)
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("explore"), "look", str(tmp_path)
+    )
+    assert result["status"] == "completed"
+    msg = _last_tool_message(fake_model)
+    assert isinstance(msg["content"], list)
+    types = [p["type"] for p in msg["content"]]
+    assert "image_url" in types
+    url = next(
+        p["image_url"]["url"] for p in msg["content"] if p["type"] == "image_url"
+    )
+    assert url.startswith("data:image/png;base64,")
+
+
+@pytest.mark.asyncio
+async def test_motion_reviewer_allowlist_delivers_png(fake_model, tmp_path, monkeypatch):
+    """End-to-end through the motion reviewer's REAL upstream def: its
+    Claude-dialect allowlist (Read, Bash, Glob, Grep) must translate so
+    PNG evidence reaches its LLM call — Claude's Read renders local
+    images, so `read` maps to read_file + view_image; without the image
+    channel the reviewer reviews text-garbage (CodeRabbit round 2)."""
+    skill_dir = tmp_path / "impeccable"
+    (skill_dir / "agents").mkdir(parents=True)
+    src = Path(__file__).parent.parent / "bundled_skills" / "impeccable" / "agents"
+    for f in src.glob("*.md"):
+        (skill_dir / "agents" / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+    skill_md = skill_dir / "SKILL.md"
+    (skill_md).write_text(
+        "---\nname: impeccable\ndescription: d\n---\nbody", encoding="utf-8"
+    )
+    monkeypatch.setattr(subagents, "AGENTS_DIR", tmp_path)
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "impeccable", "path": str(skill_md)}],
+    )
+    subagents.scan_agents()
+    defn = subagents.get_agent_def("impeccable-motion-reviewer")
+    assert defn is not None and defn.from_skill is True
+    tools = {s["function"]["name"] for s in subagents._resolve_tools(defn)}
+    assert tools == {"read_file", "bash", "search_files", "view_image"}
+
+    rel = _seed_test_image()
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "v1", "type": "function",
+            "function": {"name": "view_image", "arguments": json.dumps({"url": rel})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    ])
+    fake_model.append([
+        {"type": "content", "text": "motion reviewed"},
+        {"type": "finish"},
+    ])
+
+    async def fake_exec(name, args, path, **kw):
+        assert name == "view_image"
+        return {"note": "attached", "image": rel}
+
+    monkeypatch.setattr(subagents, "execute_tool", fake_exec)
+
+    async def fake_cap(api_base, model):
+        return True
+
+    monkeypatch.setattr("backend.agent.vision.capability_capped", fake_cap)
+    result = await subagents.run_sub_agent(defn, "review the filmstrip", str(tmp_path))
+    assert result["status"] == "completed"
+    msg = _last_tool_message(fake_model)
+    assert isinstance(msg["content"], list)
+    assert "image_url" in [p["type"] for p in msg["content"]]
+    url = next(
+        p["image_url"]["url"] for p in msg["content"] if p["type"] == "image_url"
+    )
+    assert url.startswith("data:image/png;base64,")
+    assert result["output"] == "motion reviewed"
+
+
+@pytest.mark.asyncio
+async def test_tool_result_image_stripped_for_non_vision(fake_model, tmp_path, monkeypatch):
+    """A DEFINITIVELY non-vision provider gets the pixels stripped and a
+    text-only tool message (the text part survives), mirroring the
+    parent loop's #430 proactive strip — the #428 reactive retry is not
+    wired in the sub runner."""
+    rel = _seed_test_image()
+    _view_image_script(fake_model, monkeypatch, rel)
+
+    async def fake_cap(api_base, model):
+        return False  # definitively non-vision
+
+    monkeypatch.setattr("backend.agent.vision.capability_capped", fake_cap)
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("explore"), "look", str(tmp_path)
+    )
+    assert result["status"] == "completed"
+    msg = _last_tool_message(fake_model)
+    assert isinstance(msg["content"], str)
+    assert "image_url" not in msg["content"]
+    assert "attached" in msg["content"]  # the text part survived the strip
 
 
 @pytest.mark.asyncio
