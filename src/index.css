@@ -655,48 +655,72 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
    (the menu is the label). Picker labels scroll (mono marquee) only when
    they overflow their clipped width. */
 /* Composer skill chips (#711): real inline SkillChipNodes that serialize to
-   `$name` tokens. They were rendering as bare `$name` text with no styling
-   (no `.skill-chip` rule existed), so a chip looked like plain text. This
-   gives the chip a legible pill, monospace to match the composer, a subtle
-   indigo fill, and a hover affordance. The span is contenteditable=false, so
-   the browser keeps it atomic (one backspace removes the whole chip). */
+   `$name` tokens. Ledger-tag design (user pick A, 2026-12-03): the chip is a
+   record in the mission-control ledger — hairline outline on the app floor,
+   an indigo status dot (The Color Is State Rule: indigo reports "skill
+   loaded", it does not decorate), and a SKILL micro-label in machine voice.
+   The face shows the skill name only, no `$` glyph; serialization still
+   emits `$name` (SkillChipNode.getSerializedToken), so the send path is
+   untouched. The span is contenteditable=false, so the browser keeps it
+   atomic (one backspace removes the whole chip). */
 .skill-chip {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   vertical-align: baseline;
   font-family: var(--font-mono, ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace);
-  font-size: 0.8125rem;
-  line-height: 1.2;
-  color: #c4b5fd; /* violet-300 */
-  background-color: rgba(139, 92, 246, 0.16); /* violet-500 @16% */
-  border: 1px solid rgba(139, 92, 246, 0.4);
-  border-radius: 5px;
-  padding: 0 6px 0 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #a5b4fc; /* indigo-300 */
+  background-color: transparent;
+  border: 1px solid #333333; /* zinc-700 in the retuned ladder (hairline) */
+  border-radius: 4px;
+  padding: 1px 8px;
   margin: 0 1px;
   white-space: nowrap;
   cursor: default;
   user-select: none;
 }
-/* The chip label. Kept separate so the remove × can sit beside it. */
+/* Status dot: indigo reports "skill loaded" — color as state, not paint. */
+.skill-chip__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 4px; /* sm token; clamps to a circle on a 5px box */
+  background-color: #818cf8; /* indigo-400 */
+  flex: none;
+}
+/* Machine-voice micro-label, uppercase per the terminal identity. */
+.skill-chip__tag {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: #8a8a8a; /* zinc-500 muted ink */
+}
+/* The chip name. Kept separate so the remove × can sit beside it. */
 .skill-chip__label {
   line-height: 1;
 }
-/* Remove affordance on the pill. Clicking it deletes the chip's `$name`
-   token from the serialized text (the composer is controlled, so removal is
-   a text change the value-sync rebuild renders). Backspace cannot reach an
-   inline element node, so the pill click is the reliable removal. */
+/* Remove affordance on the ledger tag. Hidden at rest so the resting chip
+   reads dot + tag + name only; it reveals on chip hover or keyboard focus.
+   Clicking it deletes the chip's `$name` token from the serialized text
+   (the composer is controlled, so removal is a text change the value-sync
+   rebuild renders). Backspace cannot reach an inline element node, so the
+   button click is the reliable removal. */
 .skill-chip__remove {
-  margin-left: 4px;
-  padding-left: 4px;
-  border-left: 1px solid rgba(139, 92, 246, 0.4);
+  margin-left: 2px;
   cursor: pointer;
-  color: #c4b5fd;
-  opacity: 0.5;
+  color: #8a8a8a;
+  opacity: 0;
   transition: opacity 0.12s ease-out, color 0.12s ease-out;
   font-size: 0.9em;
 }
+.skill-chip:hover .skill-chip__remove,
+.skill-chip__remove:focus-visible {
+  opacity: 0.7;
+}
 .skill-chip__remove:hover {
   opacity: 1;
-  color: #ffffff;
+  color: #e6e6e6; /* bright ink (zinc-200 in the retuned ladder) */
 }
 
 .imp-composer-wrap { min-width: 0; }
