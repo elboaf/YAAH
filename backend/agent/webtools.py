@@ -289,6 +289,28 @@ async def view_image(url, workspace=None):
     from backend.agent.imagedata import save_bytes
 
     s = str(url or "").strip()
+    if not s:
+        # Empty-args glitch (2026-12-03, z.ai): one gateway instance in the
+        # provider's pool drops argument deltas for this tool's schema (the
+        # only anyOf-shaped schema in the set), so the call lands with
+        # url="". The old fallthrough reported "local image file not found:
+        # " — a lie about a file that was never named, which the model then
+        # path-hunted around and imitated (the next turns replayed the same
+        # empty-args call as their template). The error below must teach:
+        # what actually happened, that a RETRY of the identical call is the
+        # fix (fresh request routes to a working instance), and the correct
+        # call shape to imitate. See issue (show_image empty args).
+        return {
+            "error": (
+                "view_image arrived with NO arguments: the url parameter "
+                "was empty. Your argument did not reach the tool (provider "
+                "tool-call glitch, not a missing file). Do NOT retry with a "
+                "different tool or hunt for the file - REPEAT the same "
+                "view_image call unchanged; the retry carries the argument. "
+                'Correct shape: view_image(url="C:/path/to/image.png")'
+            ),
+            "url": "",
+        }
     raw = b""
     ctype = ""
 
@@ -394,6 +416,24 @@ async def show_image(path=None, url=None, workspace=None):
     s = (str(url) if url is not None else None) or (
         str(path) if path is not None else "")
     s = s.strip()
+    if not s:
+        # Same empty-args glitch as view_image above (shared root cause and
+        # fix rationale): teach the model what happened and that repeating
+        # the SAME call - not improvising around it - is the recovery.
+        return {
+            "error": (
+                "show_image arrived with NO arguments: both path and url "
+                "were empty. Your argument did not reach the tool (provider "
+                "tool-call glitch, not a missing file). Do NOT retry with a "
+                "different tool or hunt for the file - REPEAT the same "
+                "show_image call unchanged; the retry carries the argument. "
+                'Correct shape: show_image(path="C:/path/to/image.png") '
+                '(or show_image(path="workspace/rel.png"), or show_image('
+                'url="https://..."), or an image-store handle like '
+                'show_image(path="generate_image/<hash>.png"))'
+            ),
+            "url": "",
+        }
     raw = b""
     ctype = ""
 
