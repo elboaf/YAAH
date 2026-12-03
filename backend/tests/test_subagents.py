@@ -140,7 +140,7 @@ def test_tool_alias_translation():
             "disallowedTools: Write, Edit, NotebookEdit\n"
         ),
     ))
-    assert d.tools == ["read_file", "bash", "search_files", "web_fetch"]
+    assert d.tools == ["read_file", "view_image", "bash", "search_files", "web_fetch"]
     assert d.disallowed_tools == ["write_file", "create_file", "edit_file"]
 
 
@@ -188,7 +188,9 @@ def test_skill_agent_discovered_via_registry(tmp_path, monkeypatch):
     assert d.from_skill is True
     assert d.max_turns == 30
     tools = {s["function"]["name"] for s in subagents._resolve_tools(d, workspace=None)}
-    assert tools == {"read_file", "search_files"}
+    # `read` maps to read_file + view_image (Claude's Read renders local
+    # images too — the image channel rides the text one)
+    assert tools == {"read_file", "view_image", "search_files"}
 
 
 def test_skill_agent_beats_user_file(tmp_path, monkeypatch):
@@ -404,6 +406,68 @@ async def test_tool_result_image_becomes_image_part(fake_model, tmp_path, monkey
         p["image_url"]["url"] for p in msg["content"] if p["type"] == "image_url"
     )
     assert url.startswith("data:image/png;base64,")
+
+
+@pytest.mark.asyncio
+async def test_motion_reviewer_allowlist_delivers_png(fake_model, tmp_path, monkeypatch):
+    """End-to-end through the motion reviewer's REAL upstream def: its
+    Claude-dialect allowlist (Read, Bash, Glob, Grep) must translate so
+    PNG evidence reaches its LLM call — Claude's Read renders local
+    images, so `read` maps to read_file + view_image; without the image
+    channel the reviewer reviews text-garbage (CodeRabbit round 2)."""
+    skill_dir = tmp_path / "impeccable"
+    (skill_dir / "agents").mkdir(parents=True)
+    src = Path(__file__).parent.parent / "bundled_skills" / "impeccable" / "agents"
+    for f in src.glob("*.md"):
+        (skill_dir / "agents" / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+    skill_md = skill_dir / "SKILL.md"
+    (skill_md).write_text(
+        "---\nname: impeccable\ndescription: d\n---\nbody", encoding="utf-8"
+    )
+    monkeypatch.setattr(subagents, "AGENTS_DIR", tmp_path)
+    monkeypatch.setattr(
+        subagents.skill_registry, "list_skills",
+        lambda: [{"name": "impeccable", "path": str(skill_md)}],
+    )
+    subagents.scan_agents()
+    defn = subagents.get_agent_def("impeccable-motion-reviewer")
+    assert defn is not None and defn.from_skill is True
+    tools = {s["function"]["name"] for s in subagents._resolve_tools(defn)}
+    assert tools == {"read_file", "bash", "search_files", "view_image"}
+
+    rel = _seed_test_image()
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "v1", "type": "function",
+            "function": {"name": "view_image", "arguments": json.dumps({"url": rel})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    ])
+    fake_model.append([
+        {"type": "content", "text": "motion reviewed"},
+        {"type": "finish"},
+    ])
+
+    async def fake_exec(name, args, path, **kw):
+        assert name == "view_image"
+        return {"note": "attached", "image": rel}
+
+    monkeypatch.setattr(subagents, "execute_tool", fake_exec)
+
+    async def fake_cap(api_base, model):
+        return True
+
+    monkeypatch.setattr("backend.agent.vision.capability_capped", fake_cap)
+    result = await subagents.run_sub_agent(defn, "review the filmstrip", str(tmp_path))
+    assert result["status"] == "completed"
+    msg = _last_tool_message(fake_model)
+    assert isinstance(msg["content"], list)
+    assert "image_url" in [p["type"] for p in msg["content"]]
+    url = next(
+        p["image_url"]["url"] for p in msg["content"] if p["type"] == "image_url"
+    )
+    assert url.startswith("data:image/png;base64,")
+    assert result["output"] == "motion reviewed"
 
 
 @pytest.mark.asyncio

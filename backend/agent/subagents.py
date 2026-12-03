@@ -114,8 +114,15 @@ _TOOL_ALIASES: dict[str, tuple[str, ...]] = {
     "load_skill": ("load_skill",),
     "todowrite": ("TodoWrite",),
     "todoread": ("TodoRead",),
-    # other harnesses' dialects (Claude Code / Agent Skills ecosystem)
-    "read": ("read_file",),
+    # other harnesses' dialects (Claude Code / Agent Skills ecosystem).
+    # Claude's Read both reads text files AND renders local images; in
+    # YAAH those are two tools, so `read` maps to both — without
+    # view_image an image-reviewing agent (impeccable's motion reviewer)
+    # receives its PNG evidence as decoded-text garbage. view_image also
+    # accepts http URLs (an overgrant vs Claude's local-only Read);
+    # accepted because the defs' bodies already forbid page/browser use
+    # and there is no local-only image tool to map to instead.
+    "read": ("read_file", "view_image"),
     "glob": ("search_files",),
     "grep": ("search_files",),
     "write": ("write_file", "create_file"),
