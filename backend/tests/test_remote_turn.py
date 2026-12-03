@@ -6,6 +6,7 @@ import pytest
 
 from backend.agent.remote_turn import (
     RemoteTurnConflict,
+    RemoteTurnIdentityError,
     RemoteTurnUnavailable,
     begin_remote_turn,
 )
@@ -170,11 +171,30 @@ async def test_unknown_owner_offline_and_lease_or_revision_conflicts_fail_closed
 @pytest.mark.asyncio
 async def test_workspace_owner_mismatch_is_rejected_before_any_tool_or_commit():
     owner = FakeSession("host-a")
-    with pytest.raises(ValueError, match="workspace owner"):
+    # #976: raised as RemoteTurnIdentityError (also a ValueError) so the
+    # runner can turn the refusal into a clean error event, not a severed
+    # stream; non-stream callers keep the historical ValueError type.
+    with pytest.raises(RemoteTurnIdentityError, match="workspace owner"):
         await begin_remote_turn(
             "host-a", "731", workspace="remote:host-b:C:/repo",
             workspace_owner_id="host-a", session_resolver=_resolver(owner),
         )
+    assert owner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_empty_owner_workspace_is_rejected_before_any_tool_or_commit():
+    """#976 regression: 'remote:' / 'remote::' parse to an ('', '') tuple,
+    which used to slip past every 'parse_ns(...) is None' guard until
+    begin_remote_turn raised a bare ValueError that escaped the runner's
+    RemoteTurnError contract and severed the stream (HTTP 500)."""
+    owner = FakeSession("host-a")
+    for workspace in ("remote:", "remote::"):
+        with pytest.raises(RemoteTurnIdentityError, match="must include an owner"):
+            await begin_remote_turn(
+                "host-a", "731", workspace=workspace,
+                session_resolver=_resolver(owner),
+            )
     assert owner.calls == []
 
 
