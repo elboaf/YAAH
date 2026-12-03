@@ -23,6 +23,7 @@ Execution contract (v1):
 """
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -43,6 +44,8 @@ from backend.agent.tools import (
     workspace_root,
 )
 
+log = logging.getLogger(__name__)
+
 # ------------------------------------------------------------------ registry
 
 AGENTS_DIR = Path(
@@ -61,6 +64,12 @@ MAX_CONCURRENT = 4
 # clipped by the same budget as any other tool output.
 MAX_RESULT_CHARS = 20_000
 MAX_TRANSCRIPT_CHARS = 200_000
+# Surfaced on the sub-agent result (the chip renders the note) when
+# the #428 reactive image-rejection retry fired (#974).
+IMAGE_RETRY_RESULT_NOTE = (
+    "provider rejected image input; retried once text-only with the "
+    "file paths intact"
+)
 # When the parent turn dies mid-batch (Stop aborted the stream, client
 # disconnected), the batch gets this many seconds to shut down via the
 # cancel event and return partial results before it is hard-cancelled.
@@ -680,11 +689,15 @@ async def _run_sub_agent_turn(
     async def _consume() -> None:
         # Image parts in tool results need a vision-capable model: when
         # the provider is DEFINITIVELY non-vision (the #430 probe), strip
-        # the pixels before the first call — the reactive #428 retry is
-        # only wired in the parent loop, not here. Rebinding (not just
-        # mutating) `messages` needs nonlocal so the strip also covers
-        # the grace turn's follow-up call.
+        # the pixels before the first call. When the probe cannot decide
+        # (None), #430's contract says send the pixels and rely on the
+        # reactive #428 retry as the backstop -- so that backstop must
+        # exist here too (issue #974: it was parent-loop-only, and an
+        # unknown probe plus a rejecting provider killed the whole run).
+        # Rebinding (not just mutating) `messages` needs nonlocal so the
+        # strip also covers the grace turn's follow-up call.
         nonlocal messages
+        _vcfg = None
         if model_client.has_image_parts(messages):
             from backend.agent import vision as vision_mod
 
@@ -699,11 +712,46 @@ async def _run_sub_agent_turn(
                 model_client.merge_note_into_first_system(
                     messages, model_client.IMAGE_NOVISION_NOTE
                 )
-        stream = await model_client.chat(
-            messages, tools=tools, stream=True,
-            **({"model": sub_model} if sub_model else {}),
-        )
-        await _consume_stream(stream)
+        # One text-only retry after a provider image-input rejection
+        # (#428, mirrored from the parent loop for #974). The rejection
+        # is raised at header time -- before any stream byte flows -- so
+        # the retry starts with a clean accumulator. One shot: if the
+        # text-only context still fails, it is a real provider problem
+        # and the caller's ModelError path surfaces it.
+        _image_retry_spent = False
+        while True:
+            try:
+                stream = await model_client.chat(
+                    messages, tools=tools, stream=True,
+                    **({"model": sub_model} if sub_model else {}),
+                )
+                await _consume_stream(stream)
+                break
+            except model_client.ModelImageRejected as e:
+                if _image_retry_spent or cancel_ev.is_set():
+                    raise
+                _image_retry_spent = True
+                state["_image_retry"] = True
+                messages, n_stripped = model_client.strip_image_parts(messages)
+                model_client.merge_note_into_first_system(
+                    messages, model_client.IMAGE_REJECTION_NOTE
+                )
+                log.info(
+                    "sub-agent image rejection retry: stripped %d image "
+                    "part(s), retrying text-only (%s)", n_stripped, e,
+                )
+                # The rejection is ground truth: cache it so later turns
+                # on this provider pre-strip without a failed request
+                # (#430), exactly as the parent loop does. Best-effort.
+                try:
+                    if _vcfg is not None:
+                        from backend.agent import vision as vision_mod
+
+                        vision_mod.record_rejection(
+                            _vcfg["api_base"], _vcfg["model"]
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
 
     # Race the model call against cancellation only. A parent Stop must
     # interrupt an in-flight sub-agent model call promptly, not wait for the
@@ -992,6 +1040,7 @@ async def run_sub_agent(
     error: str | None = None
     turns = 0
     grace_note: str | None = None
+    image_retry_note: str | None = None
 
     try:
         # One grace turn past the budget: when the loop exhausts max_turns
@@ -1053,6 +1102,8 @@ async def run_sub_agent(
             # only sum it in when it was actually reported.
             if turn_cost is not None:
                 sub_cost = (sub_cost or 0.0) + turn_cost
+            if state.get("_image_retry"):
+                image_retry_note = IMAGE_RETRY_RESULT_NOTE
             if outcome == "hung" and not cancel_ev.is_set():
                 status = "hung"
                 final_text = (
@@ -1123,6 +1174,11 @@ async def run_sub_agent(
                 # a for-else else-clause).
                 g_outcome: str = "completed"
                 g_turn_cost: float | None = None
+                # Bound even when the call raises ModelError (the
+                # except below leaves it unassigned): the retry-note
+                # fold below must not NameError on an errored grace
+                # call.
+                g_state: dict = {}
                 try:
                     g_outcome, g_state, g_acc, g_turn_cost = (
                         await _run_sub_agent_turn(
@@ -1139,6 +1195,8 @@ async def run_sub_agent(
                 # unknown, a reported (even explicitly zero) cost is summed.
                 if g_turn_cost is not None:
                     sub_cost = (sub_cost or 0.0) + g_turn_cost
+                if g_state.get("_image_retry"):
+                    image_retry_note = IMAGE_RETRY_RESULT_NOTE
                 if g_outcome == "error":
                     pass
                 elif g_outcome == "hung" and not cancel_ev.is_set():
@@ -1219,7 +1277,11 @@ async def run_sub_agent(
         "turns": turns,
         "output": final_text or (f"error: {error}" if error else ""),
         **({"error": error} if error else {}),
-        **({"note": grace_note} if grace_note else {}),
+        **(
+            {"note": _result_note}
+            if (_result_note := grace_note or image_retry_note)
+            else {}
+        ),
         # #1245: the sub's own billed spend (OpenRouter per-call usage.cost
         # summed over the sub's model calls; None = provider without cost
         # reporting). The sub's calls never pass the parent loop's persist.
