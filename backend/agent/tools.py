@@ -805,8 +805,14 @@ TOOLS_SCHEMA += [
                     "path": {"type": "string"},
                     "url": {"type": "string"},
                 },
-                "required": [],
-                "anyOf": [{"required": ["path"]}, {"required": ["url"]}],
+                "required": ["path"],
+                # NO anyOf here (issue #986): small local models fail to
+                # compose arguments for anyOf-shaped schemas - measured
+                # 6/6 empty-{} tool calls on the same model that emits
+                # real args 6/6 once the keyword is removed (url is an
+                # accepted alternative spelling of the same source; the
+                # executor treats them identically, so requiring path
+                # blocks no legal call).
             },
         },
     },
