@@ -956,6 +956,10 @@ async def test_empty_owner_workspace_fails_closed_with_a_clean_error_event(_isol
     session = FakeSession("host-owner")
     _register(session)
     for workspace in ("remote:", "remote::"):
+        # The caller holds the claim (claimed=True); the runner must return
+        # it. Acquire first so the is_running assertion below can actually
+        # fail if release is ever dropped (CodeRabbit round on PR #978).
+        assert await runs.claim("host-owner", "731")
         stream = await _collect(run_remote_turn(
             "host-owner", "731", "hi", workspace, claimed=True))
         events = _events(stream)
