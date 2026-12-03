@@ -1417,45 +1417,18 @@ export function ObjectiveCard({ objective, summary, iteration, todos }: {
   iteration: number
   todos?: TodoItem[]
 }) {
-  const completedCount = todos?.filter((t) => t.status === 'completed').length ?? 0
+  // Design sign-off 2026-12-02: the remote twin mounts the SAME shell as the
+  // local overlay (GoalOverlay, "Instrument" design) in its inline variant —
+  // identical meter, checkbox rows, and state colors in both windows. No
+  // close button in-flow; the transcript scroll owns the space.
   return (
-    <div className="lg-card mb-2" role="status">
-      <div className="lg-head">
-        <span aria-hidden="true" className="lg-caret">◆</span>
-        <span className="lg-title">goal</span>
-        {iteration > 1 && (
-          <span className="lg-sub text-sky-300/90">iteration {iteration}</span>
-        )}
-        {todos && todos.length > 0 && (
-          <span className="lg-sub text-zinc-400">{completedCount}/{todos.length} done</span>
-        )}
-      </div>
-      {/* #893: display-only summary — the verbatim objective stays in the
-          store / message history / agent context; only the rendered text is
-          shortened. #893 part 2: the model line (summary) wins when present;
-          the deterministic cap is the pending + fallback state. */}
-      <div className="px-1 pb-1 pt-1 text-xs leading-snug text-zinc-200">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
-      {todos && todos.length > 0 && (
-        <ul className="px-1 pb-2 pt-1 space-y-0.5">
-          {todos.map((t, i) => (
-            <li key={i} className="flex items-start gap-2 text-[11px] leading-snug">
-              <span className="mt-0.5 shrink-0" aria-hidden="true">
-                {t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '→' : '·'}
-              </span>
-              <span className={
-                t.status === 'completed'
-                  ? 'text-zinc-500 line-through'
-                  : t.status === 'in_progress'
-                    ? 'text-sky-300/90'
-                    : 'text-zinc-300'
-              }>
-                {t.content}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
+    <GoalOverlay
+      objective={objective}
+      summary={summary}
+      iteration={iteration}
+      todos={todos ?? []}
+      variant="inline"
+    />
   )
 }
 
@@ -1475,6 +1448,7 @@ export function GoalOverlay({
   iteration,
   todos,
   onClose,
+  variant = 'overlay',
 }: {
   objective: string
   /** #893 (part 2): the model-produced summary line (display-only; the
@@ -1483,60 +1457,83 @@ export function GoalOverlay({
   summary?: string
   iteration: number
   todos: TodoItem[]
-  onClose: () => void
+  /** Dismiss is an overlay affordance; the inline card (remote transcript)
+   *  has no close. Omitting it drops the × button. */
+  onClose?: () => void
+  /** `overlay` = floating card top-right (local chat); `inline` = in-flow
+   *  card at the top of the transcript (remote twin). One shell, two mounts
+   *  (design sign-off 2026-12-02). */
+  variant?: 'overlay' | 'inline'
 }) {
   const completedCount = todos.filter((t) => t.status === 'completed').length
   return (
     <div
-      className="fixed right-5 top-5 z-[60] w-[min(340px,90vw)] rounded-lg border border-zinc-800/50 bg-zinc-900/95 shadow-2xl flex flex-col max-h-[calc(100vh-7rem)] overflow-hidden"
+      className={`goals-card ${
+        variant === 'inline'
+          ? 'mb-2'
+          : 'fixed right-5 top-5 z-[60] w-[min(340px,90vw)] flex flex-col max-h-[calc(100vh-7rem)]'
+      }`}
       role="status"
       aria-label="Goal checklist"
     >
-      <div className="flex shrink-0 items-center justify-between border-b border-zinc-800/50 px-3 py-2">
-        <div className="flex shrink-0 items-center gap-2 overflow-hidden">
-          <span aria-hidden="true" className="lg-caret">◆</span>
-          <span className="lg-title">goal</span>
-          {iteration > 1 && (
-            <span className="lg-sub text-sky-300/90">iteration {iteration}</span>
-          )}
-          {todos.length > 0 && (
-            <span className="lg-sub">{completedCount}/{todos.length} done</span>
+      <div className="goals-head">
+        <span aria-hidden="true" className="goals-caret">◆</span>
+        <span className="goals-title">goal</span>
+        {iteration > 1 && (
+          <span className="goals-sub goals-sub--sky">iteration {iteration}</span>
+        )}
+        {todos.length > 0 && (
+          <span className="goals-count">{completedCount}/{todos.length} done</span>
+        )}
+        {onClose && (
+          <button
+            onClick={onClose}
+            aria-label="Dismiss goal checklist"
+            title="Dismiss"
+            className="text-zinc-600 hover:text-zinc-300 ml-1"
+          >
+            ×
+          </button>
+        )}
+      </div>
+      {/* Design sign-off 2026-12-02 ("Instrument"): the 2px meter reports the
+          same tally the header counts — fill = done share in the done-state
+          emerald, tip = work in progress in working amber. Hueless when the
+          checklist is empty or complete. */}
+      {todos.length > 0 && (
+        <div className="goals-meter" aria-hidden="true">
+          <div
+            className="goals-meter-fill"
+            style={{ width: `${todos.length ? (completedCount / todos.length) * 100 : 0}%` }}
+          />
+          {completedCount < todos.length && (
+            <div
+              className="goals-meter-tip"
+              style={{ left: `calc(${(completedCount / todos.length) * 100}% - 2px)` }}
+            />
           )}
         </div>
-        <button
-          onClick={onClose}
-          aria-label="Dismiss goal checklist"
-          title="Dismiss"
-          className="text-zinc-600 hover:text-zinc-300"
-        >
-          ×
-        </button>
-      </div>
+      )}
       {/* #893: display-only summary — the verbatim objective stays in the
           store / message history / agent context; only the rendered text is
           shortened. #893 part 2: the model line (summary) wins when present;
-          the deterministic cap is the pending + fallback state. */}
-      <div className="shrink-0 px-3 py-2 text-xs leading-snug text-zinc-200 overflow-x-auto whitespace-pre-wrap break-words">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
-      <ul className="shrink-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3 pt-1">
+          the deterministic cap is the pending + fallback state. The objective
+          is the machine's target, so it sets in machine ink. */}
+      <div className="goals-obj">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
+      <ul className="goals-list">
         {todos.map((t, i) => (
-          <li key={i} className="flex items-start gap-2 text-[11px] leading-snug">
-            <span
-              aria-hidden="true"
-              className={`mt-0.5 shrink-0 ${
-                t.status === 'completed' ? 'text-green-400'
-                  : t.status === 'in_progress' ? 'text-sky-300/90'
-                    : 'text-zinc-600'
-              }`}
-            >
-              {t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '→' : '·'}
-            </span>
+          <li key={i} className="goals-row">
+            {/* checkbox row (design sign-off 2026-12-02): filled emerald box
+                = done, pulsing amber box = working, hairline box = pending.
+                Text ink follows state: struck ghost, bright, machine. */}
+            <span aria-hidden="true" className={`goals-box goals-box--${t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'work' : 'pend'}`} />
             <span
               className={`min-w-0 break-words ${
                 t.status === 'completed'
-                  ? 'text-zinc-500 line-through'
+                  ? 'goals-text--done'
                   : t.status === 'in_progress'
-                    ? 'text-sky-300/90'
-                    : 'text-zinc-300'
+                    ? 'goals-text--work'
+                    : 'goals-text--pend'
               }`}
             >
               {t.content}
@@ -3008,7 +3005,7 @@ export function RemoteTranscriptDialog({
         </div>
       )}
       {!editing && (
-        <footer className="flex items-end gap-2 border-t border-zinc-800 px-4 py-2">
+        <footer className="flex items-end gap-2 border-t border-zinc-700 px-4 py-2">
           <textarea
             aria-label="Message this device chat"
             className="min-h-9 flex-1 resize-none rounded bg-zinc-950 px-2 py-1.5 text-sm text-zinc-200 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-40"
@@ -5471,30 +5468,29 @@ async function setConversationSafe(
 }
 
 /** Bottom-right toast stack (issue #41): failure toasts for scheduled runs
- *  always; success only for agents with notify-on-success. */
+ *  always; success only for agents with notify-on-success. Design sign-off
+ *  2026-12-02 ("Ledger tint"): every toast gets the same solid deep-well
+ *  shell — tinted border + mono micro-label carry the state (NOTICE / DONE /
+ *  ERROR), body text tints from the sanctioned red/emerald families for
+ *  error/done. The old mix (full red/green boxes, borderless neutral) is
+ *  retired; a floating layer keeps its doctrine shadow. */
 function ToastCard({ toast }: { toast: Toast }) {
   const dismiss = useAgent((s) => s.dismissToast)
   useEffect(() => {
     const t = window.setTimeout(() => dismiss(toast.id), 6000)
     return () => window.clearTimeout(t)
   }, [toast.id, dismiss])
-  const tone =
-    toast.kind === 'error'
-      ? 'border-red-800 bg-red-950/90 text-red-200'
-      : toast.kind === 'success'
-        ? 'border-emerald-800 bg-emerald-950/90 text-emerald-200'
-        : ' bg-zinc-800/95 text-zinc-200'
+  const label = toast.kind === 'error' ? 'error' : toast.kind === 'success' ? 'done' : 'notice'
   return (
-    <div className={`pointer-events-auto rounded   px-3 py-2 shadow-lg ${tone}`}>
-      <div className="flex items-start gap-2">
-        <div className="min-w-0 flex-1">
-          <p className="text-xs font-medium">{toast.title}</p>
-          {toast.body && <p className="mt-0.5 text-[10px] opacity-80">{toast.body}</p>}
-        </div>
-        <button className="shrink-0 opacity-60 hover:opacity-100" onClick={() => dismiss(toast.id)} aria-label="Dismiss">
+    <div className={`toast-card toast-card--${toast.kind}`}>
+      <div className="toast-head">
+        <span className="toast-label">{label}</span>
+        <button className="toast-x" onClick={() => dismiss(toast.id)} aria-label="Dismiss">
           ✕
         </button>
       </div>
+      <div className="toast-title">{toast.title}</div>
+      {toast.body && <div className="toast-body">{toast.body}</div>}
     </div>
   )
 }
@@ -6721,7 +6717,7 @@ export function BrowserControlSettingsCard() {
                   {panelOpen ? 'hide setup steps ▴' : 'show setup steps ▾'}
                 </button>
                 {panelOpen && (
-                  <div className="mt-1.5 space-y-1.5 rounded border border-zinc-800 p-2" data-testid="guided-panel">
+                  <div className="mt-1.5 space-y-1.5 rounded border border-zinc-700 p-2" data-testid="guided-panel">
                     <p className="font-mono text-[10px] text-zinc-400">
                       Load the unpacked extension in Chrome:
                     </p>
@@ -7657,7 +7653,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
       {/* Title row: filter field + keyboard hints. '/' focuses the field;
           Esc clears the filter. The hint is cosmetic — the real binding is
           the useEffect below. */}
-      <div className="shrink-0 border-b border-zinc-800 bg-zinc-900/60 px-4 py-3">
+      <div className="shrink-0 border-b border-zinc-700 bg-zinc-900/60 px-4 py-3">
         <div className="flex items-center gap-3">
           <h1 className="text-sm font-semibold text-zinc-100">Settings</h1>
           <div className="relative flex-1">
@@ -7668,7 +7664,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               onChange={(e) => setFilter(e.target.value)}
               placeholder="filter settings…"
               aria-label="Filter settings"
-              className="w-full rounded border border-zinc-800 bg-[#252525] py-1.5 pl-8 pr-2 font-mono text-[11px] text-zinc-200 outline-none focus:border-blue-600"
+              className="w-full rounded border border-[#444444] bg-[#252525] py-1.5 pl-8 pr-2 font-mono text-[11px] text-zinc-200 outline-none focus:border-blue-600"
             />
           </div>
           <span className="shrink-0 font-mono text-[10px] text-zinc-600">↑↓ navigate · ⏎ edit</span>
@@ -10262,12 +10258,10 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
         />
       )}
       {error && (
-        <div className="  border-red-900 bg-red-950/60 px-4 py-2 text-xs text-red-300">
-          {error}
-        </div>
+        <div className="status-strip status-strip--error">{error}</div>
       )}
       {pendingQuestion && (
-        <div className="  border-orange-800/60 px-4 pb-3 pt-3">
+        <div className="status-strip status-strip--ask">
           {/* #113 + key: the question text itself lives in the transcript
               (above); only the answer affordances render here. key: each
               question mounts a FRESH card — without it React reuses the
@@ -10277,12 +10271,12 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
         </div>
       )}
       {pendingApproval && pendingApproval.convKey === (useAgent.getState().bufferKey()) && (
-        <div className="  border-orange-800/60 px-4 pb-3 pt-3">
+        <div className="status-strip status-strip--ask">
           <ApprovalCard key={pendingApproval.callId} approval={pendingApproval} />
         </div>
       )}
       {pendingPlanApproval && pendingPlanApproval.convKey === (useAgent.getState().bufferKey()) && (
-        <div className="  border-sky-800/60 px-4 pb-3 pt-3">
+        <div className="status-strip status-strip--plan">
           <PlanApprovalCard key={pendingPlanApproval.callId} pending={pendingPlanApproval} />
         </div>
       )}
@@ -12114,7 +12108,7 @@ export function Composer({
 
             ? 'border-blue-500 border-dashed'
 
-            : ' border-zinc-800/50 focus-within:border-blue-500'
+            : ' border-zinc-700 focus-within:border-blue-500'
 
         }`}
 

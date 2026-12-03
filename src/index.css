@@ -489,6 +489,80 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
 }
 .imp-dotsep { color: #3f3f46; font-size: 10px; padding: 0 2px; user-select: none; }
 
+/* --- Goal checklist (design sign-off 2026-12-02, mockup pick "Instrument"):
+     one shared shell for the floating local overlay (#855) and the remote
+     ObjectiveCard — solid deep well, hairline border, tabular-nums meter,
+     checkbox rows. State colors report only: emerald = done, amber =
+     working; pending rows stay neutral. Emerald #34d399 is the done-state
+     signal (DESIGN.md state vocabulary); phosphor green-400 is retired. */
+.goals-card { background: #1b1b1b; border: 1px solid #333333; border-radius: 8px; overflow: hidden; }
+.goals-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px 6px; font-family: "JetBrains Mono", Consolas, monospace; font-size: 10px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; }
+.goals-caret { color: #8a8a8a; }
+.goals-title { color: #a8a8a8; }
+.goals-sub { color: #555555; text-transform: none; letter-spacing: 0; }
+.goals-sub--sky { color: #38bdf8; }
+.goals-count { margin-left: auto; color: #a8a8a8; text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+.goals-meter { position: relative; height: 2px; margin: 0 12px 8px; background: #333333; }
+.goals-meter-fill { position: absolute; left: 0; top: 0; bottom: 0; background: #34d399; }
+.goals-meter-tip { position: absolute; top: -1px; bottom: -1px; width: 2px; background: #fbbf24; animation: goals-pulse 1s ease-in-out infinite; }
+.goals-obj { padding: 0 12px 8px; font-family: "JetBrains Mono", Consolas, monospace; font-size: 11px; line-height: 1.5; color: #b8b8b8; white-space: pre-wrap; overflow-wrap: break-word; }
+.goals-list { padding: 0 12px 10px; flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.goals-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; font-size: 11px; line-height: 1.5; }
+.goals-box { flex-shrink: 0; width: 10px; height: 10px; margin-top: 2px; border-radius: 2px; position: relative; }
+.goals-box--done { background: #34d399; border: 1px solid #34d399; }
+.goals-box--done::after { content: ''; position: absolute; left: 2px; top: 0; width: 3px; height: 5px; border: solid #14532d; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.goals-box--work { background: transparent; border: 1px solid #fbbf24; animation: goals-pulse 1s ease-in-out infinite; }
+.goals-box--pend { background: transparent; border: 1px solid #333333; }
+.goals-text--done { color: #555555; text-decoration: line-through; }
+.goals-text--work { color: #e6e6e6; }
+.goals-text--pend { color: #b8b8b8; }
+.goals-empty { color: #555555; }
+@keyframes goals-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .goals-meter-tip, .goals-box--work { animation: none; } }
+
+/* --- Toast stack (design sign-off 2026-12-02, mockup pick "Ledger tint"):
+     solid deep well + tinted border + mono micro-label; value tints come
+     from the sanctioned state vocabulary (error red #fca5a5 family, done
+     emerald #6ee7b7 family). Floating layer, so the shadow is doctrine. */
+.toast-card { pointer-events: auto; border-radius: 8px; background: #1b1b1b; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -4px rgba(0,0,0,0.1); padding: 8px 10px 8px 12px; position: relative; }
+.toast-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.toast-label { font-family: "JetBrains Mono", Consolas, monospace; font-size: 10px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; }
+.toast-x { margin-left: auto; color: #555555; font-size: 12px; line-height: 1; cursor: pointer; }
+.toast-x:hover { color: #d4d4d4; }
+.toast-title { font-size: 12px; font-weight: 500; color: #e6e6e6; }
+.toast-body { font-size: 11px; margin-top: 1px; line-height: 1.4; }
+.toast-card--error { border: 1px solid rgba(239, 68, 68, 0.35); }
+.toast-card--error .toast-label { color: #fca5a5; }
+.toast-card--error .toast-body { color: #f3b8b8; }
+.toast-card--success { border: 1px solid rgba(5, 150, 105, 0.45); }
+.toast-card--success .toast-label { color: #6ee7b7; }
+.toast-card--success .toast-body { color: #a7e8cc; }
+.toast-card--info { border: 1px solid #333333; }
+.toast-card--info .toast-label { color: #8a8a8a; }
+.toast-card--info .toast-body { color: #a8a8a8; }
+
+/* --- Status strips (design sign-off 2026-12-02, mockup pick "Status edge"):
+     hueless deep wells with a 2px role bar on the left edge — red=error,
+     orange=agent asking/approval, sky=plan (the same roles the cards'
+     values already carry; the chrome itself stays neutral). */
+.status-strip { position: relative; background: #1b1b1b; border: 1px solid #333333; padding: 10px 16px 10px 18px; }
+.status-strip::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; }
+.status-strip--error::before { background: #ef4444; }
+.status-strip--ask::before { background: #f97316; }
+.status-strip--plan::before { background: #38bdf8; }
+.status-strip--error { color: #fca5a5; font-size: 12px; }
+
+/* --- Composer rail retune: the pre-migration ladder (#3f3f46/#52525b/
+     #71717a) is dead per tailwind.config.js — these rules now read the
+     shipped values by role (#333 border, #555 faint, #8a8a8a muted). */
+.imp-send { border-color: #333333; }
+.imp-mode-trigger { border-color: #333333; }
+.imp-mode-trigger:hover { border-color: #52525b; }
+.imp-dotsep { color: #333333; }
+.imp-scope-rail select:focus-visible { box-shadow: 0 1px 0 0 #555555; }
+.imp-scope-rail select:disabled { color: #555555; }
+.imp-marquee { color: #8a8a8a; }
+
 /* Composer delight bake (impeccable live session 969b09f9): state-revealed
    feedback on the composer card. Invisible at rest; each rule lights only in
    its state - armed (typing), streaming, recording/transcribing, drag-over. */
