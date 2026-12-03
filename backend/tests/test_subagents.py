@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.agent import loop, subagents
+from backend.agent import loop, model_client, subagents
 from backend.agent.subagents import AgentDef
 
 
@@ -474,8 +474,8 @@ async def test_motion_reviewer_allowlist_delivers_png(fake_model, tmp_path, monk
 async def test_tool_result_image_stripped_for_non_vision(fake_model, tmp_path, monkeypatch):
     """A DEFINITIVELY non-vision provider gets the pixels stripped and a
     text-only tool message (the text part survives), mirroring the
-    parent loop's #430 proactive strip — the #428 reactive retry is not
-    wired in the sub runner."""
+    parent loop's #430 proactive strip — the #428 reactive retry
+    (#974) stays a backstop for the unknown-probe case."""
     rel = _seed_test_image()
     _view_image_script(fake_model, monkeypatch, rel)
 
@@ -491,6 +491,142 @@ async def test_tool_result_image_stripped_for_non_vision(fake_model, tmp_path, m
     assert isinstance(msg["content"], str)
     assert "image_url" not in msg["content"]
     assert "attached" in msg["content"]  # the text part survived the strip
+
+
+async def _rejecting_chat(fake_model, monkeypatch, *, probe_verdict,
+                          reject_image_bearing=False, reject_all=False):
+    """Wire a fake chat that records every call's message snapshot into
+    `fake_model.messages` and optionally raises ModelImageRejected the way
+    a non-vision provider does (request-level, before any stream byte)."""
+    from backend.agent import model_client as mc
+
+    calls = {"n": 0}
+    fake_model.probe_calls = []
+
+    async def fake_cap(api_base, model):
+        fake_model.probe_calls.append((api_base, model))
+        return probe_verdict
+
+    async def fake_chat(messages, tools=None, stream=True, **kw):
+        calls["n"] += 1
+        fake_model.messages.append(list(messages))
+        if reject_all or (reject_image_bearing and mc.has_image_parts(messages)):
+            raise mc.ModelImageRejected(
+                "Model API error 400: image input is not supported "
+                "- hint: provide the mmproj"
+            )
+        events = fake_model.pop(0) if fake_model else [{"type": "finish"}]
+        return FakeStream(events)
+
+    monkeypatch.setattr("backend.agent.vision.capability_capped", fake_cap)
+    monkeypatch.setattr(subagents.model_client, "chat", fake_chat)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_image_rejection_retries_text_only_when_probe_unknown(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#974: probe UNKNOWN (None) + provider rejects image input -- the sub
+    must survive via the #428 reactive retry (parent-loop parity), not die
+    with status=error. Only the second turn carries pixels (the image
+    enters the context through turn 1's view_image result), so the run
+    pays one reject + one text-only retry and still completes."""
+    rel = _seed_test_image()
+    _view_image_script(fake_model, monkeypatch, rel)
+    fake_model.probe_calls = []
+
+    recorded = []
+
+    def fake_record(api_base, model):
+        recorded.append((api_base, model))
+
+    monkeypatch.setattr("backend.agent.vision.record_rejection", fake_record)
+
+    calls = await _rejecting_chat(
+        fake_model, monkeypatch, probe_verdict=None, reject_image_bearing=True,
+    )
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("explore"), "look", str(tmp_path)
+    )
+    assert result["status"] == "completed", result
+    assert result["output"] == "seen it"
+    # Turn 1: no pixels in context yet (the image arrives through turn
+    # 1's view_image result); turn 2: reject + text-only retry.
+    assert len(fake_model.messages) == 3
+    assert not model_client.has_image_parts(fake_model.messages[0])
+    assert model_client.has_image_parts(fake_model.messages[1])
+    assert not model_client.has_image_parts(fake_model.messages[2])
+    # The retry carries the #428 rejection note in the first system row
+    # -- and the store-rel text part survived the strip.
+    retry_msgs = fake_model.messages[2]
+    sysmsg = next(m for m in retry_msgs if m["role"] == "system")
+    assert isinstance(sysmsg.get("content"), str)
+    assert "rejected image input" in sysmsg["content"]
+    tool = [m for m in retry_msgs if m["role"] == "tool"][-1]
+    assert "attached" in _tool_text(tool)
+    # The rejection is cached as ground truth for later turns (#430),
+    # once, at the resolved (api_base, model).
+    assert recorded == [fake_model.probe_calls[0]]
+    assert calls["n"] == 3
+    assert result["turns"] == 2
+    # The retry is surfaced on the result (the chip renders the note).
+    assert result["note"] == subagents.IMAGE_RETRY_RESULT_NOTE
+
+
+@pytest.mark.asyncio
+async def test_image_rejection_retry_is_one_shot(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#428 contract: never a second retry. When the text-only context
+    ALSO comes back as an image rejection, the raw ModelError surfaces
+    (status=error) and no third call is made."""
+    rel = _seed_test_image()
+    _view_image_script(fake_model, monkeypatch, rel)
+
+    calls = await _rejecting_chat(
+        fake_model, monkeypatch, probe_verdict=None, reject_all=True,
+    )
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("explore"), "look", str(tmp_path)
+    )
+    assert result["status"] == "error"
+    assert "ModelImageRejected" in result["error"]
+    assert len(fake_model.messages) == 2  # reject + the one retry; no more
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_unknown_probe_without_rejection_sends_pixels(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#430's contract for an UNKNOWN probe: send the pixels and rely on
+    the reactive backstop. With no rejection, the run completes with the
+    image intact in the tool message and no retry machinery in play."""
+    rel = _seed_test_image()
+    _view_image_script(fake_model, monkeypatch, rel)
+
+    calls = await _rejecting_chat(
+        fake_model, monkeypatch, probe_verdict=None,
+    )
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("explore"), "look", str(tmp_path)
+    )
+    assert result["status"] == "completed"
+    assert result["output"] == "seen it"
+    assert calls["n"] == 2  # both turns went through on their first call
+    assert model_client.has_image_parts(fake_model.messages[1])
+    assert "note" not in result
+
+
+def _tool_text(tool_msg):
+    content = tool_msg["content"]
+    if isinstance(content, str):
+        return content
+    return "\n".join(
+        str(p.get("text") or "") for p in content
+        if isinstance(p, dict) and p.get("type") == "text"
+    )
 
 
 @pytest.mark.asyncio
