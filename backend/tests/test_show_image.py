@@ -104,6 +104,40 @@ async def test_missing_local_file_is_a_clean_error(images_root, tmp_path):
     assert "not found" in out["error"]
 
 
+async def test_empty_arguments_get_self_correcting_error(images_root):
+    """The z.ai empty-args glitch (2026-12-03): a gateway instance dropped
+    the argument deltas, so the call landed as show_image() with NO path
+    and NO url. The old fallthrough answered "local image file not found:
+    " - naming a file that was never passed, which sent the model hunting
+    for paths and (worse) left a broken call shape in history for later
+    turns to imitate. The error must say what actually happened and that
+    repeating the SAME call is the fix."""
+    for kwargs in ({}, {"path": ""}, {"path": "   "}, {"url": None}):
+        out = await webtools.show_image(**kwargs)
+        assert "error" in out, kwargs
+        # Names the real failure (empty arguments), not a phantom file.
+        assert "NO arguments" in out["error"], (kwargs, out["error"])
+        # Tells the model the fix: repeat the same call unchanged.
+        assert "REPEAT the same" in out["error"], (kwargs, out["error"])
+        # Shows the correct call shape to imitate (this error text sits in
+        # history as the template for the retry).
+        assert 'show_image(path=' in out["error"], (kwargs, out["error"])
+        # Never claims a file was "not found" - no file was ever named.
+        assert "not found" not in out["error"], (kwargs, out["error"])
+
+
+async def test_view_image_empty_argument_gets_self_correcting_error(images_root):
+    """Same glitch on view_image: view_image() with no url must name the
+    empty arguments and the retry, never a phantom missing file."""
+    for url in ("", "   ", None):
+        out = await webtools.view_image(url)
+        assert "error" in out, url
+        assert "NO arguments" in out["error"], (url, out["error"])
+        assert "REPEAT the same" in out["error"], (url, out["error"])
+        assert 'view_image(url=' in out["error"], (url, out["error"])
+        assert "not found" not in out["error"], (url, out["error"])
+
+
 async def test_local_non_image_bytes_rejected_by_sniff(images_root, tmp_path):
     p = tmp_path / "junk.bin"
     p.write_bytes(b"this is not an image at all")
