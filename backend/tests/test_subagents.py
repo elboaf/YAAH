@@ -335,6 +335,100 @@ async def test_sub_agent_runs_tools(fake_model, tmp_path):
     assert "hello" in tool_entry["content"]
 
 
+def _seed_test_image() -> str:
+    """A 1x1 PNG under IMAGES_ROOT; returns its store rel path (the
+    shape a view_image result carries under result["image"])."""
+    import base64
+
+    from backend.agent import imagedata
+
+    imagedata.IMAGES_ROOT.mkdir(parents=True, exist_ok=True)
+    rel = "subagent-test-1x1.png"
+    (imagedata.IMAGES_ROOT / rel).write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
+        "YPj/HwADAgH/eL9GkQAAAABJRU5ErkJggg=="
+    ))
+    return rel
+
+
+def _view_image_script(fake_model, monkeypatch, rel):
+    """Two-turn script: the sub calls view_image, then answers. The
+    executor is faked to return the view_image result shape."""
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "v1", "type": "function",
+            "function": {"name": "view_image", "arguments": json.dumps({"url": rel})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    ])
+    fake_model.append([
+        {"type": "content", "text": "seen it"},
+        {"type": "finish"},
+    ])
+
+    async def fake_exec(name, args, path, **kw):
+        assert name == "view_image"
+        return {"note": "attached", "image": rel}
+
+    monkeypatch.setattr(subagents, "execute_tool", fake_exec)
+
+
+def _last_tool_message(fake_model):
+    return [
+        m for m in fake_model.messages[-1] if m["role"] == "tool"
+    ][-1]
+
+
+@pytest.mark.asyncio
+async def test_tool_result_image_becomes_image_part(fake_model, tmp_path, monkeypatch):
+    """Text-only tool messages made every sub-agent blind to images:
+    a result carrying an image (view_image shape) must reach the sub's
+    LLM call as a multimodal parts list, or image-reviewing skill agents
+    (impeccable motion reviewer) review nothing (CodeRabbit on #969)."""
+    rel = _seed_test_image()
+    _view_image_script(fake_model, monkeypatch, rel)
+
+    async def fake_cap(api_base, model):
+        return True  # vision-capable provider
+
+    monkeypatch.setattr("backend.agent.vision.capability_capped", fake_cap)
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("explore"), "look", str(tmp_path)
+    )
+    assert result["status"] == "completed"
+    msg = _last_tool_message(fake_model)
+    assert isinstance(msg["content"], list)
+    types = [p["type"] for p in msg["content"]]
+    assert "image_url" in types
+    url = next(
+        p["image_url"]["url"] for p in msg["content"] if p["type"] == "image_url"
+    )
+    assert url.startswith("data:image/png;base64,")
+
+
+@pytest.mark.asyncio
+async def test_tool_result_image_stripped_for_non_vision(fake_model, tmp_path, monkeypatch):
+    """A DEFINITIVELY non-vision provider gets the pixels stripped and a
+    text-only tool message (the text part survives), mirroring the
+    parent loop's #430 proactive strip — the #428 reactive retry is not
+    wired in the sub runner."""
+    rel = _seed_test_image()
+    _view_image_script(fake_model, monkeypatch, rel)
+
+    async def fake_cap(api_base, model):
+        return False  # definitively non-vision
+
+    monkeypatch.setattr("backend.agent.vision.capability_capped", fake_cap)
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("explore"), "look", str(tmp_path)
+    )
+    assert result["status"] == "completed"
+    msg = _last_tool_message(fake_model)
+    assert isinstance(msg["content"], str)
+    assert "image_url" not in msg["content"]
+    assert "attached" in msg["content"]  # the text part survived the strip
+
+
 @pytest.mark.asyncio
 async def test_sub_agent_cannot_ask_user(fake_model, tmp_path):
     """A sub-agent calling ask_user gets an error result, not a hang."""

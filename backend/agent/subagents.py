@@ -32,6 +32,7 @@ from pathlib import Path
 from backend.agent import model_client
 from backend.agent.config import load_config
 from backend.agent import skills as skill_registry
+from backend.agent.imagedata import load_data_url
 from backend.db.database import add_conversation_cost
 import yaml
 from backend.agent.tools import (
@@ -670,6 +671,27 @@ async def _run_sub_agent_turn(
                         pass
 
     async def _consume() -> None:
+        # Image parts in tool results need a vision-capable model: when
+        # the provider is DEFINITIVELY non-vision (the #430 probe), strip
+        # the pixels before the first call — the reactive #428 retry is
+        # only wired in the parent loop, not here. Rebinding (not just
+        # mutating) `messages` needs nonlocal so the strip also covers
+        # the grace turn's follow-up call.
+        nonlocal messages
+        if model_client.has_image_parts(messages):
+            from backend.agent import vision as vision_mod
+
+            _vcfg = model_client._resolve_call_cfg(
+                dict(load_config()), sub_model or "", None
+            )
+            _verdict = await vision_mod.capability_capped(
+                _vcfg["api_base"], _vcfg["model"]
+            )
+            if _verdict is False:
+                messages, _n_stripped = model_client.strip_image_parts(messages)
+                model_client.merge_note_into_first_system(
+                    messages, model_client.IMAGE_NOVISION_NOTE
+                )
         stream = await model_client.chat(
             messages, tools=tools, stream=True,
             **({"model": sub_model} if sub_model else {}),
@@ -926,6 +948,20 @@ async def run_sub_agent(
             result_str = json.dumps(result)
             if len(result_str) > MAX_RESULT_CHARS:
                 result_str = result_str[:MAX_RESULT_CHARS] + "…[truncated]"
+            # A tool result that attached an image (view_image) becomes a
+            # multimodal parts list for the sub's LLM call — the same
+            # live-call shape the parent loop builds (loop.py). Text-only
+            # tool messages made every sub-agent blind to images, which
+            # silenced image-reviewing skill agents (impeccable's motion
+            # reviewer reads PNG filmstrip evidence; CodeRabbit on #969).
+            image_rel = result.get("image") if isinstance(result, dict) else None
+            data_url = load_data_url(image_rel) if image_rel else None
+            tool_content: str | list = result_str
+            if data_url:
+                tool_content = [
+                    {"type": "text", "text": result_str},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ]
             _record(
                 "tool",
                 result_str,
@@ -939,7 +975,7 @@ async def run_sub_agent(
                 {
                     "role": "tool",
                     "tool_call_id": tc.get("id", ""),
-                    "content": result_str,
+                    "content": tool_content,
                 }
             )
         return False
