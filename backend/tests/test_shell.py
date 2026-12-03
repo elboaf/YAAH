@@ -15,6 +15,9 @@ def _git_install(root: Path) -> Path:
     (root / "bin" / "bash.exe").parent.mkdir(parents=True)
     (root / "bin" / "bash.exe").write_bytes(b"wrapper")
     bash.write_bytes(b"bash")
+    mingw = root / "mingw64" / "bin" / "bash.exe"
+    mingw.parent.mkdir(parents=True)
+    mingw.write_bytes(b"mingw bash")
     return bash
 
 
@@ -37,6 +40,18 @@ def test_find_git_bash_skips_unrelated_bash_and_finds_git_layout(tmp_path, monke
     monkeypatch.delenv("ProgramFiles(x86)", raising=False)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     assert shell.find_git_bash(f"{other};{tmp_path / 'Git' / 'cmd'}") == str((tmp_path / "Git" / "bin" / "bash.exe").resolve())
+
+
+def test_find_git_bash_via_mingw64_bin_path_entry(tmp_path, monkeypatch):
+    """#967: a mingw64\\bin PATH entry must resolve, same as usr\\bin."""
+    _git_install(tmp_path / "Git")
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    wrapper = str((tmp_path / "Git" / "bin" / "bash.exe").resolve())
+    mingw_entry = str(tmp_path / "Git" / "mingw64" / "bin")
+    assert shell.find_git_bash(mingw_entry) == wrapper
+    assert shell._git_root((tmp_path / "Git" / "mingw64" / "bin" / "bash.exe")) == (tmp_path / "Git").resolve()
 
 
 @pytest.mark.asyncio

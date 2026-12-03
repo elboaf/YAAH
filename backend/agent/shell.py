@@ -10,7 +10,7 @@ def _git_root(candidate: Path) -> Path | None:
     if path.name.casefold() == "bash.exe":
         parent = path.parent
         if parent.name.casefold() == "bin" and parent.parent.name.casefold() == "mingw64":
-            path = parent.parent.parent.parent
+            path = parent.parent.parent
         elif parent.name.casefold() == "bin" and parent.parent.name.casefold() == "usr":
             path = parent.parent.parent
         elif parent.name.casefold() == "bin":
