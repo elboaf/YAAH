@@ -335,13 +335,49 @@ async def _run_claimed(
         # Issue #428: one text-only retry after a provider image-input
         # rejection - never a second one.
         _image_retry_spent = False
+        # Pre-bound so the settle tail's usage read and the partial-fold
+        # helper below are safe even when the first boundary cancel fires
+        # before any model step has run (#977).
+        state: dict = {"content": "", "tool_calls": None, "usage": None}
+        # The first iteration can break at the boundary check before the
+        # per-step reset below ever runs; the settle fold must still see a
+        # defined flag.
+        step_row_appended = False
+
+        def _keep_interrupted_step() -> None:
+            """#977: fold the interrupted step's partial model output into
+            the transcript before the settle commit. Content the client
+            already streamed live stays; tool calls come from state[] (they
+            were routed for dispatch the moment they arrived), so an
+            interrupted tool step keeps exactly the calls it produced. An
+            empty step (the provider never emitted) adds nothing - the
+            commit then carries just the user message and finished steps.
+            """
+            if step_row_appended:
+                return  # the step's assistant row is already in the transcript
+            if state.get("content") or state.get("tool_calls"):
+                transcript.append("assistant", state.get("content") or "",
+                                  tool_calls=state.get("tool_calls"))
+
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                # Cancelled before any model output: nothing to commit.
+                # Cancelled at a step boundary. #977: keep what arrived -
+                # the user message and every completed step settle through
+                # the durable commit below instead of vanishing. Nothing
+                # streamed for THIS step yet, so no partial is appended.
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
-                return
+                break
+            # Per-step freshness (the state dict used to be re-declared
+            # here every step; it is pre-bound above so the settle tail can
+            # read it after a mid-call cancel). Reset, never accumulate:
+            # each step's stream refills it from zero.
+            state["content"] = ""
+            state["tool_calls"] = None
+            state["usage"] = None
+            # True once this step's assistant row joined the transcript;
+            # the settle fold must then not append it a second time.
+            step_row_appended = False
 
-            state: dict = {"content": "", "tool_calls": None, "usage": None}
             async def _consume() -> AsyncIterator[str]:
                 # Issue #389 (remote twin): the call dispatch AND the stream
                 # drain are raced against the cancel event, so Stop closes
@@ -391,11 +427,13 @@ async def _run_claimed(
                     yield line
             except model_client.ModelCancelled:
                 # Stop mid-call (#389): settle as a user stop, not an API
-                # error. The post-loop cancel_event check below would emit
-                # the same, but only after appending the partial assistant
-                # message — a stop mid-call appends nothing.
+                # error. #977: keep what arrived - the user message, the
+                # streamed partial content, and any finished tool steps
+                # settle through the durable commit below instead of
+                # vanishing. This is the common case for a quiet
+                # local-model prefill.
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
-                return
+                break
             except model_client.ModelImageRejected as exc:
                 # Issue #428 (remote twin): the provider refuses image
                 # input. Strip the image parts and retry text-only once -
@@ -449,8 +487,9 @@ async def _run_claimed(
                 return
 
             if cancel_event is not None and cancel_event.is_set():
-                # Cancelled mid-emission: keep what arrived as the transcript
-                # (durable pending commit), then stop.
+                # Cancelled mid-emission: stop; the settle tail folds this
+                # step's streamed content (and any routed tool calls) into
+                # the transcript before the durable commit (#977).
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 break
 
@@ -458,6 +497,7 @@ async def _run_claimed(
             tool_calls = state["tool_calls"]
             transcript.append("assistant", assistant_content,
                               tool_calls=tool_calls)
+            step_row_appended = True
             messages.append({"role": "assistant",
                              "content": assistant_content,
                              **({"tool_calls": tool_calls} if tool_calls else {})})
@@ -575,7 +615,11 @@ async def _run_claimed(
                 continue
             break  # cancel inside the tool loop
 
-        # Turn body complete (final answer or cancel): commit the snapshot.
+        # Turn body complete (final answer or user stop): fold the
+        # interrupted step's partial output (#977) and settle through the
+        # durable commit. Every stop path now converges here; only the
+        # error handlers return before this block.
+        _keep_interrupted_step()
         try:
             result = await _commit_via_owner(turn, transcript)
         except RemoteTurnError as exc:

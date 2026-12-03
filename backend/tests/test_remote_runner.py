@@ -369,6 +369,153 @@ async def test_cancel_mid_emission_keeps_arrived_content_then_stops(_isolate_db)
 
 
 @pytest.mark.asyncio
+async def test_cancel_mid_model_call_keeps_transcript_and_commits(_isolate_db):
+    """#977: a Stop landing while the provider is silent (mid prefill -
+    the common case for a local model) raises ModelCancelled mid-call.
+    The turn used to return before the commit block, silently dropping the
+    user message and the streamed partial. It must settle through the
+    durable commit instead, with the partial content in the transcript."""
+    session = FakeSession("host-owner")
+    _register(session)
+    from backend.agent.remote_run_state import remote_runs as real_runs
+
+    import backend.agent.model_client as model_client
+
+    async def silent_then_cancelled_chat(messages, *, tools=None, stream=True,
+                                         model="", effort=None):
+        async def gen():
+            yield {"type": "content", "text": "partial an"}
+            # The user presses Stop while the provider is quiet: the real
+            # cancel event fires during the silence, so _race_stream_iter
+            # raises ModelCancelled instead of yielding another event.
+            await real_runs.cancel("host-owner", "731")
+            await asyncio.sleep(3600)  # provider never answers again
+
+        return gen()
+
+    model_client.chat = silent_then_cancelled_chat
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "hi", "remote:host-ws:C:/repo"))
+
+    types = _types(stream)
+    assert "stopped" in types
+    assert "text" in types  # the partial streamed live before the Stop
+    # The transcript settles through the durable commit (#977).
+    commit_calls = [c for c in session.calls if c[1].endswith("/commit")]
+    assert commit_calls, "cancel mid-call must still commit what arrived"
+    assert _isolate_db["queued"], "the settle must be durable before the POST"
+    assert _isolate_db["acked"], "the cancelled turn's commit succeeded"
+    roles = [m["role"] for m in _isolate_db["queued"][0]["messages"]]
+    assert roles == ["user", "user", "assistant"]  # snapshot row + this turn
+    assert _isolate_db["queued"][0]["messages"][1]["content"] == "hi"
+    assert _isolate_db["queued"][0]["messages"][2]["content"] == "partial an"
+
+
+@pytest.mark.asyncio
+async def test_cancel_between_tools_keeps_executed_tool_work_and_commits(_isolate_db,
+                                                                         _patch_dispatch):
+    """#977 variant: the Stop lands while the second of three tools
+    executes, so the cancel check fires before the third. The user message
+    and every executed tool result must reach the commit."""
+    session = FakeSession("host-owner")
+    _register(session)
+    from backend.agent.remote_run_state import remote_runs as real_runs
+
+    dispatch_calls = _patch_dispatch
+
+    async def dispatch_then_cancel(name, arguments, workspace):
+        # Tool 2's "execution" is where the user presses Stop: the result
+        # still lands, and the cancel check at the top of the next loop
+        # iteration must fire before tool 3 starts.
+        dispatch_calls.append((name, arguments, workspace))
+        if len(dispatch_calls) == 2:
+            await real_runs.cancel("host-owner", "731")
+        return {"local": True}
+
+    from backend.agent import remote_runner as runner_mod
+    real_dispatch = runner_mod._local_dispatch
+    runner_mod._local_dispatch = dispatch_then_cancel
+    try:
+        _script_events(
+            {"type": "tool_calls", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "sandbox_run", "arguments": "{}"}},
+                {"id": "c2", "type": "function",
+                 "function": {"name": "sandbox_run", "arguments": "{}"}},
+                {"id": "c3", "type": "function",
+                 "function": {"name": "sandbox_run", "arguments": "{}"}},
+            ]},
+            {"type": "finish", "reason": "tool_calls"},
+        )
+        stream = await _collect(run_remote_turn(
+            "host-owner", "731", "hi", "remote:host-ws:C:/repo"))
+    finally:
+        runner_mod._local_dispatch = real_dispatch
+
+    types = _types(stream)
+    assert "stopped" in types
+    # Tools 1 and 2 ran; the Stop landed before tool 3 ever dispatched.
+    assert len(dispatch_calls) == 2
+    assert types.count("tool_result") == 2
+    # The executed work settles through the durable commit (#977).
+    commit_calls = [c for c in session.calls if c[1].endswith("/commit")]
+    assert commit_calls, "cancel between tools must still commit what arrived"
+    roles = [m["role"] for m in _isolate_db["queued"][0]["messages"]]
+    assert roles == ["user", "user", "assistant", "tool", "tool"]
+    assert _isolate_db["queued"][0]["messages"][1]["content"] == "hi"
+    assert json.loads(_isolate_db["queued"][0]["messages"][3]["content"]) == {
+        "local": True}
+
+
+@pytest.mark.asyncio
+async def test_cancel_mid_emission_commits_partial_content_not_just_user_row(_isolate_db):
+    """#977 companion: even the previously-working mid-emission path dropped
+    the streamed partial (its commit carried the user row only, because the
+    assistant row was appended after the tool loop). The settle must fold
+    the interrupted step's content in."""
+    session = FakeSession("host-owner")
+    _register(session)
+    cancel_event = asyncio.Event()
+
+    from backend.agent import remote_runner as runner_mod
+    from backend.agent.remote_run_state import remote_runs as real_runs
+
+    class _Shim:
+        """Delegates to the real registry but hands back our cancel event."""
+
+        def __getattr__(self, name):
+            return getattr(real_runs, name)
+
+        async def cancel_event(self, owner_id, conversation_id):
+            return cancel_event
+
+    shim = _Shim()
+    real_attr = runner_mod.remote_runs
+    runner_mod.remote_runs = shim  # type: ignore[assignment]
+    try:
+        import backend.agent.model_client as model_client
+
+        async def cancelling_chat(messages, *, tools=None, stream=True, model="", effort=None):
+            async def gen():
+                yield {"type": "content", "text": "partial answer"}
+                cancel_event.set()
+                yield {"type": "finish", "reason": "stop"}
+
+            return gen()
+
+        model_client.chat = cancelling_chat
+        stream = await _collect(run_remote_turn(
+            "host-owner", "731", "hi", "remote:host-ws:C:/repo"))
+    finally:
+        runner_mod.remote_runs = real_attr
+
+    assert "stopped" in _types(stream)
+    roles = [m["role"] for m in _isolate_db["queued"][0]["messages"]]
+    assert roles == ["user", "user", "assistant"]  # snapshot row + this turn
+    assert _isolate_db["queued"][0]["messages"][2]["content"] == "partial answer"
+
+
+@pytest.mark.asyncio
 async def test_same_chat_double_claim_is_rejected():
     session = FakeSession("host-owner")
     _register(session)
