@@ -1724,9 +1724,11 @@ const MessageView = memo(function MessageView({ msg, live }: { msg: ChatMessage;
                 <span
                   key={name}
                   title={`Skill loaded for this turn: ${name}`}
-                  className="rounded bg-indigo-900/60 px-1.5 py-0.5 font-mono text-[10px] text-indigo-200"
+                  className="inline-flex items-center gap-1.5 rounded border border-zinc-700 px-1.5 py-px font-mono text-[10px] leading-[1.4] text-indigo-300"
                 >
-                  ${name}
+                  <span aria-hidden="true" className="h-1 w-1 flex-none rounded-full bg-indigo-400" />
+                  <span className="text-[10px] uppercase tracking-[0.1em] text-zinc-500">Skill</span>
+                  {name}
                 </span>
               ))}
             </div>

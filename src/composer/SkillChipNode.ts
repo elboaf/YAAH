@@ -41,12 +41,25 @@ export class SkillChipNode extends ElementNode {
     span.className = 'skill-chip'
     span.setAttribute('data-skill', this.skillName)
     span.setAttribute('contenteditable', 'false')
-    // The label. Kept in a plain span so the chip can carry a remove
+    // Ledger-tag look (skill-chip redesign, user pick A): an indigo status
+    // dot (color reports "skill loaded"), a SKILL micro-label, then the
+    // skill name — no `$` glyph on the face. The chip stays a pure view:
+    // getSerializedToken below still emits `$name`, so the send path, the
+    // token grammar, and removal are untouched by the display change.
+    const dot = document.createElement('span')
+    dot.className = 'skill-chip__dot'
+    dot.setAttribute('aria-hidden', 'true')
+    span.append(dot)
+    const tag = document.createElement('span')
+    tag.className = 'skill-chip__tag'
+    tag.textContent = 'Skill'
+    span.append(tag)
+    // The name. Kept in a plain span so the chip can carry a remove
     // affordance (the ×) without changing what the send path scans, and so
     // there is only one button role in the chip (no nested roles).
     const label = document.createElement('span')
     label.className = 'skill-chip__label'
-    label.textContent = `$${this.skillName}`
+    label.textContent = this.skillName
     span.append(label)
     // A single, real removal control. A real <button> is focusable and
     // operable by keyboard out of the box (Tab to focus, Enter or Space to
