@@ -437,6 +437,23 @@ def ensure_started() -> dict:
     raises, never blocks a turn."""
     global _START_KICKED
     if not host_control_enabled():
+        # Gate off (#970): a child left running from before the flip is
+        # stopped HERE. The loop's other host call (the tail message)
+        # goes silent without stopping anything, and the old
+        # stop-on-gate-off lived in prompt_section(), which the #964
+        # prompt-slot move left with no production caller — so the
+        # disable never reached the running server. This is the
+        # Settings card's "stops on the agent's next turn" promise.
+        # Only a REGISTERED child is stopped: one mid-registration (a
+        # start kicked before the flip holds _LOCK) is left alone —
+        # stop_sync would block this turn on _LOCK for the whole start
+        # and kill a child whose registration is about to publish; the
+        # next turn's call here stops it (the documented contract).
+        if _alive():
+            try:
+                stop_sync()
+            except Exception as e:  # noqa: BLE001 — a turn never dies here
+                log.warning("host mcp stop-on-gate-off failed: %s", e)
         return {"running": False}
     try:
         if _alive():
