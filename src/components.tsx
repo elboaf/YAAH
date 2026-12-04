@@ -5962,7 +5962,7 @@ export function StepBudgetSettingsCard({
   onChange: (v: number | '') => void
 }) {
   return (
-    <SettingsCard title="Step budget" className="col-span-4">
+    <SettingsCard title="Step budget" className="w-full mb-3.5">
       <label className="block text-xs text-zinc-300">Max steps</label>
       <input
         type="number"
@@ -6390,7 +6390,7 @@ export function ImageGenSettingsCard({
     setTestState('idle')
   }
   return (
-    <SettingsCard title="Image generation" className="col-span-4">
+    <SettingsCard title="Image generation" className="w-full mb-3.5">
       <div className="space-y-1.5">
         <div className="flex items-center gap-1.5">
           <input
@@ -6438,7 +6438,7 @@ function SettingsCard({
   children: React.ReactNode
 }) {
   return (
-    <section className={`rounded-lg   p-3 ${className}`}>
+    <section className={`rounded-lg border border-zinc-700 bg-zinc-800 p-3 ${className}`}>
       <h3 className="mb-2.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] text-zinc-500">
         {title}
       </h3>
@@ -6662,7 +6662,7 @@ export function BrowserControlSettingsCard() {
   }
 
   return (
-    <SettingsCard title="Browser control" className="col-span-4">
+    <SettingsCard title="Browser control" className="w-full mb-3.5">
       <div className="space-y-1.5">
         <div className="flex items-center gap-2">
           <span
@@ -6941,7 +6941,7 @@ export function SaySettingsCard({
     ? sayPersona
     : 'neutral'
   return (
-    <SettingsCard title="Spoken briefings" className="col-span-2">
+    <SettingsCard title="Spoken briefings" className="w-full mb-3.5">
       <div className="space-y-1.5">
         <label className="flex items-center gap-2 text-xs text-zinc-300">
           <input
@@ -7698,16 +7698,22 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             content, and the list flowed unclipped with no scrollbar. That is
             the "cuts off items, can't scroll" bug. Drop the max-h cap and let
             flex-1 size the container against the definite parent. */}
+        {/* One filterable scroll, cards flowing in two balanced CSS columns
+            (V1 masonry). Cautious: CSS multicol fills column 1 fully before
+            column 2, so tall openings (the Providers card) pull content down
+            on the left first — avoid break-inside by keeping each card
+            atomic (break-inside-avoid) and letting groups break between
+            cards. Order flows DOWN col 1 then col 2. */}
+
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-3xl px-8 py-6">
+          <div className="mx-auto max-w-5xl px-8 py-6">
             {/* Flat list: every section stacked in one scroll, no section
                 switching. Each group carries a match string so the filter
                 bar can hide whole groups at once. */}
             <SettingsGroup title="Connections" match="connections providers sub-agent routing custom" filter={filter}>
             {/* providers: collapsed rows; fields behind one open row */}
-            <div id="settings-section-connections" className="space-y-6">
-              <ImageGenSettingsCard imageGen={imageGen} onChange={setImageGen} />
-              <SettingsCard title="Providers" className="col-span-4">
+            <div id="settings-section-connections" className="columns-2 gap-3.5 [&>*]:break-inside-avoid">
+              <SettingsCard title="Providers" className="w-full mb-3.5">
               {providerOrder.length === 0 && (
                 <p className="text-[11px] text-zinc-600">
                   No providers yet — add one below to start using the agent.
@@ -7830,7 +7836,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 '' = sub-agent: auto (inherit the parent's model); a picked
                 value is a complete "provider::model" scope. Discovery comes
                 from the same grouped /models probe the chat pickers use. */}
-            <SettingsCard title="Sub-agent routing" className="col-span-4">
+            <SettingsCard title="Sub-agent routing" className="w-full mb-3.5">
               <div className="flex items-center gap-2">
                 <select
                   className={`${settingsInputCls} w-64 shrink-0 truncate px-1 font-mono text-[11px] text-zinc-300`}
@@ -7853,9 +7859,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </div>
             </SettingsGroup>
 
-            <SettingsGroup title="Voice" match="voice dictation whisper transcription push-to-talk hotkey cloud notification sounds" filter={filter}>
-              <div id="settings-section-voice" className="space-y-6">
-                <SettingsCard title="Voice dictation" className="w-full">
+            <SettingsGroup title="Speech" match="speech voice dictation whisper transcription push-to-talk hotkey cloud notification sounds read aloud narration kokoro briefings persona" filter={filter}>
+              <div id="settings-section-speech" className="columns-2 gap-3.5 [&>*]:break-inside-avoid">
+                <SettingsCard title="Voice dictation" className="w-full mb-3.5">
               <div className="mb-2.5 flex gap-1.5" role="radiogroup" aria-label="Transcription engine">
                 {(['local', 'cloud'] as const).map((engine) => (
                   <button
@@ -7955,7 +7961,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </div>
             </SettingsCard>
 
-            <SettingsCard title="Notification sounds" className="col-span-2">
+            <SettingsCard title="Notification sounds" className="w-full mb-3.5">
               <label className="flex items-center gap-2 text-xs text-zinc-300">
                 <input
                   type="checkbox"
@@ -7977,8 +7983,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </div>
             </SettingsGroup>
 
-            <SettingsGroup title="Read aloud" match="read aloud narration kokoro voice model speech preview speed test" filter={filter}>
-              <div id="settings-section-read-aloud" className="space-y-6">
+            {/* #295 briefings + the narration card share one Speech group (V1
+                regroup); the fragment keeps them as two sibling columns items. */}
+            <>
             <SaySettingsCard
               sayEmissions={ttsDraft.say_emissions}
               sayInChat={ttsDraft.say_in_chat}
@@ -7988,7 +7995,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               onSayPersona={(v) => setTtsDraft({ ...ttsDraft, say_persona: v })}
             />
 
-            <SettingsCard title="Read aloud" className="w-full">
+            <SettingsCard title="Read aloud" className="w-full mb-3.5">
               <div className="mb-2.5 flex gap-1.5" role="radiogroup" aria-label="Narration engine">
                 {(['local', 'remote'] as const).map((engine) => (
                   <button
@@ -8265,27 +8272,26 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 <p className="mt-2 text-[10px] text-red-400">Read-aloud error: {ttsUiError}</p>
               )}
             </SettingsCard>
-              </div>
-            </SettingsGroup>
+            </>
 
-            <SettingsGroup title="System" match="system sandbox memory remote hosting interface step budget windows-mcp mcp" filter={filter}>
-              <div id="settings-section-system" className="space-y-6">
+            <SettingsGroup title="System" match="system sandbox memory remote hosting interface step budget windows-mcp mcp image generation" filter={filter}>
+              <div id="settings-section-system" className="columns-2 gap-3.5 [&>*]:break-inside-avoid">
                 {!isWindowsPlatform() ? null : (
                   <>
-                    <SettingsCard title="Windows Sandbox" className="w-full">
+                    <SettingsCard title="Windows Sandbox" className="w-full mb-3.5">
                       <SandboxSettingsCard />
                     </SettingsCard>
-                    <SettingsCard title="Windows-MCP" className="w-full">
+                    <SettingsCard title="Windows-MCP" className="w-full mb-3.5">
                       <McpSettingsCard />
                     </SettingsCard>
                   </>
                 )}
 
-                <SettingsCard title="Memory" className="col-span-2">
+                <SettingsCard title="Memory" className="w-full mb-3.5">
                   <MemoryToggle />
                 </SettingsCard>
 
-                <SettingsCard title="Remote hosting" className="col-span-2">
+                <SettingsCard title="Remote hosting" className="w-full mb-3.5">
               <div className="space-y-1.5">
                 <label className="flex items-center gap-2 text-xs text-zinc-300">
                   <input
@@ -8321,7 +8327,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </div>
             </SettingsCard>
 
-            <SettingsCard title="Interface" className="col-span-4">
+            <ImageGenSettingsCard imageGen={imageGen} onChange={setImageGen} />
+
+            <SettingsCard title="Interface" className="w-full mb-3.5">
               {/* #171: live slider — each move previews immediately via the
                   ui-scale-changed event; Save persists (see save()). */}
               <InterfaceScaleCard
