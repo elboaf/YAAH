@@ -901,6 +901,74 @@ async def test_dispatch_503s_when_no_dist_exists(_clean, monkeypatch):
 # ---- round-3 review (PR #1003, ids 47968331xx) -----------------------------
 
 
+async def test_an_unconfirmed_delivery_cannot_apply_after_the_503(
+    _clean, monkeypatch
+):
+    """Round-4 bot correction (thread 4796833143): a timed-out delivery's
+    callback can still sit QUEUED on the owner loop - if it ran later it
+    would apply an answer the caller was told was not confirmed, and a
+    retry would race it. REAL two-loop regression, no delivery stub: the
+    owner loop is parked inside a callback while the delivery is in
+    flight, the attempt times out and is disarmed, the queued callback
+    then REALLY runs on the owner loop - and must be a verified no-op -
+    and the retry's answer is the one that lands."""
+    import asyncio as aio
+    import threading
+
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "_DELIVERY_TIMEOUT", 0.1)
+    owner = aio.new_event_loop()
+    threading.Thread(target=owner.run_forever, daemon=True).start()
+    owner.call_soon_threadsafe(
+        lambda: loop_mod._run_loops.__setitem__(4242, aio.get_running_loop())
+    )
+    for _ in range(50):
+        if 4242 in loop_mod._run_loops:
+            break
+        await aio.sleep(0.02)
+
+    fut = aio.get_running_loop().create_future()
+    loop_mod._pending_answers["4242:late"] = fut
+    park = threading.Event()
+
+    def _park_owner():
+        park.wait()  # the owner is busy/wedged while delivery is in flight
+
+    try:
+        owner.call_soon_threadsafe(_park_owner)
+        await aio.sleep(0.05)  # let the owner actually enter the park
+
+        delivery = aio.ensure_future(
+            loop_mod.resolve_answer(4242, "late", "original answer")
+        )
+        verdict = await aio.wait_for(delivery, timeout=5)
+        assert verdict is None, "the parked owner must yield unconfirmed"
+        # Disarmed BEFORE the 503-shaped verdict; question not retired.
+        assert not fut.done()
+        assert "4242:late" in loop_mod._pending_answers
+
+        # The retry goes through the REAL marshal path too; both the
+        # disarmed callback and the retry callback are queued on the
+        # parked owner loop right now.
+        retry = aio.ensure_future(
+            loop_mod.resolve_answer(4242, "late", "the retry answer")
+        )
+        await aio.sleep(0.05)  # let the retry queue behind the first
+        park.set()  # the owner wakes and runs BOTH queued callbacks
+        assert await aio.wait_for(retry, timeout=5) is True
+        # The load-bearing assertion: the TIMED-OUT attempt never applied
+        # - the retry's answer won the future.
+        assert fut.result() == "the retry answer"
+    finally:
+        loop_mod._pending_answers.pop("4242:late", None)
+        park.set()
+        owner.call_soon_threadsafe(lambda: loop_mod._run_loops.pop(4242, None))
+        owner.call_soon_threadsafe(owner.stop)
+        await aio.sleep(0.1)
+        owner.close()
+
+
 async def test_an_unreadable_store_blocks_writes_until_it_loads(_clean):
     """Round-3 review (4796833120): a temporarily UNREADABLE store is
     not an EMPTY store. The old code marked the map loaded and let the

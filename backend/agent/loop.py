@@ -1222,10 +1222,10 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
     EXCLUSIVE, and the verdict is honest:
     - True  - THIS delivery settled the future (endpoint: ok).
     - None - delivery unconfirmed past the deadline. The question is
-      NOT retired: the callback may still run on the owner loop, so
-      popping the future here could let a later delivery apply a
-      'rejected' answer (the round-3 finding). The run's own teardown
-      still pops the future, so nothing leaks.
+      NOT retired, but the timed-out callback IS disarmed: it can
+      never apply this answer after the caller has been told the
+      delivery was not confirmed (so a retry cannot race a late
+      apply). The run's own teardown still pops the future.
     - False - no pending question, or a same-loop race lost it before
       the deadline (confirmed gone; the question is retired).
     A late answer to a question that already timed out stays refused
@@ -1236,12 +1236,27 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
     fut = _pending_answers.get(key)
     if fut is None or fut.done():
         return False
+    # Bot correction (thread 4796833143, round 4): an UNCONFIRMED
+    # delivery's callback can still be queued on the owner loop - if it
+    # ran later it would apply an answer the caller was told was not
+    # applied, and a retry would race it. The callback is wrapped so it
+    # applies ONLY while this delivery attempt is still the live one:
+    # a timed-out attempt is disarmed before the 503 is returned, so
+    # its late execution is a verified no-op (InvalidStateError-free:
+    # the future is never touched after disarm).
+    armed = [True]
+
+    def _apply():
+        if armed[0]:
+            fut.set_result(answer)
+
     try:
         delivered = await asyncio.wait_for(
-            marshal_delivery_async(conversation_id, fut.set_result, answer),
+            marshal_delivery_async(conversation_id, _apply),
             timeout=max(deadline - time.monotonic(), 0.001),
         )
     except asyncio.TimeoutError:
+        armed[0] = False  # disarm BEFORE reporting: a late run is a no-op
         log.warning(
             "answer delivery unconfirmed within %.1fs (conversation %s)",
             _DELIVERY_TIMEOUT, conversation_id,
