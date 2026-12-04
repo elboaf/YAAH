@@ -1283,7 +1283,6 @@ class ConfigUpdate(BaseModel):
     wake: dict | None = None
 
 
-@app.post("/api/agent/{conversation_id}")
 def _bridge_run_stream(agen):
     """Route the turn onto the PRIMARY loop when the request arrived on
     the LAN listener (#988 review M8).
