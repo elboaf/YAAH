@@ -39,6 +39,7 @@ import secrets
 import threading
 import time
 import uuid
+import json
 from pathlib import Path
 
 from backend.agent.config import load_config, save_config
@@ -96,21 +97,53 @@ def pairing_passphrase(cfg: dict | None = None) -> str:
 
 _sessions: dict[str, dict] = {}
 _lock = threading.Lock()
-# The ONE writer lock for persisted lan_hosting state (#988 review M7):
-# settings saves, session persists and the listener converge all take it,
-# so a heartbeat can never be overwritten by a stale settings copy and a
-# settings save can never resurrect a revoked session. RLock because
-# apply_settings_block converges the listener while holding it.
-_config_write_lock = threading.RLock()
+# Sessions live in THEIR OWN file (round-2 review, id 4796198584): the
+# previous design mirrored them into config.json, which made every
+# config.json writer on the process (last_workspace stamps, agent
+# updates, anything touching settings) a potential stale-snapshot writer
+# that could resurrect a revoked session. A dedicated store with a
+# single writer lock removes that race class wholesale: no other module
+# writes this file, so last-writer-wins here is always session-truth.
+_store_lock = threading.RLock()
 _loaded = False
 _last_persist = 0.0
+
+
+def _sessions_path() -> Path:
+    """Beside config.json (same YAAH_CONFIG_PATH / home logic), so test
+    redirection and packaging behave exactly like the main config."""
+    import backend.agent.config as config_mod
+
+    return Path(config_mod.CONFIG_PATH).parent / "lan_sessions.json"
 
 
 def _load_sessions() -> None:
     global _loaded
     if _loaded:
         return
-    rows = (load_config().get("lan_hosting") or {}).get("sessions")
+    # One-time migration (the feature spent one day on master with
+    # sessions mirrored inside config.json): import those rows once, so
+    # no paired device has to re-pair across the revert/re-land.
+    try:
+        if not _sessions_path().exists():
+            legacy = (load_config().get("lan_hosting") or {}).get("sessions")
+            if isinstance(legacy, list) and legacy:
+                for row in legacy:
+                    if isinstance(row, dict) and row.get("token"):
+                        _sessions[str(row["token"])] = dict(row)
+                _loaded = True
+                _persist_sessions(force=True)
+                return
+    except Exception as e:  # noqa: BLE001 - migration is best-effort
+        log.warning("lan session legacy import skipped: %s", e)
+    try:
+        raw = _sessions_path().read_text(encoding="utf-8")
+        rows = json.loads(raw)
+    except FileNotFoundError:
+        rows = []
+    except (OSError, ValueError) as e:
+        log.warning("lan session store unreadable, starting empty: %s", e)
+        rows = []
     if isinstance(rows, list):
         for row in rows:
             if isinstance(row, dict) and row.get("token"):
@@ -119,11 +152,12 @@ def _load_sessions() -> None:
 
 
 def _persist_sessions(*, force: bool = False) -> None:
-    """Write sessions back into config.json. Throttled for the heartbeat
-    path; pair/revoke call it with force=True for a durable write.
+    """Write sessions to their own file, atomically (tmp + os.replace).
+    Throttled for the heartbeat path; pair/revoke call it with force=True
+    for a durable write.
 
     A heartbeat failure is swallowed ON PURPOSE (#988 review): a valid
-    request must not fail in middleware because config.json is briefly
+    request must not fail in middleware because the disk is briefly
     unwritable. The stamp stays eligible - the next throttled call
     retries. Pair and revoke let the failure raise so the caller can
     report a real error instead of pretending the write stuck."""
@@ -133,11 +167,12 @@ def _persist_sessions(*, force: bool = False) -> None:
         return
     _last_persist = now
     try:
-        with _config_write_lock:
-            cfg = load_config()
-            blk = {**(cfg.get("lan_hosting") or {}),
-                   "sessions": [dict(row) for row in _sessions.values()]}
-            save_config({"lan_hosting": blk})
+        with _store_lock:
+            path = _sessions_path()
+            payload = json.dumps([dict(row) for row in _sessions.values()])
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, path)
     except Exception as e:  # noqa: BLE001 - heartbeat is best-effort by design
         if force:
             raise
@@ -168,7 +203,15 @@ def pair(passphrase: str, name: str) -> dict | None:
     }
     with _lock:
         _sessions[token] = row
-    _persist_sessions(force=True)  # durable: a pair that vanishes on restart is a lie
+    try:
+        _persist_sessions(force=True)  # durable: a pair that vanishes on restart is a lie
+    except Exception:
+        # Round-2 review (id 4796198589): the write failed, so the route
+        # will report pair_not_persisted - the in-memory row must go with
+        # it, or a retry pairs a SECOND device while this one lingers.
+        with _lock:
+            _sessions.pop(token, None)
+        raise
     return {"token": token, "id": row["id"], "name": row["name"]}
 
 
@@ -416,23 +459,37 @@ class _LanServer:
         self._server = None
         self._thread: threading.Thread | None = None
         self._port: int | None = None
+        self._start_error = ""
         self._lock = threading.Lock()
 
     def status(self) -> dict:
         with self._lock:
-            server = self._server
-            return {
-                "running": bool(server is not None and getattr(server, "started", False)),
-                "starting": bool(server is not None and not getattr(server, "started", False)),
-                "port": self._port,
-            }
+            return self._status_locked()
 
     def start(self, port: int) -> dict:
+        """Start the listener and WAIT for the bind outcome (round-2
+        review, M9/4796198626-adjacent): a bind failure (port taken,
+        permission denied) is reported to the caller so Settings can show
+        a real error and the same port can be retried, instead of the old
+        fire-and-forget that reported ok and silently stayed down.
+
+        A failed attempt must never disturb an already-running listener:
+        the live server/thread are snapshotted and restored when the new
+        bind fails, so the running LAN port survives a bad re-bind (the
+        live sandbox smoke caught exactly this)."""
         with self._lock:
             if self._server is not None:
                 if self._port == port:
-                    return {"ok": True, "already": True, **self._status_locked()}
-                self._stop_locked()
+                    return {**self._status_locked(), "ok": True,
+                            "already": True, "started": self._wait_started(5.0)}
+            # Snapshot: if the new bind fails, the live listener stays.
+            keep_server = self._server
+            keep_thread = self._thread
+            keep_port = self._port
+            if keep_server is not None:
+                self._server = None
+                self._thread = None
+                self._port = None
             import uvicorn
 
             from backend.main import app as inner_app
@@ -456,21 +513,91 @@ class _LanServer:
             self._server = server
             self._thread = thread
             self._port = port
+            self._start_error = ""
             thread.start()
-            return {"ok": True, **self._status_locked()}
+            started = self._wait_started(10.0)
+            if not started:
+                # Bind failure (or a crash before serve): tear THIS attempt
+                # down, restore the snapshot, and report. The stored config
+                # is untouched, so a retry with a different port (or the
+                # same one after the conflict clears) just works.
+                error = self._start_error or (
+                    f"the listener did not bind port {port} within 10s "
+                    "(in use, or blocked)"
+                )
+                self._stop_attempt(server, thread)
+                # (still holding self._lock from the top of start - it is
+                # a plain Lock, NOT reentrant, so no nested acquisition)
+                self._server = keep_server
+                self._thread = keep_thread
+                self._port = keep_port
+                return {"ok": False, "error": error, "running": bool(keep_server),
+                        "port": keep_port}
+            return {"ok": True, "started": True, **self._status_locked()}
+
+    def _stop_attempt(self, server, thread) -> None:
+        """Tear down one failed start attempt without touching other
+        manager state (the caller holds the lock)."""
+        server.should_exit = True
+        if thread is not threading.current_thread():
+            thread.join(timeout=2)
+            if thread.is_alive():
+                server.force_exit = True
+                thread.join(timeout=1)
+
+    def _wait_started(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._start_error:
+                return False
+            server = self._server
+            if server is not None and getattr(server, "started", False):
+                return True
+            # A bind failure on Windows surfaces as a LOGGED error plus a
+            # clean uvicorn exit, not a raised exception: the thread dies
+            # without ever setting started. Detect that immediately
+            # instead of polling the full window (twice, on retry).
+            if self._thread is not None and not self._thread.is_alive():
+                if not self._start_error:
+                    self._start_error = (
+                        f"the listener could not bind port {self._port} "
+                        "(already in use, or blocked)"
+                    )
+                return False
+            time.sleep(0.05)
+        return bool(
+            self._server is not None and getattr(self._server, "started", False)
+        )
 
     def _serve(self, server) -> None:
         asyncio.set_event_loop(asyncio.new_event_loop())
+
+        def _capture(exc_type, exc, tb) -> None:
+            self._start_error = f"{exc_type.__name__}: {exc}"
+
         try:
             server.run()
+        except SystemExit as e:
+            # uvicorn exits non-zero on a failed bind (address in use...)
+            if int(e.code or 0) != 0:
+                _capture(SystemExit, f"uvicorn exited with code {e.code} "
+                         "(port in use or unavailable)", None)
+        except OSError as e:
+            _capture(type(e), e, None)
         except Exception as e:  # noqa: BLE001 - a listener failure is logged, never fatal
             log.error("lan listener on port %s failed: %s", self._port, e)
+            if not getattr(server, "started", False):
+                _capture(type(e), e, None)
 
     def stop(self) -> dict:
         with self._lock:
             return self._stop_locked()
 
     def _stop_locked(self) -> dict:
+        """Graceful stop that does not lie (round-2 review, 4796198643):
+        set should_exit, join the thread, and if it is still alive after
+        the graceful window, force_exit so teardown cannot outlive the
+        app lifespan. The result reports whether the drain completed."""
         server = self._server
         thread = self._thread
         self._server = None
@@ -479,9 +606,14 @@ class _LanServer:
         if server is None:
             return {"ok": True, "already": True}
         server.should_exit = True
+        drained = True
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
-        return {"ok": True}
+            if thread.is_alive():
+                drained = False
+                server.force_exit = True
+                thread.join(timeout=2)
+        return {"ok": True, "drained": drained}
 
     def _status_locked(self) -> dict:
         server = self._server
@@ -517,7 +649,7 @@ def apply_config(blk: dict | None = None) -> dict:
     (#988 review M10). YAAH_NO_HOSTING=1 always means off (M4)."""
     if suppressed():
         return {**_server.stop(), "suppressed": True}
-    with _config_write_lock:
+    with _store_lock:
         blk = lan_config()
         enabled = bool(blk.get("enabled", False))
         port = blk["port"]
@@ -570,23 +702,18 @@ def ensure_firewall_rule(port: int) -> dict:
 # ---- public config view --------------------------------------------------
 
 def apply_settings_block(incoming: dict) -> dict:
-    """Merge an incoming settings block over the stored one and persist it
-    under the ONE lan_hosting writer lock (M7): sessions come from the
-    live in-memory map, never from the caller's copy, so a settings save
-    can neither resurrect a revoked session nor drop a fresh pairing.
-    Returns the merged block that was stored."""
-    with _config_write_lock:
-        _load_sessions()
-        with _lock:
-            sessions = [dict(row) for row in _sessions.values()]
-        cfg = load_config()
-        merged = {
-            **(cfg.get("lan_hosting") or {}),
-            **incoming,
-            "sessions": sessions,
-        }
-        save_config({"lan_hosting": merged})
-        return merged
+    """Merge an incoming settings block over the stored one and persist
+    it (round-2 store split: sessions no longer live in config.json, so
+    a settings save physically cannot resurrect a revoked session or
+    drop a fresh pairing - different file, different writers). Returns
+    the merged block that was stored."""
+    cfg = load_config()
+    merged = {
+        **(cfg.get("lan_hosting") or {}),
+        **incoming,
+    }
+    save_config({"lan_hosting": merged})
+    return merged
 
 
 def public_block(cfg: dict | None = None) -> dict:

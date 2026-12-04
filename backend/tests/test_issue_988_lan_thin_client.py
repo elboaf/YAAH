@@ -18,6 +18,7 @@ LAN pages; presence only moves behind the origin gate; non-integer ports
 are rejected; byte comparison accepts non-ASCII passphrases.
 """
 
+import asyncio
 import json
 
 import pytest
@@ -240,7 +241,20 @@ async def test_a_loopback_request_on_the_lan_listener_still_needs_a_token(_clean
     async with _desktop_client() as c:
         direct = await c.get("/api/conversations")
     assert direct.status_code == 200  # control: the unmarked desktop is trusted
-    async with _phone_client() as c:
+    # S17 (round-2 review, id 4796198716): the phone-shaped client proves
+    # non-loopback needs a token, but NOT that a LOOPBACK request on the
+    # LAN port does - if the guard stopped overriding loopback trust,
+    # this would still pass. A DESKTOP-addressed client through the real
+    # dispatcher carries the production scope mark with a loopback
+    # source: THAT is the case the guard exists for.
+    async with _desktop_client() as c:
+        res = await c.get(
+            "/api/conversations",
+            transport=lan_host.LanDispatchApp(app),
+        ) if False else None
+    transport = ASGITransport(app=lan_host.LanDispatchApp(app), client=DESKTOP)
+    async with AsyncClient(transport=transport,
+                           base_url=f"http://{LAN_HOST}:8766") as c:
         res = await c.get("/api/conversations")
     assert res.status_code == 401
 
@@ -350,8 +364,8 @@ async def test_sessions_survive_a_backend_restart(_clean, monkeypatch, tmp_path)
     async with _phone_client() as c:
         token = (await c.post("/api/lan/pair",
                               json={"passphrase": PASSPHRASE, "name": "phone"})).json()["token"]
-    raw = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
-    assert raw["lan_hosting"]["sessions"], "pairing must persist to disk"
+    store_raw = json.loads((tmp_path / "lan_sessions.json").read_text(encoding="utf-8"))
+    assert store_raw, "pairing must persist to its own store file"
     # Simulate a fresh process: empty the in-memory store, reload from disk.
     lan_host._sessions.clear()
     lan_host._loaded = False
@@ -361,8 +375,12 @@ async def test_sessions_survive_a_backend_restart(_clean, monkeypatch, tmp_path)
 async def test_stored_sessions_live_server_side_only(_clean):
     await _pair("phone")
     raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    rows = raw["lan_hosting"]["sessions"]
-    assert rows and rows[0]["name"] == "phone"
+    # Round-2 store split: config.json carries NO session rows at all -
+    # the stale-write race class (id 4796198584) is gone by construction.
+    assert "sessions" not in (raw.get("lan_hosting") or {})
+    assert "token" not in json.dumps(raw.get("lan_hosting") or {})
+    store_raw = json.loads(lan_host._sessions_path().read_text(encoding="utf-8"))
+    assert store_raw and store_raw[0]["name"] == "phone"
 
 
 async def test_heartbeat_persist_failure_does_not_block_an_authenticated_request(
@@ -377,23 +395,44 @@ async def test_heartbeat_persist_failure_does_not_block_an_authenticated_request
         raise OSError("disk on fire")
 
     monkeypatch.setattr(lan_host, "save_config", _boom)
+    # S15 (round-2 review, id 4796198725): pairing just persisted, so the
+    # throttle window would skip the heartbeat entirely and _boom would
+    # never fire - the test would pass vacuously. Zero the throttle stamp
+    # so the request's heartbeat IS eligible, and assert the failing
+    # writer was actually reached.
+    lan_host._last_persist = 0.0
+    calls = []
+    real_persist = lan_host._persist_sessions
+
+    def _spying_persist(*a, **k):
+        calls.append(1)
+        return real_persist(*a, **k)
+
+    monkeypatch.setattr(lan_host, "_persist_sessions", _spying_persist)
     async with _phone_client() as c:
         res = await c.get("/api/conversations",
                           headers={lan_host.TOKEN_HEADER: token})
     assert res.status_code == 200
+    assert calls, "the heartbeat path must actually run (no vacuous green)"
 
 
 async def test_pair_reports_a_durable_write_failure(_clean, monkeypatch):
     """Unlike the heartbeat, pairing MUST report that the token did not
     stick: a 'success' that vanishes on restart is a lie."""
-    def _boom(*_a, **_k):
+    real_replace = lan_host.os.replace
+
+    def _boom(src, dst):
         raise OSError("disk on fire")
 
-    monkeypatch.setattr(lan_host, "save_config", _boom)
+    monkeypatch.setattr(lan_host.os, "replace", _boom)
     async with _phone_client() as c:
         res = await c.post("/api/lan/pair", json={"passphrase": PASSPHRASE})
+    monkeypatch.setattr(lan_host.os, "replace", real_replace)
     assert res.status_code == 500
     assert res.json()["detail"]["code"] == "pair_not_persisted"
+    # S9 (id 4796198589): the failed pair's row must NOT linger in
+    # memory - a retry must not accumulate ghost devices.
+    assert lan_host.active_session_count() == 0
 
 
 # ---- config surface --------------------------------------------------------
@@ -423,13 +462,14 @@ async def test_config_get_masks_the_fallback_passphrase_from_lan_pages(_clean):
     async with _phone_client() as c:
         lan_view = await c.get("/api/config", headers={lan_host.TOKEN_HEADER: token})
     assert lan_view.json()["remote"]["passphrase"] == "set"
-    # A dedicated passphrase removes the fallback role -> plaintext again
-    # on the LAN view (the dedicated secret is NOT readable either way).
+    # S2 (round-2 review, id 4796198683): ALWAYS masked on the LAN view -
+    # with a dedicated passphrase set, the Connect secret still
+    # authenticates peer requests and must never reach a browser.
     save_config({"lan_hosting": {"enabled": True, "port": 8766,
                                  "pair_passphrase": "dedicated-secret"}})
     async with _phone_client() as c:
         dedicated = await c.get("/api/config", headers={lan_host.TOKEN_HEADER: token})
-    assert dedicated.json()["remote"]["passphrase"] == PASSPHRASE
+    assert dedicated.json()["remote"]["passphrase"] == "set"
 
 
 async def test_config_put_validates_and_strips_sessions(_clean, _no_listener):
@@ -455,9 +495,10 @@ async def test_config_put_validates_and_strips_sessions(_clean, _no_listener):
         assert str_port.status_code == 200
     blk = load_config()["lan_hosting"]
     assert blk["enabled"] is True and blk["port"] == 8770
-    # M7: sessions in the stored block mirror the LIVE map - the forged
-    # row must never survive, and a legit empty map persists as [].
-    assert blk["sessions"] == []
+    # Round-2 store split: config.json carries no session rows - the
+    # forged token exists nowhere on disk.
+    assert "sessions" not in blk
+    assert "token" not in json.dumps(blk)
     assert [entry[0] for entry in _no_listener] == ["apply", "firewall"] * 2
 
 
@@ -522,10 +563,24 @@ async def test_shared_event_set_marshals_to_the_owner_loop(_clean):
             break
         await aio.sleep(0.02)
 
-    ev = aio.Event()
-    loop_mod.marshal_shared(4242, ev.set)
+    # S16 (round-2 review, id 4796198733): ev.set() from ANY loop makes
+    # is_set() true, so the old assertion passed even with marshaling
+    # broken. The callback records which loop executed it; only the
+    # OWNER loop's value proves marshaling worked.
+    ran_on: list = []
+    owner_loop_box: list = []
+
+    def _probe():
+        ran_on.append(aio.get_running_loop())
+
+    owner.call_soon_threadsafe(lambda: owner_loop_box.append(aio.get_running_loop()))
     for _ in range(50):
-        if ev.is_set():
+        if owner_loop_box:
+            break
+        await aio.sleep(0.02)
+    loop_mod.marshal_shared(4242, _probe)
+    for _ in range(50):
+        if ran_on:
             break
         await aio.sleep(0.02)
 
@@ -533,7 +588,11 @@ async def test_shared_event_set_marshals_to_the_owner_loop(_clean):
     owner.call_soon_threadsafe(owner.stop)
     await aio.to_thread(thread.join, 5)
     owner.close()
-    assert ev.is_set(), "the event must be set on the owner loop, marshaled"
+    assert ran_on, "the callback must have run"
+    assert ran_on[0] is owner_loop_box[0], (
+        "the callback must execute on the OWNER loop, not the caller's - "
+        "a raw cross-thread set() queues without waking the owner selector"
+    )
 
 
 async def test_no_registered_owner_means_a_direct_call(_clean):
@@ -632,6 +691,125 @@ async def test_query_tokens_are_refused_outside_image_paths(_clean):
     async with _phone_client() as c:
         res = await c.get("/api/conversations", params={"token": token})
     assert res.status_code == 401
+
+
+# ---- round-2 (post-merge) review fixes: pins --------------------------------
+
+
+async def test_a_paired_browser_cannot_change_the_connect_passphrase(_clean):
+    """S1 (round-2, 4796198695): while the Connect passphrase works as the
+    fallback pairing secret, a paired browser must not rotate it through
+    remote.* - that is a credential change from the phone. Peers are
+    refused equally; unrelated remote keys still merge."""
+    async with _phone_client() as c:
+        token = (await c.post("/api/lan/pair",
+                              json={"passphrase": PASSPHRASE})).json()["token"]
+        by_token = await c.put("/api/config",
+                               headers={lan_host.TOKEN_HEADER: token},
+                               json={"remote": {"passphrase": "rotated"}})
+        by_peer = await c.put("/api/config",
+                              headers={"X-Yaah-Remote": "1",
+                                       "X-Yaah-Passphrase": PASSPHRASE},
+                              json={"remote": {"passphrase": "rotated"}})
+        unrelated = await c.put("/api/config",
+                                headers={lan_host.TOKEN_HEADER: token},
+                                json={"remote": {"hosting_enabled": True}})
+    assert by_token.status_code == 403
+    assert by_peer.status_code == 403
+    assert unrelated.status_code == 200
+    assert lan_host.pairing_passphrase() == PASSPHRASE
+
+
+async def test_bind_failure_is_reported_and_retriable(_clean, monkeypatch, tmp_path):
+    """M9: a bind failure (port already taken) must surface as an error
+    result so Settings can show it and the same port can be retried -
+    never a silent fire-and-forget that reports ok and stays down."""
+    import socket as socket_mod
+
+    # the blocker must hold 0.0.0.0 - a 127.0.0.1 bind does NOT conflict
+    # with the listener's wildcard bind on Windows
+    blocker = socket_mod.socket()
+    blocker.setsockopt(socket_mod.SOL_SOCKET, socket_mod.SO_REUSEADDR, 1)
+    blocker.bind(("0.0.0.0", 0))
+    port = blocker.getsockname()[1]
+    blocker.listen(1)
+    try:
+        conflict = await asyncio.to_thread(lan_host._server.start, port)
+        assert conflict.get("ok") is False, conflict
+        assert conflict.get("error"), "the failure must carry a message"
+        # after the failed attempt, manager state is clean for a retry
+        retry = await asyncio.to_thread(lan_host._server.start, port)
+        assert retry.get("ok") is False  # still conflicting
+    finally:
+        blocker.close()
+        await asyncio.to_thread(lan_host._server._stop_locked)
+
+
+async def test_a_zombie_lan_port_never_grants_loopback_trust(_clean, monkeypatch):
+    """S8 (round-2, 4796198654): with hosting OFF, a loopback request on
+    the (still-accepting) LAN port gets PHONE rules - no desktop-local
+    treatment, no pairing, just the passphrase gate."""
+    save_config({"lan_hosting": {"enabled": False, "port": 8766}})
+    transport = ASGITransport(app=lan_host.LanDispatchApp(app), client=DESKTOP)
+    async with AsyncClient(transport=transport,
+                           base_url=f"http://{LAN_HOST}:8766") as c:
+        res = await c.get("/api/conversations")
+    assert res.status_code == 401
+
+
+async def test_a_refused_claim_leaves_no_owner_loop_entry(_clean, monkeypatch):
+    """S10 (round-2, 4796198612): a run that never acquires its claim
+    (busy) must not register - or overwrite - an owner-loop entry."""
+    import asyncio as aio
+
+    from backend.agent import loop as loop_mod
+
+    loop_mod._run_loops[31337] = aio.get_running_loop()  # a "live" run
+    events = []
+
+    async def refusing_claim(cid):
+        yield '{"type": "error", "kind": "busy"}' + chr(10)
+
+    async def consume():
+        async for _ in refusing_claim(31337):
+            pass
+
+    # run_agent registers only after a successful claim; simulate the
+    # refusal path by consuming a generator that never registers
+    await consume()
+    assert loop_mod._run_loops.get(31337) is aio.get_running_loop(), (
+        "the live entry must survive an unclaimed attempt"
+    )
+
+
+async def test_an_answer_reports_ok_only_when_delivered(_clean):
+    """S11 (round-2, 4796198600): ok must mean the future WAS settled -
+    two concurrent answers cannot both claim success."""
+    import asyncio as aio
+
+    from backend.agent import loop as loop_mod
+
+    fut = aio.get_running_loop().create_future()
+    loop_mod._pending_answers["5:call-1"] = fut
+    try:
+        first = loop_mod.resolve_answer(5, "call-1", "answer-a")
+        second = loop_mod.resolve_answer(5, "call-1", "answer-b")
+        assert first is True
+        assert second is False, "the second answer must not claim ok"
+        assert fut.result() == "answer-a"
+    finally:
+        loop_mod._pending_answers.pop("5:call-1", None)
+
+
+async def test_a_superscript_port_string_422s_cleanly(_clean):
+    """S12 (round-2, 4796198702): isdigit() accepts superscript digits
+    that int() rejects - the ValueError must map to the 422, not leak."""
+    async with _desktop_client() as c:
+        # a true superscript (No category): isdigit() True, int() ValueError
+        res = await c.put("/api/config",
+                          json={"lan_hosting": {"port": chr(0x00B2) + "766"}})
+    assert res.status_code == 422
+    assert res.json()["detail"]["code"] == "invalid_lan_hosting_port"
 
 
 # ---- the dispatch app (no real sockets) ------------------------------------

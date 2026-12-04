@@ -12818,7 +12818,13 @@ export function LanHostingSettingsCard() {
       setUrl(applied.url ?? '')
       const sessions = await listLanSessions()
       setDevices(sessions.devices)
-      setNotice(applied.enabled ? 'Hosting on - open the URL on any device.' : 'Hosting off.')
+      // M9: a failed bind is a real error the user must see, with the
+      // stored config intact so the same or another port can be retried.
+      if (applied.error) {
+        setNotice(`Could not start the listener: ${applied.error} Fix the port and save again.`)
+      } else {
+        setNotice(applied.enabled ? 'Hosting on - open the URL on any device.' : 'Hosting off.')
+      }
       setPairPass('')
     } catch (e) {
       setNotice(String(e))

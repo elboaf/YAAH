@@ -1085,23 +1085,34 @@ def unregister_run_loop(conversation_id: int) -> None:
 def marshal_shared(conversation_id: int, fn, *args) -> None:
     """Run fn(*args) on the loop that owns conversation_id's shared
     objects. Same loop (or no registered owner): direct call. Different
-    loop: schedule it threadsafe and return - the callbacks are tiny
-    (Event.set / Future.set_result) and the owner loop runs them on its
-    next cycle. Blocking here would stall the CALLER's whole loop, so
-    delivery is scheduled, never awaited."""
+    loop: schedule it threadsafe and WAIT until it has run.
+
+    Round-2 review S11 (4796198600): the fire-and-forget form let two
+    concurrent answer deliveries both observe the future as unsettled
+    and both report ok:true while only one settled. Waiting here makes
+    delivery synchronous for the caller - the callbacks are tiny and
+    this path is per-user-action, not per-event, so a bounded wait is
+    the correct cost for a truthful return value. A timeout still
+    returns (with a logged warning) so a wedged owner loop cannot hang
+    a phone request forever."""
     owner = _run_loops.get(conversation_id)
     if owner is None or owner is asyncio.get_running_loop():
         fn(*args)
         return
+    done = threading.Event()
 
     def _run() -> None:
         try:
             fn(*args)
-        except asyncio.InvalidStateError:
-            # The owner loop resolved/cancelled the future first.
-            pass
+        finally:
+            done.set()
 
     owner.call_soon_threadsafe(_run)
+    if not done.wait(timeout=5):
+        log.warning(
+            "marshal_shared: owner loop for conversation %s did not run "
+            "the callback within 5s; delivery unconfirmed", conversation_id,
+        )
 
 # Conversation ids with a turn in flight. A second concurrent run on the
 # same conversation would clobber its _cancel_events entry and interleave
@@ -1161,16 +1172,27 @@ _remote_pending_answers: set[tuple[str, str]] = set()
 def resolve_answer(conversation_id: int, call_id: str, answer: str) -> bool:
     """Deliver a user answer to a pending ask_user call or approval request.
     Returns False when
-    no question is waiting (e.g. the run already ended or was stopped)."""
+    no question is waiting (e.g. the run already ended or was stopped).
+
+    Round-2 review S11 (id 4796198600): the cross-loop path runs the
+    delivery on the OWNER loop and waits for it to have executed, so a
+    True return means the future WAS settled - two concurrent answers
+    can no longer both observe an unsettled future and both claim ok."""
     fut = _pending_answers.get(f"{conversation_id}:{call_id}")
     if fut is None or fut.done():
         return False
-    try:
-        marshal_shared(conversation_id, fut.set_result, answer)
-    except asyncio.InvalidStateError:
-        # The loop finished it between the check and the delivery.
-        return False
-    return True
+    # The closure records whether OUR set_result actually executed: if the
+    # owner loop settled the future between the done() check and the
+    # delivery, set_result raises inside the marshaled callback and
+    # `delivered` stays empty - the answer was NOT applied, so False.
+    delivered: list[bool] = []
+
+    def _deliver() -> None:
+        fut.set_result(answer)
+        delivered.append(True)
+
+    marshal_shared(conversation_id, _deliver)
+    return bool(delivered)
 
 
 async def _wait_answer(
@@ -2116,7 +2138,6 @@ async def run_agent(
     user_meta: dict | None = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
-    register_run_loop(conversation_id)
     try:
         claimed = await _try_begin_run_excluding_remote_lease(conversation_id)
     except RemoteProtocolError as error:
@@ -2145,6 +2166,11 @@ async def run_agent(
         )
         return
 
+    # S10 (round-2 review, id 4796198612): registration happens only
+    # AFTER the claim succeeds - a lease-refused or busy attempt must not
+    # leave an owner-loop entry for a run that never started, and must
+    # not overwrite the live entry of the run that holds the claim.
+    register_run_loop(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,
