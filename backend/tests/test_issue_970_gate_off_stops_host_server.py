@@ -13,25 +13,36 @@ agent's next turn".
 
 The fix wires the stop-on-gate-off into ensure_started() — the per-turn
 call the loop actually makes (loop.py: ensure_started() then
-host_connection_tail_message()). These tests pin the contract at THAT
-call site, mirroring the contracts prompt_section's tests already pin:
+host_connection_tail_message()) — kicked on a background thread so the
+turn path never waits out stop_sync's taskkill (up to ~15 s) or exit
+check (up to ~10 s more) — the CodeRabbit finding on the first cut,
+which called stop_sync() inline and broke ensure_started's documented
+"never blocks a turn" contract. The stop still lands by the next turn:
+stop_sync keeps ownership on a failed kill, so the next gate-off call
+kicks a retry, and _LOCK serializes overlapping kicks from consecutive
+turns. These tests pin the contract at THAT call site:
 
-- gate off + registered child alive -> child stopped, ownership dropped;
+- gate off + registered child alive -> stop kicked without blocking the
+  turn, child stopped, ownership dropped;
 - gate off + child mid-registration (a start kicked before the flip
-  holds _LOCK) -> left alone this turn (stop_sync would block the turn
-  on _LOCK for the whole readiness wait and kill a child whose
-  registration is about to publish), stopped on the next turn;
+  holds _LOCK) -> left alone this turn, no stop thread spawned;
+- a slow kill still lands while the turn proceeds (the latency bound);
+- consecutive gate-off calls while a stop is in flight stay prompt and
+  end with exactly one outcome: child dead, ownership dropped;
 - the tail message stays silent after the stop (no endpoint advertised
   for a server the gate turned off).
 """
 
 import json
+import threading
 import time
 from unittest import mock
 
 import pytest
 
 from backend.agent import config, host_mcp
+
+STOP_THREAD_NAME = "yaah-host-mcp-stop"
 
 
 @pytest.fixture()
@@ -63,12 +74,26 @@ class _FakeProc:
         return 0
 
 
+def _wait_stop_kicks(timeout=5.0):
+    """Join any gate-off stop threads this test kicked, so the
+    assertions below see the stop's final state (the stop is
+    asynchronous by design; the tests that care about the outcome
+    wait it out, the tests that care about latency do not)."""
+    for t in threading.enumerate():
+        if t.name == STOP_THREAD_NAME and t is not threading.current_thread():
+            t.join(timeout=timeout)
+
+
 @pytest.fixture(autouse=True)
 def _clean_session(monkeypatch, tmp_path):
     monkeypatch.setattr(host_mcp, "_base_dir", lambda: tmp_path)
     monkeypatch.setattr(host_mcp, "_SESSION", None)
     monkeypatch.setattr(host_mcp, "_START_KICKED", False)
     yield
+    # Keep tests hermetic: a lingering stop thread (e.g. after a failed
+    # assertion) must not mutate _SESSION under a later test's
+    # monkeypatched state. Runs while the patches above are still armed.
+    _wait_stop_kicks(timeout=5.0)
 
 
 def _register_live_child(port=12345):
@@ -92,20 +117,23 @@ def test_ensure_started_stops_child_when_master_gate_off(
     cfg, monkeypatch
 ):
     """mcp.enabled=false + a still-running child: the per-turn
-    ensure_started() call stops the child and drops ownership."""
+    ensure_started() call stops the child and drops ownership (the stop
+    is kicked in the background; the test waits out the kick)."""
     monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     proc = _register_live_child(port=12345)
     cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
 
     with _stub_taskkill() as run:
         r = host_mcp.ensure_started()
-
-    assert r["running"] is False
-    assert host_mcp._SESSION is None, "ownership kept after a landed stop"
-    assert not proc._alive, "the live child was never killed"
-    assert any(
-        str(proc.pid) in map(str, c.args[0]) for c in run.call_args_list
-    ), "taskkill never targeted the live child"
+        assert r["running"] is False
+        _wait_stop_kicks()
+        assert host_mcp._SESSION is None, (
+            "ownership kept after a landed stop"
+        )
+        assert not proc._alive, "the live child was never killed"
+        assert any(
+            str(proc.pid) in map(str, c.args[0]) for c in run.call_args_list
+        ), "taskkill never targeted the live child"
     # The endpoint the dead server published must not be advertised.
     assert host_mcp.host_connection_tail_message() is None
 
@@ -120,13 +148,13 @@ def test_ensure_started_stops_child_when_host_flag_off(cfg, monkeypatch):
 
     with _stub_taskkill() as run:
         r = host_mcp.ensure_started()
-
-    assert r["running"] is False
-    assert host_mcp._SESSION is None
-    assert not proc._alive
-    assert any(
-        str(proc.pid) in map(str, c.args[0]) for c in run.call_args_list
-    ), "taskkill never targeted the live child"
+        assert r["running"] is False
+        _wait_stop_kicks()
+        assert host_mcp._SESSION is None
+        assert not proc._alive
+        assert any(
+            str(proc.pid) in map(str, c.args[0]) for c in run.call_args_list
+        ), "taskkill never targeted the live child"
 
 
 def test_ensure_started_status_reports_stopped(cfg, monkeypatch):
@@ -138,6 +166,7 @@ def test_ensure_started_status_reports_stopped(cfg, monkeypatch):
 
     with _stub_taskkill():
         host_mcp.ensure_started()
+        _wait_stop_kicks()
     s = host_mcp.status_sync()
     assert s["enabled"] is False
     assert s["running"] is False
@@ -148,13 +177,10 @@ def test_ensure_started_leaves_starting_child_alone_when_gate_off(
 ):
     """A child mid-registration (a start kicked before the flip holds
     _LOCK; _alive() is False until it publishes) is left alone this turn:
-    stop_sync would block the turn on _LOCK for the whole readiness wait
-    and kill a child whose registration is about to succeed (#964
-    contract, now mirrored here). Ownership stays so the next turn's
-    gate-off stop finds it."""
+    no stop is kicked, ownership stays so the next turn's gate-off call
+    finds it."""
     monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
-
     stop_calls = []
 
     def guarded_stop():
@@ -171,12 +197,15 @@ def test_ensure_started_leaves_starting_child_alone_when_gate_off(
     assert r["running"] is False
     assert stop_calls == [], "a starting child was stopped mid-registration"
     assert host_mcp._SESSION is session
+    assert not any(
+        t.name == STOP_THREAD_NAME for t in threading.enumerate()
+    ), "a stop was kicked for a child that was not registered-alive"
 
 
 def test_gate_off_stop_survives_a_stop_failure(cfg, monkeypatch):
-    """If the kill attempt raises, ensure_started still reports running
-    False and never raises into the turn loop — ownership is kept so a
-    later turn (or the status stop button) can retry."""
+    """If the kill attempt raises, the kick thread swallows it and the
+    turn never sees the error; ownership is kept so a later turn (or the
+    status stop button) can retry."""
     monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
     _register_live_child(port=12348)
     cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
@@ -185,8 +214,9 @@ def test_gate_off_stop_survives_a_stop_failure(cfg, monkeypatch):
         host_mcp.subprocess, "run", side_effect=OSError("taskkill vanished")
     ):
         r = host_mcp.ensure_started()  # must not raise
+        assert r["running"] is False
+        _wait_stop_kicks()  # the background kill attempt must have run
 
-    assert r["running"] is False
     assert host_mcp._SESSION is not None, (
         "a failed kill must keep ownership so the stop can be retried"
     )
@@ -201,24 +231,26 @@ def test_gate_on_does_not_stop_a_live_child(cfg, monkeypatch):
 
     with _stub_taskkill() as run:
         r = host_mcp.ensure_started()
+        _wait_stop_kicks()
 
     assert r["running"] is True
     assert proc._alive
     assert run.call_args_list == [], "a live server was stopped while enabled"
 
 
-def test_stop_never_blocks_the_turn_on_a_start_in_flight(cfg, monkeypatch):
-    """The gate-off stop must stay prompt even while a background start
-    holds _LOCK: a turn-critical path must not wait out the readiness
-    wait. (The stop targets only a REGISTERED child, which start_sync
-    publishes under _LOCK — so in practice this stop runs only when no
-    start is mid-flight; pinned here as a latency bound.)"""
+def test_gate_off_stop_returns_promptly_and_still_lands(cfg, monkeypatch):
+    """The CodeRabbit finding on the first cut: stop_sync can wait ~15 s
+    on taskkill + ~10 s on the exit check, and the turn path must not
+    wait any of it. A SLOW kill still lands — in the background — while
+    ensure_started returns at once."""
     monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
-    cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
     proc = _register_live_child(port=12350)
+    cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
+    kill_started = threading.Event()
 
     def slow_kill(cmd, **kwargs):
-        time.sleep(0.3)  # a slow taskkill, well under the old readiness wait
+        kill_started.set()
+        time.sleep(2.0)  # far under the real worst case, plenty for CI
         return mock.Mock(returncode=0)
 
     with mock.patch.object(host_mcp.subprocess, "run", side_effect=slow_kill):
@@ -226,6 +258,58 @@ def test_stop_never_blocks_the_turn_on_a_start_in_flight(cfg, monkeypatch):
         r = host_mcp.ensure_started()
         elapsed = time.monotonic() - t0
 
-    assert r["running"] is False
+        assert r["running"] is False
+        assert elapsed < 1.0, (
+            "the gate-off path waited on the kill instead of kicking it"
+        )
+        assert kill_started.wait(timeout=5), "the stop kick never ran"
+        # The turn is long done here; the kill finishes on its own.
+        _wait_stop_kicks()
+        assert host_mcp._SESSION is None
+        assert not proc._alive, "the slow kill never landed"
+
+
+def test_consecutive_gate_off_turns_stay_prompt_and_converge(
+    cfg, monkeypatch
+):
+    """Turn N kicks a stop that is still in flight when turn N+1 arrives
+    (kill kept ownership because the child was mid-exit): the second
+    call must also return at once, not pile a wait on _LOCK, and the
+    end state must converge — child dead, ownership dropped."""
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
+    proc = _register_live_child(port=12351)
+    cfg.save_config({"mcp": {"enabled": False, "host": {"enabled": True}}})
+    first_kill_entered = threading.Event()
+    release_first = threading.Event()
+
+    def staged_kill(cmd, **kwargs):
+        first_kill_entered.set()
+        # The child exits mid-kill: turn 2 sees it dead either way, but
+        # hold the lock window to overlap the two turns explicitly.
+        release_first.wait(timeout=5)
+        return mock.Mock(returncode=0)
+
+    with mock.patch.object(
+        host_mcp.subprocess, "run", side_effect=staged_kill
+    ):
+        t0 = time.monotonic()
+        r1 = host_mcp.ensure_started()
+        elapsed1 = time.monotonic() - t0
+        assert elapsed1 < 1.0, "the first gate-off call blocked on the kill"
+        assert first_kill_entered.wait(timeout=5)
+
+        # Second turn while the first stop is still in flight: must not
+        # block on _LOCK either.
+        t1 = time.monotonic()
+        r2 = host_mcp.ensure_started()
+        elapsed2 = time.monotonic() - t1
+        assert elapsed2 < 1.0, (
+            "the second gate-off call waited out the in-flight stop"
+        )
+        assert r1["running"] is False and r2["running"] is False
+
+        release_first.set()
+        _wait_stop_kicks()
+
     assert host_mcp._SESSION is None
-    assert elapsed < 5.0, "the gate-off stop blocked the turn path"
+    assert not proc._alive, "the child outlived both stop kicks"
