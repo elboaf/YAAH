@@ -8,7 +8,8 @@
       "../backend/bundled_skills/**/*",
       "../backend/installers/**/*",
       "../backend/bundled_toolkit/**/*",
-      "../backend/gh/**/*"
+      "../backend/gh/**/*",
+      "../dist/**/*"
     ]
   }
 }
