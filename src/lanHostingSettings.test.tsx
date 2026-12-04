@@ -92,6 +92,25 @@ describe('LanHostingSettingsCard', () => {
     expect(screen.getByText(/Hosting on/)).toBeTruthy()
   })
 
+  it('does not apply the listener before the config save COMPLETES', async () => {
+    let resolveSave: (() => void) = () => {}
+    updateConfig.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve
+        }),
+    )
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    fireEvent.click(screen.getByLabelText(/Host the thin client on the LAN/))
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    // The save is still pending: the listener apply must not have started.
+    await waitFor(() => expect(updateConfig).toHaveBeenCalled())
+    expect(applyLanHosting).not.toHaveBeenCalled()
+    resolveSave()
+    await waitFor(() => expect(applyLanHosting).toHaveBeenCalled())
+  })
+
   it('sends a typed pairing passphrase and never re-sends an untouched one', async () => {
     render(<LanHostingSettingsCard />)
     await screen.findByText('Chrome browser')

@@ -96,6 +96,12 @@ def pairing_passphrase(cfg: dict | None = None) -> str:
 
 _sessions: dict[str, dict] = {}
 _lock = threading.Lock()
+# The ONE writer lock for persisted lan_hosting state (#988 review M7):
+# settings saves, session persists and the listener converge all take it,
+# so a heartbeat can never be overwritten by a stale settings copy and a
+# settings save can never resurrect a revoked session. RLock because
+# apply_settings_block converges the listener while holding it.
+_config_write_lock = threading.RLock()
 _loaded = False
 _last_persist = 0.0
 
@@ -112,18 +118,30 @@ def _load_sessions() -> None:
     _loaded = True
 
 
-def _persist_sessions() -> None:
+def _persist_sessions(*, force: bool = False) -> None:
     """Write sessions back into config.json. Throttled for the heartbeat
-    path; pair/revoke call it with force."""
+    path; pair/revoke call it with force=True for a durable write.
+
+    A heartbeat failure is swallowed ON PURPOSE (#988 review): a valid
+    request must not fail in middleware because config.json is briefly
+    unwritable. The stamp stays eligible - the next throttled call
+    retries. Pair and revoke let the failure raise so the caller can
+    report a real error instead of pretending the write stuck."""
     global _last_persist
     now = time.time()
-    if now - _last_persist < _LAST_SEEN_PERSIST_INTERVAL:
+    if not force and now - _last_persist < _LAST_SEEN_PERSIST_INTERVAL:
         return
     _last_persist = now
-    cfg = load_config()
-    blk = {**(cfg.get("lan_hosting") or {}),
-           "sessions": [dict(row) for row in _sessions.values()]}
-    save_config({"lan_hosting": blk})
+    try:
+        with _config_write_lock:
+            cfg = load_config()
+            blk = {**(cfg.get("lan_hosting") or {}),
+                   "sessions": [dict(row) for row in _sessions.values()]}
+            save_config({"lan_hosting": blk})
+    except Exception as e:  # noqa: BLE001 - heartbeat is best-effort by design
+        if force:
+            raise
+        log.warning("lan session heartbeat persist failed (retried later): %s", e)
 
 
 def pair(passphrase: str, name: str) -> dict | None:
@@ -133,7 +151,12 @@ def pair(passphrase: str, name: str) -> dict | None:
     expected = pairing_passphrase()
     if not expected or not passphrase:
         return None
-    if not secrets.compare_digest(passphrase.strip(), expected):
+    # compare_digest accepts only ASCII str inputs; a passphrase with any
+    # non-ASCII character would raise and surface as a 500 (#988 review).
+    # Compare encoded bytes so every passphrase that Settings accepts also
+    # pairs.
+    if not secrets.compare_digest(passphrase.strip().encode("utf-8"),
+                                  expected.strip().encode("utf-8")):
         return None
     token = secrets.token_urlsafe(32)
     row = {
@@ -145,9 +168,7 @@ def pair(passphrase: str, name: str) -> dict | None:
     }
     with _lock:
         _sessions[token] = row
-    global _last_persist
-    _last_persist = 0.0
-    _persist_sessions()
+    _persist_sessions(force=True)  # durable: a pair that vanishes on restart is a lie
     return {"token": token, "id": row["id"], "name": row["name"]}
 
 
@@ -165,6 +186,9 @@ def resolve_session(token: str) -> dict | None:
         return dict(row)
 
 
+_pending_revocations: set[str] = set()
+
+
 def revoke_session(session_id: str) -> bool:
     _load_sessions()
     removed = False
@@ -173,10 +197,22 @@ def revoke_session(session_id: str) -> bool:
             if row.get("id") == session_id:
                 del _sessions[token]
                 removed = True
+    pending = session_id in _pending_revocations
+    if not removed and not pending:
+        return False
     global _last_persist
     _last_persist = 0.0
-    _persist_sessions()
-    return removed
+    try:
+        _persist_sessions(force=True)
+    except Exception:
+        # M5: a revocation whose write failed stays PENDING - the device is
+        # already dead in memory, and a retry persists the deletion and
+        # reports success once it is durable, even though the session is
+        # no longer in the map.
+        _pending_revocations.add(session_id)
+        raise
+    _pending_revocations.discard(session_id)
+    return True
 
 
 def list_sessions() -> list[dict]:
@@ -229,22 +265,32 @@ def origin_allowed(request) -> bool:
     return origin.lower() == expected.lower()
 
 
-def authenticate_request(request) -> dict | None:
+def authenticate_request(request, token: str | None = None) -> dict | None:
     """The middleware's LAN branch: resolve the session token and check
     the origin. Returns the session row when the request may proceed
     exactly like a local UI request, else None (the caller falls through
-    to the existing passphrase demand / peer gates)."""
-    token = request.headers.get(TOKEN_HEADER) or ""
+    to the existing passphrase demand / peer gates).
+
+    The origin check runs BEFORE resolve_session: resolving stamps
+    last_seen, and presence must only move for requests that pass the
+    origin gate (#988 review) - a cross-origin probe with a stolen token
+    must not refresh the device's 'active now' badge.
+
+    `token` overrides the header source: <img> tags cannot send custom
+    headers, so image GETs may carry the token as a query parameter
+    instead (M11 review) - same session resolution, same origin gate."""
+    if not origin_allowed(request):
+        log.warning(
+            "lan request refused: origin %s does not match request origin %s",
+            request.headers.get("origin"), _request_origin(request),
+        )
+        return None
+    if token is None:
+        token = request.headers.get(TOKEN_HEADER) or ""
     session = resolve_session(token)
     if session is None:
         return None
-    if not origin_allowed(request):
-        log.warning(
-            "lan session %s refused: origin %s does not match request origin %s",
-            session.get("id"), request.headers.get("origin"), _request_origin(request),
-        )
-        return None
-    _persist_sessions()  # throttled heartbeat write
+    _persist_sessions()  # throttled, best-effort heartbeat write
     return session
 
 
@@ -448,24 +494,36 @@ class _LanServer:
 _server = _LanServer()
 
 
+def suppressed() -> bool:
+    """True when YAAH_NO_HOSTING=1 is set (the headless server's
+    --no-hosting). The listener must not start and must count as OFF for
+    every middleware decision, even when the stored block says enabled."""
+    return os.environ.get("YAAH_NO_HOSTING") == "1"
+
+
 def server_status() -> dict:
-    return _server.status()
+    status = _server.status()
+    if suppressed():
+        status["suppressed"] = True
+        status["running"] = False
+    return status
 
 
-def apply_config(blk: dict | None) -> dict:
-    """The hot-apply primitive, shared by boot and the Settings save path:
-    converge the running listener onto the stored block. Called on the
-    event loop's thread pool or a worker -- never blocks the loop longer
-    than a listener shutdown join."""
-    blk = blk or {}
-    enabled = bool(blk.get("enabled", False))
-    try:
-        port = int(blk.get("port", DEFAULT_LAN_PORT))
-    except (TypeError, ValueError):
-        port = DEFAULT_LAN_PORT
-    if not enabled:
-        return _server.stop()
-    return _server.start(port)
+def apply_config(blk: dict | None = None) -> dict:
+    """The hot-apply primitive, shared by boot, the Settings save path and
+    the explicit apply route: converge the running listener onto the
+    STORED block, read at execution time (not at call time) so two
+    overlapping saves cannot leave the listener up after a later disable
+    (#988 review M10). YAAH_NO_HOSTING=1 always means off (M4)."""
+    if suppressed():
+        return {**_server.stop(), "suppressed": True}
+    with _config_write_lock:
+        blk = lan_config()
+        enabled = bool(blk.get("enabled", False))
+        port = blk["port"]
+        if not enabled:
+            return _server.stop()
+        return _server.start(port)
 
 
 def stop_server() -> dict:
@@ -510,6 +568,26 @@ def ensure_firewall_rule(port: int) -> dict:
 
 
 # ---- public config view --------------------------------------------------
+
+def apply_settings_block(incoming: dict) -> dict:
+    """Merge an incoming settings block over the stored one and persist it
+    under the ONE lan_hosting writer lock (M7): sessions come from the
+    live in-memory map, never from the caller's copy, so a settings save
+    can neither resurrect a revoked session nor drop a fresh pairing.
+    Returns the merged block that was stored."""
+    with _config_write_lock:
+        _load_sessions()
+        with _lock:
+            sessions = [dict(row) for row in _sessions.values()]
+        cfg = load_config()
+        merged = {
+            **(cfg.get("lan_hosting") or {}),
+            **incoming,
+            "sessions": sessions,
+        }
+        save_config({"lan_hosting": merged})
+        return merged
+
 
 def public_block(cfg: dict | None = None) -> dict:
     """The /api/config view of the block. Sessions travel only through

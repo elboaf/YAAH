@@ -257,24 +257,19 @@ function SmallScreenNav() {
   )
 }
 
-export default function App() {
-  // LAN thin client (#988): a browser served by the desktop's LAN
-  // listener must pair before it sees anything, and rides its token on
-  // every request. Desktop pages (Tauri window, vite dev) skip the check
-  // SYNCHRONOUSLY - their render path is byte-identical to pre-#988; only
-  // a LAN page ever sees the connecting splash or the pairing gate.
-  const [lanState, setLanState] = useState<'checking' | 'paired' | 'gate'>(() =>
+export default function LanPairScreen() {
+  const [lanState, setLanState] = useState<'checking' | 'paired' | 'gate' | 'error'>(
     IS_LAN_PAGE ? 'checking' : 'paired',
   )
+  const probe = () => {
+    void assertPaired().then((state) => {
+      setLanState(state === 'paired' ? 'paired' : state === 'error' ? 'error' : 'gate')
+    })
+  }
   useEffect(() => {
     if (!IS_LAN_PAGE) return
-    let cancelled = false
-    void assertPaired().then((state) => {
-      if (!cancelled) setLanState(state === 'paired' ? 'paired' : 'gate')
-    })
-    return () => {
-      cancelled = true
-    }
+    probe()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   if (lanState === 'checking') {
     return (
@@ -283,9 +278,34 @@ export default function App() {
       </div>
     )
   }
+  if (lanState === 'error') {
+    // M12: a 503 or a dropped connection must NOT show the passphrase
+    // gate - a paired device would look unpaired. Retry keeps the token.
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[#1e1e1e] text-sm text-zinc-400">
+        <span>Cannot reach the desktop right now.</span>
+        <button
+          type="button"
+          onClick={probe}
+          className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-600"
+        >
+          Retry
+        </button>
+      </div>
+    )
+  }
   if (lanState === 'gate') {
     return <LanPairGate onPaired={() => setLanState('paired')} />
   }
+  return <MainApp />
+}
+
+/** The gated application UI. All hooks live HERE, so a LAN page's initial
+ *  render (checking/gate/error) never skips a hook of the real app
+ *  (M13 review): the parent only early-returns between complete components. */
+function MainApp() {
+  // The gated application UI (M13): every hook lives here, and this
+  // component mounts only after the LAN pairing state is settled.
   // #896: the Sidebar's Settings button dispatches `settings-opened`; App
   // owns the page swap (ChatPanel ↔ SettingsView) since the #889 refactor.
   // A listener here was never added, so the button set a dead local and
