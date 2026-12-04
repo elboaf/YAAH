@@ -1331,24 +1331,60 @@ def _bridge_run_stream(agen):
     if primary is None or primary is this_loop or primary.is_closed():
         return agen
 
-    # Bounded handoff: the pump blocks on put when the buffer is full
-    # (it runs on the primary loop, so a blocking put would stall the
-    # desktop - hence put runs in a to_thread offload inside the pump).
+    # Bounded handoff: the pump waits on put while the buffer is full
+    # (bounded backpressure for a CONNECTED, consuming client). The wait
+    # is cancellable - round-3 review (4796833151): CancelledError is a
+    # BaseException, so without the dedicated except a phone disconnect
+    # against a FULL queue left the cancellation blocked inside q.put
+    # forever: the error put, and even the finally's _DONE put, queued
+    # behind items nobody would ever consume, _shutdown_pump hung at
+    # await task and never reached agen.aclose(), and the conversation
+    # stayed busy. Now cancellation exits the put immediately, the error
+    # and _DONE writes have their own bounded exit paths (the queue is
+    # marked CLOSED at shutdown), and the awaited pump task terminates
+    # promptly so shutdown reaches agen.aclose().
     q: queue.Queue = queue.Queue(maxsize=512)
+    _QUEUE_STATE_OPEN = 0
+    _QUEUE_STATE_CLOSED = 1
+    q.state = _QUEUE_STATE_OPEN
     _DONE = object()
     pump_task: list = []
+    done_written = False
+
+    async def _put_bounded(item) -> None:
+        """Bounded put with an exit path: blocked by backpressure ->
+        per-get cancellation; queue abandoned by shutdown (state CLOSED)
+        -> drop the item rather than stall the pump's unwinding."""
+        while True:
+            try:
+                await asyncio.to_thread(q.put, item, timeout=0.5)
+                return
+            except queue.Full:
+                if q.state > _QUEUE_STATE_OPEN:
+                    return
 
     async def _pull() -> None:
+        nonlocal done_written
         try:
             while True:
                 item = await agen.asend(None)
-                await asyncio.to_thread(q.put, item)
+                await _put_bounded(item)
         except StopAsyncIteration:
             pass
+        except asyncio.CancelledError:
+            # A phone disconnect cancels the pump (round-3 review
+            # 4796833151): exit NOW - no error write, no blocking in a
+            # full queue; the finally's _DONE write below is bounded.
+            raise
         except BaseException as e:  # noqa: BLE001 - the error travels to the phone
-            await asyncio.to_thread(q.put, e)
+            await _put_bounded(e)
         finally:
-            await asyncio.to_thread(q.put, _DONE)
+            if not done_written:
+                done_written = True
+                try:
+                    await _put_bounded(_DONE)
+                except Exception:  # noqa: BLE001 - shutdown races are fine here
+                    pass
 
     def _start() -> None:
         task = primary.create_task(_pull())
@@ -1369,6 +1405,7 @@ def _bridge_run_stream(agen):
                 yield item
         finally:
             async def _shutdown_pump():
+                q.state = _QUEUE_STATE_CLOSED
                 task = pump_task[0] if pump_task else None
                 if task is not None and not task.done():
                     task.cancel()
@@ -1632,7 +1669,19 @@ async def api_answer_question(conversation_id: int, body: AnswerBody):
     blocked agent loop resumes with it as the tool result."""
     from backend.agent.loop import resolve_answer
 
-    if not resolve_answer(conversation_id, body.call_id, body.answer):
+    verdict = await resolve_answer(conversation_id, body.call_id, body.answer)
+    if verdict is None:
+        # Round-3 review (4796833143): an UNCONFIRMED delivery is not a
+        # missing question - 409 would let the client believe the answer
+        # was refused while the owner loop may still apply it. Say so
+        # explicitly; the client can retry or wait for the run.
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "answer_delivery_unconfirmed",
+                    "message": "the answer could not be confirmed as delivered; "
+                               "retry or wait for the current turn"},
+        )
+    if verdict is False:
         raise HTTPException(
             status_code=409, detail="no pending question for this conversation"
         )
@@ -2711,6 +2760,23 @@ async def api_set_config(body: ConfigUpdate, request: Request):
                 detail={"code": "remote_passphrase_desktop_only",
                         "message": "the Connect passphrase is managed from the desktop app"},
             )
+    # Round-3 review (id 4796833160): the two markers above are not the
+    # only way a caller can be non-desktop. A NON-LOOPBACK caller that
+    # authenticates on the primary listener with X-Yaah-Passphrase alone
+    # (no X-Yaah-Remote marker, no lan scope) is classified a remote
+    # peer by the middleware, yet the checks above let its
+    # remote.passphrase write through to save_config - a network peer
+    # changing a desktop-managed credential. The rule is about WHERE the
+    # caller sits, not which marker it carries: refuse passphrase
+    # writes from every non-loopback client, on any surface.
+    if isinstance(updates.get("remote"), dict) and "passphrase" in updates["remote"] and not _is_loopback_client(
+        (request.client.host if request.client else "") or ""
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "remote_passphrase_desktop_only",
+                    "message": "the Connect passphrase is managed from the desktop app"},
+        )
     voice = updates.get("voice")
     if isinstance(updates.get("remote"), dict) and "passphrase" in updates["remote"]:
         # Any surface: an echoed mask must never overwrite the stored value.
@@ -4145,7 +4211,17 @@ async def api_remote_device_turn_answer(host_id: str, conversation_id: str, body
     through the same loop machinery the local numeric path uses."""
     from backend.agent.loop import resolve_answer
 
-    if not resolve_answer(conversation_id, body.call_id, body.answer):
+    verdict = await resolve_answer(conversation_id, body.call_id, body.answer)
+    if verdict is None:
+        # Round-3 review (4796833143): unconfirmed delivery - same honest
+        # verdict as the local answer endpoint above.
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "answer_delivery_unconfirmed",
+                    "message": "the answer could not be confirmed as delivered; "
+                               "retry or wait for the current turn"},
+        )
+    if verdict is False:
         raise HTTPException(
             status_code=409, detail="no pending question for this remote conversation"
         )

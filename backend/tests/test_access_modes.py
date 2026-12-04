@@ -79,7 +79,7 @@ async def test_gate_ask_mode_blocks_until_resolved(tmp_path):
         if "1:c1" in loop._pending_answers:
             break
         await asyncio.sleep(0.01)
-    assert loop.resolve_answer(1, "c1", "approve")
+    assert await loop.resolve_answer(1, "c1", "approve")
     assert await task is None
 
     task = asyncio.create_task(
@@ -89,7 +89,7 @@ async def test_gate_ask_mode_blocks_until_resolved(tmp_path):
         if "1:c2" in loop._pending_answers:
             break
         await asyncio.sleep(0.01)
-    assert loop.resolve_answer(1, "c2", "deny")
+    assert await loop.resolve_answer(1, "c2", "deny")
     result = await task
     assert result is not None and "denied" in result["error"]
 
@@ -100,7 +100,7 @@ async def test_gate_ask_mode_blocks_until_resolved(tmp_path):
         if "1:c3" in loop._pending_answers:
             break
         await asyncio.sleep(0.01)
-    assert loop.resolve_answer(1, "c3", "use python instead")
+    assert await loop.resolve_answer(1, "c3", "use python instead")
     result = await task
     assert result is not None and "use python instead" in result["error"]
 
@@ -207,7 +207,7 @@ async def test_ask_mode_turn_blocks_and_denial_continues(fake_model, tmp_path, m
 
     async def deny_when_asked():
         for _ in range(200):
-            if loop.resolve_answer(cid, "w1", "deny"):
+            if await loop.resolve_answer(cid, "w1", "deny"):
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("approval never became pending")
@@ -262,7 +262,7 @@ async def test_ask_mode_approval_executes_tool(fake_model, tmp_path, monkeypatch
 
     async def approve_when_asked():
         for _ in range(200):
-            if loop.resolve_answer(cid, "w1", "approve"):
+            if await loop.resolve_answer(cid, "w1", "approve"):
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("approval never became pending")
@@ -456,7 +456,7 @@ async def test_exit_plan_approval_ends_plan_mode_and_resumes(fake_model, tmp_pat
 
     async def approve_when_asked():
         for _ in range(200):
-            if loop.resolve_answer(cid, "p1", "approve"):
+            if await loop.resolve_answer(cid, "p1", "approve"):
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("exit_plan never became pending")
@@ -506,7 +506,7 @@ async def test_exit_plan_feedback_keeps_plan_mode(fake_model, tmp_path, monkeypa
 
     async def send_feedback():
         for _ in range(200):
-            if loop.resolve_answer(cid, "p1", "use less files"):
+            if await loop.resolve_answer(cid, "p1", "use less files"):
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("exit_plan never became pending")
@@ -558,7 +558,7 @@ async def test_exit_plan_unit_paths(tmp_path, monkeypatch):
         if "1:c3" in loop._pending_answers:
             break
         await asyncio.sleep(0.01)
-    assert loop.resolve_answer(1, "c3", "approve")
+    assert await loop.resolve_answer(1, "c3", "approve")
     result = await task
     assert result["decision"] == "approved"
     assert cfgmod.load_config()["access_mode"] == "full"

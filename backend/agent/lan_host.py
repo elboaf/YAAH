@@ -140,10 +140,18 @@ def _load_sessions() -> None:
         raw = _sessions_path().read_text(encoding="utf-8")
         rows = json.loads(raw)
     except FileNotFoundError:
+        # A genuinely MISSING store is empty, and writes may create it.
         rows = []
     except (OSError, ValueError) as e:
-        log.warning("lan session store unreadable, starting empty: %s", e)
-        rows = []
+        # Round-3 review (4796833120): UNREADABLE is not EMPTY. Marking
+        # the map loaded here would let the next pairing PERSIST an
+        # only-new-session store over an existing file whose devices
+        # would all silently drop their pairing. Stay unloaded: reads
+        # answer from whatever is in memory, writes to the shared store
+        # are held off until the existing file actually loads.
+        log.warning("lan session store unreadable (%s); session WRITES "
+                    "are held off until the store loads", e)
+        return
     if isinstance(rows, list):
         for row in rows:
             if isinstance(row, dict) and row.get("token"):
@@ -167,6 +175,12 @@ def _persist_sessions(*, force: bool = False) -> None:
         return
     _last_persist = now
     try:
+        # Round-3 review (4796833120): an unreadable existing store
+        # leaves _loaded False on purpose - do not overwrite a file we
+        # have not read with an empty/new session set.
+        _load_sessions()
+        if not _loaded:
+            raise OSError("session store unreadable; write refused")
         with _store_lock:
             path = _sessions_path()
             payload = json.dumps([dict(row) for row in _sessions.values()])
@@ -533,6 +547,15 @@ class _LanServer:
                 self._port = keep_port
                 return {"ok": False, "error": error, "running": bool(keep_server),
                         "port": keep_port}
+            # The new bind WON - the snapshot listener on the old port has
+            # lost its manager slot. Round-3 review (4796833129): the old
+            # return handed back here without stopping it, leaving a live,
+            # unmanaged uvicorn server that no later disable or shutdown
+            # could reach. Retire it AFTER the new listener is up, while
+            # still holding the lock, so the saved listener is kept intact
+            # on the failure path above but never leaks on success.
+            if keep_server is not None:
+                self._stop_attempt(keep_server, keep_thread)
             return {"ok": True, "started": True, **self._status_locked()}
 
     def _stop_attempt(self, server, thread) -> None:

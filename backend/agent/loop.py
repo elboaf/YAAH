@@ -23,7 +23,6 @@ import json
 import logging
 import os
 import re
-import threading
 import time
 from pathlib import Path
 from typing import AsyncIterator
@@ -1072,6 +1071,12 @@ _cancel_events: dict[int, asyncio.Event] = {}
 
 _run_loops: dict[int, asyncio.AbstractEventLoop] = {}
 
+# Round-3 review (4796833143): an answer delivery gets a bounded window
+# on the OWNER loop; only a delivery still unconfirmed past this deadline
+# may retire the question. The existing 5s wait bound, made explicit and
+# now the only place it is defined.
+_DELIVERY_TIMEOUT = 5.0
+
 
 def register_run_loop(conversation_id: int) -> None:
     """Record the event loop that owns this run's shared primitives."""
@@ -1085,34 +1090,71 @@ def unregister_run_loop(conversation_id: int) -> None:
 def marshal_shared(conversation_id: int, fn, *args) -> None:
     """Run fn(*args) on the loop that owns conversation_id's shared
     objects. Same loop (or no registered owner): direct call. Different
-    loop: schedule it threadsafe and WAIT until it has run.
+    loop: schedule it threadsafe and RETURN - never blocks.
 
-    Round-2 review S11 (4796198600): the fire-and-forget form let two
-    concurrent answer deliveries both observe the future as unsettled
-    and both report ok:true while only one settled. Waiting here makes
-    delivery synchronous for the caller - the callbacks are tiny and
-    this path is per-user-action, not per-event, so a bounded wait is
-    the correct cost for a truthful return value. A timeout still
-    returns (with a logged warning) so a wedged owner loop cannot hang
-    a phone request forever."""
+    The non-blocking contract fits cancel/steer: the callback is tiny
+    (Event.set), its effect is eventually consistent, and the cancel
+    and steer endpoints return no settlement verdict. A scheduled
+    set() can sit behind a busy owner loop, but that is the same queue
+    every other owner-loop callback waits in - the alternative
+    (blocking the CALLER's whole loop on a done-event wait, round-3
+    review 4796833133) froze unrelated requests and stream work on
+    that loop for up to the timeout."""
     owner = _run_loops.get(conversation_id)
     if owner is None or owner is asyncio.get_running_loop():
         fn(*args)
         return
-    done = threading.Event()
+    owner.call_soon_threadsafe(_marshal_run, fn, args)
+
+
+async def marshal_delivery_async(conversation_id: int, fn, *args) -> bool:
+    """Awaitable cross-loop delivery: schedule fn(*args) on the owner
+    loop and AWAIT its execution (an asyncio.Event, not a blocking
+    threading wait), so the caller's loop keeps servicing other
+    requests while it waits, and a True return means fn actually ran.
+    No registry entry (or the caller IS the owner loop): fn runs
+    inline, result exact. Used only by resolve_answer - the one
+    marshal caller that needs a truthful settlement verdict (round-2
+    S11) without blocking a loop (round-3 review 4796833133)."""
+    owner = _run_loops.get(conversation_id)
+    current = asyncio.get_running_loop()
+    if owner is None or owner is current:
+        try:
+            fn(*args)
+            return True
+        except asyncio.InvalidStateError:
+            return False
+    done = asyncio.Event()
+    outcome = [True]
 
     def _run() -> None:
         try:
             fn(*args)
+        except asyncio.InvalidStateError:
+            outcome[0] = False
         finally:
-            done.set()
+            # done belongs to the CALLER's loop; waking it from this
+            # (owner) thread directly would be the exact raw
+            # cross-thread set() this module exists to prevent. Hand
+            # the wake back to the caller's loop instead.
+            try:
+                current.call_soon_threadsafe(done.set)
+            except RuntimeError:
+                pass  # the awaiting loop is already gone
 
     owner.call_soon_threadsafe(_run)
-    if not done.wait(timeout=5):
-        log.warning(
-            "marshal_shared: owner loop for conversation %s did not run "
-            "the callback within 5s; delivery unconfirmed", conversation_id,
-        )
+    await done.wait()
+    return outcome[0]
+
+
+def _marshal_run(fn, args) -> None:
+    """Owner-loop side of marshal_shared: swallow a settled-target
+    error (the owner loop resolved or cancelled the primitive first).
+    Module-level so call_soon_threadsafe holds no closure."""
+    try:
+        fn(*args)
+    except asyncio.InvalidStateError:
+        pass
 
 # Conversation ids with a turn in flight. A second concurrent run on the
 # same conversation would clobber its _cancel_events entry and interleave
@@ -1169,30 +1211,50 @@ _pending_answers: dict[str, asyncio.Future] = {}
 _remote_pending_answers: set[tuple[str, str]] = set()
 
 
-def resolve_answer(conversation_id: int, call_id: str, answer: str) -> bool:
+async def resolve_answer(conversation_id: int, call_id: str, answer: str):
     """Deliver a user answer to a pending ask_user call or approval request.
-    Returns False when
-    no question is waiting (e.g. the run already ended or was stopped).
 
-    Round-2 review S11 (id 4796198600): the cross-loop path runs the
-    delivery on the OWNER loop and waits for it to have executed, so a
-    True return means the future WAS settled - two concurrent answers
-    can no longer both observe an unsettled future and both claim ok."""
-    fut = _pending_answers.get(f"{conversation_id}:{call_id}")
+    Round-2 review S11 (id 4796198600): a True return means the future
+    WAS settled by THIS delivery - two concurrent answers can no longer
+    both observe an unsettled future and both claim ok.
+
+    Round-3 review (id 4796833143): timeout and delivery are mutually
+    EXCLUSIVE, and the verdict is honest:
+    - True  - THIS delivery settled the future (endpoint: ok).
+    - None - delivery unconfirmed past the deadline. The question is
+      NOT retired: the callback may still run on the owner loop, so
+      popping the future here could let a later delivery apply a
+      'rejected' answer (the round-3 finding). The run's own teardown
+      still pops the future, so nothing leaks.
+    - False - no pending question, or a same-loop race lost it before
+      the deadline (confirmed gone; the question is retired).
+    A late answer to a question that already timed out stays refused
+    (first-refusal policy); the deadline only stops a wedged owner
+    loop from parking the caller's request forever."""
+    key = f"{conversation_id}:{call_id}"
+    deadline = time.monotonic() + _DELIVERY_TIMEOUT
+    fut = _pending_answers.get(key)
     if fut is None or fut.done():
         return False
-    # The closure records whether OUR set_result actually executed: if the
-    # owner loop settled the future between the done() check and the
-    # delivery, set_result raises inside the marshaled callback and
-    # `delivered` stays empty - the answer was NOT applied, so False.
-    delivered: list[bool] = []
-
-    def _deliver() -> None:
-        fut.set_result(answer)
-        delivered.append(True)
-
-    marshal_shared(conversation_id, _deliver)
-    return bool(delivered)
+    try:
+        delivered = await asyncio.wait_for(
+            marshal_delivery_async(conversation_id, fut.set_result, answer),
+            timeout=max(deadline - time.monotonic(), 0.001),
+        )
+    except asyncio.TimeoutError:
+        log.warning(
+            "answer delivery unconfirmed within %.1fs (conversation %s)",
+            _DELIVERY_TIMEOUT, conversation_id,
+        )
+        return None
+    if delivered:
+        return True
+    # Confirmed not-delivered. Re-check under the deadline: the delivery
+    # round trip itself consumed time, and 'did not deliver' must mean
+    # 'within the deadline', not 'at some instant'.
+    if time.monotonic() >= deadline:
+        _pending_answers.pop(key, None)
+    return False
 
 
 async def _wait_answer(

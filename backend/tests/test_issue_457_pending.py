@@ -41,7 +41,7 @@ async def test_pending_convs_track_one_owner_parked_conversation():
     assert await agent_loop.remote_pending_running_convs("host-b") == []
 
     # Resolve the answer: the pending state clears.
-    agent_loop.resolve_answer(conv, "call-1", "yes")
+    await agent_loop.resolve_answer(conv, "call-1", "yes")
     await asyncio.wait_for(task, timeout=1)
     assert resolved == ["yes"]
     for _ in range(50):

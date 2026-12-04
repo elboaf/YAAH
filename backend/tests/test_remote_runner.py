@@ -921,7 +921,7 @@ async def test_remote_ask_user_blocks_until_answer_resolves(_isolate_db):
                         if k.startswith("731:")), None)
             if key is not None:
                 # Exactly what the /answer endpoint's resolve_answer does.
-                assert loop.resolve_answer("731", key.split(":", 1)[1], "the blue one")
+                assert await loop.resolve_answer("731", key.split(":", 1)[1], "the blue one")
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("ask_user never registered a pending answer")

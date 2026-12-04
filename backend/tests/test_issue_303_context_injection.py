@@ -114,7 +114,7 @@ async def test_gate_approved_branch_select_stores_pin(fake_model, tmp_path, monk
             await asyncio.sleep(0.01)
             if task.done():
                 return
-            if loop.resolve_answer(cid, "c1", "approve"):
+            if await loop.resolve_answer(cid, "c1", "approve"):
                 return
         pytest.fail("approval request never surfaced")
 
