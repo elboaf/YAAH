@@ -4,6 +4,11 @@
 export const IS_TAURI =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 export const BASE = IS_TAURI ? 'http://127.0.0.1:8765' : ''
+// #988 invariant: a LAN-hosted page (served by the backend's second
+// listener) is same-origin like dev, so BASE '' is already correct for
+// it; the pairing token rides every request via the boot fetch wrapper
+// in lanPairGate.tsx. Never point BASE at the loopback API from a
+// browser page - the browser cannot reach the desktop's 127.0.0.1.
 const url = (p: string) => `${BASE}${p}`
 
 // Listen for backend lifecycle events reported by the Tauri shell
@@ -485,6 +490,10 @@ export const updateConfig = (
     model_steps?: Record<string, number>
     voice?: Partial<AgentConfig['voice']>
     remote?: Partial<AgentConfig['remote']>
+    /** #988: LAN thin-client hosting. The dedicated pairing passphrase is
+     *  write-only ("" = clear, "set" echoes are ignored server-side);
+     *  sessions are owned by the /api/lan/sessions routes. */
+    lan_hosting?: { enabled?: boolean; port?: number; pair_passphrase?: string }
     sandbox?: Partial<AgentConfig['sandbox']>
     memory?: Partial<AgentConfig['memory']>
     /** #961/#959: the master switch and the host-control sub-flag are
@@ -1318,6 +1327,42 @@ export const localInstanceInfo = () =>
 
 export const listRemoteDevices = () =>
   api<{ devices: RemoteDevice[] }>('/api/remote/devices')
+
+// ---- LAN thin-client hosting (#988) ----
+
+export interface LanSessionRow {
+  id: string
+  name: string
+  created: number
+  last_seen: number
+}
+
+export interface LanHostingPublic {
+  enabled: boolean
+  port: number
+  paired_devices: number
+  server_running: boolean
+  server_port: number | null
+  /** Best-effort clickable URL (desktop's LAN IP + port); '' when unknown. */
+  url?: string
+  /** Whether a dedicated pairing passphrase is stored (never the secret). */
+  has_dedicated_passphrase?: boolean
+}
+
+export const listLanSessions = () =>
+  api<{ devices: LanSessionRow[]; active: number }>('/api/lan/sessions')
+
+export const revokeLanSession = (id: string) =>
+  api<{ ok: boolean }>(`/api/lan/sessions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+
+/** Converge the listener onto the stored block (+ best-effort firewall). */
+export const applyLanHosting = () =>
+  api<LanHostingPublic & { ok: boolean }>('/api/lan/apply', { method: 'POST' })
+
+export const getLanStatus = () => api<LanHostingPublic>('/api/lan/status')
+
 
 export const addRemoteDevice = (url: string, passphrase: string) =>
   api<RemoteDevice>('/api/remote/devices', {

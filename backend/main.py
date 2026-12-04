@@ -64,6 +64,15 @@ async def lifespan(app: FastAPI):
         load_config().get("remote") or {}
     ).get("hosting_enabled", True):
         discovery.start_advertising(_effective_api_port())
+    # LAN thin-client hosting (#988): converge the second listener onto the
+    # stored block. Default OFF -- nothing listens on the LAN unless the
+    # user enabled it. YAAH_NO_HOSTING (the headless server's --no-hosting)
+    # skips the listener for that run, same as it skips the beacon.
+    from backend.agent import lan_host as lan_host_mod
+
+    _lan_blk = lan_host_mod.lan_config()
+    if _lan_blk.get("enabled") and os.environ.get("YAAH_NO_HOSTING") != "1":
+        await asyncio.to_thread(lan_host_mod.apply_config, _lan_blk)
     # Scheduled agents (issue #41): overdue next_fire slots roll forward
     # (missed fires skip silently — no catch-up), then the due-run tick
     # starts if any agent exists. Fires only while a backend process is
@@ -181,12 +190,30 @@ async def remote_auth_guard(request, call_next):
 
     client_host = (request.client.host if request.client else "") or ""
     is_local = _is_loopback_client(client_host)
+    # Requests that arrived through the LAN listener (#988) follow the
+    # PHONE rules no matter their source address: loopback trust belongs
+    # to the desktop's own 8765 listener only, so a same-PC browser on
+    # the LAN port pairs like any other device.
+    if request.scope.get("yaah.lan_listener"):
+        is_local = False
     marked = bool(request.headers.get("x-yaah-remote"))
+    # LAN thin client (#988): a request from beyond loopback carrying a
+    # valid lan session token is a PAIRED BROWSER -- local-equivalent for
+    # this instance. Loopback never enters this branch (the local UI and a
+    # loopback browser need no token), and a marker-carrying request is a
+    # remote PEER by declaration, never a lan browser.
+    lan_session = None
+    if not is_local and not marked:
+        from backend.agent import lan_host
+
+        lan_session = lan_host.authenticate_request(request)
     # The handshake and health probes stay open from anywhere: they carry no
     # secrets and are how a client learns the protocol/instance id before it
-    # can know the passphrase.
-    path_open = request.url.path in ("/api/health", "/api/remote/info")
-    if (marked or not is_local) and not path_open:
+    # can know the passphrase. /api/lan/pair is open the same way: the
+    # passphrase travels in the BODY (a browser cannot set custom headers
+    # before it holds a token), and the route applies its own origin check.
+    path_open = request.url.path in ("/api/health", "/api/remote/info", "/api/lan/pair")
+    if lan_session is None and (marked or not is_local) and not path_open:
         # YAAH_PASSPHRASE (set via systemd's EnvironmentFile=/etc/yaah/yaah.conf
         # on the Linux daemon) takes precedence over ~/.yaah/config.json.
         expected = (
@@ -206,8 +233,23 @@ async def remote_auth_guard(request, call_next):
     # lease-checked /api/remote/.../commit endpoint. Older generic local-chat
     # write routes cannot carry a revision + lease, so authenticated remote
     # peers must not use them to bypass host-enforced exclusion.
-    remote_peer = marked or not is_local
     parts = request.url.path.strip("/").split("/")
+    remote_peer = marked or (not is_local and lan_session is None)
+    # The lan management namespace is desktop-owned (#988): a paired
+    # browser is a CONTROL surface, never an administration surface. A
+    # token-bearing phone cannot list, create, or revoke sessions - it
+    # answers 409 exactly like the peer fail-closes below. The pair
+    # handshake is open by design (the browser arrives with no token).
+    if (
+        lan_session is not None
+        and parts[:2] == ["api", "lan"]
+        and request.url.path != "/api/lan/pair"
+    ):
+        return JSONResponse(
+            {"detail": {"code": "lan_management_desktop_only",
+                         "message": "paired devices are managed from the desktop app"}},
+            status_code=409,
+        )
     # Local conversation IDs, transcripts, and agent state are not an
     # owner-qualified remote conversation API. Never let a remote peer's
     # numeric ID reach local DB/run/cancel/queue/ask-user state; only the
@@ -1167,6 +1209,11 @@ class ConfigUpdate(BaseModel):
     # — the master switch for the MCP surface (sandbox GUI layer + host-side
     # control). Validated as a strict boolean in the merge.
     mcp: dict | None = None
+    # LAN thin-client hosting (#988): the Settings save carries
+    # {enabled, port, pair_passphrase?}. Sessions are owned by the
+    # /api/lan/sessions routes and stripped on the way in -- a settings
+    # save can never mint, forge, or revoke a paired device.
+    lan_hosting: dict | None = None
     ui_scale: float | None = None
     context_window_overrides: dict[str, int | None] | None = None
     model_context: dict[str, dict[str, int | None]] | None = None
@@ -2356,6 +2403,7 @@ async def api_export_conversation(conversation_id: int):
 @app.get("/api/config")
 async def api_get_config():
     from backend.agent import wake as wake_mod
+    from backend.agent import lan_host
 
     cfg = load_config()
     # Voice settings; both API keys are masked like provider keys.
@@ -2394,6 +2442,10 @@ async def api_get_config():
         "memory": cfg.get("memory") or {},
         # Windows-MCP master switch (Settings toggles mcp.enabled, #961).
         "mcp": cfg.get("mcp") or {},
+        # LAN thin-client hosting (#988): public facts only -- the pairing
+        # passphrase and the session rows (device tokens, names, stamps)
+        # never enter any config GET. Devices travel via /api/lan/sessions.
+        "lan_hosting": lan_host.public_block(cfg),
         # Per-model context-window overrides (Settings edits these).
         "context_window_overrides": cfg.get("context_window_overrides") or {},
         # Per-model context windows (the per-model Settings editor).
@@ -2614,7 +2666,57 @@ async def api_set_config(body: ConfigUpdate):
             msteps, int,
             keep=lambda w: w >= 0,
         )
+    # LAN hosting (#988): shallow merge over the stored block, strict
+    # boolean on enabled, an int port in range, and sessions stripped --
+    # a settings save can never mint, forge, or revoke a paired device
+    # (the /api/lan/sessions routes own that). The pairing passphrase
+    # merges like the voice keys: the GET view never shows it, so an
+    # echoed mask must not overwrite the stored secret. An empty string
+    # is a deliberate clear (pairing falls back to the shared passphrase).
+    lan = updates.get("lan_hosting")
+    if isinstance(lan, dict):
+        if "sessions" in lan or "paired_devices" in lan:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_lan_hosting",
+                        "message": "paired sessions are managed by /api/lan/sessions"},
+            )
+        if "enabled" in lan and not isinstance(lan["enabled"], bool):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_lan_hosting_enabled",
+                        "message": "lan_hosting.enabled must be a boolean"},
+            )
+        if "port" in lan:
+            try:
+                lan_port = int(lan["port"])
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "invalid_lan_hosting_port",
+                            "message": "lan_hosting.port must be an integer"},
+                )
+            if not (1 <= lan_port <= 65535):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "invalid_lan_hosting_port",
+                            "message": "lan_hosting.port must be 1-65535"},
+                )
+            lan["port"] = lan_port
+        if lan.get("pair_passphrase") == "set":
+            lan.pop("pair_passphrase")
+        updates["lan_hosting"] = {**(load_config().get("lan_hosting") or {}), **lan}
     save_config(updates)
+    # LAN hosting (#988): hot-apply the listener when the save touched the
+    # block. The enable path also best-effort adds the firewall rule in a
+    # worker thread (netsh must never block the event loop).
+    if "lan_hosting" in updates:
+        from backend.agent import lan_host
+
+        blk = lan_host.lan_config()
+        await asyncio.to_thread(lan_host.apply_config, blk)
+        if blk.get("enabled"):
+            await asyncio.to_thread(lan_host.ensure_firewall_rule, blk["port"])
     # Wake bridge (issue #688): a saved wake block hot-applies — start on
     # first enable, restart on edits, stop when disabled. An incomplete
     # block never starts (start_wake_watcher refuses and logs).
@@ -3408,6 +3510,93 @@ async def api_remote_host_cancel(conversation_id: int):
 
     cancel_agent(conversation_id)
     return {"ok": True}
+
+
+# ---- LAN thin client hosting (#988) -----------------------------------------
+#
+# The browser thin client pairs once (passphrase -> per-device token) and
+# from then on authenticates with X-Yaah-Lan-Token; the middleware treats a
+# token-authenticated, origin-consistent request from beyond loopback as a
+# PAIRED BROWSER -- local-equivalent for this instance (the #988 trust
+# decision). These routes manage the pairing lifecycle and the listener;
+# the hosted PAGE itself is served by the LAN listener's static branch
+# (backend/agent/lan_host.py), and every other route is reached exactly as
+# the desktop UI reaches it.
+
+
+class LanPairRequest(BaseModel):
+    passphrase: str = ""
+    name: str = ""
+
+
+@app.post("/api/lan/pair")
+async def api_lan_pair(body: LanPairRequest, request: Request):
+    """Exchange the host passphrase for a per-device session token.
+
+    Open by design (the middleware lets it through from anywhere): a
+    browser cannot send a custom header before it holds a token, so the
+    gate here is the passphrase in the body plus the same exact-origin
+    check every other LAN request applies. A wrong passphrase is a 401;
+    with no passphrase configured on the host at all, pairing refuses
+    (fail closed) rather than minting tokens into the void.
+    """
+    from backend.agent import lan_host
+
+    if not lan_host.origin_allowed(request):
+        raise HTTPException(status_code=403, detail="cross-origin pairing refused")
+    result = lan_host.pair(body.passphrase, body.name)
+    if result is None:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "pairing_refused",
+                    "message": "wrong passphrase (or none set on the host)"},
+        )
+    return result
+
+
+@app.get("/api/lan/sessions")
+async def api_lan_sessions():
+    """Paired-browser devices for the Settings list. Rows carry no
+    tokens -- the server side is the only side that ever holds them."""
+    from backend.agent import lan_host
+
+    return {"devices": lan_host.list_sessions(),
+            "active": lan_host.active_session_count()}
+
+
+@app.delete("/api/lan/sessions/{session_id}")
+async def api_lan_session_delete(session_id: str):
+    """Revoke one paired device: its token stops working immediately."""
+    from backend.agent import lan_host
+
+    if not lan_host.revoke_session(session_id):
+        raise HTTPException(status_code=404, detail="no such paired device")
+    return {"ok": True}
+
+
+@app.get("/api/lan/status")
+async def api_lan_status():
+    """Listener + pairing state for the Settings card."""
+    from backend.agent import lan_host
+
+    return lan_host.public_block()
+
+
+@app.post("/api/lan/apply")
+async def api_lan_apply():
+    """Converge the LAN listener onto the stored block and, when hosting
+    is on, best-effort add the firewall rule (no admin rights -> logged,
+    the OS prompt remains the fallback). Called by the Settings save path
+    right after PUT /api/config, and idempotent."""
+    from backend.agent import lan_host
+
+    blk = lan_host.lan_config()
+    result = lan_host.apply_config(blk)
+    if blk.get("enabled"):
+        result["firewall"] = await asyncio.to_thread(
+            lan_host.ensure_firewall_rule, blk["port"]
+        )
+    return {**result, **lan_host.public_block()}
 
 
 @app.post("/api/remote/exec")
