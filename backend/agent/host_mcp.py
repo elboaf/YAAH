@@ -433,10 +433,44 @@ def ensure_started() -> dict:
     """Best-effort start used by the turn loop: NON-blocking. A live
     server is reported as-is; a cold start is kicked on a background
     thread (boot can take a few seconds — the first turn renders without
-    the host section, the next carries the connection info). Never
-    raises, never blocks a turn."""
+    the host section, the next carries the connection info). With the
+    gate off, a still-running child is kicked to stop on a background
+    thread too (#970) — also non-blocking. Never raises, never blocks a
+    turn."""
     global _START_KICKED
     if not host_control_enabled():
+        # Gate off (#970): a child left running from before the flip is
+        # stopped HERE. The loop's other host call (the tail message)
+        # goes silent without stopping anything, and the old
+        # stop-on-gate-off lived in prompt_section(), which the #964
+        # prompt-slot move left with no production caller — so the
+        # disable never reached the running server. This is the
+        # Settings card's "stops on the agent's next turn" promise.
+        # The stop runs on a background thread: stop_sync can wait ~15 s
+        # on taskkill and ~10 s more on the exit check, and this is a
+        # turn-critical path — "never blocks a turn" must hold even
+        # here (CodeRabbit review of the first cut, which called
+        # stop_sync inline). Only a REGISTERED child is stopped: one
+        # mid-registration (a start kicked before the flip holds _LOCK)
+        # is left alone — its registration is about to publish; the
+        # next turn's gate-off call stops it. A stop that fails keeps
+        # ownership, so the next turn kicks a retry; _LOCK serializes
+        # overlapping kicks from consecutive turns, and a kick that
+        # finds the child already dead just drops ownership.
+        if _alive():
+
+            def _stop_kick():
+                try:
+                    stop_sync()
+                except Exception as e:  # noqa: BLE001 — never dies here
+                    log.warning("host mcp stop-on-gate-off failed: %s", e)
+
+            threading.Thread(
+                target=_stop_kick, name="yaah-host-mcp-stop", daemon=True
+            ).start()
+            return {"running": False,
+                    "note": "host control disabled: stopping the still-"
+                            "running server in the background"}
         return {"running": False}
     try:
         if _alive():
