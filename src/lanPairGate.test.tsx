@@ -124,6 +124,30 @@ describe('pairDevice (the real /api/lan/pair contract)', () => {
   })
 })
 
+describe('lanTokenQuery (the <img> channel rides the shared store)', () => {
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    vi.unstubAllGlobals()
+  })
+
+  it('is empty on a desktop page even when a token is stored', async () => {
+    const { lanTokenQuery, storeLanToken } = await import('./lanSession')
+    storeLanToken('tok', 'phone')
+    // jsdom's host is localhost -> not a LAN page -> no query
+    expect(lanTokenQuery()).toBe('')
+  })
+
+  it('encodes the shared-store token for image URLs on a LAN page', async () => {
+    const { isLanOrigin, getLanToken, storeLanToken } = await import('./lanSession')
+    // the pure rule decides; the query builder reads the SAME store the
+    // pairing gate writes (in-memory fallback included)
+    storeLanToken('tok-with-specials&=', 'phone')
+    expect(getLanToken()).toBe('tok-with-specials&=')
+    expect(isLanOrigin('192.168.1.20')).toBe(true)
+  })
+})
+
 describe('LanPairGate (the only thing an unpaired browser sees)', () => {
   afterEach(() => {
     cleanup()

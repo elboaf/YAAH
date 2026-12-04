@@ -5,28 +5,16 @@ export const IS_TAURI =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 export const BASE = IS_TAURI ? 'http://127.0.0.1:8765' : ''
 
-/** #988 M11: <img> tags cannot send custom headers, so LAN pages append
- *  the pairing token as a query parameter for image GETs only (the
- *  backend accepts it exclusively on image paths - never for other
- *  routes, which would leak the token into logs). Desktop pages send
- *  nothing. Lives here because both image-URL builders need it. */
-export const lanTokenQuery = (): string => {
-  const isLanPage =
-    typeof window !== 'undefined' &&
-    !('__TAURI_INTERNALS__' in window) &&
-    window.location.hostname !== 'localhost' &&
-    window.location.hostname !== '127.0.0.1' &&
-    window.location.hostname !== '[::1]' &&
-    window.location.hostname !== ''
-  if (!isLanPage) return ''
-  let token = ''
-  try {
-    token = localStorage.getItem('yaah.lan.token') ?? ''
-  } catch {
-    token = ''
-  }
-  return token ? `?token=${encodeURIComponent(token)}` : ''
-}
+// #988 invariant: a LAN-hosted page (served by the backend's second
+// listener) is same-origin like dev, so BASE '' is already correct for
+// it; the pairing token rides every request via the boot fetch wrapper
+// in lanPairGate.tsx, and image URLs append the query form below
+// (lanSession.lanTokenQuery - the ONE source of truth for the LAN check
+// and the token store, in-memory fallback included).
+// Never point BASE at the loopback API from a browser page - the browser
+// cannot reach the desktop's 127.0.0.1.
+import { lanTokenQuery as _lanTokenQuery } from './lanSession'
+const lanTokenQuery = () => _lanTokenQuery()
 
 // #988 invariant: a LAN-hosted page (served by the backend's second
 // listener) is same-origin like dev, so BASE '' is already correct for
