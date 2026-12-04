@@ -167,6 +167,49 @@ The short text the voice channel reads aloud for a completed model emission. The
 _Avoid_: conflating the spoken briefing with the chat transcript (it is never part of it); conflating the briefing with the `spoken_line` normalization output (one is authored content, the other a TTS rendering of it); "say message" (the briefing is not a message)
 The write-for-the-ear shaping (spoken numbers, letter-spelled acronyms, phonetic homographs) is Kokoro-family-only (#451): non-espeak voices get the engine-neutral pass and the written forms.
 
+### Networking
+
+**Remote-exec server**:
+The packaged headless service (`yaah-server-setup` / the `YaahServer`
+service, built from `scripts/server_entry.py`): a peer host executing
+workspace tools for desktop instances, port 8765, gated by the Connect
+passphrase. SERVER-SETUP.md is its manual (ADR-0028).
+_Avoid_: headless host, YAAH server, server hosting (unqualified names
+that collide with LAN hosting); `scripts/backend_entry.py` (that is the
+desktop sidecar, not this service)
+
+**Desktop sidecar**:
+The backend process the Tauri desktop shell spawns
+(`scripts/backend_entry.py`, PyInstaller-frozen by
+`scripts/build_sidecar.sh`), bound to `127.0.0.1:8765`. Same app
+object, different package than the remote-exec server.
+_Avoid_: headless server, server binary (it is neither packaged nor
+headless)
+
+**LAN hosting**:
+The desktop's thin-client feature (#988): a second listener (default
+port 8766) serving the built frontend and the same API app, so a phone
+or laptop browser is a live remote control of this one desktop
+instance. Off by default; `YAAH_NO_HOSTING=1` forces it off for a run.
+_Avoid_: unqualified "hosting"; server feature (it is desktop-only and
+changes nothing about the remote-exec server); APK thin client
+(superseded)
+
+**Pairing token**:
+The per-device secret LAN hosting mints after one passphrase match:
+random, stored server-side in `~/.yaah/lan_sessions.json`, carried by
+the browser on every call, no expiry, revoked from Settings.
+_Avoid_: session cookie (it is not HTTP-session machinery); token in
+config.json (sessions were moved out of the config store)
+
+**Connect passphrase**:
+The stored peer secret (`remote.passphrase`) desktop instances and
+YAAH agents present to reach this machine as a host. Also LAN
+hosting's fallback pairing secret when no dedicated pairing passphrase
+is set; masked to `"set"` in every response served off the machine.
+_Avoid_: LAN passphrase (unqualified); the pairing passphrase (that is
+the dedicated `lan_hosting.pair_passphrase` override)
+
 ### Browser control
 
 **Interceptor**:
