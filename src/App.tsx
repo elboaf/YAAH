@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { BASE, IS_TAURI, getConfig, getMessages } from './api'
+import { IS_LAN_PAGE, LanConnectedBadge, LanPairGate, assertPaired } from './lanPairGate'
 import { quantizeUiScale } from './jitter'
 import { AgentChatLiveFollow, AgentRunWatcher, AgentSayWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, SettingsView, ToastStack, useModelList } from './components'
 import { NativeMenuGate } from './nativeMenu'
@@ -222,7 +223,69 @@ function RestoreSession() {
   return null
 }
 
+/**
+ * #988 phone usability (minimal pass): small-screen navigation chrome.
+ * A hamburger toggles the sidebar drawer (the CSS in index.css does the
+ * overlay below lg); a scrim click closes it. Renders nothing on
+ * desktop-sized windows - the desktop layout is untouched.
+ */
+function SmallScreenNav() {
+  const toggle = () => document.body.classList.toggle('yaah-sidebar-open')
+  const close = () => document.body.classList.remove('yaah-sidebar-open')
+  useEffect(() => {
+    window.addEventListener('yaah-sidebar-toggle', toggle)
+    window.addEventListener('yaah-sidebar-close', close)
+    return () => {
+      window.removeEventListener('yaah-sidebar-toggle', toggle)
+      window.removeEventListener('yaah-sidebar-close', close)
+      document.body.classList.remove('yaah-sidebar-open')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  return (
+    <>
+      <button
+        type="button"
+        aria-label="Open navigation"
+        className="yaah-sidebar-toggle fixed left-2 top-2 z-50 items-center rounded bg-zinc-800/90 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+        onClick={toggle}
+      >
+        &#9776;
+      </button>
+      <div className="yaah-sidebar-scrim" onClick={close} data-testid="sidebar-scrim" />
+    </>
+  )
+}
+
 export default function App() {
+  // LAN thin client (#988): a browser served by the desktop's LAN
+  // listener must pair before it sees anything, and rides its token on
+  // every request. Desktop pages (Tauri window, vite dev) skip the check
+  // SYNCHRONOUSLY - their render path is byte-identical to pre-#988; only
+  // a LAN page ever sees the connecting splash or the pairing gate.
+  const [lanState, setLanState] = useState<'checking' | 'paired' | 'gate'>(() =>
+    IS_LAN_PAGE ? 'checking' : 'paired',
+  )
+  useEffect(() => {
+    if (!IS_LAN_PAGE) return
+    let cancelled = false
+    void assertPaired().then((state) => {
+      if (!cancelled) setLanState(state === 'paired' ? 'paired' : 'gate')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+  if (lanState === 'checking') {
+    return (
+      <div className="flex h-full w-full items-center justify-center bg-[#1e1e1e] text-sm text-zinc-500">
+        connecting...
+      </div>
+    )
+  }
+  if (lanState === 'gate') {
+    return <LanPairGate onPaired={() => setLanState('paired')} />
+  }
   // #896: the Sidebar's Settings button dispatches `settings-opened`; App
   // owns the page swap (ChatPanel ↔ SettingsView) since the #889 refactor.
   // A listener here was never added, so the button set a dead local and
@@ -258,6 +321,9 @@ export default function App() {
       {/* FilesPanel is GUI-removed (see DESIGN.md Layout): the component and
           its wiring stay in components.tsx — restore by re-adding the mount:
           <FilesPanel /> */}
+      {/* #988: "connected to <desktop>" chip, LAN pages only; a no-op on desktop. */}
+      <LanConnectedBadge />
+      <SmallScreenNav />
       {showSettings ? (
         <SettingsView
           onClose={() => {

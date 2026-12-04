@@ -1,0 +1,127 @@
+// LAN hosting settings card (#988): the save flow (config PUT first, then
+// the listener apply), presence rendering from last-seen stamps, and
+// revoke. The API layer is mocked at the module boundary like the
+// browser-control card tests; jsdom's host is localhost, which the card
+// never cares about (it is a desktop-surface component).
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+
+const {
+  getLanStatus,
+  listLanSessions,
+  revokeLanSession,
+  applyLanHosting,
+  updateConfig,
+} = vi.hoisted(() => ({
+  getLanStatus: vi.fn(),
+  listLanSessions: vi.fn(),
+  revokeLanSession: vi.fn(),
+  applyLanHosting: vi.fn(),
+  updateConfig: vi.fn(),
+}))
+
+vi.mock('./api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./api')>()
+  return {
+    ...actual,
+    getLanStatus,
+    listLanSessions,
+    revokeLanSession,
+    applyLanHosting,
+    updateConfig,
+  }
+})
+
+import { LanHostingSettingsCard } from './components'
+
+const ACTIVE_NOW = Date.now() / 1000 - 10 // ten seconds ago
+const STALE = Date.now() / 1000 - 3 * 3600 // three hours ago
+
+function statusResponse(overrides: Record<string, unknown> = {}) {
+  return {
+    enabled: false,
+    port: 8766,
+    paired_devices: 1,
+    server_running: false,
+    server_port: null,
+    url: 'http://192.168.1.20:8766',
+    has_dedicated_passphrase: false,
+    ...overrides,
+  }
+}
+
+beforeEach(() => {
+  getLanStatus.mockResolvedValue(statusResponse())
+  listLanSessions.mockResolvedValue({
+    devices: [
+      { id: 'dev1', name: 'Chrome browser', created: 1, last_seen: ACTIVE_NOW },
+      { id: 'dev2', name: 'Firefox browser', created: 2, last_seen: STALE },
+    ],
+    active: 2,
+  })
+  updateConfig.mockResolvedValue({ ok: true })
+  applyLanHosting.mockResolvedValue(statusResponse({ enabled: true, server_running: true }))
+  revokeLanSession.mockResolvedValue({ ok: true })
+})
+
+afterEach(() => {
+  cleanup()
+  vi.clearAllMocks()
+})
+
+describe('LanHostingSettingsCard', () => {
+  it('renders the paired-device list with presence from the last-seen stamps', async () => {
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    expect(screen.getByText('active now')).toBeTruthy()
+    expect(screen.getByText(/last seen 3 h ago/)).toBeTruthy()
+  })
+
+  it('saves by PUTting the config first, then applying the listener', async () => {
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    fireEvent.click(screen.getByLabelText(/Host the thin client on the LAN/))
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(applyLanHosting).toHaveBeenCalled())
+    // Order is the contract: the stored block must exist before the
+    // listener converges onto it.
+    expect(updateConfig).toHaveBeenCalledBefore(applyLanHosting)
+    expect(updateConfig.mock.calls[0][0]).toEqual({
+      lan_hosting: { enabled: true, port: 8766 },
+    })
+    expect(screen.getByText(/Hosting on/)).toBeTruthy()
+  })
+
+  it('sends a typed pairing passphrase and never re-sends an untouched one', async () => {
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    await fireEvent.change(screen.getByLabelText('Dedicated pairing passphrase'), {
+      target: { value: 'fresh-secret' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(applyLanHosting).toHaveBeenCalled())
+    expect(updateConfig.mock.calls[0][0].lan_hosting.pair_passphrase).toBe('fresh-secret')
+    // The field clears after a save; a second save without typing carries
+    // no passphrase key at all (never an accidental clear).
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledTimes(2))
+    expect(updateConfig.mock.calls[1][0].lan_hosting).not.toHaveProperty('pair_passphrase')
+  })
+
+  it('revokes a device and drops its row immediately', async () => {
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    const revokeButtons = screen.getAllByRole('button', { name: /revoke/i })
+    fireEvent.click(revokeButtons[0])
+    await waitFor(() => expect(revokeLanSession).toHaveBeenCalledWith('dev1'))
+    expect(screen.queryByText('Chrome browser')).toBeNull()
+    expect(screen.getByText('Firefox browser')).toBeTruthy()
+  })
+
+  it('shows the copyable LAN URL when hosting is enabled', async () => {
+    getLanStatus.mockResolvedValue(statusResponse({ enabled: true }))
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    expect(screen.getByText('http://192.168.1.20:8766')).toBeTruthy()
+  })
+})

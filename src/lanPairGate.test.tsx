@@ -1,0 +1,167 @@
+// LAN thin-client session layer (#988): origin rule, header merging,
+// pairing flow against the real contract (status shapes from
+// backend/main.py), the gate component, and the desktop badge no-op.
+// fetch is stubbed at the window boundary; localStorage is real.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+
+const { isLanOrigin, withLanHeaders, pairDevice, LanPairGate, LanConnectedBadge, storeLanToken, clearLanToken, getLanToken, defaultDeviceName, LAN_TOKEN_HEADER } =
+  await import('./lanPairGate')
+
+function jsonResponse(status: number, body: unknown): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  } as unknown as Response
+}
+
+describe('isLanOrigin (the structural LAN-page rule)', () => {
+  it('counts a LAN IP or machine name as a LAN page', () => {
+    expect(isLanOrigin('192.168.1.20')).toBe(true)
+    expect(isLanOrigin('DESKTOP-ABC')).toBe(true)
+    expect(isLanOrigin('yaah.home')).toBe(true)
+  })
+  it('never counts localhost, loopback, or an empty host', () => {
+    expect(isLanOrigin('localhost')).toBe(false)
+    expect(isLanOrigin('127.0.0.1')).toBe(false)
+    expect(isLanOrigin('[::1]')).toBe(false)
+    expect(isLanOrigin('')).toBe(false)
+    expect(isLanOrigin('foo.localhost')).toBe(false)
+  })
+})
+
+describe('withLanHeaders (the token-ride rule)', () => {
+  beforeEach(() => {
+    localStorage.clear()
+  })
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+  })
+
+  it('adds the token when none is present', () => {
+    storeLanToken('tok-1', 'phone')
+    const headers = withLanHeaders({ 'Content-Type': 'application/json' })
+    expect(headers.get(LAN_TOKEN_HEADER)).toBe('tok-1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('never overwrites a caller-supplied token header', () => {
+    storeLanToken('stored', 'phone')
+    const headers = withLanHeaders({ [LAN_TOKEN_HEADER]: 'explicit' })
+    expect(headers.get(LAN_TOKEN_HEADER)).toBe('explicit')
+  })
+
+  it('adds no header when no token is stored', () => {
+    clearLanToken()
+    expect(withLanHeaders(undefined).get(LAN_TOKEN_HEADER)).toBeNull()
+  })
+})
+
+describe('pairDevice (the real /api/lan/pair contract)', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { passphrase?: string }
+        if (body.passphrase === 'good-secret') {
+          return jsonResponse(200, { token: 'minted-token', id: 'abc', name: 'phone' })
+        }
+        return jsonResponse(401, {
+          detail: { code: 'pairing_refused', message: 'wrong passphrase' },
+        })
+      }),
+    )
+  })
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    vi.unstubAllGlobals()
+  })
+
+  it('stores the minted token and device name on success', async () => {
+    const outcome = await pairDevice('good-secret', 'my phone')
+    expect(outcome).toEqual({ ok: true })
+    expect(getLanToken()).toBe('minted-token')
+    expect(localStorage.getItem('yaah.lan.name')).toBe('my phone')
+  })
+
+  it('stores nothing and reports a plain-English error on a wrong passphrase', async () => {
+    const outcome = await pairDevice('wrong', 'phone')
+    expect(outcome.ok).toBe(false)
+    if (!outcome.ok) expect(outcome.error).toMatch(/wrong passphrase|passphrase/i)
+    expect(getLanToken()).toBe('')
+  })
+
+  it('refuses to call without a passphrase', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const outcome = await pairDevice('', 'phone')
+    expect(outcome.ok).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('derives a browser-family device label when the user types none', () => {
+    const name = defaultDeviceName()
+    expect(typeof name).toBe('string')
+    expect(name.length).toBeGreaterThan(0)
+  })
+})
+
+describe('LanPairGate (the only thing an unpaired browser sees)', () => {
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+  })
+
+  it('disables the submit button while the passphrase is empty', () => {
+    render(<LanPairGate onPaired={() => {}} />)
+    const button = screen.getByRole('button', { name: /pair/i })
+    expect(button).toBeDisabled()
+  })
+
+  it('submits the typed passphrase and reports onPaired on success', async () => {
+    const onPaired = vi.fn()
+    const fetchMock = vi.fn(async () =>
+      jsonResponse(200, { token: 'tok', id: 'id', name: 'n' }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    render(<LanPairGate onPaired={onPaired} />)
+    await fireEvent.change(screen.getByLabelText('Host passphrase'), {
+      target: { value: 'secret' },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: /pair/i }))
+    await waitFor(() => expect(onPaired).toHaveBeenCalledTimes(1))
+    expect(getLanToken()).toBe('tok')
+  })
+
+  it('shows the refusal message on a 401 and stays on the gate', async () => {
+    const onPaired = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(401, { detail: { code: 'pairing_refused' } })),
+    )
+    render(<LanPairGate onPaired={onPaired} />)
+    await fireEvent.change(screen.getByLabelText('Host passphrase'), {
+      target: { value: 'nope' },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: /pair/i }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toMatch(/passphrase/i)
+    expect(onPaired).not.toHaveBeenCalled()
+  })
+})
+
+describe('LanConnectedBadge (desktop pages render nothing)', () => {
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+  })
+
+  it('is a no-op outside a LAN page (the vitest jsdom host is localhost)', () => {
+    const { container } = render(<LanConnectedBadge />)
+    expect(container).toBeEmptyDOMElement()
+  })
+})
