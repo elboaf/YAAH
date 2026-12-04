@@ -8,6 +8,11 @@ import {
   getMessages,
   getConfig,
   updateConfig,
+  listLanSessions,
+  revokeLanSession,
+  applyLanHosting,
+  getLanStatus,
+  type LanSessionRow,
   setActiveModel,
   getProviders,
   listAvailableModels,
@@ -104,6 +109,7 @@ import {
   type InterceptorInstallResult,
 } from './api'
 import { isWindowsPlatform } from './update'
+import { IS_LAN_PAGE } from './lanPairGate'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -4661,6 +4667,18 @@ export function Sidebar() {
   return (
     <>
       <aside className="lg-sidebar flex w-64 min-w-[220px] flex-col bg-zinc-900 p-2 text-sm border-r border-zinc-700">
+        {/* #988 phone usability (minimal pass): on a small screen the rail
+            overlays as a drawer instead of crushing the chat column. The
+            button renders only under that breakpoint; the sidebar itself
+            becomes fixed-overlay below lg, static beside the chat above. */}
+        <button
+          type="button"
+          aria-label="Close navigation"
+          onClick={() => window.dispatchEvent(new CustomEvent('yaah-sidebar-close'))}
+          className="mb-1 hidden w-max rounded px-2 py-1 text-left text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 max-lg:block"
+        >
+          &larr; close
+        </button>
         <SidebarSearch onOpenConversation={openSearchResult} />
         <ConversationList addingDevice={addingDevice} setAddingDevice={setAddingDevice} />
         <UpdateChip />
@@ -7856,6 +7874,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 or removed fails that spawn with an error.
               </p>
             </SettingsCard>
+            {/* #988: browser thin-client hosting over the LAN (two-port
+                topology - the desktop's own API binding never moves). */}
+            <LanHostingSettingsCard />
               </div>
             </SettingsGroup>
 
@@ -7929,6 +7950,10 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 </div>
               )}
 
+              {/* #988 degradation: system-wide hotkeys are a Tauri
+                  capability; on a LAN page the capture row is a dead
+                  control, so it does not render there at all. */}
+              {!IS_LAN_PAGE && (
               <div className="mt-2.5   pt-2.5">
                 <div className="mb-1.5 flex items-center gap-1.5">
                   <span className="text-[10px] text-zinc-500">Push-to-talk</span>
@@ -7959,6 +7984,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                   question card up, the transcript answers it. Esc cancels capture; "off" disables.
                 </p>
               </div>
+              )}
             </SettingsCard>
 
             <SettingsCard title="Notification sounds" className="w-full mb-3.5">
@@ -12548,7 +12574,10 @@ export function Composer({
 
             </button>
 
-            {micAvailable === true && (
+            {/* #988: no mic capture on a LAN page - plain HTTP is an
+                insecure context, so getUserMedia does not exist there and
+                the button would be a dead control. */}
+            {micAvailable === true && !IS_LAN_PAGE && (
 
               <button
 
@@ -12700,5 +12729,206 @@ export function Composer({
 
       </div>
     </div>
+  )
+}
+
+// ---- LAN thin-client hosting card (#988) -----------------------------------
+// Settings - Connect. Toggle + port + the LAN URL to open on any device,
+// plus the paired-device list with presence (last-seen based "active now")
+// and per-device revoke. Save order matters: PUT the config first (the
+// backend hot-applies the listener itself), then call /api/lan/apply for
+// the firewall best-effort and fresh server truth.
+// Desktop-only surface by construction: it lives in the desktop's own
+// Settings view; a paired browser sees the same card data but the
+// management routes answer 409 to it (pinned by the backend tests).
+
+const LAN_ACTIVE_WINDOW_MS = 90_000
+
+function formatLastSeen(ts: number): string {
+  const delta = Date.now() - ts * 1000
+  if (delta < LAN_ACTIVE_WINDOW_MS) return 'active now'
+  const minutes = Math.round(delta / 60_000)
+  if (minutes < 60) return `last seen ${Math.max(minutes, 1)} min ago`
+  const hours = Math.round(minutes / 60)
+  if (hours < 24) return `last seen ${hours} h ago`
+  return `last seen ${Math.round(hours / 24)} d ago`
+}
+
+export function LanHostingSettingsCard() {
+  const [enabled, setEnabled] = useState(false)
+  const [port, setPort] = useState('8766')
+  const [pairPass, setPairPass] = useState('')
+  const [hasDedicatedPass, setHasDedicatedPass] = useState(false)
+  const [url, setUrl] = useState('')
+  const [devices, setDevices] = useState<LanSessionRow[]>([])
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const refreshDevicesOnly = async () => {
+    // Periodic tick: ONLY the device list + presence. Config drafts
+    // (toggle, port, passphrase field) are the user's unsaved edits and
+    // must never be overwritten by a background refresh.
+    try {
+      const sessions = await listLanSessions()
+      setDevices(sessions.devices)
+    } catch {
+      // keep the last known list
+    }
+  }
+
+  const refresh = async () => {
+    try {
+      const status = await getLanStatus()
+      setEnabled(status.enabled)
+      setPort(String(status.port))
+      setUrl(status.url ?? '')
+      setHasDedicatedPass(!!status.has_dedicated_passphrase)
+      await refreshDevicesOnly()
+    } catch {
+      // The card renders with defaults; the save path reports real errors.
+    }
+  }
+
+  useEffect(() => {
+    void refresh()
+    // Review minor: the device list and presence stamps must stay current
+    // while Settings stays open - a phone that pairs mid-session appears
+    // without a reopen, and 'active now' labels age correctly.
+    const timer = window.setInterval(() => {
+      void refreshDevicesOnly()
+    }, 15000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const save = async () => {
+    setBusy(true)
+    setNotice('')
+    try {
+      const patch: { lan_hosting: { enabled: boolean; port: number; pair_passphrase?: string } } = {
+        lan_hosting: { enabled, port: Number(port) || 8766 },
+      }
+      if (pairPass.trim()) {
+        // A typed value sets the dedicated passphrase.
+        patch.lan_hosting.pair_passphrase = pairPass
+        setHasDedicatedPass(true)
+      }
+      await updateConfig(patch)
+      const applied = await applyLanHosting()
+      setUrl(applied.url ?? '')
+      const sessions = await listLanSessions()
+      setDevices(sessions.devices)
+      setNotice(applied.enabled ? 'Hosting on - open the URL on any device.' : 'Hosting off.')
+      setPairPass('')
+    } catch (e) {
+      setNotice(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const revoke = async (id: string) => {
+    try {
+      await revokeLanSession(id)
+      setDevices((rows) => rows.filter((row) => row.id !== id))
+    } catch (e) {
+      setNotice(String(e))
+    }
+  }
+
+  return (
+    <SettingsCard title="LAN thin client" className="w-full mb-3.5">
+      <p className="mb-2.5 text-[11px] leading-relaxed text-zinc-500">
+        Serve this YAAH instance to any browser on your network: open the URL,
+        pair with the passphrase, and the phone becomes a remote control for
+        this desktop. The passphrase is the one from Connect (remote access)
+        unless you set a separate one below.
+      </p>
+      <p className="mb-2.5 rounded border border-amber-700/50 bg-amber-900/20 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200/90">
+        The LAN link is not encrypted: passphrases and tokens cross it in
+        cleartext (the accepted #988 trade-off). Pair only on a trusted
+        network; use a VPN or SSH tunnel away from home, and revoke a device
+        if you suspect its token was captured.
+      </p>
+      <label className="mb-2.5 flex items-center gap-2 text-xs text-zinc-300">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(e) => setEnabled(e.target.checked)}
+        />
+        Host the thin client on the LAN (port {port || '8766'})
+      </label>
+      <div className="mb-2.5 flex items-center gap-2 text-xs text-zinc-300">
+        <span className="text-zinc-500">Port</span>
+        <input
+          value={port}
+          onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))}
+          inputMode="numeric"
+          aria-label="LAN port"
+          className="w-20 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200"
+        />
+      </div>
+      <div className="mb-2.5 text-xs text-zinc-300">
+        <span className="text-zinc-500">Pairing passphrase&nbsp;</span>
+        <input
+          type="password"
+          value={pairPass}
+          onChange={(e) => setPairPass(e.target.value)}
+          placeholder={hasDedicatedPass ? 'set - leave blank to keep' : 'uses the Connect passphrase'}
+          aria-label="Dedicated pairing passphrase"
+          className="w-44 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 placeholder-zinc-600"
+        />
+      </div>
+      {enabled && url && (
+        <div className="mb-2.5 flex items-center gap-2 text-xs">
+          <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300">{url}</code>
+          <button
+            type="button"
+            className="rounded border border-zinc-600 px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-zinc-800"
+            onClick={() => {
+              void navigator.clipboard?.writeText(url)
+              setNotice('URL copied.')
+            }}
+          >
+            copy
+          </button>
+        </div>
+      )}
+      {devices.length > 0 && (
+        <div className="mb-2.5" aria-label="Paired devices">
+          <div className="mb-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+            Paired devices
+          </div>
+          {devices.map((row) => (
+            <div key={row.id} className="flex items-center justify-between py-0.5 text-xs">
+              <span className="truncate text-zinc-300">
+                {row.name}
+                <span className="ml-1.5 text-[10px] text-zinc-500">{formatLastSeen(row.last_seen)}</span>
+              </span>
+              <button
+                type="button"
+                className="rounded border border-zinc-600 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                onClick={() => void revoke(row.id)}
+              >
+                revoke
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {notice && (
+        <p className="mb-2 text-[11px] text-zinc-400" role="status">
+          {notice}
+        </p>
+      )}
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void save()}
+        className="rounded bg-zinc-700 px-3 py-1 text-xs text-zinc-100 hover:bg-zinc-600 disabled:opacity-50"
+      >
+        {busy ? 'Saving...' : 'Save'}
+      </button>
+    </SettingsCard>
   )
 }

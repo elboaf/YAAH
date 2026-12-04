@@ -80,8 +80,11 @@ fn spawn_backend(app: &tauri::AppHandle) -> Option<Child> {
             sidecar.display(),
             cwd.display()
         );
-        let mut cmd = Command::new(sidecar);
+        let mut cmd = Command::new(&sidecar);
         cmd.current_dir(&cwd);
+        // #988: the backend resolves the shipped frontend (dist/) relative
+        // to this sidecar path when YAAH_BACKEND_EXE is set.
+        cmd.env("YAAH_BACKEND_EXE", &sidecar);
         return spawn_with_output(&mut cmd, app);
     }
     // Tee backend output to a log file so startup failures are diagnosable.
@@ -94,6 +97,12 @@ fn spawn_backend(app: &tauri::AppHandle) -> Option<Child> {
     let host = std::env::var("YAAH_BIND_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     cmd.args(["-m", "uvicorn", "backend.main:app", "--port", "8765", "--host", &host])
         .current_dir(&cwd);
+    // #988: the backend uses its own entry path to locate the sidecar
+    // layout in mixed runs too.
+    let entry = std::env::current_exe().ok();
+    if let Some(entry) = entry {
+        cmd.env("YAAH_BACKEND_EXE", &entry);
+    }
     spawn_with_output(&mut cmd, app)
 }
 

@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import AsyncIterator
@@ -1057,6 +1058,51 @@ def _default_system_prompt(workspace: str = "") -> str:
 # Per-conversation cancellation flags checked between model/tool steps.
 _cancel_events: dict[int, asyncio.Event] = {}
 
+# ---- owner-loop registry (#988 review M8) -----------------------------------
+# With the LAN thin client, shared agent state can be touched from TWO
+# event loops: the desktop's (primary server) and the LAN listener's
+# (phone requests ride a second uvicorn server in a daemon thread).
+# asyncio primitives are single-loop objects: a raw Event.set() /
+# Future.set_result() from the "wrong" thread queues the callback without
+# waking the other loop's selector, so a desktop ask_user card could hang
+# until unrelated desktop I/O happens. Runs record the loop that created
+# their primitives; callers marshal through loop.call_soon_threadsafe
+# when they are on a different (or no) loop. No registry entry -> direct
+# call (single-loop deployments and the whole existing test suite).
+
+_run_loops: dict[int, asyncio.AbstractEventLoop] = {}
+
+
+def register_run_loop(conversation_id: int) -> None:
+    """Record the event loop that owns this run's shared primitives."""
+    _run_loops[conversation_id] = asyncio.get_running_loop()
+
+
+def unregister_run_loop(conversation_id: int) -> None:
+    _run_loops.pop(conversation_id, None)
+
+
+def marshal_shared(conversation_id: int, fn, *args) -> None:
+    """Run fn(*args) on the loop that owns conversation_id's shared
+    objects. Same loop (or no registered owner): direct call. Different
+    loop: schedule it threadsafe and return - the callbacks are tiny
+    (Event.set / Future.set_result) and the owner loop runs them on its
+    next cycle. Blocking here would stall the CALLER's whole loop, so
+    delivery is scheduled, never awaited."""
+    owner = _run_loops.get(conversation_id)
+    if owner is None or owner is asyncio.get_running_loop():
+        fn(*args)
+        return
+
+    def _run() -> None:
+        try:
+            fn(*args)
+        except asyncio.InvalidStateError:
+            # The owner loop resolved/cancelled the future first.
+            pass
+
+    owner.call_soon_threadsafe(_run)
+
 # Conversation ids with a turn in flight. A second concurrent run on the
 # same conversation would clobber its _cancel_events entry and interleave
 # two streams into one chat, so it is rejected.
@@ -1119,7 +1165,11 @@ def resolve_answer(conversation_id: int, call_id: str, answer: str) -> bool:
     fut = _pending_answers.get(f"{conversation_id}:{call_id}")
     if fut is None or fut.done():
         return False
-    fut.set_result(answer)
+    try:
+        marshal_shared(conversation_id, fut.set_result, answer)
+    except asyncio.InvalidStateError:
+        # The loop finished it between the check and the delivery.
+        return False
     return True
 
 
@@ -1200,7 +1250,7 @@ def cancel_agent(conversation_id: int):
     """Request cancellation of a running agent turn for this conversation."""
     ev = _cancel_events.get(conversation_id)
     if ev is not None:
-        ev.set()
+        marshal_shared(conversation_id, ev.set)
 
 
 # ---- Message queue + steering (issue #7) ------------------------------------
@@ -1258,7 +1308,7 @@ def steer_agent(conversation_id: int) -> bool:
     ev = _steer_flags.get(conversation_id)
     if ev is None:
         return False
-    ev.set()
+    marshal_shared(conversation_id, ev.set)
     return True
 
 
@@ -2066,6 +2116,7 @@ async def run_agent(
     user_meta: dict | None = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
+    register_run_loop(conversation_id)
     try:
         claimed = await _try_begin_run_excluding_remote_lease(conversation_id)
     except RemoteProtocolError as error:
@@ -2113,6 +2164,7 @@ async def run_agent(
         ):
             yield event
     finally:
+        unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)
         _running_convs.discard(conversation_id)

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { BASE, IS_TAURI, getConfig, getMessages } from './api'
+import { IS_LAN_PAGE, LanConnectedBadge, LanPairGate, assertPaired } from './lanPairGate'
 import { quantizeUiScale } from './jitter'
 import { AgentChatLiveFollow, AgentRunWatcher, AgentSayWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, SettingsView, ToastStack, useModelList } from './components'
 import { NativeMenuGate } from './nativeMenu'
@@ -222,7 +223,89 @@ function RestoreSession() {
   return null
 }
 
-export default function App() {
+/**
+ * #988 phone usability (minimal pass): small-screen navigation chrome.
+ * A hamburger toggles the sidebar drawer (the CSS in index.css does the
+ * overlay below lg); a scrim click closes it. Renders nothing on
+ * desktop-sized windows - the desktop layout is untouched.
+ */
+function SmallScreenNav() {
+  const toggle = () => document.body.classList.toggle('yaah-sidebar-open')
+  const close = () => document.body.classList.remove('yaah-sidebar-open')
+  useEffect(() => {
+    window.addEventListener('yaah-sidebar-toggle', toggle)
+    window.addEventListener('yaah-sidebar-close', close)
+    return () => {
+      window.removeEventListener('yaah-sidebar-toggle', toggle)
+      window.removeEventListener('yaah-sidebar-close', close)
+      document.body.classList.remove('yaah-sidebar-open')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  return (
+    <>
+      <button
+        type="button"
+        aria-label="Open navigation"
+        className="yaah-sidebar-toggle fixed left-2 top-2 z-50 items-center rounded bg-zinc-800/90 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+        onClick={toggle}
+      >
+        &#9776;
+      </button>
+      <div className="yaah-sidebar-scrim" onClick={close} data-testid="sidebar-scrim" />
+    </>
+  )
+}
+
+export default function LanPairScreen() {
+  const [lanState, setLanState] = useState<'checking' | 'paired' | 'gate' | 'error'>(
+    IS_LAN_PAGE ? 'checking' : 'paired',
+  )
+  const probe = () => {
+    void assertPaired().then((state) => {
+      setLanState(state === 'paired' ? 'paired' : state === 'error' ? 'error' : 'gate')
+    })
+  }
+  useEffect(() => {
+    if (!IS_LAN_PAGE) return
+    probe()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  if (lanState === 'checking') {
+    return (
+      <div className="flex h-full w-full items-center justify-center bg-[#1e1e1e] text-sm text-zinc-500">
+        connecting...
+      </div>
+    )
+  }
+  if (lanState === 'error') {
+    // M12: a 503 or a dropped connection must NOT show the passphrase
+    // gate - a paired device would look unpaired. Retry keeps the token.
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[#1e1e1e] text-sm text-zinc-400">
+        <span>Cannot reach the desktop right now.</span>
+        <button
+          type="button"
+          onClick={probe}
+          className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-100 hover:bg-zinc-600"
+        >
+          Retry
+        </button>
+      </div>
+    )
+  }
+  if (lanState === 'gate') {
+    return <LanPairGate onPaired={() => setLanState('paired')} />
+  }
+  return <MainApp />
+}
+
+/** The gated application UI. All hooks live HERE, so a LAN page's initial
+ *  render (checking/gate/error) never skips a hook of the real app
+ *  (M13 review): the parent only early-returns between complete components. */
+function MainApp() {
+  // The gated application UI (M13): every hook lives here, and this
+  // component mounts only after the LAN pairing state is settled.
   // #896: the Sidebar's Settings button dispatches `settings-opened`; App
   // owns the page swap (ChatPanel ↔ SettingsView) since the #889 refactor.
   // A listener here was never added, so the button set a dead local and
@@ -258,6 +341,9 @@ export default function App() {
       {/* FilesPanel is GUI-removed (see DESIGN.md Layout): the component and
           its wiring stay in components.tsx — restore by re-adding the mount:
           <FilesPanel /> */}
+      {/* #988: "connected to <desktop>" chip, LAN pages only; a no-op on desktop. */}
+      <LanConnectedBadge />
+      <SmallScreenNav />
       {showSettings ? (
         <SettingsView
           onClose={() => {
