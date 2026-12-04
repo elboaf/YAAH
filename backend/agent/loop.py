@@ -23,7 +23,6 @@ import json
 import logging
 import os
 import re
-import threading
 import time
 from pathlib import Path
 from typing import AsyncIterator
@@ -1072,6 +1071,12 @@ _cancel_events: dict[int, asyncio.Event] = {}
 
 _run_loops: dict[int, asyncio.AbstractEventLoop] = {}
 
+# Round-3 review (4796833143): an answer delivery gets a bounded window
+# on the OWNER loop; only a delivery still unconfirmed past this deadline
+# may retire the question. The existing 5s wait bound, made explicit and
+# now the only place it is defined.
+_DELIVERY_TIMEOUT = 5.0
+
 
 def register_run_loop(conversation_id: int) -> None:
     """Record the event loop that owns this run's shared primitives."""
@@ -1085,23 +1090,71 @@ def unregister_run_loop(conversation_id: int) -> None:
 def marshal_shared(conversation_id: int, fn, *args) -> None:
     """Run fn(*args) on the loop that owns conversation_id's shared
     objects. Same loop (or no registered owner): direct call. Different
-    loop: schedule it threadsafe and return - the callbacks are tiny
-    (Event.set / Future.set_result) and the owner loop runs them on its
-    next cycle. Blocking here would stall the CALLER's whole loop, so
-    delivery is scheduled, never awaited."""
+    loop: schedule it threadsafe and RETURN - never blocks.
+
+    The non-blocking contract fits cancel/steer: the callback is tiny
+    (Event.set), its effect is eventually consistent, and the cancel
+    and steer endpoints return no settlement verdict. A scheduled
+    set() can sit behind a busy owner loop, but that is the same queue
+    every other owner-loop callback waits in - the alternative
+    (blocking the CALLER's whole loop on a done-event wait, round-3
+    review 4796833133) froze unrelated requests and stream work on
+    that loop for up to the timeout."""
     owner = _run_loops.get(conversation_id)
     if owner is None or owner is asyncio.get_running_loop():
         fn(*args)
         return
+    owner.call_soon_threadsafe(_marshal_run, fn, args)
+
+
+async def marshal_delivery_async(conversation_id: int, fn, *args) -> bool:
+    """Awaitable cross-loop delivery: schedule fn(*args) on the owner
+    loop and AWAIT its execution (an asyncio.Event, not a blocking
+    threading wait), so the caller's loop keeps servicing other
+    requests while it waits, and a True return means fn actually ran.
+    No registry entry (or the caller IS the owner loop): fn runs
+    inline, result exact. Used only by resolve_answer - the one
+    marshal caller that needs a truthful settlement verdict (round-2
+    S11) without blocking a loop (round-3 review 4796833133)."""
+    owner = _run_loops.get(conversation_id)
+    current = asyncio.get_running_loop()
+    if owner is None or owner is current:
+        try:
+            fn(*args)
+            return True
+        except asyncio.InvalidStateError:
+            return False
+    done = asyncio.Event()
+    outcome = [True]
 
     def _run() -> None:
         try:
             fn(*args)
         except asyncio.InvalidStateError:
-            # The owner loop resolved/cancelled the future first.
-            pass
+            outcome[0] = False
+        finally:
+            # done belongs to the CALLER's loop; waking it from this
+            # (owner) thread directly would be the exact raw
+            # cross-thread set() this module exists to prevent. Hand
+            # the wake back to the caller's loop instead.
+            try:
+                current.call_soon_threadsafe(done.set)
+            except RuntimeError:
+                pass  # the awaiting loop is already gone
 
     owner.call_soon_threadsafe(_run)
+    await done.wait()
+    return outcome[0]
+
+
+def _marshal_run(fn, args) -> None:
+    """Owner-loop side of marshal_shared: swallow a settled-target
+    error (the owner loop resolved or cancelled the primitive first).
+    Module-level so call_soon_threadsafe holds no closure."""
+    try:
+        fn(*args)
+    except asyncio.InvalidStateError:
+        pass
 
 # Conversation ids with a turn in flight. A second concurrent run on the
 # same conversation would clobber its _cancel_events entry and interleave
@@ -1158,19 +1211,65 @@ _pending_answers: dict[str, asyncio.Future] = {}
 _remote_pending_answers: set[tuple[str, str]] = set()
 
 
-def resolve_answer(conversation_id: int, call_id: str, answer: str) -> bool:
+async def resolve_answer(conversation_id: int, call_id: str, answer: str):
     """Deliver a user answer to a pending ask_user call or approval request.
-    Returns False when
-    no question is waiting (e.g. the run already ended or was stopped)."""
-    fut = _pending_answers.get(f"{conversation_id}:{call_id}")
+
+    Round-2 review S11 (id 4796198600): a True return means the future
+    WAS settled by THIS delivery - two concurrent answers can no longer
+    both observe an unsettled future and both claim ok.
+
+    Round-3 review (id 4796833143): timeout and delivery are mutually
+    EXCLUSIVE, and the verdict is honest:
+    - True  - THIS delivery settled the future (endpoint: ok).
+    - None - delivery unconfirmed past the deadline. The question is
+      NOT retired, but the timed-out callback IS disarmed: it can
+      never apply this answer after the caller has been told the
+      delivery was not confirmed (so a retry cannot race a late
+      apply). The run's own teardown still pops the future.
+    - False - no pending question, or a same-loop race lost it before
+      the deadline (confirmed gone; the question is retired).
+    A late answer to a question that already timed out stays refused
+    (first-refusal policy); the deadline only stops a wedged owner
+    loop from parking the caller's request forever."""
+    key = f"{conversation_id}:{call_id}"
+    deadline = time.monotonic() + _DELIVERY_TIMEOUT
+    fut = _pending_answers.get(key)
     if fut is None or fut.done():
         return False
+    # Bot correction (thread 4796833143, round 4): an UNCONFIRMED
+    # delivery's callback can still be queued on the owner loop - if it
+    # ran later it would apply an answer the caller was told was not
+    # applied, and a retry would race it. The callback is wrapped so it
+    # applies ONLY while this delivery attempt is still the live one:
+    # a timed-out attempt is disarmed before the 503 is returned, so
+    # its late execution is a verified no-op (InvalidStateError-free:
+    # the future is never touched after disarm).
+    armed = [True]
+
+    def _apply():
+        if armed[0]:
+            fut.set_result(answer)
+
     try:
-        marshal_shared(conversation_id, fut.set_result, answer)
-    except asyncio.InvalidStateError:
-        # The loop finished it between the check and the delivery.
-        return False
-    return True
+        delivered = await asyncio.wait_for(
+            marshal_delivery_async(conversation_id, _apply),
+            timeout=max(deadline - time.monotonic(), 0.001),
+        )
+    except asyncio.TimeoutError:
+        armed[0] = False  # disarm BEFORE reporting: a late run is a no-op
+        log.warning(
+            "answer delivery unconfirmed within %.1fs (conversation %s)",
+            _DELIVERY_TIMEOUT, conversation_id,
+        )
+        return None
+    if delivered:
+        return True
+    # Confirmed not-delivered. Re-check under the deadline: the delivery
+    # round trip itself consumed time, and 'did not deliver' must mean
+    # 'within the deadline', not 'at some instant'.
+    if time.monotonic() >= deadline:
+        _pending_answers.pop(key, None)
+    return False
 
 
 async def _wait_answer(
@@ -2116,7 +2215,6 @@ async def run_agent(
     user_meta: dict | None = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
-    register_run_loop(conversation_id)
     try:
         claimed = await _try_begin_run_excluding_remote_lease(conversation_id)
     except RemoteProtocolError as error:
@@ -2145,6 +2243,11 @@ async def run_agent(
         )
         return
 
+    # S10 (round-2 review, id 4796198612): registration happens only
+    # AFTER the claim succeeds - a lease-refused or busy attempt must not
+    # leave an owner-loop entry for a run that never started, and must
+    # not overwrite the live entry of the run that holds the claim.
+    register_run_loop(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,

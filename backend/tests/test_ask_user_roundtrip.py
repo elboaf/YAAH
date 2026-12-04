@@ -100,7 +100,7 @@ async def test_emissions_stream_and_persist_through_an_ask_user_roundtrip(fake_m
                 break
             await asyncio.sleep(0.01)
         assert f"{cid}:q1" in loop._pending_answers, "run never registered the question"
-        assert loop.resolve_answer(cid, "q1", "I'll test it myself")
+        assert await loop.resolve_answer(cid, "q1", "I'll test it myself")
 
     events, _ = await asyncio.gather(
         collect(loop.run_agent(cid, "go", str(tmp_path))),

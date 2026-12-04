@@ -1372,7 +1372,7 @@ export const revokeLanSession = (id: string) =>
 
 /** Converge the listener onto the stored block (+ best-effort firewall). */
 export const applyLanHosting = () =>
-  api<LanHostingPublic & { ok: boolean }>('/api/lan/apply', { method: 'POST' })
+  api<LanHostingPublic & { ok: boolean; error?: string }>('/api/lan/apply', { method: 'POST' })
 
 export const getLanStatus = () => api<LanHostingPublic>('/api/lan/status')
 

@@ -961,7 +961,7 @@ async def test_ask_user_answer_resumes_loop(fake_model, tmp_path):
 
     async def answer_when_asked():
         for _ in range(200):
-            if loop.resolve_answer(cid, "q1", "React"):
+            if await loop.resolve_answer(cid, "q1", "React"):
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("question never became pending")
@@ -1317,7 +1317,7 @@ async def test_scheduled_run_with_opt_in_waits_for_answer(fake_model, tmp_path):
 
     async def answer_when_asked():
         for _ in range(200):
-            if loop.resolve_answer(cid, "q3", "Yes"):
+            if await loop.resolve_answer(cid, "q3", "Yes"):
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("question never became pending")

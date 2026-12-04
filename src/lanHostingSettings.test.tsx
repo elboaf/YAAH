@@ -143,4 +143,28 @@ describe('LanHostingSettingsCard', () => {
     await screen.findByText('Chrome browser')
     expect(screen.getByText('http://192.168.1.20:8766')).toBeTruthy()
   })
+
+  it('shows the bind error even when the session refresh fails (round-3)', async () => {
+    // The save applies a FAILED bind; the device-list refresh then
+    // rejects. The bind error (with its retry guidance) must win -
+    // the refresh failure may not replace it via the catch block.
+    applyLanHosting.mockResolvedValue(
+      statusResponse({ enabled: true, server_running: false, error: 'port 8766 is in use' }),
+    )
+    // Call 1 is the mount-time refresh (must succeed so the card has
+    // its device list); call 2 is the post-save refresh (the failure).
+    listLanSessions
+      .mockResolvedValueOnce({
+        devices: [{ id: 'dev1', name: 'Chrome browser', created: 1, last_seen: ACTIVE_NOW }],
+        active: 1,
+      })
+      .mockRejectedValueOnce(new Error('session list unavailable'))
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() =>
+      expect(screen.getByText(/Could not start the listener: port 8766 is in use/)).toBeTruthy(),
+    )
+    expect(screen.queryByText(/session list unavailable/)).toBeNull()
+  })
 })

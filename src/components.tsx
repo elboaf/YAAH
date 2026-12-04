@@ -12816,9 +12816,25 @@ export function LanHostingSettingsCard() {
       await updateConfig(patch)
       const applied = await applyLanHosting()
       setUrl(applied.url ?? '')
-      const sessions = await listLanSessions()
-      setDevices(sessions.devices)
-      setNotice(applied.enabled ? 'Hosting on - open the URL on any device.' : 'Hosting off.')
+      // Round-3 review (components.tsx 12823): set the notice from the
+      // apply result BEFORE the session refresh - a rejected
+      // listLanSessions() must not jump to catch and replace the bind
+      // error (or the on/off notice) with a raw session-list error.
+      // M9: a failed bind is a real error the user must see, with the
+      // stored config intact so the same or another port can be retried.
+      if (applied.error) {
+        setNotice(`Could not start the listener: ${applied.error} Fix the port and save again.`)
+      } else {
+        setNotice(applied.enabled ? 'Hosting on - open the URL on any device.' : 'Hosting off.')
+      }
+      // A refresh failure keeps the notice above; the list just goes stale
+      // until the next 15s poll or save.
+      try {
+        const sessions = await listLanSessions()
+        setDevices(sessions.devices)
+      } catch {
+        // session list is non-critical; the notice stays as set above
+      }
       setPairPass('')
     } catch (e) {
       setNotice(String(e))
