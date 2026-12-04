@@ -18,6 +18,10 @@ Trust model: the daemon executes shell commands on the host as the account
 it runs as — your user on Linux, LocalSystem on Windows — gated by a
 passphrase only. Install it on machines you control.
 
+One vocabulary note up front: the **remote-exec server** (this file,
+port 8765) and the desktop app's **LAN hosting** thin client (port
+8766) are two different features; ADR-0028 pins the distinction.
+
 ## Windows
 
 1. Download `yaah-server-setup.exe` and double-click it (or run it from
@@ -145,6 +149,56 @@ host is listed but the password "doesn't work", check the verify output on
 the host itself (the curl above): "no passphrase set" means the service
 could not resolve its recorded profile dir (re-run setup); "wrong
 passphrase" means a plain mismatch.
+
+## LAN hosting on a server box (thin client, port 8766)
+
+The desktop app's **LAN hosting** feature works on a server box with
+no server-side change: the listener starts from the stored config in
+the shared boot path, and pairing is an ordinary API route. A phone or
+laptop browser then controls THIS server instance (its workspace, its
+conversations) - it is not a window onto some desktop machine.
+
+Enable it by hand (elevated prompt on Windows; plain shell on Linux):
+
+1. Set the block in the daemon user's `~/.yaah/config.json` (the
+   profile recorded at setup on Windows; the daemon account's home on
+   Linux):
+
+        { "lan_hosting": { "enabled": true, "port": 8766 } }
+
+   Optional key: `pair_passphrase` - a dedicated pairing secret for
+   browsers, instead of the Connect passphrase.
+
+   Prefer not to hand-edit? The same block can be written over
+   loopback while the service runs, and it hot-applies (no restart):
+
+        curl -X PUT http://127.0.0.1:8765/api/config -H "Content-Type: application/json" -d "{\"lan_hosting\":{\"enabled\":true,\"port\":8766}}"
+
+2. Add the firewall rule once (the desktop adds its own rule
+   automatically; a headless box has no Settings UI to do it):
+
+        netsh advfirewall firewall add rule name="YAAH LAN hosting" dir=in action=allow protocol=TCP localport=8766 profile=public,private enable=yes
+
+3. If you edited the file by hand, restart the service so the boot
+   path picks the block up:
+
+        yaah-server-setup restart                          (Windows, elevated)
+        systemctl restart yaah-server@<youruser>           (Linux)
+
+What you get: pairing on `http://<server-ip>:8766` with the Connect
+passphrase (or the dedicated `pair_passphrase`), full API reach for
+the paired browser, and live remote control of this instance. With no
+frontend build present - the server package ships none, by design
+(ADR-0028) - the page says so in plain text: drive the API from a
+paired client, or point a thin-client browser at a desktop instance
+instead. `YAAH_NO_HOSTING=1` (the `serve --no-hosting` flag) forces
+the listener off for that run. Devices are revoked from the desktop
+app's Settings on whichever machine serves the API - over loopback on
+a server box, or from any desktop connected to it.
+
+The server itself does not change for this feature: no wizard fields,
+no packaged frontend. Reversing either would be a deliberate new
+decision (ADR-0028), not a fix.
 
 ## Building the artifacts
 
