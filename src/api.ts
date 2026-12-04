@@ -4,6 +4,30 @@
 export const IS_TAURI =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 export const BASE = IS_TAURI ? 'http://127.0.0.1:8765' : ''
+
+/** #988 M11: <img> tags cannot send custom headers, so LAN pages append
+ *  the pairing token as a query parameter for image GETs only (the
+ *  backend accepts it exclusively on image paths - never for other
+ *  routes, which would leak the token into logs). Desktop pages send
+ *  nothing. Lives here because both image-URL builders need it. */
+export const lanTokenQuery = (): string => {
+  const isLanPage =
+    typeof window !== 'undefined' &&
+    !('__TAURI_INTERNALS__' in window) &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1' &&
+    window.location.hostname !== '[::1]' &&
+    window.location.hostname !== ''
+  if (!isLanPage) return ''
+  let token = ''
+  try {
+    token = localStorage.getItem('yaah.lan.token') ?? ''
+  } catch {
+    token = ''
+  }
+  return token ? `?token=${encodeURIComponent(token)}` : ''
+}
+
 // #988 invariant: a LAN-hosted page (served by the backend's second
 // listener) is same-origin like dev, so BASE '' is already correct for
 // it; the pairing token rides every request via the boot fetch wrapper
@@ -319,11 +343,12 @@ export const getMessages = (id: number) =>
 
 /** URL for a stored image (rel path under the backend's image store:
  * backend/data/images in dev, ~/.yaah/images in packaged builds). */
-export const imageUrl = (rel: string) => `${BASE}/api/images/${rel}`
+export const imageUrl = (rel: string) =>
+  `${BASE}/api/images/${rel}${lanTokenQuery()}`
 
 /** Owner-scoped media URL for a cached transcript owned by a remote device. */
 export const remoteDeviceImageUrl = (hostId: string, rel: string) =>
-  `${BASE}/api/remote/devices/${encodeURIComponent(hostId)}/images/${rel.split('/').map(encodeURIComponent).join('/')}`
+  `${BASE}/api/remote/devices/${encodeURIComponent(hostId)}/images/${rel.split('/').map(encodeURIComponent).join('/')}${lanTokenQuery()}`
 
 /** Internal transcript-viewer reference that keeps media tied to its owner. */
 export const remoteMediaRef = (hostId: string, rel: string) => `remote-image:${hostId}:${rel}`

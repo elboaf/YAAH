@@ -12764,6 +12764,18 @@ export function LanHostingSettingsCard() {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
 
+  const refreshDevicesOnly = async () => {
+    // Periodic tick: ONLY the device list + presence. Config drafts
+    // (toggle, port, passphrase field) are the user's unsaved edits and
+    // must never be overwritten by a background refresh.
+    try {
+      const sessions = await listLanSessions()
+      setDevices(sessions.devices)
+    } catch {
+      // keep the last known list
+    }
+  }
+
   const refresh = async () => {
     try {
       const status = await getLanStatus()
@@ -12771,8 +12783,7 @@ export function LanHostingSettingsCard() {
       setPort(String(status.port))
       setUrl(status.url ?? '')
       setHasDedicatedPass(!!status.has_dedicated_passphrase)
-      const sessions = await listLanSessions()
-      setDevices(sessions.devices)
+      await refreshDevicesOnly()
     } catch {
       // The card renders with defaults; the save path reports real errors.
     }
@@ -12780,6 +12791,13 @@ export function LanHostingSettingsCard() {
 
   useEffect(() => {
     void refresh()
+    // Review minor: the device list and presence stamps must stay current
+    // while Settings stays open - a phone that pairs mid-session appears
+    // without a reopen, and 'active now' labels age correctly.
+    const timer = window.setInterval(() => {
+      void refreshDevicesOnly()
+    }, 15000)
+    return () => window.clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -12825,6 +12843,12 @@ export function LanHostingSettingsCard() {
         pair with the passphrase, and the phone becomes a remote control for
         this desktop. The passphrase is the one from Connect (remote access)
         unless you set a separate one below.
+      </p>
+      <p className="mb-2.5 rounded border border-amber-700/50 bg-amber-900/20 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200/90">
+        The LAN link is not encrypted: passphrases and tokens cross it in
+        cleartext (the accepted #988 trade-off). Pair only on a trusted
+        network; use a VPN or SSH tunnel away from home, and revoke a device
+        if you suspect its token was captured.
       </p>
       <label className="mb-2.5 flex items-center gap-2 text-xs text-zinc-300">
         <input

@@ -61,7 +61,7 @@ describe('withLanHeaders (the token-ride rule)', () => {
 
 describe('pairDevice (the real /api/lan/pair contract)', () => {
   beforeEach(() => {
-    localStorage.clear()
+    clearLanToken() // clears the in-memory fallback too, not just storage
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
@@ -101,6 +101,20 @@ describe('pairDevice (the real /api/lan/pair contract)', () => {
     const outcome = await pairDevice('', 'phone')
     expect(outcome.ok).toBe(false)
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps the token in memory when localStorage rejects the write', async () => {
+    const original = Storage.prototype.setItem
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    try {
+      const outcome = await pairDevice('good-secret', 'phone')
+      expect(outcome).toEqual({ ok: true })
+      expect(getLanToken()).toBe('minted-token'), 'the in-memory fallback must hold the token'
+    } finally {
+      Storage.prototype.setItem = original
+    }
   })
 
   it('derives a browser-family device label when the user types none', () => {

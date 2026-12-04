@@ -19,6 +19,11 @@ const LAN_TOKEN_KEY = 'yaah.lan.token'
 const LAN_NAME_KEY = 'yaah.lan.name'
 export const LAN_TOKEN_HEADER = 'X-Yaah-Lan-Token'
 
+/** Page-session fallback for the token when localStorage rejects writes
+ *  (private mode, quota) - keeps a successful pairing working without
+ *  persistence (M12 review). */
+let _memoryToken = ''
+
 /** Pure origin rule: which hostnames count as "a LAN page served by the
  *  backend" (never the desktop webview, never a dev server on localhost). */
 export function isLanOrigin(hostname: string): boolean {
@@ -39,6 +44,7 @@ export const IS_LAN_PAGE =
   isLanOrigin(window.location.hostname)
 
 export function getLanToken(): string {
+  if (_memoryToken) return _memoryToken
   try {
     return localStorage.getItem(LAN_TOKEN_KEY) ?? ''
   } catch {
@@ -55,15 +61,21 @@ export function getLanDeviceName(): string {
 }
 
 export function storeLanToken(token: string, name: string): void {
+  // In-memory FIRST (M12 review): if localStorage rejects the write
+  // (private mode, quota), the pairing must still work for this page
+  // session - the fetch wrapper reads getLanToken().
+  _memoryToken = token
   try {
     localStorage.setItem(LAN_TOKEN_KEY, token)
     localStorage.setItem(LAN_NAME_KEY, name)
   } catch {
-    // Private mode etc.: the page works until reload, then re-pairs.
+    // Storage unavailable: this session still works via the memory
+    // fallback; a reload will ask to pair again.
   }
 }
 
 export function clearLanToken(): void {
+  _memoryToken = ''
   try {
     localStorage.removeItem(LAN_TOKEN_KEY)
   } catch {
@@ -142,8 +154,15 @@ export async function pairDevice(
 
 /** Boot check for the LAN page: does this browser hold a working token?
  *  Probed against a real authenticated route, not a dedicated status one
- *  (the management namespace is desktop-only by design). */
-export async function assertPaired(): Promise<'paired' | 'needs-pairing'> {
+ *  (the management namespace is desktop-only by design).
+ *  'needs-pairing' = the desktop ANSWERED and rejected the token (401) -
+ *  pair again. 'error' = the desktop could not answer (503, connection
+ *  failure) - retryable, do NOT touch the stored token (M12 review):
+ *  showing the passphrase gate here would trick a paired device into
+ *  re-pairing because of a transient blip. */
+export async function assertPaired(): Promise<
+  'paired' | 'needs-pairing' | 'error'
+> {
   if (!IS_LAN_PAGE) return 'paired'
   patchFetchForLan()
   try {
@@ -151,9 +170,11 @@ export async function assertPaired(): Promise<'paired' | 'needs-pairing'> {
       headers: lanTokenHeaders(),
       cache: 'no-store',
     })
-    return res.ok ? 'paired' : 'needs-pairing'
+    if (res.ok) return 'paired'
+    if (res.status === 401) return 'needs-pairing'
+    return 'error'
   } catch {
-    return 'needs-pairing'
+    return 'error'
   }
 }
 
@@ -202,6 +223,14 @@ export function LanPairGate({ onPaired }: { onPaired: () => void }) {
         <p className="mb-4 text-xs leading-relaxed text-zinc-500">
           A remote control for the desktop app. Enter the passphrase shown in
           Settings - Connect on the desktop to pair this device.
+        </p>
+        {/* M12: plain HTTP carries this passphrase in cleartext. The owner
+            accepted that trade-off for the LAN threat model (#988); say it
+            out loud so nobody pairs over a stranger's network. */}
+        <p className="mb-3 rounded border border-amber-700/50 bg-amber-900/20 px-2 py-1.5 text-[11px] leading-relaxed text-amber-200/90">
+          This link is not encrypted. Pair only on a network you trust -
+          anyone on the same network could read the passphrase. A VPN or SSH
+          tunnel keeps this safe off your home network.
         </p>
         <input
           type="password"
