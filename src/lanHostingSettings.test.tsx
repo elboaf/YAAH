@@ -167,4 +167,49 @@ describe('LanHostingSettingsCard', () => {
     )
     expect(screen.queryByText(/session list unavailable/)).toBeNull()
   })
+
+  it('refuses a typed port outside 1-65535 instead of rewriting or shipping it raw (#1018)', async () => {
+    // A typed 0 must NOT silently become 8766 (the old falsy fallback),
+    // and an out-of-range port must NOT ship raw and come back as a
+    // JSON 422 blob. Both are ordinary typing outcomes.
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    fireEvent.change(screen.getByLabelText('LAN port'), { target: { value: '0' } })
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() =>
+      expect(screen.getByText(/Port must be a whole number between 1 and 65535/)).toBeTruthy(),
+    )
+    expect(updateConfig).not.toHaveBeenCalled()
+    expect(applyLanHosting).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('LAN port'), { target: { value: '99999' } })
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() =>
+      expect(screen.getByText(/Port must be a whole number between 1 and 65535/)).toBeTruthy(),
+    )
+    expect(updateConfig).not.toHaveBeenCalled()
+
+    // A valid typed port still saves as itself.
+    fireEvent.change(screen.getByLabelText('LAN port'), { target: { value: '9000' } })
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(applyLanHosting).toHaveBeenCalled())
+    expect(updateConfig.mock.calls[0][0]).toEqual({
+      lan_hosting: { enabled: false, port: 9000 },
+    })
+  })
+
+  it('shows the backend message, not the raw JSON blob, when the config PUT is refused (#1011)', async () => {
+    // The desktop-only guard answers a non-desktop save with a structured
+    // 403; the notice must carry the friendly message, not the raw body.
+    updateConfig.mockRejectedValueOnce(
+      new Error('403: {"detail":{"code":"lan_hosting_desktop_only","message":"LAN hosting is managed from the desktop app"}}'),
+    )
+    render(<LanHostingSettingsCard />)
+    await screen.findByText('Chrome browser')
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() =>
+      expect(screen.getByText(/LAN hosting is managed from the desktop app/)).toBeTruthy(),
+    )
+    expect(screen.queryByText(/403:/)).toBeNull()
+  })
 })

@@ -6612,11 +6612,12 @@ function SettingsGroup({
   )
 }
 
-/** Pull the backend's actionable message out of a failed install call.
- *  The api() layer throws `"<status>: <raw body>"`; the install route's
- *  expected failures carry {detail: {code, message}} (hash mismatch,
- *  download failure, installer failure, slot conflict) whose message is
- *  the actionable text — prefer it, fall back to the thrown text. */
+/** Pull the backend's actionable message out of a failed call.
+ *  The api() layer throws `"<status>: <raw body>"`; the route's expected
+ *  failures carry {detail: {code, message}} whose message is the
+ *  actionable text — prefer it, fall back to the thrown text. Shared by
+ *  the interceptor install card (#635) and the LAN hosting card (#1011/
+ *  #1018): a raw JSON blob in a notice is never the user-facing text. */
 function interceptorInstallErrorMessage(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e)
   const m = /\d+: (.+)$/s.exec(raw)
@@ -7998,8 +7999,12 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               </p>
             </SettingsCard>
             {/* #988: browser thin-client hosting over the LAN (two-port
-                topology - the desktop's own API binding never moves). */}
-            <LanHostingSettingsCard />
+                topology - the desktop's own API binding never moves).
+                #1011: the management routes are desktop-only (409/403 to
+                a paired browser), so the card is a dead control on a LAN
+                page - it does not render there, matching the PTT/mic
+                degradation pattern. */}
+            {!IS_LAN_PAGE && <LanHostingSettingsCard />}
               </div>
             </SettingsGroup>
 
@@ -12999,11 +13004,21 @@ export function LanHostingSettingsCard() {
   }, [])
 
   const save = async () => {
+    // #1018: never substitute a default for a typed value. The falsy
+    // fallback (Number(port) || 8766) rewrote a typed 0 to 8766 with no
+    // notice; an out-of-range port shipped raw and came back as a JSON
+    // 422 blob. Validate 1-65535 in the UI and refuse with plain words.
+    const typed = port.trim()
+    const parsed = Number(typed)
+    if (typed === '' || !Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      setNotice('Port must be a whole number between 1 and 65535.')
+      return
+    }
     setBusy(true)
     setNotice('')
     try {
       const patch: { lan_hosting: { enabled: boolean; port: number; pair_passphrase?: string } } = {
-        lan_hosting: { enabled, port: Number(port) || 8766 },
+        lan_hosting: { enabled, port: parsed },
       }
       if (pairPass.trim()) {
         // A typed value sets the dedicated passphrase.
@@ -13034,7 +13049,9 @@ export function LanHostingSettingsCard() {
       }
       setPairPass('')
     } catch (e) {
-      setNotice(String(e))
+      // #1011/#1018: the backend's structured detail (code + message) is
+      // the user-facing text; the raw "<status>: <body>" blob is not.
+      setNotice(interceptorInstallErrorMessage(e))
     } finally {
       setBusy(false)
     }
@@ -13045,7 +13062,7 @@ export function LanHostingSettingsCard() {
       await revokeLanSession(id)
       setDevices((rows) => rows.filter((row) => row.id !== id))
     } catch (e) {
-      setNotice(String(e))
+      setNotice(interceptorInstallErrorMessage(e))
     }
   }
 
