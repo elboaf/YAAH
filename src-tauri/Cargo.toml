@@ -55,7 +55,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # open_external (#59): ShellExecuteW without going through cmd.exe.
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # glib 0.22.0 via coordinated patch (RUSTSEC-2024-0429, Dependabot alert #5).
 # glib 0.18.5 has unsound VariantStrIter impls (NULL deref); fixed in glib 0.20.0+.
