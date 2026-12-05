@@ -127,8 +127,8 @@ describe('#1027: server caps render green and pickable', () => {
   it('switching to a model that does not confirm the pick resets it to Default', async () => {
     // 'minimal' is confirmed by the current model (the OpenAI curated
     // ladder carries it) but NOT by the new one: Claude's curated ladder
-    // is off/low/medium/high/xhigh/max. Switch openai::gpt-4o ->
-    // groq::claude-x -> reset to Default.
+    // is off/low/medium/high (#1046 - the wire channel stops at high).
+    // Switch openai::gpt-4o -> groq::claude-x -> reset to Default.
     useAgent.setState({ conversationId: 7, globalEffort: 'minimal' })
     listAvailableModels.mockResolvedValue({
       providers: {
