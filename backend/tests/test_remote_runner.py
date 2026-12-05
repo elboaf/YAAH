@@ -1119,3 +1119,147 @@ async def test_empty_owner_workspace_fails_closed_with_a_clean_error_event(_isol
     # Nothing reached the owner: no snapshot, no lease, no commit.
     assert session.calls == []
     assert _isolate_db["queued"] == []
+
+
+# ------------------------------------------------ ask-mode gate on remote turns (#1022)
+
+
+@pytest.fixture()
+def _ask_mode(monkeypatch, tmp_path):
+    """Ask mode (the install DEFAULT) via the real config path."""
+    from backend.agent import config as cfgmod
+    from backend.agent import loop
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    cfgmod.save_config({"access_mode": "ask"})
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+
+
+@pytest.mark.asyncio
+async def test_ask_mode_blocks_mutating_tool_until_approval(_ask_mode):
+    """#1022: ask mode is the default and the main safety interlock, but
+    the remote path skipped it entirely - a mutating tool executed with no
+    approval_request event, no answer wait, and no decision. The gate now
+    mirrors the local loop: approval_request streams first, the call
+    blocks on the answer future, and an 'approve' answer executes it."""
+    from backend.agent import loop
+
+    assert loop.current_access_mode() == "ask"
+    session = FakeSession("host-owner")
+    _register(session)
+    host_ws = FakeSession("host-ws")
+    _register(host_ws)
+    _script_events(
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "write_file",
+                         "arguments": json.dumps({"path": "a.txt", "content": "x"})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    )
+    _script_events(
+        {"type": "content", "text": "done"},
+        {"type": "finish", "reason": "stop"},
+    )
+
+    async def _answer_later():
+        for _ in range(400):
+            key = next((k for k in loop._pending_answers
+                        if k.startswith("731:")), None)
+            if key is not None:
+                loop._pending_answers[key].set_result("approve")
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("the approval gate never registered a pending answer")
+
+    answer_task = asyncio.create_task(_answer_later())
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "go", "remote:host-ws:C:/repo"))
+    await answer_task
+
+    events = _events(stream)
+    types = [e["type"] for e in events]
+    assert "approval_request" in types, "no approval card streamed"
+    assert "approval_decision" in types
+    decision = next(e for e in events if e["type"] == "approval_decision")
+    assert decision["approved"] is True
+    # Approved: the tool executed on the owning device.
+    assert ("write_file", {"path": "a.txt", "content": "x"},
+            "remote:host-ws:C:/repo") in host_ws.exec_calls
+    assert types[-1] == "done"
+
+
+@pytest.mark.asyncio
+async def test_ask_mode_denial_never_executes_the_tool(_ask_mode):
+    """#1022: a denial answer (or free-text refusal) goes to the model as
+    an error result; the tool must not execute."""
+    from backend.agent import loop
+
+    session = FakeSession("host-owner")
+    _register(session)
+    host_ws = FakeSession("host-ws")
+    _register(host_ws)
+    _script_events(
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "write_file",
+                         "arguments": json.dumps({"path": "a.txt", "content": "x"})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    )
+    _script_events(
+        {"type": "content", "text": "understood"},
+        {"type": "finish", "reason": "stop"},
+    )
+
+    async def _deny_later():
+        for _ in range(400):
+            key = next((k for k in loop._pending_answers
+                        if k.startswith("731:")), None)
+            if key is not None:
+                loop._pending_answers[key].set_result("deny")
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("the approval gate never registered a pending answer")
+
+    answer_task = asyncio.create_task(_deny_later())
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "go", "remote:host-ws:C:/repo"))
+    await answer_task
+
+    events = _events(stream)
+    types = [e["type"] for e in events]
+    assert "approval_request" in types
+    decision = next(e for e in events if e["type"] == "approval_decision")
+    assert decision["approved"] is False
+    assert not host_ws.exec_calls, "a denied tool must never execute"
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert "denied" in json.dumps(result["result"])
+
+
+@pytest.mark.asyncio
+async def test_ask_mode_passes_read_tools_without_approval(_ask_mode):
+    """Read tools stay free in ask mode on the remote path, mirroring
+    the local gate."""
+    from backend.agent import loop
+
+    assert loop.current_access_mode() == "ask"
+    session = FakeSession("host-owner")
+    _register(session)
+    host_ws = FakeSession("host-ws")
+    _register(host_ws)
+    _script_events(
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "read_file",
+                         "arguments": json.dumps({"path": "a.py"})},
+        }]},
+        {"type": "content", "text": "answer"},
+        {"type": "finish", "reason": "stop"},
+    )
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "go", "remote:host-ws:C:/repo"))
+    events = _events(stream)
+    assert "approval_request" not in [e["type"] for e in events]
+    assert ("read_file", {"path": "a.py"}, "remote:host-ws:C:/repo") \
+        in host_ws.exec_calls

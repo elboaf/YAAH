@@ -581,6 +581,55 @@ async def _run_claimed(
                     elif (current_access_mode() == "plan"
                             and tool_risk(name) != "read"):
                         result = _plan_block_result(name)
+                    elif (current_access_mode() == "ask"
+                            and tool_risk(name) != "read"):
+                        # #1022: ask mode is the install's DEFAULT and the
+                        # main safety interlock - the remote path used to
+                        # skip it entirely, so a phone-driven turn executed
+                        # bash/write_file/delete_file with no approval.
+                        # Wire the same gate the local loop uses: stream
+                        # approval_request, block on the answer-future
+                        # machinery (keyed by the remote conversation id -
+                        # the SAME keying and answer route the wired
+                        # ask_user path above already uses), stream
+                        # approval_decision, then dispatch or deny.
+                        from backend.agent.loop import _await_approval
+
+                        yield _ndjson({
+                            "type": "approval_request",
+                            "name": name,
+                            "args": args,
+                            "call_id": tc.get("id", ""),
+                        })
+                        # cancel_event may be None when no run claim is
+                        # registered (the stubbed/edge paths): _await_approval
+                        # only reads .is_set() on the cancel branch, so
+                        # pass a never-set event in that case.
+                        gate = await _await_approval(
+                            conversation_id, tc.get("id", ""), name,
+                            cancel_event if cancel_event is not None
+                            else asyncio.Event(),
+                        )
+                        yield _ndjson({
+                            "type": "approval_decision",
+                            "name": name,
+                            "call_id": tc.get("id", ""),
+                            "approved": gate is None,
+                        })
+                        if gate is not None:
+                            # Denied (or the run stopped mid-request): the
+                            # denial error result goes to the model, the
+                            # tool never executes.
+                            result = gate
+                        else:
+                            yield _ndjson({"type": "tool_start", "name": name,
+                                           "args": args, "call_id": tc.get("id", "")})
+                            try:
+                                result = await turn.dispatch_tool(
+                                    name, args, _local_dispatch,
+                                )
+                            except RemoteTurnError as exc:
+                                result = {"error": str(exc)}
                     else:
                         yield _ndjson({"type": "tool_start", "name": name,
                                        "args": args, "call_id": tc.get("id", "")})
