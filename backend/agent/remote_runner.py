@@ -560,6 +560,10 @@ async def _run_claimed(
                         # #457: owner_id marks this wait so the backend-truth
                         # poller can report the conversation as parked on a
                         # pending ask_user, even though no window streamed it.
+                        # #1017: the owner also qualifies the registry key -
+                        # a peer-chosen remote conversation id can never
+                        # collide with a local numeric conversation's pending
+                        # key; resolve_answer_remote is the only way in.
                         result = await _ask_user(
                             conversation_id, tc.get("id", ""), args, cancel_event,
                             owner_id=owner_id,
@@ -576,7 +580,8 @@ async def _run_claimed(
                         yield _ndjson({"type": "tool_start", "name": name,
                                        "args": args, "call_id": tc.get("id", "")})
                         result = await _exit_plan(
-                            conversation_id, tc.get("id", ""), args, cancel_event
+                            conversation_id, tc.get("id", ""), args, cancel_event,
+                            owner_id=owner_id,
                         )
                     elif (current_access_mode() == "plan"
                             and tool_risk(name) != "read"):

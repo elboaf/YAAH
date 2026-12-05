@@ -4269,15 +4269,15 @@ async def api_remote_device_running(host_id: str):
 @app.post("/api/remote/devices/{host_id}/turns/{conversation_id}/answer")
 async def api_remote_device_turn_answer(host_id: str, conversation_id: str, body: AnswerBody):
     """Deliver the user's answer to a pending ask_user call in a remote
-    turn (issue #308 follow-up). The pending future is keyed on the
-    remote conversation ID (the opaque string), so resolution routes
-    through the same loop machinery the local numeric path uses.
+    turn (issue #308 follow-up). The remote wait's future is registered
+    under the owner-qualified key ``remote:<host>:<conversation>:<call>``
+    (#1017), so resolution routes through resolve_answer_remote - the
+    local numeric pending-answer registry is never consulted.
 
     Issue #1017: the device must be a known one (the sibling routes
     404 on an unknown host_id) AND the conversation must belong to it
-    - an unknown or unowned conversation_id must never reach the local
-    pending-answer registry, where a numeric key collision would inject
-    the answer into a LOCAL conversation's running turn."""
+    (present in the device's cached remote-conversation store) - an
+    unknown or unowned conversation_id is refused before any delivery."""
     _remote_device_session(host_id)  # 404 on an unknown device
     owned = {
         str(row.get("conversation_id"))
@@ -4288,9 +4288,10 @@ async def api_remote_device_turn_answer(host_id: str, conversation_id: str, body
             status_code=404,
             detail="conversation does not belong to this device",
         )
-    from backend.agent.loop import resolve_answer
+    from backend.agent.loop import resolve_answer_remote
 
-    verdict = await resolve_answer(conversation_id, body.call_id, body.answer)
+    verdict = await resolve_answer_remote(
+        host_id, conversation_id, body.call_id, body.answer)
     if verdict is None:
         # Round-3 review (4796833143): unconfirmed delivery - same honest
         # verdict as the local answer endpoint above.

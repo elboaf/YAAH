@@ -499,3 +499,72 @@ async def test_turn_answer_happy_path_still_works_for_an_owned_conversation(
         )
         assert res.status_code == 200
         assert res.json() == {"ok": True, "cancelled": False}
+
+
+@pytest.mark.asyncio
+async def test_peer_cached_numeric_id_cannot_settle_a_local_future(
+    _host, _reset_saved_devices,
+):
+    """#1017 review finding: the ownership check passes on the device's
+    CACHED conversation store - and the peer chooses those ids via
+    upsert_remote_conversation. A peer caching its conversation as "42"
+    used to reach resolve_answer's bare numeric key and settle a LOCAL
+    conversation 42's pending future with the peer's text. Remote waits
+    now register under the owner-qualified key, so the collision cannot
+    happen: the local future stays unsettled and the route answers the
+    honest 409 (nothing parked for THIS owner+conversation)."""
+    from backend.agent import loop, remote as remote_mod
+    from backend.db.database import upsert_remote_conversation
+
+    host_id = "numeric-host"
+    save_config({"remote_devices": [{"host_id": host_id, "url": "http://host"}]})
+    await upsert_remote_conversation(
+        host_id,
+        {"id": "42", "title": "Peer's conv", "workspace": "remote:x:/w"},
+        [],
+    )
+    remote_mod.clear_remote()
+
+    # A LOCAL conversation 42 is parked on an ask_user future.
+    fut = asyncio.get_running_loop().create_future()
+    loop._pending_answers["42:call-1"] = fut
+    try:
+        async with await _client() as c:
+            res = await c.post(
+                f"/api/remote/devices/{host_id}/turns/42/answer",
+                json={"call_id": "call-1", "answer": "injected by a peer"},
+                headers=HEADERS,
+            )
+            assert res.status_code == 409, res.text
+            assert not fut.done(), (
+                "a peer-cached numeric id settled a LOCAL future - the "
+                "owner-qualified key did not hold"
+            )
+            assert loop._pending_answers["42:call-1"] is fut
+    finally:
+        loop._pending_answers.pop("42:call-1", None)
+
+
+@pytest.mark.asyncio
+async def test_remote_parked_answer_resolves_through_the_qualified_key(
+    _host, _reset_saved_devices,
+):
+    """The twin of the collision test: a wait parked WITH an owner (the
+    remote runner's shape) IS answerable through the route - the key just
+    moved. This pins that the hardening did not brick the happy path at
+    the registry level (the route-level happy path is the 409 test above)."""
+    from backend.agent import loop
+
+    loop._pending_answers["remote:park-host:conv-9:call-7"] = (
+        asyncio.get_running_loop().create_future()
+    )
+    try:
+        from backend.agent.loop import resolve_answer_remote
+
+        verdict = await resolve_answer_remote("park-host", "conv-9", "call-7", "yes")
+        assert verdict is True
+        # And the local bare key for the same numbers stays untouched.
+        assert "9:call-7" not in loop._pending_answers
+    finally:
+        loop._pending_answers.pop("remote:park-host:conv-9:call-7", None)
+        loop._pending_answers.pop("9:call-7", None)

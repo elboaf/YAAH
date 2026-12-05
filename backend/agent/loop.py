@@ -1230,7 +1230,15 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
       the deadline (confirmed gone; the question is retired).
     A late answer to a question that already timed out stays refused
     (first-refusal policy); the deadline only stops a wedged owner
-    loop from parking the caller's request forever."""
+    loop from parking the caller's request forever.
+
+    #1017: LOCAL waits only. A remote-owned wait's future is registered
+    under the owner-qualified key ``remote:<owner>:<conversation>:<call>``
+    (see _wait_answer); this function's bare numeric key can never reach
+    one, which is what keeps a peer-chosen remote conversation id from
+    settling a local future on a numeric collision. Remote deliveries go
+    through resolve_answer_remote.
+    """
     key = f"{conversation_id}:{call_id}"
     deadline = time.monotonic() + _DELIVERY_TIMEOUT
     fut = _pending_answers.get(key)
@@ -1285,8 +1293,19 @@ async def _wait_answer(
     pair is registered in _remote_pending_answers so the backend-truth poller
     can report the conversation as parked on a pending ask_user, even though
     this window never streamed the turn. Local waits never pass an owner.
+
+    #1017: the registry key is the bare ``conversation_id:call_id`` string,
+    and a remote conversation id is PEER-CHOSEN text - a peer that caches
+    its conversation as "42" would otherwise collide with the LOCAL
+    conversation 42's pending key and settle a local future with the
+    peer's answer. Remote waits therefore register under the owner-qualified
+    key ``remote:<owner_id>:<conversation_id>:<call_id>``, which no local
+    numeric key can reach; resolve_answer_remote is the only way in.
     """
-    key = f"{conversation_id}:{call_id}"
+    if owner_id is not None:
+        key = f"remote:{owner_id}:{conversation_id}:{call_id}"
+    else:
+        key = f"{conversation_id}:{call_id}"
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _pending_answers[key] = fut
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
@@ -1321,6 +1340,49 @@ async def remote_pending_running_convs(owner_id: str) -> list[str]:
     return [
         conv for (own, conv) in _remote_pending_answers if own == owner_id
     ]
+
+
+async def resolve_answer_remote(
+    owner_id: str, conversation_id: str, call_id: str, answer: str,
+):
+    """Deliver an answer to a REMOTE-owned pending ask_user wait (#1017).
+
+    The remote wait's future is registered under the owner-qualified key
+    ``remote:<owner_id>:<conversation_id>:<call_id>`` (see _wait_answer),
+    so a peer-chosen remote conversation id can never collide with a local
+    numeric conversation's key. Same honest verdict contract as
+    resolve_answer (True settled / None unconfirmed / False none-pending);
+    the local numeric registry is never consulted.
+    """
+    key = f"remote:{owner_id}:{conversation_id}:{call_id}"
+    deadline = time.monotonic() + _DELIVERY_TIMEOUT
+    fut = _pending_answers.get(key)
+    if fut is None or fut.done():
+        return False
+    armed = [True]
+
+    def _apply():
+        if armed[0]:
+            fut.set_result(answer)
+
+    try:
+        delivered = await asyncio.wait_for(
+            marshal_delivery_async(conversation_id, _apply),
+            timeout=max(deadline - time.monotonic(), 0.001),
+        )
+    except asyncio.TimeoutError:
+        armed[0] = False  # disarm BEFORE reporting: a late run is a no-op
+        log.warning(
+            "remote answer delivery unconfirmed within %.1fs "
+            "(owner %s conversation %s)",
+            _DELIVERY_TIMEOUT, owner_id, conversation_id,
+        )
+        return None
+    if delivered:
+        return True
+    if time.monotonic() >= deadline:
+        _pending_answers.pop(key, None)
+    return False
 
 
 async def _ask_user(
@@ -1671,19 +1733,25 @@ def _plan_block_result(name: str) -> dict:
 
 
 async def _exit_plan(
-    conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event
+    conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event,
+    owner_id: str | None = None,
 ) -> dict:
     """Block the loop until the user approves the plan, requests changes, or
     the run is cancelled. Approval flips the saved access mode to full BEFORE
     the future resolves, so the gate passes on the very next tool call of
-    this same turn."""
+    this same turn.
+
+    #1017: owner_id (a remote-owned turn) qualifies the pending-answer key
+    exactly like _ask_user's - the approval wait must never be reachable
+    through a local numeric collision."""
     if current_access_mode() != "plan":
         return {"error": "exit_plan is only available in plan mode"}
     plan = str(args.get("plan") or "").strip()
     if not plan:
         return {"error": "exit_plan requires a non-empty `plan` argument"}
     try:
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev)
+        fut = await _wait_answer(
+            conversation_id, call_id, cancel_ev, owner_id=owner_id)
     except asyncio.CancelledError as exc:
         if cancel_ev.is_set():
             return {"decision": "cancelled", "note": "user did not answer (run stopped)"}
