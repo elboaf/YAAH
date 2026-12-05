@@ -451,7 +451,32 @@ async def run_compaction(
     # summary instead of re-reading the whole transcript. First fold: no prior
     # summary, so the original single-fold path is preserved.
     prior_summary = conv.get("compaction_summary")
-    fold_rows = [r for r in rows if r.get("id") is not None and r["id"] <= watermark]
+    # #1037: floor the fold at the PRIOR watermark. The only guard against
+    # re-folding already-summarized rows was the in-memory gate seed, which
+    # does not survive a restart - and the apply's two writes are not
+    # atomic, so a crash between them (or a failure of the second) leaves
+    # the row with a new watermark and the old context_tokens, re-firing
+    # the fold with no stamp. With the floor, re-covered rows can never
+    # reach the summarizer again even when the seed is lost.
+    prior_watermark = conv.get("compaction_watermark")
+    floor = int(prior_watermark) if prior_watermark is not None else 0
+    fold_rows = [
+        r for r in rows
+        if r.get("id") is not None and floor < r["id"] <= watermark
+    ]
+    if not fold_rows:
+        # Everything under the new watermark was already folded: nothing
+        # new to summarize. Repair the row's measurement instead of
+        # burning a summarizer call on already-covered rows.
+        log.info(
+            "compaction: conv %s fold fully covered by the prior watermark "
+            "(%d) - no new rows to fold", conversation_id, floor,
+        )
+        try:
+            await set_conversation_usage(conversation_id, 0, model or None)
+        except Exception as e:  # noqa: BLE001 - best-effort repair
+            log.warning("compaction_apply_failed: %s", e)
+        return prior_summary, int(prior_watermark) if prior_watermark is not None else None
     # #966: the fold's content becomes a structured plan once; the overflow
     # retry trims it by dropping whole oldest rounds and re-renders. The
     # security header and the prior summary are structurally undroppable.
