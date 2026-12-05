@@ -2780,7 +2780,12 @@ async def api_set_config(body: ConfigUpdate, request: Request):
     voice = updates.get("voice")
     if isinstance(updates.get("remote"), dict) and "passphrase" in updates["remote"]:
         # Any surface: an echoed mask must never overwrite the stored value.
-        if updates["remote"]["passphrase"] == "set":
+        # #1016: an EMPTY string is the same shape of accident - a stale
+        # Settings tab seeds the password field empty and its Save always
+        # ships the field, so "" must mean "keep", never "clear" (there is
+        # no deliberate-clear affordance for this secret). Same treatment
+        # as the voice keys below.
+        if updates["remote"]["passphrase"] in ("set", ""):
             updates["remote"].pop("passphrase")
     if isinstance(voice, dict):
         # Masked keys (#205 added tts_api_key): the GET view shows "set"/"",
