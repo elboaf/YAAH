@@ -313,3 +313,90 @@ def test_consecutive_gate_off_turns_stay_prompt_and_converge(
 
     assert host_mcp._SESSION is None
     assert not proc._alive, "the child outlived both stop kicks"
+
+
+# ---------------------------------------------- #1019: re-enable during a stop window
+
+
+def test_reenable_during_stop_window_does_not_report_running(
+    cfg, monkeypatch, tmp_path
+):
+    """#1019: a gate-off stop kick ignores the kick-flag protocol, and
+    the gate-on path trusts _alive() on the DYING child - so a re-enable
+    that lands mid-stop answered {"running": True} without starting or
+    stopping anything (the prompt tail advertised a dead endpoint). The
+    stop kick now claims _STOP_KICKED, and the gate-on path refuses to
+    report running while a stop is in flight."""
+    import time as _time
+
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
+    cfg.save_config({"mcp": {"host": {"enabled": True}}})
+    proc = _register_live_child()
+
+    # A stop_sync that holds _LOCK (as the real one does through
+    # taskkill + the exit check) and keeps the child alive until
+    # released - the stop window.
+    release = threading.Event()
+    entered = threading.Event()
+
+    def slow_stop():
+        with host_mcp._LOCK:
+            entered.set()
+            release.wait(timeout=5)
+            proc._alive = False
+            host_mcp._SESSION = None
+            return {"stopped": True}
+
+    monkeypatch.setattr(host_mcp, "stop_sync", slow_stop)
+
+    # Turn N: gate OFF -> the background stop kick.
+    cfg.save_config({"mcp": {"host": {"enabled": False}}})
+    r = host_mcp.ensure_started()
+    assert r["running"] is False
+    assert entered.wait(timeout=5), "the stop kick never started"
+
+    # The user re-enables before the stop lands.
+    cfg.save_config({"mcp": {"host": {"enabled": True}}})
+
+    # Turn N+1: the child is still _alive() (dying), but the stop is in
+    # flight - the answer must NOT be running: True.
+    r = host_mcp.ensure_started()
+    assert r["running"] is False, r
+    assert "stop" in r.get("note", ""), r
+
+    release.set()
+    _wait_stop_kicks(timeout=5.0)
+    # After the stop lands and the gate is on, the next turn kicks the
+    # start (the flag protocol is symmetric again).
+    started = threading.Event()
+
+    def fake_start():
+        started.set()
+        return {"running": True}
+
+    monkeypatch.setattr(host_mcp, "start_sync", fake_start)
+    r = host_mcp.ensure_started()
+    assert started.wait(timeout=5), "no start was kicked after the stop landed"
+
+
+def test_stop_kick_flag_clears_even_when_stop_raises(cfg, monkeypatch, tmp_path):
+    """#1019: the durable risk - a stop thread that dies mid-flight must
+    not leave the flag set, or every later gate-on turn answers
+    'stopping' forever and nothing ever starts."""
+    import time as _time
+
+    monkeypatch.setattr(host_mcp, "_is_windows", lambda: True)
+    cfg.save_config({"mcp": {"host": {"enabled": False}}})
+    _register_live_child()
+
+    def boom():
+        raise OSError("taskkill exploded")
+
+    monkeypatch.setattr(host_mcp, "stop_sync", boom)
+    r = host_mcp.ensure_started()
+    assert r["running"] is False
+    _wait_stop_kicks(timeout=5.0)
+    assert host_mcp._STOP_KICKED is False, (
+        "the stop flag stayed set after a failed stop: the gate-on path "
+        "would wedge"
+    )
