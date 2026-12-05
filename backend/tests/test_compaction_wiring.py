@@ -21,6 +21,7 @@ from backend.agent import compaction as _policy
 from backend.agent import compaction_engine as _engine
 from backend.agent import loop as loop_mod
 from backend.db.database import (
+    add_message,
     create_conversation,
     get_conversation,
     get_messages,
@@ -292,6 +293,69 @@ def test_loop_pass_sees_run_compaction_signature():
     }
     missing = required - set(sig.parameters)
     assert not missing, f"run_compaction lost parameters the loop passes: {missing}"
+
+
+@pytest.mark.asyncio
+async def test_memory_off_fire_never_stamps_fold_state(tmp_path, monkeypatch):
+    """#1040: in fresh-context (memory-OFF) mode the fold state has no
+    consumer - load_history never runs - so the pass must not fire at all.
+    A stamped watermark is durable damage: the moment the conversation is
+    read WITH history it drops every watermarked row from the model's view
+    and injects a summary that mode never produced for the user. Skipping
+    also ends the every-fire re-summarization of the same rows."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(loop_mod, "load_config", cfgmod.load_config)
+    cfgmod.save_config({
+        "model": "m",
+        "model_context": {"m": {"context_window": 128_000}},
+    })
+
+    cid = await create_conversation("memoff-1040")
+    await set_conversation_usage(cid, 120_000, "m")
+    for i in range(24):
+        await add_message(cid, "user" if i % 2 == 0 else "assistant",
+                          f"row {i} " * 500)
+
+    calls = []
+
+    async def spy_run(*args, **kwargs):
+        calls.append(kwargs.get("rows"))
+        return None, None
+
+    monkeypatch.setattr(_engine, "run_compaction", spy_run)
+
+    async def spy_chat(messages, tools=None, stream=True, model="", effort=""):
+        class S:
+            def __init__(self):
+                self.events = iter([{"type": "finish"}])
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                try:
+                    return next(self.events)
+                except StopIteration:
+                    raise StopAsyncIteration
+        return S()
+
+    monkeypatch.setattr(loop_mod.model_client, "chat", spy_chat)
+    loop_mod._compaction_last_fold_tokens.pop(cid, None)
+
+    async def _collect(gen):
+        return [e async for e in gen]
+
+    await _collect(loop_mod.run_agent(cid, "fire", str(tmp_path),
+                                      include_history=False))
+    assert calls == [], (
+        "the compaction pass ran in fresh-context mode - it stamps fold "
+        "state nothing there consumes"
+    )
+    conv = await get_conversation(cid)
+    assert conv["compaction_watermark"] is None
+    assert conv["compaction_summary"] is None
+
+
 @pytest.mark.asyncio
 async def test_fold_text_frames_steer_rows_like_replay():
     """#1044: a steered row folded into the summary must carry the same

@@ -2643,49 +2643,62 @@ async def _run_agent_claimed(
     # column to 0 on success, so it cannot be re-read afterwards).
     _measured_at_pass = (conv or {}).get("context_tokens")
     _compaction_events: list[str] = []
+    # #1040: the compaction pass runs ONLY when the replay will consume the
+    # fold state. In fresh-context (memory-OFF) mode load_history never
+    # runs, so a stamped watermark + summary have no consumer there - and
+    # the watermark is durable damage: the moment the same conversation is
+    # read WITH history (the user opens the chat, memory re-enabled), it
+    # drops every watermarked row from the model's view and injects a
+    # summary that mode never produced for the user. Skipping also ends
+    # the every-fire re-summarization of the same rows (the pass had no
+    # watermark floor in that mode).
     _compaction_raw_rows = (
         await get_messages(conversation_id) if include_history else []
     )
-    try:
-        _compaction_fold_summary, _compaction_fold_watermark = (
-            await _compaction_engine.run_compaction(
-                conversation_id,
-                model_client,
-                _compaction_cfg,
-                _compaction_model,
-                rows=_compaction_raw_rows,
-                policy=_compaction_mod.CompactionPolicy.defaults(),
-                circuit_breaker=_compaction_breaker_for(conversation_id),
-                last_compacted_tokens=_compaction_last_tokens,
-                cancel_ev=cancel_ev,
-                emit_status=lambda event: _compaction_events.append(
-                    _ndjson(event)
-                ),
+    if not include_history:
+        _compaction_fold_summary = None
+        _compaction_fold_watermark = None
+    else:
+        try:
+            _compaction_fold_summary, _compaction_fold_watermark = (
+                await _compaction_engine.run_compaction(
+                    conversation_id,
+                    model_client,
+                    _compaction_cfg,
+                    _compaction_model,
+                    rows=_compaction_raw_rows,
+                    policy=_compaction_mod.CompactionPolicy.defaults(),
+                    circuit_breaker=_compaction_breaker_for(conversation_id),
+                    last_compacted_tokens=_compaction_last_tokens,
+                    cancel_ev=cancel_ev,
+                    emit_status=lambda event: _compaction_events.append(
+                        _ndjson(event)
+                    ),
+                )
             )
-        )
-        # #884: a fold happened — record the size that was folded so the next
-        # turn's gate has the right baseline. Post-#966: stamp the measurement
-        # captured BEFORE the engine ran (the engine resets the column to 0 on
-        # success), not the seed — the seed could be None (first fold) or
-        # stale, and stamping it left the gate comparing the next turn's
-        # measurement against the wrong number.
-        # #1043: stamp the measurement the ENGINE actually gated on, not the
-        # loop's pre-engine snapshot — the column is written after every model
-        # call by a fire-and-forget task, so a stamp can land between the two
-        # reads; stamping the stale snapshot defeats the monotonic gate and
-        # the next unchanged-measurement turn re-folds the same rows. Fall
-        # back to the pre-engine snapshot when the engine recorded nothing
-        # (defensive: the fold fired, so it must have recorded).
-        if _compaction_fold_summary is not None and _compaction_fold_watermark is not None:
-            _engine_measured = _compaction_engine.last_gated_tokens(conversation_id)
-            _compaction_last_fold_tokens[conversation_id] = (
-                _engine_measured if _engine_measured is not None
-                else _measured_at_pass
-            )
-        for _ce in _compaction_events:
-            yield _ce
-    except Exception as e:  # noqa: BLE001 - compaction must not break the turn
-        log.warning("compaction_pass_failed: %s", e)
+            # #884: a fold happened — record the size that was folded so the next
+            # turn's gate has the right baseline. Post-#966: stamp the measurement
+            # captured BEFORE the engine ran (the engine resets the column to 0 on
+            # success), not the seed — the seed could be None (first fold) or
+            # stale, and stamping it left the gate comparing the next turn's
+            # measurement against the wrong number.
+            # #1043: stamp the measurement the ENGINE actually gated on, not the
+            # loop's pre-engine snapshot — the column is written after every model
+            # call by a fire-and-forget task, so a stamp can land between the two
+            # reads; stamping the stale snapshot defeats the monotonic gate and
+            # the next unchanged-measurement turn re-folds the same rows. Fall
+            # back to the pre-engine snapshot when the engine recorded nothing
+            # (defensive: the fold fired, so it must have recorded).
+            if _compaction_fold_summary is not None and _compaction_fold_watermark is not None:
+                _engine_measured = _compaction_engine.last_gated_tokens(conversation_id)
+                _compaction_last_fold_tokens[conversation_id] = (
+                    _engine_measured if _engine_measured is not None
+                    else _measured_at_pass
+                )
+            for _ce in _compaction_events:
+                yield _ce
+        except Exception as e:  # noqa: BLE001 - compaction must not break the turn
+            log.warning("compaction_pass_failed: %s", e)
 
     history = (
         await load_history(conversation_id) if include_history else []
