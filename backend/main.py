@@ -4125,6 +4125,19 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
 
     owner_id = host_id  # the conversation's owner IS this device
 
+    # #1020: refuse an unknown/offline device UP FRONT, like every sibling
+    # route in this namespace does (lease, snapshot, images). The old shape
+    # claimed the run slot and answered 200 with the failure only inside the
+    # stream, so the client rendered a bubble whose sole feedback was one
+    # error line and the #903 grace-window claim was burned for the
+    # conversation. The 404/503 split is deliberately narrow: only a
+    # no-session-for-a-saved-device case is offline; a truly unknown device
+    # stays a 404.
+    if not any(profile.get("host_id") == host_id for profile in _remote_device_profiles()):
+        raise HTTPException(status_code=404, detail="remote device not found")
+    if remote_mod.get_remote(host_id) is None:
+        raise HTTPException(status_code=503, detail="remote device is offline")
+
     # Resolve the turn workspace: request body first, then the cached
     # conversation row. A remote-owned chat needs a remote:<host>:<path>
     # workspace for tool dispatch; the runner fails closed without one.
