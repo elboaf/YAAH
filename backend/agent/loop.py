@@ -2626,11 +2626,22 @@ async def _run_agent_claimed(
     # #884: the measured prompt size from the conversation's last *successful*
     # fold, so the engine's monotonic gate compares the next turn's measurement
     # against the fold it should supersede — not against the current turn's own
-    # size (which would block the fold every turn). Seed from the stored value
-    # so a restart still has a baseline; reset after a successful fold.
+    # size (which would block the fold every turn).
+    #
+    # Never fires fix (post-#966 diagnosis): the DB fallback below is NOT a
+    # valid gate seed. conv["context_tokens"] holds the LAST model call's
+    # measurement, and the engine's gate blocks when seed == measured — so
+    # seeding from the DB blocked every fold on every turn (and after every
+    # restart, forever: the dict is in-memory, the row is not). The gate's
+    # real job — never fold the same rows twice — is already answered exactly
+    # by the watermark the engine reads from the conversation row. Seed None
+    # whenever there is no in-memory fold record; the engine then folds
+    # normally, and its own watermark gate still prevents a double fold.
     _compaction_last_tokens = _compaction_last_fold_tokens.get(conversation_id)
-    if _compaction_last_tokens is None:
-        _compaction_last_tokens = (conv or {}).get("context_tokens")
+    # The measurement this pass sees — captured BEFORE the engine runs so the
+    # post-fold stamp records what was actually folded (the engine resets the
+    # column to 0 on success, so it cannot be re-read afterwards).
+    _measured_at_pass = (conv or {}).get("context_tokens")
     _compaction_events: list[str] = []
     _compaction_raw_rows = (
         await get_messages(conversation_id) if include_history else []
@@ -2653,9 +2664,13 @@ async def _run_agent_claimed(
             )
         )
         # #884: a fold happened — record the size that was folded so the next
-        # turn's gate has the right baseline.
+        # turn's gate has the right baseline. Post-#966: stamp the measurement
+        # captured BEFORE the engine ran (the engine resets the column to 0 on
+        # success), not the seed — the seed could be None (first fold) or
+        # stale, and stamping it left the gate comparing the next turn's
+        # measurement against the wrong number.
         if _compaction_fold_summary is not None and _compaction_fold_watermark is not None:
-            _compaction_last_fold_tokens[conversation_id] = _compaction_last_tokens
+            _compaction_last_fold_tokens[conversation_id] = _measured_at_pass
         for _ce in _compaction_events:
             yield _ce
     except Exception as e:  # noqa: BLE001 - compaction must not break the turn
