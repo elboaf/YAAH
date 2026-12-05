@@ -204,23 +204,84 @@ def test_stable_core_cuts_at_earliest_volatile_marker():
     core = "CORE" * 200
     sep = "\n\n---\n\n"
     assert sc.stable_core(core) == core  # marker-free: byte-exact passthrough
-    # The cut lands at the earliest marker heading; the constant leading
-    # separator rides in the core (constant bytes, harmless to a hash).
-    assert sc.stable_core(core + MEM) == core + sep
-    assert sc.stable_core(core + NOTES) == core + sep
+    # Issue #975: the cut anchors on the first separator followed by a
+    # volatile marker and EXCLUDES the separator - it is the first byte of
+    # the volatile region, so the core is byte-identical whether or not a
+    # volatile block has been appended yet.
+    assert sc.stable_core(core + MEM) == core
+    assert sc.stable_core(core + NOTES) == core
     # Appends are ordered (notes -> memory -> policy): the EARLIEST marker
     # wins, so later appends cannot sneak into the core.
-    assert sc.stable_core(core + NOTES + MEM) == core + sep
-    assert sc.stable_core(core + MEM + NOTES) == core + sep
-    assert sc.stable_core(core + sep + "# Access mode: PLAN\n\nplan text") == core + sep
+    assert sc.stable_core(core + NOTES + MEM) == core
+    assert sc.stable_core(core + MEM + NOTES) == core
+    assert sc.stable_core(core + sep + "# Access mode: PLAN\n\nplan text") == core
     assert sc.stable_core(
         core + sep + "# Scheduled agent: sandbox-only policy\n\npolicy"
-    ) == core + sep
+    ) == core
     # The markers must appear mid-prompt to count: a position-0 hit means
     # the whole prompt IS the volatile block and there is no core to key.
     assert sc.stable_core("# Project notes (x/AGENTS.md)\nbody") == (
         "# Project notes (x/AGENTS.md)\nbody"
     )
+
+
+def test_stable_core_no_flip_across_first_memory_save():
+    """Issue #975: in a workspace with NO non-empty AGENTS.md the head
+    carries no ``# Project notes (`` marker, so the old earliest-marker
+    cut fell through to a full-prompt passthrough; the first memory save
+    then moved the cut point and re-minted the persona BASE (new sys-*.bin,
+    orphaned old base + conv checkpoints). The identity must NOT flip for
+    a volatile-tail append - the real base prompt with the real memory
+    heading, joined the way loop.py joins them."""
+    import tempfile
+    from pathlib import Path
+
+    from backend.agent import loop as lp
+
+    tmp = Path(tempfile.mkdtemp())  # no AGENTS.md -> no project-notes block
+    base = lp._default_system_prompt(str(tmp))
+    sep = "\n\n---\n\n"
+    mem = ("# Persistent memory (yours \u2014 for THIS project)\n\n"
+           "- [m](m.md) x\n")
+    notes = ("# Project notes (" + str(tmp / "AGENTS.md") + ")\n\nbe nice\n")
+    plan = "# Access mode: PLAN\n\nplan text\n"
+    sandbox = "# Scheduled agent: sandbox-only policy\n\npolicy\n"
+    tools = [{"type": "function", "function": {"name": "bash"}}]
+    api, model = "http://h:8080/v1", "x2.m"
+
+    # The base prompt carries none of the four markers.
+    for marker in ("# Project notes (", "# Persistent memory (yours",
+                   "# Access mode: PLAN",
+                   "# Scheduled agent: sandbox-only policy"):
+        assert marker not in base, marker
+
+    names = {
+        "0mem": sc.base_bin_name(api, model, base, tools),
+        "1mem": sc.base_bin_name(api, model, base + sep + mem, tools),
+        "notes": sc.base_bin_name(api, model, base + sep + notes, tools),
+        "plan": sc.base_bin_name(api, model, base + sep + plan, tools),
+        "sandbox": sc.base_bin_name(api, model, base + sep + sandbox, tools),
+        "all": sc.base_bin_name(
+            api, model, base + sep + mem + sep + notes + sep + plan + sep + sandbox,
+            tools,
+        ),
+    }
+    assert len(set(names.values())) == 1, names
+
+    # Downstream (the issue's decide() trace): a continuing conversation
+    # whose conv bin was banked under the pre-save identity still restores
+    # its own bin after the first memory save.
+    old = names["0mem"]
+    ledger = {"bins": [
+        {"file": old, "kind": "base", "n_tokens": 90, "n_written": 900,
+         "boot": "b", "id_task_at_save": 0, "prompt_key": old, "ts": 1},
+        {"file": "conv-7.bin", "kind": "turn", "conversation_id": 7,
+         "n_tokens": 100, "n_written": 1000, "boot": "b",
+         "id_task_at_save": 5, "prompt_key": old, "ts": 2},
+    ]}
+    d = sc.decide({"id_task": 9}, None, "b", ledger, 7,
+                  is_new_conversation=False, base_name=old)
+    assert d["action"] == "restore" and d["bin"] == "conv-7.bin", d
 
 
 def test_base_bin_name_ignores_volatile_tail():
