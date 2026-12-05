@@ -813,9 +813,14 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
   /* #1027 (CodeRabbit round 2): the native label IS the picker under
      reduced motion — it must keep the tier colors the marquee carried:
      green for a known level, grey for a blind pick. Neutral at Default
-     (the component only sets these classes when a pick exists). */
-  .imp-picker > select.text-green-400 { color: #4ade80; }
-  .imp-picker > select.text-zinc-500 { color: #a1a1aa; }
+     (the component only sets these classes when a pick exists).
+     Round 3: the idle reset above is `.imp-scope-rail select` with three
+     `:not(:…)` pseudo-classes — specificity (0,4,1). These tier rules must
+     OUTWEIGH it, so they repeat the same pseudo-classes ((0,5,1) each)
+     instead of a bare `select.class`; a (0,2,1) rule loses and the known
+     tier renders grey when idle. */
+  .imp-picker > select.text-green-400:not(:hover):not(:focus-visible):not(:disabled) { color: #4ade80; }
+  .imp-picker > select.text-zinc-500:not(:hover):not(:focus-visible):not(:disabled) { color: #a1a1aa; }
 }
 
 /* ---- LAN thin client (#988): phone usability pass -------------------------

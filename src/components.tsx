@@ -4578,10 +4578,22 @@ export function resolveModelThoughtLevels(
   byProvider: Record<string, ProviderModels>,
   model: string,
   catalogReady = true,
+  /** #1032 review (round 3): the provider a BARE scope runs on — a bare
+   *  id routes at the active provider at run time, so bare ids resolve
+   *  against THAT provider's entry only. Without it (a call site that has
+   *  no provider in hand) a bare id searches every provider — but two
+   *  providers listing the same id with different levels would then show
+   *  the wrong provider's metadata, so pass the scope's provider whenever
+   *  one is known. */
+  scopeProvider?: string | null,
 ): ResolvedThoughtLevels {
   const parsed = parseModelScope(model)
   if (!catalogReady) return { levels: [], tier: 'blind' }
-  const candidates = parsed.provider ? [parsed.provider] : Object.keys(byProvider)
+  const candidates = parsed.provider
+    ? [parsed.provider]
+    : scopeProvider
+      ? [scopeProvider]
+      : Object.keys(byProvider)
   const sources: ThoughtLevelSource[] = []
   for (const provider of candidates) {
     const info = byProvider[provider]?.model_info?.find((entry) => entry.id === parsed.model)
@@ -4603,8 +4615,9 @@ export const EFFORT_HINT = 'Levels the server or the build confirms render plain
 export function confirmedLevelsFor(
   byProvider: Record<string, ProviderModels>,
   model: string,
+  scopeProvider?: string | null,
 ): string[] {
-  const resolved = resolveModelThoughtLevels(byProvider, model)
+  const resolved = resolveModelThoughtLevels(byProvider, model, true, scopeProvider)
   return resolved.tier === 'blind' ? [] : resolved.levels
 }
 
@@ -5038,16 +5051,26 @@ export function AgentForm({
   // routes through the active provider: ready only when that provider's
   // entry exists and is clean (an unrelated failure says nothing).
   const [agentActiveProvider, setAgentActiveProvider] = useState<string | null>(null)
+  /** The provider a scope routes at: qualified scope = its own prefix; a
+   *  bare/empty scope = the active provider tracked from the probe. */
+  const scopeProviderFor = (scope: string): string | null =>
+    scope.includes('::') ? scope.split('::')[0] : agentActiveProvider
   const catalogReadyFor = (scope: string): boolean => {
-    const name = scope.includes('::')
-      ? scope.split('::')[0]
-      : agentActiveProvider ?? ''
+    const name = scopeProviderFor(scope)
     if (!name) return false
     const entry = byProvider[name]
     return entry !== undefined && !entry.error
   }
   const agentCatalogReady = catalogReadyFor(agentModelScope)
-  const agentEffortResolved = resolveModelThoughtLevels(byProvider, agentModelScope, agentCatalogReady)
+  // #1032 review (round 3): a bare scope resolves against the ACTIVE
+  // provider's entry — never a search across all providers, which could
+  // show a different provider's levels for the same model id.
+  const agentEffortResolved = resolveModelThoughtLevels(
+    byProvider,
+    agentModelScope,
+    agentCatalogReady,
+    scopeProviderFor(agentModelScope),
+  )
   const refreshAgents = useAgent((s) => s.refreshAgents)
 
   useEffect(() => {
@@ -5222,8 +5245,12 @@ export function AgentForm({
               // confirm resets so it can never ride stale into save().
               // Reset only when the destination catalog is ready; a
               // pending catalog holds the pick instead of guessing.
-              const confirmed = confirmedLevelsFor(byProvider, next || globalModel)
-              if (catalogReadyFor(next || globalModel) && effort && !confirmed.includes(effort)) {
+              // #1032 review (round 3): reconcile against the ACTIVE
+              // provider's entry for a bare (inherited) destination, and
+              // hold the pick while that catalog is still pending.
+              const destScope = next || globalModel
+              const confirmed = confirmedLevelsFor(byProvider, destScope, scopeProviderFor(destScope))
+              if (catalogReadyFor(destScope) && effort && !confirmed.includes(effort)) {
                 setEffort('')
               }
             }}
@@ -9507,7 +9534,12 @@ export function ChatScopePickers() {
     return entry !== undefined && !entry.error
   }
   const catalogReady = catalogReadyFor(model)
-  const effortResolved = resolveModelThoughtLevels(byProvider, model, catalogReady)
+  // #1032 review (round 3): a bare scope resolves against the ACTIVE
+  // provider's entry (the same provider the readiness check keys), never a
+  // search across all providers — two providers listing the same id with
+  // different levels must not show the wrong provider's metadata.
+  const scopeProvider = parseModelScope(model).provider || activeProviderFor(parsedModel.model) || activeProvider
+  const effortResolved = resolveModelThoughtLevels(byProvider, model, catalogReady, scopeProvider)
   // The grey signal rides the RESOLVED list's tier, not the current pick:
   // a stored pick outside the list (unconfirmed) must not strip the tier
   // signal from the rungs it does not match.
