@@ -7221,6 +7221,13 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
   // Read-aloud (TTS) draft: voice, speed, narration engine, remote endpoint/key,
   // spoken-briefing settings, and notification sounds. Grouped so save/load
   // handle all read-aloud settings atomically.
+  // #1010 draft-commit rule: EVERY handler that writes one of the draft
+  // hooks (ttsDraft / voiceDraft / remoteDraft) MUST use a functional
+  // update — setX((d) => ({ ...d, field: v })). A spread of the captured
+  // draft (`setX({ ...x, ... })`) closes over the render's snapshot and
+  // silently drops any edit that lands between the click and the commit:
+  // that is how the say toggles became untoggleable (#1010). The whole
+  // load path is exempt — it owns a full replacement by definition.
   const [ttsDraft, setTtsDraft] = useState<{
     voice: string
     speed: number
@@ -7895,7 +7902,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                         ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
                         : ' text-zinc-400 hover:bg-zinc-800'
                     }`}
-                    onClick={() => setVoiceDraft({ ...voiceDraft, engine })}
+                    onClick={() => setVoiceDraft((d) => ({ ...d, engine }))}
                   >
                     {engine === 'local' ? 'local whisper' : 'cloud (BYOK)'}
                   </button>
@@ -7921,7 +7928,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                   <input
                     className={`${settingsInputCls} w-full`}
                     value={voiceDraft.cloud_endpoint}
-                    onChange={(e) => setVoiceDraft({ ...voiceDraft, cloud_endpoint: e.target.value })}
+                    onChange={(e) => setVoiceDraft((d) => ({ ...d, cloud_endpoint: e.target.value }))}
                     placeholder="https://api.openai.com/v1  or  http://192.168.1.10:8080/inference"
                     aria-label="Cloud transcription endpoint"
                   />
@@ -7930,14 +7937,14 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                       type="password"
                       className={`${settingsInputCls} min-w-0 flex-1`}
                       value={voiceDraft.cloud_key}
-                      onChange={(e) => setVoiceDraft({ ...voiceDraft, cloud_key: e.target.value })}
+                      onChange={(e) => setVoiceDraft((d) => ({ ...d, cloud_key: e.target.value }))}
                       placeholder={voiceDraft.cloud_key_saved ? 'key saved (optional)' : 'API key (optional)'}
                       aria-label="Cloud transcription API key"
                     />
                     <input
                       className={`${settingsInputCls} w-28 shrink-0`}
                       value={voiceDraft.cloud_model}
-                      onChange={(e) => setVoiceDraft({ ...voiceDraft, cloud_model: e.target.value })}
+                      onChange={(e) => setVoiceDraft((d) => ({ ...d, cloud_model: e.target.value }))}
                       placeholder="model (optional)"
                       aria-label="Cloud transcription model"
                     />
@@ -7995,7 +8002,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                   checked={ttsDraft.sounds_enabled}
                   onChange={(e) => {
                     setSoundsEnabled(e.target.checked)
-                    setTtsDraft({ ...ttsDraft, sounds_enabled: e.target.checked })
+                    setTtsDraft((d) => ({ ...d, sounds_enabled: e.target.checked }))
                   }}
                 />
                 Chime when a run finishes and when a question needs an answer
@@ -8016,9 +8023,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               sayEmissions={ttsDraft.say_emissions}
               sayInChat={ttsDraft.say_in_chat}
               sayPersona={ttsDraft.say_persona}
-              onSayEmissions={(v) => setTtsDraft({ ...ttsDraft, say_emissions: v })}
-              onSayInChat={(v) => setTtsDraft({ ...ttsDraft, say_in_chat: v })}
-              onSayPersona={(v) => setTtsDraft({ ...ttsDraft, say_persona: v })}
+              onSayEmissions={(v) => setTtsDraft((d) => ({ ...d, say_emissions: v }))}
+              onSayInChat={(v) => setTtsDraft((d) => ({ ...d, say_in_chat: v }))}
+              onSayPersona={(v) => setTtsDraft((d) => ({ ...d, say_persona: v }))}
             />
 
             <SettingsCard title="Read aloud" className="w-full mb-3.5">
@@ -8034,7 +8041,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                         ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
                         : ' text-zinc-400 hover:bg-zinc-800'
                     }`}
-                    onClick={() => setTtsDraft({ ...ttsDraft, engine })}
+                    onClick={() => setTtsDraft((d) => ({ ...d, engine }))}
                   >
                     {engine === 'local' ? 'local (on-device)' : 'remote (OpenAI-compatible)'}
                   </button>
@@ -8054,7 +8061,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                             ? 'border-blue-600 bg-blue-600/15 text-zinc-100'
                             : 'text-zinc-400 hover:bg-zinc-800'
                         }`}
-                        onClick={() => setTtsDraft({ ...ttsDraft, remote_api: api })}
+                        onClick={() => setTtsDraft((d) => ({ ...d, remote_api: api }))}
                       >
                         {api === 'openai' ? 'OpenAI-compatible' : 'MOSS'}
                       </button>
@@ -8063,7 +8070,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                   <input
                     className={`${settingsInputCls} w-full`}
                     value={ttsDraft.endpoint}
-                    onChange={(e) => setTtsDraft({ ...ttsDraft, endpoint: e.target.value })}
+                    onChange={(e) => setTtsDraft((d) => ({ ...d, endpoint: e.target.value }))}
                     placeholder={ttsDraft.remote_api === 'moss' ? 'http://herp.local' : 'http://herp.local:8081  or  https://api.openai.com'}
                     aria-label="Remote narration endpoint"
                   />
@@ -8073,7 +8080,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                         type="password"
                         className={`${settingsInputCls} min-w-0 flex-1`}
                         value={ttsDraft.key}
-                        onChange={(e) => setTtsDraft({ ...ttsDraft, key: e.target.value })}
+                        onChange={(e) => setTtsDraft((d) => ({ ...d, key: e.target.value }))}
                         placeholder={ttsDraft.key_saved ? 'key saved (optional)' : 'API key (optional)'}
                         aria-label="Remote narration API key"
                       />
@@ -8081,7 +8088,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                         modelDraft={ttsDraft.model}
                         models={remoteModelList}
                         probing={remoteProbing}
-                        onChange={(v) => setTtsDraft({ ...ttsDraft, model: v })}
+                        onChange={(v) => setTtsDraft((d) => ({ ...d, model: v }))}
                       />
                     </div>
                   )}
@@ -8090,7 +8097,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                       <select
                         className={`${settingsInputCls} w-full`}
                         value={ttsDraft.moss_lang}
-                        onChange={(e) => setTtsDraft({ ...ttsDraft, moss_lang: e.target.value })}
+                        onChange={(e) => setTtsDraft((d) => ({ ...d, moss_lang: e.target.value }))}
                         aria-label="MOSS language"
                       >
                         {[
@@ -8186,7 +8193,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                     <select
                       className={`${settingsInputCls} w-full`}
                       value={ttsDraft.voice}
-                      onChange={(e) => setTtsDraft({ ...ttsDraft, voice: e.target.value })}
+                      onChange={(e) => setTtsDraft((d) => ({ ...d, voice: e.target.value }))}
                       aria-label="Read-aloud voice"
                     >
                       <optgroup label="American English — female">
@@ -8324,7 +8331,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                     type="checkbox"
                     className="accent-blue-600"
                     checked={remoteDraft.hosting_enabled}
-                    onChange={(e) => setRemoteDraft({ ...remoteDraft, hosting_enabled: e.target.checked })}
+                    onChange={(e) => setRemoteDraft((d) => ({ ...d, hosting_enabled: e.target.checked }))}
                   />
                   Let other YAAH instances on this network use this machine
                 </label>
@@ -8333,14 +8340,14 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                     className={`${settingsInputCls} min-w-0 flex-1`}
                     type="password"
                     value={remoteDraft.passphrase}
-                    onChange={(e) => setRemoteDraft({ ...remoteDraft, passphrase: e.target.value })}
+                    onChange={(e) => setRemoteDraft((d) => ({ ...d, passphrase: e.target.value }))}
                     placeholder="passphrase (required to accept remote tools)"
                     aria-label="Hosting passphrase"
                   />
                   <input
                     className={`${settingsInputCls} w-32 shrink-0`}
                     value={remoteDraft.display_name}
-                    onChange={(e) => setRemoteDraft({ ...remoteDraft, display_name: e.target.value })}
+                    onChange={(e) => setRemoteDraft((d) => ({ ...d, display_name: e.target.value }))}
                     placeholder="display name (optional)"
                     aria-label="Host display name"
                   />

@@ -167,6 +167,12 @@ The short text the voice channel reads aloud for a completed model emission. The
 _Avoid_: conflating the spoken briefing with the chat transcript (it is never part of it); conflating the briefing with the `spoken_line` normalization output (one is authored content, the other a TTS rendering of it); "say message" (the briefing is not a message)
 The write-for-the-ear shaping (spoken numbers, letter-spelled acronyms, phonetic homographs) is Kokoro-family-only (#451): non-espeak voices get the engine-neutral pass and the written forms.
 
+### Settings
+
+**Settings draft**:
+The unsaved working copy of a Settings section (e.g. the read-aloud draft). Controls write into the draft; the saved config is the single source of truth and changes only when Save commits the draft. Every draft write must merge into the CURRENT draft, never a snapshot captured at render time — a control whose write replays a stale snapshot silently drops edits made between the click and the commit (#1010).
+_Avoid_: writing a control straight to the saved config (edits would land without Save); spreading a render-captured draft snapshot in a handler; treating the draft as authoritative after a failed Save
+
 ### Networking
 
 **Remote-exec server**:
