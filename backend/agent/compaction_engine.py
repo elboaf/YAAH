@@ -87,6 +87,23 @@ _SECURITY_HINTS = (
 # Progressive-trim retries when the summary request itself is too large.
 _MAX_TRIM_RETRIES = 4
 
+# #1043: the measurement the engine ACTUALLY gated on, per conversation.
+# The loop's gate stamp must record THIS value, not its own pre-engine
+# snapshot: the column is written after every model call by a
+# fire-and-forget task, so a stamp can land between the loop's read and
+# the engine's fresh read - and stamping the stale snapshot defeats the
+# monotonic gate (the next unchanged-measurement turn re-folds the same
+# rows). Same in-memory lifetime as the loop's gate-seed dict; a cold
+# start simply re-measures (the gate is equality-keyed, not monotonic-
+# numeric, so a missing entry never mis-fires).
+_last_gated: dict[int, int] = {}
+
+
+def last_gated_tokens(conversation_id: int) -> int | None:
+    """The prompt_tokens value the engine's most recent run_compaction call
+    read and gated on for this conversation (None before the first run)."""
+    return _last_gated.get(conversation_id)
+
 
 def _estimate_tokens(text: str) -> int:
     """Rough token count: ~4 characters per token (open-ended, cheap)."""
@@ -392,6 +409,8 @@ async def run_compaction(
     prompt_tokens = conv.get("context_tokens")
     if prompt_tokens is None:
         return None, None  # nothing measured yet -> nothing to fold
+    # #1043: record what THIS run gated on, for the loop's stamp.
+    _last_gated[conversation_id] = int(prompt_tokens)
 
     # Monotonic per-conversation gate: never compact twice on the same
     # context size (a second pass would re-fold the same rows).

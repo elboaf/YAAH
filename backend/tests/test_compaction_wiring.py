@@ -197,6 +197,87 @@ async def test_gate_sequence_folds_every_turn_including_after_restart(monkeypatc
     assert measured == 0 or summary is not None
 
 
+@pytest.mark.asyncio
+async def test_post_fold_stamp_uses_engine_measurement_not_loop_snapshot():
+    """#1043: the gate seed stamped after a fold must be the measurement the
+    ENGINE gated on, not the loop's pre-engine snapshot.
+
+    The usage column is written after every model call by a fire-and-forget
+    task, so a stamp can land between the loop's read (pre-engine) and the
+    engine's fresh read inside run_compaction. Stamping the stale snapshot
+    defeats the gate: the next turn's unchanged measurement misses the
+    equality gate and the same rows are folded again.
+    """
+    cid = await create_conversation("diag-stale-seed")
+    cfg = {"model_context": {"m": {"context_window": 128_000}}}
+    rows = _big_rows()
+    loop_mod._compaction_breaker_for(cid)
+    loop_mod._compaction_last_fold_tokens.pop(cid, None)
+    assert _engine.last_gated_tokens(cid) is None, (
+        "fresh conversation must have no engine-gated measurement"
+    )
+
+    # The loop reads the row at pass start: 100k.
+    await set_conversation_usage(cid, 100_000, "m")
+    conv = await get_conversation(cid)
+    measured_at_pass = (conv or {}).get("context_tokens")  # 100_000
+
+    # Between the two reads, another writer (the previous call's
+    # fire-and-forget usage stamp) lands: the engine's fresh read sees 120k.
+    await set_conversation_usage(cid, 120_000, "m")
+
+    # The engine gates on ITS OWN read (120k), seed None -> the fold fires.
+    summary, watermark = await _engine.run_compaction(
+        cid, _FakeMC(), cfg, "m", rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=loop_mod._compaction_breaker_for(cid),
+        last_compacted_tokens=None, cancel_ev=None, emit_status=None,
+    )
+    assert summary is not None, "the fold must fire on the engine's measurement"
+
+    # The engine recorded the value IT gated on.
+    assert _engine.last_gated_tokens(cid) == 120_000
+
+    # The loop's post-fold stamp rule (loop.py #1043): prefer the engine's
+    # measurement, fall back to the pre-engine snapshot only when the engine
+    # recorded nothing.
+    _engine_measured = _engine.last_gated_tokens(cid)
+    loop_mod._compaction_last_fold_tokens[cid] = (
+        _engine_measured if _engine_measured is not None else measured_at_pass
+    )
+    assert loop_mod._compaction_last_fold_tokens[cid] == 120_000
+
+    # Next turn, usage unchanged: the gate must hold. Re-stamp 120k (the fold
+    # resets context_tokens) and run the engine with the stamped seed.
+    await set_conversation_usage(cid, 120_000, "m")
+    summary2, _ = await _engine.run_compaction(
+        cid, _FakeMC(), cfg, "m", rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=loop_mod._compaction_breaker_for(cid),
+        last_compacted_tokens=loop_mod._compaction_last_fold_tokens[cid],
+        cancel_ev=None, emit_status=None,
+    )
+    assert summary2 is None, (
+        "the gate must hold when the seed matches the engine's measurement "
+        "(a stale pre-engine stamp would re-fold the same rows)"
+    )
+
+    # Negative control: the STALE snapshot would have missed the gate and
+    # re-folded. (This assertion documents the pre-fix behavior; it is the
+    # reason the stamp rule prefers the engine's value.)
+    summary3, _ = await _engine.run_compaction(
+        cid, _FakeMC(), cfg, "m", rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=loop_mod._compaction_breaker_for(cid),
+        last_compacted_tokens=measured_at_pass,  # 100_000 - the stale value
+        cancel_ev=None, emit_status=None,
+    )
+    assert summary3 is not None, (
+        "control: with the stale pre-engine snapshot the gate misses and the "
+        "engine re-folds - this is exactly the bug #1043 fixes"
+    )
+
+
 def test_loop_pass_sees_run_compaction_signature():
     """Guard: the loop must call run_compaction with keyword arguments it
     actually has. If the engine grows/renames a parameter, the loop's call
