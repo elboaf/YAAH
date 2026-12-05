@@ -124,6 +124,14 @@ _Avoid_: "current model" (which chats read as their own scope); "sidebar default
 The global default thought level for new chats (config `reasoning_effort`), written by the same lockstep rule as the Default model: an effort pick in a draft or normal chat is also the default effort; agent-chat picks are exempt. Existing chats keep their pinned effort.
 _Avoid_: setting it from the sidebar (the strip picker was removed with #685)
 
+**Thought level** (#1027, ADR 0029):
+One `reasoning_effort` rung offered to a model. Two trust tiers: KNOWN levels — confirmed by the server (llama.cpp `/props` chat-template caps) or by the curated per-model table shipped in the build — render plain; BLIND levels — the fallback ladder when neither source knows the model — render grey with a "?" marker and stay pickable (a grey pick is a directive, not a guarantee). Off is a level ("off" asks the server to disable thinking); Default ("") is the absence of a level and is never part of a resolved list. Resolution order: server caps > curated table > blind ladder — first source that knows the model wins; sources never merge.
+_Avoid_: "effort level" as a third word for the same thing in prose (the wire field is `reasoning_effort`; the UI concept is the thought level); conflating Off with Default
+
+**Thought-level resolution** (#1027, ADR 0029):
+The chain that decides which levels a model gets: 1. server caps — `GET {api_base}/props` `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected`; 2. curated table — model-family regexes (Qwen, gpt-oss, Claude, OpenAI, Gemini, DeepSeek-R1), shipped in the build, never local config; 3. blind ladder — Default, Off, minimal, low, medium, high, xhigh, on by default. A model switch resets any pick the new model's resolved list does not carry. A server 400 on a sent level surfaces the server's text — picker colors are advisory, the server's verdict is final.
+_Avoid_: merging levels across sources; treating "we sent it and saw no error" as confirmation (older llama.cpp builds drop the field silently)
+
 **Sub-agent scope**:
 Where a chat's spawn_agent delegations run: a stored value that must be COMPLETE (`provider::model`) or EMPTY ("sub-agent: auto"). Resolution: the chat's pin > the global sub-agent scope (Settings) > the chat's own model. Same rules as any Model scope — never bare, dead-provider scopes fail the spawn. (#383, ADR-0018)
 _Avoid_: "sub-agent provider" (the global layer alone); routing per agent type (the frontmatter layer, removed)

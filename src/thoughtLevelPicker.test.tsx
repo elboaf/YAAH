@@ -1,0 +1,252 @@
+/**
+ * Issue #1027 (ADR 0029): the composer's thought-level picker renders the
+ * resolved levels — server caps green, blind rungs grey with a "?" marker
+ * and a tooltip, both pickable — and the picker is never disabled for an
+ * unknown model (the blind ladder is the answer, on by default).
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+
+const {
+  getConfig,
+  getConversation,
+  updateConversation,
+  updateConfig,
+  setActiveModel,
+  updateAgentModelEffort,
+  listAvailableModels,
+} = vi.hoisted(() => ({
+  getConfig: vi.fn(),
+  getConversation: vi.fn(),
+  updateConversation: vi.fn(),
+  updateConfig: vi.fn(),
+  setActiveModel: vi.fn(),
+  updateAgentModelEffort: vi.fn(),
+  listAvailableModels: vi.fn(),
+}))
+
+vi.mock('./api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./api')>()
+  return {
+    ...actual,
+    getConfig,
+    getConversation,
+    updateConversation,
+    updateConfig,
+    setActiveModel,
+    updateAgentModelEffort,
+    listAvailableModels,
+  }
+})
+
+import { ChatScopePickers } from './components'
+import { useAgent } from './store'
+
+/** A llama.cpp-style server: /props detected levels on the model entry. */
+const llamacppFixture = {
+  providers: {
+    llamacpp: {
+      models: ['qwen3-local'],
+      model_info: [
+        {
+          id: 'qwen3-local',
+          reasoning_efforts: [],
+          supports_reasoning: false,
+          detected_effort_levels: ['off', 'low', 'medium', 'xhigh'],
+        },
+      ],
+    },
+    openrouter: {
+      models: ['reasoner'],
+      model_info: [{ id: 'reasoner', reasoning_efforts: ['low', 'high', 'max'], supports_reasoning: true }],
+    },
+  },
+}
+
+/** A bare catalog: the model exists but no source knows its levels. */
+const unknownFixture = {
+  providers: {
+    groq: {
+      models: ['mystery-model'],
+      model_info: [{ id: 'mystery-model', reasoning_efforts: [], supports_reasoning: false }],
+    },
+  },
+}
+
+const findModelPicker = () => screen.findByRole('combobox', { name: 'Chat model' })
+const findEffortPicker = () => screen.findByRole('combobox', { name: 'Chat reasoning effort' })
+
+const optionNames = (picker: HTMLElement) =>
+  within(picker).getAllByRole('option').map((o) => o.textContent?.trim() ?? '')
+
+beforeEach(() => {
+  getConfig.mockResolvedValue({ model: 'llamacpp::qwen3-local', reasoning_effort: '' })
+  listAvailableModels.mockResolvedValue(llamacppFixture)
+  updateConversation.mockResolvedValue({ ok: true })
+  updateAgentModelEffort.mockResolvedValue({ id: 'a1' })
+  updateConfig.mockResolvedValue({ ok: true })
+  setActiveModel.mockResolvedValue({ ok: true })
+  getConversation.mockResolvedValue({ id: 42, model: 'llamacpp::qwen3-local', effort: '', subagent_model: '' })
+  useAgent.setState({
+    conversationId: 42,
+    agents: [],
+    globalModel: 'llamacpp::qwen3-local',
+    globalEffort: '',
+    draftScope: null,
+  })
+})
+
+afterEach(() => {
+  cleanup()
+  vi.clearAllMocks()
+  useAgent.setState({ conversationId: null, agents: [], draftScope: null })
+})
+
+describe('#1027: server caps render green and pickable', () => {
+  it('the picker offers exactly the detected levels plus Default and Off', async () => {
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).not.toBeDisabled())
+    // Detected: off/low/medium/xhigh — the catalog advertises nothing,
+    // the server's caps are the answer.
+    expect(optionNames(picker)).toEqual(['Default', 'Off', 'Low', 'Medium', 'Xhigh'])
+    // No "?" markers — server-confirmed levels are Known (green).
+    expect(optionNames(picker).join(' ')).not.toContain('?')
+  })
+
+  it('a detected level pick writes through like any other', async () => {
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).not.toBeDisabled())
+
+    fireEvent.change(picker, { target: { value: 'xhigh' } })
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(42, { effort: 'xhigh' }))
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledWith({ reasoning_effort: 'xhigh' }))
+  })
+
+  it('switching to a model whose resolved list lacks the pick resets it to Default', async () => {
+    // 'max' is confirmed by the current model (OpenRouter advertises it)
+    // but NOT by the new one: claude-x's curated ladder is
+    // off/low/medium/high/xhigh/max — wait, that carries max. Use a level
+    // no resolved list carries: 'minimal' is in the OpenAI ladder but not
+    // in Claude's. So: current model openai::gpt-4o with pick 'minimal',
+    // switch to groq::claude-x -> reset to Default.
+    useAgent.setState({ conversationId: 7, globalEffort: 'minimal' })
+    listAvailableModels.mockResolvedValue({
+      providers: {
+        openai: {
+          models: ['gpt-4o'],
+          model_info: [{ id: 'gpt-4o', reasoning_efforts: [], supports_reasoning: false }],
+        },
+        groq: { models: ['claude-x'], model_info: [] },
+      },
+    })
+    getConversation.mockResolvedValue({ id: 7, model: 'openai::gpt-4o', effort: 'minimal', subagent_model: '' })
+    render(<ChatScopePickers />)
+    const picker = await findModelPicker()
+    await waitFor(() => expect(picker).toHaveValue('openai::gpt-4o'))
+
+    fireEvent.change(picker, { target: { value: 'groq::claude-x' } })
+
+    // Claude's ladder has no 'minimal' — the unconfirmed pick resets.
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(7, { model: 'groq::claude-x', effort: '' }))
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledWith({ reasoning_effort: '' }))
+  })
+})
+
+describe('#1027: blind ladder for unknown models', () => {
+  beforeEach(() => {
+    listAvailableModels.mockResolvedValue(unknownFixture)
+    getConfig.mockResolvedValue({ model: 'groq::mystery-model', reasoning_effort: '' })
+    getConversation.mockResolvedValue({ id: 42, model: 'groq::mystery-model', effort: '', subagent_model: '' })
+    useAgent.setState({ globalModel: 'groq::mystery-model', globalEffort: '' })
+  })
+
+  it('the picker is enabled and offers the blind ladder with "?" markers', async () => {
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    // The old rule disabled this picker for unadvertised models; the blind
+    // ladder made that condition obsolete (ADR 0029).
+    await waitFor(() => expect(picker).not.toBeDisabled())
+    const names = optionNames(picker)
+    expect(names[0]).toBe('Default')
+    // Blind ladder: off/minimal/low/medium/high/xhigh — every rung grey.
+    expect(names).toEqual(['Default', 'Off ?', 'Minimal ?', 'Low ?', 'Medium ?', 'High ?', 'Xhigh ?'])
+  })
+
+  it('a blind rung stays selectable and writes through', async () => {
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).not.toBeDisabled())
+
+    fireEvent.change(picker, { target: { value: 'low' } })
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(42, { effort: 'low' }))
+  })
+
+  it('the marquee mirror carries the blind tier (grey + marker)', async () => {
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).not.toBeDisabled())
+
+    fireEvent.change(picker, { target: { value: 'high' } })
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(42, { effort: 'high' }))
+
+    // The closed control's marquee shows the same tier signal.
+    const marquee = document.querySelector('[data-picker-wrap="effort"] .imp-marquee')
+    expect(marquee?.textContent).toContain('High ?')
+    expect(marquee?.className).toContain('imp-marquee--blind')
+  })
+
+  it('a stored pick whose tier is blind for the current model renders grey', async () => {
+    getConversation.mockResolvedValue({ id: 42, model: 'groq::mystery-model', effort: 'high', subagent_model: '' })
+    useAgent.setState({ globalEffort: 'high' })
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).toHaveValue('high'))
+    // Grey select (blind tier) — the pick renders, not resets.
+    expect(picker.className).toContain('text-zinc-500')
+    const marquee = document.querySelector('[data-picker-wrap="effort"] .imp-marquee')
+    expect(marquee?.className).toContain('imp-marquee--blind')
+  })
+})
+
+describe('#1027: curated table levels render green', () => {
+  beforeEach(() => {
+    listAvailableModels.mockResolvedValue({
+      providers: {
+        openai: {
+          models: ['gpt-4o'],
+          model_info: [{ id: 'gpt-4o', reasoning_efforts: [], supports_reasoning: false }],
+        },
+      },
+    })
+    getConfig.mockResolvedValue({ model: 'openai::gpt-4o', reasoning_effort: '' })
+    getConversation.mockResolvedValue({ id: 42, model: 'openai::gpt-4o', effort: '', subagent_model: '' })
+    useAgent.setState({ globalModel: 'openai::gpt-4o', globalEffort: '' })
+  })
+
+  it('a curated-family model shows the table ladder, no markers', async () => {
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).not.toBeDisabled())
+    // OpenAI family: off/minimal/low/medium/high — Known, no "?" rungs.
+    expect(optionNames(picker)).toEqual(['Default', 'Off', 'Minimal', 'Low', 'Medium', 'High'])
+  })
+})
+
+describe('#1027: cold mount holds picks instead of resetting', () => {
+  it('while the catalog has not answered, a stored pick is not reset', async () => {
+    // A rejected probe: activeProvider stays null, catalogReady false.
+    listAvailableModels.mockRejectedValue(new Error('offline'))
+    getConversation.mockResolvedValue({ id: 42, model: 'openrouter::reasoner', effort: 'high', subagent_model: '' })
+    useAgent.setState({ globalEffort: 'high' })
+    render(<ChatScopePickers />)
+    const picker = await findModelPicker()
+    await waitFor(() => expect(picker).toHaveValue('openrouter::reasoner'))
+
+    fireEvent.change(picker, { target: { value: 'openrouter::reasoner' } })
+    // No write expected — the pick is already the value; the point is the
+    // component did not crash or reset the store on a cold catalog.
+    expect(useAgent.getState().globalEffort).toBe('high')
+  })
+})

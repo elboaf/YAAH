@@ -128,6 +128,12 @@ import { VoiceRecorder } from './voice'
 import { useStickToBottom } from './useStickToBottom'
 import { classifyDrop } from './dropFiles'
 import { parseModelScope } from './modelScope'
+import {
+  resolveThoughtLevels,
+  thoughtLevelTier,
+  type ResolvedThoughtLevels,
+  type ThoughtLevelSource,
+} from './thoughtLevels'
 import { parseLegacyAttachments } from './legacyAttachments'
 import { sortWorkspaceGroups } from './workspaceGroupOrder'
 import { INLINE_LIMIT_BYTES, type Attachment } from './attachments'
@@ -4540,45 +4546,53 @@ export function useModelList() {
   return { byProvider, activeProvider, refresh }
 }
 
-/** #76 — render the effort levels advertised for the selected model. */
-export function EffortOptions({ efforts = [] }: { efforts?: string[] }) {
+/** #76/#1027 — render the resolved thought levels for the selected model.
+ *
+ *  Known levels (server caps or the curated table) render plain; Blind
+ *  levels (the ladder — neither source knows this model) get a "?" marker
+ *  and stay pickable: a grey pick is a directive, not a guarantee. Off is
+ *  a level; Default ("") is the absence of one and is never in a list. */
+export function EffortOptions({ resolved }: { resolved: ResolvedThoughtLevels }) {
   return (
     <>
       <option value="">Default</option>
-      {efforts.map((effort) => (
+      {resolved.levels.map((effort) => (
         <option key={effort} value={effort}>
-          {effort.charAt(0).toUpperCase() + effort.slice(1)}
+          {effort === 'off' ? 'Off' : effort.charAt(0).toUpperCase() + effort.slice(1)}
+          {resolved.tier === 'blind' ? ' ?' : ''}
         </option>
       ))}
     </>
   )
 }
 
-export function modelReasoningEfforts(
+/** #1027 (ADR 0029): resolve the thought levels for a scoped model —
+ *  server caps > curated table > blind ladder. Shared by the composer
+ *  rail and the scheduled-agent editor so both offer the same list.
+ *
+ *  `catalogReady` false (the probe has not answered, or a provider is
+ *  down) means NO source has spoken yet — the resolution is empty so a
+ *  stored pick is never falsely judged unconfirmed and reset on a cold
+ *  mount. */
+export function resolveModelThoughtLevels(
   byProvider: Record<string, ProviderModels>,
   model: string,
-): string[] {
+  catalogReady = true,
+): ResolvedThoughtLevels {
   const parsed = parseModelScope(model)
+  if (!catalogReady) return { levels: [], tier: 'blind' }
   const candidates = parsed.provider ? [parsed.provider] : Object.keys(byProvider)
+  const sources: ThoughtLevelSource[] = []
   for (const provider of candidates) {
     const info = byProvider[provider]?.model_info?.find((entry) => entry.id === parsed.model)
-    if (info) return info.reasoning_efforts
+    if (info) sources.push(info)
   }
-  return []
+  // The curated table keys off the model id alone; pass it even when the
+  // catalog holds no entry for the model (llama.cpp catalogs are bare).
+  return resolveThoughtLevels(sources.length > 0 ? sources : [{ id: parsed.model, reasoning_efforts: [], supports_reasoning: false }])
 }
 
-export function modelSupportsReasoning(
-  byProvider: Record<string, ProviderModels>,
-  model: string,
-): boolean {
-  const parsed = parseModelScope(model)
-  const candidates = parsed.provider ? [parsed.provider] : Object.keys(byProvider)
-  return candidates.some((provider) =>
-    byProvider[provider]?.model_info?.some((entry) => entry.id === parsed.model && entry.supports_reasoning),
-  )
-}
-
-export const EFFORT_HINT = 'Effort options are shown only when advertised by the model provider.'
+export const EFFORT_HINT = 'Levels the server or the build confirms render plain; "?" rungs are not advertised by this model — sent as a directive, not a guarantee.'
 
 /** #383: where this chat's spawn_agent delegations (sub-agents) run. */
 export const SUBAGENT_AUTO_LABEL = 'sub-agent: auto'
@@ -4996,6 +5010,12 @@ export function AgentForm({
   // "provider::model" to route the run at a specific provider — the backend
   // resolves both (model_client.chat swaps base/key/model as needed).
   const [byProvider, setByProvider] = useState<Record<string, ProviderModels>>({})
+  // #1027: resolve the effort options for the agent's model override with
+  // the same chain the composer rail uses — never a hardcoded
+  // low/medium/high. Empty model = inherit the active default; the
+  // curated table still keys off whatever id we have.
+  const agentEffortResolved = resolveModelThoughtLevels(byProvider, model)
+  const agentEffortTier = thoughtLevelTier(agentEffortResolved, effort)
   const refreshAgents = useAgent((s) => s.refreshAgents)
 
   useEffect(() => {
@@ -5171,11 +5191,25 @@ export function AgentForm({
         </label>
         <label>
           <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Effort</span>
-          <select className={agentInputCls} value={effort} onChange={(e) => setEffort(e.target.value)}>
-            <option value="">default</option>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
+          {/* #1027: the same resolution the composer rail uses — server
+              caps > curated table > blind ladder — never a hardcoded
+              low/medium/high. '' = the agent's Default (inherit global). */}
+          <select
+            className={`${agentInputCls} ${agentEffortResolved.tier === 'blind' ? 'text-zinc-500' : ''}`}
+            value={effort}
+            onChange={(e) => setEffort(e.target.value)}
+            title={EFFORT_HINT}
+          >
+            <option value="">Default (inherit)</option>
+            {/* The tier marker rides the RESOLVED list, not the current
+                pick: an unconfirmed stored pick must not strip the grey
+                signal from the rungs it does not match. */}
+            {agentEffortResolved.levels.map((level) => (
+              <option key={level} value={level}>
+                {level === 'off' ? 'Off' : level.charAt(0).toUpperCase() + level.slice(1)}
+                {agentEffortResolved.tier === 'blind' ? ' ?' : ''}
+              </option>
+            ))}
           </select>
         </label>
         <label>
@@ -9398,6 +9432,19 @@ export function ChatScopePickers() {
   // — but WRITES are always qualified, so the stored value stays complete.
   const shownProvider = parsedModel.provider || activeProviderFor(model) || activeProvider
   const shownModel = parsedModel.model
+  // #1027 (ADR 0029): resolve the thought levels for the current model —
+  // server caps > curated table > blind ladder. The picker is never
+  // disabled for an unknown model anymore: the blind ladder is the
+  // answer, rendered grey and pickable. While the catalog probe has not
+  // answered yet (or a provider is unreachable) the resolution would be
+  // a guess — keep it empty so a stored pick is never falsely judged
+  // unconfirmed and reset.
+  const catalogReady = activeProvider !== null && !Object.values(byProvider).some((pm) => pm.error)
+  const effortResolved = resolveModelThoughtLevels(byProvider, model, catalogReady)
+  // The grey signal rides the RESOLVED list's tier, not the current pick:
+  // a stored pick outside the list (unconfirmed) must not strip the tier
+  // signal from the rungs it does not match.
+  const effortTier = effortResolved.tier
 
   const [savingModel, setSavingModel] = useState(false)
   const [savingEffort, setSavingEffort] = useState(false)
@@ -9412,7 +9459,15 @@ export function ChatScopePickers() {
     // #132: writes are always provider-qualified — a bare id would lose its
     // routing provider and drift with the default later.
     const newModel = `${provider}::${m}`
-    const nextEffort = modelReasoningEfforts(byProvider, newModel).includes(effort) ? effort : ''
+    // #1027 (ADR 0029): the reset rule extends to the grey tier — a pick
+    // survives the switch only when the NEW model's resolved list carries
+    // it (server caps, the curated table, or a blind rung). While the
+    // catalog is not ready the resolution is empty and NOTHING would be
+    // confirmed — hold the pick instead of resetting on a guess.
+    const nextEffort =
+      !catalogReady || resolveModelThoughtLevels(byProvider, newModel).levels.includes(effort)
+        ? effort
+        : ''
     // #685 lockstep: a pick in a draft or normal chat also MOVES THE DEFAULT
     // (active provider + remembered model in config.json) — the rail is the
     // sole default writer now that the sidebar picker is gone. Optimistic:
@@ -9574,7 +9629,11 @@ export function ChatScopePickers() {
    */
   const moveDefault = (provider: string, m: string) => {
     const prevEffort = useAgent.getState().globalEffort
-    const keepDefaultEffort = modelReasoningEfforts(byProvider, m).includes(prevEffort)
+    // #1027: same confirmation rule as applyModel — the default effort
+    // survives only when the new model's resolved list carries it (and is
+    // held, not reset, while the catalog is not ready).
+    const keepDefaultEffort =
+      !catalogReady || resolveModelThoughtLevels(byProvider, `${provider}::${m}`).levels.includes(prevEffort)
     const nextDefaultEffort = keepDefaultEffort ? prevEffort : ''
     useAgent.setState({ globalModel: `${provider}::${m}`, globalEffort: nextDefaultEffort })
     const effortSave = keepDefaultEffort
@@ -9660,22 +9719,26 @@ export function ChatScopePickers() {
           <select
           ref={effortRef}
           data-picker="effort"
-          className="rounded   bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-200 focus:border-zinc-500 focus:outline-none disabled:opacity-50"
+          className={`rounded   bg-zinc-800 px-1.5 py-0.5 text-[11px] focus:border-zinc-500 focus:outline-none disabled:opacity-50 ${
+            effortTier === 'blind' ? 'text-zinc-500' : 'text-zinc-200'
+          }`}
           value={effort}
           onChange={(e) => applyEffort(e.target.value)}
           onMouseEnter={maybeRefreshModelList}
           onFocus={maybeRefreshModelList}
           onMouseDown={onPickerOpen}
           onKeyDown={onPickerKeyDown}
-          disabled={locked || saving || !modelSupportsReasoning(byProvider, model)}
+          disabled={locked || saving}
           aria-label="Chat reasoning effort"
           title={`${EFFORT_HINT}${isAgentChat ? ' (writes through to the owning agent)' : DEFAULT_LOCKSTEP_HINT}`}
         >
-          <EffortOptions efforts={modelReasoningEfforts(byProvider, model)} />
+          <EffortOptions resolved={effortResolved} />
         </select>
           <span className="imp-marquee-wrap" aria-hidden="true">
-            <span className={`imp-marquee ${effortOverflow ? 'imp-marquee--scroll' : ''}`}>
-              {effort ? effort.charAt(0).toUpperCase() + effort.slice(1) : 'Default'}
+            <span
+              className={`imp-marquee ${effortOverflow ? 'imp-marquee--scroll' : ''} ${effortTier === 'blind' ? 'imp-marquee--blind' : ''}`}
+            >
+              {effort ? `${effort === 'off' ? 'Off' : effort.charAt(0).toUpperCase() + effort.slice(1)}${effortTier === 'blind' ? ' ?' : ''}` : 'Default'}
             </span>
           </span>
         </span>

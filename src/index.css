@@ -793,6 +793,9 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
 .imp-picker > select:focus-visible + .imp-marquee-wrap,
 .imp-picker > select:disabled + .imp-marquee-wrap { visibility: hidden; }
 .imp-marquee--scroll { animation: imp-marquee-move 9s linear infinite; }
+/* #1027 (ADR 0029): the closed control's marquee mirror carries the blind
+   tier's grey — a grey pick stays visibly grey even while collapsed. */
+.imp-marquee--blind { color: #52525b; }
 @keyframes imp-marquee-move {
   0% { transform: translateX(0); }
   55% { transform: translateX(var(--imp-marquee-shift, -40px)); }
