@@ -764,6 +764,65 @@ async def repair_bare_model_scopes() -> dict:
         return {"repaired": repaired, "found": found}
 
 
+async def repoint_dead_provider_pins(removed_providers: set[str]) -> dict:
+    """#1041: re-point every row pinned to a REMOVED provider at the empty
+    (Default) scope. Provider removal (Settings' supported flow) deletes the
+    provider entry but left every ``conversations.model`` / ``agents.model`` /
+    ``agents.subagent_model`` row pointing at the dead name - every turn of
+    those chats then failed with "Unknown provider '...'" forever, with no
+    in-product recovery path (the #132 boot repair only qualifies BARE ids;
+    qualified values are never rewritten, by design).
+
+    The empty scope is the deliberate Default: the rail's picker then shows
+    the global default and the user re-picks from there. Returns the counts
+    for the log line. Idempotent: a row already re-pointed matches nothing.
+    """
+    if not removed_providers:
+        return {"conversations": 0, "agents": 0, "agent_subagents": 0}
+    # The stored pins are QUALIFIED ("provider::model") - match the prefix,
+    # not the bare provider name (#1041 review: an IN ('alpha') clause
+    # matches nothing because no row stores the bare name). The LIKE
+    # pattern carries the trailing wildcard.
+    prefixes = sorted(f"{name}::%" for name in removed_providers)
+    like_clauses = " OR ".join("model LIKE ?" for _ in prefixes)
+    async with open_db() as db:
+        cur = await db.execute(
+            f"SELECT id FROM conversations WHERE {like_clauses}", prefixes,
+        )
+        conv_ids = [row["id"] for row in await cur.fetchall()]
+        for cid in conv_ids:
+            await db.execute(
+                "UPDATE conversations SET model = '', effort = '' WHERE id = ?",
+                (cid,),
+            )
+        cur = await db.execute(
+            f"SELECT id FROM agents WHERE {like_clauses}", prefixes,
+        )
+        agent_ids = [row["id"] for row in await cur.fetchall()]
+        for aid in agent_ids:
+            await db.execute(
+                "UPDATE agents SET model = '' WHERE id = ?", (aid,),
+            )
+        cur = await db.execute(
+            f"SELECT id FROM agents WHERE {like_clauses.replace('model', 'subagent_model')}",
+            prefixes,
+        )
+        sub_ids = [row["id"] for row in await cur.fetchall()]
+        for aid in sub_ids:
+            await db.execute(
+                "UPDATE agents SET subagent_model = '' WHERE id = ?", (aid,),
+            )
+        await db.commit()
+    result = {"conversations": len(conv_ids), "agents": len(agent_ids),
+              "agent_subagents": len(sub_ids)}
+    if any(result.values()):
+        logging.getLogger(__name__).info(
+            "repointed dead provider pins after removal of %s: %s",
+            sorted(removed_providers), result,
+        )
+    return result
+
+
 async def migrate_workspaces(db: aiosqlite.Connection):
     """One-time, idempotent migration to the workspace-organized model.
 
