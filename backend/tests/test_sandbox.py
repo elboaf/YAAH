@@ -605,6 +605,39 @@ def test_mcp_hint_matches_real_failure_text():
     assert "windows-mcp-serve.ps1" in down
 
 
+def test_mcp_hint_and_prompt_gate_on_mcp_enabled(isolated, monkeypatch):
+    """Issue #972: mcp.enabled=false is a power switch - the bootstrap
+    starts no windows-mcp server and writes no mcp.json, so neither the
+    prompt section nor the sandbox_run hint may advertise the GUI layer.
+    With the flag ON (default) both keep the full playbook."""
+    import backend.agent.config as config_mod
+
+    # Flag ON (explicit, then default): playbook present, hint fires.
+    monkeypatch.setattr(config_mod, "load_config",
+                        lambda: {"mcp": {"enabled": True}})
+    on = sb.prompt_section()
+    assert "AUTO-STARTS at sandbox boot" in on
+    assert "windows-mcp-serve.ps1" in on
+    assert sb._mcp_hint("ControlSend silently did nothing") is not None
+
+    # Flag OFF: no windows-mcp claims, no hint.
+    monkeypatch.setattr(config_mod, "load_config",
+                        lambda: {"mcp": {"enabled": False}})
+    off = sb.prompt_section()
+    assert "AUTO-STARTS at sandbox boot" not in off
+    assert "windows-mcp-serve.ps1" not in off
+    assert "mcp-session-id" not in off
+    assert "windows-mcp GUI layer is DISABLED" in off
+    assert sb._mcp_hint("ControlSend silently did nothing") is None
+    assert sb._mcp_hint("curl: (7) Failed to connect: Connection refused") is None
+
+    # The non-GUI guidance survives both ways.
+    for text in (on, off):
+        assert "Windows Sandbox" in text
+        assert "vm-capture.ps1" in text
+        assert "toolkit" in text
+
+
 def test_dialog_stall_hint_fires_on_timeout_with_no_output():
     """The real stall signature: an unattended interactive installer blocks
     on a dialog until the command times out with nothing on stdout."""
