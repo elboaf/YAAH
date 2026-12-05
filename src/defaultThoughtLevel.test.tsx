@@ -42,7 +42,12 @@ const byProvider = {
       models: ['reasoner'],
       model_info: [{ id: 'reasoner', reasoning_efforts: ['low', 'high', 'max'], supports_reasoning: true }],
     },
-    groq: { models: ['llama-3.3-70b'], model_info: [] },
+    // #1027: groq's catalog entry advertises nothing, and its model is a
+    // curated-table miss — the blind ladder is the resolved answer.
+    groq: {
+      models: ['llama-3.3-70b'],
+      model_info: [{ id: 'llama-3.3-70b', reasoning_efforts: [], supports_reasoning: false }],
+    },
   },
 }
 
@@ -81,11 +86,13 @@ describe('composer rail lockstep (#685): picks move the default', () => {
 
     fireEvent.change(picker, { target: { value: 'groq::llama-3.3-70b' } })
 
-    // Lockstep write #1: the chat row.
+    // Lockstep write #1: the chat row. #1027 (CodeRabbit round): a blind
+    // rung does NOT confirm — llama-3.3-70b is known to no source, so the
+    // 'high' pick resets to Default (the issue's acceptance criterion).
     await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(42, { model: 'groq::llama-3.3-70b', effort: '' }))
     // Lockstep write #2: the global default (the old sidebar picker's job).
     await waitFor(() => expect(setActiveModel).toHaveBeenCalledWith('groq', 'llama-3.3-70b'))
-    // The default effort resets when the new model doesn't advertise it.
+    // The default effort resets by the same rule.
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith({ reasoning_effort: '' }))
   })
 
@@ -123,8 +130,8 @@ describe('composer rail lockstep (#685): picks move the default', () => {
     // Review round (#685): the optimistic write must already be visible —
     // a "New chat" clicked now inherits THIS, not the stale globals.
     expect(useAgent.getState().globalModel).toBe('groq::llama-3.3-70b')
-    // The effort guard applied optimistically too: groq advertises nothing,
-    // so the default effort resets in the same tick.
+    // #1027 (CodeRabbit round): the effort guard applied optimistically too
+    // — a blind rung does not confirm, so the default effort resets too.
     expect(useAgent.getState().globalEffort).toBe('')
   })
 
@@ -178,7 +185,8 @@ describe('composer rail lockstep (#685): picks move the default', () => {
 
     fireEvent.change(picker, { target: { value: 'groq::llama-3.3-70b' } })
 
-    // The agent's own scope is updated (with the effort reset the new model forces).
+    // The agent's own scope is updated. #1027 (CodeRabbit round): 'high'
+    // resets — a blind rung does not confirm, on every path.
     await waitFor(() => expect(updateAgentModelEffort).toHaveBeenCalledWith('a1', 'groq::llama-3.3-70b', ''))
     // Q5 exemption: no default write leaves an agent chat.
     expect(setActiveModel).not.toHaveBeenCalled()

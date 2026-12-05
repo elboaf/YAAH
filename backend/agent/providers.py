@@ -56,9 +56,84 @@ PRESETS = {
 
 
 LIST_TIMEOUT = 4.0  # seconds per provider (Q8 lean)
+PROPS_TIMEOUT = 3.0  # seconds for the /props capability probe (#1027)
+
+# #1027 (ADR 0029): llama.cpp's template probe never lists "off" — it is
+# the disable-thinking request (off/none) the server parses before the
+# template runs. Off is a level by definition, so detected lists carry it.
+OFF_LEVEL = "off"
 
 
-def _model_info(models: object) -> list[dict]:
+def _server_root(api_base: str) -> str:
+    """Strip a terminal /v1 so root-served endpoints are found.
+
+    llama.cpp registers /props at the SERVER ROOT while /v1/models is
+    valid — a provider configured with api_base .../v1 would otherwise be
+    probed at /v1/props and silently read as unknown. Same re-base the
+    vision.py rule uses. Bases without the suffix pass through untouched.
+    """
+    root = api_base.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[: -len("/v1")]
+    return root
+
+
+async def _fetch_props_caps(api_base: str, api_key: str) -> dict | None:
+    """Read llama.cpp's chat-template capability caps from GET /props.
+
+    Modern llama.cpp servers probe the chat template at startup and publish
+    ``chat_template_caps`` with ``reasoning_effort_levels`` (the effort
+    values the template renders distinctly, lowest to highest) and
+    ``reasoning_effort_rejected`` (the ones it answers with a 400).
+
+    Returns None when the server is not llama.cpp (no /props, an error, a
+    non-object body, or no caps block): unknown means unknown, never
+    "unsupported" — older builds drop an incoming reasoning_effort
+    silently. A malformed 200 (list, null, scalar) must NOT raise: the
+    model listing already succeeded and stays available.
+    """
+    url = f"{_server_root(api_base)}/props"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        async with httpx.AsyncClient(timeout=PROPS_TIMEOUT) as client:
+            r = await client.get(url, headers=headers)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        if not isinstance(data, dict):
+            return None
+        caps = data.get("chat_template_caps")
+        return caps if isinstance(caps, dict) else None
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+def _effort_levels_from_caps(caps: dict | None) -> list[str] | None:
+    """Server-detected effort levels from /props caps, or None when the
+    server advertises nothing usable.
+
+    Levels minus rejected, lowest to highest, with Off always available
+    (the server parses off/none before the template runs). An empty or
+    malformed level list — or a template that does not use reasoning_effort
+    at all — is unknown, not an empty answer.
+    """
+    if not caps or caps.get("supports_reasoning_effort") is not True:
+        return None
+    levels = caps.get("reasoning_effort_levels")
+    rejected = caps.get("reasoning_effort_rejected")
+    if not isinstance(levels, list):
+        return None
+    rejected_set = {v for v in rejected if isinstance(v, str)} if isinstance(rejected, list) else set()
+    clean = [
+        v for v in levels
+        if isinstance(v, str) and v and v not in rejected_set and v != "none"
+    ]
+    if not clean:
+        return None
+    return [OFF_LEVEL] + list(dict.fromkeys(clean))
+
+
+def _model_info(models: object, detected_effort_levels: list[str] | None = None) -> list[dict]:
     """Normalize model ids and reasoning effort metadata from /models.
 
     OpenRouter publishes exact supported efforts under ``reasoning``. Other
@@ -88,6 +163,11 @@ def _model_info(models: object) -> list[dict]:
                 "id": model["id"],
                 "reasoning_efforts": efforts,
                 "supports_reasoning": supports_reasoning,
+                # #1027 (ADR 0029): server-detected levels outrank every
+                # other source. /props describes the ONE model a local
+                # server hosts, so every catalog id gets the same caps;
+                # hosted catalogs never probe and stay None.
+                "detected_effort_levels": detected_effort_levels,
             }
         )
     return result
@@ -110,7 +190,13 @@ async def list_all_models(providers: dict) -> dict:
                 )
             if r.status_code != 200:
                 return {"models": [], "error": f"HTTP {r.status_code}"}
-            model_info = _model_info(r.json().get("data", []))
+            # #1027: probe the server's chat-template caps alongside the
+            # catalog — llama.cpp answers /props; hosted providers 404 and
+            # the probe stays silent (None).
+            caps = await _fetch_props_caps(api_base, api_key)
+            model_info = _model_info(
+                r.json().get("data", []), _effort_levels_from_caps(caps)
+            )
             models = sorted(item["id"] for item in model_info)
             return {"models": models, "model_info": sorted(model_info, key=lambda item: item["id"])}
         except (httpx.HTTPError, ValueError) as e:
@@ -131,7 +217,12 @@ async def list_models(api_base: str, api_key: str = "") -> dict:
             r = await client.get(url, headers=headers)
         if r.status_code != 200:
             return {"error": f"HTTP {r.status_code}", "models": []}
-        model_info = _model_info(r.json().get("data", []))
+        # #1027: same /props probe as list_all_models — this path serves
+        # the single-provider refresh.
+        caps = await _fetch_props_caps(api_base, api_key)
+        model_info = _model_info(
+            r.json().get("data", []), _effort_levels_from_caps(caps)
+        )
         models = sorted(item["id"] for item in model_info)
         return {"models": models, "model_info": sorted(model_info, key=lambda item: item["id"])}
     except (httpx.HTTPError, ValueError) as e:

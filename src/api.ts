@@ -652,6 +652,10 @@ export const deleteInterceptorLinks = () =>
   id: string
   reasoning_efforts: string[]
   supports_reasoning: boolean
+  /** #1027 (ADR 0029): effort levels the server itself confirmed via
+   *  llama.cpp GET /props chat-template caps. Null/absent = the server
+   *  advertises nothing (unknown, never "unsupported"). */
+  detected_effort_levels?: string[] | null
 }
 
 export interface ProviderModels {
