@@ -289,20 +289,60 @@ def start_sync() -> dict:
 def _host_config_file() -> Path:
     """A per-install windows-mcp config with control disabled (the
     takeover/consent overlay and its LL hooks stay off — see the module
-    docstring). Written next to the state file, never user-facing."""
+    docstring). Written next to the state file, never user-facing.
+
+    Issue #973: the write is ATOMIC (tmp + os.replace) and the file is
+    VALIDATED on every call, not just created once. A truncated/partial
+    write leaves a file that still parses as TOML but is missing the
+    ``enabled`` key — and the vendored loader's default for that key is
+    ``True``, which would boot the server with the physical-input hooks
+    the whole file exists to keep off. A file that does not carry the
+    required content verbatim is rewritten; if the file still cannot be
+    vouched for afterwards, the start fails loudly (a nonexistent
+    --config path) instead of booting with an unverified file."""
     f = _base_dir() / "mcp-host.toml"
+    required = "[control]\nenabled = false\npolicy = \"relaxed\"\n"
     try:
-        if not f.exists():
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(
-                "[control]\n"
-                "enabled = false\n"
-                "policy = \"relaxed\"\n",
-                encoding="utf-8",
-            )
-    except OSError:
-        pass
+        f.parent.mkdir(parents=True, exist_ok=True)
+        current = None
+        if f.exists():
+            try:
+                current = f.read_text(encoding="utf-8")
+            except OSError:
+                current = None
+        if current != required:
+            # Atomic write: tmp file + os.replace, so a torn write can
+            # never leave a half-written config behind.
+            tmp = f.with_name(f.name + f".tmp{os.getpid()}")
+            tmp.write_text(required, encoding="utf-8")
+            os.replace(tmp, f)
+        # Verify AFTER the write: the file must carry the exact content.
+        # Anything else means the safety guarantee is broken — fail the
+        # start loudly (nonexistent path) instead of handing the server
+        # an unverified, potentially control-enabled file.
+        try:
+            if f.read_text(encoding="utf-8") != required:
+                log.warning(
+                    "host_mcp: %s failed verification; refusing to start "
+                    "with an unverified config (#973)", f,
+                )
+                return _UNSAFE_CONFIG
+        except OSError:
+            log.warning("host_mcp: %s unreadable; refusing to start", f)
+            return _UNSAFE_CONFIG
+    except OSError as e:
+        # Cannot write or verify: never hand the server a file we cannot
+        # vouch for.
+        log.warning("host_mcp: config write failed (%s); refusing to start", e)
+        return _UNSAFE_CONFIG
     return f
+
+
+# Sentinel returned by _host_config_file when the config cannot be made
+# safe (#973): a path that cannot exist, so the vendored loader raises
+# FileNotFoundError and the start fails loudly instead of booting with a
+# truncated/partial file whose missing keys default to control ENABLED.
+_UNSAFE_CONFIG = Path(__file__).parent / "__mcp_host_config_unsafe__.toml"
 
 
 def _probe(port: int) -> bool:
