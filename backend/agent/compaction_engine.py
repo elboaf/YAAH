@@ -164,7 +164,35 @@ def _round_text(round_rows: list[dict]) -> str:
                         name = fn.get("name", "") if isinstance(fn, dict) else ""
                         args = fn.get("arguments", "") if isinstance(fn, dict) else ""
                         parts.append(f"[tool call: {name}({args})]")
-        elif role in ("user", "tool") and not isinstance(content, list):
+        elif role in ("user", "tool") and isinstance(content, list):
+            # #1038: a parts-list row (the shape _replay_rows produces for
+            # an image-bearing user row, and tool-image rows likewise) must
+            # contribute its TEXT parts and a marker for the images - the
+            # old `not isinstance(content, list)` guard skipped the whole
+            # row, so an image round folded away with no trace: the user's
+            # question about the image and the image itself vanished from
+            # the model's context. Same defect class #966 fixed for
+            # tool-call and attachment-only rows.
+            text_parts = []
+            n_images = 0
+            for part in content:
+                if not isinstance(part, dict):
+                    if part:
+                        text_parts.append(str(part))
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    text_parts.append(str(part.get("text") or ""))
+                elif ptype == "image_url":
+                    n_images += 1
+            body = "\n".join(t for t in text_parts if t.strip())
+            if n_images:
+                marker = (f"[{n_images} image{'s' if n_images > 1 else ''} "
+                          "in history]")
+                body = f"{body}\n{marker}" if body else marker
+            if body:
+                parts.append(body.strip())
+        elif role in ("user", "tool"):
             # #142: re-inline structured attachments byte-identically to what
             # replay would have sent (done at read time, never at persist time).
             # #966: an attachment-only row (empty content) must still
