@@ -77,6 +77,18 @@ _Avoid_: transcript
 A bounded, cumulative summary of transcript messages used in place of an older prefix in future model context. It does not replace or edit transcript messages.
 _Avoid_: compacted history, replacement transcript
 
+**Fold**:
+Compressing the oldest rounds of a conversation's history into one stored prompt summary, so the model sees the summary plus the most recent rounds instead of the full transcript. A fold updates only the conversation row; message rows are never edited.
+_Avoid_: compaction (the removed pre-ADR-0020 feature had a different trigger model); deleting or trimming transcript rows
+
+**Round**:
+An assistant message plus the rows that follow it (its tool results and follow-up turns) until the next assistant message. The fold's atomic unit: a cut always lands on a round boundary, so a folded prompt never straddles a tool pair.
+_Avoid_: turn (a user message plus its rounds is a turn); message
+
+**Watermark**:
+The id of the newest folded row. Replay injects the prompt summary and skips rows at or before the watermark; transcript review, export, and search still read every original row.
+_Avoid_: cut point, boundary
+
 ### Retrieval
 
 **Conversation search**:

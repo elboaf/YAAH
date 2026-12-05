@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import dataclass, replace
 from typing import AsyncIterator
 
 from backend.agent import compaction as _policy
 from backend.agent import context_window as _cw
-from backend.agent.model_client import ModelError
+from backend.agent.model_client import ModelCancelled, ModelError
 from backend.db.database import (
     get_conversation,
     get_messages,
@@ -140,6 +141,11 @@ def _round_text(round_rows: list[dict]) -> str:
     assistant tool-call names/arguments serialized as text (never executed). A
     round that carried only an attachment (empty content) therefore still
     contributes its request to the summary instead of folding away as nothing.
+
+    #966: this is the ONE renderer for "what do these rows contribute". Both
+    the token estimate (select_fold_rows) and the fold text (FoldPlan.render)
+    go through it with no caller-side filters, so the estimator and the
+    content can never disagree about which rows count.
     """
     parts: list[str] = []
     for r in round_rows:
@@ -158,14 +164,18 @@ def _round_text(round_rows: list[dict]) -> str:
                         name = fn.get("name", "") if isinstance(fn, dict) else ""
                         args = fn.get("arguments", "") if isinstance(fn, dict) else ""
                         parts.append(f"[tool call: {name}({args})]")
-        elif role in ("user", "tool") and content and not isinstance(content, list):
+        elif role in ("user", "tool") and not isinstance(content, list):
             # #142: re-inline structured attachments byte-identically to what
             # replay would have sent (done at read time, never at persist time).
+            # #966: an attachment-only row (empty content) must still
+            # contribute — the old `and content` guard here was the second
+            # half of the fold's lost-content bug.
             if r.get("attachments"):
                 from backend.agent.attachments import reinline_attachments
 
-                content = reinline_attachments(str(content), r["attachments"])
-            parts.append(str(content).strip())
+                content = reinline_attachments(str(content or ""), r["attachments"])
+            if content:
+                parts.append(str(content).strip())
     return "\n\n".join(p for p in parts if p)
 
 
@@ -225,33 +235,111 @@ def _security_instructions(rows: list[dict]) -> list[str]:
     return out[:20]
 
 
+@dataclass(frozen=True)
+class FoldPlan:
+    """The fold's content as structured data — the single source of the
+    summary prompt (#966).
+
+    Built once from the folded rows; the overflow retry trims it by dropping
+    whole oldest ROUNDS and re-renders. Nothing ever parses the rendered
+    prompt string back: the old ``_trim_oldest_round`` re-parsed the rendered
+    text with ``split('\"\"\"')[1]`` and grabbed the wrong block (the security
+    header or the prior-summary block, never the transcript), and the line
+    popping in its trim loop dropped the security instructions. The plan makes
+    both unrepresentable: the header and the prior summary are not part of the
+    droppable transcript, and a round is the only trim unit.
+
+    ``render()`` is byte-identical to the pre-#966 ``build_summary_prompt``
+    output — the summarizer's contract is unchanged.
+    """
+
+    rounds: tuple[tuple[dict, ...], ...]
+    security: tuple[str, ...] = ()
+    prior_summary: str | None = None
+
+    @classmethod
+    def build(cls, fold_rows: list[dict]) -> "FoldPlan":
+        """Group the folded rows into rounds and extract the guard-rail lines.
+
+        Same round grouping the verbatim keep uses (``group_into_rounds``), so
+        a folded round and a kept round mean the same thing.
+        """
+        rounds = group_into_rounds(fold_rows)
+        return cls(
+            rounds=tuple(tuple(r) for r in rounds),
+            security=tuple(_security_instructions(fold_rows)),
+        )
+
+    def with_prior_summary(self, prior_summary: str | None) -> "FoldPlan":
+        return replace(self, prior_summary=prior_summary)
+
+    @property
+    def transcript_rounds(self) -> int:
+        return len(self.rounds)
+
+    def drop_oldest_rounds(self, n: int) -> "FoldPlan | None":
+        """A plan with the n oldest transcript rounds removed.
+
+        Returns None when every round is gone — the caller treats that as
+        'cannot shrink further' (the circuit breaker handles it). The security
+        instructions and the prior summary survive every drop: they are not
+        transcript.
+        """
+        if n <= 0:
+            return self
+        if n >= len(self.rounds):
+            return None
+        return replace(self, rounds=self.rounds[n:])
+
+    def fold_text(self) -> str:
+        """The transcript text of every round, oldest first.
+
+        #966: one renderer, no caller-side filters. Tool-call rows and
+        attachment-only rows contribute exactly what ``_round_text`` says —
+        the same function ``select_fold_rows`` estimates with, so the token
+        budget and the fold text can never disagree.
+        """
+        return "\n\n".join(
+            t for t in (_round_text(list(r)) for r in self.rounds) if t
+        )
+
+    def render(self) -> list[dict]:
+        """The tool-free summary call prompt. Byte-identical to the
+        pre-#966 ``build_summary_prompt`` output."""
+        fold_text = self.fold_text()
+        if self.prior_summary:
+            fold_text = (
+                "PREVIOUSLY COMPACTED HISTORY (already summarized; summarize "
+                "again only if it grows):\n\n\"\"\"\n" + self.prior_summary + "\n\"\"\"\n\n"
+            ) + fold_text
+        if self.security:
+            fold_text = (
+                "SECURITY-RELEVANT INSTRUCTIONS (copy verbatim into the summary):\n"
+                + "\n".join(f"- {s}" for s in self.security)
+                + "\n\n"
+                + fold_text
+            )
+        return [
+            {"role": "system", "content": _COMPACT_SYSTEM},
+            {"role": "user", "content": f"Transcript to compress:\n\n\"\"\"\n{fold_text}\n\"\"\""},
+        ]
+
+
 def build_summary_prompt(
     fold_rows: list[dict], security_instructions: list[str], prior_summary: str | None = None
 ) -> list[dict]:
-    """The tool-free summary call prompt.
+    """The tool-free summary call prompt (thin wrapper over FoldPlan.render).
 
     System: the compaction contract. User: the folded transcript (older turns)
     plus any verbatim security instructions. On a subsequent fold, the prior
     stored summary is carried forward so already-compact history is preserved
     instead of being re-read from the (now-watermarked) rows.
     """
-    fold_text = "\n\n".join(_round_text([r]) for r in fold_rows if r.get("content"))
-    if prior_summary:
-        fold_text = (
-            "PREVIOUSLY COMPACTED HISTORY (already summarized; summarize again "
-            "only if it grows):\n\n\"\"\"\n" + prior_summary + "\n\"\"\"\n\n"
-        ) + fold_text
-    if security_instructions:
-        fold_text = (
-            "SECURITY-RELEVANT INSTRUCTIONS (copy verbatim into the summary):\n"
-            + "\n".join(f"- {s}" for s in security_instructions)
-            + "\n\n"
-            + fold_text
-        )
-    return [
-        {"role": "system", "content": _COMPACT_SYSTEM},
-        {"role": "user", "content": f"Transcript to compress:\n\n\"\"\"\n{fold_text}\n\"\"\""},
-    ]
+    return (
+        FoldPlan.build(fold_rows)
+        .with_prior_summary(prior_summary)
+        .render()
+    )
 
 
 async def _summary_call(
@@ -364,11 +452,13 @@ async def run_compaction(
     # summary, so the original single-fold path is preserved.
     prior_summary = conv.get("compaction_summary")
     fold_rows = [r for r in rows if r.get("id") is not None and r["id"] <= watermark]
-    security = _security_instructions(fold_rows)
-    prompt = build_summary_prompt(fold_rows, security, prior_summary)
+    # #966: the fold's content becomes a structured plan once; the overflow
+    # retry trims it by dropping whole oldest rounds and re-renders. The
+    # security header and the prior summary are structurally undroppable.
+    plan = FoldPlan.build(fold_rows).with_prior_summary(prior_summary)
 
     summary = await _summarize_with_degradation(
-        model_client, prompt, model_override, cancel_ev
+        model_client, plan, model_override, cancel_ev
     )
     # #884: an empty or whitespace-only summary is a summarizer failure —
     # persisting it would let load_history drop the folded rows without
@@ -421,25 +511,26 @@ async def run_compaction(
 
 async def _summarize_with_degradation(
     model_client,
-    prompt: list[dict],
+    plan: FoldPlan,
     model_override: str | None,
     cancel_ev,
 ) -> str | None:
     """Summarize with progressive trimming if the request is too large.
 
-    If the provider rejects the summary prompt for exceeding its context, trim
-    the oldest fold text and retry, up to _MAX_TRIM_RETRIES times. Any non-token
-    failure returns None (the caller records it on the circuit breaker). A user
-    Stop during the summary cancels the request and propagates ModelCancelled
-    (not a summarizer failure), so the turn can end cleanly.
+    If the provider rejects the summary prompt for exceeding its context, drop
+    the oldest transcript ROUNDS from the plan and re-render, up to
+    _MAX_TRIM_RETRIES times. The security instructions and the prior summary
+    are structurally undroppable (#966: the old string-parsing trim could eat
+    them). Any non-token failure returns None (the caller records it on the
+    circuit breaker). A user Stop during the summary cancels the request and
+    propagates ModelCancelled (not a summarizer failure), so the turn can end
+    cleanly.
     """
-    # #884: the user message carries the fold text; trim by dropping the oldest
-    # rounds' text (never the security-instructions header) until it fits.
-    base = prompt
+    base = plan
     for _ in range(_MAX_TRIM_RETRIES):
         try:
             return await _summary_call(
-                model_client, base, model_override, cancel_ev
+                model_client, base.render(), model_override, cancel_ev
             )
         except ModelCancelled:
             # User hit Stop during the summary: propagate, do not record a
@@ -454,11 +545,34 @@ async def _summarize_with_degradation(
             # Trim the excess (how far the current request exceeds it) so the
             # next attempt actually shrinks past the limit. If the request size
             # can't be estimated, fall back to a bounded reduction.
-            excess = _excess_tokens(base, ceiling)
-            base = _trim_oldest_round(base, excess)
+            excess = _excess_tokens(base.render(), ceiling)
+            base = _plan_trimmed_by(base, excess)
             if base is None:
                 return None  # could not shrink further
     return None
+
+
+def _plan_trimmed_by(plan: FoldPlan, gap: int) -> FoldPlan | None:
+    """Drop whole oldest rounds until the rendered prompt is at least `gap`
+    tokens smaller (#966: round-granularity trim, replaces the line-popping
+    ``_trim_oldest_round`` whose accounting credited the wrong line and whose
+    string parsing could drop the security header).
+
+    Overshoot is safe: a round larger than the gap is dropped whole, and the
+    next retry re-measures. None when every round is gone (the breaker
+    handles it, as before).
+    """
+    dropped = 0
+    while dropped < gap:
+        if plan.transcript_rounds == 0:
+            return None
+        before = _estimate_tokens(plan.fold_text())
+        plan = plan.drop_oldest_rounds(1)
+        if plan is None:
+            return None
+        after = _estimate_tokens(plan.fold_text())
+        dropped += max(1, before - after)
+    return plan
 
 
 def _excess_tokens(prompt: list[dict], ceiling: int) -> int:
@@ -490,25 +604,3 @@ def _parse_token_gap(message: str) -> int | None:
         return int(m.group(1).replace(",", ""))
     except (TypeError, ValueError):
         return None
-
-
-def _trim_oldest_round(prompt: list[dict], gap: int) -> list[dict] | None:
-    """Drop the oldest fold text until the request is at least `gap` smaller."""
-    user_msg = prompt[-1]
-    text = user_msg["content"]
-    body = text.split('"""')[1] if '"""' in text else text
-    lines = body.splitlines()
-    # Drop leading transcript lines (the oldest) until we've cut ~gap tokens.
-    dropped = 0
-    while lines and dropped < gap:
-        lines.pop(0)
-        dropped += _estimate_tokens(lines[0]) if lines else 0
-    if not lines:
-        return None
-    new_user = {
-        "role": "user",
-        "content": f"Transcript to compress (truncated):\n\n\"\"\"\n"
-        + "\n".join(lines)
-        + "\n\"\"\"",
-    }
-    return [prompt[0], new_user]
