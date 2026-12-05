@@ -1487,7 +1487,7 @@ export function GoalOverlay({
       className={`goals-card ${
         variant === 'inline'
           ? 'mb-2'
-          : 'fixed right-5 top-5 z-[60] w-[min(340px,90vw)] flex flex-col max-h-[calc(100vh-7rem)]'
+          : 'fixed right-5 top-5 z-[60] w-[min(340px,90vw)] flex flex-col max-h-[min(calc(100vh-7rem),calc(100dvh-7rem))]'
       }`}
       role="status"
       aria-label="Goal checklist"
@@ -5639,7 +5639,7 @@ export function ToastStack() {
   const toasts = useAgent((s) => s.toasts)
   if (toasts.length === 0) return null
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-80 flex-col gap-2">
+    <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
       {toasts.map((t) => (
         <ToastCard key={t.id} toast={t} />
       ))}
@@ -9796,7 +9796,7 @@ export function ChatScopePickers() {
 
   return (
     <div className="flex flex-col gap-0.5   bg-zinc-900/60 px-4 py-1.5">
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2" data-picker-row>
         {/* c7914de2 P3 rail, #685 consolidation: the rail is the ONLY model
             picker — its picks write the chat scope AND the new-chat default
             (see applyModel/applyEffort). Hover/focus/open refreshes the
