@@ -73,7 +73,15 @@ _LOCK = threading.Lock()
 # loop's ensure_started must return immediately while a start runs on a
 # background thread (start_sync holds _LOCK for the whole start).
 _KICK_LOCK = threading.Lock()
+# #1019: the flag distinguishes WHAT lifecycle operation is in flight,
+# not just WHETHER one is. The old bool had two producers in spirit (the
+# start kick and any in-flight stop) but only the start kick honored it,
+# and a gate-on turn during a gate-off stop window saw _alive() True on
+# the dying child and answered {"running": True} without starting or
+# stopping anything. "stop" in flight means the gate-on path must not
+# trust _alive(): the child is on its way out.
 _START_KICKED = False
+_STOP_KICKED = False
 
 
 def _cfg() -> dict:
@@ -437,7 +445,7 @@ def ensure_started() -> dict:
     gate off, a still-running child is kicked to stop on a background
     thread too (#970) — also non-blocking. Never raises, never blocks a
     turn."""
-    global _START_KICKED
+    global _START_KICKED, _STOP_KICKED
     if not host_control_enabled():
         # Gate off (#970): a child left running from before the flip is
         # stopped HERE. The loop's other host call (the tail message)
@@ -457,22 +465,45 @@ def ensure_started() -> dict:
         # ownership, so the next turn kicks a retry; _LOCK serializes
         # overlapping kicks from consecutive turns, and a kick that
         # finds the child already dead just drops ownership.
+        #
+        # #1019: the stop kick claims the kick protocol too, so a
+        # concurrent gate-on turn can tell a stop is in flight (and not
+        # trust _alive() on the dying child). The flag is cleared in a
+        # finally — an interleaving that leaves it set with no stop
+        # coming would wedge the gate-on path permanently.
         if _alive():
+            with _KICK_LOCK:
+                if not _STOP_KICKED:
+                    _STOP_KICKED = True
 
-            def _stop_kick():
-                try:
-                    stop_sync()
-                except Exception as e:  # noqa: BLE001 — never dies here
-                    log.warning("host mcp stop-on-gate-off failed: %s", e)
+                    def _stop_kick():
+                        global _STOP_KICKED
+                        try:
+                            stop_sync()
+                        except Exception as e:  # noqa: BLE001 — never dies here
+                            log.warning("host mcp stop-on-gate-off failed: %s", e)
+                        finally:
+                            with _KICK_LOCK:
+                                _STOP_KICKED = False
 
-            threading.Thread(
-                target=_stop_kick, name="yaah-host-mcp-stop", daemon=True
-            ).start()
+                    threading.Thread(
+                        target=_stop_kick, name="yaah-host-mcp-stop", daemon=True
+                    ).start()
             return {"running": False,
                     "note": "host control disabled: stopping the still-"
                             "running server in the background"}
         return {"running": False}
     try:
+        # #1019: a stop in flight means the child _alive() would report
+        # is dying — do NOT answer running: True. Report the stop and
+        # let the next turn (after the child is gone) kick the start.
+        with _KICK_LOCK:
+            stop_in_flight = _STOP_KICKED
+        if stop_in_flight:
+            return {"running": False,
+                    "note": "host control is being re-enabled while the "
+                            "previous server stops; it starts on the next "
+                            "turn"}
         if _alive():
             return {"running": True}
         with _KICK_LOCK:
