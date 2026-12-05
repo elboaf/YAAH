@@ -280,14 +280,18 @@ class FoldPlan:
     def drop_oldest_rounds(self, n: int) -> "FoldPlan | None":
         """A plan with the n oldest transcript rounds removed.
 
-        Returns None when every round is gone — the caller treats that as
-        'cannot shrink further' (the circuit breaker handles it). The security
-        instructions and the prior summary survive every drop: they are not
-        transcript.
+        Returns None when n would remove MORE rounds than the plan has -
+        the caller treats that as 'cannot shrink further' (the circuit
+        breaker handles it). Dropping the LAST round is allowed: an empty
+        transcript plan (~300 tokens of security header + prior summary)
+        fits any sane ceiling, and #1039's give-up path fired while
+        fitting plans were still reachable because the final round was
+        defined as failure. The security instructions and the prior
+        summary survive every drop: they are not transcript.
         """
         if n <= 0:
             return self
-        if n >= len(self.rounds):
+        if n > len(self.rounds):
             return None
         return replace(self, rounds=self.rounds[n:])
 
@@ -559,17 +563,23 @@ def _plan_trimmed_by(plan: FoldPlan, gap: int) -> FoldPlan | None:
     string parsing could drop the security header).
 
     Overshoot is safe: a round larger than the gap is dropped whole, and the
-    next retry re-measures. None when every round is gone (the breaker
-    handles it, as before).
+    next retry re-measures. #1039: the loop's exit is "the plan is empty",
+    not "one more drop would empty it" - an empty-transcript plan (header +
+    prior summary, ~300 tokens) is a legitimate stopping point that fits any
+    sane ceiling, and the old shape gave up while it was still reachable.
+    None only when the plan was ALREADY empty (nothing left to trim; the
+    breaker handles it).
     """
+    if plan.transcript_rounds == 0:
+        return None
     dropped = 0
     while dropped < gap:
         if plan.transcript_rounds == 0:
-            return None
+            break
         before = _estimate_tokens(plan.fold_text())
         plan = plan.drop_oldest_rounds(1)
         if plan is None:
-            return None
+            break
         after = _estimate_tokens(plan.fold_text())
         dropped += max(1, before - after)
     return plan
