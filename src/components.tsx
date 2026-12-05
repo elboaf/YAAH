@@ -4594,6 +4594,20 @@ export function resolveModelThoughtLevels(
 
 export const EFFORT_HINT = 'Levels the server or the build confirms render plain; "?" rungs are not advertised by this model — sent as a directive, not a guarantee.'
 
+/** #1027: the levels a source CONFIRMS for a model — server caps or the
+ *  curated table, never the blind ladder. A blind rung is offered to
+ *  nobody in particular, so a pick resting only on the ladder is
+ *  unconfirmed and resets on a model switch (the issue's acceptance
+ *  criterion: "switching to a model that does not confirm the picked
+ *  level resets it"). Empty when the catalog is not ready. */
+export function confirmedLevelsFor(
+  byProvider: Record<string, ProviderModels>,
+  model: string,
+): string[] {
+  const resolved = resolveModelThoughtLevels(byProvider, model)
+  return resolved.tier === 'blind' ? [] : resolved.levels
+}
+
 /** #383: where this chat's spawn_agent delegations (sub-agents) run. */
 export const SUBAGENT_AUTO_LABEL = 'sub-agent: auto'
 export const SUBAGENT_SCOPE_HINT =
@@ -5018,18 +5032,19 @@ export function AgentForm({
   const globalModel = useAgent((s) => s.globalModel)
   const agentModelScope = model || globalModel
   // Readiness is per provider (#1032 review): an unrelated provider being
-  // down must not blank a healthy provider's levels. Qualified override:
-  // ready when ITS catalog is clean. Bare/empty scope routes through the
-  // active provider: ready when the probe answered and that provider's
-  // result is clean (or, with no active provider, when every answer is).
-  const agentProviderName = agentModelScope.includes('::')
-    ? agentModelScope.split('::')[0]
-    : ''
+  // down must not blank a healthy provider's levels, and a MISSING entry
+  // (probe still pending) is pending, not ready. Qualified scope: ready
+  // only when its provider's entry exists and is clean. Bare/empty scope
+  // routes through the active provider: ready only when that provider's
+  // entry exists and is clean (an unrelated failure says nothing).
+  const [agentActiveProvider, setAgentActiveProvider] = useState<string | null>(null)
   const catalogReadyFor = (scope: string): boolean => {
-    const name = scope.includes('::') ? scope.split('::')[0] : ''
-    return name
-      ? !byProvider[name]?.error
-      : Object.keys(byProvider).length > 0 && !Object.values(byProvider).some((pm) => pm.error)
+    const name = scope.includes('::')
+      ? scope.split('::')[0]
+      : agentActiveProvider ?? ''
+    if (!name) return false
+    const entry = byProvider[name]
+    return entry !== undefined && !entry.error
   }
   const agentCatalogReady = catalogReadyFor(agentModelScope)
   const agentEffortResolved = resolveModelThoughtLevels(byProvider, agentModelScope, agentCatalogReady)
@@ -5041,6 +5056,7 @@ export function AgentForm({
       .then((r) => {
         if (!alive) return
         setByProvider(r.providers)
+        setAgentActiveProvider(r.active_provider)
       })
       .catch(() => {})
     return () => {
@@ -5201,12 +5217,13 @@ export function AgentForm({
               const next = e.target.value
               setModel(next)
               // #1032 review: reconcile the effort pick with the NEW model's
-              // resolved list — a level it does not carry would vanish from
-              // the control yet still ride into save(). Reset only when the
-              // destination catalog is ready; a pending catalog holds the
-              // pick instead of resetting on a guess.
-              const resolved = resolveModelThoughtLevels(byProvider, next || globalModel, catalogReadyFor(next || globalModel))
-              if (resolved.levels.length > 0 && effort && !resolved.levels.includes(effort)) {
+              // CONFIRMED levels (server caps or curated table — a blind
+              // rung does not confirm). A level the new model does not
+              // confirm resets so it can never ride stale into save().
+              // Reset only when the destination catalog is ready; a
+              // pending catalog holds the pick instead of guessing.
+              const confirmed = confirmedLevelsFor(byProvider, next || globalModel)
+              if (catalogReadyFor(next || globalModel) && effort && !confirmed.includes(effort)) {
                 setEffort('')
               }
             }}
@@ -9482,10 +9499,12 @@ export function ChatScopePickers() {
   const catalogReadyFor = (scopedModel: string): boolean => {
     const parsed = parseModelScope(scopedModel)
     const name = parsed.provider || activeProviderFor(parsed.model) || activeProvider
-    if (name && byProvider[name]) return !byProvider[name].error
-    // Nothing to key on yet: ready only when the probe answered and every
-    // answer is clean (the original cold-catalog hold).
-    return activeProvider !== null && !Object.values(byProvider).some((pm) => pm.error)
+    // #1032 review: a MISSING entry is pending, not ready — an unrelated
+    // provider's failure says nothing about this provider's levels. Ready
+    // only when the keyed provider's entry exists and is clean.
+    if (!name) return false
+    const entry = byProvider[name]
+    return entry !== undefined && !entry.error
   }
   const catalogReady = catalogReadyFor(model)
   const effortResolved = resolveModelThoughtLevels(byProvider, model, catalogReady)
@@ -9508,13 +9527,15 @@ export function ChatScopePickers() {
     // routing provider and drift with the default later.
     const newModel = `${provider}::${m}`
     // #1027 (ADR 0029): the reset rule extends to the grey tier — a pick
-    // survives the switch only when the NEW model's resolved list carries
-    // it (server caps, the curated table, or a blind rung). Readiness is
-    // the DESTINATION provider's (#1032 review): while ITS catalog is not
-    // ready the resolution is empty and NOTHING would be confirmed — hold
-    // the pick instead of resetting on a guess.
+    // survives the switch only when the NEW model CONFIRMS it: server
+    // caps or the curated table. A blind-rung pick is not confirmed (the
+    // ladder offers it to nobody in particular), so it resets — the
+    // acceptance criterion reads "a model that does not confirm the picked
+    // level resets it". Readiness is the DESTINATION provider's: while
+    // ITS catalog is not ready nothing is confirmed either way — hold the
+    // pick instead of resetting on a guess.
     const nextEffort =
-      !catalogReadyFor(newModel) || resolveModelThoughtLevels(byProvider, newModel).levels.includes(effort)
+      !catalogReadyFor(newModel) || confirmedLevelsFor(byProvider, newModel).includes(effort)
         ? effort
         : ''
     // #685 lockstep: a pick in a draft or normal chat also MOVES THE DEFAULT
@@ -9679,12 +9700,13 @@ export function ChatScopePickers() {
   const moveDefault = (provider: string, m: string) => {
     const prevEffort = useAgent.getState().globalEffort
     // #1027: same confirmation rule as applyModel — the default effort
-    // survives only when the new model's resolved list carries it, and is
-    // held (not reset) while the DESTINATION provider's catalog is not
-    // ready (#1032 review: per-provider readiness).
+    // survives only when the new model CONFIRMS it (server caps or the
+    // curated table; a blind rung does not confirm), and is held (not
+    // reset) while the DESTINATION provider's catalog is not ready
+    // (#1032 review: per-provider readiness).
     const keepDefaultEffort =
       !catalogReadyFor(`${provider}::${m}`) ||
-      resolveModelThoughtLevels(byProvider, `${provider}::${m}`).levels.includes(prevEffort)
+      confirmedLevelsFor(byProvider, `${provider}::${m}`).includes(prevEffort)
     const nextDefaultEffort = keepDefaultEffort ? prevEffort : ''
     useAgent.setState({ globalModel: `${provider}::${m}`, globalEffort: nextDefaultEffort })
     const effortSave = keepDefaultEffort

@@ -124,13 +124,11 @@ describe('#1027: server caps render green and pickable', () => {
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith({ reasoning_effort: 'xhigh' }))
   })
 
-  it('switching to a model whose resolved list lacks the pick resets it to Default', async () => {
-    // 'max' is confirmed by the current model (OpenRouter advertises it)
-    // but NOT by the new one: claude-x's curated ladder is
-    // off/low/medium/high/xhigh/max — wait, that carries max. Use a level
-    // no resolved list carries: 'minimal' is in the OpenAI ladder but not
-    // in Claude's. So: current model openai::gpt-4o with pick 'minimal',
-    // switch to groq::claude-x -> reset to Default.
+  it('switching to a model that does not confirm the pick resets it to Default', async () => {
+    // 'minimal' is confirmed by the current model (the OpenAI curated
+    // ladder carries it) but NOT by the new one: Claude's curated ladder
+    // is off/low/medium/high/xhigh/max. Switch openai::gpt-4o ->
+    // groq::claude-x -> reset to Default.
     useAgent.setState({ conversationId: 7, globalEffort: 'minimal' })
     listAvailableModels.mockResolvedValue({
       providers: {
@@ -148,7 +146,8 @@ describe('#1027: server caps render green and pickable', () => {
 
     fireEvent.change(picker, { target: { value: 'groq::claude-x' } })
 
-    // Claude's ladder has no 'minimal' — the unconfirmed pick resets.
+    // Claude's curated ladder has no 'minimal' — the unconfirmed pick
+    // resets (CodeRabbit round 2: blind rungs never confirm).
     await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(7, { model: 'groq::claude-x', effort: '' }))
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith({ reasoning_effort: '' }))
   })
@@ -275,10 +274,53 @@ describe('#1027: per-provider catalog readiness (#1032 review)', () => {
     const picker = await findModelPicker()
     await waitFor(() => expect(picker).toHaveValue('openrouter::reasoner'))
 
-    // 'low' IS in Claude's curated ladder — it survives the switch even
-    // though a third, unrelated provider is down.
+    // 'low' IS confirmed by Claude's curated ladder — it survives the
+    // switch even though a third, unrelated provider is down.
     fireEvent.change(picker, { target: { value: 'groq::claude-x' } })
     await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(7, { model: 'groq::claude-x', effort: 'low' }))
+
+  })
+
+  it('a pick no source confirms resets — the blind rung is not a confirmation', async () => {
+    // 'minimal': in the blind ladder, absent from Claude's curated ladder.
+    // A blind rung is offered to nobody in particular, so it does not
+    // confirm (#1032 review round 2 — the issue's acceptance criterion).
+    listAvailableModels.mockResolvedValue({
+      providers: {
+        openrouter: {
+          models: ['reasoner'],
+          model_info: [{ id: 'reasoner', reasoning_efforts: ['low', 'high'], supports_reasoning: true }],
+        },
+        groq: {
+          models: ['claude-x'],
+          model_info: [{ id: 'claude-x', reasoning_efforts: [], supports_reasoning: false }],
+        },
+        dead: { models: [], error: 'HTTP 503' },
+      },
+    })
+    useAgent.setState({ conversationId: 8, globalEffort: 'minimal' })
+    getConversation.mockResolvedValue({ id: 8, model: 'openrouter::reasoner', effort: 'minimal', subagent_model: '' })
+    render(<ChatScopePickers />)
+    const picker = await findModelPicker()
+    await waitFor(() => expect(picker).toHaveValue('openrouter::reasoner'))
+    fireEvent.change(picker, { target: { value: 'groq::claude-x' } })
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(8, { model: 'groq::claude-x', effort: '' }))
+  })
+
+  it('a pending catalog holds the pick instead of resetting on a guess', async () => {
+    // The probe has not answered: no provider entries at all. A stored
+    // 'high' must NOT reset just because the curated ladder for the
+    // (unresolved) model lacks it.
+    listAvailableModels.mockReturnValue(new Promise(() => {})) // never settles
+    useAgent.setState({ conversationId: 9, globalEffort: 'high' })
+    getConversation.mockResolvedValue({ id: 9, model: 'openrouter::reasoner', effort: 'high', subagent_model: '' })
+    render(<ChatScopePickers />)
+    const picker = await findModelPicker()
+    await waitFor(() => expect(picker).toHaveValue('openrouter::reasoner'))
+    fireEvent.change(picker, { target: { value: 'openrouter::reasoner' } })
+    // No reset write: the pick is held while the catalog is pending.
+    expect(updateConversation).not.toHaveBeenCalled()
+    expect(useAgent.getState().globalEffort).toBe('high')
   })
 })
 

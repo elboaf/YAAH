@@ -36,22 +36,32 @@ export interface ResolvedThoughtLevels {
 
 /** The blind ladder: Default, Off, minimal, low, medium, high, xhigh
  *  (ADR 0029). "Default" itself is rendered separately — this list is
- *  the pickable rungs below it. */
+ *  the pickable rungs below it.
+ *
+ *  A blind rung is NOT a confirmation: on a model switch a pick that
+ *  only the blind ladder carries resets to Default (issue #1027's
+ *  acceptance criterion — "switching to a model that does not confirm
+ *  the picked level resets it"). Confirmed membership is therefore
+ *  checked against the SERVER-CAPS/CURATED-TABLE list, never this. */
 export const BLIND_LADDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const
 
 /** #1027 (ADR 0029): curated per-model-family ladders, shipped in the
  *  build. Keys are matched against the model id (case-insensitive).
- *  Every ladder starts with "off" — disabling thinking is a level by
- *  definition. Extend, don't reorder: the composer renders in this
- *  order (lowest to highest, matching llama.cpp's own convention). */
+ *  Most ladders start with "off" — disabling thinking is a level by
+ *  definition for local/reasoning templates. A hosted API whose contract
+ *  does not list "off" (o3-mini) omits it. Extend, don't reorder: the
+ *  composer renders in this order (lowest to highest, matching
+ *  llama.cpp's own convention). */
 export const CURATED_TABLE: Record<string, string[]> = {
   qwen: ['off', 'low', 'medium', 'xhigh'],
   'gpt-oss': ['off', 'minimal', 'low', 'medium', 'high'],
   claude: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
   openai: ['off', 'minimal', 'low', 'medium', 'high'],
   // o3-mini documents only low/medium/high (openai.com/index/openai-o3-mini)
-  // — no "minimal". A more specific family MUST win over the generic one.
-  'o3-mini': ['off', 'low', 'medium', 'high'],
+  // — no "minimal", and OpenAI's API reference does not list "off"/"none"
+  // for it either (an OpenAI-compatible endpoint enforcing that contract
+  // may reject it). A more specific family MUST win over the generic one.
+  'o3-mini': ['low', 'medium', 'high'],
   gemini: ['off', 'low', 'medium', 'high'],
   'deepseek-r1': ['off', 'low', 'medium', 'high'],
 }

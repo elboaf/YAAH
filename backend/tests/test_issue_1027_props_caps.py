@@ -15,9 +15,12 @@ from backend.agent import providers
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int, payload: object = None, text: str = ""):
+    def __init__(self, status_code: int, payload: object = ..., text: str = ""):
         self.status_code = status_code
-        self._payload = payload if payload is not None else {}
+        # Ellipsis default = "not provided" -> {}; an explicit None is a
+        # REAL JSON null body and must survive the fixture (CodeRabbit
+        # #1032: the malformed-body loop never tested null otherwise).
+        self._payload = {} if payload is ... else payload
         self.text = text
 
     def json(self):

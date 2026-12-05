@@ -58,10 +58,14 @@ describe('resolveThoughtLevels (#1027)', () => {
     expect(resolveThoughtLevels([src('deepseek-r1-distill-llama-8b')]).tier).toBe('known')
   })
 
-  it('curated levels carry Off but never Default', () => {
-    for (const [, levels] of Object.entries(CURATED_TABLE)) {
-      expect(levels, JSON.stringify(levels)).toContain('off')
-      expect(levels).not.toContain('')
+  it('curated levels carry Off (except hosted APIs that reject it) but never Default', () => {
+    for (const [family, levels] of Object.entries(CURATED_TABLE)) {
+      expect(levels, JSON.stringify(levels)).not.toContain('')
+      // o3-mini is the documented exception: OpenAI's contract lists no
+      // "off"/"none" for it.
+      if (family !== 'o3-mini') {
+        expect(levels, family).toContain('off')
+      }
     }
   })
 
@@ -128,12 +132,14 @@ describe('the curated table matches the ADR 0029 ladders', () => {
   it('OpenAI: off/minimal/low/medium/high', () => {
     expect(CURATED_TABLE['openai']).toEqual(['off', 'minimal', 'low', 'medium', 'high'])
   })
-  it('o3-mini: low/medium/high only — no minimal (#1032 review)', () => {
-    expect(CURATED_TABLE['o3-mini']).toEqual(['off', 'low', 'medium', 'high'])
+  it('o3-mini: low/medium/high only — no minimal, no off (#1032 review)', () => {
+    // OpenAI's API reference lists neither "minimal" nor "off"/"none" for
+    // o3-mini; an endpoint enforcing that contract rejects both.
+    expect(CURATED_TABLE['o3-mini']).toEqual(['low', 'medium', 'high'])
     // The specific family must win over the generic OpenAI ladder.
     const r = resolveThoughtLevels([src('o3-mini')])
     expect(r.tier).toBe('known')
-    expect(r.levels).toEqual(['off', 'low', 'medium', 'high'])
+    expect(r.levels).toEqual(['low', 'medium', 'high'])
     // ...while the generic ladder still applies to other OpenAI models.
     expect(resolveThoughtLevels([src('gpt-4o')]).levels).toEqual(CURATED_TABLE['openai'])
   })

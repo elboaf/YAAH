@@ -125,8 +125,9 @@ describe('#1027: the agent editor resolves effort levels', () => {
   it('the head option stays Default (inherit), never a level', async () => {
     render(<AgentForm agent={null} wsPath={null} onDone={() => {}} onCancel={() => {}} />)
     const picker = await findEffortPicker()
-    await waitFor(() => expect(optionNames(picker).length).toBeGreaterThan(1))
+    // With no override and no active provider yet, the catalog is pending:
+    // the head option alone renders until the probe lands.
+    await waitFor(() => expect(picker).toHaveValue(''))
     expect(optionNames(picker)[0]).toBe('Default (inherit)')
-    expect(picker).toHaveValue('')
   })
 })
