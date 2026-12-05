@@ -692,6 +692,86 @@ async def test_flush_records_post_task_even_when_save_fails(
 
 
 @pytest.mark.asyncio
+async def test_refresh_post_task_keeps_next_gate_hot_after_aux_calls(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #971: the flush records id_task BEFORE the completion
+    verifier and the title call run (loop.py natural-stop order). Those
+    auxiliary completions advance the slot's id_task, so the record goes
+    stale and the next turn's gate goes cold - every steady-state turn
+    pays erase + restore conv bin, the exact cost the hot path exists to
+    avoid. refresh_post_task() re-records AFTER the auxiliary calls, so
+    the next gate stays hot with ZERO router calls."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # Turn 1: gate establishes the record, flush saves the conv bin.
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+
+    # The verifier + title completions of the turn advance id_task.
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 2)
+
+    # Negative control: WITHOUT the post-title refresh, the stale record
+    # fails the hot-check (the #971 bug).
+    from backend.agent import slotcache as _sc_mod
+    base_name = _sc_mod.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    stale = _sc_mod.decide(
+        {"id_task": router.slot[0]["id_task"]}, sc._SLOT_STATE[key], boot, {},
+        42, False, base_name,
+    )
+    assert stale["reason"] != "hot"
+
+    # The post-task refresh re-records the slot's current id_task.
+    await sc.refresh_post_task(model="", effort="", conversation_id=42)
+    after = sc._SLOT_STATE[key]
+    assert after["id_task"] == router.slot[0]["id_task"]
+    assert after["conversation_id"] == 42
+    assert after["prompt_key"] == base_name
+
+    # The refreshed record keeps the next gate's hot-check matching.
+    decision = _sc_mod.decide(
+        {"id_task": router.slot[0]["id_task"]}, after, boot, {}, 42, False, base_name
+    )
+    assert decision["reason"] == "hot"
+    # The refresh itself is probe-only: no router POST.
+    posts_before = len(router.posts)
+    await sc.refresh_post_task(model="", effort="", conversation_id=42)
+    assert len(router.posts) == posts_before  # probe-only, no POST
+
+
+@pytest.mark.asyncio
+async def test_refresh_post_task_noop_without_record(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #971: refresh_post_task() with no gate record for this
+    conversation (subagent turn, busy skip) is a silent no-op - it must
+    not mint a record or touch the router."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    await sc.refresh_post_task(model="", effort="", conversation_id=42)
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    assert key not in sc._SLOT_STATE
+    assert router.posts == []
+
+
+@pytest.mark.asyncio
 async def test_flush_requires_tools(
     monkeypatch, clean_env, router_cfg,
 ):
