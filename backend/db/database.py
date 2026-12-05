@@ -4,6 +4,7 @@ conversations: one row per task.
 messages: chat messages; tool calls stored as a JSON column on the row.
 """
 import json
+import logging
 import os
 import re
 import sys
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import aiosqlite
 from contextlib import asynccontextmanager
+
+log = logging.getLogger("yaah.db")
 
 
 def _default_data_dir() -> Path:
@@ -761,6 +764,65 @@ async def repair_bare_model_scopes() -> dict:
         return {"repaired": repaired, "found": found}
 
 
+async def repoint_dead_provider_pins(removed_providers: set[str]) -> dict:
+    """#1041: re-point every row pinned to a REMOVED provider at the empty
+    (Default) scope. Provider removal (Settings' supported flow) deletes the
+    provider entry but left every ``conversations.model`` / ``agents.model`` /
+    ``agents.subagent_model`` row pointing at the dead name - every turn of
+    those chats then failed with "Unknown provider '...'" forever, with no
+    in-product recovery path (the #132 boot repair only qualifies BARE ids;
+    qualified values are never rewritten, by design).
+
+    The empty scope is the deliberate Default: the rail's picker then shows
+    the global default and the user re-picks from there. Returns the counts
+    for the log line. Idempotent: a row already re-pointed matches nothing.
+    """
+    if not removed_providers:
+        return {"conversations": 0, "agents": 0, "agent_subagents": 0}
+    # The stored pins are QUALIFIED ("provider::model") - match the prefix,
+    # not the bare provider name (#1041 review: an IN ('alpha') clause
+    # matches nothing because no row stores the bare name). The LIKE
+    # pattern carries the trailing wildcard.
+    prefixes = sorted(f"{name}::%" for name in removed_providers)
+    like_clauses = " OR ".join("model LIKE ?" for _ in prefixes)
+    async with open_db() as db:
+        cur = await db.execute(
+            f"SELECT id FROM conversations WHERE {like_clauses}", prefixes,
+        )
+        conv_ids = [row["id"] for row in await cur.fetchall()]
+        for cid in conv_ids:
+            await db.execute(
+                "UPDATE conversations SET model = '', effort = '' WHERE id = ?",
+                (cid,),
+            )
+        cur = await db.execute(
+            f"SELECT id FROM agents WHERE {like_clauses}", prefixes,
+        )
+        agent_ids = [row["id"] for row in await cur.fetchall()]
+        for aid in agent_ids:
+            await db.execute(
+                "UPDATE agents SET model = '' WHERE id = ?", (aid,),
+            )
+        cur = await db.execute(
+            f"SELECT id FROM agents WHERE {like_clauses.replace('model', 'subagent_model')}",
+            prefixes,
+        )
+        sub_ids = [row["id"] for row in await cur.fetchall()]
+        for aid in sub_ids:
+            await db.execute(
+                "UPDATE agents SET subagent_model = '' WHERE id = ?", (aid,),
+            )
+        await db.commit()
+    result = {"conversations": len(conv_ids), "agents": len(agent_ids),
+              "agent_subagents": len(sub_ids)}
+    if any(result.values()):
+        logging.getLogger(__name__).info(
+            "repointed dead provider pins after removal of %s: %s",
+            sorted(removed_providers), result,
+        )
+    return result
+
+
 async def migrate_workspaces(db: aiosqlite.Connection):
     """One-time, idempotent migration to the workspace-organized model.
 
@@ -1285,6 +1347,10 @@ async def add_message(
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
+        # #1058: never persist an assistant tool call with malformed
+        # arguments — replay would poison every later resume.
+        if role == "assistant" and tool_calls:
+            tool_calls = _sanitize_tool_calls(tool_calls)
         cur = await db.execute(
             "INSERT INTO messages (conversation_id, role, content, tool_calls,"
             " tool_call_id, images, attachments, sub_agent_transcript, say,"
@@ -1309,6 +1375,38 @@ async def add_message(
         )
         await db.commit()
         return cur.lastrowid
+
+
+def _sanitize_tool_calls(raw: list) -> list:
+    """Drop tool calls whose arguments are not valid JSON (#1058).
+
+    The local loop already tolerates malformed arguments at execution time
+    (the call records an error result), but the ROW it persists carries the
+    malformed call verbatim, and every later resume replays it to the
+    provider, which rejects the whole request: a 500 "Failed to parse tool
+    call arguments as JSON" that no resume can escape. A call whose
+    arguments string does not parse is therefore stored with a well-formed
+    placeholder instead; the live loop is unaffected (it reads the in-memory
+    tool_calls, not the row), and replay stays valid: the assistant call is
+    answered by its tool-result row exactly as before.
+    """
+    out = []
+    for tc in raw:
+        args = (tc.get("function") or {}).get("arguments")
+        try:
+            json.loads(args) if isinstance(args, str) else None
+            out.append(tc)
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            fn = tc.get("function") or {}
+            log.warning(
+                "tool_call_args_unparseable_persist_placeholder: %s id=%s",
+                fn.get("name"), tc.get("id"),
+            )
+            out.append({
+                **tc,
+                "function": {**fn, "arguments": "{\"error\": \"tool arguments were truncated before persist\"}"},
+            })
+    return out
 
 
 async def _refill_remote_messages(db, host_id: str, conversation_id: str, messages: list[dict]) -> None:
@@ -1673,7 +1771,17 @@ async def commit_remote_conversation(
             )
         await db.execute(
             "UPDATE conversations SET updated_at = datetime('now'),"
-            " remote_revision_counter = remote_revision_counter + 1 WHERE id = ?",
+            " remote_revision_counter = remote_revision_counter + 1,"
+            # #1035: the snapshot replace deletes the rows a local compaction
+            # fold watermarked. The fold's contract ('the message rows
+            # themselves are never edited') no longer holds once the rows are
+            # replaced, so the fold state is reconciled HERE: clear the
+            # summary + watermark (the snapshot is the new truth) instead of
+            # letting a stale watermark drop the committed rows from replay
+            # and inject a summary of deleted rows. A later fold can re-fire
+            # on the new transcript.
+            " compaction_summary = NULL, compaction_watermark = NULL"
+            " WHERE id = ?",
             (conversation_id,),
         )
         cur = await db.execute(
@@ -2208,7 +2316,16 @@ async def trim_agent_transcript(conversation_id: int, keep_runs: int):
     """Per-agent retention (issue #41): keep only the most recent `keep_runs`
     turns. A run starts at its (persisted) user message, so the transcript is
     cut just before the Nth-from-last user row; delete_message-by-range keeps
-    tool/assistant rows attached to their run."""
+    tool/assistant rows attached to their run.
+
+    #1042: the cut is CLAMPED DOWN to the conversation's compaction
+    watermark. The fold summary covers only rows at or below the watermark;
+    a row above it that retention deletes was never summarized anywhere -
+    silent, irreversible loss of verbatim history (the model's context AND
+    the user-visible transcript). The cut is therefore capped at
+    watermark + 1 (delete only ids <= watermark, which the summary covers);
+    when the computed cut is already at or below the watermark, the trim is
+    a no-op for that fire."""
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
@@ -2222,6 +2339,23 @@ async def trim_agent_transcript(conversation_id: int, keep_runs: int):
             await db.commit()
             return
         cutoff = user_rows[len(user_rows) - keep_runs]
+        # #1042: never delete a row the fold never summarized. The summary
+        # covers ids <= watermark, so the cut may not pass watermark + 1;
+        # when the computed cut is already there or lower, there is nothing
+        # safe to remove this fire. (Clamping UP - max - would be the
+        # inverted bug: it leaves the cut above the watermark and deletes
+        # the unfed span anyway.)
+        cur = await db.execute(
+            "SELECT compaction_watermark FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        watermark = row["compaction_watermark"] if row is not None else None
+        if watermark is not None:
+            cutoff = min(cutoff, int(watermark) + 1)
+        if cutoff <= (int(watermark) if watermark is not None else 0):
+            await db.commit()
+            return
         await db.execute(
             "DELETE FROM messages WHERE conversation_id = ? AND id < ?",
             (conversation_id, cutoff),

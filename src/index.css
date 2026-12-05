@@ -865,3 +865,55 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
     display: inline-flex;
   }
 }
+
+/* ---- LAN thin client (#1009): reactive optimization pass -----------------
+   Phone-sized screens (#988 follow-up). Same contract as the drawer pass:
+   every rule lives under the max-width 1023.5px gate, so the desktop
+   layout above lg is untouched. The safe-area insets only resolve nonzero
+   with viewport-fit=cover on the viewport meta (index.html). */
+@media (max-width: 1023.5px) {
+  /* Notch / home-indicator safe areas. The root is overflow:hidden with a
+     100%-height box, so a padded root keeps the in-flow app inside the
+     safe rect; env() resolves to 0 on devices without insets, so this is
+     a no-op on desktop and non-notched phones. position:fixed elements
+     (the header, the hamburger) are not covered by ancestor padding -
+     they carry their own inset-aware offsets where they matter. */
+  #root {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+             env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+
+  /* Bottom-anchored overlays must not sit under the dynamic URL bar: the
+     toast stack's bottom offset grows with the home indicator. (The stack's
+     width cap lives on the element: max-w-[calc(100vw-2rem)].) */
+  .pointer-events-none.fixed.bottom-4 {
+    bottom: calc(1rem + env(safe-area-inset-bottom));
+  }
+
+  /* Finger-sized tap targets: the composer's round glyph controls are
+     24px - below the ~44px tap-target floor the issue proposed. Grow the
+     hit area to the floor without moving the glyph: the box grows, the
+     flex centering keeps the icon put. (Width-gated, not pointer-gated:
+     a narrow desktop window inherits the larger glyphs - acceptable.) */
+  .imp-send,
+  .imp-stop-square {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* The scope-picker row (access mode · model · effort · subagent) is a
+     single non-wrapping flex line; at ~360px it overflows. Let it wrap -
+     desktop never hits this because the row has room. */
+  [data-picker-row] {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  /* Small-type bump: the 10-11px instrument labels are marginal on a
+     phone. One step up for the densest classes only; the 12px+ sizes are
+     untouched, and the desktop density never sees this block. */
+  .text-\[10px\],
+  .text-\[11px\] {
+    font-size: 12px;
+  }
+}

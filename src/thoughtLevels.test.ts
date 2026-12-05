@@ -126,8 +126,13 @@ describe('the curated table matches the ADR 0029 ladders', () => {
   it('gpt-oss: off/minimal/low/medium/high', () => {
     expect(CURATED_TABLE['gpt-oss']).toEqual(['off', 'minimal', 'low', 'medium', 'high'])
   })
-  it('Claude: off/low/medium/high/xhigh/max (the ladder runs to max)', () => {
-    expect(CURATED_TABLE['claude']).toEqual(['off', 'low', 'medium', 'high', 'xhigh', 'max'])
+  it('Claude: off/low/medium/high only - the wire channel stops here (#1046)', () => {
+    // Anthropic's own ladder runs to max, but on a DIFFERENT parameter
+    // (output_config.effort). YAAH sends the OpenAI-compatible
+    // reasoning_effort, whose documented claude values are
+    // minimal/low/medium/high - offering max/xhigh as Known rungs 400s
+    // every turn on OpenAI-compatible claude routing.
+    expect(CURATED_TABLE['claude']).toEqual(['off', 'low', 'medium', 'high'])
   })
   it('OpenAI: off/minimal/low/medium/high', () => {
     expect(CURATED_TABLE['openai']).toEqual(['off', 'minimal', 'low', 'medium', 'high'])

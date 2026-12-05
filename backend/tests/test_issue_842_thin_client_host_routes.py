@@ -343,7 +343,13 @@ async def test_running_and_cancel_refuse_a_wrong_passphrase(_host, monkeypatch):
 async def test_old_devices_local_turn_route_still_starts_no_host_run(_host, monkeypatch):
     """Guards the diagnosis: the route the app used before cannot run a turn
     here. No session is registered as 'local', so it must fail, and it must
-    NOT fall through to the local agent loop."""
+    NOT fall through to the local agent loop.
+
+    Since #1020 the refusal is the namespace's up-front 404/503 (no session
+    is ever saved under the id 'local'), not a 200 with an error inside the
+    stream — the in-stream shape was the defect #1020 fixed. What this test
+    still guards is unchanged: the legacy route runs nothing on this host.
+    """
     from backend.db.database import create_conversation
 
     cid = await create_conversation("Phone chat", "C:\\repo")
@@ -354,13 +360,9 @@ async def test_old_devices_local_turn_route_still_starts_no_host_run(_host, monk
             f"/api/remote/devices/local/turns/{cid}",
             json={"message": "hi", "workspace": "C:\\repo"}, headers=HEADERS,
         )
-        # HTTP 200 with an error INSIDE the stream: the silent failure the
-        # user reported as "sending does not start a run".
-        assert res.status_code == 200
-        body = (await res.aread()).decode("utf-8")
+        assert res.status_code == 404
+        assert res.json()["detail"] == "remote device not found"
 
-    assert '"type": "error"' in body
-    assert "not connected" in body
     assert local_calls == [], "the local agent loop must never be reached this way"
 
 

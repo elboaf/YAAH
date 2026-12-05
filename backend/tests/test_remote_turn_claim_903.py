@@ -72,6 +72,19 @@ def _workspace_stub(monkeypatch, *, pre_claim=False, release_after=None):
     turn) before the handler's claim runs."""
     import backend.main as mainmod
 
+    # #1020: the handler now refuses an unknown/offline device up front;
+    # register the device under test so this file keeps exercising the
+    # claim/409 seam it was written for (the device guard itself is covered
+    # by test_issue_1020_turn_route_device_check.py).
+    from backend.agent import remote as remote_mod
+
+    class _FakeSession:
+        host_id = "host-a"
+
+    monkeypatch.setattr(mainmod, "_remote_device_profiles",
+                        lambda: [{"host_id": "host-a"}])
+    monkeypatch.setattr(remote_mod, "get_remote", lambda host_id=None: _FakeSession())
+
     async def fake_list(owner_id):
         if pre_claim:
             assert await real_runs.claim(owner_id, "731")
@@ -153,6 +166,17 @@ def test_missing_workspace_400s_without_claiming(
     """The workspace 400 is decided before the claim (pure read), so a bad
     request never touches the run slot."""
     import backend.main as mainmod
+
+    # Device guard fixtures (same as _workspace_stub) so the test reaches
+    # the workspace check, which is what it is about.
+    from backend.agent import remote as remote_mod
+
+    class _FakeSession:
+        host_id = "host-a"
+
+    monkeypatch.setattr(mainmod, "_remote_device_profiles",
+                        lambda: [{"host_id": "host-a"}])
+    monkeypatch.setattr(remote_mod, "get_remote", lambda host_id=None: _FakeSession())
 
     async def empty_list(owner_id):
         return []
