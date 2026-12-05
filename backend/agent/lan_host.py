@@ -307,19 +307,68 @@ def _request_origin(request) -> str:
     return f"{scheme}://{host.lower()}"
 
 
+def _listener_port(request) -> int | None:
+    """The port the request ACTUALLY arrived on, from the server-side
+    truth (uvicorn's scope), never the client-controlled Host header.
+    None when the scope carries no server address (a test transport)."""
+    server = request.scope.get("server")
+    if isinstance(server, (list, tuple)) and len(server) >= 2:
+        try:
+            return int(server[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def origin_allowed(request) -> bool:
-    """Exact-origin check (#788 lesson, per-request form). An Origin
-    header is admitted only when it equals the origin the request
-    arrived at -- same scheme, same host, same port. No Origin means a
-    non-browser caller (curl, httpx, the test client): allowed, matching
-    the long-standing no-Origin-is-not-a-browser rule the install route
-    already uses. The session token is the real gate; this is defense in
-    depth against a cross-origin PAGE that somehow learned a token."""
+    """Exact-origin check (#788 lesson, per-request form) PLUS the
+    spec-D3 listener-port condition (#1013).
+
+    An Origin header is admitted only when it equals the origin the
+    request arrived at -- same scheme, same host, same port -- AND the
+    arrival port is the port the LAN listener is CONFIGURED to serve
+    (lan_config()["port"], server-side truth). The port check uses the
+    server-side scope address and the configured block, never the
+    client-controlled Host header: a request arriving at a port that is
+    not the LAN listener's (a second process, a tunnel, a stale
+    bookmark after a port change) is refused even when Origin matches
+    Host. No Origin means a non-browser caller (curl, httpx, the test
+    client): allowed, matching the long-standing no-Origin-is-not-a-
+    browser rule the install route already uses. The session token is
+    the real gate; this is defense in depth against a cross-origin PAGE
+    that somehow learned a token.
+
+    What this gate does NOT cover: DNS rebinding. A rebinding attacker
+    serves the page from their own machine and the browser sends
+    Origin == Host for that URL by construction, so no header-derived
+    check can see it; the token remains the real gate there."""
     origin = (request.headers.get("origin") or "").strip()
     if not origin:
         return True
     expected = _request_origin(request)
-    return origin.lower() == expected.lower()
+    if origin.lower() != expected.lower():
+        return False
+    # Spec D3 (#1013): the arrival port must be the configured LAN
+    # listener's port. The scope's server address is the server-side
+    # truth for where THIS request landed; the configured block is the
+    # truth for what the listener is supposed to serve. When both are
+    # known they must agree with the Origin's port.
+    from urllib.parse import urlsplit
+
+    try:
+        origin_port = urlsplit(origin).port
+    except ValueError:
+        return False
+    if origin_port is None:
+        origin_port = 80 if expected.startswith("http://") else 443
+    arrival_port = _listener_port(request)
+    if arrival_port is not None and arrival_port != origin_port:
+        return False
+    try:
+        configured_port = int(lan_config().get("port"))
+    except (TypeError, ValueError):
+        configured_port = DEFAULT_LAN_PORT
+    return origin_port == configured_port
 
 
 def authenticate_request(request, token: str | None = None) -> dict | None:
