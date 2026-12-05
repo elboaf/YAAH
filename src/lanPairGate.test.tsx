@@ -203,3 +203,58 @@ describe('LanConnectedBadge (desktop pages render nothing)', () => {
     expect(container).toBeEmptyDOMElement()
   })
 })
+
+describe('assertPaired (the boot probe)', () => {
+  // IS_LAN_PAGE is a module-level const read from window.location.hostname
+  // at import time; jsdom's default host is localhost, which is never a LAN
+  // page. Each test re-imports the module fresh under a LAN hostname stub so
+  // the probe runs its real branch.
+  const lanHostname = '192.168.1.20'
+
+  beforeEach(() => {
+    vi.resetModules()
+    Object.defineProperty(window, 'location', {
+      value: { ...window.location, hostname: lanHostname },
+      writable: true,
+      configurable: true,
+    })
+  })
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    vi.unstubAllGlobals()
+    vi.resetModules()
+  })
+
+  it('clears the dead token on a 401 so a revoked device can re-pair (#1012)', async () => {
+    const mod = await import('./lanPairGate')
+    mod.storeLanToken('dead-token', 'phone')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(401, { detail: 'remote access refused: wrong passphrase' })),
+    )
+    const state = await mod.assertPaired()
+    expect(state).toBe('needs-pairing')
+    // The dead token is gone: the gate can appear and re-pairing works.
+    expect(mod.getLanToken()).toBe('')
+    expect(localStorage.getItem('yaah.lan.token')).toBeNull()
+  })
+
+  it('keeps the token on a 503 (transient blip, M12)', async () => {
+    const mod = await import('./lanPairGate')
+    mod.storeLanToken('live-token', 'phone')
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(503, { detail: 'starting' })))
+    const state = await mod.assertPaired()
+    expect(state).toBe('error')
+    expect(mod.getLanToken()).toBe('live-token')
+  })
+
+  it('reports paired on a 200 and keeps the token', async () => {
+    const mod = await import('./lanPairGate')
+    mod.storeLanToken('live-token', 'phone')
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(200, { ok: true })))
+    const state = await mod.assertPaired()
+    expect(state).toBe('paired')
+    expect(mod.getLanToken()).toBe('live-token')
+  })
+})
