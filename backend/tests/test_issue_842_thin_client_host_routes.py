@@ -376,3 +376,124 @@ async def test_thin_client_still_cannot_use_the_local_agent_routes(_host, monkey
         assert res.status_code == 409
         assert res.json()["detail"]["code"] == "remote_turns_not_enabled"
     assert calls == []
+
+
+# ---- #1017: the turn-control routes validate device + conversation ---------
+
+
+@pytest.mark.asyncio
+async def test_turn_answer_and_cancel_refuse_an_unknown_device(_host, monkeypatch):
+    """#1017: an unknown host_id is refused like the sibling routes
+    (404), never a silent ok:true - and it must not reach the local
+    pending-answer registry or the run runner at all."""
+    from backend.agent import loop
+    from backend.agent import remote_runner as rr
+
+    seen = []
+
+    async def fake_cancel(host_id, conversation_id):
+        seen.append((host_id, conversation_id))
+        return False
+
+    monkeypatch.setattr(rr, "remote_runs_cancel", fake_cancel)
+    fut = asyncio.get_running_loop().create_future()
+    loop._pending_answers["42:call-1"] = fut
+    try:
+        async with await _client() as c:
+            res = await c.post(
+                "/api/remote/devices/NOT-MY-DEVICE/turns/42/answer",
+                json={"call_id": "call-1", "answer": "injected by a peer"},
+                headers=HEADERS,
+            )
+            assert res.status_code == 404, res.text
+            assert not fut.done(), "an unknown device must not settle a local future"
+            res = await c.post(
+                "/api/remote/devices/NOT-MY-DEVICE/turns/42/cancel",
+                headers=HEADERS,
+            )
+            assert res.status_code == 404, res.text
+        assert seen == [], "the runner must not be invoked for an unknown device"
+    finally:
+        loop._pending_answers.pop("42:call-1", None)
+
+
+@pytest.mark.asyncio
+async def test_turn_answer_and_cancel_refuse_a_conversation_the_device_does_not_own(
+    _host, _reset_saved_devices, monkeypatch,
+):
+    """#1017: a KNOWN device still cannot answer or cancel a conversation
+    that does not belong to it - the conversation_id must resolve against
+    the device's own cached remote-conversation store."""
+    from backend.agent import loop, remote as remote_mod
+    from backend.agent import remote_runner as rr
+    from backend.db.database import upsert_remote_conversation
+
+    host_id = "owned-host"
+    save_config({"remote_devices": [{"host_id": host_id, "url": "http://host"}]})
+    await upsert_remote_conversation(
+        host_id,
+        {"id": "conv-owned", "title": "Mine", "workspace": "remote:x:/w"},
+        [],
+    )
+    remote_mod.clear_remote()
+
+    seen = []
+
+    async def fake_cancel(hid, cid):
+        seen.append((hid, cid))
+        return False
+
+    monkeypatch.setattr(rr, "remote_runs_cancel", fake_cancel)
+    fut = asyncio.get_running_loop().create_future()
+    loop._pending_answers["conv-stolen:call-1"] = fut
+    try:
+        async with await _client() as c:
+            res = await c.post(
+                f"/api/remote/devices/{host_id}/turns/conv-stolen/answer",
+                json={"call_id": "call-1", "answer": "not mine"},
+                headers=HEADERS,
+            )
+            assert res.status_code == 404, res.text
+            assert not fut.done(), "an unowned conversation must not settle a future"
+            res = await c.post(
+                f"/api/remote/devices/{host_id}/turns/conv-stolen/cancel",
+                headers=HEADERS,
+            )
+            assert res.status_code == 404, res.text
+        assert seen == [], "the runner must not be invoked for an unowned conversation"
+    finally:
+        loop._pending_answers.pop("conv-stolen:call-1", None)
+
+
+@pytest.mark.asyncio
+async def test_turn_answer_happy_path_still_works_for_an_owned_conversation(
+    _host, _reset_saved_devices,
+):
+    """The desktop UI consumes both routes: a known device answering its
+    OWN parked conversation must keep working (409 when nothing is
+    parked, never a 404)."""
+    from backend.agent import remote as remote_mod
+    from backend.db.database import upsert_remote_conversation
+
+    host_id = "happy-host"
+    save_config({"remote_devices": [{"host_id": host_id, "url": "http://host"}]})
+    await upsert_remote_conversation(
+        host_id,
+        {"id": "conv-1", "title": "Mine", "workspace": "remote:x:/w"},
+        [],
+    )
+    remote_mod.clear_remote()
+    async with await _client() as c:
+        res = await c.post(
+            f"/api/remote/devices/{host_id}/turns/conv-1/answer",
+            json={"call_id": "call-x", "answer": "yes"},
+            headers=HEADERS,
+        )
+        # No pending question: the honest 409, not a 404.
+        assert res.status_code == 409, res.text
+        res = await c.post(
+            f"/api/remote/devices/{host_id}/turns/conv-1/cancel",
+            headers=HEADERS,
+        )
+        assert res.status_code == 200
+        assert res.json() == {"ok": True, "cancelled": False}
