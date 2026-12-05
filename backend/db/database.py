@@ -2247,7 +2247,15 @@ async def trim_agent_transcript(conversation_id: int, keep_runs: int):
     """Per-agent retention (issue #41): keep only the most recent `keep_runs`
     turns. A run starts at its (persisted) user message, so the transcript is
     cut just before the Nth-from-last user row; delete_message-by-range keeps
-    tool/assistant rows attached to their run."""
+    tool/assistant rows attached to their run.
+
+    #1042: the cut is CLAMPED at the conversation's compaction watermark.
+    The fold summary covers only rows at or below the watermark; a row above
+    it that retention deletes was never summarized anywhere - silent,
+    irreversible loss of verbatim history (the model's context AND the
+    user-visible transcript). Clamping makes retention delete only rows the
+    summary already covers; when the watermark is ahead of the computed cut
+    (the fold already passed it), the trim is a no-op for that fire."""
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
@@ -2261,6 +2269,20 @@ async def trim_agent_transcript(conversation_id: int, keep_runs: int):
             await db.commit()
             return
         cutoff = user_rows[len(user_rows) - keep_runs]
+        # #1042: never delete a row the fold never summarized.
+        cur = await db.execute(
+            "SELECT compaction_watermark FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        watermark = row["compaction_watermark"] if row is not None else None
+        if watermark is not None and cutoff <= int(watermark):
+            # The fold already covers everything the cut would delete:
+            # retention has nothing safe to remove this fire.
+            await db.commit()
+            return
+        if watermark is not None:
+            cutoff = max(cutoff, int(watermark) + 1)
         await db.execute(
             "DELETE FROM messages WHERE conversation_id = ? AND id < ?",
             (conversation_id, cutoff),
