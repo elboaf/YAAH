@@ -9,7 +9,9 @@
  *  2. the block is gated at max-width 1023.5px (the drawer pass's gate);
  *  3. the TSX-side pieces exist: the toast stack's viewport-width cap,
  *     the goal card's dvh-aware max height, and the picker row's
- *     data-picker-row hook the wrap rule keys on.
+ *     data-picker-row hook the wrap rule keys on;
+ *  4. the viewport meta opts into the safe areas (viewport-fit=cover) -
+ *     without it the insets resolve to 0 and the padding is a no-op.
  */
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-nocheck — node globals exist at runtime; the browser tsconfig has no @types/node.
@@ -28,6 +30,8 @@ function sweepBlock(): string {
   return css.slice(marker)
 }
 
+const indexHtml = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8')
+
 describe('#1009: the phone sweep is gated and complete', () => {
   it('the sweep block is gated at the drawer pass breakpoint', () => {
     const block = sweepBlock()
@@ -41,14 +45,20 @@ describe('#1009: the phone sweep is gated and complete', () => {
     expect(block).toMatch(/#root\s*\{[^}]*env\(safe-area-inset-top\)/)
   })
 
+  it('the viewport meta opts into the safe areas (viewport-fit=cover)', () => {
+    // Without this, iOS resolves every env(safe-area-inset-*) to 0 and the
+    // whole safe-area pass above is a no-op on notched phones.
+    expect(indexHtml).toContain('viewport-fit=cover')
+  })
+
   it('the toast stack keeps its bottom offset clear of the home indicator', () => {
     const block = sweepBlock()
     expect(block).toMatch(/calc\(1rem \+ env\(safe-area-inset-bottom\)\)/)
   })
 
-  it('coarse-pointer tap targets grow the round composer glyphs', () => {
+  it('tap targets grow the round composer glyphs to the 44px floor', () => {
     const block = sweepBlock()
-    expect(block).toMatch(/\.imp-send,\s*\.imp-stop-square\s*\{\s*width:\s*40px;\s*height:\s*40px;/)
+    expect(block).toMatch(/\.imp-send,\s*\.imp-stop-square\s*\{\s*width:\s*44px;\s*height:\s*44px;/)
   })
 
   it('the scope-picker row may wrap at narrow widths', () => {

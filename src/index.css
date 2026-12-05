@@ -868,17 +868,19 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
 
 /* ---- LAN thin client (#1009): reactive optimization pass -----------------
    Phone-sized screens (#988 follow-up). Same contract as the drawer pass:
-   every rule lives under max-width 1023.5px (or a coarse-pointer media
-   query that phones match), so the desktop layout above lg is untouched. */
+   every rule lives under the max-width 1023.5px gate, so the desktop
+   layout above lg is untouched. The safe-area insets only resolve nonzero
+   with viewport-fit=cover on the viewport meta (index.html). */
 @media (max-width: 1023.5px) {
   /* Notch / home-indicator safe areas. The root is overflow:hidden with a
-     100%-height box, so a padded root keeps the app inside the safe rect;
-     env() resolves to 0 on devices without insets, so this is a no-op on
-     desktop and non-notched phones. */
+     100%-height box, so a padded root keeps the in-flow app inside the
+     safe rect; env() resolves to 0 on devices without insets, so this is
+     a no-op on desktop and non-notched phones. position:fixed elements
+     (the header, the hamburger) are not covered by ancestor padding -
+     they carry their own inset-aware offsets where they matter. */
   #root {
     padding: env(safe-area-inset-top) env(safe-area-inset-right)
              env(safe-area-inset-bottom) env(safe-area-inset-left);
-    box-sizing: border-box;
   }
 
   /* Bottom-anchored overlays must not sit under the dynamic URL bar: the
@@ -888,14 +890,15 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
     bottom: calc(1rem + env(safe-area-inset-bottom));
   }
 
-  /* Coarse pointers (fingers): the composer's round glyph controls are
-     24px - below the ~44px tap-target floor. Grow the hit area without
-     moving the glyph: the border-box grows, the flex centering keeps the
-     icon put. */
+  /* Finger-sized tap targets: the composer's round glyph controls are
+     24px - below the ~44px tap-target floor the issue proposed. Grow the
+     hit area to the floor without moving the glyph: the box grows, the
+     flex centering keeps the icon put. (Width-gated, not pointer-gated:
+     a narrow desktop window inherits the larger glyphs - acceptable.) */
   .imp-send,
   .imp-stop-square {
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
   }
 
   /* The scope-picker row (access mode · model · effort · subagent) is a
