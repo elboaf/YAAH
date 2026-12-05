@@ -2247,7 +2247,16 @@ async def trim_agent_transcript(conversation_id: int, keep_runs: int):
     """Per-agent retention (issue #41): keep only the most recent `keep_runs`
     turns. A run starts at its (persisted) user message, so the transcript is
     cut just before the Nth-from-last user row; delete_message-by-range keeps
-    tool/assistant rows attached to their run."""
+    tool/assistant rows attached to their run.
+
+    #1042: the cut is CLAMPED DOWN to the conversation's compaction
+    watermark. The fold summary covers only rows at or below the watermark;
+    a row above it that retention deletes was never summarized anywhere -
+    silent, irreversible loss of verbatim history (the model's context AND
+    the user-visible transcript). The cut is therefore capped at
+    watermark + 1 (delete only ids <= watermark, which the summary covers);
+    when the computed cut is already at or below the watermark, the trim is
+    a no-op for that fire."""
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
@@ -2261,6 +2270,23 @@ async def trim_agent_transcript(conversation_id: int, keep_runs: int):
             await db.commit()
             return
         cutoff = user_rows[len(user_rows) - keep_runs]
+        # #1042: never delete a row the fold never summarized. The summary
+        # covers ids <= watermark, so the cut may not pass watermark + 1;
+        # when the computed cut is already there or lower, there is nothing
+        # safe to remove this fire. (Clamping UP - max - would be the
+        # inverted bug: it leaves the cut above the watermark and deletes
+        # the unfed span anyway.)
+        cur = await db.execute(
+            "SELECT compaction_watermark FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        watermark = row["compaction_watermark"] if row is not None else None
+        if watermark is not None:
+            cutoff = min(cutoff, int(watermark) + 1)
+        if cutoff <= (int(watermark) if watermark is not None else 0):
+            await db.commit()
+            return
         await db.execute(
             "DELETE FROM messages WHERE conversation_id = ? AND id < ?",
             (conversation_id, cutoff),
