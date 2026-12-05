@@ -176,6 +176,11 @@ _EXPLORE_TOOLS = {
     # Mirrors Claude Code's built-in Explore (Bash included; Write/Edit/
     # NotebookEdit denied). The write tools stay out, and the body below
     # constrains shell use to read-only commands.
+    # powershell IS listed (Windows explore subs should hold the native
+    # shell, like general-purpose). It is a host-conditional schema
+    # (Windows targets only), so the #174 executable-names guard must
+    # treat it as host-conditional -- otherwise the guard fails on a
+    # Linux CI host. See test_explore_allowlist_names_are_executable.
     "bash", "powershell",
 }
 

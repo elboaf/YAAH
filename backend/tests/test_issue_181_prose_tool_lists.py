@@ -100,6 +100,10 @@ def test_explore_prompt_does_not_name_stripped_tools():
     line = next(ln for ln in prompt.splitlines()
                 if ln.startswith("You have tools: "))
     assert "bash" in line
+    # powershell is host-conditional (Windows-target schema only): on a
+    # Linux CI host it is correctly absent from the sentence.
+    if "powershell" in resolved:
+        assert "powershell" in line
 
 
 def test_general_purpose_prompt_mentions_every_resolved_tool():

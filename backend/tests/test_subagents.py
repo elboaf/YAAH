@@ -71,13 +71,22 @@ def test_no_phantom_git_tools_in_prompts():
 
 def test_explore_allowlist_names_are_executable():
     """#174 guard: every _EXPLORE_TOOLS name must resolve to a real schema,
-    so the allowlist can never re-acquire phantom tools silently."""
+    so the allowlist can never re-acquire phantom tools silently.
+    powershell is host-conditional (a Windows-target schema only), so on a
+    non-Windows host it must be checked against the full schema catalogue
+    instead - the phantom-tool failure mode it guards against is a name
+    with NO schema or executor anywhere."""
+    from backend.agent import tools as tools_mod
+
     ex = subagents.get_agent_def("explore")
     executable = {
         s["function"]["name"] for s in subagents._resolve_tools(ex, workspace=None)
     }
+    all_known = {s["function"]["name"] for s in tools_mod.get_schemas()} | {
+        tools_mod.POWERSHELL_SCHEMA["function"]["name"]  # Windows-only schema
+    }
     for name in subagents._EXPLORE_TOOLS:
-        assert name in executable, name
+        assert name in executable or name in all_known, name
 
 
 def test_host_gui_tools_never_reach_subagents():
