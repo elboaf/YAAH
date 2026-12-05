@@ -23,6 +23,7 @@ from backend.agent import loop as loop_mod
 from backend.db.database import (
     create_conversation,
     get_conversation,
+    get_messages,
     set_conversation_usage,
 )
 
@@ -210,3 +211,46 @@ def test_loop_pass_sees_run_compaction_signature():
     }
     missing = required - set(sig.parameters)
     assert not missing, f"run_compaction lost parameters the loop passes: {missing}"
+@pytest.mark.asyncio
+async def test_fold_text_frames_steer_rows_like_replay():
+    """#1044: a steered row folded into the summary must carry the same
+    labeled-steer frame (#949) replay would have handed the model — the fold
+    must not summarize a mid-run re-prioritization as a bare user turn.
+
+    Drives real persisted rows (meta=STEER_META) through the real grouping,
+    plan render, and estimate paths.
+    """
+    from backend.agent import loop as loop_mod
+
+    cid = await create_conversation("diag-steer-fold")
+    steer_text = "also check the tests"
+    for role, content, meta in [
+        ("user", "do the refactor", None),
+        ("assistant", "on it", None),
+        ("user", steer_text, {"steer": True}),
+        ("assistant", "done", None),
+    ]:
+        await loop_mod.add_message(cid, role, content, meta=meta)
+    rows = await get_messages(cid)
+
+    rounds = _engine.group_into_rounds(rows)
+    assert rounds, "rows must group into rounds"
+
+    # What replay hands the model for the steered row: the labeled frame.
+    replayed = loop_mod._replay_rows(rows)
+    steer_msg = next(
+        m for m in replayed if m["role"] == "user" and steer_text in str(m["content"])
+    )
+    assert "re-prioritization" in steer_msg["content"], "replay frames the steer (#949)"
+
+    # The fold's renderer must frame it identically.
+    fold_text = _engine.FoldPlan.build(rows).fold_text()
+    assert "re-prioritization" in fold_text, (
+        "BUG: the fold drops the steer frame — the summary loses the #949 "
+        "labeled-steer context replay would have carried"
+    )
+    assert steer_text in fold_text, "the steered text itself must survive the fold"
+
+    # The estimate counts the same framed text (select_fold_rows and
+    # FoldPlan.fold_text both go through _round_text — #966's contract).
+    assert _engine._estimate_tokens(fold_text) > 0
