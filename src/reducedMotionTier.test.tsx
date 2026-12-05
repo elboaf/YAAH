@@ -46,10 +46,19 @@ function specificity(sel: string): [number, number, number] {
   return [a, b, c]
 }
 
+/** Strip CSS comments: a selector extracted across a comment boundary
+ *  (or a comment body containing selector-like text) would compute the
+ *  wrong specificity — round-3 review: the extraction included the
+ *  preceding comment, so a stripped-`:not()` selector could still pass. */
+function stripComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '')
+}
+
 describe('reduced-motion tier colors (#1027)', () => {
   const start = css.indexOf('@media (prefers-reduced-motion: reduce)')
   const end = css.indexOf('/* ---- LAN thin client')
   const block = css.slice(start, end)
+  const blockNoComments = stripComments(block)
 
   it('the reduced-motion block exists and is the composer one', () => {
     expect(start).toBeGreaterThan(-1)
@@ -80,11 +89,19 @@ describe('reduced-motion tier colors (#1027)', () => {
       .toEqual([0, 5, 1])
     const gt = (a: [number, number, number], b: [number, number, number]): boolean =>
       a[0] !== b[0] ? a[0] > b[0] : a[1] !== b[1] ? a[1] > b[1] : a[2] > b[2]
+    // The stripper really strips: comment text must not survive into the
+    // block the assertions read (the round-3 review's exact gap).
+    expect(stripComments('/* .imp-picker > select.text-green-400 { color: #4ade80; } */ .a {}')).not.toContain('imp-picker')
     // Every rule inside the reduced-motion block that sets `color` on a
     // tier-classed select must beat the reset — that is the rule that
     // WINS the cascade for a green/blind pick, which is the actual
     // computed-color question ("which rule wins", not "which rules exist").
-    const colorRules = [...block.matchAll(/([^{}]+)\{\s*color:\s*(#[0-9a-f]{3,8})[^}]*\}/g)]
+    // Comments are stripped FIRST: a comment body must never contribute a
+    // selector or a color, and a selector spanning a comment boundary must
+    // not compute its specificity from comment text (round-3 review gap).
+    // The selector group is anchored to the last `}` or `{` so a leading
+    // comment fragment can never ride into the specificity calculation.
+    const colorRules = [...blockNoComments.matchAll(/(?:^|[};])\s*([^{}]+?)\s*\{\s*color:\s*(#[0-9a-f]{3,8})[^}]*\}/gm)]
       .map((m) => ({ sel: m[1].trim(), color: m[2] }))
       .filter((r) => r.sel.includes('.text-green-400') || r.sel.includes('.text-zinc-500'))
     expect(colorRules.length).toBe(2)

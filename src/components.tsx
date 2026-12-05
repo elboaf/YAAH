@@ -9523,9 +9523,18 @@ export function ChatScopePickers() {
   // Readiness is PER PROVIDER (#1032 review): one unrelated provider
   // being down must not blank a healthy provider's levels. Qualified
   // scope keys its own provider; a bare scope rides the active one.
-  const catalogReadyFor = (scopedModel: string): boolean => {
+  // #1032 review (round 4): a BARE scope keys the ACTIVE provider — never
+  // a catalog-walk match. Bare ids route at the active provider at run
+  // time, so both the readiness check and the metadata lookup must use
+  // that same provider; an `activeProviderFor` match first would read a
+  // DIFFERENT provider's entry when two providers list the same id (and
+  // could call the catalog ready while the active provider is down).
+  const scopeProviderFor = (scopedModel: string): string | null => {
     const parsed = parseModelScope(scopedModel)
-    const name = parsed.provider || activeProviderFor(parsed.model) || activeProvider
+    return parsed.provider || activeProvider
+  }
+  const catalogReadyFor = (scopedModel: string): boolean => {
+    const name = scopeProviderFor(scopedModel)
     // #1032 review: a MISSING entry is pending, not ready — an unrelated
     // provider's failure says nothing about this provider's levels. Ready
     // only when the keyed provider's entry exists and is clean.
@@ -9538,7 +9547,7 @@ export function ChatScopePickers() {
   // provider's entry (the same provider the readiness check keys), never a
   // search across all providers — two providers listing the same id with
   // different levels must not show the wrong provider's metadata.
-  const scopeProvider = parseModelScope(model).provider || activeProviderFor(parsedModel.model) || activeProvider
+  const scopeProvider = scopeProviderFor(model)
   const effortResolved = resolveModelThoughtLevels(byProvider, model, catalogReady, scopeProvider)
   // The grey signal rides the RESOLVED list's tier, not the current pick:
   // a stored pick outside the list (unconfirmed) must not strip the tier

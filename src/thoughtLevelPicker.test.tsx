@@ -307,6 +307,68 @@ describe('#1027: per-provider catalog readiness (#1032 review)', () => {
     await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(8, { model: 'groq::claude-x', effort: '' }))
   })
 
+  it('a bare scope keys the ACTIVE provider, not the first catalog match (#1032 review round 4)', async () => {
+    // Both providers list the SAME bare id with different levels, and the
+    // active provider (groq) is NOT the first catalog key (llamacpp). A
+    // bare scope routes at the active provider at run time, so readiness
+    // and metadata must key groq — keying the first match would read
+    // llamacpp's entry and show the wrong provider's levels. (llamacpp is
+    // healthy and lists the id, so a catalog-walk match would resolve to
+    // llamacpp's ladder here — the negative control fails this test.)
+    listAvailableModels.mockResolvedValue({
+      providers: {
+        llamacpp: {
+          models: ['shared-model'],
+          model_info: [
+            { id: 'shared-model', reasoning_efforts: [], supports_reasoning: false, detected_effort_levels: ['off', 'low', 'xhigh'] },
+          ],
+        },
+        groq: {
+          models: ['shared-model'],
+          model_info: [
+            { id: 'shared-model', reasoning_efforts: ['minimal', 'high'], supports_reasoning: true },
+          ],
+        },
+      },
+      active_provider: 'groq',
+    })
+    getConfig.mockResolvedValue({ model: 'shared-model', reasoning_effort: '' })
+    getConversation.mockResolvedValue({ id: 43, model: 'shared-model', effort: '', subagent_model: '' })
+    useAgent.setState({ globalModel: 'shared-model', globalEffort: '' })
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    // groq's caps — NOT the first catalog match's ladder, not the blind
+    // ladder, and the picker is READY because the ACTIVE provider's entry
+    // is clean.
+    await waitFor(() => expect(picker).not.toBeDisabled())
+    await waitFor(() => expect(optionNames(picker)).toEqual(['Default', 'Minimal', 'High']))
+  })
+
+  it('a bare scope with the ACTIVE provider down stays pending — the first match cannot make it ready (#1032 review round 4)', async () => {
+    // Same catalog, but the ACTIVE provider (groq) is the one that is down.
+    // The first catalog match (llamacpp, healthy) must NOT key readiness:
+    // the scope routes at groq, so nothing is confirmed yet.
+    listAvailableModels.mockResolvedValue({
+      providers: {
+        llamacpp: {
+          models: ['shared-model'],
+          model_info: [
+            { id: 'shared-model', reasoning_efforts: ['minimal', 'high'], supports_reasoning: true },
+          ],
+        },
+        groq: { models: [], error: 'HTTP 503' },
+      },
+      active_provider: 'groq',
+    })
+    getConfig.mockResolvedValue({ model: 'shared-model', reasoning_effort: '' })
+    getConversation.mockResolvedValue({ id: 44, model: 'shared-model', effort: 'high', subagent_model: '' })
+    useAgent.setState({ globalModel: 'shared-model', globalEffort: 'high' })
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    // Pending: no levels keyed off llamacpp's entry while groq is down.
+    await waitFor(() => expect(optionNames(picker)).toEqual(['Default']))
+  })
+
   it('a pending catalog holds the pick instead of resetting on a guess', async () => {
     // The probe has not answered: no provider entries at all. A stored
     // 'high' must NOT reset just because the curated ladder for the
