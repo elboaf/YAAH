@@ -4269,12 +4269,29 @@ async def api_remote_device_running(host_id: str):
 @app.post("/api/remote/devices/{host_id}/turns/{conversation_id}/answer")
 async def api_remote_device_turn_answer(host_id: str, conversation_id: str, body: AnswerBody):
     """Deliver the user's answer to a pending ask_user call in a remote
-    turn (issue #308 follow-up). The pending future is keyed on the
-    remote conversation ID (the opaque string), so resolution routes
-    through the same loop machinery the local numeric path uses."""
-    from backend.agent.loop import resolve_answer
+    turn (issue #308 follow-up). The remote wait's future is registered
+    under the owner-qualified key ``remote:<host>:<conversation>:<call>``
+    (#1017), so resolution routes through resolve_answer_remote - the
+    local numeric pending-answer registry is never consulted.
 
-    verdict = await resolve_answer(conversation_id, body.call_id, body.answer)
+    Issue #1017: the device must be a known one (the sibling routes
+    404 on an unknown host_id) AND the conversation must belong to it
+    (present in the device's cached remote-conversation store) - an
+    unknown or unowned conversation_id is refused before any delivery."""
+    _remote_device_session(host_id)  # 404 on an unknown device
+    owned = {
+        str(row.get("conversation_id"))
+        for row in await list_remote_conversations(host_id)
+    }
+    if conversation_id not in owned:
+        raise HTTPException(
+            status_code=404,
+            detail="conversation does not belong to this device",
+        )
+    from backend.agent.loop import resolve_answer_remote
+
+    verdict = await resolve_answer_remote(
+        host_id, conversation_id, body.call_id, body.answer)
     if verdict is None:
         # Round-3 review (4796833143): unconfirmed delivery - same honest
         # verdict as the local answer endpoint above.
@@ -4293,7 +4310,21 @@ async def api_remote_device_turn_answer(host_id: str, conversation_id: str, body
 
 @app.post("/api/remote/devices/{host_id}/turns/{conversation_id}/cancel")
 async def api_remote_device_turn_cancel(host_id: str, conversation_id: str):
-    """Signal the remote runner to stop after its current step."""
+    """Signal the remote runner to stop after its current step.
+
+    Issue #1017: the device must be a known one and the conversation
+    must belong to it - an unknown host_id or conversation_id is
+    refused like the sibling routes, never a silent ok:true no-op."""
+    _remote_device_session(host_id)  # 404 on an unknown device
+    owned = {
+        str(row.get("conversation_id"))
+        for row in await list_remote_conversations(host_id)
+    }
+    if conversation_id not in owned:
+        raise HTTPException(
+            status_code=404,
+            detail="conversation does not belong to this device",
+        )
     from backend.agent.remote_runner import remote_runs_cancel
 
     cancelled = await remote_runs_cancel(host_id, conversation_id)
