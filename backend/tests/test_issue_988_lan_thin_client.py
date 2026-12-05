@@ -296,6 +296,28 @@ async def test_cross_origin_page_with_a_stolen_token_is_refused(_clean):
     assert evil.status_code == 401
 
 
+async def test_origin_port_must_be_the_configured_listener_port(_clean):
+    """Spec D3 (#1013): the origin gate refuses a request whose arrival
+    port is not the configured LAN listener's port, even when Origin
+    matches Host (a second process, a tunnel, or a stale bookmark after
+    a port change). The configured block is server-side truth; the Host
+    header is client-controlled and proves nothing."""
+    token = await _pair("phone")
+    # A request that claims to arrive at port 9999 while the listener is
+    # configured for 8766: Origin == Host == 9999 (the tautology the old
+    # gate admitted), but the configured port is 8766 -> refused.
+    async with AsyncClient(
+        transport=ASGITransport(
+            app=lan_host.LanDispatchApp(app), client=PHONE
+        ),
+        base_url="http://desktop-ip:9999",
+    ) as c:
+        res = await c.get("/api/conversations",
+                          headers={lan_host.TOKEN_HEADER: token,
+                                   "Origin": "http://desktop-ip:9999"})
+    assert res.status_code == 401
+
+
 async def test_a_refused_cross_origin_probe_does_not_refresh_presence(_clean):
     """Presence only moves behind the origin gate (review minor): the
     device's last_seen must not advance for a request the origin check
