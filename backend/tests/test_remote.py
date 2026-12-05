@@ -1693,6 +1693,60 @@ async def test_proxy_or_503_passes_httpx_errors():
 
 
 @pytest.mark.asyncio
+async def test_remote_commit_reconciles_the_compaction_fold_state():
+    """#1035: the snapshot commit replaces the transcript wholesale but
+    kept the stale compaction watermark - every committed row at or below
+    it vanished from replay and the dead fold summary was injected. The
+    commit now clears summary + watermark in the same transaction: the
+    snapshot is the new truth, and a later fold can re-fire on it."""
+    from backend.agent.loop import load_history
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        create_conversation,
+        get_conversation,
+        get_messages,
+        open_db,
+    )
+
+    cid = await create_conversation("stale-wm-1035")
+    for i in range(12):
+        await add_message(
+            cid, "user" if i % 2 == 0 else "assistant", f"row {i}")
+    # A local fold stamped the watermark (the rows are about to be gone).
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE conversations SET compaction_watermark = 5,"
+            " compaction_summary = '<summary>FOLDED</summary>' WHERE id = ?",
+            (cid,),
+        )
+        await db.commit()
+
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    snapshot = [
+        {"id": i, "role": "user" if i % 2 else "assistant",
+         "content": f"remote {i}"}
+        for i in range(1, 6)
+    ]
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1035", conversation={"title": "remote"},
+        messages=snapshot)
+    assert result["ok"]
+
+    conv = await get_conversation(cid)
+    assert conv["compaction_watermark"] is None, "stale watermark survived"
+    assert conv["compaction_summary"] is None, "dead fold summary survived"
+    msgs = await get_messages(cid)
+    replay = await load_history(cid)
+    assert len(replay) == len(msgs), "replay dropped committed rows"
+
+
+@pytest.mark.asyncio
 async def test_provider_removal_repoints_dead_pins():
     """#1041: removing a provider left every chat/agent pinned to it on
     the dead qualified name - every turn failed with 'Unknown provider'
