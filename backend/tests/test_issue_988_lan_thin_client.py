@@ -1208,6 +1208,21 @@ async def test_the_desktop_loopback_can_still_change_the_connect_passphrase(_cle
     assert load_config()["remote"]["passphrase"] == "rotated-secret"
 
 
+async def test_empty_passphrase_echo_never_clears_the_stored_secret(_clean):
+    """#1016: a stale Settings tab seeds the password field empty and its
+    Save always ships the field, so an empty-string remote.passphrase must
+    mean "keep" (like the literal "set" mask and the voice keys), never
+    "clear" - there is no deliberate-clear affordance for this secret."""
+    async with _desktop_client() as c:
+        res = await c.put("/api/config",
+                          json={"remote": {"passphrase": "",
+                                           "display_name": "renamed"}})
+    assert res.status_code == 200
+    assert load_config()["remote"]["passphrase"] == PASSPHRASE
+    # The unrelated key still merges (the strip is scoped to the secret).
+    assert load_config()["remote"]["display_name"] == "renamed"
+
+
 async def test_a_peer_can_still_update_unrelated_remote_keys(_clean):
     """The guard is scoped to the passphrase only: a peer's permitted
     unrelated remote updates keep working."""
