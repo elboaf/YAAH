@@ -4,6 +4,7 @@ conversations: one row per task.
 messages: chat messages; tool calls stored as a JSON column on the row.
 """
 import json
+import logging
 import os
 import re
 import sys
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import aiosqlite
 from contextlib import asynccontextmanager
+
+log = logging.getLogger("yaah.db")
 
 
 def _default_data_dir() -> Path:
@@ -1285,6 +1288,10 @@ async def add_message(
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
+        # #1058: never persist an assistant tool call with malformed
+        # arguments — replay would poison every later resume.
+        if role == "assistant" and tool_calls:
+            tool_calls = _sanitize_tool_calls(tool_calls)
         cur = await db.execute(
             "INSERT INTO messages (conversation_id, role, content, tool_calls,"
             " tool_call_id, images, attachments, sub_agent_transcript, say,"
@@ -1309,6 +1316,38 @@ async def add_message(
         )
         await db.commit()
         return cur.lastrowid
+
+
+def _sanitize_tool_calls(raw: list) -> list:
+    """Drop tool calls whose arguments are not valid JSON (#1058).
+
+    The local loop already tolerates malformed arguments at execution time
+    (the call records an error result), but the ROW it persists carries the
+    malformed call verbatim, and every later resume replays it to the
+    provider, which rejects the whole request: a 500 "Failed to parse tool
+    call arguments as JSON" that no resume can escape. A call whose
+    arguments string does not parse is therefore stored with a well-formed
+    placeholder instead; the live loop is unaffected (it reads the in-memory
+    tool_calls, not the row), and replay stays valid: the assistant call is
+    answered by its tool-result row exactly as before.
+    """
+    out = []
+    for tc in raw:
+        args = (tc.get("function") or {}).get("arguments")
+        try:
+            json.loads(args) if isinstance(args, str) else None
+            out.append(tc)
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            fn = tc.get("function") or {}
+            log.warning(
+                "tool_call_args_unparseable_persist_placeholder: %s id=%s",
+                fn.get("name"), tc.get("id"),
+            )
+            out.append({
+                **tc,
+                "function": {**fn, "arguments": "{\"error\": \"tool arguments were truncated before persist\"}"},
+            })
+    return out
 
 
 async def _refill_remote_messages(db, host_id: str, conversation_id: str, messages: list[dict]) -> None:
