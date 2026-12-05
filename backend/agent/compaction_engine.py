@@ -174,6 +174,14 @@ def _round_text(round_rows: list[dict]) -> str:
                 from backend.agent.attachments import reinline_attachments
 
                 content = reinline_attachments(str(content or ""), r["attachments"])
+            # #1044: a steered injection replays with the labeled-steer frame
+            # (#949) — mirror it here so the fold's summary carries the same
+            # "re-prioritization, not an interruption" context replay would
+            # have handed the model. Same check _replay_rows uses.
+            if isinstance(r.get("meta"), dict) and r["meta"].get("steer"):
+                from backend.agent.loop import steer_framing
+
+                content = steer_framing(str(content or ""))
             if content:
                 parts.append(str(content).strip())
     return "\n\n".join(p for p in parts if p)
