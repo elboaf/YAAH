@@ -107,6 +107,34 @@ _lock = threading.Lock()
 _store_lock = threading.RLock()
 _loaded = False
 _last_persist = 0.0
+# #1025: the throttle key must match the data's granularity. The old
+# process-global stamp let the first heartbeat write of a window consume
+# it, silently dropping every OTHER session's last_seen for the whole
+# 60s. This dict records, per session token, the last_seen value that is
+# already durable; a persist fires when any session's in-memory stamp has
+# moved past its own durable value by the interval - and then snapshots
+# ALL rows, so no write is ever dropped.
+_persisted_seen: dict[str, float] = {}
+
+
+def _sessions_due_for_persist(now: float) -> bool:
+    """True when any session's in-memory last_seen has moved at least
+    _LAST_SEEN_PERSIST_INTERVAL past its own last persisted value (or it
+    has no recorded durable value yet - a fresh pair)."""
+    # The dict read rides _store_lock, but a test may swap the lock for
+    # an object whose __enter__ raises (the heartbeat-failure injection);
+    # the eligibility check itself must not propagate that - the writer
+    # owns the failure reporting.
+    try:
+        with _store_lock:
+            for token, row in _sessions.items():
+                seen = float(row.get("last_seen") or 0.0)
+                durable = _persisted_seen.get(token)
+                if durable is None or seen - durable >= _LAST_SEEN_PERSIST_INTERVAL:
+                    return True
+    except OSError:
+        return True
+    return False
 
 
 def _sessions_path() -> Path:
@@ -164,16 +192,21 @@ def _persist_sessions(*, force: bool = False) -> None:
     Throttled for the heartbeat path; pair/revoke call it with force=True
     for a durable write.
 
+    #1025: the heartbeat throttle is per-SESSION, not process-global. The
+    window opens when ANY session's in-memory last_seen has moved past
+    its own last durable value by the interval; the write then snapshots
+    ALL rows, so a second device's stamp inside the window is never
+    dropped - the old global stamp lost every but one session per 60s.
+
     A heartbeat failure is swallowed ON PURPOSE (#988 review): a valid
     request must not fail in middleware because the disk is briefly
-    unwritable. The stamp stays eligible - the next throttled call
-    retries. Pair and revoke let the failure raise so the caller can
-    report a real error instead of pretending the write stuck."""
+    unwritable. The stamps stay eligible - the next call retries.
+    Pair and revoke let the failure raise so the caller can report a
+    real error instead of pretending the write stuck."""
     global _last_persist
     now = time.time()
-    if not force and now - _last_persist < _LAST_SEEN_PERSIST_INTERVAL:
+    if not force and not _sessions_due_for_persist(now):
         return
-    _last_persist = now
     try:
         # Round-3 review (4796833120): an unreadable existing store
         # leaves _loaded False on purpose - do not overwrite a file we
@@ -187,6 +220,12 @@ def _persist_sessions(*, force: bool = False) -> None:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(payload, encoding="utf-8")
             os.replace(tmp, path)
+            _persisted_seen.clear()
+            _persisted_seen.update(
+                {token: float(row.get("last_seen") or 0.0)
+                 for token, row in _sessions.items()}
+            )
+        _last_persist = now
     except Exception as e:  # noqa: BLE001 - heartbeat is best-effort by design
         if force:
             raise

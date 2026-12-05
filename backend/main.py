@@ -287,6 +287,30 @@ async def remote_auth_guard(request, call_next):
         and request.url.path == "/api/lan/pair"
     )
     if lan_session is None and (marked or not is_local) and not path_open:
+        # #1024: a token-less GET on an IMAGE path of the LAN listener is
+        # the plain-<img> channel (no custom header possible, no ?token=
+        # query). Refuse it with a machine-readable code instead of the
+        # generic passphrase denial, so the client can tell "this image
+        # URL carries no session" from a wrong-passphrase 401.
+        if (
+            lan_listener
+            and lan_surface_active
+            and request.method == "GET"
+            and (
+                request.url.path.startswith("/api/images/")
+                or (
+                    request.url.path.startswith("/api/remote/devices/")
+                    and "/images/" in request.url.path
+                )
+            )
+        ):
+            return JSONResponse(
+                {"detail": {"code": "lan_image_session_missing",
+                            "message": "this image URL carries no LAN session "
+                                       "token; image requests need the M11 "
+                                       "?token= channel"}},
+                status_code=401,
+            )
         # YAAH_PASSPHRASE (set via systemd's EnvironmentFile=/etc/yaah/yaah.conf
         # on the Linux daemon) takes precedence over ~/.yaah/config.json.
         expected = (
@@ -3011,7 +3035,33 @@ async def api_set_config(body: ConfigUpdate, request: Request):
         lan_host.apply_settings_block(lan)
         updates.pop("lan_hosting", None)
         lan_hosting_touched = True
+    # #1041: a provider REMOVED in this save must not leave chats/agents
+    # pinned to its dead name - every turn of those rows then fails with
+    # "Unknown provider '...'" forever, with no in-product recovery path
+    # (the boot repair only qualifies BARE ids; qualified values are never
+    # rewritten). Re-point the affected rows to the empty (Default) scope
+    # at removal time: the rail's own picker then shows the global default
+    # and the user re-picks from there. save_config's merge is authoritative
+    # for membership, so the removed set is exactly (saved - incoming).
+    removed_providers: set[str] = set()
+    incoming = updates.get("providers")
+    if isinstance(incoming, dict):
+        try:
+            from backend.agent.config import load_config as _load_cfg
+
+            saved_providers = (_load_cfg().get("providers") or {})
+            removed_providers = set(saved_providers) - set(incoming)
+        except Exception:  # noqa: BLE001 - the migration is best-effort
+            removed_providers = set()
     save_config(updates)
+    if removed_providers:
+        try:
+            from backend.db.database import repoint_dead_provider_pins
+
+            await repoint_dead_provider_pins(removed_providers)
+        except Exception as e:  # noqa: BLE001 - never break the save
+            logging.getLogger(__name__).warning(
+                "provider-removal re-point failed: %s", e)
     # LAN hosting (#988): hot-apply the listener when the save touched the
     # block (persisted above through the M7 writer lock). apply_config
     # reads the STORED block at execution time (M10: two overlapping saves

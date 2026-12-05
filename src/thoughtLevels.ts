@@ -55,7 +55,15 @@ export const BLIND_LADDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']
 export const CURATED_TABLE: Record<string, string[]> = {
   qwen: ['off', 'low', 'medium', 'xhigh'],
   'gpt-oss': ['off', 'minimal', 'low', 'medium', 'high'],
-  claude: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+  // #1046: Claude's ladder stops at HIGH. Anthropic's own effort ladder
+  // (low..max) rides a DIFFERENT wire channel (output_config.effort);
+  // YAAH's only channel is the OpenAI-compatible top-level reasoning_effort,
+  // whose documented claude values are minimal/low/medium/high. The o3-mini
+  // row below states the rule: a curated rung must match what the wire
+  // accepts - "max"/"xhigh" here were a green, confirmed-looking pick that
+  // 400s every turn on OpenAI-compatible claude routing. A provider that
+  // advertises more (server caps / catalog efforts) still offers them.
+  claude: ['off', 'low', 'medium', 'high'],
   openai: ['off', 'minimal', 'low', 'medium', 'high'],
   // o3-mini documents only low/medium/high (openai.com/index/openai-o3-mini)
   // — no "minimal", and OpenAI's API reference does not list "off"/"none"

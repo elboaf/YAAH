@@ -426,3 +426,95 @@ async def test_run_compaction_override_wins_over_context_model(monkeypatch):
     )
     assert captured["model"] == "override"
     assert summary == "<summary>FOLDED</summary>"
+
+
+@pytest.mark.asyncio
+async def test_fold_is_floored_at_the_prior_watermark():
+    """#1037: the only guard against re-folding already-summarized rows
+    was the in-memory gate seed, which does not survive a restart - and
+    the apply's two writes are not atomic. With the seed lost and the
+    measurement unchanged, the fold must NOT re-cover rows under the
+    prior watermark (no summarizer call on already-folded rows); the row
+    is repaired by resetting the measurement instead."""
+    from backend.agent import compaction as _policy
+    from backend.agent import compaction_engine as _engine
+    from backend.agent import loop as loop_mod
+    from backend.db.database import (
+        create_conversation, get_conversation, set_conversation_usage,
+    )
+
+    class FakeMC:
+        def __init__(self):
+            self.calls = 0
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            return {"choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]}
+
+    cid = await create_conversation("floor-1037")
+    cfg = {"model_context": {"m": {"context_window": 128_000}}}
+    rows = []
+    mid = 0
+    for _ in range(12):
+        mid += 1
+        rows.append({"id": mid, "role": "user", "content": ("task " * 4000)[:20000]})
+        mid += 1
+        rows.append({"id": mid, "role": "assistant", "content": ("work " * 4000)[:20000]})
+
+    await set_conversation_usage(cid, 120_000, "m")
+    summary, wm = await _engine.run_compaction(
+        cid, FakeMC(), cfg, "m", rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=_policy.CircuitBreaker(),
+        last_compacted_tokens=None, cancel_ev=None, emit_status=None)
+    assert summary is not None and wm is not None
+
+    # The crash window: same measurement, fresh process state (no stamp).
+    await set_conversation_usage(cid, 120_000, "m")
+    loop_mod._compaction_last_fold_tokens.pop(cid, None)
+    mc = FakeMC()
+    summary2, _wm2 = await _engine.run_compaction(
+        cid, mc, cfg, "m", rows=rows,
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=_policy.CircuitBreaker(),
+        last_compacted_tokens=None, cancel_ev=None, emit_status=None)
+    assert mc.calls == 0, "already-covered rows reached the summarizer again"
+    # The prior summary is carried forward unchanged (the fold did not fire).
+    assert summary2 == summary
+
+
+def test_image_parts_row_contributes_text_and_marker():
+    """#1038: _replay_rows turns an image-bearing user row into a parts
+    list, and _round_text's old `not isinstance(content, list)` guard
+    skipped the whole row - an image round folded away with no trace.
+    The parts-list shape now contributes its text parts plus an image
+    marker, like every other row shape."""
+    from backend.agent import compaction_engine as _engine
+
+    parts = [
+        {"type": "text", "text": "PARTS_TEXT_MARKER what is in this photo"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        {"type": "text", "text": "store/rel/img-1.png"},
+    ]
+    text = _engine._round_text([{"id": 3, "role": "user", "content": parts}])
+    assert "PARTS_TEXT_MARKER" in text
+    assert "1 image" in text
+
+    plan = _engine.FoldPlan.build([
+        {"id": 1, "role": "user", "content": parts},
+        {"id": 2, "role": "assistant", "content": "Nice photo."},
+    ])
+    assert "PARTS_TEXT_MARKER" in plan.render()[-1]["content"]
+
+
+def test_image_only_parts_row_still_carries_the_marker():
+    """#1038: an image-only parts row (no text at all) must still
+    contribute its marker - the image's existence is the trace."""
+    from backend.agent import compaction_engine as _engine
+
+    parts = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+    ]
+    text = _engine._round_text([{"id": 4, "role": "user", "content": parts}])
+    assert "2 images" in text
