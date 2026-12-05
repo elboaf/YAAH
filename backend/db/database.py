@@ -1712,7 +1712,17 @@ async def commit_remote_conversation(
             )
         await db.execute(
             "UPDATE conversations SET updated_at = datetime('now'),"
-            " remote_revision_counter = remote_revision_counter + 1 WHERE id = ?",
+            " remote_revision_counter = remote_revision_counter + 1,"
+            # #1035: the snapshot replace deletes the rows a local compaction
+            # fold watermarked. The fold's contract ('the message rows
+            # themselves are never edited') no longer holds once the rows are
+            # replaced, so the fold state is reconciled HERE: clear the
+            # summary + watermark (the snapshot is the new truth) instead of
+            # letting a stale watermark drop the committed rows from replay
+            # and inject a summary of deleted rows. A later fold can re-fire
+            # on the new transcript.
+            " compaction_summary = NULL, compaction_watermark = NULL"
+            " WHERE id = ?",
             (conversation_id,),
         )
         cur = await db.execute(
