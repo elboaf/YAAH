@@ -15,13 +15,21 @@ def test_builtins_present():
     assert "general-purpose" in names
     assert "explore" in names
 def test_explore_is_read_only():
+    """Explore may HOLD the shell (read-only git inspection needs it,
+    mirroring Claude Code's Explore with Bash) but must have no write
+    tools, and its prompt must constrain shell use to read-only."""
     ex = subagents.get_agent_def("explore")
     tools = {s["function"]["name"] for s in subagents._resolve_tools(ex, workspace=None)}
-    for forbidden in ("bash", "write_file", "edit_file", "create_file",
-                      "delete_file", "move_file", "powershell"):
+    for forbidden in ("write_file", "edit_file", "create_file",
+                      "delete_file", "move_file"):
         assert forbidden not in tools, forbidden
     for required in ("read_file", "search_files", "web_search"):
         assert required in tools, required
+    assert ex.read_only is True
+    prompt = subagents._sub_agent_system_prompt(ex, "")
+    assert "read-only commands" in prompt
+    # the write-flavored git-commit guideline must not reach a read-only agent
+    assert "pass -m to commit" not in prompt
 
 
 def test_general_purpose_excludes_ask_user_and_spawn():

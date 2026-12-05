@@ -1031,8 +1031,9 @@ TOOLS_SCHEMA += [
                         "type": "string",
                         "description": (
                             "Which sub-agent to run: 'general-purpose' (all "
-                            "tools) or 'explore' (read-only research), or a "
-                            "user-defined agent name."
+                            "tools) or 'explore' (read-only research: "
+                            "search/read plus shell for read-only "
+                            "commands), or a user-defined agent name."
                         ),
                     },
                     "prompt": {

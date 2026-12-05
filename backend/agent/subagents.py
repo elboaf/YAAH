@@ -7,7 +7,7 @@ ever holds the summary, never the sub-agent's intermediate tool calls.
 
 Registry model (mirrors the skills system):
   - two built-ins: ``general-purpose`` (full tools) and ``explore``
-    (read-only research);
+    (read-only research; shell for read-only commands only);
   - user-defined agents as markdown files under ~/.yaah/agents/ with
     YAML frontmatter (name, description, tools, disallowedTools,
     maxTurns, model) and the body as the system prompt.
@@ -98,6 +98,9 @@ class AgentDef:
     # True when the definition came bundled inside a skill folder
     # (skill-shipped agents; see scan_skill_agents).
     from_skill: bool = False
+    # True for agents whose shell access is inspection-only (explore):
+    # swaps the shared git-commit guideline for a read-only-command rule.
+    read_only: bool = False
 
 
 # Skill-shipped definitions may name tools in another harness's dialect
@@ -167,6 +170,13 @@ _ALWAYS_EXCLUDED = {
 _EXPLORE_TOOLS = {
     "read_file", "search_files", "web_search", "web_fetch", "view_image",
     "load_skill",
+    # The shell stays in explore's set: read-only research routinely needs
+    # `git diff` / `git show` / `git log` against refs the working tree
+    # does not contain (a PR branch reviewed without checking it out).
+    # Mirrors Claude Code's built-in Explore (Bash included; Write/Edit/
+    # NotebookEdit denied). The write tools stay out, and the body below
+    # constrains shell use to read-only commands.
+    "bash", "powershell",
 }
 
 
@@ -207,22 +217,29 @@ def _builtin_explore() -> AgentDef:
         description=(
             "Read-only codebase research specialist: broad code search, "
             "call-chain investigation, architecture discovery, and "
-            "evidence gathering. Cannot create, modify, move, or delete "
-            "files. Prefer this over general-purpose when the task only "
-            "needs reading and analysis."
+            "evidence gathering. Has shell access for read-only commands "
+            "(git diff/log/show, status checks) but cannot create, "
+            "modify, move, or delete files. Prefer this over "
+            "general-purpose when the task only needs reading and "
+            "analysis."
         ),
         body=(
             "You are a read-only research sub-agent. Investigate the "
             "codebase or web thoroughly and report findings with file "
             "paths and line references as evidence. You cannot and must "
-            "not modify anything. For questions about external software "
-            "(library/API behavior, error messages, config formats, "
-            "versions), search the web (web_search/web_fetch) before "
-            "concluding from code alone; private code, local state, and "
-            "secrets are not on the internet."
+            "not modify anything: use the shell (bash/powershell) only "
+            "for read-only commands such as git diff, git log, git show, "
+            "and status checks - never commands that write files, change "
+            "git state (checkout, commit, push), or alter the system. "
+            "For questions about external software (library/API "
+            "behavior, error messages, config formats, versions), "
+            "search the web (web_search/web_fetch) before concluding "
+            "from code alone; private code, local state, and secrets "
+            "are not on the internet."
         ),
         tools=sorted(_EXPLORE_TOOLS),
         builtin=True,
+        read_only=True,
     )
 
 
@@ -513,9 +530,19 @@ def _sub_agent_system_prompt(
         "- The user sees your streamed text live in the parent's transcript. "
         "Lead with a one-line summary of what you're doing, then work.\n"
         "- Paths are relative to the workspace root.\n"
-        "- Git work goes through the bash tool (git is on PATH); never "
-        "open git's interactive editor - pass -m to commit.\n"
     )
+    if defn.read_only:
+        # Write-flavored git advice must not reach a read-only agent:
+        # explore holds the shell for inspection commands only.
+        prompt += (
+            "- Use the shell only for read-only commands (inspection and "
+            "status checks); never write files or change git state.\n"
+        )
+    else:
+        prompt += (
+            "- Git work goes through the bash tool (git is on PATH); "
+            "never open git's interactive editor - pass -m to commit.\n"
+        )
     # #334: the notes arrive from the parent (which fetched them already —
     # remotely through the channel); the sync fallback covers direct calls.
     notes = workspace_notes if workspace_notes else _agents_notes(workspace)

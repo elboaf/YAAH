@@ -69,8 +69,8 @@
     },
     {
       "name": "show_image",
-      "bytes": 867,
-      "sha256": "a1ab3fd15c320e0a3a356ec270f4ea75734584e6d93d1b37cb6934a0aafdf3af"
+      "bytes": 815,
+      "sha256": "5dbf096c01bba0d20b2dc198bcb238712356e7aa81f6aa8a2c39074d5bbd42e5"
     },
     {
       "name": "ask_user",
@@ -119,8 +119,8 @@
     },
     {
       "name": "spawn_agent",
-      "bytes": 1078,
-      "sha256": "80ec81e6852904cd5177df2d3a13277998c8bf4970b7dbf8dafa66c6e12dea86"
+      "bytes": 1125,
+      "sha256": "f91cd5523b0148dda9711e57561ae2e1e6679cb01a2e5bdadf1e9a9fae77da33"
     },
     {
       "name": "load_skill",

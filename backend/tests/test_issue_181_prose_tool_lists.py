@@ -84,7 +84,9 @@ def test_subagent_tool_sentence_matches_resolved_schemas():
 
 def test_explore_prompt_does_not_name_stripped_tools():
     """#181 AC2: explore's prompt no longer names tools its allowlist
-    strips (write_file etc. used to be advertised)."""
+    strips (write_file etc. used to be advertised). The shell IS in
+    explore's set now (read-only git inspection), so the tools sentence
+    must name it."""
     defn = subagents.get_agent_def("explore")
     prompt = subagents._sub_agent_system_prompt(defn, "")
     resolved = {
@@ -95,12 +97,9 @@ def test_explore_prompt_does_not_name_stripped_tools():
                  "delete_file", "move_file"):
         assert tool not in resolved  # sanity: really stripped
         assert tool not in prompt, tool
-    # bash/powershell legitimately appear in the env line ("The bash tool
-    # runs commands through..."), just never in explore's tools sentence.
     line = next(ln for ln in prompt.splitlines()
                 if ln.startswith("You have tools: "))
-    assert "bash" not in line
-    assert "powershell" not in line
+    assert "bash" in line
 
 
 def test_general_purpose_prompt_mentions_every_resolved_tool():
@@ -179,20 +178,24 @@ def test_parent_prose_mentions_no_phantom_tools():
 
 
 def test_subagent_prose_line_mentions_nothing_outside_resolution():
-    """Belt-and-braces for both built-ins at once: no prose-only names
-    beyond the shell annotations (the shell line names bash/powershell
-    with annotations regardless of resolution for bash; explore's
-    resolution strips bash, so its sentence must not name it)."""
+    """Belt-and-braces for both built-ins at once: every name in the
+    tools sentence resolves to a real schema (the general check in
+    test_subagent_tool_sentence_matches_resolved_schemas already pins
+    this; here we just assert explore's shell presence is consistent
+    between its allowlist and its prose)."""
     for agent_name in ("general-purpose", "explore"):
         defn = subagents.get_agent_def(agent_name)
         prompt = subagents._sub_agent_system_prompt(defn, "")
+        resolved = {
+            s["function"]["name"]
+            for s in subagents._resolve_tools(defn, workspace=None)
+        }
         line = next(
             ln for ln in prompt.splitlines()
             if ln.startswith("You have tools: ")
         )
-        if agent_name == "explore":
-            assert "bash" not in line
-            assert "powershell" not in line
+        for name in ("bash", "powershell"):
+            assert (name in line) == (name in resolved), (agent_name, name)
 
 
 # --------------------------------------- delegation policy single source
