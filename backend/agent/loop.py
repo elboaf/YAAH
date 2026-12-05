@@ -2669,8 +2669,19 @@ async def _run_agent_claimed(
         # success), not the seed — the seed could be None (first fold) or
         # stale, and stamping it left the gate comparing the next turn's
         # measurement against the wrong number.
+        # #1043: stamp the measurement the ENGINE actually gated on, not the
+        # loop's pre-engine snapshot — the column is written after every model
+        # call by a fire-and-forget task, so a stamp can land between the two
+        # reads; stamping the stale snapshot defeats the monotonic gate and
+        # the next unchanged-measurement turn re-folds the same rows. Fall
+        # back to the pre-engine snapshot when the engine recorded nothing
+        # (defensive: the fold fired, so it must have recorded).
         if _compaction_fold_summary is not None and _compaction_fold_watermark is not None:
-            _compaction_last_fold_tokens[conversation_id] = _measured_at_pass
+            _engine_measured = _compaction_engine.last_gated_tokens(conversation_id)
+            _compaction_last_fold_tokens[conversation_id] = (
+                _engine_measured if _engine_measured is not None
+                else _measured_at_pass
+            )
         for _ce in _compaction_events:
             yield _ce
     except Exception as e:  # noqa: BLE001 - compaction must not break the turn
