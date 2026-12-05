@@ -94,15 +94,19 @@ class TestDefect2TrimKeepsHeaderAndPrior:
         ]
         plan = _engine.FoldPlan.build(rows)
         assert plan.security, "precondition: the guard-rail line was extracted"
-        # The plan holds 3 rounds; dropping them all must return None, never
-        # a header-only prompt (the old trim returned a header-only 'body'
-        # and then gave up on a recoverable prompt).
+        # The plan holds 3 rounds; one drop keeps the header. #1039: dropping
+        # the LAST round is allowed - it yields the empty-transcript plan
+        # (header + prior summary only, ~300 tokens), the fitting plan the
+        # overflow trim needs; only n > len(rounds) is None.
         trimmed = plan.drop_oldest_rounds(1)
         assert trimmed is not None
         rendered = trimmed.render()[-1]["content"]
         assert "never delete the workspace folder" in rendered
         assert "- never delete the workspace folder" in rendered
-        assert plan.drop_oldest_rounds(plan.transcript_rounds) is None
+        empty = plan.drop_oldest_rounds(plan.transcript_rounds)
+        assert empty is not None
+        assert empty.transcript_rounds == 0
+        assert plan.drop_oldest_rounds(plan.transcript_rounds + 1) is None
 
     def test_trim_with_prior_summary_keeps_both_blocks(self):
         rows = [
@@ -133,10 +137,18 @@ class TestDefect2TrimKeepsHeaderAndPrior:
         assert "b " in text  # the newest round survives
 
     def test_drop_all_rounds_returns_none(self):
+        # #1039: dropping the last round yields the empty-transcript plan
+        # (the fitting plan the trim needs), NOT None; only asking for more
+        # rounds than the plan has is None.
         rows = [{"id": 1, "role": "user", "content": "only round"}]
         plan = _engine.FoldPlan.build(rows)
-        assert plan.drop_oldest_rounds(1) is None
-        assert _engine._plan_trimmed_by(plan, 1) is None
+        empty = plan.drop_oldest_rounds(1)
+        assert empty is not None and empty.transcript_rounds == 0
+        assert plan.drop_oldest_rounds(2) is None
+        # The trim reaches the empty plan instead of giving up while it
+        # still exists: a large gap trims to the minimal plan, not None.
+        trimmed = _engine._plan_trimmed_by(plan, 10_000)
+        assert trimmed is not None and trimmed.transcript_rounds == 0
 
 
 class TestDefect3NoLineAccounting:
@@ -183,3 +195,54 @@ class TestRenderContractUnchanged:
         # line verbatim, so index() on the line itself is ambiguous).
         assert content.index("SECURITY-RELEVANT") < content.index("PREVIOUSLY")
         assert content.index("PRIOR\n") < content.rindex("never edit X")
+
+class TestIssue1039TrimReachesFittingPlans:
+    """#1039: the overflow trim gave up on the FIRST provider error while
+    fitting plans were still reachable - drop_oldest_rounds defined the
+    last round's drop as failure, so a giant tool result straddling the
+    fold watermark ended the trim with 1..n-1 smaller plans untried. The
+    trim now reaches the empty-transcript plan (header + prior summary,
+    ~300 tokens) and gives up only when nothing is left."""
+
+    def test_trim_reaches_the_empty_plan_instead_of_giving_up(self):
+        rows = [{"id": 1, "role": "user", "content": "only round"}]
+        plan = _engine.FoldPlan.build(rows)
+        # A gap larger than the whole plan trims to the minimal plan,
+        # not None (the old shape returned None with the empty plan
+        # one drop away).
+        trimmed = _engine._plan_trimmed_by(plan, 10_000)
+        assert trimmed is not None
+        assert trimmed.transcript_rounds == 0
+        # Only an ALREADY-empty plan is None.
+        assert _engine._plan_trimmed_by(trimmed, 10) is None
+
+    def test_giant_round_straddling_the_watermark_still_trims(self):
+        """The issue's shape: 30 normal rounds plus a newest round whose
+        giant tool results straddle the fold watermark. The trim must
+        reach a fitting plan instead of reporting 'could not shrink'."""
+        rows, mid = [], 0
+        for i in range(30):
+            mid += 1
+            rows.append({"id": mid, "role": "user", "content": f"task {i} " * 800})
+            mid += 1
+            rows.append({"id": mid, "role": "assistant", "content": f"answer {i} " * 800})
+        mid += 1
+        rows.append({"id": mid, "role": "user", "content": "final task"})
+        mid += 1
+        rows.append({"id": mid, "role": "assistant", "content": "",
+                     "tool_calls": [{"id": "c1", "function": {"name": "bash",
+                                                              "arguments": "{}"}}]})
+        mid += 1
+        rows.append({"id": mid, "role": "tool", "tool_call_id": "c1",
+                     "content": "x" * 400_000})
+        mid += 1
+        rows.append({"id": mid, "role": "tool", "tool_call_id": "c1",
+                     "content": "y" * 400_000})
+        plan = _engine.FoldPlan.build(rows)
+        rendered = plan.render()
+        excess = _engine._excess_tokens(rendered, 1000)
+        trimmed = _engine._plan_trimmed_by(plan, excess)
+        assert trimmed is not None, "the trim gave up while fitting plans remained"
+        size = sum(_engine._estimate_tokens(str(r.get("content") or ""))
+                   for r in trimmed.render())
+        assert size <= 1000
