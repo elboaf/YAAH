@@ -173,6 +173,28 @@ The write-for-the-ear shaping (spoken numbers, letter-spelled acronyms, phonetic
 The unsaved working copy of a Settings section (e.g. the read-aloud draft). Controls write into the draft; the saved config is the single source of truth and changes only when Save commits the draft. Every draft write must merge into the CURRENT draft, never a snapshot captured at render time — a control whose write replays a stale snapshot silently drops edits made between the click and the commit (#1010).
 _Avoid_: writing a control straight to the saved config (edits would land without Save); spreading a render-captured draft snapshot in a handler; treating the draft as authoritative after a failed Save
 
+### Access modes
+
+**Access mode**:
+The global gate on mutating and shell tool calls: ask before changes
+(default), plan mode, or full access. It is honored on EVERY path that runs
+a turn — local chats, sub-agents, and remote-owned turns alike (ADR-0030);
+no surface is exempt, and a surface that cannot show the approval is not a
+legal host for a gated turn.
+_Avoid_: treating it as a local-chat setting; "the remote path ignores it"
+(that was the #1022 bug, not a policy)
+
+**Approval card**:
+The surface a gated tool call blocks on: the tool, its arguments, and
+approve/deny/free-text answers. Free text denies with the text as guidance
+for the model. It renders on every surface that can host a turn — the local
+chat, the remote-transcript dialog, and the thin client — because a turn
+parked on a card nobody can answer strands the conversation.
+_Avoid_: conflating with the ask_user question card (same machinery,
+different meaning: a question is not a gated action); plan-exit approval
+(the plan card approves a plan and flips the mode, it does not gate one
+call)
+
 ### Networking
 
 **Remote-exec server**:
