@@ -167,6 +167,28 @@ The short text the voice channel reads aloud for a completed model emission. The
 _Avoid_: conflating the spoken briefing with the chat transcript (it is never part of it); conflating the briefing with the `spoken_line` normalization output (one is authored content, the other a TTS rendering of it); "say message" (the briefing is not a message)
 The write-for-the-ear shaping (spoken numbers, letter-spelled acronyms, phonetic homographs) is Kokoro-family-only (#451): non-espeak voices get the engine-neutral pass and the written forms.
 
+### Access modes
+
+**Access mode**:
+The global gate on mutating and shell tool calls: ask before changes
+(default), plan mode, or full access. It is honored on EVERY path that runs
+a turn — local chats, sub-agents, and remote-owned turns alike (ADR-0030);
+no surface is exempt, and a surface that cannot show the approval is not a
+legal host for a gated turn.
+_Avoid_: treating it as a local-chat setting; "the remote path ignores it"
+(that was the #1022 bug, not a policy)
+
+**Approval card**:
+The surface a gated tool call blocks on: the tool, its arguments, and
+approve/deny/free-text answers. Free text denies with the text as guidance
+for the model. It renders on every surface that can host a turn — the local
+chat, the remote-transcript dialog, and the thin client — because a turn
+parked on a card nobody can answer strands the conversation.
+_Avoid_: conflating with the ask_user question card (same machinery,
+different meaning: a question is not a gated action); plan-exit approval
+(the plan card approves a plan and flips the mode, it does not gate one
+call)
+
 ### Networking
 
 **Remote-exec server**:
