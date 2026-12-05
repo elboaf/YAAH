@@ -1744,3 +1744,34 @@ async def test_remote_commit_reconciles_the_compaction_fold_state():
     msgs = await get_messages(cid)
     replay = await load_history(cid)
     assert len(replay) == len(msgs), "replay dropped committed rows"
+
+
+@pytest.mark.asyncio
+async def test_provider_removal_repoints_dead_pins():
+    """#1041: removing a provider left every chat/agent pinned to it on
+    the dead qualified name - every turn failed with 'Unknown provider'
+    forever, with no in-product recovery path (the #132 boot repair only
+    qualifies BARE ids). The removal path now re-points the affected rows
+    at the empty (Default) scope; rows pinned to a surviving provider are
+    untouched."""
+    from backend.db.database import (
+        create_conversation,
+        repoint_dead_provider_pins,
+        update_conversation,
+    )
+
+    cid_a = await create_conversation("alpha chat")
+    await update_conversation(cid_a, model="alpha::m-alpha")
+    cid_b = await create_conversation("beta chat")
+    await update_conversation(cid_b, model="beta::m-beta")
+
+    result = await repoint_dead_provider_pins({"alpha"})
+    assert result["conversations"] == 1
+    from backend.db.database import get_conversation
+
+    assert (await get_conversation(cid_a))["model"] == ""
+    assert (await get_conversation(cid_b))["model"] == "beta::m-beta"
+
+    # Idempotent: a second pass finds nothing.
+    again = await repoint_dead_provider_pins({"alpha"})
+    assert again["conversations"] == 0

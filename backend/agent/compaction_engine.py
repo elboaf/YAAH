@@ -87,6 +87,23 @@ _SECURITY_HINTS = (
 # Progressive-trim retries when the summary request itself is too large.
 _MAX_TRIM_RETRIES = 4
 
+# #1043: the measurement the engine ACTUALLY gated on, per conversation.
+# The loop's gate stamp must record THIS value, not its own pre-engine
+# snapshot: the column is written after every model call by a
+# fire-and-forget task, so a stamp can land between the loop's read and
+# the engine's fresh read - and stamping the stale snapshot defeats the
+# monotonic gate (the next unchanged-measurement turn re-folds the same
+# rows). Same in-memory lifetime as the loop's gate-seed dict; a cold
+# start simply re-measures (the gate is equality-keyed, not monotonic-
+# numeric, so a missing entry never mis-fires).
+_last_gated: dict[int, int] = {}
+
+
+def last_gated_tokens(conversation_id: int) -> int | None:
+    """The prompt_tokens value the engine's most recent run_compaction call
+    read and gated on for this conversation (None before the first run)."""
+    return _last_gated.get(conversation_id)
+
 
 def _estimate_tokens(text: str) -> int:
     """Rough token count: ~4 characters per token (open-ended, cheap)."""
@@ -164,7 +181,35 @@ def _round_text(round_rows: list[dict]) -> str:
                         name = fn.get("name", "") if isinstance(fn, dict) else ""
                         args = fn.get("arguments", "") if isinstance(fn, dict) else ""
                         parts.append(f"[tool call: {name}({args})]")
-        elif role in ("user", "tool") and not isinstance(content, list):
+        elif role in ("user", "tool") and isinstance(content, list):
+            # #1038: a parts-list row (the shape _replay_rows produces for
+            # an image-bearing user row, and tool-image rows likewise) must
+            # contribute its TEXT parts and a marker for the images - the
+            # old `not isinstance(content, list)` guard skipped the whole
+            # row, so an image round folded away with no trace: the user's
+            # question about the image and the image itself vanished from
+            # the model's context. Same defect class #966 fixed for
+            # tool-call and attachment-only rows.
+            text_parts = []
+            n_images = 0
+            for part in content:
+                if not isinstance(part, dict):
+                    if part:
+                        text_parts.append(str(part))
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    text_parts.append(str(part.get("text") or ""))
+                elif ptype == "image_url":
+                    n_images += 1
+            body = "\n".join(t for t in text_parts if t.strip())
+            if n_images:
+                marker = (f"[{n_images} image{'s' if n_images > 1 else ''} "
+                          "in history]")
+                body = f"{body}\n{marker}" if body else marker
+            if body:
+                parts.append(body.strip())
+        elif role in ("user", "tool"):
             # #142: re-inline structured attachments byte-identically to what
             # replay would have sent (done at read time, never at persist time).
             # #966: an attachment-only row (empty content) must still
@@ -174,6 +219,14 @@ def _round_text(round_rows: list[dict]) -> str:
                 from backend.agent.attachments import reinline_attachments
 
                 content = reinline_attachments(str(content or ""), r["attachments"])
+            # #1044: a steered injection replays with the labeled-steer frame
+            # (#949) — mirror it here so the fold's summary carries the same
+            # "re-prioritization, not an interruption" context replay would
+            # have handed the model. Same check _replay_rows uses.
+            if isinstance(r.get("meta"), dict) and r["meta"].get("steer"):
+                from backend.agent.loop import steer_framing
+
+                content = steer_framing(str(content or ""))
             if content:
                 parts.append(str(content).strip())
     return "\n\n".join(p for p in parts if p)
@@ -280,14 +333,18 @@ class FoldPlan:
     def drop_oldest_rounds(self, n: int) -> "FoldPlan | None":
         """A plan with the n oldest transcript rounds removed.
 
-        Returns None when every round is gone — the caller treats that as
-        'cannot shrink further' (the circuit breaker handles it). The security
-        instructions and the prior summary survive every drop: they are not
-        transcript.
+        Returns None when n would remove MORE rounds than the plan has -
+        the caller treats that as 'cannot shrink further' (the circuit
+        breaker handles it). Dropping the LAST round is allowed: an empty
+        transcript plan (~300 tokens of security header + prior summary)
+        fits any sane ceiling, and #1039's give-up path fired while
+        fitting plans were still reachable because the final round was
+        defined as failure. The security instructions and the prior
+        summary survive every drop: they are not transcript.
         """
         if n <= 0:
             return self
-        if n >= len(self.rounds):
+        if n > len(self.rounds):
             return None
         return replace(self, rounds=self.rounds[n:])
 
@@ -392,6 +449,8 @@ async def run_compaction(
     prompt_tokens = conv.get("context_tokens")
     if prompt_tokens is None:
         return None, None  # nothing measured yet -> nothing to fold
+    # #1043: record what THIS run gated on, for the loop's stamp.
+    _last_gated[conversation_id] = int(prompt_tokens)
 
     # Monotonic per-conversation gate: never compact twice on the same
     # context size (a second pass would re-fold the same rows).
@@ -451,7 +510,32 @@ async def run_compaction(
     # summary instead of re-reading the whole transcript. First fold: no prior
     # summary, so the original single-fold path is preserved.
     prior_summary = conv.get("compaction_summary")
-    fold_rows = [r for r in rows if r.get("id") is not None and r["id"] <= watermark]
+    # #1037: floor the fold at the PRIOR watermark. The only guard against
+    # re-folding already-summarized rows was the in-memory gate seed, which
+    # does not survive a restart - and the apply's two writes are not
+    # atomic, so a crash between them (or a failure of the second) leaves
+    # the row with a new watermark and the old context_tokens, re-firing
+    # the fold with no stamp. With the floor, re-covered rows can never
+    # reach the summarizer again even when the seed is lost.
+    prior_watermark = conv.get("compaction_watermark")
+    floor = int(prior_watermark) if prior_watermark is not None else 0
+    fold_rows = [
+        r for r in rows
+        if r.get("id") is not None and floor < r["id"] <= watermark
+    ]
+    if not fold_rows:
+        # Everything under the new watermark was already folded: nothing
+        # new to summarize. Repair the row's measurement instead of
+        # burning a summarizer call on already-covered rows.
+        log.info(
+            "compaction: conv %s fold fully covered by the prior watermark "
+            "(%d) - no new rows to fold", conversation_id, floor,
+        )
+        try:
+            await set_conversation_usage(conversation_id, 0, model or None)
+        except Exception as e:  # noqa: BLE001 - best-effort repair
+            log.warning("compaction_apply_failed: %s", e)
+        return prior_summary, int(prior_watermark) if prior_watermark is not None else None
     # #966: the fold's content becomes a structured plan once; the overflow
     # retry trims it by dropping whole oldest rounds and re-renders. The
     # security header and the prior summary are structurally undroppable.
@@ -559,17 +643,23 @@ def _plan_trimmed_by(plan: FoldPlan, gap: int) -> FoldPlan | None:
     string parsing could drop the security header).
 
     Overshoot is safe: a round larger than the gap is dropped whole, and the
-    next retry re-measures. None when every round is gone (the breaker
-    handles it, as before).
+    next retry re-measures. #1039: the loop's exit is "the plan is empty",
+    not "one more drop would empty it" - an empty-transcript plan (header +
+    prior summary, ~300 tokens) is a legitimate stopping point that fits any
+    sane ceiling, and the old shape gave up while it was still reachable.
+    None only when the plan was ALREADY empty (nothing left to trim; the
+    breaker handles it).
     """
+    if plan.transcript_rounds == 0:
+        return None
     dropped = 0
     while dropped < gap:
         if plan.transcript_rounds == 0:
-            return None
+            break
         before = _estimate_tokens(plan.fold_text())
         plan = plan.drop_oldest_rounds(1)
         if plan is None:
-            return None
+            break
         after = _estimate_tokens(plan.fold_text())
         dropped += max(1, before - after)
     return plan

@@ -147,8 +147,8 @@ describe('#1027: the agent editor resolves effort levels', () => {
     fireEvent.change(picker, { target: { value: 'high' } })
     expect(picker).toHaveValue('high')
     // ...then switch to a model whose resolved list lacks 'high' (Claude's
-    // ladder is off/low/medium/high/xhigh/max — it carries high, so use
-    // 'minimal': in the blind ladder, absent from Claude's).
+    // curated ladder is off/low/medium/high - #1046 stopped it at high -
+    // so use 'minimal': in the blind ladder, absent from Claude's).
     fireEvent.change(picker, { target: { value: 'minimal' } })
     expect(picker).toHaveValue('minimal')
     fireEvent.change(modelPicker, { target: { value: 'llamacpp::qwen3-local' } })
