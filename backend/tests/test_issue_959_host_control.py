@@ -186,6 +186,67 @@ def test_start_retry_on_dead_process(cfg, monkeypatch, tmp_path):
     assert calls["n"] == host_mcp.MAX_START_ATTEMPTS
 
 
+def test_host_config_file_heals_truncated_write(cfg, monkeypatch, tmp_path):
+    """Issue #973: a truncated/partial mcp-host.toml still parses as
+    valid TOML but is missing ``enabled`` - and the vendored loader's
+    default for that key is True, which would boot the server with the
+    physical-input hooks the file exists to keep off. The helper must
+    REWRITE any file that does not carry the required content verbatim,
+    on every call (not just when missing)."""
+    import tomllib
+
+    f = tmp_path / "mcp-host.toml"
+
+    # First call writes the full, correct file.
+    out = host_mcp._host_config_file()
+    assert out == f
+    data = tomllib.loads(f.read_text(encoding="utf-8"))
+    assert data["control"]["enabled"] is False
+
+    # Simulate a torn write: valid TOML, key absent.
+    f.write_text("[control]\n", encoding="utf-8")
+    out = host_mcp._host_config_file()
+    data = tomllib.loads(f.read_text(encoding="utf-8"))
+    assert data["control"]["enabled"] is False, "truncated file not healed"
+
+    # Simulate an empty file (write raised mid-way).
+    f.write_text("", encoding="utf-8")
+    out = host_mcp._host_config_file()
+    data = tomllib.loads(f.read_text(encoding="utf-8"))
+    assert data["control"]["enabled"] is False, "empty file not healed"
+
+    # Wrong policy value: rewritten to the required content too.
+    f.write_text("[control]\nenabled = false\npolicy = \"strict\"\n",
+                 encoding="utf-8")
+    host_mcp._host_config_file()
+    assert "relaxed" in f.read_text(encoding="utf-8")
+
+
+def test_host_config_file_write_is_atomic(cfg, monkeypatch, tmp_path):
+    """Issue #973: the config write goes through a tmp file + replace,
+    so a crash mid-write can never leave a half-written config on the
+    path the server reads."""
+    import backend.agent.host_mcp as hm
+
+    replaces = []
+    real_replace = hm.os.replace
+
+    def spy_replace(src, dst):
+        replaces.append((str(src), str(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(hm.os, "replace", spy_replace)
+    f = tmp_path / "mcp-host.toml"
+    f.write_text("[control]\n", encoding="utf-8")  # force the write path
+    host_mcp._host_config_file()
+    assert len(replaces) == 1
+    src, dst = replaces[0]
+    assert dst == str(f)
+    assert src.startswith(str(f)) and src != str(f)  # a tmp sibling
+    # The tmp sibling is gone after the replace.
+    assert not (tmp_path / Path(src).name).exists()
+
+
 # ------------------------------------------------------------------ ensure_started (non-blocking)
 
 
