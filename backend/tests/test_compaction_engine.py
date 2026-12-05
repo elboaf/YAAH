@@ -426,3 +426,40 @@ async def test_run_compaction_override_wins_over_context_model(monkeypatch):
     )
     assert captured["model"] == "override"
     assert summary == "<summary>FOLDED</summary>"
+
+
+def test_image_parts_row_contributes_text_and_marker():
+    """#1038: _replay_rows turns an image-bearing user row into a parts
+    list, and _round_text's old `not isinstance(content, list)` guard
+    skipped the whole row - an image round folded away with no trace.
+    The parts-list shape now contributes its text parts plus an image
+    marker, like every other row shape."""
+    from backend.agent import compaction_engine as _engine
+
+    parts = [
+        {"type": "text", "text": "PARTS_TEXT_MARKER what is in this photo"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        {"type": "text", "text": "store/rel/img-1.png"},
+    ]
+    text = _engine._round_text([{"id": 3, "role": "user", "content": parts}])
+    assert "PARTS_TEXT_MARKER" in text
+    assert "1 image" in text
+
+    plan = _engine.FoldPlan.build([
+        {"id": 1, "role": "user", "content": parts},
+        {"id": 2, "role": "assistant", "content": "Nice photo."},
+    ])
+    assert "PARTS_TEXT_MARKER" in plan.render()[-1]["content"]
+
+
+def test_image_only_parts_row_still_carries_the_marker():
+    """#1038: an image-only parts row (no text at all) must still
+    contribute its marker - the image's existence is the trace."""
+    from backend.agent import compaction_engine as _engine
+
+    parts = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+    ]
+    text = _engine._round_text([{"id": 4, "role": "user", "content": parts}])
+    assert "2 images" in text
