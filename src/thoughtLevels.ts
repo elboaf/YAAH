@@ -49,18 +49,23 @@ export const CURATED_TABLE: Record<string, string[]> = {
   'gpt-oss': ['off', 'minimal', 'low', 'medium', 'high'],
   claude: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
   openai: ['off', 'minimal', 'low', 'medium', 'high'],
+  // o3-mini documents only low/medium/high (openai.com/index/openai-o3-mini)
+  // — no "minimal". A more specific family MUST win over the generic one.
+  'o3-mini': ['off', 'low', 'medium', 'high'],
   gemini: ['off', 'low', 'medium', 'high'],
   'deepseek-r1': ['off', 'low', 'medium', 'high'],
 }
 
-/** Family regexes, applied to the model id in order. Anthropic's own
- *  hosted Claude ids arrive as "claude-*"; OpenRouter-style ids arrive
- *  as "anthropic/claude-*". OpenAI's reasoning models are gpt-* and
- *  o-series (o1, o3, o4-mini). */
+/** Family regexes, applied to the model id in order — FIRST match wins,
+ *  so specific families precede the generic OpenAI ladder. Anthropic's
+ *  own hosted Claude ids arrive as "claude-*"; OpenRouter-style ids
+ *  arrive as "anthropic/claude-*". OpenAI's reasoning models are gpt-*
+ *  and the o-series (o1, o3, o4-mini). */
 const FAMILY_PATTERNS: Array<[RegExp, string]> = [
   [/qwen/i, 'qwen'],
   [/gpt-oss/i, 'gpt-oss'],
   [/claude/i, 'claude'],
+  [/o3-mini/i, 'o3-mini'],
   [/^(openai\/)?(gpt-|o[1-9])/i, 'openai'],
   [/gemini|gemma/i, 'gemini'],
   [/deepseek-r1/i, 'deepseek-r1'],

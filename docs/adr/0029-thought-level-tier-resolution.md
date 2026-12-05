@@ -53,10 +53,13 @@ guarantee"). Blind rungs stay PICKABLE — a grey pick is a directive, not
 a guarantee. The curated table counts as known because it ships in the
 build, exactly like the code that sends the parameter.
 
-**Model switch resets unconfirmed picks to Default.** The existing lockstep
-rule (a pick not advertised by the new model drops to "") extends to the
-grey tier: switching models never silently keeps a level the new model
-never confirmed.
+**Model switch resets unconfirmed picks to Default.** A switch resets a
+pick only when the new model's RESOLVED LIST does not carry it — server
+caps, curated-table levels, and blind-ladder rungs all count as carrying
+it (an unknown model's blind ladder includes `high`, so a `high` pick
+survives a switch to an unknown model as a grey directive). A pick the
+resolved list lacks drops to "" — switching models never silently keeps a
+level no source for the new model offers.
 
 **Off is a level, Default is the absence of one.** "" sends no parameter;
 "off"/"none" asks the server to disable thinking. They are distinct options
@@ -71,9 +74,12 @@ colors are advisory, the server's verdict is final.
 - **Three trust tiers (detected / curated / blind)** — rejected for UI
   simplicity: the curated table ships in the build and is as trustworthy
   as the sender code, so it earns the same green as detection.
-- **Reset-to-Default vs keep-grey-on-model-switch** — the user chose reset:
-  silent retention of unconfirmed picks contradicts "a pick is a directive"
-  and re-introduces the invisible-state problem this feature exists to fix.
+- **Reset-to-Default vs keep-grey-on-model-switch** — the user chose
+  reset-by-resolved-list-membership: a pick survives only when the new
+  model's resolved list carries it; a pick the list lacks drops to Default,
+  so silent retention of unconfirmed picks contradicts "a pick is a
+  directive" and re-introduces the invisible-state problem this feature
+  exists to fix.
 - **Budget mapping (Off/low → reasoning_budget_tokens) in this feature** —
   deferred to a separate issue: llama.cpp maintainers are still debating
   preset ladders for models not trained on effort levels, and the

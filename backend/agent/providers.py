@@ -64,6 +64,20 @@ PROPS_TIMEOUT = 3.0  # seconds for the /props capability probe (#1027)
 OFF_LEVEL = "off"
 
 
+def _server_root(api_base: str) -> str:
+    """Strip a terminal /v1 so root-served endpoints are found.
+
+    llama.cpp registers /props at the SERVER ROOT while /v1/models is
+    valid — a provider configured with api_base .../v1 would otherwise be
+    probed at /v1/props and silently read as unknown. Same re-base the
+    vision.py rule uses. Bases without the suffix pass through untouched.
+    """
+    root = api_base.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[: -len("/v1")]
+    return root
+
+
 async def _fetch_props_caps(api_base: str, api_key: str) -> dict | None:
     """Read llama.cpp's chat-template capability caps from GET /props.
 
@@ -72,18 +86,23 @@ async def _fetch_props_caps(api_base: str, api_key: str) -> dict | None:
     values the template renders distinctly, lowest to highest) and
     ``reasoning_effort_rejected`` (the ones it answers with a 400).
 
-    Returns None when the server is not llama.cpp (no /props, an error, or
-    no caps block): unknown means unknown, never "unsupported" — older
-    builds drop an incoming reasoning_effort silently.
+    Returns None when the server is not llama.cpp (no /props, an error, a
+    non-object body, or no caps block): unknown means unknown, never
+    "unsupported" — older builds drop an incoming reasoning_effort
+    silently. A malformed 200 (list, null, scalar) must NOT raise: the
+    model listing already succeeded and stays available.
     """
-    url = f"{api_base.rstrip('/')}/props"
+    url = f"{_server_root(api_base)}/props"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         async with httpx.AsyncClient(timeout=PROPS_TIMEOUT) as client:
             r = await client.get(url, headers=headers)
         if r.status_code != 200:
             return None
-        caps = r.json().get("chat_template_caps")
+        data = r.json()
+        if not isinstance(data, dict):
+            return None
+        caps = data.get("chat_template_caps")
         return caps if isinstance(caps, dict) else None
     except (httpx.HTTPError, ValueError):
         return None

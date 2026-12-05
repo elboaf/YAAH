@@ -128,6 +128,15 @@ describe('the curated table matches the ADR 0029 ladders', () => {
   it('OpenAI: off/minimal/low/medium/high', () => {
     expect(CURATED_TABLE['openai']).toEqual(['off', 'minimal', 'low', 'medium', 'high'])
   })
+  it('o3-mini: low/medium/high only — no minimal (#1032 review)', () => {
+    expect(CURATED_TABLE['o3-mini']).toEqual(['off', 'low', 'medium', 'high'])
+    // The specific family must win over the generic OpenAI ladder.
+    const r = resolveThoughtLevels([src('o3-mini')])
+    expect(r.tier).toBe('known')
+    expect(r.levels).toEqual(['off', 'low', 'medium', 'high'])
+    // ...while the generic ladder still applies to other OpenAI models.
+    expect(resolveThoughtLevels([src('gpt-4o')]).levels).toEqual(CURATED_TABLE['openai'])
+  })
   it('Gemini: off/low/medium/high', () => {
     expect(CURATED_TABLE['gemini']).toEqual(['off', 'low', 'medium', 'high'])
   })

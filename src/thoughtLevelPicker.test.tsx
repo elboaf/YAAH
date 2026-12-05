@@ -234,6 +234,82 @@ describe('#1027: curated table levels render green', () => {
   })
 })
 
+describe('#1027: per-provider catalog readiness (#1032 review)', () => {
+  it('a down unrelated provider does not blank a healthy provider\'s levels', async () => {
+    listAvailableModels.mockResolvedValue({
+      providers: {
+        openrouter: {
+          models: ['reasoner'],
+          model_info: [{ id: 'reasoner', reasoning_efforts: ['low', 'high'], supports_reasoning: true }],
+        },
+        groq: { models: [], error: 'HTTP 503' },
+      },
+    })
+    getConfig.mockResolvedValue({ model: 'openrouter::reasoner', reasoning_effort: 'high' })
+    getConversation.mockResolvedValue({ id: 42, model: 'openrouter::reasoner', effort: 'high', subagent_model: '' })
+    useAgent.setState({ globalModel: 'openrouter::reasoner', globalEffort: 'high' })
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    // The healthy provider's advertised levels survive an unrelated failure.
+    await waitFor(() => expect(optionNames(picker)).toEqual(['Default', 'Low', 'High']))
+    expect(picker).not.toBeDisabled()
+  })
+
+  it('switching to a healthy provider still resets an unconfirmed pick', async () => {
+    listAvailableModels.mockResolvedValue({
+      providers: {
+        openrouter: {
+          models: ['reasoner'],
+          model_info: [{ id: 'reasoner', reasoning_efforts: ['low', 'high'], supports_reasoning: true }],
+        },
+        groq: {
+          models: ['claude-x'],
+          model_info: [{ id: 'claude-x', reasoning_efforts: [], supports_reasoning: false }],
+        },
+        dead: { models: [], error: 'HTTP 503' },
+      },
+    })
+    useAgent.setState({ conversationId: 7, globalEffort: 'low' })
+    getConversation.mockResolvedValue({ id: 7, model: 'openrouter::reasoner', effort: 'low', subagent_model: '' })
+    render(<ChatScopePickers />)
+    const picker = await findModelPicker()
+    await waitFor(() => expect(picker).toHaveValue('openrouter::reasoner'))
+
+    // 'low' IS in Claude's curated ladder — it survives the switch even
+    // though a third, unrelated provider is down.
+    fireEvent.change(picker, { target: { value: 'groq::claude-x' } })
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(7, { model: 'groq::claude-x', effort: 'low' }))
+  })
+})
+
+describe('#1027: known levels render green (#1032 review)', () => {
+  it('a known-tier pick colors the select and the marquee mirror green', async () => {
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).not.toBeDisabled())
+
+    fireEvent.change(picker, { target: { value: 'xhigh' } })
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(42, { effort: 'xhigh' }))
+
+    expect(picker.className).toContain('text-green-400')
+    const marquee = document.querySelector('[data-picker-wrap="effort"] .imp-marquee')
+    expect(marquee?.className).toContain('imp-marquee--known')
+  })
+
+  it('Default stays neutral — green signals a KNOWN level, not the picker', async () => {
+    // The fixture's model has server caps, so the tier is 'known'; but
+    // with no pick stored (Default) the control renders neutral.
+    useAgent.setState({ globalEffort: '' })
+    getConversation.mockResolvedValue({ id: 42, model: 'llamacpp::qwen3-local', effort: '', subagent_model: '' })
+    render(<ChatScopePickers />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(picker).not.toBeDisabled())
+    expect(picker).toHaveValue('')
+    expect(picker.className).not.toContain('text-green-400')
+    expect(picker.className).not.toContain('text-zinc-500')
+  })
+})
+
 describe('#1027: cold mount holds picks instead of resetting', () => {
   it('while the catalog has not answered, a stored pick is not reset', async () => {
     // A rejected probe: activeProvider stays null, catalogReady false.

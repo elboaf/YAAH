@@ -10,6 +10,8 @@ const { listAvailableModels } = vi.hoisted(() => ({
   listAvailableModels: vi.fn(),
 }))
 
+import { useAgent } from './store'
+
 vi.mock('./api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./api')>()
   return { ...actual, listAvailableModels }
@@ -49,6 +51,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.clearAllMocks()
+  useAgent.setState({ globalModel: '' })
 })
 
 describe('#1027: the agent editor resolves effort levels', () => {
@@ -87,6 +90,36 @@ describe('#1027: the agent editor resolves effort levels', () => {
     expect(optionNames(picker)).toEqual([
       'Default (inherit)', 'Off ?', 'Minimal ?', 'Low ?', 'Medium ?', 'High ?', 'Xhigh ?',
     ])
+  })
+
+  it('an empty override resolves the INHERITED model, not the blind ladder (#1032 review)', async () => {
+    // Model override stays '' (inherit active model = llamacpp::qwen3-local
+    // with detected off/low/xhigh). The editor must offer the INHERITED
+    // model's levels — not a blind ladder keyed off the empty id.
+    useAgent.setState({ globalModel: 'llamacpp::qwen3-local' })
+    render(<AgentForm agent={null} wsPath={null} onDone={() => {}} onCancel={() => {}} />)
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(optionNames(picker)).toEqual(['Default (inherit)', 'Off', 'Low', 'Xhigh']))
+  })
+
+  it('switching the model drops an effort pick the new model does not carry (#1032 review)', async () => {
+    render(<AgentForm agent={null} wsPath={null} onDone={() => {}} onCancel={() => {}} />)
+    const modelPicker = screen.getByRole('combobox', { name: 'Model override' })
+    await waitFor(() => expect(modelPicker).toHaveValue(''))
+    // Pick 'high' on the unknown model (blind ladder carries it)...
+    fireEvent.change(modelPicker, { target: { value: 'groq::mystery-model' } })
+    const picker = await findEffortPicker()
+    await waitFor(() => expect(optionNames(picker)).toContain('High ?'))
+    fireEvent.change(picker, { target: { value: 'high' } })
+    expect(picker).toHaveValue('high')
+    // ...then switch to a model whose resolved list lacks 'high' (Claude's
+    // ladder is off/low/medium/high/xhigh/max — it carries high, so use
+    // 'minimal': in the blind ladder, absent from Claude's).
+    fireEvent.change(picker, { target: { value: 'minimal' } })
+    expect(picker).toHaveValue('minimal')
+    fireEvent.change(modelPicker, { target: { value: 'llamacpp::qwen3-local' } })
+    // qwen3-local's detected list is off/low/xhigh — 'minimal' must reset.
+    await waitFor(() => expect(picker).toHaveValue(''))
   })
 
   it('the head option stays Default (inherit), never a level', async () => {
