@@ -119,6 +119,13 @@ async def _rule_llamacpp_props(api_base: str, model: str, api_key: str) -> Verdi
     to the root when the api_base ends in /v1 - the same trick the Ollama
     rule uses - so the props endpoint is found regardless of the trailing
     suffix the provider config carries.
+
+    #1045: only trust a /props dict from a CONFIRMED llama.cpp responder.
+    Ollama (and other servers) answer /props at the root with a 200 and a
+    dict that has no `modalities` key - and if a foreign server squats the
+    port, its dict can carry `modalities.vision: False` and mint a
+    definitive False for the wrong provider. Require an identity field
+    (model_alias / role) alongside modalities before deciding.
     """
     root = api_base.rstrip("/")
     for suffix in ("/v1", ""):
@@ -128,12 +135,22 @@ async def _rule_llamacpp_props(api_base: str, model: str, api_key: str) -> Verdi
     if not isinstance(props, dict):
         return None
     modalities = props.get("modalities")
-    if isinstance(modalities, dict):
-        v = modalities.get("vision")
-        if v is True:
-            return True
-        if v is False:
-            return False
+    if not isinstance(modalities, dict):
+        return None
+    # #1045: a /props dict with modalities but no CONFIRMED llama.cpp
+    # identity cannot mint a definitive verdict - the wrong-port repro's
+    # foreign server answers with a bare model_alias +
+    # modalities.vision:false, and that alias must not count as identity.
+    # Trust only llama.cpp's own shapes: a router's `role` field, or a
+    # llama.cpp-specific field (default_generation_settings, which every
+    # real llama.cpp /props carries - see the recorded fixtures).
+    if not (props.get("role") or "default_generation_settings" in props):
+        return None
+    v = modalities.get("vision")
+    if v is True:
+        return True
+    if v is False:
+        return False
     return None
 
 
@@ -163,8 +180,16 @@ async def _rule_llamacpp_models_args(api_base: str, model: str, api_key: str) ->
     For llama.cpp: absence of --mmproj is a definitive False.
     For other server types (e.g. ninfer): presence of --vision or similar
     is True; absence is None (unknown), not False.
+
+    #1045: the models list lives at {base}/models when the base already
+    ends in /v1 (the preset default). Appending "/v1/models" to such a base
+    produced a doubled-path /v1/v1/models - a guaranteed 404 - so the rule
+    never answered on the Ollama preset's base. Request "/models" relative
+    to the api_base as given.
     """
-    data = await _get_json(api_base, "/v1/models", api_key)
+    root = api_base.rstrip("/")
+    suffix = "/models" if root.endswith("/v1") else "/v1/models"
+    data = await _get_json(root, suffix, api_key)
     if not isinstance(data, dict):
         return None
     for m in data.get("data") or []:
@@ -246,10 +271,15 @@ async def _rule_ollama_show(api_base: str, model: str, api_key: str) -> Verdict:
 
 
 _RULES: list[Callable[[str, str, str], object]] = [
+    # #1045: the Ollama rule FIRST - it is the only rule that can answer on
+    # an Ollama-shaped base (:11434 / "ollama"), and it is self-gated (any
+    # other base returns None instantly, no request). Running it last made
+    # two doomed rules (foreign /props, doubled-path /models) burn the
+    # 0.3s turn-seam budget before the answerable rule ran.
+    _rule_ollama_show,
     _rule_llamacpp_props,
     _rule_llamacpp_models_args,
     _rule_openrouter_catalog,
-    _rule_ollama_show,
 ]
 
 

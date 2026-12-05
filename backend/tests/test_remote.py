@@ -1690,3 +1690,34 @@ async def test_proxy_or_503_passes_httpx_errors():
         await _proxy_or_503(FakeSession(), "GET", "/test", detail="remote unavailable")
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == "lease held"
+
+
+@pytest.mark.asyncio
+async def test_provider_removal_repoints_dead_pins():
+    """#1041: removing a provider left every chat/agent pinned to it on
+    the dead qualified name - every turn failed with 'Unknown provider'
+    forever, with no in-product recovery path (the #132 boot repair only
+    qualifies BARE ids). The removal path now re-points the affected rows
+    at the empty (Default) scope; rows pinned to a surviving provider are
+    untouched."""
+    from backend.db.database import (
+        create_conversation,
+        repoint_dead_provider_pins,
+        update_conversation,
+    )
+
+    cid_a = await create_conversation("alpha chat")
+    await update_conversation(cid_a, model="alpha::m-alpha")
+    cid_b = await create_conversation("beta chat")
+    await update_conversation(cid_b, model="beta::m-beta")
+
+    result = await repoint_dead_provider_pins({"alpha"})
+    assert result["conversations"] == 1
+    from backend.db.database import get_conversation
+
+    assert (await get_conversation(cid_a))["model"] == ""
+    assert (await get_conversation(cid_b))["model"] == "beta::m-beta"
+
+    # Idempotent: a second pass finds nothing.
+    again = await repoint_dead_provider_pins({"alpha"})
+    assert again["conversations"] == 0

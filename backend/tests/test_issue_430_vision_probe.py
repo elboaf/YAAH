@@ -67,6 +67,18 @@ NINF_MODELS = {
     ],
 }
 
+# A foreign (non-llama.cpp) models list that happens to host the model id:
+# no projector flags, no llama.cpp argv. Pre-#1045 the props rule minted a
+# definitive False from the /props dict; now props abstains (no identity
+# field) and the models rule must stay unknown too.
+FOREIGN_MODELS_TEXT_ONLY = {
+    "data": [
+        {"id": "m", "status": {"value": "loaded", "args": [
+            "/usr/bin/some-other-server", "--port", "8080",
+        ]}},
+    ],
+}
+
 OPENROUTER_ENTRY = {
     "data": [{
         "id": "z-ai/glm-5.3-flash",
@@ -168,7 +180,7 @@ async def test_props_rule_definitive_false_and_none(config_only, monkeypatch):
 async def test_args_rule_mmproj_presence(config_only, monkeypatch):
     config_only()
     t = _transport({
-        "/v1/models": (200, MODELS_ROUTER),
+        "/models": (200, MODELS_ROUTER),
         "/props": (200, PROPS_NO_MODALITIES),  # props can't decide
     })
     _patch_client(monkeypatch, t)
@@ -215,6 +227,18 @@ async def test_openrouter_rule_skips_other_bases(config_only, monkeypatch):
     # The catalog rule must not even fire for a non-OpenRouter base: a probe
     # hits /props and /v1/models (2 requests), never /models.
     assert called["n"] == 2, called["n"]
+    # #1045: on a /v1-suffixed base the models list lives at {base}/models,
+    # never the doubled /v1/v1/models.
+    vision_mod._reset_cache_for_tests()
+    urls = []
+
+    async def handler2(request: httpx.Request) -> httpx.Response:
+        urls.append(request.url.path)
+        return httpx.Response(404, json={})
+
+    _patch_client(monkeypatch, httpx.MockTransport(handler2))
+    await vision_mod.probe_now("http://local.test/v1", "m")
+    assert "/v1/models" in urls and "/v1/v1/models" not in urls, urls
 
 
 async def test_ollama_show_rule(config_only, monkeypatch):
@@ -228,7 +252,7 @@ async def test_ollama_show_rule(config_only, monkeypatch):
     t = _transport({
         "/api/show": (200, OLLAMA_SHOW_VISION),
         "/props": (404, {}),
-        "/v1/models": (404, {}),
+        "/models": (404, {}),
     })
     _patch_client(monkeypatch, t)
     assert await vision_mod.probe_now(
@@ -238,7 +262,7 @@ async def test_ollama_show_rule(config_only, monkeypatch):
     t2 = _transport({
         "/api/show": (200, OLLAMA_SHOW_TEXT),
         "/props": (404, {}),
-        "/v1/models": (404, {}),
+        "/models": (404, {}),
     })
     _patch_client(monkeypatch, t2)
     # capabilities present but no "vision" -> False.
@@ -566,7 +590,7 @@ async def test_ninfer_vision_flag_not_mmproj(config_only, monkeypatch):
     not False. Server uses --vision for baked-in projectors, not --mmproj."""
     config_only()
     t = _transport({
-        "/v1/models": (200, NINF_MODELS),
+        "/models": (200, NINF_MODELS),
         "/props": (200, PROPS_NO_MODALITIES),  # props can't decide
     })
     _patch_client(monkeypatch, t)
@@ -585,3 +609,104 @@ async def test_props_rule_strips_v1_suffix(config_only, monkeypatch):
     _patch_client(monkeypatch, t)
     # api_base with trailing /v1 should still find /props at root
     assert await vision_mod.probe_now("http://local.test/v1", "m") is False
+    # The models rule on a /v1-suffixed base must request /v1/models, never
+    # the doubled /v1/v1/models (#1045).
+    urls = []
+
+    async def handler2(request: httpx.Request) -> httpx.Response:
+        urls.append(request.url.path)
+        if request.url.path == "/props":
+            return httpx.Response(200, json=PROPS_NO_MODALITIES)  # props can't decide
+        return httpx.Response(404, json={})
+
+    _patch_client(monkeypatch, httpx.MockTransport(handler2))
+    await vision_mod.probe_now("http://local.test/v1", "m")
+    assert "/v1/models" in urls, urls
+    assert "/v1/v1/models" not in urls, urls
+
+
+
+# ------------------------------------------------------------- #1045: Ollama
+
+# Ollama's real /props body (serverStateToJSON in ollama/server/routes.go) -
+# no "modalities" key. A FOREIGN server squatting the Ollama port can serve a
+# /props dict WITH modalities though, which is the wrong-port case below.
+OLLAMA_PROPS_BODY = {
+    "default_num_ctx": 4096, "num_gpu": 1,
+    "ollama_version": "0.13.5", "model_path": "",
+    "model_family": "", "chat_template": "{{ .Prompt }}",
+}
+
+FOREIGN_PROPS_MODALITIES = {
+    "model_alias": "not-ollama",
+    "modalities": {"vision": False},
+}
+
+
+async def test_ollama_probe_answers_first_without_doomed_requests(config_only, monkeypatch):
+    """#1045: on an Ollama base the answerable rule (/api/show) runs FIRST -
+    no foreign /props read, no doubled-path /v1/v1/models 404."""
+    config_only({
+        "access_mode": "full",
+        "providers": {"ollama": {
+            "api_base": "http://localhost:11434/v1",
+            "api_key": "", "model": "llama3.2"}},
+        "active_provider": "ollama",
+    })
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json=OLLAMA_SHOW_VISION)
+        if request.url.path == "/props":
+            return httpx.Response(200, json=OLLAMA_PROPS_BODY)
+        return httpx.Response(404, json={})
+
+    _patch_client(monkeypatch, httpx.MockTransport(handler))
+    assert await vision_mod.probe_now(
+        "http://localhost:11434/v1", "llama3.2") is True
+    assert calls == [("POST", "/api/show")], (
+        "the answerable rule must answer alone on an Ollama base: "
+        f"{calls}"
+    )
+
+
+async def test_foreign_props_on_ollama_port_does_not_mint_false(config_only, monkeypatch):
+    """#1045: a foreign server squatting :11434 answers /props with a
+    modalities dict. The props rule must not trust it (no llama.cpp
+    identity field); the Ollama rule answers from /api/show."""
+    config_only({
+        "access_mode": "full",
+        "providers": {"ollama": {
+            "api_base": "http://localhost:11434/v1",
+            "api_key": "", "model": "llama3.2"}},
+        "active_provider": "ollama",
+    })
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json=OLLAMA_SHOW_VISION)
+        if request.url.path == "/props":
+            return httpx.Response(200, json=FOREIGN_PROPS_MODALITIES)
+        return httpx.Response(404, json={})
+
+    _patch_client(monkeypatch, httpx.MockTransport(handler))
+    assert await vision_mod.probe_now(
+        "http://localhost:11434/v1", "llama3.2") is True, (
+        "a foreign /props must not pre-empt the Ollama answer"
+    )
+
+
+async def test_props_rule_abstains_without_identity(config_only, monkeypatch):
+    """#1045: a /props dict with modalities but NO llama.cpp identity
+    evidence cannot mint a definitive verdict on any base - a bare
+    model_alias is not identity evidence - and the models rule must not
+    manufacture one from a foreign argv either."""
+    config_only()
+    t = _transport({
+        "/props": (200, FOREIGN_PROPS_MODALITIES),
+        "/v1/models": (200, FOREIGN_MODELS_TEXT_ONLY),
+    })
+    _patch_client(monkeypatch, t)
+    assert await vision_mod.probe_now("http://local.test", "m") is None
