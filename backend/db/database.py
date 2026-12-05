@@ -1538,6 +1538,17 @@ async def renew_remote_edit_lease(conversation_id: int, lease_token: str) -> dic
         if await cur.fetchone() is None:
             await db.rollback()
             raise RemoteProtocolError("lease_invalid_or_expired")
+        # #1021: re-check the local-run guard here too. The acquire-side
+        # guard refuses a lease while a local agent run holds the
+        # conversation, but a run that STARTED after the lease was held
+        # (the local claim checks only the lease side) would otherwise
+        # renew + commit straight through it and clobber the run's rows.
+        # Refusing the renewal ends the remote turn (the runner treats a
+        # lost renewal as fatal), which is the documented exclusion.
+        from backend.agent.loop import agent_is_running
+        if agent_is_running(conversation_id):
+            await db.rollback()
+            raise RemoteProtocolError("lease_held", holder_id="host-local-agent")
         expires_at = now + lease_seconds
         await db.execute(
             "UPDATE remote_edit_leases SET expires_at = ? WHERE conversation_id = ?",
@@ -1647,6 +1658,15 @@ async def commit_remote_conversation(
         if active is None or active["lease_token"] != lease_token or active["expires_at"] <= now:
             await db.rollback()
             raise RemoteProtocolError("lease_invalid_or_expired")
+        # #1021: the commit is the destructive step (it replaces the
+        # transcript rows). Re-check the local-run guard so a remote
+        # snapshot can never land under a running local agent run: the
+        # refusal keeps the commit durable-queued (the runner's pending
+        # path) and it replays after the local run releases the claim.
+        from backend.agent.loop import agent_is_running
+        if agent_is_running(conversation_id):
+            await db.rollback()
+            raise RemoteProtocolError("lease_held", holder_id="host-local-agent")
         current_revision = _revision_token(conv["remote_revision_counter"])
         if revision != current_revision:
             await db.rollback()

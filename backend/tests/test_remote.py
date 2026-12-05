@@ -1690,3 +1690,58 @@ async def test_proxy_or_503_passes_httpx_errors():
         await _proxy_or_503(FakeSession(), "GET", "/test", detail="remote unavailable")
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == "lease held"
+
+
+# ------------------------------------------------- #1021: local-run re-check
+
+
+@pytest.mark.asyncio
+async def test_renew_and_commit_refuse_while_a_local_run_holds_the_conversation():
+    """#1021: the two-sided exclusion had a one-way door - the acquire
+    guard refused a lease while a local run was active, but renew and
+    commit never re-checked, so a remote turn that started BEFORE the
+    local run renewed and committed straight through it and clobbered
+    the run's transcript rows. Renew and commit now refuse with
+    lease_held/host-local-agent, and both work again once the run
+    releases the claim."""
+    from backend.agent import loop
+    from backend.db.database import (
+        RemoteProtocolError,
+        acquire_remote_edit_lease,
+        commit_remote_conversation,
+        create_conversation,
+        renew_remote_edit_lease,
+    )
+
+    cid = await create_conversation("lease recheck")
+    lease = await acquire_remote_edit_lease(cid, "r:1")
+    loop._running_convs.add(cid)
+    try:
+        with pytest.raises(RemoteProtocolError) as excInfo:
+            await renew_remote_edit_lease(cid, lease["lease_token"])
+        assert excInfo.value.code == "lease_held"
+        assert excInfo.value.details.get("holder_id") == "host-local-agent"
+        with pytest.raises(RemoteProtocolError) as excInfo:
+            await commit_remote_conversation(
+                cid,
+                conversation={"title": "x"},
+                messages=[],
+                commit_id="c-recheck",
+                lease_token=lease["lease_token"],
+                revision=lease["revision"],
+            )
+        assert excInfo.value.code == "lease_held"
+    finally:
+        loop._running_convs.discard(cid)
+    # The run released: the lease machinery works again.
+    renewed = await renew_remote_edit_lease(cid, lease["lease_token"])
+    assert renewed["lease_token"] == lease["lease_token"]
+    result = await commit_remote_conversation(
+        cid,
+        conversation={"title": "x"},
+        messages=[{"id": 1, "role": "user", "content": "hi"}],
+        commit_id="c-recheck-2",
+        lease_token=lease["lease_token"],
+        revision=lease["revision"],
+    )
+    assert result["revision"]
