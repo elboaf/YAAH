@@ -96,6 +96,14 @@ colors are advisory, the server's verdict is final.
   color.
 - Green must never mean "we sent it and saw no error" — old llama.cpp
   builds drop the field silently. Green means a source confirmed it.
+- **Amendment (#1046):** the curated table's Known tier is scoped to the
+  WIRE channel YAAH actually sends on — the OpenAI-compatible top-level
+  `reasoning_effort`. A family whose native ladder lives on a different
+  parameter (Anthropic's `output_config.effort`, rungs up to max) must not
+  offer rungs that channel does not carry as Known: the claude row stops
+  at high. A provider that advertises more (server caps, catalog efforts)
+  still offers them — the amendment scopes the curated table, not
+  detection.
 - The scheduled-agent editor stops hardcoding low/medium/high and reuses
   the same resolution logic as the chat picker.
 - Terms recorded in GLOSSARY.md under "Thought levels": Thought level,
