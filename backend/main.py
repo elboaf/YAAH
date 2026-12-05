@@ -287,6 +287,30 @@ async def remote_auth_guard(request, call_next):
         and request.url.path == "/api/lan/pair"
     )
     if lan_session is None and (marked or not is_local) and not path_open:
+        # #1024: a token-less GET on an IMAGE path of the LAN listener is
+        # the plain-<img> channel (no custom header possible, no ?token=
+        # query). Refuse it with a machine-readable code instead of the
+        # generic passphrase denial, so the client can tell "this image
+        # URL carries no session" from a wrong-passphrase 401.
+        if (
+            lan_listener
+            and lan_surface_active
+            and request.method == "GET"
+            and (
+                request.url.path.startswith("/api/images/")
+                or (
+                    request.url.path.startswith("/api/remote/devices/")
+                    and "/images/" in request.url.path
+                )
+            )
+        ):
+            return JSONResponse(
+                {"detail": {"code": "lan_image_session_missing",
+                            "message": "this image URL carries no LAN session "
+                                       "token; image requests need the M11 "
+                                       "?token= channel"}},
+                status_code=401,
+            )
         # YAAH_PASSPHRASE (set via systemd's EnvironmentFile=/etc/yaah/yaah.conf
         # on the Linux daemon) takes precedence over ~/.yaah/config.json.
         expected = (

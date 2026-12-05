@@ -1277,3 +1277,69 @@ async def test_a_full_queue_disconnect_still_releases_the_run(_clean, monkeypatc
     primary.call_soon_threadsafe(primary.stop)
     await aio.sleep(0.1)
     primary.close()
+
+
+async def test_token_less_image_get_gets_a_structured_denial(_clean, monkeypatch, tmp_path):
+    """#1024: a plain <img> src (no header possible, no ?token= query) on
+    the LAN listener must be refused with a machine-readable code, not
+    the generic 'wrong passphrase' string - the denial names the real
+    cause (the image URL carries no session)."""
+    from backend.agent import imagedata
+
+    monkeypatch.setattr(imagedata, "IMAGES_ROOT", tmp_path)
+    (tmp_path / "pic.png").write_bytes(b"\x89PNG fake")
+    token = await _pair("phone")
+    async with _phone_client() as c:
+        # The M11 channel still works.
+        ok = await c.get("/api/images/pic.png", params={"token": token})
+        assert ok.status_code == 200
+        # Exactly what a plain <img src="/api/images/pic.png"> sends.
+        bare = await c.get("/api/images/pic.png")
+    assert bare.status_code == 401
+    detail = bare.json()["detail"]
+    assert detail["code"] == "lan_image_session_missing"
+    assert "token" in detail["message"]
+
+
+def test_heartbeat_persist_throttle_is_per_session(_clean, monkeypatch, tmp_path):
+    """#1025: the persist throttle keys per SESSION, not process-global.
+    Two devices stamping inside one window must BOTH reach disk; the old
+    global stamp dropped every but one session per 60s. The steady-state
+    idle suppression (no movement -> no write) must still hold."""
+    import json as json_mod
+
+    monkeypatch.setattr(lan_host, "_sessions_path",
+                        lambda: tmp_path / "lan_sessions.json")
+    lan_host._sessions.clear()
+    lan_host._persisted_seen.clear()
+    lan_host._loaded = True
+    lan_host._sessions["tokA"] = {"token": "tokA", "id": "a",
+                                  "name": "phone-a", "created": 1.0,
+                                  "last_seen": 1.0}
+    lan_host._sessions["tokB"] = {"token": "tokB", "id": "b",
+                                  "name": "phone-b", "created": 1.0,
+                                  "last_seen": 1.0}
+    # Device A stamps and persists (consumes no window for B anymore).
+    lan_host._sessions["tokA"]["last_seen"] = 100.0
+    lan_host._persist_sessions()
+    # Device B stamps inside the SAME window: its own durable value is
+    # still 1.0, so the interval test fires and the snapshot lands.
+    lan_host._sessions["tokB"]["last_seen"] = 100.0
+    lan_host._persist_sessions()
+    disk = json_mod.loads((tmp_path / "lan_sessions.json").read_text("utf-8"))
+    stamps = {row["name"]: row["last_seen"] for row in disk}
+    assert stamps["phone-a"] == 100.0
+    assert stamps["phone-b"] == 100.0, "device B's stamp was dropped"
+
+    # Steady state: no movement, no writes.
+    writes = []
+    real_replace = lan_host.os.replace
+
+    def _counting(a, b):
+        writes.append(1)
+        return real_replace(a, b)
+
+    monkeypatch.setattr(lan_host.os, "replace", _counting)
+    for _ in range(5):
+        lan_host._persist_sessions()
+    assert writes == [], "an idle heartbeat must not write"
