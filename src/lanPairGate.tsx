@@ -51,7 +51,20 @@ export async function pairDevice(
       return { ok: false, error: 'Wrong passphrase. Check Settings - Connect on the desktop.' }
     if (res.status === 403)
       return { ok: false, error: 'This page was not served by the desktop it is talking to.' }
-    if (!res.ok) return { ok: false, error: `Pairing failed (${res.status}).` }
+    if (!res.ok) {
+      // #1023: the backend's structured failures (pair_not_persisted and
+      // friends) carry a message written for the user - render it instead
+      // of a generic status-only dead end.
+      let detail: { code?: string; message?: string } | undefined
+      try {
+        const body = (await res.json()) as { detail?: { code?: string; message?: string } }
+        detail = body?.detail
+      } catch {
+        /* non-JSON body: fall back to the generic text below */
+      }
+      if (detail?.message) return { ok: false, error: detail.message }
+      return { ok: false, error: `Pairing failed (${res.status}).` }
+    }
     const data = (await res.json()) as { token?: string }
     if (!data.token) return { ok: false, error: 'The desktop did not return a session.' }
     storeLanToken(data.token, name || defaultDeviceName())
