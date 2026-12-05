@@ -3427,9 +3427,21 @@ async def _run_agent_claimed(
                 )
                 if title:
                     yield _ndjson({"type": "title", "title": title})
-                # (The turn-end slot-cache checkpoint - conv bin save +
-                # post-task id_task refresh - ran INLINE before the
-                # verifier above, so the next gate observes it; #963.)
+                # (The turn-end slot-cache checkpoint - conv bin save - ran
+                # INLINE before the verifier above, so the next gate observes
+                # it; #963.)
+                # Issue #971: the verifier + title completions above ADVANCE
+                # the slot's id_task after the inline flush recorded it, so
+                # the record went stale and every steady-state turn's next
+                # gate went cold (erase + restore conv bin). Refresh the
+                # record now that the turn's model activity is done - the
+                # pre-#955 tail refresh, restored as a separate step.
+                if include_history:
+                    await slotcache.refresh_post_task(
+                        model=model_override,
+                        effort=effort_override,
+                        conversation_id=conversation_id,
+                    )
                 # Background memory extraction (#341/#345): detached beside
                 # the title call - never delays or fails the turn (the
                 # scheduler swallows its own errors; the callback below
