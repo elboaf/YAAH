@@ -87,9 +87,12 @@ export function FreeTextAnswer({ custom, setCustom, submitting, submit, placehol
  * Returns { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond }.
  * @param callId - the call ID for this pending item
  * @param onSubmitted - callback fired after submit succeeds (cards use this to clear their pending state)
+ * @param onGone - fired when the backend refuses with 409 "no pending question":
+ *   the run that asked is gone (stream torn down, #1056), so the card is
+ *   unanswerable and must retire itself instead of showing a raw error.
  * @param customSend - optional custom submission function; defaults to submitAnswer(conversationId, callId, text)
  */
-export function useCardSubmit(callId: string, onSubmitted?: (answer: string) => void, customSend?: (text: string) => Promise<unknown>) {
+export function useCardSubmit(callId: string, onSubmitted?: (answer: string) => void, customSend?: (text: string) => Promise<unknown>, onGone?: () => void) {
   const conversationId = useAgent((s) => s.conversationId)
   const [customOpen, setCustomOpen] = useState(false)
   const [custom, setCustom] = useState('')
@@ -112,7 +115,20 @@ export function useCardSubmit(callId: string, onSubmitted?: (answer: string) => 
         if (onSubmitted) onSubmitted(text)
       })
       .catch((e) => {
-        setErr(String(e))
+        // #1056: the api wrapper throws `Error: ${status}: ${text}` - a 409
+        // here means the backend has no pending question for this call (the
+        // run that asked is gone). Retire the card instead of showing the
+        // raw refusal: an unanswerable card is the "locked up chat" UX.
+        // Match the status prefix only (not digits inside the body):
+        // the wrapper throws `Error: ${status}: ${text}`, whose String()
+        // form starts with the status.
+        const msg = e instanceof Error ? e.message : String(e)
+        if (onGone && /^409\s*:/.test(msg)) {
+          setSubmitting(false)
+          onGone()
+          return
+        }
+        setErr(msg)
         setSubmitting(false)
       })
   }

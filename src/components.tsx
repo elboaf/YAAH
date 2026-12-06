@@ -352,7 +352,9 @@ function AskUserCard({ pending, remote }: { pending: PendingQuestion; remote?: {
   const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(
     pending.callId,
     () => setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q)),
-    sendAnswer
+    sendAnswer,
+    // #1056: a 409 means the asking run is gone - retire the card.
+    () => setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
   )
   const [voiceSeeded, setVoiceSeeded] = useState(false)
 
@@ -423,9 +425,13 @@ function AskUserCard({ pending, remote }: { pending: PendingQuestion; remote?: {
  *  (labels are option rows like any ask_user card). */
 function ApprovalCard({ approval }: { approval: PendingApproval }) {
   const setPendingApproval = useAgent((s) => s.setPendingApproval)
-  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(approval.callId, () => {
-    setPendingApproval((a) => (a && a.callId === approval.callId ? null : a))
-  })
+  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(
+    approval.callId,
+    () => setPendingApproval((a) => (a && a.callId === approval.callId ? null : a)),
+    undefined,
+    // #1056: a 409 means the asking run is gone - retire the card.
+    () => setPendingApproval((a) => (a && a.callId === approval.callId ? null : a))
+  )
 
   // Plan-mode exit lives in the status strip (PlanExitButton): plan mode
   // never holds a pending approval — blocked calls fail immediately and the
@@ -542,16 +548,22 @@ function PlanApprovalCard({ pending }: { pending: PendingPlanApproval }) {
   const setPendingPlanApproval = useAgent((s) => s.setPendingPlanApproval)
   const setAccessMode = useAgent((s) => s.setAccessMode)
 
-  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(pending.callId, (answer) => {
-    setPendingPlanApproval((p) => (p && p.callId === pending.callId ? null : p))
-    if (answer !== 'approve') return
-    // The backend already saved access_mode=full before unblocking the run;
-    // mirror it into the store so the UI follows immediately. Approve-only
-    // and success-only: a failed submit must not flip the mode (pre-#667
-    // behavior, restored during review of #667).
-    setAccessMode('full')
-    window.dispatchEvent(new CustomEvent('yaah-access-mode-changed', { detail: { mode: 'full' } }))
-  })
+  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(
+    pending.callId,
+    (answer) => {
+      setPendingPlanApproval((p) => (p && p.callId === pending.callId ? null : p))
+      if (answer !== 'approve') return
+      // The backend already saved access_mode=full before unblocking the run;
+      // mirror it into the store so the UI follows immediately. Approve-only
+      // and success-only: a failed submit must not flip the mode (pre-#667
+      // behavior, restored during review of #667).
+      setAccessMode('full')
+      window.dispatchEvent(new CustomEvent('yaah-access-mode-changed', { detail: { mode: 'full' } }))
+    },
+    undefined,
+    // #1056: a 409 means the asking run is gone - retire the card.
+    () => setPendingPlanApproval((p) => (p && p.callId === pending.callId ? null : p))
+  )
 
   // Push-to-talk routing: PTT release dispatches 'yaah-answer-plan' (its own
   // event — the ask/approval cards answer a different vocabulary). "Approve"

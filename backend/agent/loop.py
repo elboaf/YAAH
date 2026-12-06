@@ -1841,6 +1841,98 @@ def _cancelled(conversation_id: int) -> bool:
     return bool(ev and ev.is_set())
 
 
+# ---- In-flight tool tracking (#1056) ---------------------------------------
+# A run that dies mid-tool (stream teardown, crash) used to leave the
+# transcript with an assistant tool call that has no result row and no
+# trace: the next resume's replay silently synthesized "not answered"
+# placeholders (_replay_rows) and the user saw a dead question card or a
+# vanished run. The loop therefore tracks, per conversation, the tool
+# calls of the CURRENT step that have started but not yet persisted a
+# result. run_agent's finally consults this set: anything still in flight
+# is a tool the run never got to answer, and it persists a placeholder
+# result row for each (plus an interruption marker system row) so the
+# transcript is self-describing and the next turn's model sees what
+# happened. Normal completion drains the set call by call, so the finally
+# only ever fires for calls that genuinely never finished.
+_in_flight_tools: dict[int, list[dict]] = {}
+
+
+def _track_tool_start(conversation_id: int, call: dict) -> None:
+    _in_flight_tools.setdefault(conversation_id, []).append(call)
+
+
+def _track_tool_end(conversation_id: int, call_id: str) -> None:
+    calls = _in_flight_tools.get(conversation_id)
+    if not calls:
+        return
+    _in_flight_tools[conversation_id] = [
+        c for c in calls if c.get("call_id") != call_id
+    ]
+
+
+def _drain_in_flight(conversation_id: int) -> list[dict]:
+    return _in_flight_tools.pop(conversation_id, [])
+
+
+async def _persist_interruption(conversation_id: int, leftovers: list[dict]) -> None:
+    """#1056: record a torn-down run's unfinished tool calls.
+
+    Called from run_agent's finally when the run ended with tool calls
+    still in flight - the stream died (client disconnect, webview hiccup,
+    Stop race) or the loop crashed mid-tool. Two rows are persisted so the
+    transcript becomes self-describing:
+
+    1. One placeholder tool-result row per unfinished call, carrying the
+       same {answer: None, note} shape _replay_rows synthesizes for
+       orphans - so the next turn's replay sees the call answered (with
+       an explicit interruption note) instead of silently dropping it.
+    2. One system row marking the turn interrupted, so a human reading
+       the transcript can tell 'died' from 'still going' from 'finished'.
+
+    Best-effort by contract: a remote edit lease (RemoteProtocolError)
+    or any DB failure must not mask the exception that is already
+    unwinding the run - the caller swallows and logs.
+    """
+    for call in leftovers:
+        call_id = call.get("call_id") or ""
+        name = call.get("name") or "tool"
+        try:
+            await add_message(
+                conversation_id,
+                "tool",
+                json.dumps({
+                    "answer": None,
+                    "note": (
+                        f"interrupted: the {name} call was torn down before "
+                        "it returned (stream disconnected or run stopped)"
+                    ),
+                }),
+                tool_calls=[{"id": call_id, "name": name}],
+                tool_call_id=call_id,
+            )
+        except RemoteProtocolError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "interruption_result_row_failed conv=%s call=%s: %s",
+                conversation_id, call_id, e,
+            )
+    await add_message(
+        conversation_id,
+        "system",
+        json.dumps({
+            "note": (
+                "turn interrupted - the run's stream ended before these "
+                "tool calls finished: "
+                + ", ".join(
+                    f"{c.get('name') or 'tool'}({c.get('call_id') or '?'})"
+                    for c in leftovers
+                )
+            )
+        }),
+    )
+
+
 def _ndjson(event: dict) -> str:
     return json.dumps(event) + "\n"
 
@@ -2270,6 +2362,19 @@ async def run_agent(
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)
+        # #1056: a run that ends with tool calls still in flight was torn
+        # down mid-tool (stream death, crash, Stop) - persist the trace a
+        # silent teardown used to leave behind. Best-effort: the claim
+        # release below must never be blocked by a persistence failure.
+        _leftovers = _drain_in_flight(conversation_id)
+        if _leftovers:
+            try:
+                await _persist_interruption(conversation_id, _leftovers)
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "interruption_record_failed conv=%s: %s",
+                    conversation_id, e,
+                )
         _running_convs.discard(conversation_id)
 
 
@@ -3563,6 +3668,12 @@ async def _run_agent_claimed(
                     # and tape replay keep real durations (client
                     # startedAt/finishedAt stays the live fallback).
                     _t0 = time.monotonic()
+                    # #1056: register the call BEFORE tool_start goes out -
+                    # a teardown between the two must still see it in flight.
+                    _track_tool_start(
+                        conversation_id,
+                        {"call_id": tc.get("id", ""), "name": name},
+                    )
                     yield _ndjson(
                         {
                             "type": "tool_start",
@@ -3722,6 +3833,10 @@ async def _run_agent_claimed(
                     int((time.monotonic() - _t0) * 1000)
                     if _t0 is not None else None
                 )
+                # #1056: the call is answered - drop it from the in-flight
+                # set BEFORE the result row persists so a teardown between
+                # here and the add_message below cannot double-record it.
+                _track_tool_end(conversation_id, tc.get("id", ""))
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
@@ -3853,6 +3968,15 @@ async def _run_agent_claimed(
                     # spawns in parallel, so this is queue wait plus the
                     # sub's own runtime.
                     _spawn_t0[tc.get("id", "")] = time.monotonic()
+                    # #1056: register the spawn call as in flight. The
+                    # batch's own teardown path persists partial results
+                    # for every spawn call, so these are dropped (not
+                    # double-recorded) once the batch settles or is
+                    # grace-cancelled below.
+                    _track_tool_start(
+                        conversation_id,
+                        {"call_id": tc.get("id", ""), "name": "spawn_agent"},
+                    )
 
                 queue: asyncio.Queue = asyncio.Queue()
 
@@ -3974,6 +4098,10 @@ async def _run_agent_claimed(
                             )
                         except BaseException:  # noqa: BLE001 — best effort
                             pass
+                        # #1056: the spawn result was persisted above —
+                        # drop it from the in-flight set so the run's
+                        # finally does not double-record it.
+                        _track_tool_end(conversation_id, tc.get("id", ""))
                     raise
                 finally:
                     # Last resort: a batch that ignored the grace window
@@ -3993,6 +4121,10 @@ async def _run_agent_claimed(
                     await _persist_spawn_result(
                         tc, result, duration_ms=duration_ms
                     )
+                    # #1056: the spawn result is persisted - drop it from
+                    # the in-flight set so the run's finally does not
+                    # double-record it.
+                    _track_tool_end(conversation_id, tc.get("id", ""))
                     summary = {
                         k: v for k, v in result.items() if k != "transcript"
                     }
