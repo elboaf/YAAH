@@ -646,3 +646,228 @@ async def test_late_finalization_cannot_clear_a_newer_run(fake_model, tmp_path, 
     # B's own release works.
     loop._release_run_state(cid, token_b)
     assert not loop.agent_is_running(cid)
+
+
+@pytest.mark.asyncio
+async def test_force_teardown_handoff_preserves_the_newer_run(
+    fake_model, tmp_path, monkeypatch
+):
+    """#1083 review (round 3): the A-to-B handoff through the REAL teardown.
+
+    The previous handoff test called _release_run_state directly. This one
+    drives the real _force_teardown_run with a real lingering consumer and
+    a real second run, and checks the two properties CodeRabbit asked for
+    at the handoff:
+
+    - the teardown's direct-release drain must not pop the NEW run's
+      in-flight tool records (that would persist a false interruption row
+      for a tool the new run is still executing);
+    - the new run's watchdog arming must not reuse the superseded run's
+      still-running watchdog task - it exits when the old teardown
+      returns, which would leave the new run unwatched.
+    """
+    from backend.db.database import create_conversation, get_messages
+
+    # Keep the watchdog tasks mid-sleep (large tick) so B's arming
+    # deterministically meets a LIVE stale-token entry - the exact shape
+    # the old arm code reused instead of replacing.
+    monkeypatch.setattr(loop, "WATCHDOG_TICK_SECONDS", 5.0)
+
+    cid = await create_conversation("teardown handoff")
+    # Run A: a REAL run_agent run, parked at an ask_user gate (its call is
+    # tracked in flight), driven by a consumer task that LINGERS while
+    # unwinding - the shape that keeps the teardown's consumer wait open.
+    fake_model.append([
+        {"type": "content", "text": "Which approach?"},
+        {"type": "tool_calls", "tool_calls": [ask_call("q1")]},
+        {"type": "finish"},
+    ])
+    unwound = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def lingering_consumer():
+        try:
+            async for _ in gen:
+                pass
+        except asyncio.CancelledError:
+            # The generator's finally already ran inside this unwinding (A's
+            # record persisted, claim released); the TASK lingers - the
+            # teardown is still waiting on it here.
+            unwound.set()
+            await proceed.wait()
+            raise
+
+    gen = loop.run_agent(cid, "go", str(tmp_path))
+    task_a = asyncio.create_task(lingering_consumer())
+    await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
+    assert any(c.get("call_id") == "q1" for c in loop._in_flight_tools.get(cid, []))
+    token_a = loop._run_tokens[cid]
+    watchdog_a_entry = loop._watchdog_tasks.get(cid)
+    watchdog_a = (
+        watchdog_a_entry[0] if isinstance(watchdog_a_entry, tuple)
+        else watchdog_a_entry
+    )
+
+    # The REAL force teardown cancels A's consumer and waits for its
+    # unwinding.
+    teardown = asyncio.create_task(loop._force_teardown_run(cid))
+    await _wait_for(unwound.is_set)
+    assert not loop.agent_is_running(cid), "A's finally must have released the claim"
+
+    # Run B: a real second run claims the released conversation WHILE the
+    # teardown is still waiting. Its bash tool never returns, so the call
+    # stays in flight across the handoff.
+    b_started = asyncio.Event()
+
+    async def slow_bash(*args, **kwargs):
+        b_started.set()
+        await asyncio.Event().wait()  # never returns
+
+    monkeypatch.setattr(loop, "execute_tool", slow_bash)
+    fake_model.append([
+        {"type": "content", "text": "Running."},
+        {"type": "tool_calls", "tool_calls": [
+            {"id": "b1", "type": "function",
+             "function": {"name": "bash",
+                          "arguments": json.dumps({"command": "sleep 60"})}},
+        ]},
+        {"type": "finish"},
+    ])
+
+    async def consume_b():
+        async for _ in loop.run_agent(cid, "go again", str(tmp_path)):
+            pass
+
+    task_b = asyncio.create_task(consume_b())
+    await _wait_for(b_started.is_set)
+    token_b = loop._run_tokens[cid]
+    assert token_b is not token_a
+
+    # B's in-flight record is on file, and B's watchdog is its OWN - not
+    # the superseded run's dying one.
+    assert any(c.get("call_id") == "b1" for c in loop._in_flight_tools.get(cid, []))
+    wd_entry = loop._watchdog_tasks.get(cid)
+    assert wd_entry is not None
+    if isinstance(wd_entry, tuple):
+        wd_task, wd_armed_for = wd_entry
+    else:  # pragma: no cover - pre-fix registry shape, for a clean failure
+        wd_task, wd_armed_for = wd_entry, None
+    assert wd_armed_for is token_b, "B's watchdog was armed for a stale run"
+    assert wd_task is not watchdog_a, "B reused the superseded run's watchdog"
+    assert not wd_task.done()
+
+    # Release the lingering consumer: the teardown's wait returns and it
+    # proceeds to the aclose backstop and the direct release, carrying the
+    # CAPTURED (old) token.
+    proceed.set()
+    await asyncio.wait_for(teardown, timeout=5)
+    await asyncio.sleep(0.05)
+
+    # B's in-flight record survived the old teardown's drain step, and no
+    # false interruption row was persisted for B's live tool.
+    assert any(c.get("call_id") == "b1" for c in loop._in_flight_tools.get(cid, [])), (
+        "the old teardown drained the newer run's in-flight tool call"
+    )
+    rows = await get_messages(cid)
+    assert all(r["tool_call_id"] != "b1" for r in rows if r["role"] == "tool"), rows
+    # B's claim and control state are intact.
+    assert loop.agent_is_running(cid)
+    assert loop._run_tokens.get(cid) is token_b
+    assert loop._cancel_events.get(cid) is not None
+
+    # Cleanup: B unwinds through its own path; A's task is already done.
+    assert task_a.done()
+    task_b.cancel()
+    try:
+        await task_b
+    except asyncio.CancelledError:
+        pass
+    await _wait_for(lambda: not loop.agent_is_running(cid))
+    loop.disarm_run_watchdog(cid)
+    # A's superseded watchdog (its registry entry was replaced) is no
+    # longer referenced - cancel it so nothing dangles after the test.
+    if watchdog_a is not None and not watchdog_a.done():
+        watchdog_a.cancel()
+        await asyncio.gather(watchdog_a, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_new_claim_during_teardown_keeps_a_live_watchdog(fast_watchdog):
+    """#1083 review (round 3), the watchdog half of the handoff: run A's
+    OWN watchdog is mid force-teardown (it cancelled a lingering consumer
+    and is waiting for its unwinding) when run B claims the conversation.
+    B's arming must get its OWN live watchdog - A's watchdog exits when
+    its teardown returns, and reusing it would leave B unwatched. When A's
+    teardown finishes, B's watchdog must still be alive and armed for B's
+    token."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("watchdog handoff")
+    # Run A's claimed state, as run_agent sets it up: claim, token, cancel
+    # event (SET - the user pressed Stop), heartbeat. The watchdog arms
+    # and, past the escalation grace, runs the REAL force teardown.
+    token_a = loop._new_run_token()
+    loop._run_tokens[cid] = token_a
+    loop._running_convs.add(cid)
+    cancel_a = asyncio.Event()
+    loop._cancel_events[cid] = cancel_a
+    loop._beat(cid)
+    loop.arm_run_watchdog(cid)
+    watchdog_a = loop._watchdog_tasks[cid][0]
+
+    # A's consumer lingers while unwinding, so the watchdog's teardown
+    # parks in its consumer wait - the window B claims in.
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def lingering_consumer():
+        try:
+            await asyncio.Event().wait()  # never returns on its own
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+            raise
+
+    consumer_task = asyncio.create_task(lingering_consumer())
+    loop._run_consumers[cid] = consumer_task
+
+    # The escalation fires past the grace window: the watchdog cancels the
+    # consumer and waits for its unwinding. Re-beat first so the stale
+    # window cannot expire before the escalation does.
+    loop._beat(cid)
+    cancel_a.set()
+    await _wait_for(cancelled.is_set)
+    # The watchdog is now INSIDE its teardown (waiting on the lingering
+    # consumer), not done - that is the window B claims in.
+    assert not watchdog_a.done()
+
+    # Run B claims while A's teardown is still waiting. B's arming must
+    # REPLACE A's entry, not reuse the dying watchdog.
+    token_b = loop._new_run_token()
+    loop._run_tokens[cid] = token_b
+    loop._running_convs.add(cid)
+    loop._cancel_events[cid] = asyncio.Event()
+    loop.arm_run_watchdog(cid)
+    wd_entry = loop._watchdog_tasks.get(cid)
+    assert wd_entry is not None
+    if isinstance(wd_entry, tuple):
+        wd_task, wd_armed_for = wd_entry
+    else:  # pragma: no cover - pre-fix registry shape, for a clean failure
+        wd_task, wd_armed_for = wd_entry, None
+    assert wd_task is not watchdog_a, "B reused the superseded run's watchdog"
+    assert wd_armed_for is token_b
+    assert not wd_task.done()
+
+    # A's teardown finishes: release the lingering consumer. A's watchdog
+    # runs its remaining guarded steps, returns, and EXITS. B's watchdog
+    # must survive it - still alive, still armed for B's token.
+    release.set()
+    await _wait_for(watchdog_a.done, timeout=5)
+    assert wd_entry is loop._watchdog_tasks.get(cid)
+    assert not wd_task.done(), "B's watchdog exited with the old teardown"
+    assert wd_entry[1] is token_b
+    assert loop._run_tokens.get(cid) is token_b, "the old teardown released B's claim"
+
+    # Cleanup.
+    loop.disarm_run_watchdog(cid)
+    await asyncio.gather(consumer_task, return_exceptions=True)

@@ -1231,8 +1231,15 @@ _active_run_gens: dict[int, object] = {}
 # consumption path: StreamingResponse, the LAN pump, the scheduler's and
 # wake's drainers); cleared by the run's finally.
 _run_consumers: dict[int, asyncio.Task] = {}
-# conv -> the watchdog task watching it. One per claimed conversation.
-_watchdog_tasks: dict[int, asyncio.Task] = {}
+# conv -> (watchdog task, the claim token it was armed for). One per
+# claimed run. The token matters across an A->B handoff (CodeRabbit review
+# of #1083 round 3): the OLD run's watchdog can still be alive - mid
+# force-teardown, or one tick from exiting - when a newer run claims, and
+# arm_run_watchdog must NOT let the new run reuse it: it exits when the
+# old teardown returns, leaving the new run unwatched. A stale-token entry
+# is replaced, never reused; the old task is left to finish its fully
+# guarded teardown on its own.
+_watchdog_tasks: dict[int, tuple[asyncio.Task, object]] = {}
 # conv -> the run's in-flight model call count. The provider read timeout
 # covers a whole local-model prefill (model_client allows 3600 s reads), so
 # a healthy run can sit inside one model call with no yielded events for
@@ -1334,26 +1341,42 @@ def unregister_run_generator(conversation_id: int, gen) -> None:
 
 def arm_run_watchdog(conversation_id: int) -> None:
     """(Re)arm the liveness watchdog for a claimed conversation. Called
-    when the claim succeeds; idempotent while a watchdog is already running.
-    Seeds the heartbeat so the stale clock starts at claim time."""
+    when the claim succeeds. Seeds the heartbeat so the stale clock starts
+    at claim time.
+
+    The existing task is reused ONLY when it was armed for the CURRENT
+    claim's token. A stale entry - a superseded run's watchdog, still
+    winding down its force teardown or one tick from exiting - is replaced
+    so the current run always gets a live watchdog of its own (CodeRabbit
+    review of #1083 round 3: reusing it would leave the new run unwatched
+    the moment the old teardown returned). The old task is NOT cancelled:
+    it may be mid-teardown of the old run, and every step of that teardown
+    is token-guarded, so it finishes safely on its own."""
     _beat(conversation_id)
-    task = _watchdog_tasks.get(conversation_id)
-    if task is not None and not task.done():
-        return
-    _watchdog_tasks[conversation_id] = asyncio.create_task(
-        _run_watchdog(conversation_id)
+    token = _run_tokens.get(conversation_id)
+    entry = _watchdog_tasks.get(conversation_id)
+    if entry is not None:
+        task, armed_for = entry
+        if not task.done() and armed_for is token:
+            return
+    _watchdog_tasks[conversation_id] = (
+        asyncio.create_task(_run_watchdog(conversation_id)),
+        token,
     )
 
 
 def disarm_run_watchdog(conversation_id: int) -> None:
     """Stop watching a conversation (its run ended normally)."""
-    task = _watchdog_tasks.pop(conversation_id, None)
+    entry = _watchdog_tasks.pop(conversation_id, None)
+    if entry is None:
+        return
+    task = entry[0]
     # Never cancel SELF: when the force teardown closes the generator, the
     # generator's finally runs INSIDE the watchdog task, so this can be
     # called with the watchdog itself as the current task. Cancelling here
     # would deliver the CancelledError at the finally's next await -
     # possibly inside _persist_interruption - before the claim released.
-    if task is not None and not task.done() and task is not asyncio.current_task():
+    if not task.done() and task is not asyncio.current_task():
         task.cancel()
 
 
@@ -1528,15 +1551,24 @@ async def _force_teardown_run(conversation_id: int) -> None:
             return  # the generator's finally did the whole job
     # 3. Direct release: no generator to close (or both paths failed).
     #    Persist the trace the finally would have written, then release.
-    leftovers = _drain_in_flight(conversation_id)
-    if leftovers:
-        try:
-            await _persist_interruption(conversation_id, leftovers)
-        except Exception as e:  # noqa: BLE001
-            log.warning(
-                "interruption_record_failed conv=%s: %s",
-                conversation_id, e,
-            )
+    #    The drain is TOKEN-CHECKED too (CodeRabbit review of #1083 round
+    #    3): if a newer run claimed the conversation during the waits
+    #    above, the in-flight records on file are the NEW run's - draining
+    #    them would pop its live tool calls and persist false interruption
+    #    rows for tools it is still executing. A superseded run's records
+    #    were already drained by its own guarded finally (every claim-
+    #    release path drains before releasing), so a mismatch never loses
+    #    a trace either.
+    if _token is not None and _run_tokens.get(conversation_id) is _token:
+        leftovers = _drain_in_flight(conversation_id)
+        if leftovers:
+            try:
+                await _persist_interruption(conversation_id, leftovers)
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "interruption_record_failed conv=%s: %s",
+                    conversation_id, e,
+                )
     # Token-checked release with the CAPTURED token: if a NEWER run claimed
     # the conversation while this teardown was waiting for the old
     # consumer's unwind (the 5s window above), this must not clear the
