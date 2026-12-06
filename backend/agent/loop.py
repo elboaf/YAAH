@@ -1161,6 +1161,209 @@ def _marshal_run(fn, args) -> None:
 # two streams into one chat, so it is rejected.
 _running_convs: set[int] = set()
 
+# ---- Consumer-liveness watchdog (#1056 residual) --------------------------
+# PR #1081's claim release and interruption persistence live in run_agent's
+# finally - but a finally only runs when the CONSUMER tears the generator
+# down. The second-occurrence forensics on #1056 (rc.70, a run parked at an
+# ask_user gate while its client stream died) proved a teardown shape where
+# the generator is never closed at all: the claim is held forever, every new
+# turn 409s, and the orphaned tool call leaves no trace.
+#
+# The watchdog closes that hole WITHOUT trusting generator finalization:
+#
+# - Every event a run yields refreshes its heartbeat (_run_heartbeats), and
+#   the claim itself seeds the first beat. Every real consumer (Streaming-
+#   Response, the LAN bridge, the scheduler's and wake's drainers) iterates
+#   the stream until exhaustion, so a healthy run never goes stale: the run
+#   yields steadily while working, and while it is PARKED at a gate the last
+#   beat is the yield that immediately preceded the park - a window of
+#   LIVENESS_STALE_SECONDS, generous enough for a human to read a question
+#   card but short enough that a truly abandoned run is reclaimed.
+# - A watchdog task, armed when the claim succeeds, polls the claimed
+#   conversation: a run whose heartbeat is older than LIVENESS_STALE_SECONDS
+#   has a consumer that stopped consuming without closing the generator. The
+#   watchdog force-tears it down - aclose() on the live generator (running
+#   its finally: claim release + interruption persistence, the PR #1081
+#   path) or, if no generator is registered, a direct teardown of the run
+#   state.
+#
+# The watchdog NEVER fires on a run whose tool is still executing: the run's
+# own _execute_with_progress machinery owns that teardown (it races the queue
+# and the cancel event and cancels the tool task in its finally), and the
+# batch-spawn path has its own grace window. Only runs that are provably
+# idle - stale heartbeat AND no live tool task - are force-torn down.
+#
+# The stale window is GENEROUS on purpose. A run parked at an ask_user gate
+# is legitimately parked for as long as the user takes to read the card -
+# there is no upper bound on that, and killing a healthy parked run on a
+# timer would be its own bug. The watchdog is therefore the LAST resort for
+# the shape where Stop was never pressed and the consumer silently vanished;
+# the primary recovery is the STOP ESCALATION below, which fires on explicit
+# user action (Stop) instead of on a clock.
+WATCHDOG_TICK_SECONDS = 1.0
+LIVENESS_STALE_SECONDS = 300.0
+# Stop escalation: cancel_agent() sets the cancel event; a healthy run
+# unwinds within seconds (the gate's cancel waiter fires, the run's
+# ModelCancelled/stopped paths settle). A run that is STILL claimed
+# CANCEL_GRACE_SECONDS after Stop was pressed has an ignored cancel - the
+# rc.70 wedge shape (parked at a gate whose generator nobody will ever
+# close, cancel event set but unobserved). Force-tear it down.
+STOP_ESCALATION_GRACE_SECONDS = 15.0
+
+# conv -> last monotonic beat (claim time, then every yielded event).
+_run_heartbeats: dict[int, float] = {}
+# conv -> the live run_agent generator of the CURRENT consumption, so the
+# watchdog can aclose() it. Armed by the stream entry points that hand the
+# generator to a consumer; cleared by the run's finally.
+_active_run_gens: dict[int, object] = {}
+# conv -> the watchdog task watching it. One per claimed conversation.
+_watchdog_tasks: dict[int, asyncio.Task] = {}
+# conv -> the run's live execute_tool tasks (the direct-dispatch path).
+# The watchdog uses this to tell "tool still running" (leave it alone) from
+# "run idle/parked" (force-tear-down territory).
+_tool_tasks: dict[int, set[asyncio.Task]] = {}
+
+
+def _beat(conversation_id: int) -> None:
+    """Refresh the run's consumer-liveness heartbeat (claim + every yield)."""
+    _run_heartbeats[conversation_id] = time.monotonic()
+
+
+def register_run_generator(conversation_id: int, gen) -> None:
+    """Hand the watchdog the live generator of a consumption so it can
+    aclose() a run whose consumer vanished. Stream entry points call this
+    right after creating run_agent(...); the run's finally clears it."""
+    _active_run_gens[conversation_id] = gen
+
+
+def arm_run_watchdog(conversation_id: int) -> None:
+    """(Re)arm the liveness watchdog for a claimed conversation. Called
+    when the claim succeeds; idempotent while a watchdog is already running.
+    Seeds the heartbeat so the stale clock starts at claim time."""
+    _beat(conversation_id)
+    task = _watchdog_tasks.get(conversation_id)
+    if task is not None and not task.done():
+        return
+    _watchdog_tasks[conversation_id] = asyncio.create_task(
+        _run_watchdog(conversation_id)
+    )
+
+
+def disarm_run_watchdog(conversation_id: int) -> None:
+    """Stop watching a conversation (its run ended normally)."""
+    task = _watchdog_tasks.pop(conversation_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def _register_tool_task(conversation_id: int, task: asyncio.Task) -> None:
+    _tool_tasks.setdefault(conversation_id, set()).add(task)
+    task.add_done_callback(
+        lambda t, cid=conversation_id: _tool_tasks.get(cid, set()).discard(t)
+    )
+
+
+def _run_is_idle(conversation_id: int) -> bool:
+    """True when the run is NOT executing a tool - it is parked at a gate,
+    between steps, or suspended. Only an idle run with a stale heartbeat is
+    force-torn-down; a run with a live tool task is the run's own teardown
+    machinery's responsibility (and the watchdog must not race it)."""
+    tasks = _tool_tasks.get(conversation_id)
+    if tasks and any(not t.done() for t in tasks):
+        return False
+    return True
+
+
+async def _run_watchdog(conversation_id: int) -> None:
+    """Poll one claimed conversation's consumer liveness; force-tear-down a
+    run whose consumer vanished without closing the generator."""
+    stop_pressed_at: float | None = None
+    try:
+        while True:
+            await asyncio.sleep(WATCHDOG_TICK_SECONDS)
+            if conversation_id not in _running_convs:
+                return  # the run ended normally; nothing to watch
+            # --- Stop escalation (the primary recovery) ------------------
+            # Stop sets the cancel event. A healthy run unwinds within
+            # seconds. Still claimed past the grace window = an ignored
+            # cancel: the rc.70 wedge (parked at a gate nobody will ever
+            # close). This fires on explicit user action, so it never risks
+            # a healthy run - only one the user already asked to stop.
+            cancel_ev = _cancel_events.get(conversation_id)
+            if cancel_ev is not None and cancel_ev.is_set():
+                if stop_pressed_at is None:
+                    stop_pressed_at = time.monotonic()
+                elif time.monotonic() - stop_pressed_at >= STOP_ESCALATION_GRACE_SECONDS:
+                    log.warning(
+                        "run_watchdog: conv=%s ignored Stop for %.0fs - "
+                        "forcing teardown", conversation_id,
+                        time.monotonic() - stop_pressed_at,
+                    )
+                    await _force_teardown_run(conversation_id)
+                    return
+            else:
+                stop_pressed_at = None
+            # --- Stale-heartbeat safety net (no Stop was pressed) --------
+            last = _run_heartbeats.get(conversation_id)
+            if last is None:
+                _beat(conversation_id)
+                continue
+            if time.monotonic() - last < LIVENESS_STALE_SECONDS:
+                continue
+            if not _run_is_idle(conversation_id):
+                continue  # a tool is still executing; its teardown owns this
+            log.warning(
+                "run_watchdog: conv=%s consumer went stale without closing "
+                "the run's stream - forcing teardown", conversation_id,
+            )
+            await _force_teardown_run(conversation_id)
+            return
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - the watchdog must never die loudly
+        log.exception("run_watchdog failed for conv=%s", conversation_id)
+
+
+async def _force_teardown_run(conversation_id: int) -> None:
+    """Release a wedged run's claim and persist its interruption record
+    WITHOUT depending on the consumer: aclose() the live generator when the
+    entry point registered one (its finally runs the PR #1081 path), else
+    tear the run state down directly. Idempotent with a finally that already
+    ran: every step is guarded by the claim still being held."""
+    gen = _active_run_gens.pop(conversation_id, None)
+    if gen is not None:
+        try:
+            await gen.aclose()
+        except Exception as e:  # noqa: BLE001 - fall through to direct release
+            log.warning(
+                "run_watchdog: aclose failed for conv=%s: %s",
+                conversation_id, e,
+            )
+        if conversation_id not in _running_convs:
+            return  # the generator's finally did the whole job
+    # Direct release: no generator to close (or aclose failed). Persist the
+    # trace the finally would have written, then release the claim.
+    leftovers = _drain_in_flight(conversation_id)
+    if leftovers:
+        try:
+            await _persist_interruption(conversation_id, leftovers)
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "interruption_record_failed conv=%s: %s",
+                conversation_id, e,
+            )
+    _running_convs.discard(conversation_id)
+    _run_loops.pop(conversation_id, None)
+    _cancel_events.pop(conversation_id, None)
+    _steer_flags.pop(conversation_id, None)
+    _run_heartbeats.pop(conversation_id, None)
+    _tool_tasks.pop(conversation_id, None)
+    # Settle any parked answer futures so nobody waits on a dead run.
+    for key in [k for k in _pending_answers if k.startswith(f"{conversation_id}:")]:
+        fut = _pending_answers.pop(key)
+        if not fut.done():
+            fut.cancel()
+
 
 def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
@@ -1989,6 +2192,12 @@ async def _execute_with_progress(
     task = asyncio.create_task(
         execute_tool(name, args, workspace, **tool_kwargs)
     )
+    # #1056 residual: track the live tool task so the consumer-liveness
+    # watchdog can tell "a tool is still executing" (leave the run alone -
+    # this function's own teardown owns it) from "the run is idle/parked"
+    # (force-tear-down territory).
+    if conversation_id is not None:
+        _register_tool_task(conversation_id, task)
 
     async def _finisher():
         try:
@@ -2340,6 +2549,12 @@ async def run_agent(
     # leave an owner-loop entry for a run that never started, and must
     # not overwrite the live entry of the run that holds the claim.
     register_run_loop(conversation_id)
+    # #1056 residual: arm the consumer-liveness watchdog with the claim. If
+    # the consumer of this stream vanishes without closing the generator
+    # (the rc.70 wedge: parked at a gate, stream dead, generator never
+    # aclose()d), the watchdog force-tears the run down instead of leaving
+    # the claim held forever.
+    arm_run_watchdog(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,
@@ -2357,9 +2572,16 @@ async def run_agent(
             subagent_scope=subagent_scope,
             user_meta=user_meta,
         ):
+            # #1056 residual: every delivered event is a liveness proof -
+            # the consumer is still consuming. Refresh the heartbeat so the
+            # watchdog never fires on a run someone is watching.
+            _beat(conversation_id)
             yield event
     finally:
         unregister_run_loop(conversation_id)
+        disarm_run_watchdog(conversation_id)
+        _run_heartbeats.pop(conversation_id, None)
+        _active_run_gens.pop(conversation_id, None)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)
         # #1056: a run that ends with tool calls still in flight was torn
