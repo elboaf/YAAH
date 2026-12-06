@@ -871,3 +871,71 @@ async def test_new_claim_during_teardown_keeps_a_live_watchdog(fast_watchdog):
     # Cleanup.
     loop.disarm_run_watchdog(cid)
     await asyncio.gather(consumer_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_sleeping_watchdog_does_not_poll_a_newer_run(fast_watchdog, monkeypatch):
+    """#1083 review (round 3): the watchdog's POLLING is bound to the token
+    it was armed for. A watchdog asleep across an A->B handoff must not wake
+    and poll B's state with A's Stop timer: A's Stop was observed (the
+    watchdog recorded its grace timestamp), then A's claim released and B
+    claimed - with B's own Stop pressed moments before. An unbound watchdog
+    would see B's cancel event still set against A's (long-expired) grace
+    timer and force-tear B down before B's OWN grace period had elapsed.
+    Bound to its token, the watchdog exits at the first tick after the
+    handoff and never touches B."""
+    from backend.db.database import create_conversation
+
+    # A grace window long enough that A's timer expires only AFTER the
+    # handoff completed - the shape where an unbound watchdog misfires.
+    monkeypatch.setattr(loop, "STOP_ESCALATION_GRACE_SECONDS", 0.5)
+
+    cid = await create_conversation("sleeping watchdog handoff")
+    # Run A's claimed state with Stop pressed: the watchdog arms, observes
+    # the cancel event, and records A's grace timestamp.
+    token_a = loop._new_run_token()
+    loop._run_tokens[cid] = token_a
+    loop._running_convs.add(cid)
+    cancel_a = asyncio.Event()
+    loop._cancel_events[cid] = cancel_a
+    loop._beat(cid)
+    loop.arm_run_watchdog(cid)
+    watchdog_a = loop._watchdog_tasks[cid][0]
+    cancel_a.set()
+    # Let the watchdog observe A's Stop (it records the grace start and
+    # goes back to sleep - the grace window has NOT elapsed yet).
+    await asyncio.sleep(0.15)
+    assert not watchdog_a.done(), "the watchdog escalated inside the grace window"
+
+    # A's claim releases and B claims - with B's OWN Stop pressed moments
+    # before the handoff completed. B's grace period starts NOW.
+    loop._release_run_state(cid, token_a)
+    token_b = loop._new_run_token()
+    loop._running_convs.add(cid)
+    loop._run_tokens[cid] = token_b
+    cancel_b = asyncio.Event()
+    loop._cancel_events[cid] = cancel_b
+    loop._beat(cid)
+    cancel_b.set()
+
+    # The unbound watchdog wakes here: B is claimed, B's cancel event is
+    # set, and A's grace timestamp (recorded ~0.5s ago) has expired - an
+    # unbound watchdog force-tears B down at this very tick. The bound one
+    # sees the token mismatch and exits without touching B.
+    await _wait_for(watchdog_a.done, timeout=5)
+    # Give any (buggy) escalation every chance to fire before declaring B
+    # safe: several full grace windows pass with B still claimed.
+    for _ in range(3):
+        await asyncio.sleep(loop.STOP_ESCALATION_GRACE_SECONDS)
+        assert loop.agent_is_running(cid), (
+            "the superseded run's watchdog force-tore down the newer run"
+        )
+    # B's own grace period has not elapsed (its Stop was pressed ~0.15s
+    # before this check, well inside the 0.5s window) - and even if it had,
+    # B's fate belongs to B's own watchdog, not A's.
+    assert loop._run_tokens.get(cid) is token_b
+    assert loop._cancel_events.get(cid) is cancel_b
+
+    # Cleanup: pop the exited watchdog's registry entry, release B's claim.
+    loop.disarm_run_watchdog(cid)
+    loop._release_run_state(cid, token_b)

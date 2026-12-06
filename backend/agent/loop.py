@@ -1360,7 +1360,7 @@ def arm_run_watchdog(conversation_id: int) -> None:
         if not task.done() and armed_for is token:
             return
     _watchdog_tasks[conversation_id] = (
-        asyncio.create_task(_run_watchdog(conversation_id)),
+        asyncio.create_task(_run_watchdog(conversation_id, token)),
         token,
     )
 
@@ -1442,13 +1442,30 @@ def _run_is_idle(conversation_id: int) -> bool:
     return True
 
 
-async def _run_watchdog(conversation_id: int) -> None:
+async def _run_watchdog(conversation_id: int, token) -> None:
     """Poll one claimed conversation's consumer liveness; force-tear-down a
-    run whose consumer vanished without closing the generator."""
+    run whose consumer vanished without closing the generator.
+
+    The watchdog is BOUND to the claim token it was armed for: every tick
+    re-checks that the conversation is still claimed by THAT token. A newer
+    run claiming the conversation (or the claim being released) ends this
+    watchdog - the current claim's own watchdog, armed for its own token,
+    owns the polling from there (CodeRabbit review of #1083 round 3:
+    without the check, a watchdog asleep across an A->B handoff would wake
+    and poll B's state with A's Stop timer, and could force-tear B down
+    before B's own grace period had even expired). A watchdog already
+    inside a force teardown still finishes it with the original token: the
+    check sits at the TOP of the loop only, and every teardown step is
+    token-guarded."""
     stop_pressed_at: float | None = None
     try:
         while True:
             await asyncio.sleep(WATCHDOG_TICK_SECONDS)
+            if _run_tokens.get(conversation_id) is not token:
+                # The claim was released or handed to a newer run: this
+                # watchdog's subject is gone. Its registry entry (if any)
+                # now belongs to the current claim's watchdog.
+                return
             if conversation_id not in _running_convs:
                 return  # the run ended normally; nothing to watch
             # --- Stop escalation (the primary recovery) ------------------
