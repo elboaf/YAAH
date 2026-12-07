@@ -95,3 +95,94 @@ async def test_add_message_works_under_contention(tmp_path, monkeypatch):
     msgs = await get_messages(cid)
     assert len(msgs) == 1
     assert msgs[0]["content"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_add_message_retries_on_real_lock(tmp_path, monkeypatch):
+    """add_message retries through _retry_on_busy when it hits a real lock.
+
+    Hold the write lock from a second connection, fire add_message in the
+    background (which will hit the lock), release the lock, then verify
+    add_message succeeded and persisted exactly one row.
+    """
+    import asyncio
+    import aiosqlite
+    from pathlib import Path
+
+    db_path = tmp_path / "test.db"
+    monkeypatch.setattr("backend.db.database.DB_PATH", db_path)
+
+    cid = await create_conversation("Test", str(tmp_path))
+
+    # Hold the write lock from a second connection
+    blocker = await aiosqlite.connect(db_path)
+    try:
+        await blocker.execute("BEGIN IMMEDIATE")
+
+        # Fire add_message in the background — it will hit the lock
+        write_task = asyncio.create_task(add_message(cid, "user", "contended"))
+
+        # Let it hit the lock and start retrying (250ms first backoff)
+        await asyncio.sleep(0.3)
+
+        # Release the lock so the retry can succeed
+        await blocker.commit()
+        await blocker.close()
+
+        # Wait for the background write to complete
+        mid = await write_task
+        assert mid > 0
+
+        # Verify exactly one message row was persisted
+        msgs = await get_messages(cid)
+        assert len(msgs) == 1
+        assert msgs[0]["content"] == "contended"
+    finally:
+        try:
+            await blocker.close()
+        except Exception:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_update_conversation_retries_on_real_lock(tmp_path, monkeypatch):
+    """update_conversation retries through _retry_on_busy when it hits a lock."""
+    import asyncio
+    import aiosqlite
+
+    db_path = tmp_path / "test.db"
+    monkeypatch.setattr("backend.db.database.DB_PATH", db_path)
+
+    from backend.db.database import update_conversation, get_conversation
+
+    cid = await create_conversation("Test", str(tmp_path))
+
+    # Hold the write lock from a second connection
+    blocker = await aiosqlite.connect(db_path)
+    try:
+        await blocker.execute("BEGIN IMMEDIATE")
+
+        # Fire update_conversation in the background
+        update_task = asyncio.create_task(
+            update_conversation(cid, title="Updated title")
+        )
+
+        # Let it hit the lock and start retrying
+        await asyncio.sleep(0.3)
+
+        # Release the lock
+        await blocker.commit()
+        await blocker.close()
+
+        # Wait for the update to complete
+        result = await update_task
+        assert result is True
+
+        # Verify the title was updated
+        conv = await get_conversation(cid)
+        assert conv["title"] == "Updated title"
+    finally:
+        try:
+            await blocker.close()
+        except Exception:
+            pass
