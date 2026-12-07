@@ -1233,6 +1233,14 @@ _active_run_gens: dict[int, object] = {}
 _run_consumers: dict[int, asyncio.Task] = {}
 # conv -> the watchdog task watching it. One per claimed conversation.
 _watchdog_tasks: dict[int, asyncio.Task] = {}
+# conv -> the run's in-flight model call count. The provider read timeout
+# covers a whole local-model prefill (model_client allows 3600 s reads), so
+# a healthy run can sit inside one model call with no yielded events for
+# longer than the stale window - the stale-heartbeat teardown must exclude
+# runs with an active model call (CodeRabbit review of #1083 round 2).
+# Registered around the dispatch AND the stream consumption; Stop
+# escalation is unaffected (it fires on explicit user action regardless).
+_run_models: dict[int, int] = {}
 # conv -> the run's parked gate wait (ask_user / approval / plan mode): the
 # run is alive and HEALTHY while the user reads a card. These waits have no
 # deadline by design, so they must not count as "idle" for the stale-
@@ -1274,7 +1282,9 @@ def _release_run_state(conversation_id: int, token) -> None:
     _run_heartbeats.pop(conversation_id, None)
     _tool_tasks.pop(conversation_id, None)
     _parked_gates.pop(conversation_id, None)
-    if _active_run_gens.get(conversation_id) is token:
+    _run_models.pop(conversation_id, None)
+    entry = _active_run_gens.get(conversation_id)
+    if entry is not None and entry[1] is token:
         _active_run_gens.pop(conversation_id, None)
     # Settle any parked answer futures so nobody waits on a dead run.
     for key in [k for k in _pending_answers if k.startswith(f"{conversation_id}:")]:
@@ -1288,26 +1298,37 @@ def _beat(conversation_id: int) -> None:
     _run_heartbeats[conversation_id] = time.monotonic()
 
 
-def register_run_generator(conversation_id: int, gen) -> None:
-    """Hand the watchdog the live generator of a consumption so it can tear
-    it down if the run's consumer vanishes. Stream entry points call this
-    right after creating run_agent(...); the run's finally clears it.
+def register_run_generator(conversation_id: int, gen, token=None) -> None:
+    """Hand the watchdog the live generator of a claimed run so it can tear
+    it down if the run's consumer vanishes. Called from INSIDE the run (the
+    claimed body, right after the claim was taken); the run's finally
+    clears it.
 
-    Identity-guarded on the REMOVAL side (unregister_run_generator) and on
-    the watchdog's aclose() side (it checks the claim still belongs to the
-    registered consumption before closing it): two turn requests can pass
+    The entry pairs the generator with the claim's release token, so the
+    watchdog can verify ownership before closing (CodeRabbit review of
+    #1083 round 2: registering a bare token made the watchdog's aclose()
+    raise AttributeError and skip the close). Two turn requests can pass
     the early agent_is_running check before either claims the run, so a
-    LOST request's registration must not leave the watchdog closing the
-    wrong (already-refused) generator while the live run stayed suspended
-    (CodeRabbit review of #1083)."""
-    _active_run_gens[conversation_id] = gen
+    registration whose token is not the CURRENT claim's is a stale/lost
+    request's entry: it never replaces the live one."""
+    current = _run_tokens.get(conversation_id)
+    if token is not None and current is not None and token is not current:
+        return  # a different (newer) run owns the claim; not ours to set
+    # A bare-token call (no generator) is a claim marker only when the
+    # entry does not yet exist - never replace a real registration.
+    if token is not None and gen is None:
+        if conversation_id not in _active_run_gens:
+            _active_run_gens[conversation_id] = (None, token)
+        return
+    _active_run_gens[conversation_id] = (gen, token)
 
 
 def unregister_run_generator(conversation_id: int, gen) -> None:
     """Remove a consumption's generator registration - but only if the
     entry still refers to THIS generator, so a cleanup never drops a
     newer consumption's entry."""
-    if _active_run_gens.get(conversation_id) is gen:
+    entry = _active_run_gens.get(conversation_id)
+    if entry is not None and entry[0] is gen:
         _active_run_gens.pop(conversation_id, None)
 
 
@@ -1354,6 +1375,25 @@ def parked_gate(conversation_id: int):
             _parked_gates.pop(conversation_id, None)
 
 
+@contextlib.contextmanager
+def active_model_call(conversation_id: int):
+    """Mark the conversation as inside an active model call (dispatch or
+    stream consumption) for the duration of the enclosed awaits. The
+    stale-heartbeat watchdog excludes such runs: a cold local-model prefill
+    can outlast the stale window with no yielded events, and tearing that
+    run down would restart the prefill (CodeRabbit review of #1083 round
+    2). Stop escalation still reclaims a wedged run mid-call."""
+    _run_models[conversation_id] = _run_models.get(conversation_id, 0) + 1
+    try:
+        yield
+    finally:
+        n = _run_models.get(conversation_id, 1) - 1
+        if n > 0:
+            _run_models[conversation_id] = n
+        else:
+            _run_models.pop(conversation_id, None)
+
+
 def _register_tool_task(conversation_id: int, task: asyncio.Task) -> None:
     _tool_tasks.setdefault(conversation_id, set()).add(task)
     task.add_done_callback(
@@ -1370,6 +1410,8 @@ def _run_is_idle(conversation_id: int) -> bool:
     healthy by definition - the user is reading a card, with no deadline -
     so it never counts as idle (CodeRabbit review of #1083)."""
     if _parked_gates.get(conversation_id, 0) > 0:
+        return False
+    if _run_models.get(conversation_id, 0) > 0:
         return False
     tasks = _tool_tasks.get(conversation_id)
     if tasks and any(not t.done() for t in tasks):
@@ -1443,6 +1485,11 @@ async def _force_teardown_run(conversation_id: int) -> None:
 
     Idempotent with a finally that already ran: every step is guarded by
     the claim still being held."""
+    # Capture the claim's token BEFORE any await: if a newer run claims the
+    # conversation during the waits below, every guarded step here must
+    # still act on - and release only - the OLD run (CodeRabbit review of
+    # #1083 round 2).
+    _token = _run_tokens.get(conversation_id)
     # 1. Cancel the suspended consumer so the generator becomes aclose()-able
     #    and its finally gets a chance to run through the normal path.
     #    wait() - NOT wait_for(shield(...)): shield() would orphan the
@@ -1461,27 +1508,24 @@ async def _force_teardown_run(conversation_id: int) -> None:
     #    cancellation already ran the finally, the claim is gone and this is
     #    a no-op; if the consumer was NOT inside __anext__ (it vanished
     #    between events), aclose() runs the finally here.
-    gen = _active_run_gens.pop(conversation_id, None)
-    if gen is not None:
-        # Identity-guard (#1083 review): a registration can belong to a
-        # LOST consumption (two turn requests raced the early running
-        # check; the loser registered after the winner). Closing it would
-        # run its busy-refusal finally - harmless but pointless - while
-        # the LIVE run stays suspended. Only close when the claim still
-        # belongs to this consumption's token; a token mismatch means the
-        # registered generator is not the wedged run, so fall to the
-        # direct release, which is token-checked too.
-        _token = _run_tokens.get(conversation_id)
-        if gen is _token:
-            try:
-                await gen.aclose()
-            except Exception as e:  # noqa: BLE001 - fall through to direct release
-                log.warning(
-                    "run_watchdog: aclose failed for conv=%s: %s",
-                    conversation_id, e,
-                )
-            if conversation_id not in _running_convs:
-                return  # the generator's finally did the whole job
+    entry = _active_run_gens.get(conversation_id)
+    if entry is not None and entry[1] is _token:
+        # Ownership-guarded (#1083 review round 2): the entry pairs the
+        # generator with the claim's token. A mismatch means a newer run
+        # claimed the conversation during the wait above - this teardown
+        # must not close the NEW run's generator, so it falls to the
+        # token-checked direct release, which no-ops on the mismatch.
+        gen = entry[0]
+        _active_run_gens.pop(conversation_id, None)
+        try:
+            await gen.aclose()
+        except Exception as e:  # noqa: BLE001 - fall through to direct release
+            log.warning(
+                "run_watchdog: aclose failed for conv=%s: %s",
+                conversation_id, e,
+            )
+        if conversation_id not in _running_convs:
+            return  # the generator's finally did the whole job
     # 3. Direct release: no generator to close (or both paths failed).
     #    Persist the trace the finally would have written, then release.
     leftovers = _drain_in_flight(conversation_id)
@@ -1493,10 +1537,11 @@ async def _force_teardown_run(conversation_id: int) -> None:
                 "interruption_record_failed conv=%s: %s",
                 conversation_id, e,
             )
-    # Token-checked release: if a NEWER run claimed the conversation while
-    # this teardown was waiting for the old consumer's unwind (the 5s
-    # window above), this must not clear the newer run's state.
-    _release_run_state(conversation_id, _run_tokens.get(conversation_id))
+    # Token-checked release with the CAPTURED token: if a NEWER run claimed
+    # the conversation while this teardown was waiting for the old
+    # consumer's unwind (the 5s window above), this must not clear the
+    # newer run's state.
+    _release_run_state(conversation_id, _token)
 
 
 def agent_is_running(conversation_id: int) -> bool:
@@ -2713,56 +2758,71 @@ async def run_agent(
     _driver_task = asyncio.current_task()
     if _driver_task is not None:
         _run_consumers[conversation_id] = _driver_task
+    # #1083 review (round 2): register the LIVE generator - paired with the
+    # claim's release token - BEFORE iteration starts, so the watchdog's
+    # force-teardown can aclose() THIS generator even when the consumer
+    # vanished between events and the claimed body never ran.
+    _claimed_gen = _run_agent_claimed(
+        conversation_id,
+        user_text,
+        workspace,
+        image_paths=image_paths,
+        skill_names=skill_names,
+        attachments=attachments,
+        persist_user=persist_user,
+        policy=policy,
+        allow_ask_user=allow_ask_user,
+        include_history=include_history,
+        model_override=model_override,
+        effort_override=effort_override,
+        subagent_scope=subagent_scope,
+        user_meta=user_meta,
+        run_token=_run_token,
+    )
+    register_run_generator(conversation_id, _claimed_gen, _run_token)
     try:
-        async for event in _run_agent_claimed(
-            conversation_id,
-            user_text,
-            workspace,
-            image_paths=image_paths,
-            skill_names=skill_names,
-            attachments=attachments,
-            persist_user=persist_user,
-            policy=policy,
-            allow_ask_user=allow_ask_user,
-            include_history=include_history,
-            model_override=model_override,
-            effort_override=effort_override,
-            subagent_scope=subagent_scope,
-            user_meta=user_meta,
-            run_token=_run_token,
-        ):
+        async for event in _claimed_gen:
             # #1056 residual: every delivered event is a liveness proof -
             # the consumer is still consuming. Refresh the heartbeat so the
             # watchdog never fires on a run someone is watching.
             _beat(conversation_id)
             yield event
     finally:
-        unregister_run_loop(conversation_id)
-        disarm_run_watchdog(conversation_id)
-        # #1056 residual: drop the driver-task registration. Guarded by
-        # identity: the watchdog may have replaced the entry with a newer
-        # consumption's task, and this finally must not clobber it.
-        if _run_consumers.get(conversation_id) is _driver_task:
-            _run_consumers.pop(conversation_id, None)
-        # #1056: a run that ends with tool calls still in flight was torn
-        # down mid-tool (stream death, crash, Stop) - persist the trace a
-        # silent teardown used to leave behind. Best-effort: the claim
-        # release below must never be blocked by a persistence failure.
-        _leftovers = _drain_in_flight(conversation_id)
-        if _leftovers:
-            try:
-                await _persist_interruption(conversation_id, _leftovers)
-            except Exception as e:  # noqa: BLE001
-                log.warning(
-                    "interruption_record_failed conv=%s: %s",
-                    conversation_id, e,
-                )
-        # #1083 review (late finalization): release the claim and control
-        # state TOKEN-CHECKED. This finally can run long after a force
-        # teardown released the run (the teardown waits only 5s for the
-        # consumer's unwind); a superseded run's cleanup must never pop the
-        # newer run's _cancel_events/_steer_flags or discard its claim.
-        _release_run_state(conversation_id, _run_token)
+        # #1083 review (round 2): EVERY cleanup below is ownership-guarded.
+        # This finally can run after a force teardown released this run and
+        # a NEWER run claimed the conversation (the teardown waits only 5s
+        # for the consumer's unwind while file-change snapshotting can take
+        # longer). A superseded run must not unregister the newer run's
+        # owner-loop entry, disarm its watchdog, drain its in-flight tool
+        # records, or release its claim.
+        if _run_tokens.get(conversation_id) is _run_token:
+            unregister_run_loop(conversation_id)
+            unregister_run_generator(conversation_id, _claimed_gen)
+            disarm_run_watchdog(conversation_id)
+            # #1056 residual: drop the driver-task registration. Guarded by
+            # identity: the watchdog may have replaced the entry with a newer
+            # consumption's task, and this finally must not clobber it.
+            if _run_consumers.get(conversation_id) is _driver_task:
+                _run_consumers.pop(conversation_id, None)
+            # #1056: a run that ends with tool calls still in flight was torn
+            # down mid-tool (stream death, crash, Stop) - persist the trace a
+            # silent teardown used to leave behind. Best-effort: the claim
+            # release below must never be blocked by a persistence failure.
+            _leftovers = _drain_in_flight(conversation_id)
+            if _leftovers:
+                try:
+                    await _persist_interruption(conversation_id, _leftovers)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(
+                        "interruption_record_failed conv=%s: %s",
+                        conversation_id, e,
+                    )
+            # #1083 review (late finalization): release the claim and control
+            # state TOKEN-CHECKED. This finally can run long after a force
+            # teardown released the run (the teardown waits only 5s for the
+            # consumer's unwind); a superseded run's cleanup must never pop the
+            # newer run's _cancel_events/_steer_flags or discard its claim.
+            _release_run_state(conversation_id, _run_token)
 
 
 async def _run_agent_claimed(
@@ -2822,12 +2882,9 @@ async def _run_agent_claimed(
     # The public run_agent wrapper owns the conversation claim and releases
     # it even if cancellation arrives during this setup or finalization.
     #
-    # #1083 review: the token IS this consumption's generator-registration
-    # identity (the run_agent wrapper registered it with the claim); the
-    # finally removes the entry only while it still refers to it.
-    if run_token is not None:
-        register_run_generator(conversation_id, run_token)
-
+    # #1083 review: the run_agent wrapper registered THIS generator (paired
+    # with the claim's token) before iteration started; its finally removes
+    # the entry identity-guardedly.
     # Issue #58: nothing is created up front — the shared workspace stays
     # untouched until the first write-capable tool call. In the direct
     # world (#359/ADR-0017) the run never rebinds it: `turn_workspace`
@@ -3483,110 +3540,115 @@ async def _run_agent_claimed(
                 # closes the in-flight provider connection immediately
                 # instead of at the next event (or the 3600 s read
                 # timeout).
-                if model_override or effort_override is not None:
-                    stream = await _race_model_call(
-                        asyncio.create_task(
-                            model_client.chat(
-                                messages,
-                                tools=tools,
-                                stream=True,
-                                model=model_override,
-                                effort=effort_override,
-                            )
-                        ),
-                        cancel_ev,
-                    )
-                else:
-                    stream = await _race_model_call(
-                        asyncio.create_task(
-                            model_client.chat(messages, tools=tools, stream=True)
-                        ),
-                        cancel_ev,
-                    )
-                async for ev in _race_stream_iter(stream, cancel_ev):
-                    if ev["type"] == "model_call":
-                        # Issue #43: the chat call is dispatched and nothing
-                        # has come back yet — surface who we're waiting on.
-                        yield _ndjson(
-                            {
-                                "type": "model_call",
-                                "provider": ev.get("provider") or "",
-                                "model": ev.get("model") or "",
-                            }
+                # #1083 review (round 2): the dispatch AND the whole stream
+                # consumption run under active_model_call, so the
+                # stale-heartbeat watchdog never tears down a run whose
+                # provider is mid-prefill (reads up to 3600 s, no events).
+                with active_model_call(conversation_id):
+                    if model_override or effort_override is not None:
+                        stream = await _race_model_call(
+                            asyncio.create_task(
+                                model_client.chat(
+                                    messages,
+                                    tools=tools,
+                                    stream=True,
+                                    model=model_override,
+                                    effort=effort_override,
+                                )
+                            ),
+                            cancel_ev,
                         )
-                    elif ev["type"] == "content":
-                        acc.append(ev["text"])
-                        tail += ev["text"]
-                        while True:
-                            if say_open:
-                                close = say_close_tag.search(say_buf + tail)
-                                if close is None:
-                                    say_buf += tail
+                    else:
+                        stream = await _race_model_call(
+                            asyncio.create_task(
+                                model_client.chat(messages, tools=tools, stream=True)
+                            ),
+                            cancel_ev,
+                        )
+                    async for ev in _race_stream_iter(stream, cancel_ev):
+                        if ev["type"] == "model_call":
+                            # Issue #43: the chat call is dispatched and nothing
+                            # has come back yet — surface who we're waiting on.
+                            yield _ndjson(
+                                {
+                                    "type": "model_call",
+                                    "provider": ev.get("provider") or "",
+                                    "model": ev.get("model") or "",
+                                }
+                            )
+                        elif ev["type"] == "content":
+                            acc.append(ev["text"])
+                            tail += ev["text"]
+                            while True:
+                                if say_open:
+                                    close = say_close_tag.search(say_buf + tail)
+                                    if close is None:
+                                        say_buf += tail
+                                        tail = ""
+                                        break
+                                    combined = say_buf + tail
+                                    say_open = False
+                                    tail = combined[close.end() :]
+                                    say_buf = ""
+                                    # Continue processing text after the closing
+                                    # tag; one delta can contain multiple tags.
+                                    continue
+
+                                opening = say_open_tag.search(tail)
+                                if opening is not None:
+                                    if opening.start():
+                                        yield _ndjson(
+                                            {
+                                                "type": "text",
+                                                "text": tail[: opening.start()],
+                                            }
+                                        )
+                                    say_open = True
+                                    say_buf = tail[opening.end() :]
                                     tail = ""
-                                    break
-                                combined = say_buf + tail
-                                say_open = False
-                                tail = combined[close.end() :]
-                                say_buf = ""
-                                # Continue processing text after the closing
-                                # tag; one delta can contain multiple tags.
-                                continue
+                                    continue
 
-                            opening = say_open_tag.search(tail)
-                            if opening is not None:
-                                if opening.start():
-                                    yield _ndjson(
-                                        {
-                                            "type": "text",
-                                            "text": tail[: opening.start()],
-                                        }
-                                    )
-                                say_open = True
-                                say_buf = tail[opening.end() :]
-                                tail = ""
-                                continue
-
-                            # Hold only a trailing prefix of a possible opener.
-                            # A plain '<' or '<sa' at the delta boundary must
-                            # not escape before the rest of the tag arrives.
-                            candidate = re.search(
-                                r"<\s*(?:s(?:a(?:y)?)?)?\s*$", tail, re.I
+                                # Hold only a trailing prefix of a possible opener.
+                                # A plain '<' or '<sa' at the delta boundary must
+                                # not escape before the rest of the tag arrives.
+                                candidate = re.search(
+                                    r"<\s*(?:s(?:a(?:y)?)?)?\s*$", tail, re.I
+                                )
+                                if candidate is not None:
+                                    if candidate.start():
+                                        yield _ndjson(
+                                            {
+                                                "type": "text",
+                                                "text": tail[: candidate.start()],
+                                            }
+                                        )
+                                    tail = tail[candidate.start() :]
+                                elif tail:
+                                    yield _ndjson({"type": "text", "text": tail})
+                                    tail = ""
+                                break
+                        elif ev["type"] == "thinking":
+                            # Model reasoning stream: UI-only (telemetry tape),
+                            # never stored in the transcript.
+                            yield _ndjson({"type": "thinking", "text": ev["text"]})
+                        elif ev["type"] == "tool_calls":
+                            state["tool_calls"] = ev["tool_calls"]
+                        elif ev["type"] == "finish":
+                            state["finish"] = ev.get("reason")
+                        elif ev["type"] == "usage":
+                            state["usage"] = ev.get("usage")
+                            # #1245: persist the billed spend at the POINT OF
+                            # BILLING. The provider charges the call when the
+                            # usage chunk arrives, not when the turn finishes —
+                            # a stream that dies after the usage chunk
+                            # (cancelled, errored, budget-exhausted) keeps its
+                            # cost in the DB. add_conversation_cost is an
+                            # atomic increment, so per-call writes sum correctly.
+                            # Reused by the post-turn verifier call (#848), so a
+                            # turn's and its audit's spend land in the same total.
+                            await _record_call_usage(
+                                conversation_id, ev.get("usage") or {}
                             )
-                            if candidate is not None:
-                                if candidate.start():
-                                    yield _ndjson(
-                                        {
-                                            "type": "text",
-                                            "text": tail[: candidate.start()],
-                                        }
-                                    )
-                                tail = tail[candidate.start() :]
-                            elif tail:
-                                yield _ndjson({"type": "text", "text": tail})
-                                tail = ""
-                            break
-                    elif ev["type"] == "thinking":
-                        # Model reasoning stream: UI-only (telemetry tape),
-                        # never stored in the transcript.
-                        yield _ndjson({"type": "thinking", "text": ev["text"]})
-                    elif ev["type"] == "tool_calls":
-                        state["tool_calls"] = ev["tool_calls"]
-                    elif ev["type"] == "finish":
-                        state["finish"] = ev.get("reason")
-                    elif ev["type"] == "usage":
-                        state["usage"] = ev.get("usage")
-                        # #1245: persist the billed spend at the POINT OF
-                        # BILLING. The provider charges the call when the
-                        # usage chunk arrives, not when the turn finishes —
-                        # a stream that dies after the usage chunk
-                        # (cancelled, errored, budget-exhausted) keeps its
-                        # cost in the DB. add_conversation_cost is an
-                        # atomic increment, so per-call writes sum correctly.
-                        # Reused by the post-turn verifier call (#848), so a
-                        # turn's and its audit's spend land in the same total.
-                        await _record_call_usage(
-                            conversation_id, ev.get("usage") or {}
-                        )
                 # Flush ordinary text at EOF, but never expose a possible
                 # partial opener or an unterminated briefing.
                 if tail and not say_open:
@@ -4648,5 +4710,21 @@ async def _run_agent_claimed(
                 )
                 if file_summary:
                     await _persist_file_change_summary(conversation_id, file_summary)
+        # #1083 review (round 2): this finally can run BEFORE run_agent's
+        # (the claimed body's unwind completes first). Persist the
+        # interruption record HERE, under the same ownership guard, so the
+        # run that unwinds first owns the persist - the token guard makes
+        # whichever finally runs second a no-op instead of losing the
+        # record entirely.
+        if run_token is not None and _run_tokens.get(conversation_id) is run_token:
+            _leftovers = _drain_in_flight(conversation_id)
+            if _leftovers:
+                try:
+                    await _persist_interruption(conversation_id, _leftovers)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(
+                        "interruption_record_failed conv=%s: %s",
+                        conversation_id, e,
+                    )
         if run_token is not None:
             _release_run_state(conversation_id, run_token)

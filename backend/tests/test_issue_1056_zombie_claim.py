@@ -207,6 +207,49 @@ async def test_watchdog_does_not_fire_while_consumer_is_alive(fake_model, tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_stale_heartbeat_parked_run_survives_controlled_clock(fake_model, tmp_path, fast_watchdog):
+    """CodeRabbit round-2 test detail: the healthy-park test above cannot
+    age the heartbeat past the 300s production window without a long run.
+    Here the stale window is small (fast_watchdog) and the heartbeat is
+    AGED manually past it - the run is provably stale - yet the parked
+    gate keeps it alive. The exclusion, not the window size, is what
+    protects a run whose user is reading a question card."""
+    import time as _time
+
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("aged stale park")
+    fake_model.append([
+        {"type": "content", "text": "Question."},
+        {"type": "tool_calls", "tool_calls": [ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    events: list[str] = []
+
+    async def consume():
+        async for ev in loop.run_agent(cid, "go", str(tmp_path)):
+            events.append(ev)
+
+    task = asyncio.create_task(consume())
+    await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
+
+    # Age the heartbeat far past the (shrunken) stale window: the run is
+    # now provably stale by the clock. Several watchdog ticks pass.
+    loop._run_heartbeats[cid] = _time.monotonic() - 1000.0
+    await asyncio.sleep(0.5)
+
+    # The parked gate protects it: still claimed, still answerable.
+    assert loop.agent_is_running(cid), "stale-heartbeat teardown killed a parked run"
+    assert f"{cid}:q1" in loop._pending_answers
+
+    # The answer lands and the run completes normally.
+    assert await loop.resolve_answer(cid, "q1", "B")
+    await asyncio.wait_for(task, timeout=5)
+    assert any('"done"' in e or '"type": "done"' in e for e in events), events
+
+
+@pytest.mark.asyncio
 async def test_ignored_stop_escalates_to_force_teardown(fake_model, tmp_path, fast_watchdog):
     """The rc.70 wedge's PRIMARY recovery: the user presses Stop (cancel
     event set, endpoint 200), but the parked run's generator is never closed
@@ -223,7 +266,6 @@ async def test_ignored_stop_escalates_to_force_teardown(fake_model, tmp_path, fa
     ])
 
     gen = loop.run_agent(cid, "go", str(tmp_path))
-    loop.register_run_generator(cid, gen)
 
     async def blocked_consumer():
         # Parked inside __anext__ and never cancelled: the wedged consumer.
@@ -415,34 +457,126 @@ async def test_watchdog_persists_marker_when_consumer_blocks_on_dead_client(fake
 
 
 @pytest.mark.asyncio
-async def test_stale_run_without_a_gate_is_still_reclaimed(fake_model, tmp_path, fast_watchdog, monkeypatch):
-    """The parked-gate exclusion must not disarm the stale-heartbeat
-    watchdog itself: a run whose consumer vanished WITHOUT a gate (nothing
-    pending, no tool running) is still reclaimed after the stale window."""
+async def test_vanished_consumer_between_events_is_reclaimed(fake_model, tmp_path, fast_watchdog):
+    """The CodeRabbit round-2 shape: the consumer vanishes between events
+    without closing the generator - the run keeps producing into a dead
+    stream. The stale-heartbeat watchdog must reclaim the run through its
+    aclose() backstop (the registered (gen, token) pair), running the
+    generator's finally and releasing the claim."""
     from backend.db.database import create_conversation
 
-    cid = await create_conversation("stale no gate")
+    cid = await create_conversation("vanished between events")
+    # The run yields events continuously (no gate, no tool): the consumer
+    # dies mid-stream and the generator keeps producing until the watchdog
+    # reclaims it.
     fake_model.append([
         {"type": "content", "text": "Working on it."},
         {"type": "finish"},
     ])
 
     gen = loop.run_agent(cid, "go", str(tmp_path))
+    it = gen.__aiter__()
 
-    # A consumer that pulls ONE event and then vanishes without closing the
-    # generator - the "stopped between events" wedge shape.
+    # Drive the first event from a DEDICATED consumer task: the run
+    # registers asyncio.current_task() as its consumer, and that must be
+    # the task the test later cancels - never the test's own task (the
+    # watchdog cancels the registered consumer, which would cancel the
+    # test itself).
+    async def first_pull():
+        return await it.__anext__()
+
+    puller = asyncio.create_task(first_pull())
+    await puller  # the run claims and yields its first event
+
+    # The consumer task is cancelled while parked inside __anext__: the
+    # generator is never closed - the exact wedge shape.
     async def vanishing_consumer():
-        async for _ in gen:
-            return
+        return await it.__anext__()
 
     task = asyncio.create_task(vanishing_consumer())
-    await _wait_for(task.done)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
-    # No gate is parked (the run ended its own way) - the stale-heartbeat
-    # path must reclaim whatever state a vanished consumer leaves.
-    await _wait_for(lambda: not loop.agent_is_running(cid))
+    # The claimed generator is registered (paired with the claim token) -
+    # that is the generator the watchdog can aclose().
+    assert loop.agent_is_running(cid)
+    entry = loop._active_run_gens.get(cid)
+    assert entry is not None and entry[1] is loop._run_tokens.get(cid)
+
+    # No Stop pressed: the stale-heartbeat watchdog reclaims the run.
+    await _wait_for(lambda: not loop.agent_is_running(cid), timeout=5.0)
+    await asyncio.sleep(0.1)
     assert cid not in loop._active_run_gens
-    assert not loop._run_is_idle(cid) or cid not in loop._parked_gates
+
+
+@pytest.mark.asyncio
+async def test_watchdog_closes_the_live_generator(fake_model, tmp_path, fast_watchdog):
+    """Direct assertion on the aclose() backstop: when the force teardown
+    reaches step 2, it must call aclose() on the REGISTERED generator (the
+    CodeRabbit round-2 finding: a bare-token registration made aclose()
+    raise AttributeError and skip the close)."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("aclose backstop")
+    fake_model.append([
+        {"type": "content", "text": "Working on it."},
+        {"type": "finish"},
+    ])
+
+    closed = []
+
+    class SpyingGen:
+        """Wraps the run generator; records aclose() calls."""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __aiter__(self):
+            return self._inner.__aiter__()
+
+        async def __anext__(self):
+            return await self._inner.__anext__()
+
+        async def aclose(self):
+            closed.append(True)
+            await self._inner.aclose()
+
+    gen = SpyingGen(loop.run_agent(cid, "go", str(tmp_path)))
+    it = gen.__aiter__()
+
+    # First event from a dedicated task (the registered consumer must be
+    # a task the test controls, never the test's own).
+    async def first_pull():
+        return await it.__anext__()
+
+    puller = asyncio.create_task(first_pull())
+    await puller  # the run is now mid-flight
+
+    # The consumer dies WITHOUT closing the generator.
+    async def vanishing_consumer():
+        return await it.__anext__()
+
+    task = asyncio.create_task(vanishing_consumer())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    # Swap the registered generator for the spy (same token, so the
+    # ownership guard passes).
+    token = loop._run_tokens.get(cid)
+    loop.register_run_generator(cid, gen, token)
+
+    # The stale-heartbeat watchdog reclaims: step 2 must aclose() the spy.
+    await _wait_for(lambda: not loop.agent_is_running(cid), timeout=5.0)
+    await asyncio.sleep(0.1)
+    assert closed, "the watchdog never called aclose() on the registered generator"
 
 
 @pytest.mark.asyncio
@@ -458,21 +592,26 @@ async def test_registration_is_identity_guarded(fake_model, tmp_path, fast_watch
         return
         yield  # pragma: no cover - makes this an async generator
 
-    winner = noop_gen()
-    loser = noop_gen()
+    winner_gen = noop_gen()
+    loser_gen = noop_gen()
     # The winner claims first (as run_agent does internally, post-claim)
-    # and registers its token; the loser registers after.
+    # and registers its (generator, token) pair; the loser registers after.
     loop._running_convs.add(cid)
     token = loop._new_run_token()
     loop._run_tokens[cid] = token
-    loop.register_run_generator(cid, token)
-    assert loop._active_run_gens[cid] is token
+    loop.register_run_generator(cid, winner_gen, token)
+    assert loop._active_run_gens[cid] == (winner_gen, token)
+    # A LOST request's registration (different token) must not replace the
+    # live entry.
+    other_token = loop._new_run_token()
+    loop.register_run_generator(cid, loser_gen, other_token)
+    assert loop._active_run_gens[cid] == (winner_gen, token)
     # The loser's cleanup arrives late: identity-guarded, it must be a
     # no-op - the live entry survives.
-    loop.unregister_run_generator(cid, loser)
-    assert loop._active_run_gens[cid] is token
+    loop.unregister_run_generator(cid, loser_gen)
+    assert loop._active_run_gens[cid] == (winner_gen, token)
     # The winner's own cleanup removes its entry.
-    loop.unregister_run_generator(cid, token)
+    loop.unregister_run_generator(cid, winner_gen)
     assert cid not in loop._active_run_gens
     loop._running_convs.discard(cid)
     loop._run_tokens.pop(cid, None)
