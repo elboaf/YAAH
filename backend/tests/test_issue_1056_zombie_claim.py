@@ -502,23 +502,33 @@ async def test_vanished_consumer_between_events_is_reclaimed(fake_model, tmp_pat
         pass
 
     # The claimed generator is registered (paired with the claim token) -
-    # that is the generator the watchdog can aclose().
+    # that is the generator the watchdog can aclose(). It is still open
+    # mid-flight, so a bare claim release alone would leave it dangling.
     assert loop.agent_is_running(cid)
     entry = loop._active_run_gens.get(cid)
     assert entry is not None and entry[1] is loop._run_tokens.get(cid)
+    registered_gen = entry[0]
+    assert registered_gen.ag_frame is not None
 
     # No Stop pressed: the stale-heartbeat watchdog reclaims the run.
     await _wait_for(lambda: not loop.agent_is_running(cid), timeout=5.0)
     await asyncio.sleep(0.1)
     assert cid not in loop._active_run_gens
+    assert registered_gen.ag_frame is None, (
+        "the watchdog released the claim without closing the generator"
+    )
 
 
 @pytest.mark.asyncio
 async def test_watchdog_closes_the_live_generator(fake_model, tmp_path, fast_watchdog):
     """Direct assertion on the aclose() backstop: when the force teardown
-    reaches step 2, it must call aclose() on the REGISTERED generator (the
+    reaches step 2, it must aclose() the ORIGINALLY-REGISTERED generator (the
     CodeRabbit round-2 finding: a bare-token registration made aclose()
-    raise AttributeError and skip the close)."""
+    raise AttributeError and skip the close). The registered generator is the
+    claimed body the run_agent wrapper paired with the claim token - not a
+    wrapper around it - so this asserts that real generator's frame is gone
+    after teardown, not merely that some aclose() was observed on a stand-in.
+    """
     from backend.db.database import create_conversation
 
     cid = await create_conversation("aclose backstop")
@@ -527,25 +537,7 @@ async def test_watchdog_closes_the_live_generator(fake_model, tmp_path, fast_wat
         {"type": "finish"},
     ])
 
-    closed = []
-
-    class SpyingGen:
-        """Wraps the run generator; records aclose() calls."""
-
-        def __init__(self, inner):
-            self._inner = inner
-
-        def __aiter__(self):
-            return self._inner.__aiter__()
-
-        async def __anext__(self):
-            return await self._inner.__anext__()
-
-        async def aclose(self):
-            closed.append(True)
-            await self._inner.aclose()
-
-    gen = SpyingGen(loop.run_agent(cid, "go", str(tmp_path)))
+    gen = loop.run_agent(cid, "go", str(tmp_path))
     it = gen.__aiter__()
 
     # First event from a dedicated task (the registered consumer must be
@@ -568,15 +560,25 @@ async def test_watchdog_closes_the_live_generator(fake_model, tmp_path, fast_wat
     except asyncio.CancelledError:
         pass
 
-    # Swap the registered generator for the spy (same token, so the
-    # ownership guard passes).
-    token = loop._run_tokens.get(cid)
-    loop.register_run_generator(cid, gen, token)
+    # The claimed generator is registered (paired with the claim token) and
+    # still OPEN - the run is mid-flight, parked inside its own body. This is
+    # the generator the watchdog must aclose().
+    assert loop.agent_is_running(cid)
+    entry = loop._active_run_gens.get(cid)
+    assert entry is not None and entry[1] is loop._run_tokens.get(cid)
+    registered_gen = entry[0]
+    assert registered_gen.ag_frame is not None, (
+        "the registered generator should be live mid-flight"
+    )
 
-    # The stale-heartbeat watchdog reclaims: step 2 must aclose() the spy.
+    # The stale-heartbeat watchdog reclaims: step 2 must aclose() the
+    # registered generator, running its finally.
     await _wait_for(lambda: not loop.agent_is_running(cid), timeout=5.0)
     await asyncio.sleep(0.1)
-    assert closed, "the watchdog never called aclose() on the registered generator"
+    assert cid not in loop._active_run_gens
+    assert registered_gen.ag_frame is None, (
+        "the watchdog never closed the originally-registered generator"
+    )
 
 
 @pytest.mark.asyncio
@@ -868,9 +870,15 @@ async def test_new_claim_during_teardown_keeps_a_live_watchdog(fast_watchdog):
     assert wd_entry[1] is token_b
     assert loop._run_tokens.get(cid) is token_b, "the old teardown released B's claim"
 
-    # Cleanup.
+    # Cleanup: pop the exited watchdog's registry entry, gather the lingering
+    # consumer, and release B's claim. The manual _running_convs.add above has
+    # no automatic release (A's teardown release is token-mismatched against
+    # B), so without this the claim leaks into later tests that reuse the
+    # conversation id and get a spurious "already running" busy error.
     loop.disarm_run_watchdog(cid)
     await asyncio.gather(consumer_task, return_exceptions=True)
+    loop._run_consumers.pop(cid, None)
+    loop._release_run_state(cid, token_b)
 
 
 @pytest.mark.asyncio
