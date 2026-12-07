@@ -75,6 +75,11 @@ log = logging.getLogger("yaah.loop")
 # be garbage-collected mid-run.
 _extract_tasks: set[asyncio.Task] = set()
 
+# Strong references to fire-and-forget usage-persistence tasks (rc.71 fix):
+# a detached create_task can be GC'd before the UPDATE commits, stranding the
+# context_tokens readout. Same pattern as extraction tasks.
+_usage_tasks: set[asyncio.Task] = set()
+
 # #852 follow-up (#883): one compaction circuit breaker per conversation. The
 # breaker opens after a few consecutive failed summary calls so a broken
 # summarizer stops looping forever; a single success closes it again.
@@ -100,6 +105,16 @@ def _extract_done(task: asyncio.Task) -> None:
     if not task.cancelled() and task.exception() is not None:
         log.warning(
             "memory extraction task failed: %s", task.exception()
+        )
+
+
+def _usage_done(task: asyncio.Task) -> None:
+    """done_callback for usage-persistence tasks: drop the strong ref and
+    retrieve the exception so a transient DB error logs instead of vanishing."""
+    _usage_tasks.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        log.warning(
+            "usage persistence task failed: %s", task.exception()
         )
 
 
@@ -3341,11 +3356,13 @@ async def _run_agent_claimed(
                     or load_config().get("model")
                     or None
                 )
-                asyncio.create_task(
+                _usage_task = asyncio.create_task(
                     set_conversation_usage(
                         conversation_id, int(usage["prompt_tokens"]), _model_id
                     )
                 )
+                _usage_tasks.add(_usage_task)
+                _usage_task.add_done_callback(_usage_done)
 
                 # Accumulate billed cost and completion tokens for this turn
                 # (#627). cost is per-call authoritative from OpenRouter;
@@ -4205,6 +4222,7 @@ async def _run_agent_claimed(
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the
         # failure the transcript would read as if the turn never happened.
+        log.exception("turn failed with model error", exc_info=e)
         await add_message(conversation_id, "system", f"turn failed: {e}")
         async for _fev in _finalize_file_changes():
             yield _fev
@@ -4219,6 +4237,9 @@ async def _run_agent_claimed(
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     except Exception as e:  # noqa: BLE001
+        # Log the full traceback so transient failures (like SQLITE_BUSY) are
+        # diagnosable from the log; the user-visible message stays concise.
+        log.exception("turn failed with unexpected error", exc_info=e)
         await add_message(
             conversation_id, "system", f"turn failed: {type(e).__name__}: {e}"
         )
