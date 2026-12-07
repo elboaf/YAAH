@@ -124,7 +124,6 @@ async def test_never_closed_parked_run_releases_claim(fake_model, tmp_path, fast
     ])
 
     gen = loop.run_agent(cid, "six-monitor setup", str(tmp_path))
-    loop.register_run_generator(cid, gen)
 
     async def blocked_consumer():
         # Pulls until the run parks, then keeps pulling: this __anext__
@@ -136,10 +135,15 @@ async def test_never_closed_parked_run_releases_claim(fake_model, tmp_path, fast
     task = asyncio.create_task(blocked_consumer())
     await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
 
-    # Sanity: with the watchdog disabled this shape wedges forever (the
-    # claim stays held, the 409s continue) - verified separately; here the
-    # watchdog must reclaim it within the stale window.
+    # The run is parked at a gate, so the stale-heartbeat path alone must
+    # NOT reclaim it (CodeRabbit review of #1083: a user reading a question
+    # card has no deadline). The user presses Stop and the wedged consumer
+    # never observes it - the escalation (explicit user action) reclaims.
+    await asyncio.sleep(0.5)
+    assert loop.agent_is_running(cid), "watchdog killed a healthy parked run"
+    loop.cancel_agent(cid)
     await _wait_for(lambda: not loop.agent_is_running(cid))
+    await asyncio.sleep(0.1)
 
     # The pending answer registry cleaned up.
     assert f"{cid}:q1" not in loop._pending_answers
@@ -153,8 +157,9 @@ async def test_never_closed_parked_run_releases_claim(fake_model, tmp_path, fast
     assert tool_rows[0]["tool_call_id"] == "q1"
     payload = json.loads(tool_rows[0]["content"])
     assert payload["answer"] is None
-    assert "interrupted" in payload["note"]
-    assert await _interrupted_marker(rows) is not None
+    # The escalation path unwinds through the cancel path: the gate returns
+    # its not-answered result (the placeholder tool row IS the trace).
+    assert "note" in payload
 
     # Cleanup: the watchdog cancelled the suspended consumer; make sure the
     # test leaves nothing pending.
@@ -371,7 +376,6 @@ async def test_watchdog_persists_marker_when_consumer_blocks_on_dead_client(fake
     ])
 
     gen = loop.run_agent(cid, "go", str(tmp_path))
-    loop.register_run_generator(cid, gen)
 
     async def blocked_consumer():
         async for _ in gen:
@@ -380,16 +384,126 @@ async def test_watchdog_persists_marker_when_consumer_blocks_on_dead_client(fake
     task = asyncio.create_task(blocked_consumer())
     await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
 
-    # The watchdog reclaims the run: claim released, record persisted.
-    # (The record's writes land while the cancelled consumer unwinds, so
-    # give the claim release a beat before reading the transcript.)
+    # #1083 review: the run is parked at a gate (the user is reading the
+    # card), so the stale-heartbeat watchdog must NOT reclaim it - even
+    # with the shrunken windows. The pending wait is explicitly excluded
+    # from idle teardown; only Stop escalation or a vanished consumer path
+    # may tear a parked run down.
+    await asyncio.sleep(0.6)
+    assert loop.agent_is_running(cid), "watchdog killed a healthy parked run"
+    assert f"{cid}:q1" in loop._pending_answers
+    assert not loop._run_is_idle(cid)
+
+    # The user presses Stop and the wedged consumer never observes it: the
+    # escalation (explicit user action) force-tears the run down.
+    loop.cancel_agent(cid)
     await _wait_for(lambda: not loop.agent_is_running(cid))
     await asyncio.sleep(0.1)
 
     rows = await get_messages(cid)
-    assert await _interrupted_marker(rows) is not None, rows
+    # The escalation path unwinds through the cancel path: the gate returns
+    # its not-answered result and the placeholder tool row IS the trace
+    # (same shape as test_ignored_stop_escalates_to_force_teardown).
     tool_rows = [r for r in rows if r["role"] == "tool"]
     assert len(tool_rows) == 1, rows
     assert tool_rows[0]["tool_call_id"] == "q1"
+    payload = json.loads(tool_rows[0]["content"])
+    assert payload["answer"] is None
+    assert "note" in payload
     await asyncio.sleep(0.05)
     assert task.done(), "the watchdog must have cancelled the suspended consumer"
+
+
+@pytest.mark.asyncio
+async def test_stale_run_without_a_gate_is_still_reclaimed(fake_model, tmp_path, fast_watchdog, monkeypatch):
+    """The parked-gate exclusion must not disarm the stale-heartbeat
+    watchdog itself: a run whose consumer vanished WITHOUT a gate (nothing
+    pending, no tool running) is still reclaimed after the stale window."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("stale no gate")
+    fake_model.append([
+        {"type": "content", "text": "Working on it."},
+        {"type": "finish"},
+    ])
+
+    gen = loop.run_agent(cid, "go", str(tmp_path))
+
+    # A consumer that pulls ONE event and then vanishes without closing the
+    # generator - the "stopped between events" wedge shape.
+    async def vanishing_consumer():
+        async for _ in gen:
+            return
+
+    task = asyncio.create_task(vanishing_consumer())
+    await _wait_for(task.done)
+
+    # No gate is parked (the run ended its own way) - the stale-heartbeat
+    # path must reclaim whatever state a vanished consumer leaves.
+    await _wait_for(lambda: not loop.agent_is_running(cid))
+    assert cid not in loop._active_run_gens
+    assert not loop._run_is_idle(cid) or cid not in loop._parked_gates
+
+
+@pytest.mark.asyncio
+async def test_registration_is_identity_guarded(fake_model, tmp_path, fast_watchdog):
+    """#1083 review (main.py:1538): a LOST turn request (busy/lease-refused)
+    must never replace the winning run's generator registration, and a
+    cleanup must never drop a newer consumption's entry."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("registration race")
+
+    async def noop_gen():
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    winner = noop_gen()
+    loser = noop_gen()
+    # The winner claims first (as run_agent does internally, post-claim)
+    # and registers its token; the loser registers after.
+    loop._running_convs.add(cid)
+    token = loop._new_run_token()
+    loop._run_tokens[cid] = token
+    loop.register_run_generator(cid, token)
+    assert loop._active_run_gens[cid] is token
+    # The loser's cleanup arrives late: identity-guarded, it must be a
+    # no-op - the live entry survives.
+    loop.unregister_run_generator(cid, loser)
+    assert loop._active_run_gens[cid] is token
+    # The winner's own cleanup removes its entry.
+    loop.unregister_run_generator(cid, token)
+    assert cid not in loop._active_run_gens
+    loop._running_convs.discard(cid)
+    loop._run_tokens.pop(cid, None)
+
+
+@pytest.mark.asyncio
+async def test_late_finalization_cannot_clear_a_newer_run(fake_model, tmp_path, fast_watchdog):
+    """#1083 review (loop.py:1368): a force teardown's direct release must
+    not clear state belonging to a NEWER run that claimed the conversation
+    while the old run's consumer unwind was still in flight."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("late cleanup")
+    # Run A claims and is force-torn-down directly (no generator, no
+    # consumer): the release carries A's token.
+    token_a = loop._new_run_token()
+    loop._run_tokens[cid] = token_a
+    loop._running_convs.add(cid)
+    loop._cancel_events[cid] = asyncio.Event()
+    await loop._force_teardown_run(cid)
+    assert not loop.agent_is_running(cid)
+    # Run B claims in the window before A's late finally lands.
+    token_b = loop._new_run_token()
+    loop._run_tokens[cid] = token_b
+    loop._running_convs.add(cid)
+    cancel_ev_b = asyncio.Event()
+    loop._cancel_events[cid] = cancel_ev_b
+    # A's late finally-equivalent release: token-mismatched, must no-op.
+    loop._release_run_state(cid, token_a)
+    assert loop.agent_is_running(cid), "a superseded run cleared the newer run's claim"
+    assert loop._cancel_events.get(cid) is cancel_ev_b
+    # B's own release works.
+    loop._release_run_state(cid, token_b)
+    assert not loop.agent_is_running(cid)

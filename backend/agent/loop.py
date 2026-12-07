@@ -18,6 +18,7 @@ Emits JSON-line events for the frontend:
 """
 
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -1232,10 +1233,54 @@ _active_run_gens: dict[int, object] = {}
 _run_consumers: dict[int, asyncio.Task] = {}
 # conv -> the watchdog task watching it. One per claimed conversation.
 _watchdog_tasks: dict[int, asyncio.Task] = {}
+# conv -> the run's parked gate wait (ask_user / approval / plan mode): the
+# run is alive and HEALTHY while the user reads a card. These waits have no
+# deadline by design, so they must not count as "idle" for the stale-
+# heartbeat teardown - a question the user takes an hour to answer is not a
+# zombie claim (the wedge this watchdog exists for is a VANISHED consumer,
+# which Stop escalation reclaims). Registered around the future wait itself,
+# cleared the moment the answer lands.
+_parked_gates: dict[int, int] = {}
 # conv -> the run's live execute_tool tasks (the direct-dispatch path).
 # The watchdog uses this to tell "tool still running" (leave it alone) from
 # "run idle/parked" (force-tear-down territory).
 _tool_tasks: dict[int, set[asyncio.Task]] = {}
+# conv -> the token of the run that currently holds the claim. The claim is
+# a set (membership only), so a superseded run's late cleanup - its
+# generator's finally, which can outlast a force teardown's 5s consumer
+# unwind on slow file-change snapshotting - would otherwise pop the NEW
+# run's _cancel_events/_steer_flags and discard its _running_convs entry.
+# Every cleanup is token-checked: it only ever releases its OWN run.
+_run_tokens: dict[int, object] = {}
+
+
+def _new_run_token() -> object:
+    return object()
+
+
+def _release_run_state(conversation_id: int, token) -> None:
+    """Release a run's claim and control state - ONLY if the token matches
+    the run that currently holds the claim (CodeRabbit review of #1083: a
+    superseded run's late finally must never clear a newer run's entries).
+    Identity-guarded pops keep this safe against same-token clobbering too.
+    """
+    if _run_tokens.get(conversation_id) is not token:
+        return  # a newer run holds the claim; this cleanup is not ours
+    _run_tokens.pop(conversation_id, None)
+    _running_convs.discard(conversation_id)
+    _run_loops.pop(conversation_id, None)
+    _cancel_events.pop(conversation_id, None)
+    _steer_flags.pop(conversation_id, None)
+    _run_heartbeats.pop(conversation_id, None)
+    _tool_tasks.pop(conversation_id, None)
+    _parked_gates.pop(conversation_id, None)
+    if _active_run_gens.get(conversation_id) is token:
+        _active_run_gens.pop(conversation_id, None)
+    # Settle any parked answer futures so nobody waits on a dead run.
+    for key in [k for k in _pending_answers if k.startswith(f"{conversation_id}:")]:
+        fut = _pending_answers.pop(key)
+        if not fut.done():
+            fut.cancel()
 
 
 def _beat(conversation_id: int) -> None:
@@ -1246,8 +1291,24 @@ def _beat(conversation_id: int) -> None:
 def register_run_generator(conversation_id: int, gen) -> None:
     """Hand the watchdog the live generator of a consumption so it can tear
     it down if the run's consumer vanishes. Stream entry points call this
-    right after creating run_agent(...); the run's finally clears it."""
+    right after creating run_agent(...); the run's finally clears it.
+
+    Identity-guarded on the REMOVAL side (unregister_run_generator) and on
+    the watchdog's aclose() side (it checks the claim still belongs to the
+    registered consumption before closing it): two turn requests can pass
+    the early agent_is_running check before either claims the run, so a
+    LOST request's registration must not leave the watchdog closing the
+    wrong (already-refused) generator while the live run stayed suspended
+    (CodeRabbit review of #1083)."""
     _active_run_gens[conversation_id] = gen
+
+
+def unregister_run_generator(conversation_id: int, gen) -> None:
+    """Remove a consumption's generator registration - but only if the
+    entry still refers to THIS generator, so a cleanup never drops a
+    newer consumption's entry."""
+    if _active_run_gens.get(conversation_id) is gen:
+        _active_run_gens.pop(conversation_id, None)
 
 
 def arm_run_watchdog(conversation_id: int) -> None:
@@ -1266,8 +1327,31 @@ def arm_run_watchdog(conversation_id: int) -> None:
 def disarm_run_watchdog(conversation_id: int) -> None:
     """Stop watching a conversation (its run ended normally)."""
     task = _watchdog_tasks.pop(conversation_id, None)
-    if task is not None and not task.done():
+    # Never cancel SELF: when the force teardown closes the generator, the
+    # generator's finally runs INSIDE the watchdog task, so this can be
+    # called with the watchdog itself as the current task. Cancelling here
+    # would deliver the CancelledError at the finally's next await -
+    # possibly inside _persist_interruption - before the claim released.
+    if task is not None and not task.done() and task is not asyncio.current_task():
         task.cancel()
+
+
+@contextlib.contextmanager
+def parked_gate(conversation_id: int):
+    """Mark the conversation as parked at a gate (ask_user / approval /
+    plan-mode wait) for the duration of the enclosed await. The stale-
+    heartbeat watchdog excludes parked runs from idle teardown: those waits
+    have no deadline by design, and only a vanished consumer (or an explicit
+    Stop, via the escalation) may reclaim them."""
+    _parked_gates[conversation_id] = _parked_gates.get(conversation_id, 0) + 1
+    try:
+        yield
+    finally:
+        n = _parked_gates.get(conversation_id, 1) - 1
+        if n > 0:
+            _parked_gates[conversation_id] = n
+        else:
+            _parked_gates.pop(conversation_id, None)
 
 
 def _register_tool_task(conversation_id: int, task: asyncio.Task) -> None:
@@ -1278,10 +1362,15 @@ def _register_tool_task(conversation_id: int, task: asyncio.Task) -> None:
 
 
 def _run_is_idle(conversation_id: int) -> bool:
-    """True when the run is NOT executing a tool - it is parked at a gate,
-    between steps, or suspended. Only an idle run with a stale heartbeat is
-    force-torn-down; a run with a live tool task is the run's own teardown
-    machinery's responsibility (and the watchdog must not race it)."""
+    """True when the run is NOT executing a tool and NOT parked at a gate -
+    it is between steps or suspended. Only an idle run with a stale
+    heartbeat is force-torn-down; a run with a live tool task is the run's
+    own teardown machinery's responsibility (and the watchdog must not race
+    it). A run parked at a gate (ask_user / approval / plan-mode wait) is
+    healthy by definition - the user is reading a card, with no deadline -
+    so it never counts as idle (CodeRabbit review of #1083)."""
+    if _parked_gates.get(conversation_id, 0) > 0:
+        return False
     tasks = _tool_tasks.get(conversation_id)
     if tasks and any(not t.done() for t in tasks):
         return False
@@ -1374,15 +1463,25 @@ async def _force_teardown_run(conversation_id: int) -> None:
     #    between events), aclose() runs the finally here.
     gen = _active_run_gens.pop(conversation_id, None)
     if gen is not None:
-        try:
-            await gen.aclose()
-        except Exception as e:  # noqa: BLE001 - fall through to direct release
-            log.warning(
-                "run_watchdog: aclose failed for conv=%s: %s",
-                conversation_id, e,
-            )
-        if conversation_id not in _running_convs:
-            return  # the generator's finally did the whole job
+        # Identity-guard (#1083 review): a registration can belong to a
+        # LOST consumption (two turn requests raced the early running
+        # check; the loser registered after the winner). Closing it would
+        # run its busy-refusal finally - harmless but pointless - while
+        # the LIVE run stays suspended. Only close when the claim still
+        # belongs to this consumption's token; a token mismatch means the
+        # registered generator is not the wedged run, so fall to the
+        # direct release, which is token-checked too.
+        _token = _run_tokens.get(conversation_id)
+        if gen is _token:
+            try:
+                await gen.aclose()
+            except Exception as e:  # noqa: BLE001 - fall through to direct release
+                log.warning(
+                    "run_watchdog: aclose failed for conv=%s: %s",
+                    conversation_id, e,
+                )
+            if conversation_id not in _running_convs:
+                return  # the generator's finally did the whole job
     # 3. Direct release: no generator to close (or both paths failed).
     #    Persist the trace the finally would have written, then release.
     leftovers = _drain_in_flight(conversation_id)
@@ -1394,17 +1493,10 @@ async def _force_teardown_run(conversation_id: int) -> None:
                 "interruption_record_failed conv=%s: %s",
                 conversation_id, e,
             )
-    _running_convs.discard(conversation_id)
-    _run_loops.pop(conversation_id, None)
-    _cancel_events.pop(conversation_id, None)
-    _steer_flags.pop(conversation_id, None)
-    _run_heartbeats.pop(conversation_id, None)
-    _tool_tasks.pop(conversation_id, None)
-    # Settle any parked answer futures so nobody waits on a dead run.
-    for key in [k for k in _pending_answers if k.startswith(f"{conversation_id}:")]:
-        fut = _pending_answers.pop(key)
-        if not fut.done():
-            fut.cancel()
+    # Token-checked release: if a NEWER run claimed the conversation while
+    # this teardown was waiting for the old consumer's unwind (the 5s
+    # window above), this must not clear the newer run's state.
+    _release_run_state(conversation_id, _run_tokens.get(conversation_id))
 
 
 def agent_is_running(conversation_id: int) -> bool:
@@ -1539,9 +1631,14 @@ async def _wait_answer(
         _remote_pending_answers.add(parked)
     cancel_task = asyncio.create_task(cancel_ev.wait())
     try:
-        done, _ = await asyncio.wait(
-            {fut, cancel_task}, return_when=asyncio.FIRST_COMPLETED
-        )
+        # Mark the run parked at a gate for the duration of the wait: the
+        # stale-heartbeat watchdog must never reclaim a healthy run whose
+        # user is still reading the card (no deadline exists here by design;
+        # CodeRabbit review of #1083).
+        with parked_gate(conversation_id):
+            done, _ = await asyncio.wait(
+                {fut, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+            )
         if fut in done:
             return fut
         # Issue #811: distinguish user stop/cancel (cancel_ev set) from
@@ -2590,6 +2687,14 @@ async def run_agent(
     # AFTER the claim succeeds - a lease-refused or busy attempt must not
     # leave an owner-loop entry for a run that never started, and must
     # not overwrite the live entry of the run that holds the claim.
+    # #1083 review: the claim gets a unique release TOKEN here, before any
+    # registration. This run's finally - and the claimed body's late
+    # file-change finalization - are token-checked against it, so a cleanup
+    # that runs LATE (a force teardown waits only 5s for the consumer's
+    # unwind while file-change snapshotting can take longer) can never
+    # clear a NEWER run's state.
+    _run_token = _new_run_token()
+    _run_tokens[conversation_id] = _run_token
     register_run_loop(conversation_id)
     # #1056 residual: arm the consumer-liveness watchdog with the claim. If
     # the consumer of this stream vanishes without closing the generator
@@ -2624,6 +2729,7 @@ async def run_agent(
             effort_override=effort_override,
             subagent_scope=subagent_scope,
             user_meta=user_meta,
+            run_token=_run_token,
         ):
             # #1056 residual: every delivered event is a liveness proof -
             # the consumer is still consuming. Refresh the heartbeat so the
@@ -2633,15 +2739,11 @@ async def run_agent(
     finally:
         unregister_run_loop(conversation_id)
         disarm_run_watchdog(conversation_id)
-        _run_heartbeats.pop(conversation_id, None)
-        _active_run_gens.pop(conversation_id, None)
         # #1056 residual: drop the driver-task registration. Guarded by
         # identity: the watchdog may have replaced the entry with a newer
         # consumption's task, and this finally must not clobber it.
         if _run_consumers.get(conversation_id) is _driver_task:
             _run_consumers.pop(conversation_id, None)
-        _cancel_events.pop(conversation_id, None)
-        _steer_flags.pop(conversation_id, None)
         # #1056: a run that ends with tool calls still in flight was torn
         # down mid-tool (stream death, crash, Stop) - persist the trace a
         # silent teardown used to leave behind. Best-effort: the claim
@@ -2655,7 +2757,12 @@ async def run_agent(
                     "interruption_record_failed conv=%s: %s",
                     conversation_id, e,
                 )
-        _running_convs.discard(conversation_id)
+        # #1083 review (late finalization): release the claim and control
+        # state TOKEN-CHECKED. This finally can run long after a force
+        # teardown released the run (the teardown waits only 5s for the
+        # consumer's unwind); a superseded run's cleanup must never pop the
+        # newer run's _cancel_events/_steer_flags or discard its claim.
+        _release_run_state(conversation_id, _run_token)
 
 
 async def _run_agent_claimed(
@@ -2675,6 +2782,11 @@ async def _run_agent_claimed(
     # the turn runs there. '' = sub-agent: auto (global setting > parent).
     subagent_scope: str = "",
     user_meta: dict | None = None,
+    # #1083 review: the release token taken by the run_agent wrapper when
+    # the claim succeeded. Every cleanup this generator performs (its own
+    # finally, the late file-change finalization) is token-checked against
+    # it, so a superseded run can never clear a newer run's state.
+    run_token: object = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -2709,6 +2821,12 @@ async def _run_agent_claimed(
     # reaches the model through the replayed history below).
     # The public run_agent wrapper owns the conversation claim and releases
     # it even if cancellation arrives during this setup or finalization.
+    #
+    # #1083 review: the token IS this consumption's generator-registration
+    # identity (the run_agent wrapper registered it with the claim); the
+    # finally removes the entry only while it still refers to it.
+    if run_token is not None:
+        register_run_generator(conversation_id, run_token)
 
     # Issue #58: nothing is created up front — the shared workspace stays
     # untouched until the first write-capable tool call. In the direct
@@ -4310,6 +4428,15 @@ async def _run_agent_claimed(
                         chat_scope=subagent_scope,
                     )
                 )
+                # #1083 review: a sub-agent batch is active tool work for its
+                # FULL lifetime. Its execute_tool calls do not go through
+                # _execute_with_progress, so without this registration a
+                # silently-running batch (no parent-stream events) would look
+                # idle to the liveness watchdog and be force-torn down
+                # mid-tool. The done callback removes it when the batch ends;
+                # an explicit Stop still escalates first.
+                if conversation_id is not None:
+                    _register_tool_task(conversation_id, batch)
 
                 async def _persist_spawn_result(
                     tc: dict, result: dict, *, duration_ms: int | None = None
@@ -4508,13 +4635,18 @@ async def _run_agent_claimed(
             # to receive an event; persistence makes the summary available on
             # the next history load without yielding from async-generator
             # finalization.
-            file_summary = await _emit_file_changes(
-                conversation_id,
-                turn_workspace,
-                change_baseline,
-            )
-            if file_summary:
-                await _persist_file_change_summary(conversation_id, file_summary)
-        _cancel_events.pop(conversation_id, None)
-        _steer_flags.pop(conversation_id, None)
-        _running_convs.discard(conversation_id)
+            #
+            # #1083 review: token-guarded. A force teardown that outlasted
+            # its 5s consumer-unwind wait may have released this run and
+            # let a NEWER run claim the conversation; this late snapshot
+            # must not pop the newer run's control state or drop its claim.
+            if run_token is not None and _run_tokens.get(conversation_id) is run_token:
+                file_summary = await _emit_file_changes(
+                    conversation_id,
+                    turn_workspace,
+                    change_baseline,
+                )
+                if file_summary:
+                    await _persist_file_change_summary(conversation_id, file_summary)
+        if run_token is not None:
+            _release_run_state(conversation_id, run_token)

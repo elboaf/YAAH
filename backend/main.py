@@ -1526,16 +1526,16 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             pass
     # #1056 residual: register the live generator so the consumer-liveness
     # watchdog can tear it down if this stream's consumer vanishes without
-    # closing the generator (the rc.70 zombie-claim wedge).
-    from backend.agent.loop import register_run_generator
-
+    # closing the generator (the rc.70 zombie-claim wedge). The registration
+    # happens INSIDE run_agent, after the atomic claim - and is identity-
+    # guarded, so a lost (busy/lease-refused) request can never replace the
+    # winning run's registration (#1083 review).
     _run_gen = run_agent(conversation_id, body.message, turn_workspace,
                          image_paths=image_paths, skill_names=body.skills,
                          attachments=body.attachments,
                          persist_user=not body.resume,
                          model_override=turn_model, effort_override=turn_effort,
                          subagent_scope=subagent_scope)
-    register_run_generator(conversation_id, _run_gen)
     return StreamingResponse(
         _bridge_run_stream(_run_gen),
         media_type="application/x-ndjson",
@@ -3856,14 +3856,13 @@ async def api_remote_host_turn(conversation_id: int, body: RemoteHostTurn):
     turn_model = qualify_model_scope(body.model_override) or turn_model
     set_last_workspace(turn_workspace)
     await touch_workspace(turn_workspace or None)
-    # #1056 residual: register the live generator for the watchdog (same
-    # contract as the desktop turn route above).
-    from backend.agent.loop import register_run_generator
-
+    # #1056 residual: the watchdog registration happens INSIDE run_agent,
+    # after the atomic claim, and is identity-guarded (same contract as the
+    # desktop turn route above - a lost request never replaces the winning
+    # run's registration; #1083 review).
     _run_gen = run_agent(conversation_id, body.message, turn_workspace,
                          model_override=turn_model, effort_override=turn_effort,
                          subagent_scope=subagent_scope)
-    register_run_generator(conversation_id, _run_gen)
     return StreamingResponse(
         _bridge_run_stream(_run_gen),
         media_type="application/x-ndjson",
