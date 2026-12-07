@@ -4251,15 +4251,17 @@ async def _run_agent_claimed(
                         conversation_id, file_summary
                     )
         finally:
-            # Control-event cleanup and the claim release are UNCONDITIONAL.
-            # A consumer disconnect (the wedge) is delivered by Starlette's
-            # BaseHTTPMiddleware as a cancel scope: CancelledError - a
-            # BaseException - is re-raised at the file-accounting awaits
-            # above and would otherwise skip these, leaking the control
-            # events. run_agent's finally is the guaranteed claim-release
-            # backstop, but this finally owns these entries on the normal
-            # path and must not rely on the outer one when its own teardown
-            # await is cancelled.
+            # Control-event cleanup is UNCONDITIONAL. A consumer disconnect
+            # (the wedge) is delivered by Starlette's BaseHTTPMiddleware as a
+            # cancel scope: CancelledError - a BaseException - is re-raised at
+            # the file-accounting awaits above and would otherwise skip these,
+            # leaking the control events. The CLAIM is deliberately NOT
+            # released here: _running_convs is a bare set of conversation ids
+            # with no per-run ownership token, so this run's late finally
+            # could discard a REPLACEMENT run's claim (it can resume after a
+            # second cancellation has let a new run claim the conversation).
+            # run_agent - which takes the claim and whose finally always runs
+            # last - owns the release, including its nested finally so a
+            # cancellation during persistence still releases it.
             _cancel_events.pop(conversation_id, None)
             _steer_flags.pop(conversation_id, None)
-            _running_convs.discard(conversation_id)
