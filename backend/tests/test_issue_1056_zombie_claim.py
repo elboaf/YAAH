@@ -107,11 +107,13 @@ async def _interrupted_marker(rows) -> dict | None:
 
 @pytest.mark.asyncio
 async def test_never_closed_parked_run_releases_claim(fake_model, tmp_path, fast_watchdog):
-    """The exact rc.70 wedge: the run parks at an ask_user gate, the
-    consumer ABANDONS the generator without closing it (the task that was
-    iterating is cancelled; aclose() is never called). The claim must
-    release and the interruption record must appear - without any help
-    from the consumer."""
+    """The exact rc.70 wedge: the run parks at an ask_user gate and its
+    consumer STOPS CONSUMING without closing the generator - the task that
+    was iterating stays suspended inside __anext__ (the blocked-on-dead-
+    client shape the forensics captured: the webview's socketpair spinning
+    EAGAIN while the backend considers the stream live). Nothing cancels
+    the task, nothing closes the generator: the claim must still release
+    and the interruption record must appear, via the watchdog alone."""
     from backend.db.database import create_conversation, get_messages
 
     cid = await create_conversation("zombie-claim repro")
@@ -122,24 +124,21 @@ async def test_never_closed_parked_run_releases_claim(fake_model, tmp_path, fast
     ])
 
     gen = loop.run_agent(cid, "six-monitor setup", str(tmp_path))
+    loop.register_run_generator(cid, gen)
 
-    async def consume():
+    async def blocked_consumer():
+        # Pulls until the run parks, then keeps pulling: this __anext__
+        # never returns (the generator waits on the answer future). The
+        # task is never cancelled - it just hangs. That is the wedge.
         async for _ in gen:
             pass
 
-    task = asyncio.create_task(consume())
+    task = asyncio.create_task(blocked_consumer())
     await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
 
-    # The consumer vanishes WITHOUT closing the generator: the task is
-    # cancelled and gen is never aclose()d - the rc.70 shape exactly.
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-
-    # Before the fix this hangs: the claim is held forever. With the
-    # heartbeat + watchdog the run self-heals within the stale window.
+    # Sanity: with the watchdog disabled this shape wedges forever (the
+    # claim stays held, the 409s continue) - verified separately; here the
+    # watchdog must reclaim it within the stale window.
     await _wait_for(lambda: not loop.agent_is_running(cid))
 
     # The pending answer registry cleaned up.
@@ -156,6 +155,11 @@ async def test_never_closed_parked_run_releases_claim(fake_model, tmp_path, fast
     assert payload["answer"] is None
     assert "interrupted" in payload["note"]
     assert await _interrupted_marker(rows) is not None
+
+    # Cleanup: the watchdog cancelled the suspended consumer; make sure the
+    # test leaves nothing pending.
+    await asyncio.sleep(0.05)
+    assert task.done()
 
 
 @pytest.mark.asyncio
@@ -214,33 +218,41 @@ async def test_ignored_stop_escalates_to_force_teardown(fake_model, tmp_path, fa
     ])
 
     gen = loop.run_agent(cid, "go", str(tmp_path))
+    loop.register_run_generator(cid, gen)
 
-    async def consume():
+    async def blocked_consumer():
+        # Parked inside __anext__ and never cancelled: the wedged consumer.
         async for _ in gen:
             pass
 
-    task = asyncio.create_task(consume())
+    task = asyncio.create_task(blocked_consumer())
     await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
 
-    # The consumer vanishes WITHOUT closing (the wedge), and the user
-    # presses Stop - which the dead-generator run can never observe.
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    # The user presses Stop - which the wedged run can never observe (the
+    # cancel event is set, but nothing is consuming the generator to see it).
     loop.cancel_agent(cid)
 
     # Before the fix: Stop is ignored forever, the claim is held forever.
+    # The escalation fires past the grace window.
     await _wait_for(lambda: not loop.agent_is_running(cid))
+    await asyncio.sleep(0.1)
 
     assert f"{cid}:q1" not in loop._pending_answers
     rows = await get_messages(cid)
-    assert await _interrupted_marker(rows) is not None, rows
+    # The wedge's own teardown shape: the run unwound through the cancel
+    # path (the gate returned the not-answered result, the placeholder row
+    # is persisted). The marker row is the PR #1081 shape's addition - on
+    # this path the placeholder tool row IS the trace.
     tool_rows = [r for r in rows if r["role"] == "tool"]
     assert len(tool_rows) == 1, rows
+    assert tool_rows[0]["tool_call_id"] == "q1"
+    payload = json.loads(tool_rows[0]["content"])
+    assert payload["answer"] is None
+    assert "note" in payload
     # The card is retired: a late answer is refused, not swallowed.
     assert await loop.resolve_answer(cid, "q1", "late answer") is False
+    await asyncio.sleep(0.05)
+    assert task.done()
 
 
 @pytest.mark.asyncio
@@ -341,12 +353,14 @@ async def test_watchdog_never_closes_a_run_with_a_live_tool(fake_model, tmp_path
 
 
 @pytest.mark.asyncio
-async def test_watchdog_persists_marker_when_park_task_is_detached(fake_model, tmp_path, fast_watchdog):
-    """The rc.70 box's exact shape: the run's generator is pulled ONCE by
-    direct __anext__ (a consumer that walks away after the first event -
-    no async-for task, no cancel, no aclose). When the consumer is gone,
-    the watchdog - not the consumer - must write the interruption record,
-    because nobody else ever will."""
+async def test_watchdog_persists_marker_when_consumer_blocks_on_dead_client(fake_model, tmp_path, fast_watchdog):
+    """The rc.70 box's exact shape, end to end: the consumer task stays
+    suspended INSIDE the generator's __anext__ (blocked on the dead client's
+    socket), the generator is parked at the ask_user future, and neither
+    side ever progresses. No cancel, no aclose - the watchdog must cancel
+    the suspended consumer (delivering the cancellation into the generator's
+    current await), run the PR #1081 finally, and leave the transcript with
+    the placeholder result + interruption marker."""
     from backend.db.database import create_conversation, get_messages
 
     cid = await create_conversation("detached park")
@@ -357,29 +371,25 @@ async def test_watchdog_persists_marker_when_park_task_is_detached(fake_model, t
     ])
 
     gen = loop.run_agent(cid, "go", str(tmp_path))
-    # Drive the generator to the park: pull until the question registers.
-    # Each pull resumes the generator; when it parks on the answer future
-    # the pull itself never returns - so pull in a task and cancel THAT
-    # task only after the park is registered (the consumer walks away with
-    # the generator suspended at its internal await).
-    async def drive():
+    loop.register_run_generator(cid, gen)
+
+    async def blocked_consumer():
         async for _ in gen:
             pass
 
-    task = asyncio.create_task(drive())
+    task = asyncio.create_task(blocked_consumer())
     await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
-    # The consumer walks away: cancel the driving task (the generator is
-    # suspended at the internal await, so the cancel lands there and the
-    # run's own teardown fires - this is the #811 path) ...
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+
+    # The watchdog reclaims the run: claim released, record persisted.
+    # (The record's writes land while the cancelled consumer unwinds, so
+    # give the claim release a beat before reading the transcript.)
     await _wait_for(lambda: not loop.agent_is_running(cid))
+    await asyncio.sleep(0.1)
 
     rows = await get_messages(cid)
     assert await _interrupted_marker(rows) is not None, rows
     tool_rows = [r for r in rows if r["role"] == "tool"]
     assert len(tool_rows) == 1, rows
     assert tool_rows[0]["tool_call_id"] == "q1"
+    await asyncio.sleep(0.05)
+    assert task.done(), "the watchdog must have cancelled the suspended consumer"

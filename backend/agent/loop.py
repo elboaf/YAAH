@@ -1213,9 +1213,23 @@ STOP_ESCALATION_GRACE_SECONDS = 15.0
 # conv -> last monotonic beat (claim time, then every yielded event).
 _run_heartbeats: dict[int, float] = {}
 # conv -> the live run_agent generator of the CURRENT consumption, so the
-# watchdog can aclose() it. Armed by the stream entry points that hand the
-# generator to a consumer; cleared by the run's finally.
+# watchdog can tear it down if the run's consumer vanishes. Armed by the
+# stream entry points that hand the generator to a consumer; cleared by the
+# run's finally.
 _active_run_gens: dict[int, object] = {}
+# conv -> the consumer task currently driving the generator (or absent).
+# aclose() is forbidden while a task is suspended inside an async
+# generator's __anext__ ("asynchronous generator is already running"), and
+# the rc.70 wedge is exactly that state: the consumer is parked inside
+# __anext__ while the generator waits on an answer that will never come.
+# The watchdog cancels this task FIRST - the CancelledError lands in the
+# generator's current await and unwinds it through its finally (the PR
+# #1081 path) - then aclose()s the now-idle generator as a backstop.
+# Registered from INSIDE the run (the generator body runs in the consumer's
+# task context, so asyncio.current_task() there IS the driver - for every
+# consumption path: StreamingResponse, the LAN pump, the scheduler's and
+# wake's drainers); cleared by the run's finally.
+_run_consumers: dict[int, asyncio.Task] = {}
 # conv -> the watchdog task watching it. One per claimed conversation.
 _watchdog_tasks: dict[int, asyncio.Task] = {}
 # conv -> the run's live execute_tool tasks (the direct-dispatch path).
@@ -1230,8 +1244,8 @@ def _beat(conversation_id: int) -> None:
 
 
 def register_run_generator(conversation_id: int, gen) -> None:
-    """Hand the watchdog the live generator of a consumption so it can
-    aclose() a run whose consumer vanished. Stream entry points call this
+    """Hand the watchdog the live generator of a consumption so it can tear
+    it down if the run's consumer vanishes. Stream entry points call this
     right after creating run_agent(...); the run's finally clears it."""
     _active_run_gens[conversation_id] = gen
 
@@ -1326,10 +1340,38 @@ async def _run_watchdog(conversation_id: int) -> None:
 
 async def _force_teardown_run(conversation_id: int) -> None:
     """Release a wedged run's claim and persist its interruption record
-    WITHOUT depending on the consumer: aclose() the live generator when the
-    entry point registered one (its finally runs the PR #1081 path), else
-    tear the run state down directly. Idempotent with a finally that already
-    ran: every step is guarded by the claim still being held."""
+    WITHOUT depending on the consumer.
+
+    Order matters. aclose() is forbidden while a task is suspended inside
+    the generator's __anext__ ("asynchronous generator is already
+    running") - and that IS the rc.70 wedge state: the consumer is parked
+    inside __anext__ while the generator waits on an answer that will never
+    come. So: cancel the consumer task FIRST (the CancelledError lands in
+    the generator's current await and unwinds it through its finally - the
+    PR #1081 path persists the record and releases the claim), then
+    aclose() the now-idle generator as a backstop, then - only if the claim
+    is somehow still held - tear the run state down directly.
+
+    Idempotent with a finally that already ran: every step is guarded by
+    the claim still being held."""
+    # 1. Cancel the suspended consumer so the generator becomes aclose()-able
+    #    and its finally gets a chance to run through the normal path.
+    #    wait() - NOT wait_for(shield(...)): shield() would orphan the
+    #    cancelled task's unwinding instead of awaiting it, and the finally
+    #    (which persists the record and releases the claim) runs INSIDE that
+    #    unwinding. wait() awaits the task to completion - CancelledError
+    #    included - so the teardown is finished before we look at the claim.
+    consumer = _run_consumers.pop(conversation_id, None)
+    if consumer is not None and not consumer.done():
+        consumer.cancel()
+        try:
+            await asyncio.wait({consumer}, timeout=5.0)
+        except Exception:  # noqa: BLE001 - a stuck unwind falls to step 2/3
+            pass
+    # 2. Backstop: close the generator if it is still alive. If the consumer
+    #    cancellation already ran the finally, the claim is gone and this is
+    #    a no-op; if the consumer was NOT inside __anext__ (it vanished
+    #    between events), aclose() runs the finally here.
     gen = _active_run_gens.pop(conversation_id, None)
     if gen is not None:
         try:
@@ -1341,8 +1383,8 @@ async def _force_teardown_run(conversation_id: int) -> None:
             )
         if conversation_id not in _running_convs:
             return  # the generator's finally did the whole job
-    # Direct release: no generator to close (or aclose failed). Persist the
-    # trace the finally would have written, then release the claim.
+    # 3. Direct release: no generator to close (or both paths failed).
+    #    Persist the trace the finally would have written, then release.
     leftovers = _drain_in_flight(conversation_id)
     if leftovers:
         try:
@@ -2555,6 +2597,17 @@ async def run_agent(
     # aclose()d), the watchdog force-tears the run down instead of leaving
     # the claim held forever.
     arm_run_watchdog(conversation_id)
+    # #1056 residual: the generator body runs INSIDE the consumer's task
+    # context (asyncio.current_task() here IS the driving task - for every
+    # consumption path: the desktop StreamingResponse, the LAN pump, the
+    # scheduler's and wake's drainers). Register it so the watchdog can
+    # cancel it when force-tearing down: aclose() is forbidden while a task
+    # is suspended inside the generator's __anext__ (the exact wedge state),
+    # and cancelling the task delivers the CancelledError INTO the
+    # generator's current await, unwinding it through its finally.
+    _driver_task = asyncio.current_task()
+    if _driver_task is not None:
+        _run_consumers[conversation_id] = _driver_task
     try:
         async for event in _run_agent_claimed(
             conversation_id,
@@ -2582,6 +2635,11 @@ async def run_agent(
         disarm_run_watchdog(conversation_id)
         _run_heartbeats.pop(conversation_id, None)
         _active_run_gens.pop(conversation_id, None)
+        # #1056 residual: drop the driver-task registration. Guarded by
+        # identity: the watchdog may have replaced the entry with a newer
+        # consumption's task, and this finally must not clobber it.
+        if _run_consumers.get(conversation_id) is _driver_task:
+            _run_consumers.pop(conversation_id, None)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)
         # #1056: a run that ends with tool calls still in flight was torn

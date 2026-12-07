@@ -1525,7 +1525,7 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         except Exception:  # noqa: BLE001 - prefetch must never break the send
             pass
     # #1056 residual: register the live generator so the consumer-liveness
-    # watchdog can aclose() it if this stream's consumer vanishes without
+    # watchdog can tear it down if this stream's consumer vanishes without
     # closing the generator (the rc.70 zombie-claim wedge).
     from backend.agent.loop import register_run_generator
 
