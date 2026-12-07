@@ -3,6 +3,7 @@
 conversations: one row per task.
 messages: chat messages; tool calls stored as a JSON column on the row.
 """
+import asyncio
 import json
 import logging
 import os
@@ -277,6 +278,45 @@ CREATE TABLE IF NOT EXISTS app_meta (
     value TEXT NOT NULL
 );
 """
+
+
+# Bounded SQLITE_BUSY retry for critical turn writes. A transient write-lock
+# contention (another connection holds the lock past busy_timeout) must not
+# kill a multi-minute turn: the turn's own add_message / update_conversation
+# calls are retried a few times with a short backoff. Only the "database is
+# locked" OperationalError is retried — every other exception (including
+# RemoteProtocolError, which is not an OperationalError) re-raises at once.
+# Safe to retry the whole write: the busy error surfaces at BEGIN IMMEDIATE,
+# before any row is written, so a retry never duplicates a row.
+_BUSY_RETRY_ATTEMPTS = 3
+_BUSY_RETRY_DELAY_S = 0.25
+
+
+def _is_database_locked(exc: BaseException) -> bool:
+    return isinstance(exc, aiosqlite.OperationalError) and "database is locked" in str(exc)
+
+
+async def _retry_on_busy(operation):
+    """Run ``operation`` (a zero-arg coroutine factory), retrying a bounded
+    number of times on a transient SQLITE_BUSY. Any non-busy exception
+    re-raises immediately; the last busy error re-raises after the attempts."""
+    last: BaseException | None = None
+    for attempt in range(_BUSY_RETRY_ATTEMPTS):
+        try:
+            return await operation()
+        except Exception as exc:  # noqa: BLE001 - classified below
+            if not _is_database_locked(exc):
+                raise
+            last = exc
+            if attempt < _BUSY_RETRY_ATTEMPTS - 1:
+                log.warning(
+                    "database locked on write; retrying (%d/%d)",
+                    attempt + 1,
+                    _BUSY_RETRY_ATTEMPTS - 1,
+                )
+                await asyncio.sleep(_BUSY_RETRY_DELAY_S * (attempt + 1))
+    assert last is not None
+    raise last
 
 
 @asynccontextmanager
@@ -1195,22 +1235,26 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
             updates["subagent_model"], load_config().get("active_provider") or ""
         )
     sets = ", ".join(f"{k} = ?" for k in updates)
-    async with open_db() as db:
-        await db.execute("BEGIN IMMEDIATE")
-        await assert_no_active_remote_edit_lease(db, conversation_id)
-        if touch_updated_at:
-            await db.execute(
-                f"UPDATE conversations SET {sets},"
-                " updated_at = datetime('now') WHERE id = ?",
-                (*updates.values(), conversation_id),
-            )
-        else:
-            await db.execute(
-                f"UPDATE conversations SET {sets} WHERE id = ?",
-                (*updates.values(), conversation_id),
-            )
-        await db.commit()
+
+    async def _write():
+        async with open_db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await assert_no_active_remote_edit_lease(db, conversation_id)
+            if touch_updated_at:
+                await db.execute(
+                    f"UPDATE conversations SET {sets},"
+                    " updated_at = datetime('now') WHERE id = ?",
+                    (*updates.values(), conversation_id),
+                )
+            else:
+                await db.execute(
+                    f"UPDATE conversations SET {sets} WHERE id = ?",
+                    (*updates.values(), conversation_id),
+                )
+            await db.commit()
         return True
+
+    return await _retry_on_busy(_write)
 
 
 async def touch_updated_at(conversation_id: int) -> None:
@@ -1344,37 +1388,42 @@ async def add_message(
     meta: dict | None = None,
     duration_ms: int | None = None,
 ):
-    async with open_db() as db:
-        await db.execute("BEGIN IMMEDIATE")
-        await assert_no_active_remote_edit_lease(db, conversation_id)
-        # #1058: never persist an assistant tool call with malformed
-        # arguments — replay would poison every later resume.
-        if role == "assistant" and tool_calls:
-            tool_calls = _sanitize_tool_calls(tool_calls)
-        cur = await db.execute(
-            "INSERT INTO messages (conversation_id, role, content, tool_calls,"
-            " tool_call_id, images, attachments, sub_agent_transcript, say,"
-            " say_is_fallback, meta, duration_ms)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                conversation_id,
-                role,
-                content,
-                json.dumps(tool_calls) if tool_calls else None,
-                tool_call_id,
-                json.dumps(images) if images else None,
-                json.dumps(attachments) if attachments else None,
-                json.dumps(sub_agent_transcript) if sub_agent_transcript else None,
-                say,
-                # #230: attribution flag â€” True when the persisted `say` line
-                # is the heuristic fallback rather than a model <say> briefing.
-                1 if say_is_fallback else (0 if say_is_fallback is not None else None),
-                json.dumps(meta) if meta else None,
-                duration_ms,
-            ),
-        )
-        await db.commit()
-        return cur.lastrowid
+    # #1058: never persist an assistant tool call with malformed
+    # arguments — replay would poison every later resume.
+    sanitized_tool_calls = (
+        _sanitize_tool_calls(tool_calls) if (role == "assistant" and tool_calls) else tool_calls
+    )
+
+    async def _write():
+        async with open_db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await assert_no_active_remote_edit_lease(db, conversation_id)
+            cur = await db.execute(
+                "INSERT INTO messages (conversation_id, role, content, tool_calls,"
+                " tool_call_id, images, attachments, sub_agent_transcript, say,"
+                " say_is_fallback, meta, duration_ms)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    conversation_id,
+                    role,
+                    content,
+                    json.dumps(sanitized_tool_calls) if sanitized_tool_calls else None,
+                    tool_call_id,
+                    json.dumps(images) if images else None,
+                    json.dumps(attachments) if attachments else None,
+                    json.dumps(sub_agent_transcript) if sub_agent_transcript else None,
+                    say,
+                    # #230: attribution flag â€” True when the persisted `say` line
+                    # is the heuristic fallback rather than a model <say> briefing.
+                    1 if say_is_fallback else (0 if say_is_fallback is not None else None),
+                    json.dumps(meta) if meta else None,
+                    duration_ms,
+                ),
+            )
+            await db.commit()
+            return cur.lastrowid
+
+    return await _retry_on_busy(_write)
 
 
 def _sanitize_tool_calls(raw: list) -> list:
