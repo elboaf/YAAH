@@ -2367,15 +2367,29 @@ async def run_agent(
         # silent teardown used to leave behind. Best-effort: the claim
         # release below must never be blocked by a persistence failure.
         _leftovers = _drain_in_flight(conversation_id)
-        if _leftovers:
-            try:
+        try:
+            if _leftovers:
                 await _persist_interruption(conversation_id, _leftovers)
-            except Exception as e:  # noqa: BLE001
-                log.warning(
-                    "interruption_record_failed conv=%s: %s",
-                    conversation_id, e,
-                )
-        _running_convs.discard(conversation_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "interruption_record_failed conv=%s: %s",
+                conversation_id, e,
+            )
+        finally:
+            # The claim release is UNCONDITIONAL - it must run even when the
+            # best-effort persistence above is interrupted. A consumer
+            # disconnect (the wedge) is delivered by Starlette's
+            # BaseHTTPMiddleware as a cancel scope: CancelledError - a
+            # BaseException the `except Exception` guard cannot catch - is
+            # re-raised at this finally's first await (_persist_interruption)
+            # and would otherwise skip the discard, stranding the claim and
+            # wedging the conversation with a permanent 409 that only a
+            # backend restart clears. The nested finally guarantees the
+            # release; the cancellation still propagates afterward so the
+            # teardown completes correctly. This finally always runs last
+            # (it wraps the whole claimed-body iteration), so it is the
+            # single guaranteed release point for the run.
+            _running_convs.discard(conversation_id)
 
 
 async def _run_agent_claimed(
@@ -4221,20 +4235,31 @@ async def _run_agent_claimed(
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     finally:
-        if not file_summary_emitted:
-            # If the stream was disconnected/closed, there may be nobody left
-            # to receive an event; persistence makes the summary available on
-            # If the stream was disconnected/closed, there may be nobody left
-            # to receive an event; persistence makes the summary available on
-            # the next history load without yielding from async-generator
-            # finalization.
-            file_summary = await _emit_file_changes(
-                conversation_id,
-                turn_workspace,
-                change_baseline,
-            )
-            if file_summary:
-                await _persist_file_change_summary(conversation_id, file_summary)
-        _cancel_events.pop(conversation_id, None)
-        _steer_flags.pop(conversation_id, None)
-        _running_convs.discard(conversation_id)
+        try:
+            if not file_summary_emitted:
+                # If the stream was disconnected/closed, there may be nobody
+                # left to receive an event; persistence makes the summary
+                # available on the next history load without yielding from
+                # async-generator finalization.
+                file_summary = await _emit_file_changes(
+                    conversation_id,
+                    turn_workspace,
+                    change_baseline,
+                )
+                if file_summary:
+                    await _persist_file_change_summary(
+                        conversation_id, file_summary
+                    )
+        finally:
+            # Control-event cleanup and the claim release are UNCONDITIONAL.
+            # A consumer disconnect (the wedge) is delivered by Starlette's
+            # BaseHTTPMiddleware as a cancel scope: CancelledError - a
+            # BaseException - is re-raised at the file-accounting awaits
+            # above and would otherwise skip these, leaking the control
+            # events. run_agent's finally is the guaranteed claim-release
+            # backstop, but this finally owns these entries on the normal
+            # path and must not rely on the outer one when its own teardown
+            # await is cancelled.
+            _cancel_events.pop(conversation_id, None)
+            _steer_flags.pop(conversation_id, None)
+            _running_convs.discard(conversation_id)
