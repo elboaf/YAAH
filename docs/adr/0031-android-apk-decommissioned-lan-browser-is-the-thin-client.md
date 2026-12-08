@@ -29,9 +29,11 @@ four.
    `backend/main.py` are kept: this PR's scope is the APK build and app,
    not the backend surface. They are pinned by
    `backend/tests/test_issue_842_thin_client_host_routes.py`; no frontend
-   caller uses them - the LAN browser client (spec #988) drives its host
-   same-origin through the plain `/api/agent/{id}` route - so whether the
-   now-unused routes stay long-term is a separate backend decision.
+   caller uses them. The LAN browser client (spec #988) sends local turns
+   same-origin through `/api/agent/{id}`. For remote-owned conversations,
+   `api_remote_device_turn` adds `remote:<host>:<path>` namespacing to bare
+   workspace paths; `api_remote_host_turn` uses its conversation's workspace.
+   Whether the unused host routes stay long-term is a separate backend decision.
 4. **Old releases keep their APK assets.** Historical tags are not rewritten;
    a pinned old RC still installs the APK it shipped with.
 

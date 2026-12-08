@@ -3772,8 +3772,10 @@ async def api_remote_conversation_snapshot(conversation_id: int):
 # agent, no model, and no tools: it is a screen and a keyboard. So a turn
 # it sends must run HERE, through the same local loop the desktop window
 # uses. That is feature parity with the desktop it connects to.
-# (No in-tree frontend calls these paths today - the LAN browser client
-# talks to /api/agent instead - but the #842 test pins them.)
+# No in-tree frontend calls these paths today. The LAN browser sends local
+# turns through /api/agent/{id}; test_issue_842_thin_client_host_routes.py
+# pins the host routes. Remote-owned turns use api_remote_device_turn, which
+# adds remote:<host>:<path> workspace namespacing for bare paths.
 #
 # These paths are NOT under /api/agent or /api/conversations, so the remote
 # peer gates above (which correctly refuse those namespaces) stay in force.
