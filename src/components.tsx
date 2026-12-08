@@ -8524,6 +8524,9 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                   disabled={!loaded || saving}
                   onClick={async () => {
                     setSaving(true)
+                    // CodeRabbit round-2: clear a stale save error on
+                    // retry, not only on a new drag (the slider's onChange).
+                    setErr(null)
                     try {
                       await updateConfig({ ui_scale: uiScale })
                       scaleSavedRef.current = uiScale
