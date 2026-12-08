@@ -544,3 +544,58 @@ async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
     assert "done" not in types
     assert calls["flush"] == 1, "checkpoint must have been reached"
     assert calls["flush_done"] == 0, "the save attempt must be torn down"
+
+@pytest.mark.asyncio
+async def test_stop_during_post_task_refresh_settles_turn_as_stopped(
+    tmp_path, monkeypatch,
+):
+    """#971 review: the post-task refresh waits on the per-slot lock a
+    sibling gate can hold during probe/restore work. A Stop pressed
+    during that wait must settle the turn as `stopped` right away - an
+    unraced await held the run hostage past the lock. A refresh that
+    finishes first is still fully awaited (the next gate depends on it)."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("stop during refresh")
+    ws = str(tmp_path)
+
+    calls = {"refresh": 0, "refresh_done": 0}
+    in_refresh = asyncio.Event()
+
+    async def fake_refresh(**kwargs):
+        calls["refresh"] += 1
+        in_refresh.set()
+        # Only a Stop (cancellation of the awaited task) can end this -
+        # production's lock wait behaves the same way (a sibling gate
+        # holds the slot lock during probe/restore work).
+        await asyncio.sleep(3600)
+        calls["refresh_done"] += 1
+
+    monkeypatch.setattr(loop.slotcache, "refresh_post_task", fake_refresh)
+
+    async def fake_chat(messages, tools=None, stream=True, model="",
+                        effort=None, max_tokens=None):
+        if not stream:
+            # The title call: answer instantly so the turn reaches the
+            # refresh quickly.
+            return {"choices": [{"message": {"content": "Stop Test"}}]}
+        return FakeStream(
+            [{"type": "content", "text": "Done"}, {"type": "finish"}]
+        )
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+
+    agent_gen = loop.run_agent(cid, "Fix bug A", ws)
+    drained = asyncio.create_task(_drain_until(agent_gen, {"done", "stopped"}))
+    # Deterministic ordering: stop only once the turn is INSIDE the
+    # refresh await.
+    await asyncio.wait_for(in_refresh.wait(), 5)
+    loop._cancel_events[cid].set()
+    events = await asyncio.wait_for(drained, 5)
+
+    types = [e["type"] for e in events]
+    # The turn settles as a user stop - no done, no hang.
+    assert types.count("stopped") == 1
+    assert "done" not in types
+    assert calls["refresh"] == 1, "the refresh must have been reached"
+    assert calls["refresh_done"] == 0, "the refresh attempt must be torn down"

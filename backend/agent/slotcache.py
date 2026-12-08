@@ -1065,11 +1065,34 @@ async def _record_post_task(
         # cannot satisfy.
         return None
     models_entry, slot = probed
+    boot = boot_fingerprint(models_entry)
+    key = _state_key(api_base, preset)
+    prev = _SLOT_STATE.get(key) or {}
+    if (
+        prev.get("boot")
+        and boot != prev.get("boot")
+        and prompt_key is not None
+    ):
+        # #971 review: the child reloaded between the save/restore and
+        # this re-probe. Publishing the replacement child's fingerprint
+        # under the conversation's prompt_key would make the NEXT gate's
+        # hot-check match while the restored prefix is gone - the turn
+        # would skip restoration and lose checkpoint reuse. Invalidate
+        # hotness instead: the record keeps the OLD boot, so the hot-check
+        # (which requires boot equality) fails and the gate restores the
+        # conv bin under the new child. Same-child refreshes are valid
+        # and keep their fresh id_task.
+        log.info(
+            "slotcache: child changed under conv %s (%s -> %s); "
+            "invalidating hotness instead of refreshing",
+            conversation_id, prev.get("boot"), boot,
+        )
+        return None
     record = {
-        "boot": boot_fingerprint(models_entry),
+        "boot": boot,
         "conversation_id": conversation_id,
         "id_task": slot.get("id_task"),
         "prompt_key": prompt_key,
     }
-    _SLOT_STATE[_state_key(api_base, preset)] = record
+    _SLOT_STATE[key] = record
     return record

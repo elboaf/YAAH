@@ -772,6 +772,107 @@ async def test_refresh_post_task_noop_without_record(
 
 
 @pytest.mark.asyncio
+async def test_refresh_post_task_child_change_invalidates_hotness(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#971 review: the child reloads between flush() and the post-task
+    refresh. Publishing the replacement child's fingerprint under the
+    conversation's prompt_key would make the next gate's hot-check match
+    while the restored prefix is gone - the turn would skip restoration
+    and lose checkpoint reuse. The refresh must invalidate hotness
+    instead: the record keeps the OLD boot, so the gate restores."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # Turn 1: gate establishes the record, flush saves the conv bin.
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot_old = sc._SLOT_STATE[key]["boot"]
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # Debug: dump the ledger after flush.
+    import json as _json
+    print("LEDGER:", _json.loads((tmp_path / "led.json").read_text("utf-8")))
+
+    # The child reloads (new spawn args -> new boot fingerprint) and the
+    # verifier/title completions advance id_task.
+    router.models = _models_payload(args=["--port", "2"])
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 2)
+
+    await sc.refresh_post_task(model="", effort="", conversation_id=42)
+    after = sc._SLOT_STATE[key]
+    # Hotness invalidated: the record still names the OLD child.
+    assert after["boot"] == boot_old
+
+    from backend.agent import slotcache as _sc_mod
+    base_name = _sc_mod.base_bin_name(
+        "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+    )
+    ledger = _sc_mod.read_ledger("http://h:8080/v1", "x2.m")
+    decision = _sc_mod.decide(
+        {"id_task": router.slot[0]["id_task"]}, after, "boot-new", ledger,
+        42, False, base_name,
+    )
+    # The next gate goes cold and RESTORES the conv bin under the new
+    # child (checkpoint reuse kept), instead of falsely skipping.
+    assert decision["reason"] == "conv-bin"
+
+    # Negative control (the #971-review bug): without the invalidation
+    # the record would carry the NEW child's fingerprint under the
+    # conversation's prompt_key, and the same gate would read HOT -
+    # skipping restoration onto a child that never held the prefix.
+    bad = dict(after, boot="boot-new", id_task=router.slot[0]["id_task"])
+    bad_decision = _sc_mod.decide(
+        {"id_task": router.slot[0]["id_task"]}, bad, "boot-new", ledger,
+        42, False, base_name,
+    )
+    assert bad_decision["reason"] == "hot"
+
+
+@pytest.mark.asyncio
+async def test_refresh_post_task_same_child_stays_hot(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Companion to the invalidation test: with the SAME child, the
+    refresh keeps publishing the fresh id_task (the #971 hot path is
+    intact)."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 2)
+
+    await sc.refresh_post_task(model="", effort="", conversation_id=42)
+    after = sc._SLOT_STATE[key]
+    assert after["boot"] == boot
+    assert after["id_task"] == router.slot[0]["id_task"]
+
+
+@pytest.mark.asyncio
 async def test_flush_requires_tools(
     monkeypatch, clean_env, router_cfg,
 ):

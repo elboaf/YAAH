@@ -3436,11 +3436,25 @@ async def _run_agent_claimed(
                 # gate went cold (erase + restore conv bin). Refresh the
                 # record now that the turn's model activity is done - the
                 # pre-#955 tail refresh, restored as a separate step.
+                # Raced against cancel_ev (#971 review) for the same reason
+                # the inline flush above is: refresh_post_task waits on the
+                # per-slot lock a sibling gate can hold during probe/restore
+                # work, and an unraced await held Stop hostage past the lock.
+                # A refresh that finishes first is still fully awaited (the
+                # next gate depends on it); the loser is torn down. Model-
+                # Cancelled here settles the turn as `stopped` - the record
+                # stays at the inline flush's value, which the next gate
+                # reads as a cold miss (conservative, never wrong).
                 if include_history:
-                    await slotcache.refresh_post_task(
-                        model=model_override,
-                        effort=effort_override,
-                        conversation_id=conversation_id,
+                    await _race_model_call(
+                        asyncio.create_task(
+                            slotcache.refresh_post_task(
+                                model=model_override,
+                                effort=effort_override,
+                                conversation_id=conversation_id,
+                            )
+                        ),
+                        cancel_ev,
                     )
                 # Background memory extraction (#341/#345): detached beside
                 # the title call - never delays or fails the turn (the
