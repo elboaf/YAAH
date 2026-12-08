@@ -26,9 +26,12 @@ four.
    files). It built only via the removed job; nothing in the repo references
    the tree at runtime.
 3. **The backend thin-client host surface stays.** The #842 host routes in
-   `backend/main.py` (raw host paths namespaced onto `remote:<host>:<path>`,
-   turns that run on the desktop, passphrase-gated) are exactly what the LAN
-   browser client drives; they are load-bearing for #988 and are not touched.
+   `backend/main.py` are kept: this PR's scope is the APK build and app,
+   not the backend surface. They are pinned by
+   `backend/tests/test_issue_842_thin_client_host_routes.py`; no frontend
+   caller uses them - the LAN browser client (spec #988) drives its host
+   same-origin through the plain `/api/agent/{id}` route - so whether the
+   now-unused routes stay long-term is a separate backend decision.
 4. **Old releases keep their APK assets.** Historical tags are not rewritten;
    a pinned old RC still installs the APK it shipped with.
 
