@@ -85,3 +85,40 @@ describe('#1009: the TSX-side viewport fixes', () => {
     expect(component).not.toContain('max-h-[calc(100vh-7rem)]')
   })
 })
+
+/** #1077: the 360px pass over the header + transport strip + composer row
+ *  (#1009 follow-up). The block is gated like every pass before it, and
+ *  the one TSX-side hook (the connected badge's class) exists. */
+describe('#1077: the 360px pass is gated and complete', () => {
+  /** Slice out the #1077 block: from its marker comment to end of file
+   *  (the block is last), then assert the gate. */
+  function pass1077Block(): string {
+    const marker = css.indexOf('---- LAN thin client (#1077)')
+    expect(marker, 'the #1077 pass marker comment must exist').toBeGreaterThan(-1)
+    return css.slice(marker)
+  }
+
+  it('the pass block is gated at the drawer pass breakpoint', () => {
+    expect(pass1077Block()).toContain('@media (max-width: 1023.5px)')
+  })
+
+  it('the header: the connected badge caps to the viewport and ellipsizes', () => {
+    const block = pass1077Block()
+    expect(block).toMatch(/\.yaah-connected-badge\s*\{[^}]*max-width:\s*calc\(100vw/)
+    // ...and the component actually renders the hook the rule keys on.
+    const gate = readFileSync(resolve(process.cwd(), 'src/lanPairGate.tsx'), 'utf8')
+    expect(gate).toContain('yaah-connected-badge')
+  })
+
+  it('the transport strip: the rows reach the 44px tap-target floor', () => {
+    const block = pass1077Block()
+    expect(block).toMatch(/\.sw-strip-row\s*\{\s*height:\s*44px;/)
+  })
+
+  it('the composer row: the picker caps tighten for a 360px card', () => {
+    const block = pass1077Block()
+    expect(block).toMatch(/\.imp-scope-rail select\s*\{\s*max-width:\s*7rem;/)
+    expect(block).toMatch(/\[data-picker-row\] select\s*\{\s*max-width:\s*8rem;/)
+    expect(block).toMatch(/\.imp-composer-meta__right \.min-w-0\s*\{\s*max-width:\s*6rem;/)
+  })
+})

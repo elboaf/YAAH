@@ -187,7 +187,7 @@ export function LanConnectedBadge() {
   if (!IS_LAN_PAGE) return null
   return (
     <div
-      className="fixed right-2 top-1 z-40 rounded bg-zinc-800/90 px-2 py-0.5 font-mono text-[10px] text-zinc-400"
+      className="yaah-connected-badge fixed right-2 top-1 z-40 rounded bg-zinc-800/90 px-2 py-0.5 font-mono text-[10px] text-zinc-400"
       title="This browser is paired with the desktop YAAH instance"
     >
       {name ? `connected to ${name}` : 'connected to desktop'}

@@ -917,3 +917,55 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
     font-size: 12px;
   }
 }
+
+/* ---- LAN thin client (#1077): header + transport strip + composer row at
+   360px (#1009 follow-up). Same contract as the passes above: every rule
+   lives under the max-width 1023.5px gate, so the desktop layout above lg
+   is pixel-identical. Three surfaces, three overflow paths -
+     1. the header rows: the chat header itself carries no fixed-width row
+        (the hamburger floats fixed at top-left over the transcript), so
+        the overflow path is the floating fixed chrome - the LAN
+        "connected to" badge - whose width grows with the desktop name:
+        cap it to the viewport so it can never push past the right edge.
+     2. the sidebar transport strip (.sw-strip): its rows are 26px tall -
+        under the ~44px tap-target floor the #1009 pass set for the
+        composer glyphs. Grow the hit area to the floor without moving
+        the glyph; the nowrap labels fit 360px and stay as they are.
+     3. the composer row: the scope-rail select caps are desktop-sized
+        (16rem model / 14rem subagent / 9rem rail) and the meta row's git
+        branch chip carries max-w-[10rem]; on a 360px card those caps can
+        exceed the row. Tighten every cap; the truncating children keep
+        their ellipsis. */
+@media (max-width: 1023.5px) {
+  /* Header: the right-anchored connected badge is the only fixed chrome
+     whose width is content-driven; cap it and ellipsize the name. */
+  .yaah-connected-badge {
+    max-width: calc(100vw - 4.5rem);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Transport strip: 44px rows (the #1009 tap-target floor), glyph and
+     label stay put - the flex centering keeps them centered in the box. */
+  .sw-strip-row {
+    height: 44px;
+  }
+
+  /* Composer row: tighten the picker caps to what a 360px card can hold.
+     The model select keeps its flex-grow; the subagent cap and the rail
+     selects shrink to fit the wrapped picker row. */
+  .imp-scope-rail select {
+    max-width: 7rem;
+  }
+  [data-picker-row] select {
+    max-width: 8rem;
+  }
+  /* The git branch chip's cap lives as a Tailwind arbitrary value
+     (max-w-[10rem]) on the truncate span inside the meta row; beat it
+     here so a long branch name ellipsizes inside the 360px card instead
+     of pushing the meta row wider. */
+  .imp-composer-meta__right .min-w-0 {
+    max-width: 6rem;
+  }
+}
