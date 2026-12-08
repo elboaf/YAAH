@@ -3767,11 +3767,15 @@ async def api_remote_conversation_snapshot(conversation_id: int):
 
 # ---- Thin-client host surface (#842) ----------------------------------------
 #
-# The routes above let a PAIRED DESKTOP mirror this host. The routes below let
-# a THIN CLIENT (the Android app) drive it. A thin client has no agent, no
-# model, and no tools: it is a screen and a keyboard. So a turn it sends must
-# run HERE, through the same local loop the desktop window uses. That is
-# feature parity with the desktop it connects to.
+# The routes above let a PAIRED DESKTOP mirror this host. The routes below
+# let an API-level THIN CLIENT drive it directly. A thin client has no
+# agent, no model, and no tools: it is a screen and a keyboard. So a turn
+# it sends must run HERE, through the same local loop the desktop window
+# uses. That is feature parity with the desktop it connects to.
+# No in-tree frontend calls these paths today. The LAN browser sends local
+# turns through /api/agent/{id}; test_issue_842_thin_client_host_routes.py
+# pins the host routes. Remote-owned turns use api_remote_device_turn, which
+# adds remote:<host>:<path> workspace namespacing for bare paths.
 #
 # These paths are NOT under /api/agent or /api/conversations, so the remote
 # peer gates above (which correctly refuse those namespaces) stay in force.
@@ -4206,7 +4210,7 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     # A client sends a raw host path (e.g. C:\Users\me\YAAH); the runner
     # dispatches workspace tools through the namespaced form
     # (remote:<host-id>:<path>). Namespace a bare path here so a send from
-    # the android thin client actually reaches the owner's tools, rather
+    # the thin client actually reaches the owner's tools, rather
     # than failing closed with "require a remote:<host-id>:<path> workspace".
     # Already-namespaced values pass through parse_ns untouched.
     if remote_mod.parse_ns(workspace) is None:
