@@ -141,14 +141,9 @@ def _rejecting_provider(status=500,
     return httpx.MockTransport(handler), calls
 
 
-@pytest.fixture(autouse=True)
-def _fresh_shared_client():
-    """#1087: the shared client is a process-lifetime singleton; drop it
-    around every test so a patched httpx.AsyncClient (transport pinning)
-    neither inherits a pre-patch client nor leaks a patched one."""
-    mc.reset_shared_client()
-    yield
-    mc.reset_shared_client()
+# The shared-client singleton reset around every test lives in
+# conftest.py (_reset_shared_http_client) - suite-wide, since every file
+# that patches httpx.AsyncClient needs it, not just this one.
 
 
 @pytest.fixture
