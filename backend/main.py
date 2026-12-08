@@ -4163,7 +4163,7 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     # A client sends a raw host path (e.g. C:\Users\me\YAAH); the runner
     # dispatches workspace tools through the namespaced form
     # (remote:<host-id>:<path>). Namespace a bare path here so a send from
-    # the android thin client actually reaches the owner's tools, rather
+    # the thin client actually reaches the owner's tools, rather
     # than failing closed with "require a remote:<host-id>:<path> workspace".
     # Already-namespaced values pass through parse_ns untouched.
     if remote_mod.parse_ns(workspace) is None:
