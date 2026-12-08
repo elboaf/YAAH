@@ -169,7 +169,9 @@ _BG_WARN_WINDOWS = (
     + "each call puts the child in a Job Object that is torn down the "
     "instant the call returns, so a backgrounded server dies with the "
     "call that started it. Start long-running servers with the "
-    "spawn_detached tool instead of nohup or Start-Process."
+    "spawn_detached tool instead of nohup or Start-Process — it "
+    "detaches and keeps the turn moving, and this conversation gets a "
+    "task-notification when the process exits."
 )
 _BG_WARN_POSIX = (
     _BG_WARN_LEAD
@@ -354,7 +356,11 @@ HELP_DOCS: dict = {
         "single command line, an optional log_path (stdout/stderr; omit to "
         "default it under the workspace), an optional cwd, and an optional "
         "ready_port to poll (replaces sleep-then-check). Returns the PID "
-        "and log_path; read the log with read_file, end it with stop_process."
+        "and log_path; read the log with read_file, end it with stop_process. "
+        "Do not wait on or poll the process: when it exits, this "
+        "conversation receives a task-notification message with the exit "
+        "status and the log path — detach and continue, and the "
+        "notification tells you when it ends."
     ),
     "stop_process": (
         "Stop a process this backend started with spawn_detached, killing "

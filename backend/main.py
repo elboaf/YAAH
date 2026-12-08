@@ -99,6 +99,14 @@ async def lifespan(app: FastAPI):
 
         if wake_mod.start_wake_watcher():
             log.info("wake bridge active")
+        # Detached-process completion notifications (#1105): watch the
+        # spawn_detached registry and push a task-notification into the
+        # owning conversation when a process exits. Always on: every spawn
+        # in this process owes its conversation a completion notice.
+        from backend.agent import detached as detached_mod
+
+        if detached_mod.start_process_watcher():
+            log.info("detached-process watcher active")
         yield
     finally:
         # S6 (round-2 review, id 4796198631): the whole lifespan body sits
@@ -121,7 +129,9 @@ async def lifespan_teardown() -> None:
     from backend.agent import scheduler as scheduler_teardown
     from backend.agent import discovery as discovery_teardown
     from backend.agent import wake as wake_teardown
+    from backend.agent import detached as detached_teardown
 
+    detached_teardown.stop_process_watcher()
     wake_teardown.stop_wake_watcher()
     scheduler_teardown.stop_scheduler()
     discovery_teardown.stop_advertising()

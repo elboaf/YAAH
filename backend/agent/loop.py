@@ -2513,6 +2513,13 @@ async def run_agent(
     # leave an owner-loop entry for a run that never started, and must
     # not overwrite the live entry of the run that holds the claim.
     register_run_loop(conversation_id)
+    # #1105: stamp this run's generation. A detached spawn records it; when
+    # the process exits, the watcher delivers a completion only if the
+    # generation still matches -- a spawn whose run has ended (superseded)
+    # is claimed and dropped, never fired at a later turn.
+    from backend.agent import detached as detached_mod
+
+    detached_mod.note_run_started(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,

@@ -1,0 +1,438 @@
+"""Issue #1105: detached-process completion notifications.
+
+The keystone: when a ``spawn_detached`` process exits, the OWNING
+conversation is told (a ``<task-notification>`` with the log tail) instead
+of the model having to poll. Delivered through the same queue/start-or-fire
+posture the wake bridge (#688) settled. Plus:
+
+- claimed once: a second sweep never re-notifies the same exit;
+- superseded runs: a spawn whose run generation has moved on is claimed and
+  dropped, never fired at a later turn;
+- stop_process suppression: a caller-requested stop is not a completion;
+- the list read's prune hands exits to the watcher instead of eating them;
+- schema/get_help prompting tells the model to detach and continue.
+
+The delivery half is driven through a patched ``_deliver`` (like the wake
+bridge tests patch ``_fire_wake``), except the busy-queue and gone-target
+tests which let the real ``_deliver`` run against stubbed modules.
+"""
+import asyncio
+import os
+import subprocess
+import sys
+import time
+
+import pytest
+
+import backend.agent.detached as detached
+from backend.db.database import create_conversation
+
+
+@pytest.fixture(autouse=True)
+def _isolate_registry():
+    """Every test starts from a clean watcher state and never leaves a
+    registry row, a pending exit, or a spawned process behind."""
+    detached._REGISTRY.clear()
+    detached._convs.clear()
+    detached._notified.clear()
+    detached._pending.clear()
+    yield
+    for pid in list(detached._REGISTRY):
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                               capture_output=True, timeout=10)
+            else:
+                os.kill(int(pid), 9)
+        except Exception:
+            pass
+    detached._REGISTRY.clear()
+    detached._convs.clear()
+    detached._notified.clear()
+    detached._pending.clear()
+
+
+@pytest.fixture
+def deliver_spy(monkeypatch):
+    """Capture every ``_deliver`` call instead of running a turn."""
+    calls: list[tuple[int, str]] = []
+
+    async def _spy(conversation_id: int, text: str) -> str:
+        calls.append((conversation_id, text))
+        return "started"
+
+    monkeypatch.setattr(detached, "_deliver", _spy)
+    return calls
+
+
+def _spawn(pid: int, conv_id, *, gen: int, command: str = "node server.js",
+           log_path: str = "") -> dict:
+    """Record a registry row as if spawn_detached had run it. Direct _record
+    keeps the tests clock-free; the real spawn path is covered by the
+    end-to-end test below."""
+    return detached._record(
+        pid, command=command, cwd=".", log_path=log_path or f"detached-{pid}.log",
+        conversation_id=conv_id, run_generation=gen,
+    )
+
+
+# ---------------------------------------------------------------- delivery
+
+@pytest.mark.asyncio
+async def test_exit_notifies_owning_conversation_with_log_tail(deliver_spy, tmp_path):
+    """The keystone: a registered process that exited produces ONE
+    <task-notification> into the owning conversation, carrying the task id,
+    the log path, and the log tail."""
+    log = tmp_path / "srv.log"
+    log.write_text("server up\nlistening on 8080\nbye\n")
+    detached.note_run_started(7)
+    _spawn(4242, 7, gen=detached._generation_of(7), log_path=str(log))
+
+    delivered = await detached._sweep_once()
+
+    assert len(delivered) == 1
+    assert delivered[0]["pid"] == 4242
+    assert delivered[0]["conversation_id"] == 7
+    assert len(deliver_spy) == 1
+    conv_id, text = deliver_spy[0]
+    assert conv_id == 7
+    assert "<task-notification>" in text
+    assert "pid 4242" in text
+    assert str(log) in text
+    assert "bye" in text  # the log tail rides along
+    # The row is gone from the registry: the exit was claimed.
+    assert 4242 not in detached._REGISTRY
+
+
+@pytest.mark.asyncio
+async def test_notification_claimed_once(deliver_spy):
+    """No double-react: a second sweep never re-notifies the same exit."""
+    detached.note_run_started(7)
+    _spawn(4243, 7, gen=detached._generation_of(7))
+
+    first = await detached._sweep_once()
+    second = await detached._sweep_once()
+
+    assert len(first) == 1
+    assert second == []
+    assert len(deliver_spy) == 1
+
+
+@pytest.mark.asyncio
+async def test_superseded_run_drops_notification(deliver_spy):
+    """A spawn whose run generation has moved on (the run that asked for it
+    ended) is claimed and dropped -- never fired at a later turn."""
+    detached.note_run_started(7)
+    _spawn(4244, 7, gen=detached._generation_of(7))
+    detached.note_run_started(7)  # the conversation starts a NEWER run
+
+    delivered = await detached._sweep_once()
+
+    assert delivered == []
+    assert deliver_spy == []
+    # Claimed: even a generation rollback cannot resurrect it.
+    assert (7, 4244) in detached._notified
+
+
+@pytest.mark.asyncio
+async def test_spawnless_row_never_notifies(deliver_spy):
+    """A registry row without a conversation id (a test's direct _record,
+    an API-only spawn) has nobody to notify: dropped silently."""
+    _spawn(4245, None, gen=0)
+
+    delivered = await detached._sweep_once()
+
+    assert delivered == []
+    assert deliver_spy == []
+
+
+@pytest.mark.asyncio
+async def test_busy_target_queues_instead_of_second_stream(monkeypatch):
+    """The real _deliver posture: a conversation mid-turn gets the
+    notification through the queue (#7), never a second concurrent stream."""
+    from backend.agent import loop as loop_mod
+
+    queued: list[tuple[int, str]] = []
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: True)
+    monkeypatch.setattr(
+        loop_mod, "enqueue_message",
+        lambda cid, text: queued.append((cid, text)) or {"id": 1},
+    )
+
+    detached.note_run_started(7)
+    _spawn(4246, 7, gen=detached._generation_of(7))
+    delivered = await detached._sweep_once()
+
+    assert delivered == [{"pid": 4246, "conversation_id": 7, "outcome": "queued"}]
+    assert len(queued) == 1
+    assert queued[0][0] == 7
+    assert "<task-notification>" in queued[0][1]
+
+
+@pytest.mark.asyncio
+async def test_gone_target_is_dropped_not_fired(monkeypatch):
+    """A deleted conversation swallows the notification: no turn is started
+    and nothing raises."""
+    from backend.agent import loop as loop_mod
+
+    async def _fake_get_conversation(cid):
+        return None
+
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: False)
+    # _deliver imports get_conversation from backend.db.database at call
+    # time; patch it there so the real _deliver sees the gone conversation.
+    import backend.db.database as dbmod
+
+    monkeypatch.setattr(dbmod, "get_conversation", _fake_get_conversation)
+
+    detached.note_run_started(999)
+    _spawn(4247, 999, gen=detached._generation_of(999))
+    delivered = await detached._sweep_once()
+
+    assert delivered == [{"pid": 4247, "conversation_id": 999, "outcome": "gone"}]
+
+
+# ------------------------------------------------------- prune / stop paths
+
+@pytest.mark.asyncio
+async def test_list_prune_hands_the_exit_to_the_watcher(deliver_spy):
+    """A list read prunes dead rows to keep the listing honest -- but the
+    pruned exit must reach the watcher, not be eaten by the prune."""
+    detached.note_run_started(7)
+    _spawn(4248, 7, gen=detached._generation_of(7))
+
+    rows = detached.list_processes()  # prunes the dead row
+    assert rows == []
+
+    delivered = await detached._sweep_once()
+
+    assert [d["pid"] for d in delivered] == [4248]
+    assert len(deliver_spy) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_process_suppresses_the_notification(deliver_spy):
+    """A caller-requested stop is not a completion: after stop_process the
+    row is marked stopped and the watcher never notifies."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        detached.note_run_started(7)
+        _spawn(proc.pid, 7, gen=detached._generation_of(7))
+        result = await detached.stop_process("", proc.pid)
+        assert result.get("stopped") is True, result
+
+        delivered = await detached._sweep_once()
+
+        assert delivered == []
+        assert deliver_spy == []
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_reused_pid_row_is_not_a_completion(deliver_spy):
+    """A row whose PID was reused by a stranger is stale, not an exit of OUR
+    process: dropped, never notified (the listing's identity check applies
+    to the notification path too)."""
+    try:
+        import psutil
+    except ImportError:
+        pytest.skip("PID-reuse proof needs psutil's creation time")
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        detached.note_run_started(7)
+        _spawn(proc.pid, 7, gen=detached._generation_of(7))
+        # Pretend the recorded creation time belongs to another process --
+        # exactly what a reused PID looks like: alive, not ours.
+        detached._REGISTRY[proc.pid]["create_time"] = (
+            (detached._create_time(proc.pid) or 0.0) - 3600.0
+        )
+
+        delivered = await detached._sweep_once()
+
+        # Not OURS anymore: no completion. (The row is dropped either way.)
+        assert delivered == []
+        assert deliver_spy == []
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+# ------------------------------------------------------------ watcher task
+
+@pytest.mark.asyncio
+async def test_watcher_sweeps_and_stops_cleanly():
+    """start/stop manage the lifespan task; start is idempotent."""
+    assert detached.start_process_watcher() is True
+    assert detached.start_process_watcher() is True  # idempotent
+    task = detached._task
+    assert task is not None and not task.done()
+
+    detached.stop_process_watcher()
+    assert detached._task is None
+    # The cancel is delivered on the next loop turn; let it settle.
+    await asyncio.sleep(0)
+    assert task.done()
+
+
+@pytest.mark.asyncio
+async def test_sweep_failure_is_contained(monkeypatch):
+    """One bad row (a text-render blowup) must not stall the sweep: the
+    failure is contained and the other rows still deliver."""
+    calls: list[tuple[int, str]] = []
+
+    async def _spy(cid, text):
+        calls.append((cid, text))
+        return "started"
+
+    orig = detached._notification_text
+
+    def _maybe_boom(entry):
+        if entry.get("pid") == 4249:
+            raise RuntimeError("text exploded")
+        return orig(entry)
+
+    monkeypatch.setattr(detached, "_notification_text", _maybe_boom)
+    monkeypatch.setattr(detached, "_deliver", _spy)
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+    _spawn(4249, 7, gen=gen)
+    _spawn(4250, 7, gen=gen)
+
+    delivered = await detached._sweep_once()
+
+    assert [d["pid"] for d in delivered] == [4250]
+    assert len(calls) == 1
+
+
+# ------------------------------------------------------------------- prompt
+
+@pytest.mark.skipif(os.name != "nt", reason="spawn_detached schema is Windows-only")
+def test_schema_tells_the_model_to_detach_and_continue():
+    """Acceptance criterion 3: the spawn_detached schema text tells the
+    model a completion notification arrives -- detach and continue, not
+    detach and forget."""
+    from backend.agent.tools import get_schemas
+
+    schema = next(
+        s for s in get_schemas() if s["function"]["name"] == "spawn_detached"
+    )
+    desc = schema["function"]["description"]
+    assert "task-notification" in desc
+    assert "continue" in desc
+
+
+@pytest.mark.skipif(os.name != "nt", reason="spawn_detached schema is Windows-only")
+def test_get_help_agrees_with_the_schema():
+    """The get_help copy carries the same notification promise."""
+    from backend.agent import tools
+
+    res = asyncio.run(tools.execute_tool("get_help", {}, workspace=""))
+    line = next(
+        (ln for ln in res["tools"].splitlines() if ln.startswith("- spawn_detached")),
+        "",
+    )
+    assert "task-notification" in line
+
+
+# ------------------------------------------------------------- end-to-end
+
+@pytest.mark.skipif(os.name != "nt", reason="detached spawn is Windows-only")
+@pytest.mark.asyncio
+async def test_real_spawn_exit_notifies_the_conversation(deliver_spy):
+    """The full path on a real child: spawn_detached records the row with
+    the conversation id and run generation; when the child exits, the sweep
+    delivers one notification and claims the exit."""
+    from backend.agent.tools import execute_tool
+
+    cmd = f'"{sys.executable}" -c "pass"'
+    detached.note_run_started(7)
+    r = await execute_tool(
+        "spawn_detached", {"command": cmd}, "", conversation_id=7,
+    )
+    assert r.get("started") is True, r
+    pid = r["pid"]
+
+    # Generation stamped at spawn time: this run owns the completion.
+    assert detached._REGISTRY[pid]["run_generation"] == detached._generation_of(7)
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and detached._still_ours(pid, None):
+        await asyncio.sleep(0.1)
+
+    delivered = await detached._sweep_once()
+
+    assert [d["pid"] for d in delivered] == [pid]
+    assert len(deliver_spy) == 1
+    assert deliver_spy[0][0] == 7
+    assert f"pid {pid}" in deliver_spy[0][1]
+    # Claimed once: a second sweep is quiet.
+    assert await detached._sweep_once() == []
+
+
+@pytest.mark.asyncio
+async def test_generation_stamp_advances_per_run():
+    """note_run_started is the run-generation counter: each claimed run of
+    a conversation bumps it, and an untracked conversation reads 0."""
+    detached._convs.clear()
+    detached.note_run_started(7)
+    g1 = detached._generation_of(7)
+    detached.note_run_started(7)
+    g2 = detached._generation_of(7)
+    assert g2 == g1 + 1
+    assert detached._generation_of(12345) == 0
+    # A None conversation id never creates an entry.
+    before = dict(detached._convs)
+    detached.note_run_started(None)
+    assert detached._convs == before
+
+
+@pytest.mark.asyncio
+async def test_run_agent_stamps_the_generation(monkeypatch):
+    """The loop stamps a run generation at claim time: every run that starts
+    supersedes the generation its conversation's spawns were recorded with,
+    so their pending completions are claimed and dropped instead of firing
+    at this (or any later) turn."""
+    from backend.agent import loop as loop_mod
+
+    delivered_spy: list = []
+
+    async def _spy(cid, text):
+        delivered_spy.append((cid, text))
+        return "started"
+
+    monkeypatch.setattr(detached, "_deliver", _spy)
+
+    detached.note_run_started(7)
+    _spawn(4252, 7, gen=detached._generation_of(7))
+
+    # Stub the claim machinery so run_agent reaches the stamp and stops at
+    # the first (empty) event of the claimed body.
+    async def _fake_claim(cid):
+        return True
+
+    async def _fake_claimed(*a, **k):
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    async def _noop(*a, **k):
+        return None
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _fake_claim)
+    monkeypatch.setattr(loop_mod, "register_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "unregister_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    monkeypatch.setattr(loop_mod, "_drain_in_flight", lambda cid: [])
+    monkeypatch.setattr(loop_mod, "_persist_interruption", _noop)
+
+    [ev async for ev in loop_mod.run_agent(7, "hi", "")]
+
+    # The stamp advanced: the spawn's generation is now stale, and the
+    # sweep claims-and-drops its completion instead of delivering it.
+    delivered = await detached._sweep_once()
+    assert delivered == []
+    assert delivered_spy == []
+    assert (7, 4252) in detached._notified
