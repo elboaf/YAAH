@@ -5,8 +5,12 @@
 **YAAH** = **Y**et **A**nother **A**gent **H**arness.
 
 YAAH is a desktop AI coding agent: a model with real tools on your machine —
-shell, files, git, search — and every tool call shown transparently. See
-`PRODUCT.md` for the product framing.
+shell, files, git, search — and every tool call shown transparently.
+
+This project started as something personal: my way to learn how modern AI
+coding agents actually work, by building one. It was bootstrapped in
+[ZCode](https://zcode.z.ai) — Z.ai's agent harness — and borrows several of
+its design choices. See `PRODUCT.md` for the product framing.
 
 ## Download
 
