@@ -1,6 +1,10 @@
 # LAN control-surface narrowing: paired browser reach is control + safe settings, not administration
 
-**Status:** Accepted (2026-12-08, owner decision from the #1014 grill session)
+**Status:** Accepted (2026-12-08, owner decision from the #1014 grill
+session). PARTIALLY SUPERSEDED by ADR-0033 (2026-12-09): the tool ban
+and the access-mode carve-out below are reversed — a paired browser has
+tool parity and manages its own run approvals. The interceptor refusal,
+the agents-admin refusal, and the hosting/passphrase guards stand.
 
 ## Context
 

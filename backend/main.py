@@ -392,26 +392,24 @@ async def remote_auth_guard(request, call_next):
                          "message": "browser control is host-owner-only"}},
             status_code=409,
         )
-    # #1014: the LAN listener is a CONTROL surface. It never reaches the
-    # host's software-installing routes or tool-running routes, for any
-    # caller on that listener (paired browser or peer). Keyed on the
-    # lan_listener scope, NOT on remote_peer: a remote PEER arrives on
-    # the PRIMARY listener (X-Yaah-Remote marker, no lan scope) and keeps
-    # /api/remote/exec - that is the peer's only way to run tools.
+    # #1014: the LAN listener refused the host's software-installing
+    # routes (the interceptor namespace) for any caller on that listener.
+    # Keyed on the lan_listener scope, NOT on remote_peer: a remote PEER
+    # arrives on the PRIMARY listener (X-Yaah-Remote marker, no lan
+    # scope).
     #
-    # Review round (2026-12-08 12:11Z): workspace file deletion is a
-    # tool-running reach (ADR-0032's tool ban names delete), so
-    # DELETE /api/files joins the refused set. The file-tree context
-    # menu that uses it is desktop-side; the paired UI never calls it.
+    # ADR-0033 owner decision (supersedes ADR-0032's tool ban, #1101):
+    # a paired browser has tool parity with the desktop client it pairs
+    # to, so /api/remote/exec and DELETE /api/files are NO LONGER
+    # refused here. The interceptor namespace stays refused - it is
+    # desktop-side browser control, not a workspace tool.
     if request.scope.get("yaah.lan_listener") and (
         parts[:2] == ["api", "interceptor"]
-        or (parts[:3] == ["api", "remote", "exec"])
-        or (request.method == "DELETE" and parts[:2] == ["api", "files"])
     ):
         return JSONResponse(
             {"detail": {"code": "lan_control_surface_only",
                          "message": "the LAN browser surface cannot reach "
-                                    "host software or tool-running routes"}},
+                                    "the host's browser-control surface"}},
             status_code=409,
         )
     # Scheduled-agent administration (ADR-0032): a paired browser may
@@ -2806,12 +2804,15 @@ async def api_set_config(body: ConfigUpdate, request: Request):
     # in the same request refuses the WHOLE request (403) - nothing is
     # saved. The allowlist names real ConfigUpdate fields the owner
     # called safe for a phone: ui_scale, reasoning_effort,
-    # active_provider, max_steps. access_mode is NOT on the list (a
-    # phone must not switch its own run approvals off). The existing
-    # per-key codes for lan_hosting and remote.passphrase stay below.
-    # A desktop loopback save is unchanged.
+    # active_provider, max_steps. ADR-0033 (#1101): access_mode joins
+    # the list at the owner's direction - a paired browser with tool
+    # parity manages its own run approvals. The existing per-key codes
+    # for lan_hosting and remote.passphrase stay below (pairing/
+    # hosting/credential admin stays desktop-only). A desktop loopback
+    # save is unchanged.
     if request.scope.get("yaah.lan_listener"):
-        _LAN_CONFIG_ALLOWLIST = {"ui_scale", "reasoning_effort", "active_provider", "max_steps"}
+        _LAN_CONFIG_ALLOWLIST = {"ui_scale", "reasoning_effort", "active_provider",
+                                  "max_steps", "access_mode"}
         _extra_keys = set(updates) - _LAN_CONFIG_ALLOWLIST
         if _extra_keys:
             raise HTTPException(
