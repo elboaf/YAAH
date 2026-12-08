@@ -1,4 +1,4 @@
-"""Thin-client host surface for the Android app (#842).
+"""Thin-client host surface (#842).
 
 A thin client has no agent, no model, and no tools. It is a screen and a
 keyboard for a desktop YAAH. So a turn it sends must run ON THE DESKTOP,

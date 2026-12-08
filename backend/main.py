@@ -3768,7 +3768,7 @@ async def api_remote_conversation_snapshot(conversation_id: int):
 # ---- Thin-client host surface (#842) ----------------------------------------
 #
 # The routes above let a PAIRED DESKTOP mirror this host. The routes below let
-# a THIN CLIENT (the Android app) drive it. A thin client has no agent, no
+# a THIN CLIENT (a phone or laptop browser over LAN hosting) drive it. A thin client has no agent, no
 # model, and no tools: it is a screen and a keyboard. So a turn it sends must
 # run HERE, through the same local loop the desktop window uses. That is
 # feature parity with the desktop it connects to.
@@ -4206,7 +4206,7 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     # A client sends a raw host path (e.g. C:\Users\me\YAAH); the runner
     # dispatches workspace tools through the namespaced form
     # (remote:<host-id>:<path>). Namespace a bare path here so a send from
-    # the android thin client actually reaches the owner's tools, rather
+    # the thin client actually reaches the owner's tools, rather
     # than failing closed with "require a remote:<host-id>:<path> workspace".
     # Already-namespaced values pass through parse_ns untouched.
     if remote_mod.parse_ns(workspace) is None:
