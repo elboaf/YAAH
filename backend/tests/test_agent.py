@@ -498,6 +498,68 @@ async def test_batch_member_durations_and_single_start(fake_model, tmp_path, mon
 
 
 @pytest.mark.asyncio
+async def test_non_batch_calls_carry_duration_ms(fake_model, tmp_path, monkeypatch):
+    """#1088 review: the per-call timer must survive the batch refactor -
+    a SINGLE read and a GATED (ask-mode) write both carry duration_ms on
+    the tool_result event AND on the persisted tool row."""
+    from backend.agent import config as cfgmod
+    from backend.db.database import create_conversation, get_messages
+
+    # ask mode: write_file goes through the approval gate.
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(
+        cfgmod, "DEFAULTS", {**cfgmod.DEFAULTS, "access_mode": "ask"}
+    )
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+
+    (tmp_path / "r.txt").write_text("r\n", encoding="utf-8")
+
+    async def no_title(*_args):
+        return None
+
+    monkeypatch.setattr(loop, "_generate_conversation_title", no_title)
+    cid = await create_conversation("non-batch durations")
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [
+            {"id": "s0", "type": "function",
+             "function": {"name": "read_file",
+                          "arguments": json.dumps({"path": "r.txt"})}},
+        ]},
+    ])
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [
+            {"id": "s1", "type": "function",
+             "function": {"name": "write_file",
+                          "arguments": json.dumps({"path": "w.txt", "content": "w\n"})}},
+        ]},
+    ])
+    fake_model.append([{"type": "content", "text": "Done."}, {"type": "finish"}])
+
+    agent = loop.run_agent(cid, "go", str(tmp_path))
+
+    async def approve_when_asked():
+        for _ in range(200):
+            if await loop.resolve_answer(cid, "s1", "approve"):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("approval never became pending")
+
+    events, _ = await asyncio.gather(collect(agent), approve_when_asked())
+    assert events[-1]["type"] == "done"
+
+    results = {e["call_id"]: e for e in events if e["type"] == "tool_result"}
+    # Single read (no batch, no gate): the event carries a duration.
+    assert results["s0"].get("duration_ms") is not None
+    # Gated write (ask mode): the gate wait is INCLUDED in the duration.
+    assert results["s1"].get("duration_ms") is not None
+
+    # And the persisted rows carry it too.
+    rows = {m["tool_call_id"]: m for m in await get_messages(cid) if m["role"] == "tool"}
+    assert rows["s0"]["duration_ms"] is not None
+    assert rows["s1"]["duration_ms"] is not None
+
+
+@pytest.mark.asyncio
 async def test_usage_event_uses_frontend_context_token_field(fake_model, tmp_path):
     """The streamed usage count must match the frontend's usage_tokens contract."""
     from backend.db.database import create_conversation

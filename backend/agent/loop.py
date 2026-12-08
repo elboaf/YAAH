@@ -3791,17 +3791,32 @@ async def _run_agent_claimed(
                     # stamping here would measure the cached-result
                     # handoff, the announcements, or the wait for slower
                     # siblings instead.
-                    _t0 = _batch_t0.get(tc.get("id", ""))
-                    # #1088: which batch (if any) this call belongs to was
-                    # pre-computed above. Batch members are registered and
-                    # announced by the launch loop below - never here, or
-                    # the batch head would get a duplicate tool_start
-                    # before its batch launches.
+                    #
+                    # Order matters: the batch membership is resolved
+                    # FIRST. A batch member's stamp comes only from the
+                    # member maps (None here until the member stamps its
+                    # own start); every OTHER call - single reads, shell,
+                    # gated calls, cached members whose stamp is already
+                    # banked - gets the per-call timer restored (#445).
                     _batch = _batch_of[_call_idx]
                     _is_batch_head = (
                         _batch is not None
                         and tc.get("id", "") == _batch[0].get("id", "")
                     )
+                    if _is_batch_head:
+                        # The head stamps its start inside the launch
+                        # path; nothing to stamp here.
+                        _t0 = None
+                    else:
+                        _t0 = (
+                            _batch_t0.get(tc.get("id", ""))
+                            if _batch is not None
+                            else time.monotonic()
+                        )
+                    # #1088: batch members are registered and announced
+                    # by the launch loop below - never here, or the batch
+                    # head would get a duplicate tool_start before its
+                    # batch launches.
                     if not _is_batch_head:
                         # #1086: capture the file-accounting baseline BEFORE
                         # the first write-capable tool runs, so the end-of-turn
