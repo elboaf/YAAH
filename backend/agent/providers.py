@@ -3,6 +3,8 @@
 Covers local stacks (Ollama, LM Studio, llama.cpp server, ninfer) and
 hosted providers (OpenAI, OpenRouter). All speak the OpenAI /v1 protocol.
 """
+import re
+
 import httpx
 
 # name -> (default api_base, default model, needs_api_key, supports_tools)
@@ -57,6 +59,58 @@ PRESETS = {
 
 LIST_TIMEOUT = 4.0  # seconds per provider (Q8 lean)
 PROPS_TIMEOUT = 3.0  # seconds for the /props capability probe (#1027)
+
+# #1079: the wire-side mirror of the build-shipped curated table in
+# src/thoughtLevels.ts (CURATED_TABLE + FAMILY_PATTERNS). The picker and
+# the payload builder must agree on which effort values a model family
+# confirms, or a stale stored pick (e.g. claude's retired "max") rides
+# to the wire verbatim and 400s every turn. KEEP IN SYNC with
+# src/thoughtLevels.ts: same rows, same order, same first-match-wins
+# pattern order (specific families precede the generic OpenAI ladder).
+CURATED_EFFORT_TABLE: dict[str, list[str]] = {
+    "qwen": ["off", "low", "medium", "xhigh"],
+    "gpt-oss": ["off", "minimal", "low", "medium", "high"],
+    # #1046: claude stops at HIGH - "max"/"xhigh" ride a DIFFERENT wire
+    # channel (Anthropic's output_config.effort); YAAH's only channel is
+    # the OpenAI-compatible reasoning_effort, whose documented claude
+    # values are minimal/low/medium/high.
+    "claude": ["off", "low", "medium", "high"],
+    "openai": ["off", "minimal", "low", "medium", "high"],
+    "o3-mini": ["low", "medium", "high"],
+    "gemini": ["off", "low", "medium", "high"],
+    "deepseek-r1": ["off", "low", "medium", "high"],
+}
+
+# Family regexes, applied to the model id in order - FIRST match wins,
+# mirroring src/thoughtLevels.ts exactly (case-insensitive there and
+# here).
+_FAMILY_PATTERNS: list[tuple[str, str]] = [
+    (r"qwen", "qwen"),
+    (r"gpt-oss", "gpt-oss"),
+    (r"claude", "claude"),
+    (r"o3-mini", "o3-mini"),
+    (r"^(openai/)?(gpt-|o[1-9])", "openai"),
+    (r"gemini|gemma", "gemini"),
+    (r"deepseek-r1", "deepseek-r1"),
+]
+
+
+def curated_effort_levels(model_id: str) -> list[str] | None:
+    """The build-shipped curated ladder for a model's family, or None
+    when the family is unknown (blind tier).
+
+    None means "the build knows nothing about this model" - callers must
+    treat it as a directive, not a guarantee, and never drop a pick on
+    that basis (ADR 0029: the blind ladder is a directive; dropping on
+    unknown would regress every local llama.cpp pick the curated table
+    does not know).
+    """
+    if not model_id:
+        return None
+    for pattern, family in _FAMILY_PATTERNS:
+        if re.search(pattern, model_id, re.IGNORECASE):
+            return list(CURATED_EFFORT_TABLE[family])
+    return None
 
 # #1027 (ADR 0029): llama.cpp's template probe never lists "off" — it is
 # the disable-thinking request (off/none) the server parses before the

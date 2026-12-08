@@ -11,6 +11,7 @@ from typing import AsyncIterator
 import httpx
 
 from backend.agent.config import load_config
+from backend.agent.providers import curated_effort_levels
 
 # Diagnostics go to stderr → %TEMP%/yaah-backend.log (tee'd by the Tauri
 # shell), so "model ignored the tools" vs "tools never sent" vs "server
@@ -316,7 +317,26 @@ def _build_payload(
     # default in the sidebar); blank means use the provider default.
     effort = (cfg.get("reasoning_effort") or "").strip().lower()
     if effort and len(effort) <= 64:
-        payload["reasoning_effort"] = effort
+        # #1079 wire guard: a KNOWN-tier resolution that contradicts the
+        # stored value drops it (Default, never sent). The curated table
+        # rides the build exactly like the code that sends the parameter
+        # (ADR 0029), so a stale pick from before the #1046 claude fix
+        # (max/xhigh) can no longer 400 every turn. UNKNOWN family =
+        # blind tier = directive: the pick is sent as-is, because a
+        # local llama.cpp value the table does not know must keep
+        # riding (dropping on unknown would regress every blind pick).
+        # Server-caps/catalog confirmation is richer than this table but
+        # lives behind an HTTP probe the payload builder must not block
+        # on; the picker already resets contradictions on a model switch,
+        # so this guard is the residual persisted-state half.
+        confirmed = curated_effort_levels(cfg.get("model") or "")
+        if confirmed is None or effort in confirmed:
+            payload["reasoning_effort"] = effort
+        else:
+            log.info(
+                "reasoning_effort %r dropped: not confirmed for model %s "
+                "(#1079 wire guard)", effort, cfg.get("model"),
+            )
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     if stream:
