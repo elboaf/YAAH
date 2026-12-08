@@ -145,6 +145,24 @@ async def _collect(gen, events: list[dict]):
         events.append(json.loads(line))
 
 
+async def _wait_parked(cid: int, call_id: str = "q1") -> None:
+    """Block until the run parks on its ask_user question.
+
+    The claim alone is no proof the run is mid-flight: it is taken early
+    in setup, so a test that acts on the claim alone can outrun the run -
+    a Stop then lands before the step loop's first boundary check and the
+    run exits "stopped" without ever calling the model - or trail it, if
+    the scripted run finishes on its own. Parked on ask_user is the stable
+    window where the claim, the cancel event and the steer flag are held.
+    """
+    key = f"{cid}:{call_id}"
+    for _ in range(500):
+        if key in loop_mod._pending_answers:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"the run never parked on the question ({key})")
+
+
 # --------------------------------------------------------------------------
 # 1. Mirror views of one stream
 # --------------------------------------------------------------------------
@@ -197,6 +215,7 @@ async def test_stop_and_queue_from_either_surface_act_on_the_same_run(_clean, fa
     ])
 
     task, events = await _run_in_background(cid, "start on the desktop")
+    await _wait_parked(cid)
 
     # --- queue from the PHONE surface, against the desktop's run --------
     token = await _pair("mirror-phone")
@@ -232,20 +251,13 @@ async def test_stop_and_queue_from_either_surface_act_on_the_same_run(_clean, fa
         stopped = await c.post(f"/api/agent/{cid}/cancel")
         assert stopped.status_code == 200
 
-    # The cancelled run unwinds: the question's wait raises CancelledError
-    # (cancel_ev set -> not-answered result), the stream ends, the claim
-    # releases. The stop lands at the next step boundary - while the run
-    # is parked on ask_user the boundary has not been reached yet, so
-    # answer the question too and let the run finish its step.
-    for _ in range(500):
-        if f"{cid}:q1" in loop_mod._pending_answers:
-            break
-        await asyncio.sleep(0.01)
-    assert f"{cid}:q1" in loop_mod._pending_answers,         "the run never registered the question"
-    assert await loop_mod.resolve_answer(cid, "q1", "answered") is True
+    # Stop releases the parked question on its own: the wait raises on the
+    # cancel event and ask_user settles as not-answered, so there is no
+    # question left to resolve. The run ends at the step boundary and the
+    # claim releases.
     await asyncio.wait_for(task, timeout=10)
     assert not loop_mod.agent_is_running(cid), "the claim must release after stop"
-    assert any(e["type"] in ("stopped", "done", "error") for e in events)
+    assert events[-1]["type"] == "stopped"
     loop_mod._steer_flags.pop(cid, None)
 
 
@@ -260,10 +272,20 @@ async def test_a_second_turn_is_refused_409_and_the_row_lands_once(_clean, fake_
     refuses the second turn (409), and the persisted transcript carries
     the user row EXACTLY ONCE - no duplicate, no corruption."""
     cid = await _conversation("lww")
-    fake_model.append([{"type": "content", "text": "working on it"},
-                       {"type": "finish"}])
+    # The first run parks on ask_user, so it still holds the claim when
+    # both second-turn attempts below are made.
+    fake_model.append([
+        {"type": "content", "text": "working on it"},
+        {"type": "tool_calls", "tool_calls": [
+            {"id": "q1", "type": "function",
+             "function": {"name": "ask_user",
+                          "arguments": json.dumps({"question": "Keep going?"})}},
+        ]},
+        {"type": "finish"},
+    ])
 
     task, events = await _run_in_background(cid, "first writer")
+    await _wait_parked(cid)
 
     # The second surface's turn is refused up front...
     async with _desktop_client() as c:
@@ -279,7 +301,8 @@ async def test_a_second_turn_is_refused_409_and_the_row_lands_once(_clean, fake_
         busy_events.append(json.loads(line))
     assert any(e["type"] == "error" and e.get("kind") == "busy" for e in busy_events)
 
-    # Let the first run finish, then inspect the transcript.
+    # Release the parked run, let it finish, then inspect the transcript.
+    assert await loop_mod.resolve_answer(cid, "q1", "yes") is True
     await asyncio.wait_for(task, timeout=10)
     from backend.db.database import get_messages
 

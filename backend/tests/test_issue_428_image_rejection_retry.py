@@ -141,6 +141,11 @@ def _rejecting_provider(status=500,
     return httpx.MockTransport(handler), calls
 
 
+# The shared-client singleton reset around every test lives in
+# conftest.py (_reset_shared_http_client) - suite-wide, since every file
+# that patches httpx.AsyncClient needs it, not just this one.
+
+
 @pytest.fixture
 def rejecting_transport(monkeypatch):
     transport, calls = _rejecting_provider()

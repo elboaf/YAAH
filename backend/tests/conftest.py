@@ -25,6 +25,21 @@ os.environ["YAAH_IMAGES_DIR"] = os.path.join(_TMP, "images")
 os.environ["YAAH_NO_HOSTING"] = "1"
 
 
+@pytest.fixture(autouse=True)
+def _reset_shared_http_client():
+    """#1087: model_client's pooled client is a process-lifetime
+    singleton. Many test files patch httpx.AsyncClient on some module's
+    namespace to pin a MockTransport; without a reset, whichever test
+    builds the singleton first under ITS patch would serve every later
+    test's model calls through the wrong transport (or a leaked one).
+    Drop the singleton around every test in the suite."""
+    from backend.agent import model_client as _mc
+
+    _mc.reset_shared_client()
+    yield
+    _mc.reset_shared_client()
+
+
 @pytest.fixture
 def _reset_saved_devices():
     """Save and clear remote_devices config for isolated remote device tests."""
