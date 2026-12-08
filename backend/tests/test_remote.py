@@ -1690,3 +1690,143 @@ async def test_proxy_or_503_passes_httpx_errors():
         await _proxy_or_503(FakeSession(), "GET", "/test", detail="remote unavailable")
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == "lease held"
+
+
+# ------------------------------------------------- #1021: local-run re-check
+
+
+@pytest.mark.asyncio
+async def test_renew_and_commit_refuse_while_a_local_run_holds_the_conversation():
+    """#1021: the two-sided exclusion had a one-way door - the acquire
+    guard refused a lease while a local run was active, but renew and
+    commit never re-checked, so a remote turn that started BEFORE the
+    local run renewed and committed straight through it and clobbered
+    the run's transcript rows. Renew and commit now refuse with
+    lease_held/host-local-agent, and both work again once the run
+    releases the claim."""
+    from backend.agent import loop
+    from backend.db.database import (
+        RemoteProtocolError,
+        acquire_remote_edit_lease,
+        commit_remote_conversation,
+        create_conversation,
+        renew_remote_edit_lease,
+    )
+
+    cid = await create_conversation("lease recheck")
+    lease = await acquire_remote_edit_lease(cid, "r:1")
+    loop._running_convs.add(cid)
+    try:
+        with pytest.raises(RemoteProtocolError) as excInfo:
+            await renew_remote_edit_lease(cid, lease["lease_token"])
+        assert excInfo.value.code == "lease_held"
+        assert excInfo.value.details.get("holder_id") == "host-local-agent"
+        with pytest.raises(RemoteProtocolError) as excInfo:
+            await commit_remote_conversation(
+                cid,
+                conversation={"title": "x"},
+                messages=[],
+                commit_id="c-recheck",
+                lease_token=lease["lease_token"],
+                revision=lease["revision"],
+            )
+        assert excInfo.value.code == "lease_held"
+    finally:
+        loop._running_convs.discard(cid)
+    # The run released: the lease machinery works again.
+    renewed = await renew_remote_edit_lease(cid, lease["lease_token"])
+    assert renewed["lease_token"] == lease["lease_token"]
+    result = await commit_remote_conversation(
+        cid,
+        conversation={"title": "x"},
+        messages=[{"id": 1, "role": "user", "content": "hi"}],
+        commit_id="c-recheck-2",
+        lease_token=lease["lease_token"],
+        revision=lease["revision"],
+    )
+    assert result["revision"]
+
+
+@pytest.mark.asyncio
+async def test_remote_commit_reconciles_the_compaction_fold_state():
+    """#1035: the snapshot commit replaces the transcript wholesale but
+    kept the stale compaction watermark - every committed row at or below
+    it vanished from replay and the dead fold summary was injected. The
+    commit now clears summary + watermark in the same transaction: the
+    snapshot is the new truth, and a later fold can re-fire on it."""
+    from backend.agent.loop import load_history
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        create_conversation,
+        get_conversation,
+        get_messages,
+        open_db,
+    )
+
+    cid = await create_conversation("stale-wm-1035")
+    for i in range(12):
+        await add_message(
+            cid, "user" if i % 2 == 0 else "assistant", f"row {i}")
+    # A local fold stamped the watermark (the rows are about to be gone).
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE conversations SET compaction_watermark = 5,"
+            " compaction_summary = '<summary>FOLDED</summary>' WHERE id = ?",
+            (cid,),
+        )
+        await db.commit()
+
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    snapshot = [
+        {"id": i, "role": "user" if i % 2 else "assistant",
+         "content": f"remote {i}"}
+        for i in range(1, 6)
+    ]
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1035", conversation={"title": "remote"},
+        messages=snapshot)
+    assert result["ok"]
+
+    conv = await get_conversation(cid)
+    assert conv["compaction_watermark"] is None, "stale watermark survived"
+    assert conv["compaction_summary"] is None, "dead fold summary survived"
+    msgs = await get_messages(cid)
+    replay = await load_history(cid)
+    assert len(replay) == len(msgs), "replay dropped committed rows"
+
+
+@pytest.mark.asyncio
+async def test_provider_removal_repoints_dead_pins():
+    """#1041: removing a provider left every chat/agent pinned to it on
+    the dead qualified name - every turn failed with 'Unknown provider'
+    forever, with no in-product recovery path (the #132 boot repair only
+    qualifies BARE ids). The removal path now re-points the affected rows
+    at the empty (Default) scope; rows pinned to a surviving provider are
+    untouched."""
+    from backend.db.database import (
+        create_conversation,
+        repoint_dead_provider_pins,
+        update_conversation,
+    )
+
+    cid_a = await create_conversation("alpha chat")
+    await update_conversation(cid_a, model="alpha::m-alpha")
+    cid_b = await create_conversation("beta chat")
+    await update_conversation(cid_b, model="beta::m-beta")
+
+    result = await repoint_dead_provider_pins({"alpha"})
+    assert result["conversations"] == 1
+    from backend.db.database import get_conversation
+
+    assert (await get_conversation(cid_a))["model"] == ""
+    assert (await get_conversation(cid_b))["model"] == "beta::m-beta"
+
+    # Idempotent: a second pass finds nothing.
+    again = await repoint_dead_provider_pins({"alpha"})
+    assert again["conversations"] == 0

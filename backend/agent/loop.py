@@ -51,6 +51,20 @@ from backend.agent.tools import (
     tool_risk,
     workspace_root,
 )
+
+# Issue #1086: the baseline snapshot is captured lazily at the first
+# write-capable tool call, not at turn start. These are the names whose
+# execution can change the workspace (or run a command that might):
+# everything else (reads, searches, conversation/memory reads, skill
+# loads) is workspace-neutral for accounting purposes.
+_WRITE_CAPABLE_TOOLS = frozenset({
+    "write_file", "edit_file", "create_file", "delete_file", "move_file",
+    "bash", "powershell",
+    "install_git", "branch_select",
+    "sandbox_test", "sandbox_run",
+    "spawn_detached", "stop_process",
+    "generate_image", "edit_image", "upscale_image",
+})
 from backend.agent import remote as remote_mod
 from backend.agent.remote import CMD_TOOLS_NOTE
 from backend.agent.shell import resolve_git_bash, windows_bash_note
@@ -74,6 +88,11 @@ log = logging.getLogger("yaah.loop")
 # (#341/#345) - the scheduler's precedent: an unreferenced create_task can
 # be garbage-collected mid-run.
 _extract_tasks: set[asyncio.Task] = set()
+
+# Strong references to fire-and-forget usage-persistence tasks (rc.71 fix):
+# a detached create_task can be GC'd before the UPDATE commits, stranding the
+# context_tokens readout. Same pattern as extraction tasks.
+_usage_tasks: set[asyncio.Task] = set()
 
 # #852 follow-up (#883): one compaction circuit breaker per conversation. The
 # breaker opens after a few consecutive failed summary calls so a broken
@@ -100,6 +119,16 @@ def _extract_done(task: asyncio.Task) -> None:
     if not task.cancelled() and task.exception() is not None:
         log.warning(
             "memory extraction task failed: %s", task.exception()
+        )
+
+
+def _usage_done(task: asyncio.Task) -> None:
+    """done_callback for usage-persistence tasks: drop the strong ref and
+    retrieve the exception so a transient DB error logs instead of vanishing."""
+    _usage_tasks.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        log.warning(
+            "usage persistence task failed: %s", task.exception()
         )
 
 
@@ -1841,6 +1870,98 @@ def _cancelled(conversation_id: int) -> bool:
     return bool(ev and ev.is_set())
 
 
+# ---- In-flight tool tracking (#1056) ---------------------------------------
+# A run that dies mid-tool (stream teardown, crash) used to leave the
+# transcript with an assistant tool call that has no result row and no
+# trace: the next resume's replay silently synthesized "not answered"
+# placeholders (_replay_rows) and the user saw a dead question card or a
+# vanished run. The loop therefore tracks, per conversation, the tool
+# calls of the CURRENT step that have started but not yet persisted a
+# result. run_agent's finally consults this set: anything still in flight
+# is a tool the run never got to answer, and it persists a placeholder
+# result row for each (plus an interruption marker system row) so the
+# transcript is self-describing and the next turn's model sees what
+# happened. Normal completion drains the set call by call, so the finally
+# only ever fires for calls that genuinely never finished.
+_in_flight_tools: dict[int, list[dict]] = {}
+
+
+def _track_tool_start(conversation_id: int, call: dict) -> None:
+    _in_flight_tools.setdefault(conversation_id, []).append(call)
+
+
+def _track_tool_end(conversation_id: int, call_id: str) -> None:
+    calls = _in_flight_tools.get(conversation_id)
+    if not calls:
+        return
+    _in_flight_tools[conversation_id] = [
+        c for c in calls if c.get("call_id") != call_id
+    ]
+
+
+def _drain_in_flight(conversation_id: int) -> list[dict]:
+    return _in_flight_tools.pop(conversation_id, [])
+
+
+async def _persist_interruption(conversation_id: int, leftovers: list[dict]) -> None:
+    """#1056: record a torn-down run's unfinished tool calls.
+
+    Called from run_agent's finally when the run ended with tool calls
+    still in flight - the stream died (client disconnect, webview hiccup,
+    Stop race) or the loop crashed mid-tool. Two rows are persisted so the
+    transcript becomes self-describing:
+
+    1. One placeholder tool-result row per unfinished call, carrying the
+       same {answer: None, note} shape _replay_rows synthesizes for
+       orphans - so the next turn's replay sees the call answered (with
+       an explicit interruption note) instead of silently dropping it.
+    2. One system row marking the turn interrupted, so a human reading
+       the transcript can tell 'died' from 'still going' from 'finished'.
+
+    Best-effort by contract: a remote edit lease (RemoteProtocolError)
+    or any DB failure must not mask the exception that is already
+    unwinding the run - the caller swallows and logs.
+    """
+    for call in leftovers:
+        call_id = call.get("call_id") or ""
+        name = call.get("name") or "tool"
+        try:
+            await add_message(
+                conversation_id,
+                "tool",
+                json.dumps({
+                    "answer": None,
+                    "note": (
+                        f"interrupted: the {name} call was torn down before "
+                        "it returned (stream disconnected or run stopped)"
+                    ),
+                }),
+                tool_calls=[{"id": call_id, "name": name}],
+                tool_call_id=call_id,
+            )
+        except RemoteProtocolError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "interruption_result_row_failed conv=%s call=%s: %s",
+                conversation_id, call_id, e,
+            )
+    await add_message(
+        conversation_id,
+        "system",
+        json.dumps({
+            "note": (
+                "turn interrupted - the run's stream ended before these "
+                "tool calls finished: "
+                + ", ".join(
+                    f"{c.get('name') or 'tool'}({c.get('call_id') or '?'})"
+                    for c in leftovers
+                )
+            )
+        }),
+    )
+
+
 def _ndjson(event: dict) -> str:
     return json.dumps(event) + "\n"
 
@@ -2270,7 +2391,34 @@ async def run_agent(
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)
-        _running_convs.discard(conversation_id)
+        # #1056: a run that ends with tool calls still in flight was torn
+        # down mid-tool (stream death, crash, Stop) - persist the trace a
+        # silent teardown used to leave behind. Best-effort: the claim
+        # release below must never be blocked by a persistence failure.
+        _leftovers = _drain_in_flight(conversation_id)
+        try:
+            if _leftovers:
+                await _persist_interruption(conversation_id, _leftovers)
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "interruption_record_failed conv=%s: %s",
+                conversation_id, e,
+            )
+        finally:
+            # The claim release is UNCONDITIONAL - it must run even when the
+            # best-effort persistence above is interrupted. A consumer
+            # disconnect (the wedge) is delivered by Starlette's
+            # BaseHTTPMiddleware as a cancel scope: CancelledError - a
+            # BaseException the `except Exception` guard cannot catch - is
+            # re-raised at this finally's first await (_persist_interruption)
+            # and would otherwise skip the discard, stranding the claim and
+            # wedging the conversation with a permanent 409 that only a
+            # backend restart clears. The nested finally guarantees the
+            # release; the cancellation still propagates afterward so the
+            # teardown completes correctly. This finally always runs last
+            # (it wraps the whole claimed-body iteration), so it is the
+            # single guaranteed release point for the run.
+            _running_convs.discard(conversation_id)
 
 
 async def _run_agent_claimed(
@@ -2338,14 +2486,30 @@ async def _run_agent_claimed(
     # remote:<host>:<path> string IS the key; memories stay client-local).
     memory_workspace = memory_workspace_for(str(workspace))
     file_summary_emitted = False
-    # Remote runs snapshot nothing: file accounting is a local-tree concept,
-    # the namespace string is not a client path, and master's baseline guard
-    # must survive the direct world or every remote turn pays dead spawns.
-    change_baseline = (
-        None
-        if remote_mod.parse_ns(turn_workspace) is not None
-        else await file_changes.snapshot_workspace(turn_workspace)
-    )
+    # #1086: the baseline snapshot is deferred to the first write-capable
+    # tool call (_ensure_change_baseline, below) instead of every turn's
+    # critical path. A read-only turn - the majority of casual use - never
+    # pays the workspace walk (git ls-files + byte-reads of every tracked
+    # file) before the first model call. `_baseline_remote` keeps the
+    # remote-namespace guard: those runs snapshot NOTHING, ever.
+    _baseline_remote = remote_mod.parse_ns(turn_workspace) is not None
+    change_baseline: file_changes.WorkspaceSnapshot | None = None
+
+    async def _ensure_change_baseline() -> None:
+        """Capture the file-accounting baseline once, before the first
+        write-capable tool runs (#1086). Idempotent; never raises - a
+        failed baseline degrades to no file_changes chip, exactly like
+        the pre-#1086 failure path."""
+        nonlocal change_baseline, _baseline_remote
+        if change_baseline is not None or _baseline_remote:
+            return
+        try:
+            change_baseline = await file_changes.snapshot_workspace(turn_workspace)
+        except Exception:  # noqa: BLE001
+            # A baseline that cannot be taken suppresses the chip; the
+            # turn itself must not fail over file accounting.
+            change_baseline = None
+            _baseline_remote = True
 
     # Shared 6-site tail (emit → persist → stream event) for every early
     # exit / completion path that closes out file accounting. The finally
@@ -2643,38 +2807,62 @@ async def _run_agent_claimed(
     # column to 0 on success, so it cannot be re-read afterwards).
     _measured_at_pass = (conv or {}).get("context_tokens")
     _compaction_events: list[str] = []
+    # #1040: the compaction pass runs ONLY when the replay will consume the
+    # fold state. In fresh-context (memory-OFF) mode load_history never
+    # runs, so a stamped watermark + summary have no consumer there - and
+    # the watermark is durable damage: the moment the same conversation is
+    # read WITH history (the user opens the chat, memory re-enabled), it
+    # drops every watermarked row from the model's view and injects a
+    # summary that mode never produced for the user. Skipping also ends
+    # the every-fire re-summarization of the same rows (the pass had no
+    # watermark floor in that mode).
     _compaction_raw_rows = (
         await get_messages(conversation_id) if include_history else []
     )
-    try:
-        _compaction_fold_summary, _compaction_fold_watermark = (
-            await _compaction_engine.run_compaction(
-                conversation_id,
-                model_client,
-                _compaction_cfg,
-                _compaction_model,
-                rows=_compaction_raw_rows,
-                policy=_compaction_mod.CompactionPolicy.defaults(),
-                circuit_breaker=_compaction_breaker_for(conversation_id),
-                last_compacted_tokens=_compaction_last_tokens,
-                cancel_ev=cancel_ev,
-                emit_status=lambda event: _compaction_events.append(
-                    _ndjson(event)
-                ),
+    if not include_history:
+        _compaction_fold_summary = None
+        _compaction_fold_watermark = None
+    else:
+        try:
+            _compaction_fold_summary, _compaction_fold_watermark = (
+                await _compaction_engine.run_compaction(
+                    conversation_id,
+                    model_client,
+                    _compaction_cfg,
+                    _compaction_model,
+                    rows=_compaction_raw_rows,
+                    policy=_compaction_mod.CompactionPolicy.defaults(),
+                    circuit_breaker=_compaction_breaker_for(conversation_id),
+                    last_compacted_tokens=_compaction_last_tokens,
+                    cancel_ev=cancel_ev,
+                    emit_status=lambda event: _compaction_events.append(
+                        _ndjson(event)
+                    ),
+                )
             )
-        )
-        # #884: a fold happened — record the size that was folded so the next
-        # turn's gate has the right baseline. Post-#966: stamp the measurement
-        # captured BEFORE the engine ran (the engine resets the column to 0 on
-        # success), not the seed — the seed could be None (first fold) or
-        # stale, and stamping it left the gate comparing the next turn's
-        # measurement against the wrong number.
-        if _compaction_fold_summary is not None and _compaction_fold_watermark is not None:
-            _compaction_last_fold_tokens[conversation_id] = _measured_at_pass
-        for _ce in _compaction_events:
-            yield _ce
-    except Exception as e:  # noqa: BLE001 - compaction must not break the turn
-        log.warning("compaction_pass_failed: %s", e)
+            # #884: a fold happened — record the size that was folded so the next
+            # turn's gate has the right baseline. Post-#966: stamp the measurement
+            # captured BEFORE the engine ran (the engine resets the column to 0 on
+            # success), not the seed — the seed could be None (first fold) or
+            # stale, and stamping it left the gate comparing the next turn's
+            # measurement against the wrong number.
+            # #1043: stamp the measurement the ENGINE actually gated on, not the
+            # loop's pre-engine snapshot — the column is written after every model
+            # call by a fire-and-forget task, so a stamp can land between the two
+            # reads; stamping the stale snapshot defeats the monotonic gate and
+            # the next unchanged-measurement turn re-folds the same rows. Fall
+            # back to the pre-engine snapshot when the engine recorded nothing
+            # (defensive: the fold fired, so it must have recorded).
+            if _compaction_fold_summary is not None and _compaction_fold_watermark is not None:
+                _engine_measured = _compaction_engine.last_gated_tokens(conversation_id)
+                _compaction_last_fold_tokens[conversation_id] = (
+                    _engine_measured if _engine_measured is not None
+                    else _measured_at_pass
+                )
+            for _ce in _compaction_events:
+                yield _ce
+        except Exception as e:  # noqa: BLE001 - compaction must not break the turn
+            log.warning("compaction_pass_failed: %s", e)
 
     history = (
         await load_history(conversation_id) if include_history else []
@@ -3198,11 +3386,13 @@ async def _run_agent_claimed(
                     or load_config().get("model")
                     or None
                 )
-                asyncio.create_task(
+                _usage_task = asyncio.create_task(
                     set_conversation_usage(
                         conversation_id, int(usage["prompt_tokens"]), _model_id
                     )
                 )
+                _usage_tasks.add(_usage_task)
+                _usage_task.add_done_callback(_usage_done)
 
                 # Accumulate billed cost and completion tokens for this turn
                 # (#627). cost is per-call authoritative from OpenRouter;
@@ -3499,8 +3689,65 @@ async def _run_agent_claimed(
             spawn_calls = [tc for tc in tool_calls if tc["function"]["name"] == "spawn_agent"]
             regular_calls = [tc for tc in tool_calls if tc["function"]["name"] != "spawn_agent"]
 
-            # Execute each regular tool call in order
-            for tc in regular_calls:
+            # Execute each regular tool call in order (#1088: contiguous
+            # read-only runs execute concurrently inside the loop body).
+            # #1088: batch state lives across the WHOLE emission. Batchable
+            # runs are pre-computed per call index, so a run launches once
+            # (at its first member's iteration) and every later member just
+            # consumes its cached result - no re-launch, no re-run (re-launching
+            # made execution count grow quadratically and overwrote
+            # completed results).
+            _batch_results: dict[str, dict] = {}
+            # #1088: wall-clock per batch member, stamped at the member's
+            # OWN execution start (inside _run_batch_member, after the
+            # announcements) - the serial tail's duration_ms must measure
+            # EXECUTION, not announcements, snapshot, or handoff.
+            _batch_t0: dict[str, float] = {}
+            # #1088: per-member completion stamps, set in the member's
+            # finally - duration_ms closes at the member's OWN end, not
+            # when the serial tail gets around to it.
+            _batch_end: dict[str, float] = {}
+
+            def _batchable(_c) -> bool:
+                _cn = _c["function"]["name"]
+                return (
+                    tool_risk(_cn) == "read"
+                    and _cn not in ("ask_user", "exit_plan", "load_skill")
+                    # view_image attaches an image to the tool message
+                    # (image_rel plumbing in the serial tail expects
+                    # single-call flow); keep it serial.
+                    and _cn != "view_image"
+                    # web_fetch/web_search launch headless Chrome against
+                    # ONE shared --user-data-dir profile (returning-user
+                    # cookies ride on it). Chrome refuses a second process
+                    # on a locked profile, so concurrent launches lose the
+                    # browser-rendered route to the curl fallback. They stay
+                    # batchable-eligible as members but the launch loop
+                    # never batches two of them together (see below); the
+                    # webtools-level launch lock is the second layer.
+                    and _cn not in ("web_fetch", "web_search")
+                )
+
+            # Pre-compute, per call index: the concurrent batch this call
+            # belongs to (None = serial). A contiguous batchable run of 2+
+            # calls forms one batch; every member maps to the same list.
+            _batch_of: list = [None] * len(regular_calls)
+            _i = 0
+            while _i < len(regular_calls):
+                if _batchable(regular_calls[_i]):
+                    _run = [regular_calls[_i]]
+                    _j = _i + 1
+                    while _j < len(regular_calls) and _batchable(regular_calls[_j]):
+                        _run.append(regular_calls[_j])
+                        _j += 1
+                    if len(_run) > 1:
+                        for _c in _run:
+                            _batch_of[regular_calls.index(_c)] = _run
+                    _i = _j
+                else:
+                    _i += 1
+
+            for _call_idx, tc in enumerate(regular_calls):
                 # #445: per-call timer; set only once this call's args
                 # decode (below), so a malformed-args call carries no
                 # duration instead of a stale one from the previous call.
@@ -3533,20 +3780,202 @@ async def _run_agent_claimed(
                     else:
                         result = {"error": f"Invalid JSON arguments: {e}"}
                 else:
-                    # #445: measure once, at the source - the wall
-                    # clock the tool ran under, stamped onto the
-                    # result event and the persisted row so reloads
-                    # and tape replay keep real durations (client
-                    # startedAt/finishedAt stays the live fallback).
-                    _t0 = time.monotonic()
-                    yield _ndjson(
-                        {
-                            "type": "tool_start",
-                            "name": name,
-                            "args": args,
-                            "call_id": tc.get("id", ""),
-                        }
+                    # #445/#1088: measure once, at the source - the wall
+                    # clock the tool ran under, stamped onto the result
+                    # event and the persisted row so reloads and tape
+                    # replay keep real durations (client startedAt/
+                    # finishedAt stays the live fallback). Batch members
+                    # use the stamp taken at their OWN execution start
+                    # (_batch_t0, set inside _run_batch_member) and close
+                    # with their OWN completion stamp (_batch_end) -
+                    # stamping here would measure the cached-result
+                    # handoff, the announcements, or the wait for slower
+                    # siblings instead.
+                    #
+                    # Order matters: the batch membership is resolved
+                    # FIRST. A batch member's stamp comes only from the
+                    # member maps (None here until the member stamps its
+                    # own start); every OTHER call - single reads, shell,
+                    # gated calls, cached members whose stamp is already
+                    # banked - gets the per-call timer restored (#445).
+                    _batch = _batch_of[_call_idx]
+                    _is_batch_head = (
+                        _batch is not None
+                        and tc.get("id", "") == _batch[0].get("id", "")
                     )
+                    if _is_batch_head:
+                        # The head stamps its start inside the launch
+                        # path; nothing to stamp here.
+                        _t0 = None
+                    else:
+                        _t0 = (
+                            _batch_t0.get(tc.get("id", ""))
+                            if _batch is not None
+                            else time.monotonic()
+                        )
+                    # #1088: batch members are registered and announced
+                    # by the launch loop below - never here, or the batch
+                    # head would get a duplicate tool_start before its
+                    # batch launches.
+                    if not _is_batch_head:
+                        # #1086: capture the file-accounting baseline BEFORE
+                        # the first write-capable tool runs, so the end-of-turn
+                        # diff sees the pre-write tree. Read-only turns never
+                        # pay the snapshot at all. (Batch heads snapshot in
+                        # the launch path below; members are reads.)
+                        if name in _WRITE_CAPABLE_TOOLS:
+                            await _ensure_change_baseline()
+                        # #1056: register the call BEFORE tool_start goes
+                        # out - a teardown between the two must still see
+                        # it in flight. Cached batch members are skipped:
+                        # their registration happened at launch.
+                        if tc.get("id", "") not in _batch_results:
+                            _track_tool_start(
+                                conversation_id,
+                                {"call_id": tc.get("id", ""), "name": name},
+                            )
+                            yield _ndjson(
+                                {
+                                    "type": "tool_start",
+                                    "name": name,
+                                    "args": args,
+                                    "call_id": tc.get("id", ""),
+                                }
+                            )
+                    # #1088: a contiguous run of read-only tool calls is
+                    # safe to execute concurrently - reads observe, never
+                    # mutate, so their relative order cannot change any
+                    # result. The batch runs while a single consumer drains
+                    # the merged progress queue; results are collected into
+                    # a call-id-keyed dict and the per-call tail below
+                    # (result event, tool message, persistence, steer
+                    # boundary) stays strictly serial, in call order.
+                    # The batch launches exactly once, at its first member's
+                    # iteration.
+                    if _is_batch_head:
+                        # #1086: snapshot before launching - the batch is
+                        # reads-only by construction today, but a future
+                        # batchable addition must not lose the baseline.
+                        await _ensure_change_baseline()
+                        _pqueue: asyncio.Queue = asyncio.Queue()
+                        _PDONE = object()
+
+                        async def _run_batch_member(_tc):
+                            _n = _tc["function"]["name"]
+                            try:
+                                _a = json.loads(_tc["function"]["arguments"] or "{}")
+                            except json.JSONDecodeError:
+                                _a = {"error": "Invalid JSON arguments"}
+                            # #1088: the execution stamp belongs HERE -
+                            # immediately before this member runs, after
+                            # every tool_start event has gone out and the
+                            # baseline snapshot is done. Stamping earlier
+                            # (in the announce loop) would fold announcement
+                            # and snapshot time into the head's duration.
+                            _batch_t0[_tc.get("id", "")] = time.monotonic()
+                            _box: dict = {}
+                            try:
+                                async for _pev in _execute_with_progress(
+                                    _n, _a, turn_workspace, _tc.get("id", ""), _box,
+                                    cancel_ev=cancel_ev,
+                                    steer_ev=steer_ev,
+                                    conversation_id=conversation_id,
+                                    memory_workspace=memory_workspace,
+                                    user_text=turn_user_text,
+                                ):
+                                    _pqueue.put_nowait(_pev)
+                            except Exception as _e:  # noqa: BLE001
+                                _box["result"] = {"error": f"{type(_e).__name__}: {_e}"}
+                            finally:
+                                # Stamp completion AT the member's own end:
+                                # the serial tail's duration_ms is
+                                # (end - own start), so a fast read never
+                                # absorbs the slow siblings' wait.
+                                _batch_end.setdefault(
+                                    _tc.get("id", ""), time.monotonic()
+                                )
+                                _pqueue.put_nowait((_tc.get("id", ""), _box.get("result")))
+
+                        # #1088: register every member and announce it
+                        # with tool_start BEFORE any member launches - a
+                        # fast read followed by a slow fetch must still
+                        # show both in flight from the first moment.
+                        # Execution stamps are NOT taken here: each member
+                        # stamps _batch_t0 for itself at its own start, so
+                        # announcement/snapshot time never leaks into a
+                        # member's duration_ms.
+                        for _c in _batch:
+                            try:
+                                _c_args = json.loads(
+                                    _c["function"]["arguments"] or "{}"
+                                )
+                            except json.JSONDecodeError:
+                                _c_args = {}
+                            _track_tool_start(
+                                conversation_id,
+                                {"call_id": _c.get("id", ""),
+                                 "name": _c["function"]["name"]},
+                            )
+                            yield _ndjson(
+                                {
+                                    "type": "tool_start",
+                                    "name": _c["function"]["name"],
+                                    "args": _c_args,
+                                    "call_id": _c.get("id", ""),
+                                }
+                            )
+
+                        _batch_tasks = [
+                            asyncio.create_task(_run_batch_member(_c)) for _c in _batch
+                        ]
+
+                        async def _batch_done():
+                            await asyncio.gather(*_batch_tasks, return_exceptions=True)
+                            _pqueue.put_nowait(_PDONE)
+
+                        _batch_done_task = asyncio.create_task(_batch_done())
+                        # Drain the merged stream until every member has
+                        # reported its result (the (id, result) sentinels).
+                        _seen_results = 0
+                        _cancel_waiter = (
+                            asyncio.create_task(cancel_ev.wait())
+                            if cancel_ev is not None else None
+                        )
+                        try:
+                            while _seen_results < len(_batch):
+                                _get_task = asyncio.create_task(_pqueue.get())
+                                _waiters = [_get_task]
+                                if _cancel_waiter is not None:
+                                    _waiters.append(_cancel_waiter)
+                                _done, _ = await asyncio.wait(
+                                    _waiters, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if _cancel_waiter is not None and _cancel_waiter in _done:
+                                    _get_task.cancel()
+                                    break
+                                _item = _get_task.result()
+                                if isinstance(_item, tuple):
+                                    _batch_results[_item[0]] = _item[1]
+                                    _seen_results += 1
+                                    continue
+                                if _item is _PDONE:
+                                    break
+                                yield _ndjson(_item)
+                        finally:
+                            if _cancel_waiter is not None:
+                                _cancel_waiter.cancel()
+                            for _t in _batch_tasks:
+                                if not _t.done():
+                                    _t.cancel()
+                            await asyncio.gather(
+                                *_batch_tasks, _batch_done_task,
+                                return_exceptions=True,
+                            )
+                        # Cancelled mid-batch: members whose result
+                        # never arrived fall through to the serial tail
+                        # below, which re-runs them - the cancel_ev check
+                        # in _execute_with_progress turns that into the
+                        # standard cancel error immediately.
                     if name == "ask_user":
                         if policy is not None and not allow_ask_user:
                             # Scheduled run without the ask opt-in (#93): no
@@ -3597,6 +4026,10 @@ async def _run_agent_claimed(
                             workspace=workspace or "",
                             tail=static_mode,
                         )
+                    elif tc.get("id", "") in _batch_results:
+                        # #1088: this read ran inside the concurrent batch -
+                        # take its already-collected result.
+                        result = _batch_results.pop(tc.get("id", ""))
                     else:
                         # Access-mode gate (PLAN-access-modes.md). The mode is
                         # read ONCE here and passed in, so the request event
@@ -3613,26 +4046,26 @@ async def _run_agent_claimed(
                         if policy == "autonomous":
                             mode = "full"
                         if tool_risk(name) == "read" or mode == "full":
-                                box: dict = {}
-                                async for pev in _execute_with_progress(
-                                    name,
-                                    args,
-                                    turn_workspace,
-                                    tc.get("id", ""),
-                                    box,
-                                    cancel_ev=cancel_ev,
-                                    steer_ev=steer_ev,
-                                    conversation_id=conversation_id,
-                                    # #346: the canonical memory key this
-                                    # turn resolved (pre-rebind workspace).
-                                    memory_workspace=memory_workspace,
-                                    # #439: the user's typed words this
-                                    # turn (the root message) - the LoRA
-                                    # auto-matcher's only corpus.
-                                    user_text=turn_user_text,
-                                ):
-                                    yield _ndjson(pev)
-                                result = box.get("result")
+                            box: dict = {}
+                            async for pev in _execute_with_progress(
+                                name,
+                                args,
+                                turn_workspace,
+                                tc.get("id", ""),
+                                box,
+                                cancel_ev=cancel_ev,
+                                steer_ev=steer_ev,
+                                conversation_id=conversation_id,
+                                # #346: the canonical memory key this
+                                # turn resolved (pre-rebind workspace).
+                                memory_workspace=memory_workspace,
+                                # #439: the user's typed words this
+                                # turn (the root message) - the LoRA
+                                # auto-matcher's only corpus.
+                                user_text=turn_user_text,
+                            ):
+                                yield _ndjson(pev)
+                            result = box.get("result")
                         elif policy == "sandbox-only":
                             result = _policy_skip_result(name)
                         else:
@@ -3691,13 +4124,24 @@ async def _run_agent_claimed(
                                     yield _ndjson(pev)
                                 result = box.get("result")
 
-                # #445: duration_ms = the server-measured wall time of
-                # this tool call (gate wait included). Malformed-args
-                # paths never started a timer and carry no duration.
-                duration_ms = (
-                    int((time.monotonic() - _t0) * 1000)
-                    if _t0 is not None else None
-                )
+                # #445/#1088: duration_ms = the server-measured wall time
+                # of this tool call (gate wait included). Batch members
+                # close at their OWN completion stamp (_batch_end), not
+                # now: a fast read must not absorb the slow siblings'
+                # wait. Malformed-args paths never started a timer and
+                # carry no duration.
+                _end_t = _batch_end.get(tc.get("id", ""))
+                _start_t = _t0 if _t0 is not None else _batch_t0.get(tc.get("id", ""))
+                if _start_t is not None and _end_t is not None:
+                    duration_ms = int((_end_t - _start_t) * 1000)
+                elif _start_t is not None:
+                    duration_ms = int((time.monotonic() - _start_t) * 1000)
+                else:
+                    duration_ms = None
+                # #1056: the call is answered - drop it from the in-flight
+                # set BEFORE the result row persists so a teardown between
+                # here and the add_message below cannot double-record it.
+                _track_tool_end(conversation_id, tc.get("id", ""))
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
@@ -3796,6 +4240,14 @@ async def _run_agent_claimed(
             # Progress events flow through a queue so the generator can
             # yield them live while the batch task runs.
             if spawn_calls and not cancel_ev.is_set():
+                # #1086/#1088 review: children run write-capable tools
+                # directly against the workspace and never pass through the
+                # regular-call loop's baseline hook. Capture the baseline
+                # BEFORE the spawn batch dispatches so the end-of-turn
+                # file-changes chip still sees the pre-write tree (a
+                # spawn-only turn would otherwise finalize with a None
+                # baseline and emit no summary).
+                await _ensure_change_baseline()
                 # #445: per-spawn start clocks, filled by the loop
                 # below and consumed after the batch lands.
                 _spawn_t0: dict = {}
@@ -3829,6 +4281,15 @@ async def _run_agent_claimed(
                     # spawns in parallel, so this is queue wait plus the
                     # sub's own runtime.
                     _spawn_t0[tc.get("id", "")] = time.monotonic()
+                    # #1056: register the spawn call as in flight. The
+                    # batch's own teardown path persists partial results
+                    # for every spawn call, so these are dropped (not
+                    # double-recorded) once the batch settles or is
+                    # grace-cancelled below.
+                    _track_tool_start(
+                        conversation_id,
+                        {"call_id": tc.get("id", ""), "name": "spawn_agent"},
+                    )
 
                 queue: asyncio.Queue = asyncio.Queue()
 
@@ -3950,6 +4411,10 @@ async def _run_agent_claimed(
                             )
                         except BaseException:  # noqa: BLE001 — best effort
                             pass
+                        # #1056: the spawn result was persisted above —
+                        # drop it from the in-flight set so the run's
+                        # finally does not double-record it.
+                        _track_tool_end(conversation_id, tc.get("id", ""))
                     raise
                 finally:
                     # Last resort: a batch that ignored the grace window
@@ -3969,6 +4434,10 @@ async def _run_agent_claimed(
                     await _persist_spawn_result(
                         tc, result, duration_ms=duration_ms
                     )
+                    # #1056: the spawn result is persisted - drop it from
+                    # the in-flight set so the run's finally does not
+                    # double-record it.
+                    _track_tool_end(conversation_id, tc.get("id", ""))
                     summary = {
                         k: v for k, v in result.items() if k != "transcript"
                     }
@@ -4035,6 +4504,7 @@ async def _run_agent_claimed(
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the
         # failure the transcript would read as if the turn never happened.
+        log.exception("turn failed with model error", exc_info=e)
         await add_message(conversation_id, "system", f"turn failed: {e}")
         async for _fev in _finalize_file_changes():
             yield _fev
@@ -4049,6 +4519,9 @@ async def _run_agent_claimed(
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     except Exception as e:  # noqa: BLE001
+        # Log the full traceback so transient failures (like SQLITE_BUSY) are
+        # diagnosable from the log; the user-visible message stays concise.
+        log.exception("turn failed with unexpected error", exc_info=e)
         await add_message(
             conversation_id, "system", f"turn failed: {type(e).__name__}: {e}"
         )
@@ -4065,20 +4538,33 @@ async def _run_agent_claimed(
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     finally:
-        if not file_summary_emitted:
-            # If the stream was disconnected/closed, there may be nobody left
-            # to receive an event; persistence makes the summary available on
-            # If the stream was disconnected/closed, there may be nobody left
-            # to receive an event; persistence makes the summary available on
-            # the next history load without yielding from async-generator
-            # finalization.
-            file_summary = await _emit_file_changes(
-                conversation_id,
-                turn_workspace,
-                change_baseline,
-            )
-            if file_summary:
-                await _persist_file_change_summary(conversation_id, file_summary)
-        _cancel_events.pop(conversation_id, None)
-        _steer_flags.pop(conversation_id, None)
-        _running_convs.discard(conversation_id)
+        try:
+            if not file_summary_emitted:
+                # If the stream was disconnected/closed, there may be nobody
+                # left to receive an event; persistence makes the summary
+                # available on the next history load without yielding from
+                # async-generator finalization.
+                file_summary = await _emit_file_changes(
+                    conversation_id,
+                    turn_workspace,
+                    change_baseline,
+                )
+                if file_summary:
+                    await _persist_file_change_summary(
+                        conversation_id, file_summary
+                    )
+        finally:
+            # Control-event cleanup is UNCONDITIONAL. A consumer disconnect
+            # (the wedge) is delivered by Starlette's BaseHTTPMiddleware as a
+            # cancel scope: CancelledError - a BaseException - is re-raised at
+            # the file-accounting awaits above and would otherwise skip these,
+            # leaking the control events. The CLAIM is deliberately NOT
+            # released here: _running_convs is a bare set of conversation ids
+            # with no per-run ownership token, so this run's late finally
+            # could discard a REPLACEMENT run's claim (it can resume after a
+            # second cancellation has let a new run claim the conversation).
+            # run_agent - which takes the claim and whose finally always runs
+            # last - owns the release, including its nested finally so a
+            # cancellation during persistence still releases it.
+            _cancel_events.pop(conversation_id, None)
+            _steer_flags.pop(conversation_id, None)

@@ -352,7 +352,9 @@ function AskUserCard({ pending, remote }: { pending: PendingQuestion; remote?: {
   const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(
     pending.callId,
     () => setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q)),
-    sendAnswer
+    sendAnswer,
+    // #1056: a 409 means the asking run is gone - retire the card.
+    () => setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
   )
   const [voiceSeeded, setVoiceSeeded] = useState(false)
 
@@ -423,9 +425,13 @@ function AskUserCard({ pending, remote }: { pending: PendingQuestion; remote?: {
  *  (labels are option rows like any ask_user card). */
 function ApprovalCard({ approval }: { approval: PendingApproval }) {
   const setPendingApproval = useAgent((s) => s.setPendingApproval)
-  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(approval.callId, () => {
-    setPendingApproval((a) => (a && a.callId === approval.callId ? null : a))
-  })
+  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(
+    approval.callId,
+    () => setPendingApproval((a) => (a && a.callId === approval.callId ? null : a)),
+    undefined,
+    // #1056: a 409 means the asking run is gone - retire the card.
+    () => setPendingApproval((a) => (a && a.callId === approval.callId ? null : a))
+  )
 
   // Plan-mode exit lives in the status strip (PlanExitButton): plan mode
   // never holds a pending approval — blocked calls fail immediately and the
@@ -542,16 +548,22 @@ function PlanApprovalCard({ pending }: { pending: PendingPlanApproval }) {
   const setPendingPlanApproval = useAgent((s) => s.setPendingPlanApproval)
   const setAccessMode = useAgent((s) => s.setAccessMode)
 
-  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(pending.callId, (answer) => {
-    setPendingPlanApproval((p) => (p && p.callId === pending.callId ? null : p))
-    if (answer !== 'approve') return
-    // The backend already saved access_mode=full before unblocking the run;
-    // mirror it into the store so the UI follows immediately. Approve-only
-    // and success-only: a failed submit must not flip the mode (pre-#667
-    // behavior, restored during review of #667).
-    setAccessMode('full')
-    window.dispatchEvent(new CustomEvent('yaah-access-mode-changed', { detail: { mode: 'full' } }))
-  })
+  const { customOpen, setCustomOpen, custom, setCustom, submitting, err, respond } = useCardSubmit(
+    pending.callId,
+    (answer) => {
+      setPendingPlanApproval((p) => (p && p.callId === pending.callId ? null : p))
+      if (answer !== 'approve') return
+      // The backend already saved access_mode=full before unblocking the run;
+      // mirror it into the store so the UI follows immediately. Approve-only
+      // and success-only: a failed submit must not flip the mode (pre-#667
+      // behavior, restored during review of #667).
+      setAccessMode('full')
+      window.dispatchEvent(new CustomEvent('yaah-access-mode-changed', { detail: { mode: 'full' } }))
+    },
+    undefined,
+    // #1056: a 409 means the asking run is gone - retire the card.
+    () => setPendingPlanApproval((p) => (p && p.callId === pending.callId ? null : p))
+  )
 
   // Push-to-talk routing: PTT release dispatches 'yaah-answer-plan' (its own
   // event — the ask/approval cards answer a different vocabulary). "Approve"
@@ -1487,7 +1499,7 @@ export function GoalOverlay({
       className={`goals-card ${
         variant === 'inline'
           ? 'mb-2'
-          : 'fixed right-5 top-5 z-[60] w-[min(340px,90vw)] flex flex-col max-h-[calc(100vh-7rem)]'
+          : 'fixed right-5 top-5 z-[60] w-[min(340px,90vw)] flex flex-col max-h-[min(calc(100vh-7rem),calc(100dvh-7rem))]'
       }`}
       role="status"
       aria-label="Goal checklist"
@@ -5639,7 +5651,7 @@ export function ToastStack() {
   const toasts = useAgent((s) => s.toasts)
   if (toasts.length === 0) return null
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-80 flex-col gap-2">
+    <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
       {toasts.map((t) => (
         <ToastCard key={t.id} toast={t} />
       ))}
@@ -9796,7 +9808,7 @@ export function ChatScopePickers() {
 
   return (
     <div className="flex flex-col gap-0.5   bg-zinc-900/60 px-4 py-1.5">
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2" data-picker-row>
         {/* c7914de2 P3 rail, #685 consolidation: the rail is the ONLY model
             picker — its picks write the chat scope AND the new-chat default
             (see applyModel/applyEffort). Hover/focus/open refreshes the

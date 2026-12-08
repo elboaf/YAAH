@@ -12,6 +12,7 @@ package is installed; plain direct HTTP is the last fallback.
 import asyncio
 import os
 import subprocess
+import threading
 
 
 _WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -97,10 +98,25 @@ def _find_chrome():
     return None
 
 
+# One shared Chrome --user-data-dir profile serves every browser launch
+# (its returning-user cookies are what the retry below relies on). Chrome
+# REFUSES a second process on a locked profile, so launches must not
+# overlap - a concurrent launch would lose the browser-rendered route to
+# the curl fallback on pages that need JS. The lock serializes launches
+# across ALL callers (web_fetch, web_search, and any batched read-only
+# tool run) while keeping the one shared profile.
+_BROWSER_LOCK = threading.Lock()
+
+
 def _browser_get_sync(url, timeout=30):
     """Fetch a URL through headless Chrome; return the rendered DOM as
     HTML. Retries once on an empty DOM (the first hit on a fresh profile
     plants challenge cookies; the retry lands as a returning user)."""
+    with _BROWSER_LOCK:
+        return _browser_get_sync_unlocked(url, timeout)
+
+
+def _browser_get_sync_unlocked(url, timeout=30):
     chrome = _find_chrome()
     if not chrome:
         raise RuntimeError("no Chrome/Edge installed for headless fetch")

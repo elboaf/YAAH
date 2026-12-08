@@ -287,6 +287,30 @@ async def remote_auth_guard(request, call_next):
         and request.url.path == "/api/lan/pair"
     )
     if lan_session is None and (marked or not is_local) and not path_open:
+        # #1024: a token-less GET on an IMAGE path of the LAN listener is
+        # the plain-<img> channel (no custom header possible, no ?token=
+        # query). Refuse it with a machine-readable code instead of the
+        # generic passphrase denial, so the client can tell "this image
+        # URL carries no session" from a wrong-passphrase 401.
+        if (
+            lan_listener
+            and lan_surface_active
+            and request.method == "GET"
+            and (
+                request.url.path.startswith("/api/images/")
+                or (
+                    request.url.path.startswith("/api/remote/devices/")
+                    and "/images/" in request.url.path
+                )
+            )
+        ):
+            return JSONResponse(
+                {"detail": {"code": "lan_image_session_missing",
+                            "message": "this image URL carries no LAN session "
+                                       "token; image requests need the M11 "
+                                       "?token= channel"}},
+                status_code=401,
+            )
         # YAAH_PASSPHRASE (set via systemd's EnvironmentFile=/etc/yaah/yaah.conf
         # on the Linux daemon) takes precedence over ~/.yaah/config.json.
         expected = (
@@ -3016,7 +3040,33 @@ async def api_set_config(body: ConfigUpdate, request: Request):
         lan_host.apply_settings_block(lan)
         updates.pop("lan_hosting", None)
         lan_hosting_touched = True
+    # #1041: a provider REMOVED in this save must not leave chats/agents
+    # pinned to its dead name - every turn of those rows then fails with
+    # "Unknown provider '...'" forever, with no in-product recovery path
+    # (the boot repair only qualifies BARE ids; qualified values are never
+    # rewritten). Re-point the affected rows to the empty (Default) scope
+    # at removal time: the rail's own picker then shows the global default
+    # and the user re-picks from there. save_config's merge is authoritative
+    # for membership, so the removed set is exactly (saved - incoming).
+    removed_providers: set[str] = set()
+    incoming = updates.get("providers")
+    if isinstance(incoming, dict):
+        try:
+            from backend.agent.config import load_config as _load_cfg
+
+            saved_providers = (_load_cfg().get("providers") or {})
+            removed_providers = set(saved_providers) - set(incoming)
+        except Exception:  # noqa: BLE001 - the migration is best-effort
+            removed_providers = set()
     save_config(updates)
+    if removed_providers:
+        try:
+            from backend.db.database import repoint_dead_provider_pins
+
+            await repoint_dead_provider_pins(removed_providers)
+        except Exception as e:  # noqa: BLE001 - never break the save
+            logging.getLogger(__name__).warning(
+                "provider-removal re-point failed: %s", e)
     # LAN hosting (#988): hot-apply the listener when the save touched the
     # block (persisted above through the M7 writer lock). apply_config
     # reads the STORED block at execution time (M10: two overlapping saves
@@ -4129,6 +4179,19 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     from backend.agent.remote_runner import remote_runs, run_remote_turn
 
     owner_id = host_id  # the conversation's owner IS this device
+
+    # #1020: refuse an unknown/offline device UP FRONT, like every sibling
+    # route in this namespace does (lease, snapshot, images). The old shape
+    # claimed the run slot and answered 200 with the failure only inside the
+    # stream, so the client rendered a bubble whose sole feedback was one
+    # error line and the #903 grace-window claim was burned for the
+    # conversation. The 404/503 split is deliberately narrow: only a
+    # no-session-for-a-saved-device case is offline; a truly unknown device
+    # stays a 404.
+    if not any(profile.get("host_id") == host_id for profile in _remote_device_profiles()):
+        raise HTTPException(status_code=404, detail="remote device not found")
+    if remote_mod.get_remote(host_id) is None:
+        raise HTTPException(status_code=503, detail="remote device is offline")
 
     # Resolve the turn workspace: request body first, then the cached
     # conversation row. A remote-owned chat needs a remote:<host>:<path>

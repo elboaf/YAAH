@@ -203,3 +203,49 @@ describe('LanConnectedBadge (desktop pages render nothing)', () => {
     expect(container).toBeEmptyDOMElement()
   })
 })
+
+describe('pairDevice structured failures (#1023)', () => {
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    vi.unstubAllGlobals()
+  })
+
+  it('renders the backend message on a structured 500 (pair_not_persisted)', async () => {
+    const { pairDevice } = await import('./lanPairGate')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(500, {
+          detail: {
+            code: 'pair_not_persisted',
+            message: 'the host could not save the pairing: session store unreadable; write refused',
+          },
+        }),
+      ),
+    )
+    const outcome = await pairDevice('good-secret', 'phone')
+    expect(outcome.ok).toBe(false)
+    if (!outcome.ok) {
+      expect(outcome.error).toMatch(/could not save the pairing/)
+      expect(outcome.error).not.toMatch(/Pairing failed \(500\)/)
+    }
+  })
+
+  it('falls back to the generic text when the body is not JSON', async () => {
+    const { pairDevice } = await import('./lanPairGate')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 502,
+        json: async () => {
+          throw new Error('not json')
+        },
+      } as unknown as Response)),
+    )
+    const outcome = await pairDevice('good-secret', 'phone')
+    expect(outcome.ok).toBe(false)
+    if (!outcome.ok) expect(outcome.error).toBe('Pairing failed (502).')
+  })
+})
