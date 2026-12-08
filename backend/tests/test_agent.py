@@ -420,9 +420,11 @@ async def test_mixed_batch_stops_at_first_non_read(fake_model, tmp_path, monkeyp
 
 @pytest.mark.asyncio
 async def test_batch_member_durations_and_single_start(fake_model, tmp_path, monkeypatch):
-    """#1088 review: one fast + one slow read in a batch - each call gets
-    exactly ONE tool_start, and the fast member's duration_ms measures its
-    own execution, NOT the wait for the slow sibling."""
+    """#1088 review: the FAST member is the batch HEAD, with a delayed
+    baseline snapshot in front of the launch - each call gets exactly ONE
+    tool_start, and the fast head's duration_ms measures only its own
+    execution: no snapshot time, no announcement time, no slow-sibling
+    wait."""
     from backend.db.database import create_conversation, get_messages
     from backend.agent import tools as tools_mod
 
@@ -440,6 +442,23 @@ async def test_batch_member_durations_and_single_start(fake_model, tmp_path, mon
 
     monkeypatch.setattr(loop, "execute_tool", fake_execute)
 
+    # Delay the baseline snapshot: it runs between the head's iteration
+    # and the member tasks' launch. If the head's stamp were taken before
+    # the snapshot (or the snapshot leaked into a member's window), the
+    # fast head's duration would carry this delay.
+    real_snapshot = loop.file_changes.snapshot_workspace
+    snapshot_done = asyncio.Event()
+
+    async def slow_snapshot(path):
+        snap = await real_snapshot(path)
+        await asyncio.sleep(0.4)
+        snapshot_done.set()
+        return snap
+
+    monkeypatch.setattr(
+        loop.file_changes, "snapshot_workspace", slow_snapshot
+    )
+
     async def no_title(*_args):
         return None
 
@@ -447,12 +466,13 @@ async def test_batch_member_durations_and_single_start(fake_model, tmp_path, mon
     cid = await create_conversation("batch durations")
     fake_model.append([
         {"type": "tool_calls", "tool_calls": [
+            # FAST member is the batch HEAD (d0).
             {"id": "d0", "type": "function",
              "function": {"name": "read_file",
-                          "arguments": json.dumps({"path": "slow.txt"})}},
+                          "arguments": json.dumps({"path": "fast.txt"})}},
             {"id": "d1", "type": "function",
              "function": {"name": "read_file",
-                          "arguments": json.dumps({"path": "fast.txt"})}},
+                          "arguments": json.dumps({"path": "slow.txt"})}},
         ]},
     ])
     fake_model.append([{"type": "content", "text": "Done."}, {"type": "finish"}])
@@ -465,14 +485,16 @@ async def test_batch_member_durations_and_single_start(fake_model, tmp_path, mon
     starts = [e for e in events if e["type"] == "tool_start"]
     assert [e["call_id"] for e in starts] == ["d0", "d1"], starts
 
-    # The fast read's duration is its own execution - far below the slow
-    # sibling's 0.4s. (Before the fix it inherited the whole batch wait.)
+    # The fast head's duration is its own execution only: a bare file
+    # read is single-digit ms. It must NOT include the 0.4s snapshot
+    # delay, the announcement yields, or the slow sibling's wait. The
+    # slow member likewise measures its own ~0.4s sleep, not the batch.
     results = {e["call_id"]: e for e in events if e["type"] == "tool_result"}
-    fast_ms = results["d1"].get("duration_ms")
-    slow_ms = results["d0"].get("duration_ms")
+    fast_ms = results["d0"].get("duration_ms")
+    slow_ms = results["d1"].get("duration_ms")
     assert fast_ms is not None and slow_ms is not None
+    assert fast_ms < 100, f"fast head absorbed snapshot/announcement/sibling time: {fast_ms}ms"
     assert slow_ms >= 350, slow_ms
-    assert fast_ms < 200, f"fast read absorbed the batch wait: {fast_ms}ms"
 
 
 @pytest.mark.asyncio

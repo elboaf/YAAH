@@ -3698,9 +3698,10 @@ async def _run_agent_claimed(
             # made execution count grow quadratically and overwrote
             # completed results).
             _batch_results: dict[str, dict] = {}
-            # #1088: wall-clock per batch member, stamped at launch - the
-            # serial tail's duration_ms must measure EXECUTION, not the
-            # cached-result handoff.
+            # #1088: wall-clock per batch member, stamped at the member's
+            # OWN execution start (inside _run_batch_member, after the
+            # announcements) - the serial tail's duration_ms must measure
+            # EXECUTION, not announcements, snapshot, or handoff.
             _batch_t0: dict[str, float] = {}
             # #1088: per-member completion stamps, set in the member's
             # finally - duration_ms closes at the member's OWN end, not
@@ -3784,14 +3785,13 @@ async def _run_agent_claimed(
                     # event and the persisted row so reloads and tape
                     # replay keep real durations (client startedAt/
                     # finishedAt stays the live fallback). Batch members
-                    # use the stamp taken at BATCH LAUNCH, and their
-                    # duration is closed by their OWN completion stamp
-                    # (_batch_end, set in _run_batch_member's finally) -
+                    # use the stamp taken at their OWN execution start
+                    # (_batch_t0, set inside _run_batch_member) and close
+                    # with their OWN completion stamp (_batch_end) -
                     # stamping here would measure the cached-result
-                    # handoff or the wait for slower siblings instead.
+                    # handoff, the announcements, or the wait for slower
+                    # siblings instead.
                     _t0 = _batch_t0.get(tc.get("id", ""))
-                    if _t0 is None:
-                        _t0 = time.monotonic()
                     # #1088: which batch (if any) this call belongs to was
                     # pre-computed above. Batch members are registered and
                     # announced by the launch loop below - never here, or
@@ -3851,6 +3851,13 @@ async def _run_agent_claimed(
                                 _a = json.loads(_tc["function"]["arguments"] or "{}")
                             except json.JSONDecodeError:
                                 _a = {"error": "Invalid JSON arguments"}
+                            # #1088: the execution stamp belongs HERE -
+                            # immediately before this member runs, after
+                            # every tool_start event has gone out and the
+                            # baseline snapshot is done. Stamping earlier
+                            # (in the announce loop) would fold announcement
+                            # and snapshot time into the head's duration.
+                            _batch_t0[_tc.get("id", "")] = time.monotonic()
                             _box: dict = {}
                             try:
                                 async for _pev in _execute_with_progress(
@@ -3867,7 +3874,7 @@ async def _run_agent_claimed(
                             finally:
                                 # Stamp completion AT the member's own end:
                                 # the serial tail's duration_ms is
-                                # (end - launch), so a fast read never
+                                # (end - own start), so a fast read never
                                 # absorbs the slow siblings' wait.
                                 _batch_end.setdefault(
                                     _tc.get("id", ""), time.monotonic()
@@ -3877,10 +3884,11 @@ async def _run_agent_claimed(
                         # #1088: register every member and announce it
                         # with tool_start BEFORE any member launches - a
                         # fast read followed by a slow fetch must still
-                        # show both in flight from the first moment, and
-                        # each member's duration_ms must measure its own
-                        # execution (the launch stamp above), not the
-                        # cached-result handoff in the serial tail.
+                        # show both in flight from the first moment.
+                        # Execution stamps are NOT taken here: each member
+                        # stamps _batch_t0 for itself at its own start, so
+                        # announcement/snapshot time never leaks into a
+                        # member's duration_ms.
                         for _c in _batch:
                             try:
                                 _c_args = json.loads(
@@ -3901,7 +3909,6 @@ async def _run_agent_claimed(
                                     "call_id": _c.get("id", ""),
                                 }
                             )
-                            _batch_t0[_c.get("id", "")] = time.monotonic()
 
                         _batch_tasks = [
                             asyncio.create_task(_run_batch_member(_c)) for _c in _batch
@@ -4109,10 +4116,11 @@ async def _run_agent_claimed(
                 # wait. Malformed-args paths never started a timer and
                 # carry no duration.
                 _end_t = _batch_end.get(tc.get("id", ""))
-                if _t0 is not None and _end_t is not None:
-                    duration_ms = int((_end_t - _t0) * 1000)
-                elif _t0 is not None:
-                    duration_ms = int((time.monotonic() - _t0) * 1000)
+                _start_t = _t0 if _t0 is not None else _batch_t0.get(tc.get("id", ""))
+                if _start_t is not None and _end_t is not None:
+                    duration_ms = int((_end_t - _start_t) * 1000)
+                elif _start_t is not None:
+                    duration_ms = int((time.monotonic() - _start_t) * 1000)
                 else:
                     duration_ms = None
                 # #1056: the call is answered - drop it from the in-flight
