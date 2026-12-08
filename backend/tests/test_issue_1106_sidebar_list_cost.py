@@ -85,21 +85,24 @@ async def test_api_conversations_shape_has_no_wide_columns():
 
 
 @pytest.mark.asyncio
-async def test_workspace_counts_still_correct_with_index():
+async def test_workspace_counts_still_correct_with_index(tmp_path):
     """The index changes the plan, not the counts."""
-    # The suite DB is session-scoped, so rows from earlier runs of this
-    # file may already sit under the same paths: measure the DELTA the
-    # index must not change, not an absolute count.
-    alpha = await upsert_workspace("C:\\proj\\Alpha")
-    beta = await upsert_workspace("C:\\proj\\Beta")
-    before = {w["path"]: w["conversation_count"]
-              for w in await list_workspaces()}
+    # Real resolved directories, like the existing workspace tests:
+    # a fake path resolves against the cwd, which differs between a
+    # dev machine and CI, so registry and conversation rows would
+    # land under different paths and the count delta would be 0.
+    ws_alpha = tmp_path / "alpha"
+    ws_alpha.mkdir()
+    ws_beta = tmp_path / "beta"
+    ws_beta.mkdir()
+    await upsert_workspace(str(ws_alpha))
+    await upsert_workspace(str(ws_beta))
 
-    await create_conversation("in-alpha", "C:\\proj\\Alpha")
-    await create_conversation("in-alpha-2", "C:\\proj\\Alpha")
-    await create_conversation("in-beta", "C:\\proj\\Beta")
+    await create_conversation("in-alpha", str(ws_alpha))
+    await create_conversation("in-alpha-2", str(ws_alpha))
+    await create_conversation("in-beta", str(ws_beta))
 
     rows = {w["path"]: w["conversation_count"]
             for w in await list_workspaces()}
-    assert rows[alpha["path"]] - before[alpha["path"]] == 2
-    assert rows[beta["path"]] - before[beta["path"]] == 1
+    assert rows[str(ws_alpha.resolve())] == 2
+    assert rows[str(ws_beta.resolve())] == 1
