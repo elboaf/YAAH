@@ -89,9 +89,10 @@ export async function assertPaired(): Promise<
 > {
   if (!IS_LAN_PAGE) return 'paired'
   patchFetchForLan()
+  const probedToken = getLanToken()
   try {
     const res = await fetch('/api/config', {
-      headers: { 'X-Yaah-Lan-Token': getLanToken() },
+      headers: { 'X-Yaah-Lan-Token': probedToken },
       cache: 'no-store',
     })
     if (res.ok) return 'paired'
@@ -100,7 +101,11 @@ export async function assertPaired(): Promise<
       // revoked (or the host rotated its passphrase). Clear the dead
       // token so the pairing gate appears and re-pairing is possible;
       // keeping it bricked the device until site data was cleared.
-      clearLanToken()
+      // Clear only the token THIS probe sent (CodeRabbit round): a
+      // slower overlapping probe with the old token could 401 AFTER
+      // re-pairing stored a new one - an unconditional clear would
+      // then delete the fresh token and force another re-pair.
+      if (getLanToken() === probedToken) clearLanToken()
       return 'needs-pairing'
     }
     return 'error'

@@ -286,6 +286,32 @@ describe('assertPaired (the boot probe)', () => {
     expect(localStorage.getItem('yaah.lan.token')).toBeNull()
   })
 
+  it('spares a token minted after a slow stale probe started (#1012 CodeRabbit round)', async () => {
+    const mod = await import('./lanPairGate')
+    mod.storeLanToken('old-token', 'phone')
+    let release: ((r: Response) => void) | undefined
+    const first = new Promise<Response>((r) => { release = r })
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockImplementationOnce(() => first)
+        .mockImplementationOnce(async () => jsonResponse(401, {})),
+    )
+    // Probe 1 starts with the old token; before it answers, re-pairing
+    // stores a fresh token; then probe 1's 401 arrives.
+    const probe1 = mod.assertPaired()
+    await Promise.resolve() // let probe1 reach its fetch
+    mod.storeLanToken('fresh-token', 'phone')
+    release!(jsonResponse(401, { detail: 'stale probe 401' }))
+    const state = await probe1
+    expect(state).toBe('needs-pairing')
+    // The stale 401 must NOT delete the fresh token - clearing only the
+    // token the probe itself sent keeps re-pairing from being undone.
+    expect(mod.getLanToken()).toBe('fresh-token')
+    expect(localStorage.getItem('yaah.lan.token')).toBe('fresh-token')
+  })
+
   it('keeps the token on a 503 (transient blip, M12)', async () => {
     const mod = await import('./lanPairGate')
     mod.storeLanToken('live-token', 'phone')
