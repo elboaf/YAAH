@@ -1448,7 +1448,13 @@ def _mcp_hint(output: str) -> str | None:
     layer. Fires when output shows AHK muscle memory (ControlSend/
     ControlClick/AutoHotkey) or an MCP connection failure, pointing the
     session at the vendored windows-mcp server instead. Fires on the
-    output text, never the exit code."""
+    output text, never the exit code.
+
+    Gated on ``mcp.enabled`` (#972): with the flag off the bootstrap
+    never starts the windows-mcp server and writes no mcp.json, so the
+    hint must not send the session to a surface that does not exist."""
+    if not mcp_enabled():
+        return None
     low = (output or "").lower()
     ahk = ("controlsend" in low or "controlclick" in low
            or "autohotkey" in low)
@@ -1480,9 +1486,23 @@ def _mcp_hint(output: str) -> str | None:
 def _dialog_stall_hint(output: str, timed_out: bool) -> str | None:
     """Nudge for the installer-dialog stall: an interactive installer run
     unattended blocks on a permission dialog until the command times out
-    with no output. Fires on the timeout flag + empty output."""
+    with no output. Fires on the timeout flag + empty output.
+
+    The dialog-driving tail is gated on ``mcp.enabled`` (#972 review):
+    with the flag off no windows-mcp server exists, so the hint must not
+    send the session to a Click tool that is not there. The
+    kill/silent-install instructions survive both ways."""
     if not timed_out or (output or "").strip():
         return None
+    tail = (
+        "If a dialog is unavoidable, drive it via the windows-mcp "
+        "server's Click tool (find the button via Snapshot) instead "
+        "of babysitting."
+        if mcp_enabled() else
+        "If a dialog is unavoidable, kill it and find a silent path "
+        "instead of babysitting (the windows-mcp GUI layer is disabled "
+        "on this host, so there is no Click tool to drive the dialog)."
+    )
     return (
         "the command timed out with no output — likely an interactive "
         "installer or command waiting on a dialog. Kill it (taskkill "
@@ -1490,9 +1510,7 @@ def _dialog_stall_hint(output: str, timed_out: bool) -> str | None:
         "'/quiet InstallAllUsers=1 PrependPath=1', 'msiexec /qn', "
         "'winget install --silent', or use a zip/portable distribution "
         "with no installer. Never run interactive installers unattended. "
-        "If a dialog is unavoidable, drive it via the windows-mcp "
-        "server's Click tool (find the button via Snapshot) instead "
-        "of babysitting."
+        + tail
     )
 
 
@@ -1537,7 +1555,74 @@ async def sandbox_stop(workspace: str) -> dict:
 
 def prompt_section() -> str:
     """Render the sandbox guidance injected into the agent's system prompt
-    (test-environment choice, seeding, sandbox_run/GUI rules)."""
+    (test-environment choice, seeding, sandbox_run/GUI rules). The
+    windows-mcp GUI guidance is gated on ``mcp.enabled`` (#972): with the
+    flag off the bootstrap starts no MCP server and writes no mcp.json,
+    so the prompt must not advertise that surface."""
+    mcp_on = mcp_enabled()
+    vm_input_line = (
+        "The VM has its own input session — "
+        "drive its GUI via the windows-mcp MCP server (below).\n"
+        if mcp_on else
+        "The VM has its own input session (the windows-mcp GUI layer is "
+        "DISABLED on this host - mcp.enabled=false).\n"
+    )
+    installer_tail = (
+        "truly unavoidable, drive it via the windows-mcp server's "
+        "Click tool (find the button via Snapshot) instead of "
+        "babysitting the screen.\n"
+        if mcp_on else
+        "truly unavoidable, kill it and find a silent path instead of "
+        "babysitting the screen (the windows-mcp GUI layer is disabled "
+        "on this host, so there is no Click tool to drive the dialog).\n"
+    )
+
+    if mcp_on:
+        gui_block = (
+            "- GUI automation inside the VM: the windows-mcp MCP server is the "
+            "PRIMARY GUI layer. It AUTO-STARTS at sandbox boot (the bootstrap "
+            "runs toolkit\\bin\\windows-mcp-serve.ps1 detached; first boot "
+            "may take ~60s extra while it pip-installs pinned deps). Its "
+            "connection info is written to the mapped logs dir as mcp.json "
+            "(host side: <session logs dir>\\mcp.json — the logs dir is "
+            "the one sandbox_status / the session files show). It gives "
+            "{\"url\": \"http://<vm-ip>:8000/mcp\", \"auth\": \"Bearer "
+            "sandbox-demo-key\"}. Connect EXACTLY like this (raw HTTP from "
+            "the host — NO trailing slash on /mcp; a trailing slash "
+            "307-redirects and silently DROPS the POST body):\n"
+            "  1) POST <url> with headers {\"Authorization\": \"Bearer "
+            "sandbox-demo-key\", \"Content-Type\": \"application/json\", "
+            "\"Accept\": \"application/json, text/event-stream\"} and body "
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":"
+            "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
+            "\"clientInfo\":{\"name\":\"yaah\",\"version\":\"1.0\"}}} — grab "
+            "the mcp-session-id RESPONSE header.\n"
+            "  2) POST notifications/initialized (same headers + the "
+            "mcp-session-id header).\n"
+            "  3) tools/list, then tools/call — ALWAYS sending the "
+            "mcp-session-id header.\n"
+            "  Key tools (input schemas are the truth; descriptions lie): "
+            "Snapshot returns the UIA tree with labeled elements — call it "
+            "FIRST, then Click/Type with the label or loc:[x,y] it gave you "
+            "(no coordinate guessing). App launches apps: use "
+            "mode=launch_executable + a full executable path (Edge is NOT in "
+            "the VM's start menu index; e.g. C:\\Program Files (x86)\\"
+            "Microsoft\\Edge\\Application\\msedge.exe), NOT 'action'. "
+            "Shortcut takes 'shortcut', NOT 'keys'. The PowerShell tool runs "
+            "commands in the VM. If the server is not up (connection "
+            "refused), start it manually: sandbox_run \"powershell "
+            "-ExecutionPolicy Bypass -File "
+            "C:\\Users\\WDAGUtilityAccount\\Desktop\\toolkit\\bin\\"
+            "windows-mcp-serve.ps1\" and read the URL it prints.\n"
+        )
+    else:
+        gui_block = (
+            "- GUI automation inside the VM is DISABLED (mcp.enabled=false): "
+            "the bootstrap starts no windows-mcp MCP server and writes no "
+            "mcp.json, so there is no GUI layer to connect to. Verify GUI "
+            "behavior with headless evidence instead - vm-capture.ps1 "
+            "screenshots (see above), CLI output, and state checks.\n"
+        )
     return (
         "# Windows Sandbox (for tests that need isolation)\n\n"
         "- Choose the test environment by side effects. Run automated tests "
@@ -1563,8 +1648,7 @@ def prompt_section() -> str:
         "browser, runtime or portable tool, install/download it into "
         "the sandbox (toolkit) and run it there — never launch a host "
         "equivalent (host browser, host python) to exercise the app. "
-        "The VM has its own input session — "
-        "drive its GUI via the windows-mcp MCP server (below).\n"
+        + vm_input_line +
         "- The VM is a CLEAN WINDOWS IMAGE: git, python, node and other "
         "dev tools are NOT preinstalled — expect 'is not recognized as "
         "the name of a cmdlet' on first use. BEFORE downloading anything, "
@@ -1591,9 +1675,7 @@ def prompt_section() -> str:
         "distributions (no installer at all). If a command times out "
         "with no output, assume a dialog stall: kill the process "
         "(taskkill /IM <name> /F) and redo it silently. If a dialog is "
-        "truly unavoidable, drive it via the windows-mcp server's "
-        "Click tool (find the button via Snapshot) instead of "
-        "babysitting the screen.\n"
+        + installer_tail +
         "- Toolkit dirs prepended to PATH inside the VM: toolkit, "
         "toolkit\\bin, toolkit\\Scripts, toolkit\\node_modules\\.bin. For "
         "a zipped tool: expand into toolkit\\<name>, then drop a .cmd "
@@ -1609,41 +1691,7 @@ def prompt_section() -> str:
         "VM-specific delta: the bootstrap points "
         "GIT_EDITOR/EDITOR/VISUAL at a no-op, so an editor-less commit "
         "fails fast with 'empty message' instead of hanging.\n"
-        "- GUI automation inside the VM: the windows-mcp MCP server is the "
-        "PRIMARY GUI layer. It AUTO-STARTS at sandbox boot (the bootstrap "
-        "runs toolkit\\bin\\windows-mcp-serve.ps1 detached; first boot "
-        "may take ~60s extra while it pip-installs pinned deps). Its "
-        "connection info is written to the mapped logs dir as mcp.json "
-        "(host side: <session logs dir>\\mcp.json — the logs dir is "
-        "the one sandbox_status / the session files show). It gives "
-        "{\"url\": \"http://<vm-ip>:8000/mcp\", \"auth\": \"Bearer "
-        "sandbox-demo-key\"}. Connect EXACTLY like this (raw HTTP from "
-        "the host — NO trailing slash on /mcp; a trailing slash "
-        "307-redirects and silently DROPS the POST body):\n"
-        "  1) POST <url> with headers {\"Authorization\": \"Bearer "
-        "sandbox-demo-key\", \"Content-Type\": \"application/json\", "
-        "\"Accept\": \"application/json, text/event-stream\"} and body "
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":"
-        "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
-        "\"clientInfo\":{\"name\":\"yaah\",\"version\":\"1.0\"}}} — grab "
-        "the mcp-session-id RESPONSE header.\n"
-        "  2) POST notifications/initialized (same headers + the "
-        "mcp-session-id header).\n"
-        "  3) tools/list, then tools/call — ALWAYS sending the "
-        "mcp-session-id header.\n"
-        "  Key tools (input schemas are the truth; descriptions lie): "
-        "Snapshot returns the UIA tree with labeled elements — call it "
-        "FIRST, then Click/Type with the label or loc:[x,y] it gave you "
-        "(no coordinate guessing). App launches apps: use "
-        "mode=launch_executable + a full executable path (Edge is NOT in "
-        "the VM's start menu index; e.g. C:\\Program Files (x86)\\"
-        "Microsoft\\Edge\\Application\\msedge.exe), NOT 'action'. "
-        "Shortcut takes 'shortcut', NOT 'keys'. The PowerShell tool runs "
-        "commands in the VM. If the server is not up (connection "
-        "refused), start it manually: sandbox_run \"powershell "
-        "-ExecutionPolicy Bypass -File "
-        "C:\\Users\\WDAGUtilityAccount\\Desktop\\toolkit\\bin\\"
-        "windows-mcp-serve.ps1\" and read the URL it prints.\n"
+        + gui_block +
         "- Dispose the sandbox when the work is done: call "
         "`sandbox_stop` after smoke tests, reproductions or testing "
         "wrap up — the VM is an 8 GB window on the user's desktop, not "

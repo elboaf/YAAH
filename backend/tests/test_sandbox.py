@@ -605,9 +605,45 @@ def test_mcp_hint_matches_real_failure_text():
     assert "windows-mcp-serve.ps1" in down
 
 
-def test_dialog_stall_hint_fires_on_timeout_with_no_output():
+def test_mcp_hint_and_prompt_gate_on_mcp_enabled(isolated, monkeypatch):
+    """Issue #972: mcp.enabled=false is a power switch - the bootstrap
+    starts no windows-mcp server and writes no mcp.json, so neither the
+    prompt section nor the sandbox_run hint may advertise the GUI layer.
+    With the flag ON (default) both keep the full playbook."""
+    import backend.agent.config as config_mod
+
+    # Flag ON (explicit, then default): playbook present, hint fires.
+    monkeypatch.setattr(config_mod, "load_config",
+                        lambda: {"mcp": {"enabled": True}})
+    on = sb.prompt_section()
+    assert "AUTO-STARTS at sandbox boot" in on
+    assert "windows-mcp-serve.ps1" in on
+    assert sb._mcp_hint("ControlSend silently did nothing") is not None
+
+    # Flag OFF: no windows-mcp claims, no hint.
+    monkeypatch.setattr(config_mod, "load_config",
+                        lambda: {"mcp": {"enabled": False}})
+    off = sb.prompt_section()
+    assert "AUTO-STARTS at sandbox boot" not in off
+    assert "windows-mcp-serve.ps1" not in off
+    assert "mcp-session-id" not in off
+    assert "windows-mcp GUI layer is DISABLED" in off
+    assert sb._mcp_hint("ControlSend silently did nothing") is None
+    assert sb._mcp_hint("curl: (7) Failed to connect: Connection refused") is None
+
+    # The non-GUI guidance survives both ways.
+    for text in (on, off):
+        assert "Windows Sandbox" in text
+        assert "vm-capture.ps1" in text
+        assert "toolkit" in text
+
+
+def test_dialog_stall_hint_fires_on_timeout_with_no_output(monkeypatch):
     """The real stall signature: an unattended interactive installer blocks
     on a dialog until the command times out with nothing on stdout."""
+    import backend.agent.config as config_mod
+    monkeypatch.setattr(config_mod, "load_config",
+                        lambda: {"mcp": {"enabled": True}})
     hint = sb._dialog_stall_hint("", True)
     assert hint is not None
     assert "/quiet" in hint
@@ -618,6 +654,29 @@ def test_dialog_stall_hint_fires_on_timeout_with_no_output():
     assert sb._dialog_stall_hint("progress 50%", True) is None
     # no timeout = not a stall
     assert sb._dialog_stall_hint("", False) is None
+
+
+def test_dialog_stall_hint_gates_the_click_tail_on_mcp_enabled(monkeypatch):
+    """#972 review: with mcp.enabled=false no windows-mcp server exists,
+    so the stall hint must not send the session to a Click tool that is
+    not there. The kill/silent-install instructions survive both ways."""
+    import backend.agent.config as config_mod
+
+    monkeypatch.setattr(config_mod, "load_config",
+                        lambda: {"mcp": {"enabled": False}})
+    off = sb._dialog_stall_hint("", True)
+    assert off is not None
+    assert "taskkill" in off
+    assert "/quiet" in off
+    assert "Click tool (find the button via Snapshot)" not in off
+    assert "windows-mcp GUI layer is disabled" in off
+
+    monkeypatch.setattr(config_mod, "load_config",
+                        lambda: {"mcp": {"enabled": True}})
+    on = sb._dialog_stall_hint("", True)
+    assert on is not None
+    assert "taskkill" in on
+    assert "Click tool (find the button via Snapshot)" in on
 
 
 def test_prompt_section_carries_silent_install_rule(isolated):
