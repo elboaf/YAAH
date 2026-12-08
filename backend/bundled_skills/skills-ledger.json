@@ -76,5 +76,11 @@
     "verdict": "A",
     "title": "1 skill: browser-control-setup (setup/verify/repair playbook for the Interceptor flow)",
     "notes": "YAAH-authored for #637 against the shipped manager surface (status/install/links API, done-marker PATH augmentation, diagnose extension JSON contract). Model-invocable on purpose - the agent must be able to drive and coach setup, so no disable-model-invocation flag. Teaches status-first, install via the API only (never a hand-run installer), the coached Chrome extension load, health by command, and the five verified Windows gotchas (absolute path in fresh shells, --format png, PS 5.1 argv mangling, --any-tab authorization, exit codes unreliable)."
+  },
+  {
+    "repo": "elboaf/YAAH (authored in-repo)",
+    "verdict": "A",
+    "title": "1 skill: coderabbit (review-round playbook, authored from live rounds on this repo)",
+    "notes": "YAAH-authored for #1096 from the hard-won lessons of CodeRabbit review rounds on this repo (stale review bodies, replayed unresolved threads, hourly review allowance, foreign coderabbitai[bot] Autofix commits, one-group-at-a-time fixing). Corrected after the first live round (PR #1050): every verdict must be posted as a reply on the finding's own thread, and resolving a thread is CodeRabbit's job - the agent never resolves. Model-invocable on purpose. Pure prompt content (no scripts); gh CLI + GraphQL reviewThreads are the only external surface."
   }
 ]
