@@ -841,6 +841,62 @@ def _warm_candidate(
     return base_name if base_entry else None
 
 
+async def refresh_post_task(
+    model: str = "",
+    effort: str | None = "",
+    conversation_id: int = 0,
+) -> None:
+    """Re-record the slot's post-task id_task AFTER the turn's auxiliary
+    model calls (completion verifier + title) have run (issue #971).
+
+    flush() records id_task inline BEFORE the verifier and title run -
+    those completions advance the slot's id_task (llama.cpp server-queue
+    mints a fresh task id per completion), so the record goes stale by
+    the time the next turn's gate reads it: the hot-check fails, the
+    gate erases + restores the conv bin, and every steady-state turn
+    pays the erase+restore cycle the hot path exists to avoid. This is
+    the pre-#955 tail refresh (#955 comment: "the last call + the
+    verifier + the title all advanced it"), restored as a separate step.
+
+    Best-effort by contract: never raises, degrades silently. No slot
+    POST happens here - only a read-back probe, so a dead child leaves
+    the prior record (the hot-check cannot match a dead child anyway).
+    """
+    try:
+        await _refresh_post_task_inner(model, effort, conversation_id)
+    except Exception as e:  # noqa: BLE001 - degrade silently, always
+        log.warning("slotcache: post-task refresh degraded: %s", e)
+
+
+async def _refresh_post_task_inner(
+    model: str,
+    effort: str | None,
+    conversation_id: int,
+) -> None:
+    from backend.agent import model_client
+    from backend.agent.config import load_config
+
+    cfg = model_client._resolve_call_cfg(dict(load_config()), model, effort)
+    preset = resolve_preset(cfg)
+    if not preset:
+        return
+    api_base = cfg["api_base"].rstrip("/")
+    key = _state_key(api_base, preset)
+    if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
+        # This conversation never gated on this slot (subagent turn, busy
+        # skip, other conversation owns the fingerprint) - nothing to
+        # refresh; the next gate will re-establish the record.
+        return
+    lock = slot_lock(api_base, preset)
+    async with lock:
+        # Re-check ownership INSIDE the lock (same rule as flush): a
+        # sibling gate can claim the slot while this waits for the lock.
+        if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
+            return
+        prompt_key = (_SLOT_STATE.get(key) or {}).get("prompt_key")
+        await _record_post_task(api_base, preset, conversation_id, prompt_key)
+
+
 async def flush(
     model: str = "",
     effort: str | None = "",
@@ -1009,11 +1065,34 @@ async def _record_post_task(
         # cannot satisfy.
         return None
     models_entry, slot = probed
+    boot = boot_fingerprint(models_entry)
+    key = _state_key(api_base, preset)
+    prev = _SLOT_STATE.get(key) or {}
+    if (
+        prev.get("boot")
+        and boot != prev.get("boot")
+        and prompt_key is not None
+    ):
+        # #971 review: the child reloaded between the save/restore and
+        # this re-probe. Publishing the replacement child's fingerprint
+        # under the conversation's prompt_key would make the NEXT gate's
+        # hot-check match while the restored prefix is gone - the turn
+        # would skip restoration and lose checkpoint reuse. Invalidate
+        # hotness instead: the record keeps the OLD boot, so the hot-check
+        # (which requires boot equality) fails and the gate restores the
+        # conv bin under the new child. Same-child refreshes are valid
+        # and keep their fresh id_task.
+        log.info(
+            "slotcache: child changed under conv %s (%s -> %s); "
+            "invalidating hotness instead of refreshing",
+            conversation_id, prev.get("boot"), boot,
+        )
+        return None
     record = {
-        "boot": boot_fingerprint(models_entry),
+        "boot": boot,
         "conversation_id": conversation_id,
         "id_task": slot.get("id_task"),
         "prompt_key": prompt_key,
     }
-    _SLOT_STATE[_state_key(api_base, preset)] = record
+    _SLOT_STATE[key] = record
     return record
