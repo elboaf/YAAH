@@ -316,10 +316,10 @@ async def test_readonly_turn_never_snapshots_workspace(fake_model, tmp_path, mon
 
 @pytest.mark.asyncio
 async def test_parallel_read_batch_runs_concurrently(fake_model, tmp_path, monkeypatch):
-    """#1088: a multi read-only tool_call emission executes concurrently -
-    total wall time is ~max(member), not ~sum - while tool results still
-    reach the model in call order."""
-    import time as _time
+    """#1088: a multi read-only tool_call emission executes each member
+    EXACTLY ONCE and truly concurrently (a barrier releases all three
+    together - serial execution would deadlock the barrier and fail the
+    turn), while tool results still reach the model in call order."""
     from backend.db.database import create_conversation, get_messages
     from backend.agent import tools as tools_mod
 
@@ -327,22 +327,23 @@ async def test_parallel_read_batch_runs_concurrently(fake_model, tmp_path, monke
         (tmp_path / f"f{i}.txt").write_text(f"content {i}\n", encoding="utf-8")
 
     real_read = tools_mod.read_file
-    inflight = 0
-    max_inflight = 0
+    exec_counts: dict[str, int] = {}
     lock = asyncio.Lock()
+    # All three members must arrive before any may proceed: the barrier
+    # only releases under true concurrency. Serial execution would stall
+    # the first member's wait forever (test timeout), never silently pass.
+    barrier = asyncio.Barrier(3)
 
     async def fake_execute(name, arguments, workspace, **kwargs):
-        nonlocal inflight, max_inflight
         if name == "read_file":
+            path = arguments.get("path", "")
             async with lock:
-                inflight += 1
-                max_inflight = max(max_inflight, inflight)
+                exec_counts[path] = exec_counts.get(path, 0) + 1
             try:
-                await asyncio.sleep(0.2)
-                return await real_read(workspace=workspace, **arguments)
-            finally:
-                async with lock:
-                    inflight -= 1
+                await asyncio.wait_for(barrier.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                return {"error": "read did not run concurrently (barrier timed out)"}
+            return await real_read(workspace=workspace, **arguments)
         return await tools_mod.execute_tool(name, arguments, workspace, **kwargs)
 
     # _execute_with_progress resolves execute_tool from the loop module's
@@ -365,17 +366,15 @@ async def test_parallel_read_batch_runs_concurrently(fake_model, tmp_path, monke
     ])
     fake_model.append([{"type": "content", "text": "Done."}, {"type": "finish"}])
 
-    t0 = _time.monotonic()
     events = await collect(loop.run_agent(cid, "go", str(tmp_path)))
-    elapsed = _time.monotonic() - t0
 
-    assert max_inflight == 3, "reads must overlap"
-    # 3 x 0.2s serial would be >= 0.6s; concurrent lands near 0.2s.
-    assert elapsed < 0.5, f"batch did not run concurrently ({elapsed:.2f}s)"
+    assert events[-1]["type"] == "done"
+    # Exactly-once: each requested path executed a single time - a
+    # re-launched batch (quadratic execution) would trip this.
+    assert exec_counts == {"f0.txt": 1, "f1.txt": 1, "f2.txt": 1}, exec_counts
     # Tool results reach the model in CALL order (serial tail invariant).
     tool_rows = [m for m in await get_messages(cid) if m["role"] == "tool"]
     assert [m["tool_calls"][0]["id"] for m in tool_rows] == ["r0", "r1", "r2"]
-    assert events[-1]["type"] == "done"
     # No file changes happened: the lazy baseline never fired (#1086).
     assert not any(e["type"] == "file_changes" for e in events)
 

@@ -215,13 +215,35 @@ def _chat_timeout() -> httpx.Timeout:
 # pooling, shared by every chat() call (blocking and streaming) and the
 # aux calls around a turn (gate probes, title, verifier, extraction).
 # Per-call AsyncClient construction paid a fresh TCP connect (plus TLS
-# handshake for remote providers) on EVERY call to the same api_base.
+# handshake for remote providers) on EVERY call to the same api_base - and
+# httpx pools connections only WITHIN a client instance, so the pool only
+# helps if the SAME client is returned every time.
 #
-# The factory indirection exists so tests can pin a MockTransport while
-# the pooling stays real: they patch httpx.AsyncClient on this module's
-# namespace and every construction goes through _new_client().
+# The singleton is created lazily on first use. The factory indirection
+# exists so tests can pin a MockTransport while the pooling stays real:
+# they patch httpx.AsyncClient on this module's namespace and every
+# construction goes through _new_client(). Shutdown handling is not
+# needed: the client lives for the process.
+_shared_client: httpx.AsyncClient | None = None
+
+
 def _new_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=_chat_timeout())
+    """The one shared, pooled client (#1087). Lazily created on first use;
+    httpx pools connections WITHIN a client instance, so reuse requires
+    returning the SAME object every time - not a fresh one per call."""
+    global _shared_client
+    if _shared_client is None:
+        _shared_client = httpx.AsyncClient(timeout=_chat_timeout())
+    return _shared_client
+
+
+def reset_shared_client() -> None:
+    """Drop the shared client so the next _new_client() builds a fresh one.
+    Test seam: a test that patched httpx.AsyncClient on this module (to pin
+    a MockTransport) must not inherit a singleton built before its patch,
+    and must not leak one built under the patch to later tests."""
+    global _shared_client
+    _shared_client = None
 
 
 

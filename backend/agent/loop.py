@@ -3691,10 +3691,57 @@ async def _run_agent_claimed(
 
             # Execute each regular tool call in order (#1088: contiguous
             # read-only runs execute concurrently inside the loop body).
-            # #1088: batch results live across the WHOLE emission - the
-            # batch launches at the run's first read and each later iteration
-            # consumes its member's cached result instead of re-running it.
+            # #1088: batch state lives across the WHOLE emission. Batchable
+            # runs are pre-computed per call index, so a run launches once
+            # (at its first member's iteration) and every later member just
+            # consumes its cached result - no re-launch, no re-run (re-launching
+            # made execution count grow quadratically and overwrote
+            # completed results).
             _batch_results: dict[str, dict] = {}
+            # #1088: wall-clock per batch member, stamped at launch - the
+            # serial tail's duration_ms must measure EXECUTION, not the
+            # cached-result handoff.
+            _batch_t0: dict[str, float] = {}
+
+            def _batchable(_c) -> bool:
+                _cn = _c["function"]["name"]
+                return (
+                    tool_risk(_cn) == "read"
+                    and _cn not in ("ask_user", "exit_plan", "load_skill")
+                    # view_image attaches an image to the tool message
+                    # (image_rel plumbing in the serial tail expects
+                    # single-call flow); keep it serial.
+                    and _cn != "view_image"
+                    # web_fetch/web_search launch headless Chrome against
+                    # ONE shared --user-data-dir profile (returning-user
+                    # cookies ride on it). Chrome refuses a second process
+                    # on a locked profile, so concurrent launches lose the
+                    # browser-rendered route to the curl fallback. They stay
+                    # batchable-eligible as members but the launch loop
+                    # never batches two of them together (see below); the
+                    # webtools-level launch lock is the second layer.
+                    and _cn not in ("web_fetch", "web_search")
+                )
+
+            # Pre-compute, per call index: the concurrent batch this call
+            # belongs to (None = serial). A contiguous batchable run of 2+
+            # calls forms one batch; every member maps to the same list.
+            _batch_of: list = [None] * len(regular_calls)
+            _i = 0
+            while _i < len(regular_calls):
+                if _batchable(regular_calls[_i]):
+                    _run = [regular_calls[_i]]
+                    _j = _i + 1
+                    while _j < len(regular_calls) and _batchable(regular_calls[_j]):
+                        _run.append(regular_calls[_j])
+                        _j += 1
+                    if len(_run) > 1:
+                        for _c in _run:
+                            _batch_of[regular_calls.index(_c)] = _run
+                    _i = _j
+                else:
+                    _i += 1
+
             for _call_idx, tc in enumerate(regular_calls):
                 # #445: per-call timer; set only once this call's args
                 # decode (below), so a malformed-args call carries no
@@ -3728,143 +3775,164 @@ async def _run_agent_claimed(
                     else:
                         result = {"error": f"Invalid JSON arguments: {e}"}
                 else:
-                    # #445: measure once, at the source - the wall
-                    # clock the tool ran under, stamped onto the
-                    # result event and the persisted row so reloads
-                    # and tape replay keep real durations (client
-                    # startedAt/finishedAt stays the live fallback).
-                    _t0 = time.monotonic()
+                    # #445/#1088: measure once, at the source - the wall
+                    # clock the tool ran under, stamped onto the result
+                    # event and the persisted row so reloads and tape
+                    # replay keep real durations (client startedAt/
+                    # finishedAt stays the live fallback). Batch members
+                    # use the stamp taken at BATCH LAUNCH, not now: their
+                    # execution started when the batch launched, and
+                    # stamping here would measure the cached-result
+                    # handoff instead.
+                    _t0 = _batch_t0.get(tc.get("id", ""))
+                    if _t0 is None:
+                        _t0 = time.monotonic()
                     # #1086: capture the file-accounting baseline BEFORE
                     # the first write-capable tool runs, so the end-of-turn
                     # diff sees the pre-write tree. Read-only turns never
                     # pay the snapshot at all.
                     if name in _WRITE_CAPABLE_TOOLS:
                         await _ensure_change_baseline()
-                    # #1056: register the call BEFORE tool_start goes out -
-                    # a teardown between the two must still see it in flight.
-                    _track_tool_start(
-                        conversation_id,
-                        {"call_id": tc.get("id", ""), "name": name},
-                    )
-                    yield _ndjson(
-                        {
-                            "type": "tool_start",
-                            "name": name,
-                            "args": args,
-                            "call_id": tc.get("id", ""),
-                        }
-                    )
+                    if tc.get("id", "") not in _batch_results:
+                        # #1056: register the call BEFORE tool_start goes
+                        # out - a teardown between the two must still see
+                        # it in flight. Skipped for batch members: the
+                        # batch launch already registered and announced
+                        # them (below).
+                        _track_tool_start(
+                            conversation_id,
+                            {"call_id": tc.get("id", ""), "name": name},
+                        )
+                        yield _ndjson(
+                            {
+                                "type": "tool_start",
+                                "name": name,
+                                "args": args,
+                                "call_id": tc.get("id", ""),
+                            }
+                        )
                     # #1088: a contiguous run of read-only tool calls is
                     # safe to execute concurrently - reads observe, never
                     # mutate, so their relative order cannot change any
                     # result. The batch runs while a single consumer drains
-                    # the merged progress queue (tool_start events already
-                    # went out in call order above); results are collected
-                    # into a call-id-keyed dict and the per-call tail below
+                    # the merged progress queue; results are collected into
+                    # a call-id-keyed dict and the per-call tail below
                     # (result event, tool message, persistence, steer
                     # boundary) stays strictly serial, in call order.
+                    # The run this call belongs to was pre-computed above;
+                    # the batch launches exactly once, at its first member's
+                    # iteration.
+                    _batch = _batch_of[_call_idx]
+                    if (
+                        _batch is not None
+                        and tc.get("id", "") == _batch[0].get("id", "")
+                        and tc.get("id", "") not in _batch_results
+                    ):
+                        _pqueue: asyncio.Queue = asyncio.Queue()
+                        _PDONE = object()
 
-                    def _batchable(_c) -> bool:
-                        _cn = _c["function"]["name"]
-                        return (
-                            tool_risk(_cn) == "read"
-                            and _cn not in ("ask_user", "exit_plan", "load_skill")
-                            # view_image attaches an image to the tool
-                            # message (image_rel plumbing in the serial tail
-                            # expects single-call flow); keep it serial.
-                            and _cn != "view_image"
-                        )
-
-                    if _batchable(tc) and len(regular_calls) > 1:
-                        # The batch is the contiguous batchable run starting
-                        # AT this call: it ends at the first call that is not
-                        # batchable, so every member is consumed by THIS
-                        # emission's loop iterations and the serial tail
-                        # below finds a result for each one.
-                        _batch = [tc]
-                        for _c in regular_calls[_call_idx + 1:]:
-                            if _batchable(_c):
-                                _batch.append(_c)
-                            else:
-                                break
-                        # Only worth the machinery for 2+ concurrent calls.
-                        if len(_batch) > 1:
-                            _pqueue: asyncio.Queue = asyncio.Queue()
-                            _PDONE = object()
-
-                            async def _run_batch_member(_tc):
-                                _n = _tc["function"]["name"]
-                                try:
-                                    _a = json.loads(_tc["function"]["arguments"] or "{}")
-                                except json.JSONDecodeError:
-                                    _a = {"error": "Invalid JSON arguments"}
-                                _box: dict = {}
-                                try:
-                                    async for _pev in _execute_with_progress(
-                                        _n, _a, turn_workspace, _tc.get("id", ""), _box,
-                                        cancel_ev=cancel_ev,
-                                        steer_ev=steer_ev,
-                                        conversation_id=conversation_id,
-                                        memory_workspace=memory_workspace,
-                                        user_text=turn_user_text,
-                                    ):
-                                        _pqueue.put_nowait(_pev)
-                                except Exception as _e:  # noqa: BLE001
-                                    _box["result"] = {"error": f"{type(_e).__name__}: {_e}"}
-                                finally:
-                                    _pqueue.put_nowait((_tc.get("id", ""), _box.get("result")))
-
-                            _batch_tasks = [
-                                asyncio.create_task(_run_batch_member(_c)) for _c in _batch
-                            ]
-
-                            async def _batch_done():
-                                await asyncio.gather(*_batch_tasks, return_exceptions=True)
-                                _pqueue.put_nowait(_PDONE)
-
-                            _batch_done_task = asyncio.create_task(_batch_done())
-                            # Drain the merged stream until every member has
-                            # reported its result (the (id, result) sentinels).
-                            _seen_results = 0
-                            _cancel_waiter = (
-                                asyncio.create_task(cancel_ev.wait())
-                                if cancel_ev is not None else None
-                            )
+                        async def _run_batch_member(_tc):
+                            _n = _tc["function"]["name"]
                             try:
-                                while _seen_results < len(_batch):
-                                    _get_task = asyncio.create_task(_pqueue.get())
-                                    _waiters = [_get_task]
-                                    if _cancel_waiter is not None:
-                                        _waiters.append(_cancel_waiter)
-                                    _done, _ = await asyncio.wait(
-                                        _waiters, return_when=asyncio.FIRST_COMPLETED
-                                    )
-                                    if _cancel_waiter is not None and _cancel_waiter in _done:
-                                        _get_task.cancel()
-                                        break
-                                    _item = _get_task.result()
-                                    if isinstance(_item, tuple):
-                                        _batch_results[_item[0]] = _item[1]
-                                        _seen_results += 1
-                                        continue
-                                    if _item is _PDONE:
-                                        break
-                                    yield _ndjson(_item)
+                                _a = json.loads(_tc["function"]["arguments"] or "{}")
+                            except json.JSONDecodeError:
+                                _a = {"error": "Invalid JSON arguments"}
+                            _box: dict = {}
+                            try:
+                                async for _pev in _execute_with_progress(
+                                    _n, _a, turn_workspace, _tc.get("id", ""), _box,
+                                    cancel_ev=cancel_ev,
+                                    steer_ev=steer_ev,
+                                    conversation_id=conversation_id,
+                                    memory_workspace=memory_workspace,
+                                    user_text=turn_user_text,
+                                ):
+                                    _pqueue.put_nowait(_pev)
+                            except Exception as _e:  # noqa: BLE001
+                                _box["result"] = {"error": f"{type(_e).__name__}: {_e}"}
                             finally:
-                                if _cancel_waiter is not None:
-                                    _cancel_waiter.cancel()
-                                for _t in _batch_tasks:
-                                    if not _t.done():
-                                        _t.cancel()
-                                await asyncio.gather(
-                                    *_batch_tasks, _batch_done_task,
-                                    return_exceptions=True,
+                                _pqueue.put_nowait((_tc.get("id", ""), _box.get("result")))
+
+                        # #1088: register every member and announce it
+                        # with tool_start BEFORE any member launches - a
+                        # fast read followed by a slow fetch must still
+                        # show both in flight from the first moment, and
+                        # each member's duration_ms must measure its own
+                        # execution (the launch stamp above), not the
+                        # cached-result handoff in the serial tail.
+                        for _c in _batch:
+                            try:
+                                _c_args = json.loads(
+                                    _c["function"]["arguments"] or "{}"
                                 )
-                            # Cancelled mid-batch: members whose result
-                            # never arrived fall through to the serial tail
-                            # below, which re-runs them - the cancel_ev check
-                            # in _execute_with_progress turns that into the
-                            # standard cancel error immediately.
+                            except json.JSONDecodeError:
+                                _c_args = {}
+                            _track_tool_start(
+                                conversation_id,
+                                {"call_id": _c.get("id", ""),
+                                 "name": _c["function"]["name"]},
+                            )
+                            yield _ndjson(
+                                {
+                                    "type": "tool_start",
+                                    "name": _c["function"]["name"],
+                                    "args": _c_args,
+                                    "call_id": _c.get("id", ""),
+                                }
+                            )
+                            _batch_t0[_c.get("id", "")] = time.monotonic()
+
+                        _batch_tasks = [
+                            asyncio.create_task(_run_batch_member(_c)) for _c in _batch
+                        ]
+
+                        async def _batch_done():
+                            await asyncio.gather(*_batch_tasks, return_exceptions=True)
+                            _pqueue.put_nowait(_PDONE)
+
+                        _batch_done_task = asyncio.create_task(_batch_done())
+                        # Drain the merged stream until every member has
+                        # reported its result (the (id, result) sentinels).
+                        _seen_results = 0
+                        _cancel_waiter = (
+                            asyncio.create_task(cancel_ev.wait())
+                            if cancel_ev is not None else None
+                        )
+                        try:
+                            while _seen_results < len(_batch):
+                                _get_task = asyncio.create_task(_pqueue.get())
+                                _waiters = [_get_task]
+                                if _cancel_waiter is not None:
+                                    _waiters.append(_cancel_waiter)
+                                _done, _ = await asyncio.wait(
+                                    _waiters, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if _cancel_waiter is not None and _cancel_waiter in _done:
+                                    _get_task.cancel()
+                                    break
+                                _item = _get_task.result()
+                                if isinstance(_item, tuple):
+                                    _batch_results[_item[0]] = _item[1]
+                                    _seen_results += 1
+                                    continue
+                                if _item is _PDONE:
+                                    break
+                                yield _ndjson(_item)
+                        finally:
+                            if _cancel_waiter is not None:
+                                _cancel_waiter.cancel()
+                            for _t in _batch_tasks:
+                                if not _t.done():
+                                    _t.cancel()
+                            await asyncio.gather(
+                                *_batch_tasks, _batch_done_task,
+                                return_exceptions=True,
+                            )
+                        # Cancelled mid-batch: members whose result
+                        # never arrived fall through to the serial tail
+                        # below, which re-runs them - the cancel_ev check
+                        # in _execute_with_progress turns that into the
+                        # standard cancel error immediately.
                     if name == "ask_user":
                         if policy is not None and not allow_ask_user:
                             # Scheduled run without the ask opt-in (#93): no
@@ -3935,26 +4003,26 @@ async def _run_agent_claimed(
                         if policy == "autonomous":
                             mode = "full"
                         if tool_risk(name) == "read" or mode == "full":
-                                box: dict = {}
-                                async for pev in _execute_with_progress(
-                                    name,
-                                    args,
-                                    turn_workspace,
-                                    tc.get("id", ""),
-                                    box,
-                                    cancel_ev=cancel_ev,
-                                    steer_ev=steer_ev,
-                                    conversation_id=conversation_id,
-                                    # #346: the canonical memory key this
-                                    # turn resolved (pre-rebind workspace).
-                                    memory_workspace=memory_workspace,
-                                    # #439: the user's typed words this
-                                    # turn (the root message) - the LoRA
-                                    # auto-matcher's only corpus.
-                                    user_text=turn_user_text,
-                                ):
-                                    yield _ndjson(pev)
-                                result = box.get("result")
+                            box: dict = {}
+                            async for pev in _execute_with_progress(
+                                name,
+                                args,
+                                turn_workspace,
+                                tc.get("id", ""),
+                                box,
+                                cancel_ev=cancel_ev,
+                                steer_ev=steer_ev,
+                                conversation_id=conversation_id,
+                                # #346: the canonical memory key this
+                                # turn resolved (pre-rebind workspace).
+                                memory_workspace=memory_workspace,
+                                # #439: the user's typed words this
+                                # turn (the root message) - the LoRA
+                                # auto-matcher's only corpus.
+                                user_text=turn_user_text,
+                            ):
+                                yield _ndjson(pev)
+                            result = box.get("result")
                         elif policy == "sandbox-only":
                             result = _policy_skip_result(name)
                         else:
@@ -4122,6 +4190,14 @@ async def _run_agent_claimed(
             # Progress events flow through a queue so the generator can
             # yield them live while the batch task runs.
             if spawn_calls and not cancel_ev.is_set():
+                # #1086/#1088 review: children run write-capable tools
+                # directly against the workspace and never pass through the
+                # regular-call loop's baseline hook. Capture the baseline
+                # BEFORE the spawn batch dispatches so the end-of-turn
+                # file-changes chip still sees the pre-write tree (a
+                # spawn-only turn would otherwise finalize with a None
+                # baseline and emit no summary).
+                await _ensure_change_baseline()
                 # #445: per-spawn start clocks, filled by the loop
                 # below and consumed after the batch lands.
                 _spawn_t0: dict = {}

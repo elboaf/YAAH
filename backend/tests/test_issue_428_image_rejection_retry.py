@@ -141,6 +141,16 @@ def _rejecting_provider(status=500,
     return httpx.MockTransport(handler), calls
 
 
+@pytest.fixture(autouse=True)
+def _fresh_shared_client():
+    """#1087: the shared client is a process-lifetime singleton; drop it
+    around every test so a patched httpx.AsyncClient (transport pinning)
+    neither inherits a pre-patch client nor leaks a patched one."""
+    mc.reset_shared_client()
+    yield
+    mc.reset_shared_client()
+
+
 @pytest.fixture
 def rejecting_transport(monkeypatch):
     transport, calls = _rejecting_provider()
