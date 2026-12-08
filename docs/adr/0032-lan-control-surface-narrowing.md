@@ -41,6 +41,18 @@ is the gate key. Specifically:
   methods, reads included) and `/api/remote/exec`. A remote PEER keeps
   `/api/remote/exec` — that is the peer's only tool-running path and it
   arrives on the primary listener, not the LAN listener.
+  Recorded after the 2026-12-08 review round: `DELETE /api/files` is
+  ALSO refused on the LAN listener - workspace file deletion is a
+  tool-running reach (the tool ban above names delete), with no
+  explicit exception. The file-tree context menu that uses the route
+  is desktop-side.
+- **Scheduled-agent administration refused on the LAN listener (409,
+  `lan_agents_desktop_only`):** writes to the agent namespace -
+  `POST /api/agents`, `PATCH`/`DELETE /api/agents/{id}`, standing
+  instruction writes, and `PUT /api/agents/retry`. Reads (`GET`
+  list/get/tape), `POST /api/agents/{id}/run`, and the per-agent
+  `model-effort` patch stay permitted: a paired browser may run and
+  steer agents, not reconfigure them.
 - **Allowlisted on `PUT /api/config` from the LAN listener:** only
   `ui_scale`, `reasoning_effort`, `active_provider`, `max_steps`. Any
   other key in the same request refuses the whole request (403,

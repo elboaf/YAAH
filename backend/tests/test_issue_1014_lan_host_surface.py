@@ -163,3 +163,55 @@ async def test_desktop_loopback_config_unchanged(_clean):
         res = await c.put("/api/config",
                           json={"ui_scale": 1.0, "max_steps": 30})
     assert res.status_code == 200, res.text
+
+# ---- D. Review round (2026-12-08): agents admin + file deletion -------
+
+
+async def test_paired_browser_refused_on_delete_files(_clean):
+    """A paired phone gets 409 on DELETE /api/files (tool-running reach)."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        res = await c.delete("/api/files",
+                             params={"workspace": "", "path": "x.txt"},
+                             headers=headers)
+    assert res.status_code == 409
+    assert res.json()["detail"]["code"] == "lan_control_surface_only"
+
+
+async def test_paired_browser_refused_on_agent_admin_writes(_clean):
+    """Scheduled-agent administration writes are desktop-only (ADR-0032)."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        create = await c.post("/api/agents",
+                              json={"name": "phone agent", "prompt": "go"},
+                              headers=headers)
+        retry = await c.put("/api/agents/retry",
+                            json={"retry_count": 3, "retry_backoff_minutes": 5},
+                            headers=headers)
+    assert create.status_code == 409
+    assert create.json()["detail"]["code"] == "lan_agents_desktop_only"
+    assert retry.status_code == 409
+    assert retry.json()["detail"]["code"] == "lan_agents_desktop_only"
+
+
+async def test_paired_browser_agent_reads_and_run_still_pass(_clean):
+    """Control: reads and "Run now" stay open on the LAN listener."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        listing = await c.get("/api/agents", headers=headers)
+        run = await c.post("/api/agents/no-such-agent/run", headers=headers)
+    assert listing.status_code == 200, listing.text
+    # 404 = the route was reached (agent missing), NOT a 409 gate.
+    assert run.status_code == 404
+
+
+async def test_desktop_loopback_agent_admin_unchanged(_clean):
+    """Control: the desktop loopback caller is not gated."""
+    async with _desktop_client() as c:
+        listing = await c.get("/api/agents")
+        run = await c.post("/api/agents/no-such-agent/run")
+    assert listing.status_code == 200, listing.text
+    assert run.status_code == 404

@@ -8443,20 +8443,18 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
 
             <SettingsGroup title="System" match="system sandbox memory remote hosting interface step budget windows-mcp mcp image generation" filter={filter}>
               <div id="settings-section-system" className="columns-2 gap-3.5 [&>*]:break-inside-avoid">
-                {!isWindowsPlatform() ? null : (
-                  <>
+                {!isWindowsPlatform() || IS_LAN_PAGE ? null : (<>
                     <SettingsCard title="Windows Sandbox" className="w-full mb-3.5">
                       <SandboxSettingsCard />
                     </SettingsCard>
                     <SettingsCard title="Windows-MCP" className="w-full mb-3.5">
                       <McpSettingsCard />
                     </SettingsCard>
-                  </>
-                )}
+                  </>)}
 
-                <SettingsCard title="Memory" className="w-full mb-3.5">
+                {!IS_LAN_PAGE && (<SettingsCard title="Memory" className="w-full mb-3.5">
                   <MemoryToggle />
-                </SettingsCard>
+                </SettingsCard>)}
 
                 <SettingsCard title="Remote hosting" className="w-full mb-3.5">
               <div className="space-y-1.5">
@@ -8507,6 +8505,8 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 disabled={!loaded || saving}
                 onChange={(s) => {
                   setUiScale(s)
+                  // #1014 review round: a new drag clears a stale save error
+                  setErr(null)
                 // preview dirties the live zoom; unmount restores the
                 // last-saved value unless a Save lands first (#171)
                 scaleDirtyRef.current = true
@@ -8528,8 +8528,8 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                       await updateConfig({ ui_scale: uiScale })
                       scaleSavedRef.current = uiScale
                       scaleDirtyRef.current = false
-                    } catch {
-                      /* keep the preview; the user can retry */
+                    } catch (e) {
+                      setErr(`Could not save the interface scale: ${e instanceof Error ? e.message : String(e)}`)
                     } finally {
                       setSaving(false)
                     }
@@ -8547,6 +8547,33 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               draft={maxStepsDraft}
               onChange={setMaxStepsDraft}
             />
+              {/* #1014 review round: on a LAN page the full-form Save is
+                  hidden and "Save scale" ships only ui_scale, so the
+                  displayed Max steps draft needs its own allowlisted
+                  save path (max_steps is on the LAN config allowlist).
+                  Desktop keeps the single full-form Save. */}
+              {IS_LAN_PAGE && (
+                <button
+                  type="button"
+                  className="mt-2 rounded bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                  disabled={!loaded || saving || maxStepsDraft === ''}
+                  onClick={async () => {
+                    setSaving(true)
+                    try {
+                      await updateConfig({
+                        max_steps: maxStepsDraft === '' ? undefined : maxStepsDraft,
+                      })
+                      setErr(null)
+                    } catch (e) {
+                      setErr(`Could not save the step budget: ${e instanceof Error ? e.message : String(e)}`)
+                    } finally {
+                      setSaving(false)
+                    }
+                  }}
+                >
+                  Save step budget
+                </button>
+              )}
               </div>
             </SettingsGroup>
 

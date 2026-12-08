@@ -398,14 +398,42 @@ async def remote_auth_guard(request, call_next):
     # lan_listener scope, NOT on remote_peer: a remote PEER arrives on
     # the PRIMARY listener (X-Yaah-Remote marker, no lan scope) and keeps
     # /api/remote/exec - that is the peer's only way to run tools.
+    #
+    # Review round (2026-12-08 12:11Z): workspace file deletion is a
+    # tool-running reach (ADR-0032's tool ban names delete), so
+    # DELETE /api/files joins the refused set. The file-tree context
+    # menu that uses it is desktop-side; the paired UI never calls it.
     if request.scope.get("yaah.lan_listener") and (
         parts[:2] == ["api", "interceptor"]
         or (parts[:3] == ["api", "remote", "exec"])
+        or (request.method == "DELETE" and parts[:2] == ["api", "files"])
     ):
         return JSONResponse(
             {"detail": {"code": "lan_control_surface_only",
                          "message": "the LAN browser surface cannot reach "
                                     "host software or tool-running routes"}},
+            status_code=409,
+        )
+    # Scheduled-agent administration (ADR-0032): a paired browser may
+    # run and steer agents (list/read, "Run now", per-agent model
+    # effort) but may not reconfigure them - no create/replace/delete
+    # of agent definitions, no standing-instruction writes, no global
+    # retry preference. Separate check so the denial names the boundary.
+    if (
+        request.scope.get("yaah.lan_listener")
+        and request.method in ("POST", "PATCH", "PUT", "DELETE")
+        and parts[:2] == ["api", "agents"]
+        and (
+            len(parts) == 2                                    # POST /api/agents
+            or (len(parts) == 3 and parts[2] != "run")        # PATCH/DELETE /api/agents/{id}
+            or parts[2:3] == ["retry"]                         # PUT /api/agents/retry
+            or (len(parts) >= 3 and parts[2] == "instructions")
+        )
+    ):
+        return JSONResponse(
+            {"detail": {"code": "lan_agents_desktop_only",
+                         "message": "scheduled agents are administered "
+                                    "from the desktop app"}},
             status_code=409,
         )
     return await call_next(request)
