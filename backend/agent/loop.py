@@ -51,6 +51,20 @@ from backend.agent.tools import (
     tool_risk,
     workspace_root,
 )
+
+# Issue #1086: the baseline snapshot is captured lazily at the first
+# write-capable tool call, not at turn start. These are the names whose
+# execution can change the workspace (or run a command that might):
+# everything else (reads, searches, conversation/memory reads, skill
+# loads) is workspace-neutral for accounting purposes.
+_WRITE_CAPABLE_TOOLS = frozenset({
+    "write_file", "edit_file", "create_file", "delete_file", "move_file",
+    "bash", "powershell",
+    "install_git", "branch_select",
+    "sandbox_test", "sandbox_run",
+    "spawn_detached", "stop_process",
+    "generate_image", "edit_image", "upscale_image",
+})
 from backend.agent import remote as remote_mod
 from backend.agent.remote import CMD_TOOLS_NOTE
 from backend.agent.shell import resolve_git_bash, windows_bash_note
@@ -2472,14 +2486,30 @@ async def _run_agent_claimed(
     # remote:<host>:<path> string IS the key; memories stay client-local).
     memory_workspace = memory_workspace_for(str(workspace))
     file_summary_emitted = False
-    # Remote runs snapshot nothing: file accounting is a local-tree concept,
-    # the namespace string is not a client path, and master's baseline guard
-    # must survive the direct world or every remote turn pays dead spawns.
-    change_baseline = (
-        None
-        if remote_mod.parse_ns(turn_workspace) is not None
-        else await file_changes.snapshot_workspace(turn_workspace)
-    )
+    # #1086: the baseline snapshot is deferred to the first write-capable
+    # tool call (_ensure_change_baseline, below) instead of every turn's
+    # critical path. A read-only turn - the majority of casual use - never
+    # pays the workspace walk (git ls-files + byte-reads of every tracked
+    # file) before the first model call. `_baseline_remote` keeps the
+    # remote-namespace guard: those runs snapshot NOTHING, ever.
+    _baseline_remote = remote_mod.parse_ns(turn_workspace) is not None
+    change_baseline: file_changes.WorkspaceSnapshot | None = None
+
+    async def _ensure_change_baseline() -> None:
+        """Capture the file-accounting baseline once, before the first
+        write-capable tool runs (#1086). Idempotent; never raises - a
+        failed baseline degrades to no file_changes chip, exactly like
+        the pre-#1086 failure path."""
+        nonlocal change_baseline, _baseline_remote
+        if change_baseline is not None or _baseline_remote:
+            return
+        try:
+            change_baseline = await file_changes.snapshot_workspace(turn_workspace)
+        except Exception:  # noqa: BLE001
+            # A baseline that cannot be taken suppresses the chip; the
+            # turn itself must not fail over file accounting.
+            change_baseline = None
+            _baseline_remote = True
 
     # Shared 6-site tail (emit → persist → stream event) for every early
     # exit / completion path that closes out file accounting. The finally
@@ -3659,8 +3689,13 @@ async def _run_agent_claimed(
             spawn_calls = [tc for tc in tool_calls if tc["function"]["name"] == "spawn_agent"]
             regular_calls = [tc for tc in tool_calls if tc["function"]["name"] != "spawn_agent"]
 
-            # Execute each regular tool call in order
-            for tc in regular_calls:
+            # Execute each regular tool call in order (#1088: contiguous
+            # read-only runs execute concurrently inside the loop body).
+            # #1088: batch results live across the WHOLE emission - the
+            # batch launches at the run's first read and each later iteration
+            # consumes its member's cached result instead of re-running it.
+            _batch_results: dict[str, dict] = {}
+            for _call_idx, tc in enumerate(regular_calls):
                 # #445: per-call timer; set only once this call's args
                 # decode (below), so a malformed-args call carries no
                 # duration instead of a stale one from the previous call.
@@ -3699,6 +3734,12 @@ async def _run_agent_claimed(
                     # and tape replay keep real durations (client
                     # startedAt/finishedAt stays the live fallback).
                     _t0 = time.monotonic()
+                    # #1086: capture the file-accounting baseline BEFORE
+                    # the first write-capable tool runs, so the end-of-turn
+                    # diff sees the pre-write tree. Read-only turns never
+                    # pay the snapshot at all.
+                    if name in _WRITE_CAPABLE_TOOLS:
+                        await _ensure_change_baseline()
                     # #1056: register the call BEFORE tool_start goes out -
                     # a teardown between the two must still see it in flight.
                     _track_tool_start(
@@ -3713,6 +3754,117 @@ async def _run_agent_claimed(
                             "call_id": tc.get("id", ""),
                         }
                     )
+                    # #1088: a contiguous run of read-only tool calls is
+                    # safe to execute concurrently - reads observe, never
+                    # mutate, so their relative order cannot change any
+                    # result. The batch runs while a single consumer drains
+                    # the merged progress queue (tool_start events already
+                    # went out in call order above); results are collected
+                    # into a call-id-keyed dict and the per-call tail below
+                    # (result event, tool message, persistence, steer
+                    # boundary) stays strictly serial, in call order.
+
+                    def _batchable(_c) -> bool:
+                        _cn = _c["function"]["name"]
+                        return (
+                            tool_risk(_cn) == "read"
+                            and _cn not in ("ask_user", "exit_plan", "load_skill")
+                            # view_image attaches an image to the tool
+                            # message (image_rel plumbing in the serial tail
+                            # expects single-call flow); keep it serial.
+                            and _cn != "view_image"
+                        )
+
+                    if _batchable(tc) and len(regular_calls) > 1:
+                        # The batch is the contiguous batchable run starting
+                        # AT this call: it ends at the first call that is not
+                        # batchable, so every member is consumed by THIS
+                        # emission's loop iterations and the serial tail
+                        # below finds a result for each one.
+                        _batch = [tc]
+                        for _c in regular_calls[_call_idx + 1:]:
+                            if _batchable(_c):
+                                _batch.append(_c)
+                            else:
+                                break
+                        # Only worth the machinery for 2+ concurrent calls.
+                        if len(_batch) > 1:
+                            _pqueue: asyncio.Queue = asyncio.Queue()
+                            _PDONE = object()
+
+                            async def _run_batch_member(_tc):
+                                _n = _tc["function"]["name"]
+                                try:
+                                    _a = json.loads(_tc["function"]["arguments"] or "{}")
+                                except json.JSONDecodeError:
+                                    _a = {"error": "Invalid JSON arguments"}
+                                _box: dict = {}
+                                try:
+                                    async for _pev in _execute_with_progress(
+                                        _n, _a, turn_workspace, _tc.get("id", ""), _box,
+                                        cancel_ev=cancel_ev,
+                                        steer_ev=steer_ev,
+                                        conversation_id=conversation_id,
+                                        memory_workspace=memory_workspace,
+                                        user_text=turn_user_text,
+                                    ):
+                                        _pqueue.put_nowait(_pev)
+                                except Exception as _e:  # noqa: BLE001
+                                    _box["result"] = {"error": f"{type(_e).__name__}: {_e}"}
+                                finally:
+                                    _pqueue.put_nowait((_tc.get("id", ""), _box.get("result")))
+
+                            _batch_tasks = [
+                                asyncio.create_task(_run_batch_member(_c)) for _c in _batch
+                            ]
+
+                            async def _batch_done():
+                                await asyncio.gather(*_batch_tasks, return_exceptions=True)
+                                _pqueue.put_nowait(_PDONE)
+
+                            _batch_done_task = asyncio.create_task(_batch_done())
+                            # Drain the merged stream until every member has
+                            # reported its result (the (id, result) sentinels).
+                            _seen_results = 0
+                            _cancel_waiter = (
+                                asyncio.create_task(cancel_ev.wait())
+                                if cancel_ev is not None else None
+                            )
+                            try:
+                                while _seen_results < len(_batch):
+                                    _get_task = asyncio.create_task(_pqueue.get())
+                                    _waiters = [_get_task]
+                                    if _cancel_waiter is not None:
+                                        _waiters.append(_cancel_waiter)
+                                    _done, _ = await asyncio.wait(
+                                        _waiters, return_when=asyncio.FIRST_COMPLETED
+                                    )
+                                    if _cancel_waiter is not None and _cancel_waiter in _done:
+                                        _get_task.cancel()
+                                        break
+                                    _item = _get_task.result()
+                                    if isinstance(_item, tuple):
+                                        _batch_results[_item[0]] = _item[1]
+                                        _seen_results += 1
+                                        continue
+                                    if _item is _PDONE:
+                                        break
+                                    yield _ndjson(_item)
+                            finally:
+                                if _cancel_waiter is not None:
+                                    _cancel_waiter.cancel()
+                                for _t in _batch_tasks:
+                                    if not _t.done():
+                                        _t.cancel()
+                                await asyncio.gather(
+                                    *_batch_tasks, _batch_done_task,
+                                    return_exceptions=True,
+                                )
+                            # Cancelled mid-batch: members whose result
+                            # never arrived fall through to the serial tail
+                            # below, which re-runs them - the cancel_ev check
+                            # in _execute_with_progress turns that into the
+                            # standard cancel error immediately.
                     if name == "ask_user":
                         if policy is not None and not allow_ask_user:
                             # Scheduled run without the ask opt-in (#93): no
@@ -3763,6 +3915,10 @@ async def _run_agent_claimed(
                             workspace=workspace or "",
                             tail=static_mode,
                         )
+                    elif tc.get("id", "") in _batch_results:
+                        # #1088: this read ran inside the concurrent batch -
+                        # take its already-collected result.
+                        result = _batch_results.pop(tc.get("id", ""))
                     else:
                         # Access-mode gate (PLAN-access-modes.md). The mode is
                         # read ONCE here and passed in, so the request event

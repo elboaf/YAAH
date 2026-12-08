@@ -211,6 +211,19 @@ def _chat_timeout() -> httpx.Timeout:
     )
 
 
+# Issue #1087: one process-lifetime client with httpx's default keep-alive
+# pooling, shared by every chat() call (blocking and streaming) and the
+# aux calls around a turn (gate probes, title, verifier, extraction).
+# Per-call AsyncClient construction paid a fresh TCP connect (plus TLS
+# handshake for remote providers) on EVERY call to the same api_base.
+#
+# The factory indirection exists so tests can pin a MockTransport while
+# the pooling stays real: they patch httpx.AsyncClient on this module's
+# namespace and every construction goes through _new_client().
+def _new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=_chat_timeout())
+
+
 
 def _provider_from_base(api_base: str) -> str:
     """A short provider label for UI readouts, derived from the API base."""
@@ -375,12 +388,14 @@ async def chat(
     if not stream:
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=_chat_timeout()) as client:
-                r = await client.post(
-                    f"{cfg['api_base'].rstrip('/')}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                )
+            # #1087: shared pooled client - no context-manager close,
+            # the client lives for the process (keep-alive pooling).
+            client = _new_client()
+            r = await client.post(
+                f"{cfg['api_base'].rstrip('/')}/chat/completions",
+                json=payload,
+                headers=headers,
+            )
         except httpx.TimeoutException as e:
             raise _classify_timeout(
                 e,
@@ -478,71 +493,73 @@ async def _stream_gen(
     n_content_chars = 0
     saw_done = False
     try:
-        async with httpx.AsyncClient(timeout=_chat_timeout()) as client:
-            async with client.stream(
-                "POST",
-                f"{api_base.rstrip('/')}/chat/completions",
-                json=payload,
-                headers=headers,
-            ) as r:
-                if r.status_code != 200:
-                    body = (await r.aread()).decode("utf-8", errors="replace")
-                    if _looks_like_image_rejection(r.status_code, body):
-                        raise ModelImageRejected(
-                            f"Model API error {r.status_code}: {body[:500]}"
-                        )
-                    raise ModelError(f"Model API error {r.status_code}: {body[:500]}")
+        # #1087: shared pooled client (no per-call connect/TLS setup).
+        # The stream context closes the RESPONSE, not the client — the
+        # connection returns to the pool for the next call.
+        async with _new_client().stream(
+            "POST",
+            f"{api_base.rstrip('/')}/chat/completions",
+            json=payload,
+            headers=headers,
+        ) as r:
+            if r.status_code != 200:
+                body = (await r.aread()).decode("utf-8", errors="replace")
+                if _looks_like_image_rejection(r.status_code, body):
+                    raise ModelImageRejected(
+                        f"Model API error {r.status_code}: {body[:500]}"
+                    )
+                raise ModelError(f"Model API error {r.status_code}: {body[:500]}")
 
-                async for line in r.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    data = line[6:]
-                    if data.strip() == "[DONE]":
-                        saw_done = True
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    # OpenAI (with stream_options.include_usage) sends a final
-                    # choices-less chunk carrying usage; Ollama puts usage on the
-                    # last chunk alongside finish_reason. Capture either.
-                    if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
-                        usage = chunk["usage"]
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
+            async for line in r.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data.strip() == "[DONE]":
+                    saw_done = True
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                # OpenAI (with stream_options.include_usage) sends a final
+                # choices-less chunk carrying usage; Ollama puts usage on the
+                # last chunk alongside finish_reason. Capture either.
+                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
 
-                    if delta.get("content"):
-                        n_content_chars += len(delta["content"])
-                        yield {"type": "content", "text": delta["content"]}
+                if delta.get("content"):
+                    n_content_chars += len(delta["content"])
+                    yield {"type": "content", "text": delta["content"]}
 
-                    # Reasoning models (GLM, DeepSeek-R1, ...) stream their
-                    # thinking as reasoning_content/reasoning deltas. Not kept
-                    # for the transcript \u2014 the UI telemetry tape consumes them.
-                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                    if reasoning and isinstance(reasoning, str):
-                        yield {"type": "thinking", "text": reasoning}
+                # Reasoning models (GLM, DeepSeek-R1, ...) stream their
+                # thinking as reasoning_content/reasoning deltas. Not kept
+                # for the transcript \u2014 the UI telemetry tape consumes them.
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                if reasoning and isinstance(reasoning, str):
+                    yield {"type": "thinking", "text": reasoning}
 
-                    for tc in delta.get("tool_calls") or []:
-                        idx = tc.get("index", 0)
-                        slot = tool_calls.setdefault(
-                            idx,
-                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                        )
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["function"]["arguments"] += fn["arguments"]
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    slot = tool_calls.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
 
-                    finish = choices[0].get("finish_reason")
-                    if finish:
-                        finish_reason = finish
-                        yield {"type": "finish", "reason": finish}
+                finish = choices[0].get("finish_reason")
+                if finish:
+                    finish_reason = finish
+                    yield {"type": "finish", "reason": finish}
     except httpx.TimeoutException as e:
         # Issue #43: a provider that never answers (hung, offline,
         # unreachable) classified as its own failure mode instead of

@@ -227,6 +227,8 @@ async def test_run_emits_persisted_per_file_change_summary(fake_model, tmp_path,
         nonlocal snapshots
         snapshots += 1
         if snapshots == 1:
+            # #1086: this is the lazy baseline, captured at the first
+            # write-capable tool call - the tree is still untouched.
             return baseline
         # Simulate the run changing one existing file, adding one, and
         # deleting one. The earlier file remains untouched.
@@ -241,6 +243,16 @@ async def test_run_emits_persisted_per_file_change_summary(fake_model, tmp_path,
     monkeypatch.setattr(loop, "_generate_conversation_title", no_title)
     monkeypatch.setattr(loop.file_changes, "snapshot_workspace", fake_snapshot)
     cid = await create_conversation("file change summary")
+    # #1086: a write-capable tool call is what triggers the lazy baseline
+    # capture (the fake snapshot below performs the "run's changes").
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "call_write1", "type": "function",
+            "function": {"name": "write_file", "arguments": json.dumps({
+                "path": "added.txt", "content": "placeholder\n",
+            })},
+        }]},
+    ])
     fake_model.append([{"type": "content", "text": "Done."}, {"type": "finish"}])
 
     events = await collect(loop.run_agent(cid, "go", str(wt)))
@@ -264,6 +276,149 @@ async def test_run_emits_persisted_per_file_change_summary(fake_model, tmp_path,
         "truncated": False,
         "total_files": 3,
     }
+@pytest.mark.asyncio
+async def test_readonly_turn_never_snapshots_workspace(fake_model, tmp_path, monkeypatch):
+    """#1086: a turn with no write-capable tool call must not pay the
+    workspace snapshot at all - not at turn start, not at end."""
+    from backend.db.database import create_conversation
+
+    calls = 0
+
+    async def counting_snapshot(_path):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("read-only turn must never snapshot the workspace")
+
+    monkeypatch.setattr(
+        loop.file_changes, "snapshot_workspace", counting_snapshot
+    )
+
+    async def no_title(*_args):
+        return None
+
+    monkeypatch.setattr(loop, "_generate_conversation_title", no_title)
+    cid = await create_conversation("readonly no snapshot")
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "call_read1", "type": "function",
+            "function": {"name": "read_file", "arguments": json.dumps({
+                "path": "anything.txt",
+            })},
+        }]},
+    ])
+    fake_model.append([{"type": "content", "text": "Done."}, {"type": "finish"}])
+
+    events = await collect(loop.run_agent(cid, "go", str(tmp_path)))
+    assert events[-1]["type"] == "done"
+    assert calls == 0
+    assert not any(e["type"] == "file_changes" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_parallel_read_batch_runs_concurrently(fake_model, tmp_path, monkeypatch):
+    """#1088: a multi read-only tool_call emission executes concurrently -
+    total wall time is ~max(member), not ~sum - while tool results still
+    reach the model in call order."""
+    import time as _time
+    from backend.db.database import create_conversation, get_messages
+    from backend.agent import tools as tools_mod
+
+    for i in range(3):
+        (tmp_path / f"f{i}.txt").write_text(f"content {i}\n", encoding="utf-8")
+
+    real_read = tools_mod.read_file
+    inflight = 0
+    max_inflight = 0
+    lock = asyncio.Lock()
+
+    async def fake_execute(name, arguments, workspace, **kwargs):
+        nonlocal inflight, max_inflight
+        if name == "read_file":
+            async with lock:
+                inflight += 1
+                max_inflight = max(max_inflight, inflight)
+            try:
+                await asyncio.sleep(0.2)
+                return await real_read(workspace=workspace, **arguments)
+            finally:
+                async with lock:
+                    inflight -= 1
+        return await tools_mod.execute_tool(name, arguments, workspace, **kwargs)
+
+    # _execute_with_progress resolves execute_tool from the loop module's
+    # namespace at call time, so patching there covers both the batch and
+    # the serial tail.
+    monkeypatch.setattr(loop, "execute_tool", fake_execute)
+
+    async def no_title(*_args):
+        return None
+
+    monkeypatch.setattr(loop, "_generate_conversation_title", no_title)
+    cid = await create_conversation("parallel reads")
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [
+            {"id": f"r{i}", "type": "function",
+             "function": {"name": "read_file",
+                          "arguments": json.dumps({"path": f"f{i}.txt"})}}
+            for i in range(3)
+        ]},
+    ])
+    fake_model.append([{"type": "content", "text": "Done."}, {"type": "finish"}])
+
+    t0 = _time.monotonic()
+    events = await collect(loop.run_agent(cid, "go", str(tmp_path)))
+    elapsed = _time.monotonic() - t0
+
+    assert max_inflight == 3, "reads must overlap"
+    # 3 x 0.2s serial would be >= 0.6s; concurrent lands near 0.2s.
+    assert elapsed < 0.5, f"batch did not run concurrently ({elapsed:.2f}s)"
+    # Tool results reach the model in CALL order (serial tail invariant).
+    tool_rows = [m for m in await get_messages(cid) if m["role"] == "tool"]
+    assert [m["tool_calls"][0]["id"] for m in tool_rows] == ["r0", "r1", "r2"]
+    assert events[-1]["type"] == "done"
+    # No file changes happened: the lazy baseline never fired (#1086).
+    assert not any(e["type"] == "file_changes" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_mixed_batch_stops_at_first_non_read(fake_model, tmp_path, monkeypatch):
+    """#1088: a read run followed by a write does NOT batch the write in -
+    the batch ends at the first non-read call and the write runs serially
+    after, in order."""
+    from backend.db.database import create_conversation, get_messages
+
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+
+    async def no_title(*_args):
+        return None
+
+    monkeypatch.setattr(loop, "_generate_conversation_title", no_title)
+    cid = await create_conversation("mixed batch")
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [
+            {"id": "m0", "type": "function",
+             "function": {"name": "read_file",
+                          "arguments": json.dumps({"path": "a.txt"})}},
+            {"id": "m1", "type": "function",
+             "function": {"name": "read_file",
+                          "arguments": json.dumps({"path": "a.txt"})}},
+            {"id": "m2", "type": "function",
+             "function": {"name": "write_file",
+                          "arguments": json.dumps({"path": "b.txt", "content": "b\n"})}},
+        ]},
+    ])
+    fake_model.append([{"type": "content", "text": "Done."}, {"type": "finish"}])
+
+    events = await collect(loop.run_agent(cid, "go", str(tmp_path)))
+    assert events[-1]["type"] == "done"
+    assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "b\n"
+    tool_rows = [m for m in await get_messages(cid) if m["role"] == "tool"]
+    assert [m["tool_calls"][0]["id"] for m in tool_rows] == ["m0", "m1", "m2"]
+    # The write fired the lazy baseline, so the chip reports b.txt.
+    chip = next(e for e in events if e["type"] == "file_changes")
+    assert "b.txt" in {f["path"] for f in chip["files"]}
+
+
 @pytest.mark.asyncio
 async def test_usage_event_uses_frontend_context_token_field(fake_model, tmp_path):
     """The streamed usage count must match the frontend's usage_tokens contract."""
