@@ -708,7 +708,10 @@ async def test_a_paired_browser_cannot_change_the_connect_passphrase(_clean):
     """S1 (round-2, 4796198695): while the Connect passphrase works as the
     fallback pairing secret, a paired browser must not rotate it through
     remote.* - that is a credential change from the phone. Peers are
-    refused equally; unrelated remote keys still merge."""
+    refused equally. #1014: the LAN config allowlist now refuses ALL
+    non-allowlisted keys (including remote.*), so the unrelated-key
+    case is also 403 — the per-key passphrase check is a second layer
+    that fires only on the primary listener (peer) path."""
     async with _phone_client() as c:
         token = (await c.post("/api/lan/pair",
                               json={"passphrase": PASSPHRASE})).json()["token"]
@@ -724,7 +727,9 @@ async def test_a_paired_browser_cannot_change_the_connect_passphrase(_clean):
                                 json={"remote": {"hosting_enabled": True}})
     assert by_token.status_code == 403
     assert by_peer.status_code == 403
-    assert unrelated.status_code == 200
+    # #1014: 'remote' is not on the LAN config allowlist, so the whole
+    # request is refused before the per-key passphrase check fires.
+    assert unrelated.status_code == 403
     assert lan_host.pairing_passphrase() == PASSPHRASE
 
 

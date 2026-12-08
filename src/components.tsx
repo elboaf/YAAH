@@ -7866,6 +7866,8 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             <SettingsGroup title="Connections" match="connections providers sub-agent routing custom" filter={filter}>
             {/* providers: collapsed rows; fields behind one open row */}
             <div id="settings-section-connections" className="columns-2 gap-3.5 [&>*]:break-inside-avoid">
+              {/* #1014: provider + sub-agent controls are desktop-only. */}
+              {!IS_LAN_PAGE && (<>
               <SettingsCard title="Providers" className="w-full mb-3.5">
               {providerOrder.length === 0 && (
                 <p className="text-[11px] text-zinc-600">
@@ -8009,12 +8011,15 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                 or removed fails that spawn with an error.
               </p>
             </SettingsCard>
+              </>)}
             {/* #988: browser thin-client hosting over the LAN (two-port
                 topology - the desktop's own API binding never moves). */}
             <LanHostingSettingsCard />
               </div>
             </SettingsGroup>
 
+            {/* #1014: voice/speech controls are desktop-only. */}
+            {!IS_LAN_PAGE && (<>
             <SettingsGroup title="Speech" match="speech voice dictation whisper transcription push-to-talk hotkey cloud notification sounds read aloud narration kokoro briefings persona" filter={filter}>
               <div id="settings-section-speech" className="columns-2 gap-3.5 [&>*]:break-inside-avoid">
                 <SettingsCard title="Voice dictation" className="w-full mb-3.5">
@@ -8434,6 +8439,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               )}
             </SettingsCard>
             </>
+            </>)}
 
             <SettingsGroup title="System" match="system sandbox memory remote hosting interface step budget windows-mcp mcp image generation" filter={filter}>
               <div id="settings-section-system" className="columns-2 gap-3.5 [&>*]:break-inside-avoid">
@@ -8509,6 +8515,29 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                   window.dispatchEvent(new CustomEvent('ui-scale-changed', { detail: { scale: s } }))
                 }}
               />
+              {/* #1014: on a LAN page the full-form Save is hidden, so the
+                  interface scale gets its own allowlisted save path. */}
+              {IS_LAN_PAGE && (
+                <button
+                  type="button"
+                  className="mt-2 rounded bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                  disabled={!loaded || saving}
+                  onClick={async () => {
+                    setSaving(true)
+                    try {
+                      await updateConfig({ ui_scale: uiScale })
+                      scaleSavedRef.current = uiScale
+                      scaleDirtyRef.current = false
+                    } catch {
+                      /* keep the preview; the user can retry */
+                    } finally {
+                      setSaving(false)
+                    }
+                  }}
+                >
+                  Save scale
+                </button>
+              )}
             </SettingsCard>
 
             {/* Global agent step budget (issue #838): the cap applied to
@@ -8550,6 +8579,12 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             >
               Cancel
             </button>
+            {/* #1014: the full-form Save sends provider keys, voice, and
+                more in one request — a paired browser may not reach those
+                routes. On a LAN page the Save button is hidden; the
+                allowlisted settings (ui_scale, reasoning_effort) save
+                through their own updateConfig calls. */}
+            {!IS_LAN_PAGE && (
             <button
               type="button"
               className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
@@ -8559,6 +8594,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
             >
               {saving ? 'Saving…' : 'Save'}
             </button>
+            )}
           </div>
         </div>
       </div>

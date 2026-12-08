@@ -1,0 +1,165 @@
+"""#1014 - LAN thin client: paired browser must not reach host-run routes.
+
+The four /api/remote/host/* routes are DELETED (the APK consumer is gone).
+The interceptor namespace and /api/remote/exec are refused on the LAN
+listener (409). PUT /api/config from the LAN listener accepts only the
+owner's allowlist (ui_scale, reasoning_effort, active_provider, max_steps);
+any other key refuses the whole request (403).
+
+Tests run through the REAL LanDispatchApp dispatcher with a phone-shaped
+client address, exactly as production delivers it.
+"""
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from backend.agent import lan_host
+from backend.agent.config import load_config, save_config
+from backend.main import app
+
+PASSPHRASE = "lan-1014-secret"
+PHONE = ("192.168.1.55", 44444)
+DESKTOP = ("127.0.0.1", 51000)
+LAN_HOST = "desktop-ip"
+
+
+def _phone_client() -> AsyncClient:
+    return AsyncClient(
+        transport=ASGITransport(app=lan_host.LanDispatchApp(app), client=PHONE),
+        base_url=f"http://{LAN_HOST}:8766",
+    )
+
+
+def _desktop_client() -> AsyncClient:
+    return AsyncClient(
+        transport=ASGITransport(app=app, client=DESKTOP),
+        base_url="http://127.0.0.1:8765",
+    )
+
+
+@pytest.fixture
+def _clean(monkeypatch):
+    saved = load_config()
+    save_config({"remote": {"passphrase": PASSPHRASE},
+                 "lan_hosting": {"enabled": True, "port": 8766}})
+    monkeypatch.setattr(lan_host, "suppressed", lambda: False)
+    lan_host._sessions.clear()
+    lan_host._loaded = True
+    yield
+    lan_host._sessions.clear()
+    save_config(saved)
+
+
+async def _pair(name: str = "phone") -> str:
+    async with _phone_client() as c:
+        res = await c.post("/api/lan/pair",
+                           json={"passphrase": PASSPHRASE, "name": name})
+        assert res.status_code == 200, res.text
+        return res.json()["token"]
+
+
+# ---- A. host routes are gone ------------------------------------------------
+
+
+async def test_host_routes_are_deleted(_clean):
+    """The four /api/remote/host/* routes no longer exist (404)."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        create = await c.post("/api/remote/host/conversations",
+                              json={"title": "phone chat"}, headers=headers)
+        running = await c.get("/api/remote/host/running", headers=headers)
+    assert create.status_code == 404
+    assert running.status_code == 404
+
+
+# ---- B. interceptor + exec refused on the LAN listener ----------------------
+
+
+async def test_paired_browser_refused_on_interceptor_status(_clean):
+    """A paired phone gets 409 on GET /api/interceptor/status."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        res = await c.get("/api/interceptor/status", headers=headers)
+    assert res.status_code == 409
+    assert res.json()["detail"]["code"] == "lan_control_surface_only"
+
+
+async def test_paired_browser_refused_on_remote_exec(_clean):
+    """A paired phone gets 409 on POST /api/remote/exec."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        res = await c.post("/api/remote/exec",
+                           json={"name": "bash", "workspace": "", "args": {}},
+                           headers=headers)
+    assert res.status_code == 409
+    assert res.json()["detail"]["code"] == "lan_control_surface_only"
+
+
+async def test_paired_browser_still_reaches_conversations(_clean):
+    """Control: the same phone still gets 200 on /api/conversations."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        res = await c.get("/api/conversations", headers=headers)
+    assert res.status_code == 200
+
+
+async def test_loopback_not_refused_on_interceptor_status(_clean):
+    """Control: a loopback desktop caller is NOT refused on
+    /api/interceptor/status (the gate is LAN-listener-keyed only)."""
+    async with _desktop_client() as c:
+        res = await c.get("/api/interceptor/status")
+    assert res.status_code != 409
+
+
+# ---- C. PUT /api/config allowlist -------------------------------------------
+
+
+async def test_paired_browser_config_allowlisted_keys_pass(_clean):
+    """ui_scale, reasoning_effort, active_provider, max_steps all pass."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        res = await c.put("/api/config",
+                          json={"ui_scale": 1.25,
+                                "reasoning_effort": "high",
+                                "active_provider": "openai",
+                                "max_steps": 50},
+                          headers=headers)
+    assert res.status_code == 200, res.text
+
+
+async def test_paired_browser_config_non_allowlisted_key_refused(_clean):
+    """A request carrying ANY key outside the allowlist is refused (403)."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        res = await c.put("/api/config",
+                          json={"ui_scale": 1.0, "providers": {}},
+                          headers=headers)
+    assert res.status_code == 403
+    assert res.json()["detail"]["code"] == "settings_desktop_only"
+
+
+async def test_paired_browser_config_access_mode_refused(_clean):
+    """access_mode is NOT on the allowlist — a phone must not switch its
+    own run approvals off."""
+    token = await _pair("phone")
+    headers = {lan_host.TOKEN_HEADER: token}
+    async with _phone_client() as c:
+        res = await c.put("/api/config",
+                          json={"access_mode": "full"},
+                          headers=headers)
+    assert res.status_code == 403
+    assert res.json()["detail"]["code"] == "settings_desktop_only"
+
+
+async def test_desktop_loopback_config_unchanged(_clean):
+    """Control: a desktop loopback save with any keys is unchanged."""
+    async with _desktop_client() as c:
+        res = await c.put("/api/config",
+                          json={"ui_scale": 1.0, "max_steps": 30})
+    assert res.status_code == 200, res.text
