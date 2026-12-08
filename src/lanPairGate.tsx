@@ -14,6 +14,7 @@ import {
   getLanToken,
   getLanDeviceName,
   storeLanToken,
+  clearLanToken,
   defaultDeviceName,
   patchFetchForLan,
 } from './lanSession'
@@ -94,7 +95,14 @@ export async function assertPaired(): Promise<
       cache: 'no-store',
     })
     if (res.ok) return 'paired'
-    if (res.status === 401) return 'needs-pairing'
+    if (res.status === 401) {
+      // #1012: the desktop ANSWERED and rejected the token - it was
+      // revoked (or the host rotated its passphrase). Clear the dead
+      // token so the pairing gate appears and re-pairing is possible;
+      // keeping it bricked the device until site data was cleared.
+      clearLanToken()
+      return 'needs-pairing'
+    }
     return 'error'
   } catch {
     return 'error'
