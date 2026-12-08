@@ -3702,6 +3702,10 @@ async def _run_agent_claimed(
             # serial tail's duration_ms must measure EXECUTION, not the
             # cached-result handoff.
             _batch_t0: dict[str, float] = {}
+            # #1088: per-member completion stamps, set in the member's
+            # finally - duration_ms closes at the member's OWN end, not
+            # when the serial tail gets around to it.
+            _batch_end: dict[str, float] = {}
 
             def _batchable(_c) -> bool:
                 _cn = _c["function"]["name"]
@@ -3780,37 +3784,49 @@ async def _run_agent_claimed(
                     # event and the persisted row so reloads and tape
                     # replay keep real durations (client startedAt/
                     # finishedAt stays the live fallback). Batch members
-                    # use the stamp taken at BATCH LAUNCH, not now: their
-                    # execution started when the batch launched, and
+                    # use the stamp taken at BATCH LAUNCH, and their
+                    # duration is closed by their OWN completion stamp
+                    # (_batch_end, set in _run_batch_member's finally) -
                     # stamping here would measure the cached-result
-                    # handoff instead.
+                    # handoff or the wait for slower siblings instead.
                     _t0 = _batch_t0.get(tc.get("id", ""))
                     if _t0 is None:
                         _t0 = time.monotonic()
-                    # #1086: capture the file-accounting baseline BEFORE
-                    # the first write-capable tool runs, so the end-of-turn
-                    # diff sees the pre-write tree. Read-only turns never
-                    # pay the snapshot at all.
-                    if name in _WRITE_CAPABLE_TOOLS:
-                        await _ensure_change_baseline()
-                    if tc.get("id", "") not in _batch_results:
+                    # #1088: which batch (if any) this call belongs to was
+                    # pre-computed above. Batch members are registered and
+                    # announced by the launch loop below - never here, or
+                    # the batch head would get a duplicate tool_start
+                    # before its batch launches.
+                    _batch = _batch_of[_call_idx]
+                    _is_batch_head = (
+                        _batch is not None
+                        and tc.get("id", "") == _batch[0].get("id", "")
+                    )
+                    if not _is_batch_head:
+                        # #1086: capture the file-accounting baseline BEFORE
+                        # the first write-capable tool runs, so the end-of-turn
+                        # diff sees the pre-write tree. Read-only turns never
+                        # pay the snapshot at all. (Batch heads snapshot in
+                        # the launch path below; members are reads.)
+                        if name in _WRITE_CAPABLE_TOOLS:
+                            await _ensure_change_baseline()
                         # #1056: register the call BEFORE tool_start goes
                         # out - a teardown between the two must still see
-                        # it in flight. Skipped for batch members: the
-                        # batch launch already registered and announced
-                        # them (below).
-                        _track_tool_start(
-                            conversation_id,
-                            {"call_id": tc.get("id", ""), "name": name},
-                        )
-                        yield _ndjson(
-                            {
-                                "type": "tool_start",
-                                "name": name,
-                                "args": args,
-                                "call_id": tc.get("id", ""),
-                            }
-                        )
+                        # it in flight. Cached batch members are skipped:
+                        # their registration happened at launch.
+                        if tc.get("id", "") not in _batch_results:
+                            _track_tool_start(
+                                conversation_id,
+                                {"call_id": tc.get("id", ""), "name": name},
+                            )
+                            yield _ndjson(
+                                {
+                                    "type": "tool_start",
+                                    "name": name,
+                                    "args": args,
+                                    "call_id": tc.get("id", ""),
+                                }
+                            )
                     # #1088: a contiguous run of read-only tool calls is
                     # safe to execute concurrently - reads observe, never
                     # mutate, so their relative order cannot change any
@@ -3819,15 +3835,13 @@ async def _run_agent_claimed(
                     # a call-id-keyed dict and the per-call tail below
                     # (result event, tool message, persistence, steer
                     # boundary) stays strictly serial, in call order.
-                    # The run this call belongs to was pre-computed above;
-                    # the batch launches exactly once, at its first member's
+                    # The batch launches exactly once, at its first member's
                     # iteration.
-                    _batch = _batch_of[_call_idx]
-                    if (
-                        _batch is not None
-                        and tc.get("id", "") == _batch[0].get("id", "")
-                        and tc.get("id", "") not in _batch_results
-                    ):
+                    if _is_batch_head:
+                        # #1086: snapshot before launching - the batch is
+                        # reads-only by construction today, but a future
+                        # batchable addition must not lose the baseline.
+                        await _ensure_change_baseline()
                         _pqueue: asyncio.Queue = asyncio.Queue()
                         _PDONE = object()
 
@@ -3851,6 +3865,13 @@ async def _run_agent_claimed(
                             except Exception as _e:  # noqa: BLE001
                                 _box["result"] = {"error": f"{type(_e).__name__}: {_e}"}
                             finally:
+                                # Stamp completion AT the member's own end:
+                                # the serial tail's duration_ms is
+                                # (end - launch), so a fast read never
+                                # absorbs the slow siblings' wait.
+                                _batch_end.setdefault(
+                                    _tc.get("id", ""), time.monotonic()
+                                )
                                 _pqueue.put_nowait((_tc.get("id", ""), _box.get("result")))
 
                         # #1088: register every member and announce it
@@ -4081,13 +4102,19 @@ async def _run_agent_claimed(
                                     yield _ndjson(pev)
                                 result = box.get("result")
 
-                # #445: duration_ms = the server-measured wall time of
-                # this tool call (gate wait included). Malformed-args
-                # paths never started a timer and carry no duration.
-                duration_ms = (
-                    int((time.monotonic() - _t0) * 1000)
-                    if _t0 is not None else None
-                )
+                # #445/#1088: duration_ms = the server-measured wall time
+                # of this tool call (gate wait included). Batch members
+                # close at their OWN completion stamp (_batch_end), not
+                # now: a fast read must not absorb the slow siblings'
+                # wait. Malformed-args paths never started a timer and
+                # carry no duration.
+                _end_t = _batch_end.get(tc.get("id", ""))
+                if _t0 is not None and _end_t is not None:
+                    duration_ms = int((_end_t - _t0) * 1000)
+                elif _t0 is not None:
+                    duration_ms = int((time.monotonic() - _t0) * 1000)
+                else:
+                    duration_ms = None
                 # #1056: the call is answered - drop it from the in-flight
                 # set BEFORE the result row persists so a teardown between
                 # here and the add_message below cannot double-record it.
