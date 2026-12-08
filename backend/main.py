@@ -2017,11 +2017,29 @@ class AgentBody(BaseModel):
 
 
 @app.get("/api/agents/tape")
-async def api_agents_tape(conversation_id: int, after: int = 0):
+async def api_agents_tape(conversation_id: int, after: int = 0,
+                          access_mode: str | None = None):
     """Live UI-stream events of the agent run currently executing in this
     conversation, for the open chat's telemetry tape. `after` resumes a
-    poll without re-fetching events the client already has."""
-    return scheduler_mod.tape_snapshot(conversation_id, after)
+    poll without re-fetching events the client already has.
+
+    #1101 round 2: the poll doubles as the access-mode acknowledgment
+    channel. The client passes the mode its indicator shows; while a mode
+    change is pending, the gate holds until every connected client (the
+    conversations with in-flight tool calls) has polled with the new
+    mode. `pending_mode` in the response tells a client whose poll raced
+    the save that a change is in flight and what to expect."""
+    result = scheduler_mod.tape_snapshot(conversation_id, after)
+    if access_mode:
+        from backend.agent.loop import ack_access_mode
+
+        ack_access_mode(conversation_id, access_mode)
+    from backend.agent.loop import _pending_mode_changes
+
+    rec = _pending_mode_changes.get(0)
+    if rec is not None:
+        result["pending_mode"] = rec["mode"]
+    return result
 
 
 @app.get("/api/agents")
@@ -3121,6 +3139,14 @@ async def api_set_config(body: ConfigUpdate, request: Request):
         except Exception:  # noqa: BLE001 - the migration is best-effort
             removed_providers = set()
     save_config(updates)
+    # #1101 round 2: a saved access_mode must not take effect at the tool
+    # gate before every connected client's indicator shows it. Open the
+    # pending-change record; the loop holds gated calls until the clients'
+    # tape polls acknowledge (or the hold lapses).
+    if updates.get("access_mode"):
+        from backend.agent.loop import note_access_mode_change
+
+        note_access_mode_change(updates["access_mode"])
     if removed_providers:
         try:
             from backend.db.database import repoint_dead_provider_pins

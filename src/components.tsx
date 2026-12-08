@@ -5923,11 +5923,29 @@ export function AgentChatLiveFollow() {
     useAgent.getState().resetTape(String(conversationId))
     let offset = 0
     const drainTape = async (final = false) => {
-      const res = await getAgentTape(conversationId, offset)
+      // #1101 round 2: the poll carries the mode this client's chip shows
+      // - the backend's acknowledgment channel for a pending mode change
+      // (a save from a paired phone holds the tool gate until every
+      // connected client acked, so no tool runs while an indicator still
+      // shows the old mode). A pendingMode in the response is applied to
+      // the chip immediately: the fast path across machines.
+      const res = await getAgentTape(
+        conversationId,
+        offset,
+        useAgent.getState().accessMode,
+      )
       // `final` still lands after cleanup flipped `alive` — the closing
       // tool_result events must reach the tape too.
       if (!alive && !final) return
       offset = res.offset
+      if (res.pendingMode) {
+        useAgent.getState().setAccessMode(res.pendingMode)
+        window.dispatchEvent(
+          new CustomEvent('yaah-access-mode-changed', {
+            detail: { mode: res.pendingMode },
+          }),
+        )
+      }
       const appendTape = useAgent.getState().appendTape
       const syncTapeQuestion = useAgent.getState().syncTapeQuestion
       for (const ev of res.events) {

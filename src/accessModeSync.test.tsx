@@ -1,10 +1,14 @@
-// #1101 (ADR-0033): the access-mode chip must track backend truth across
-// machines. The yaah-access-mode-changed event is window-local, so a save
-// from a paired LAN browser never reaches other clients' windows. The fix:
-// AccessModeSync also re-reads /api/config on visibility/focus changes and
-// on a 60s interval, so a phone-side mode change propagates to the desktop
-// chip instead of the chip lying while the tool gate already uses the new
-// mode. Run: npx vitest run src/accessModeSync.test.tsx
+// #1101 review round 2 (CodeRabbit, thread on backend/main.py): the 60 s
+// slow interval left the chip showing the OLD mode for up to a minute
+// while the tool gate already used the new one. The fix has two halves:
+//   - frontend: AccessModeSync re-reads /api/config every 2 s (the review's
+//     regression shape: a phone saves `full` while the desktop stays
+//     focused and idle), and the tape poll carries the shown mode as the
+//     backend's ack + applies a pendingMode from the response;
+//   - backend: the tool gate holds a mode change until every connected
+//     client's poll acked it (or the hold lapsed) - covered in
+//     backend/tests/test_issue_1101_mode_sync_gate.py.
+// Run: npx vitest run src/accessModeSync.test.tsx
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render } from '@testing-library/react'
 
@@ -60,6 +64,24 @@ describe('AccessModeSync cross-machine propagation (#1101)', () => {
       document.dispatchEvent(new Event('visibilitychange'))
     })
     expect(useAgent.getState().accessMode).toBe('plan')
+  })
+
+  it('a phone save while the desktop stays focused propagates within 2 s (round-2 regression)', async () => {
+    // The review's shape: the desktop never loses focus, no visibility
+    // event fires - only the interval can carry the change. Before round
+    // 2 the slowest path was 60 s; the fix re-reads every 2 s.
+    vi.useFakeTimers()
+    getConfig.mockResolvedValue(configWith('ask'))
+    render(<AccessModeSync />)
+    await act(async () => {})
+    expect(useAgent.getState().accessMode).toBe('ask')
+
+    // The paired phone saves `full` while this window stays focused.
+    getConfig.mockResolvedValue(configWith('full'))
+    await act(async () => {
+      vi.advanceTimersByTime(2_000)
+    })
+    expect(useAgent.getState().accessMode).toBe('full')
   })
 
   it('re-reads config on the slow interval (a background window with no focus events)', async () => {

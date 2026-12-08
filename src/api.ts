@@ -981,10 +981,21 @@ export interface AgentTapeEvent {
 }
 
 /** Poll the in-backend event buffer of the agent run in this conversation:
- * pass back `offset` from the previous call to get only new events. */
-export const getAgentTape = (conversationId: number, after: number) =>
-  api<{ running: boolean; offset: number; events: AgentTapeEvent[] }>(
-    `/api/agents/tape?conversation_id=${conversationId}&after=${after}`,
+ * pass back `offset` from the previous call to get only new events.
+ *
+ * #1101 round 2: `shownMode` is the access mode THIS client's indicator
+ * currently shows. While the backend holds a pending mode change (a save
+ * from another client), the tool gate waits until every connected client
+ * has polled with the new mode - this poll is that acknowledgment. The
+ * response's `pendingMode` names the in-flight change when one exists. */
+export const getAgentTape = (
+  conversationId: number,
+  after: number,
+  shownMode?: 'ask' | 'plan' | 'full',
+) =>
+  api<{ running: boolean; offset: number; events: AgentTapeEvent[]; pendingMode?: 'ask' | 'plan' | 'full' }>(
+    `/api/agents/tape?conversation_id=${conversationId}&after=${after}` +
+      (shownMode ? `&access_mode=${shownMode}` : ''),
   )
 
 export const addAgent = (body: AgentBody) =>

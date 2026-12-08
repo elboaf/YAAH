@@ -182,11 +182,19 @@ export function AccessModeSync() {
     window.addEventListener('yaah-access-mode-changed', onChange)
     document.addEventListener('visibilitychange', apply)
     window.addEventListener('focus', apply)
+    // #1101 round 2: while ANY chat is open its tape poll (500 ms) carries
+    // this client's shown mode and picks up `pendingMode`; that is the
+    // fast path. The 2 s re-read below is the path for a desktop with no
+    // chat open - the review's regression shape: a phone saves `full`
+    // while the desktop stays focused and idle. The 60 s interval remains
+    // as the last-resort backstop.
+    const fast = window.setInterval(apply, 2_000)
     const poll = window.setInterval(apply, 60_000)
     return () => {
       window.removeEventListener('yaah-access-mode-changed', onChange)
       document.removeEventListener('visibilitychange', apply)
       window.removeEventListener('focus', apply)
+      window.clearInterval(fast)
       window.clearInterval(poll)
     }
   }, [])

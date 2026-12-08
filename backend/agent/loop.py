@@ -1720,6 +1720,10 @@ async def _exit_plan(
     answer = fut.result()
     if answer == "approve":
         save_config({"access_mode": "full"})
+        # #1101 round 2: the same pending-change hold as a settings save -
+        # the approving client mirrors 'full' locally, other clients learn
+        # through the sync poll and ack it.
+        note_access_mode_change("full")
         return {"decision": "approved", "note": "plan approved; plan mode is OFF — execute the plan now"}
     # Free text = a change request; stay in plan mode and let the model revise.
     return {"decision": "revised", "feedback": answer}
@@ -1770,6 +1774,14 @@ async def run_gate(
     """
     risk = tool_risk(name)
     if mode is None:
+        mode = current_access_mode()
+    # #1101 round 2: a mode changed from another client (a paired phone)
+    # must not take effect before every connected client's indicator
+    # shows it - hold the gate until the clients' fast poll acked, or the
+    # hold lapsed (a dead client cannot wedge the loop forever). Only a
+    # REAL hold re-reads: the caller-passed mode is otherwise
+    # authoritative (the main loop reads once per call).
+    if await _hold_for_mode_change(mode):
         mode = current_access_mode()
     if risk == "read" or mode == "full":
         return None
@@ -1887,7 +1899,11 @@ _in_flight_tools: dict[int, list[dict]] = {}
 
 
 def _track_tool_start(conversation_id: int, call: dict) -> None:
-    _in_flight_tools.setdefault(conversation_id, []).append(call)
+    # conv_id rides every entry: the pending-access-mode gate (#1101
+    # round 2) discovers connected clients from the live registry.
+    _in_flight_tools.setdefault(conversation_id, []).append(
+        {**call, "conv_id": conversation_id}
+    )
 
 
 def _track_tool_end(conversation_id: int, call_id: str) -> None:
@@ -1964,6 +1980,109 @@ async def _persist_interruption(conversation_id: int, leftovers: list[dict]) -> 
 
 def _ndjson(event: dict) -> str:
     return json.dumps(event) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Pending access-mode changes (#1101 review round 2)
+#
+# The gate re-reads config at EVERY tool call, so a mode saved from another
+# client (a paired phone) takes effect on the next call of a running turn -
+# while every client's indicator can still show the old mode. The indicator
+# is the user's only visible record of what will run without asking, so a
+# mode change may NOT take effect before every connected client has been
+# told. The save publishes the change here; the loop holds each gated call
+# until every connected client acknowledged it (or the hold lapsed); the
+# frontend's fast poll carries the acknowledgment.
+# ---------------------------------------------------------------------------
+
+_ACCESS_MODE_CHANGE_TIMEOUT = 5.0
+_pending_mode_changes: dict[int, dict] = {}
+
+
+def note_access_mode_change(mode: str) -> None:
+    """PUT /api/config recorded a new access mode: open a pending-change
+    record every connected client must acknowledge before the gate applies
+    it. One pending change at a time - a newer save supersedes an unacked
+    older one (the clients will ack the newest value)."""
+    _pending_mode_changes.clear()
+    _pending_mode_changes[0] = {"mode": mode, "acks": set()}
+
+
+def _pending_acked(rec: dict) -> bool:
+    """True when every CONNECTED client acknowledged the pending change.
+
+    Clients are discovered from the live in-flight tool registry: a client
+    streaming a turn is a connected client (its chat polls the tape at
+    500 ms and carries its ack there). A client that never polls
+    contributes no entry and cannot wedge the wait; an empty registry (no
+    interactive stream anywhere) is vacuously acked - nothing is watching.
+    """
+    live: set[int] = set()
+    for calls in _in_flight_tools.values():
+        for c in calls:
+            cid = c.get("conv_id")
+            if cid:
+                live.add(cid)
+    acks = rec["acks"]
+    # Empty registry = no connected client = vacuously acked: a scheduled
+    # or headless run must never wedge on a phone-side save.
+    return live <= acks
+
+
+def _gate_mode_wait(mode: str) -> float:
+    """Seconds this gate must hold before enforcing `mode` under a pending
+    access-mode change. 0.0 when there is no pending change, when `mode`
+    IS the pending value (the saving client's own indicator already shows
+    it), or when every connected client has acknowledged."""
+    rec = _pending_mode_changes.get(0)
+    if rec is None or mode == rec["mode"]:
+        return 0.0
+    if _pending_acked(rec):
+        _pending_mode_changes.pop(0, None)
+        return 0.0
+    return _ACCESS_MODE_CHANGE_TIMEOUT
+
+
+async def _hold_for_mode_change(mode: str) -> bool:
+    """Hold a gated call while a mode change from another client is still
+    unacknowledged. Polls in short steps so the hold releases the moment
+    the last client acks (the clients' tape poll runs at 500 ms); the
+    bounded timeout is the dead-client backstop, never the normal path.
+    Returns True when a hold actually happened - the caller must re-read
+    the mode then; False means the caller-passed mode stands."""
+    rec = _pending_mode_changes.get(0)
+    if rec is None or mode == rec["mode"]:
+        return False
+    if _pending_acked(rec):
+        _pending_mode_changes.pop(0, None)
+        return False
+    deadline = time.monotonic() + _ACCESS_MODE_CHANGE_TIMEOUT
+    while True:
+        rec = _pending_mode_changes.get(0)
+        if rec is None or mode == rec["mode"]:
+            return True
+        if _pending_acked(rec):
+            _pending_mode_changes.pop(0, None)
+            return True
+        if time.monotonic() >= deadline:
+            return True
+        await asyncio.sleep(0.05)
+
+
+def ack_access_mode(conversation_id: int, mode: str) -> bool:
+    """One client reports the access mode its indicator shows. True = the
+    pending record is now settled (and cleared). A poll whose mode does not
+    match the pending value does not ack (a client still showing the old
+    mode keeps the gate waiting); a poll after the record lapsed is a
+    no-op."""
+    rec = _pending_mode_changes.get(0)
+    if rec is None or mode != rec["mode"]:
+        return False
+    rec["acks"].add(conversation_id)
+    if _pending_acked(rec):
+        _pending_mode_changes.pop(0, None)
+        return True
+    return False
 
 
 async def _execute_with_progress(
@@ -4071,6 +4190,15 @@ async def _run_agent_claimed(
                         # sandbox-only skips gated tools entirely (below).
                         if policy == "autonomous":
                             mode = "full"
+                        # #1101 round 2: hold a mode change from another
+                        # client until every connected client's indicator
+                        # shows it (or the hold lapsed). The hold precedes
+                        # the approval_request event, so the streamed
+                        # request and the enforced mode agree with what
+                        # every client was shown. run_gate re-checks with
+                        # the mode passed in, so the hold is not doubled.
+                        if await _hold_for_mode_change(mode):
+                            mode = current_access_mode()
                         if tool_risk(name) == "read" or mode == "full":
                             box: dict = {}
                             async for pev in _execute_with_progress(
