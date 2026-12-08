@@ -427,7 +427,10 @@ async def remote_auth_guard(request, call_next):
             len(parts) == 2                                    # POST /api/agents
             or (len(parts) == 3 and parts[2] != "run")        # PATCH/DELETE /api/agents/{id}
             or parts[2:3] == ["retry"]                         # PUT /api/agents/retry
-            or (len(parts) >= 3 and parts[2] == "instructions")
+            # CodeRabbit review round: the agent id is parts[2], so the
+            # instruction routes (/api/agents/{id}/instructions[/{iid}])
+            # match on parts[3] - the old parts[2] test missed all three.
+            or (len(parts) >= 4 and parts[3] == "instructions")
         )
     ):
         return JSONResponse(

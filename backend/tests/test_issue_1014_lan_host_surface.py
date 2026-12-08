@@ -196,6 +196,31 @@ async def test_paired_browser_refused_on_agent_admin_writes(_clean):
     assert retry.json()["detail"]["code"] == "lan_agents_desktop_only"
 
 
+@pytest.mark.asyncio
+async def test_paired_browser_refused_on_instruction_writes(_clean):
+    """Standing-instruction writes are desktop-only (ADR-0032).
+
+    CodeRabbit review round: the agent id occupies parts[2], so these
+    routes must match on parts[3] - the original guard tested the wrong
+    segment and let POST/PATCH/DELETE reach the route handlers.
+    """
+    async with _phone_client() as c:
+        token = (await c.post("/api/lan/pair",
+                              json={"passphrase": PASSPHRASE, "name": "phone"})
+                 ).json()["token"]
+        headers = {lan_host.TOKEN_HEADER: token}
+        post = await c.post("/api/agents/no-such-agent/instructions",
+                            json={"content": "x"}, headers=headers)
+        patch = await c.patch("/api/agents/no-such-agent/instructions/1",
+                              json={"content": "x"}, headers=headers)
+        delete = await c.delete("/api/agents/no-such-agent/instructions/1",
+                                headers=headers)
+    # 409 = the guard caught it; the old bug answered 404 from the handler.
+    for res in (post, patch, delete):
+        assert res.status_code == 409, res.text
+        assert res.json()["detail"]["code"] == "lan_agents_desktop_only"
+
+
 async def test_paired_browser_agent_reads_and_run_still_pass(_clean):
     """Control: reads and "Run now" stay open on the LAN listener."""
     token = await _pair("phone")
