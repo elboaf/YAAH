@@ -124,8 +124,20 @@ async def _rule_llamacpp_props(api_base: str, model: str, api_key: str) -> Verdi
     Ollama (and other servers) answer /props at the root with a 200 and a
     dict that has no `modalities` key - and if a foreign server squats the
     port, its dict can carry `modalities.vision: False` and mint a
-    definitive False for the wrong provider. Require an identity field
-    (model_alias / role) alongside modalities before deciding.
+    definitive False for the wrong provider. Require a CONFIRMED llama.cpp
+    identity field (`role` or `default_generation_settings`; a bare
+    model_alias deliberately does NOT count) alongside modalities before
+    deciding.
+
+    #1080: a False verdict is not trusted on an OLLAMA-HINTED base. The
+    identity gate cannot tell a stray llama.cpp squatter from a real
+    llama.cpp provider by /props alone, and a squatter's dict carries
+    default_generation_settings - so on a base that looks like Ollama
+    (:11434 / "ollama"), where the /api/show rule already ran first and
+    abstained, a props-False is treated as NON-authoritative (None). A
+    stray llama.cpp then cannot mint the definitive False the #1045 gate
+    was built to prevent; a real llama.cpp on such a base keeps its True
+    verdict and its argv-based False path.
     """
     root = api_base.rstrip("/")
     for suffix in ("/v1", ""):
@@ -150,6 +162,13 @@ async def _rule_llamacpp_props(api_base: str, model: str, api_key: str) -> Verdi
     if v is True:
         return True
     if v is False:
+        # #1080: on an Ollama-hinted base, do not mint a definitive
+        # False from props - a stray llama.cpp squatting the Ollama port
+        # carries the same identity fields and is indistinguishable by
+        # /props alone. Abstain instead (None); the turn's reactive
+        # rejection path stays the backstop.
+        if ":11434" in api_base or "ollama" in api_base.lower():
+            return None
         return False
     return None
 
@@ -244,12 +263,49 @@ async def _rule_openrouter_catalog(api_base: str, model: str, api_key: str) -> V
     return None
 
 
+def _has_explicit_non_default_port(base_l: str) -> bool:
+    """#1080: an explicit (non-implicit) port in an http(s) URL, on a
+    host that is not 'localhost'/'local' - the Ollama-hint fallback for
+    non-default ports. Bare hosts (no ':') and the loopback defaults
+    carry no explicit port signal."""
+    try:
+        parts = base_l.split("://", 1)
+        if len(parts) != 2:
+            return False
+        hostport = parts[1].split("/", 1)[0]
+    except Exception:  # noqa: BLE001
+        return False
+    if ":" not in hostport:
+        return False
+    host = hostport.rsplit(":", 1)[0]
+    return host not in ("localhost", "local")
+
+
+_OLLAMA_SHOW_PORTS = (":11434", ":5000")
+
+
 async def _rule_ollama_show(api_base: str, model: str, api_key: str) -> Verdict:
     """Ollama: POST /api/show -> capabilities list containing 'vision'.
     Needs the native (non-/v1) root, so only tried when the base hints at
     Ollama - an OpenAI-compatible /v1 base would just 404 anyway, but the
-    hint keeps the noise down."""
-    if ":11434" not in api_base and "ollama" not in api_base.lower():
+    hint keeps the noise down.
+
+    #1080: the Ollama hint widened beyond ":11434" - Ollama at a
+    non-default port (e.g. http://myserver:5555/v1, or the llama.cpp
+    server's default :5000) never reached /api/show and degraded to
+    None. The gate now admits an explicit non-default port on a host
+    whose name does NOT say "localhost"/"local" (the owner's LAN boxes
+    are the realistic non-default Ollama hosts) plus the two known
+    default ports. A miss costs exactly one POST that 404s inside the
+    existing probe budget; the rule still answers None on anything that
+    is not Ollama's shape."""
+    base_l = api_base.lower()
+    hinted = ":11434" in base_l or "ollama" in base_l
+    if not hinted and any(p in base_l for p in _OLLAMA_SHOW_PORTS):
+        hinted = True
+    if not hinted and _has_explicit_non_default_port(base_l):
+        hinted = True
+    if not hinted:
         return None
     root = api_base.rstrip("/")
     for suffix in ("/v1", ""):
@@ -271,11 +327,12 @@ async def _rule_ollama_show(api_base: str, model: str, api_key: str) -> Verdict:
 
 
 _RULES: list[Callable[[str, str, str], object]] = [
-    # #1045: the Ollama rule FIRST - it is the only rule that can answer on
-    # an Ollama-shaped base (:11434 / "ollama"), and it is self-gated (any
-    # other base returns None instantly, no request). Running it last made
-    # two doomed rules (foreign /props, doubled-path /models) burn the
-    # 0.3s turn-seam budget before the answerable rule ran.
+    # #1045: the Ollama rule FIRST - it is the rule that can answer on
+    # an Ollama-shaped base (:11434 / "ollama" / explicit non-default
+    # port, #1080), and it is self-gated (any other base returns None
+    # instantly, no request). Running it last made two doomed rules
+    # (foreign /props, doubled-path /models) burn the 0.3s turn-seam
+    # budget before the answerable rule ran.
     _rule_ollama_show,
     _rule_llamacpp_props,
     _rule_llamacpp_models_args,
