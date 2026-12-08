@@ -5,8 +5,12 @@
 **YAAH** = **Y**et **A**nother **A**gent **H**arness.
 
 YAAH is a desktop AI coding agent: a model with real tools on your machine —
-shell, files, git, search — and every tool call shown transparently. See
-`PRODUCT.md` for the product framing.
+shell, files, git, search — and every tool call shown transparently.
+
+This project started as something personal: my way to learn how modern AI
+coding agents actually work, by building one. It was bootstrapped in
+[ZCode](https://zcode.z.ai) — Z.ai's agent harness — and borrows several of
+its design choices. See `PRODUCT.md` for the product framing.
 
 ## Download
 
@@ -20,9 +24,26 @@ Any YAAH instance can act as a **host**: it advertises itself on the LAN
 (mDNS) and executes workspace tools (shell, files, git) for a **client** —
 another YAAH desktop app. Conversations, provider keys and the agent loop
 always stay on the client; the host is a stateless executor. Enable it under
-Settings → hosting: set a passphrase (required — a host without one refuses
-all remote exec), then connect from another machine via the host switcher or
-a direct `IP:8765` entry.
+Settings → System → Remote hosting: set a passphrase (required — a host
+without one refuses all remote exec). Other devices on the network then
+appear next to the chatbox automatically; connect one with its passphrase,
+or add it directly by `IP:8765`.
+
+## LAN browser client
+
+The desktop app can also serve a **thin client to any browser on the LAN** —
+no install, no app to sideload. Enable it under Settings → Connections → LAN
+thin client: pick a port (default 8766), optionally set a dedicated pairing
+passphrase (the Connect passphrase is the fallback), and open the shown URL
+on the device. Pairing exchanges the passphrase for a per-device token;
+devices appear under the card and can be revoked. The paired browser is a
+**control surface**: it chats and changes its own display/model defaults, but
+never runs tools or touches administration settings. The LAN link is not
+encrypted — pair only on a trusted network.
+
+Note the two hosts: Remote hosting (port 8765) runs tools for another YAAH
+desktop; the LAN browser client (port 8766) is a remote control served by
+this desktop. Both are described in ADR-0028.
 
 ## Headless server (`yaah-server-setup`)
 
