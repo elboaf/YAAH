@@ -186,8 +186,10 @@ def stable_core(system_prompt: str) -> str:
     # separator whose tail begins with any marker.
     pos = system_prompt.find(sep)
     while pos != -1:
-        tail = system_prompt[pos + len(sep):]
-        if any(tail.startswith(mk) for mk in markers):
+        # startswith(tuple, offset) checks the marker prefixes in place -
+        # slicing the tail here would copy the remaining prompt per
+        # separator (quadratic on separator-heavy prompts, CodeRabbit #1050).
+        if system_prompt.startswith(markers, pos + len(sep)):
             return system_prompt[:pos]
         pos = system_prompt.find(sep, pos + 1)
     return system_prompt
