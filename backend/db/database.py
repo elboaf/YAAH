@@ -137,6 +137,11 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_conversation
     ON messages(conversation_id, id);
 
+-- #1106: per-workspace conversation counts in list_workspaces become an
+-- index lookup instead of a full scan of conversations per workspace.
+CREATE INDEX IF NOT EXISTS idx_conversations_workspace
+    ON conversations(workspace);
+
 -- FTS5 conversation search index (issue #673): trigram tokenization for
 -- substring/typo-tolerant ranked search. Sync triggers keep it in sync
 -- with the messages table at write time; the boot backfill (in get_db)
@@ -1102,10 +1107,23 @@ async def create_conversation(
         return cur.lastrowid
 
 
+# #1106: the sidebar list reads only these columns. The wide, rarely-read
+# columns (frozen_system_prompt, compaction_summary, persisted_skill_tail,
+# system_prompt_override, ...) are deliberately NOT in this projection:
+# SELECT * made every sidebar refresh read ~26 MiB of frozen prompt text.
+# If a consumer ever needs a wide column, give it a separate single-row
+# read (get_conversation) - do not widen this list again.
+_CONVERSATION_LIST_COLUMNS = (
+    "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
+    " subagent_model, session_goal, session_todos"
+)
+
+
 async def list_conversations():
     async with open_db() as db:
         cur = await db.execute(
-            "SELECT * FROM conversations ORDER BY updated_at DESC"
+            f"SELECT {_CONVERSATION_LIST_COLUMNS}"
+            " FROM conversations ORDER BY updated_at DESC"
         )
         rows = [dict(r) for r in await cur.fetchall()]
         return rows
