@@ -164,10 +164,15 @@ def stable_core(system_prompt: str) -> str:
     on the stable core only; volatile-tail drift is absorbed by the
     server's prefix matcher (it re-prefills only past the changed block).
 
-    Cut at the EARLIEST marker: the appends are ordered (notes -> memory
-    -> policy), so the first hit is the shortest stable prefix. Unknown
-    volatile blocks are not detected - a marker-free prompt is core-exact
-    and degrades to today's behavior, never to a wrong restore.
+    Issue #975: the cut anchors on the FIRST ``\\n\\n---\\n\\n`` separator
+    that is followed by a volatile marker - the start of the volatile
+    REGION, and the cut EXCLUDES the separator (it is the first byte of
+    the volatile region, not stable-core content). The old earliest-marker
+    cut flipped the identity whenever the earliest marker was absent (no
+    AGENTS.md -> no ``# Project notes (`` marker): the first memory save
+    moved the cut point and re-minted the BASE, orphaning the old bin and
+    the conversation's own conv checkpoint. A marker-free prompt is
+    core-exact passthrough.
     """
     markers = (
         "# Project notes (",
@@ -175,9 +180,19 @@ def stable_core(system_prompt: str) -> str:
         "# Access mode: PLAN",
         "# Scheduled agent: sandbox-only policy",
     )
-    cuts = [system_prompt.find(m) for m in markers]
-    hits = [c for c in cuts if c > 0]
-    return system_prompt[: min(hits)] if hits else system_prompt
+    sep = "\n\n---\n\n"
+    # The appends are ordered (notes -> memory -> policy), but the anchor
+    # must not depend on WHICH marker is present: scan for the first
+    # separator whose tail begins with any marker.
+    pos = system_prompt.find(sep)
+    while pos != -1:
+        # startswith(tuple, offset) checks the marker prefixes in place -
+        # slicing the tail here would copy the remaining prompt per
+        # separator (quadratic on separator-heavy prompts, CodeRabbit #1050).
+        if system_prompt.startswith(markers, pos + len(sep)):
+            return system_prompt[:pos]
+        pos = system_prompt.find(sep, pos + 1)
+    return system_prompt
 
 
 def base_bin_name(
