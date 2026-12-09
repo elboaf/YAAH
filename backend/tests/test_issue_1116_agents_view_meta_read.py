@@ -44,19 +44,21 @@ async def test_api_agents_reads_meta_projection_not_wide_read(monkeypatch):
     import backend.db.database as db_mod
 
     wide_calls = []
+    saved_row = db_mod._get_conversation_row
 
-    async def _spy_wide(conversation_id):
+    async def _spy_row(conversation_id):
         wide_calls.append(conversation_id)
-        return await db_mod.__wrapped_get_conversation(conversation_id)
+        return await saved_row(conversation_id)
 
     # _agent_view imports get_conversation_meta into backend.main at
-    # module scope; the wide read it must NOT use is the db module's
-    # get_conversation. Spy on it: any wide read during the poll lands
-    # in wide_calls.
-    import backend.db.database as _db_for_spy  # same module
-    saved = _db_for_spy.get_conversation
-    _spy_wide.__wrapped_get_conversation = saved
-    monkeypatch.setattr(_db_for_spy, "get_conversation", _spy_wide)
+    # module scope; the wide read it must NOT use goes through
+    # _get_conversation_row (get_conversation looks that name up in the
+    # database module at call time). Spy on the row reader, NOT on
+    # get_conversation: a caller may hold a module-scope binding to
+    # get_conversation from before the patch, and the row spy records a
+    # wide read through either path. get_conversation_meta never calls
+    # _get_conversation_row, so the narrow read stays allowed.
+    monkeypatch.setattr(db_mod, "_get_conversation_row", _spy_row)
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
