@@ -17,9 +17,11 @@ bridge tests patch ``_fire_wake``), except the busy-queue and gone-target
 tests which let the real ``_deliver`` run against stubbed modules.
 """
 import asyncio
+import builtins
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -661,9 +663,10 @@ async def test_wake_fired_turn_does_not_stamp(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_deliver_reruns_queued_autosend_items(monkeypatch):
-    """A queued_autosend hand-off from the notification turn is
-    re-queued, not dropped: the user's message queued during the final
-    model call survives with text, images, attachments and skills
+    """A queued_autosend hand-off from the notification turn is DELIVERED
+    as a follow-up turn, not parked in the queue: the user's message
+    queued during the final model call runs without an unrelated turn
+    starting, with text, images, attachments and skills preserved
     (review #1112)."""
     import json as _json
 
@@ -675,17 +678,19 @@ async def test_deliver_reruns_queued_autosend_items(monkeypatch):
         '{"type": "queued_autosend", "items": ' + _json.dumps(items) + '}',
     ]
 
-    async def _fake_run_agent(*a, **k):
-        for line in events:
-            yield line
+    fired: list = []
+    running = {'busy': False}
 
-    requeued: list = []
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append({'cid': cid, 'text': text, 'kw': k})
+        if len(fired) == 1:
+            # The notification turn: hand the queued item back.
+            for line in events:
+                yield line
+
     monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
-    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
-    monkeypatch.setattr(
-        loop_mod, 'enqueue_message',
-        lambda cid, text, **kw: requeued.append((cid, text, kw)),
-    )
+    monkeypatch.setattr(loop_mod, 'agent_is_running',
+                        lambda cid: running['busy'])
 
     async def _fake_get_conversation(cid):
         return {'workspace': ''}
@@ -702,15 +707,196 @@ async def test_deliver_reruns_queued_autosend_items(monkeypatch):
     outcome = await detached._deliver(7, 'notification text', None)
 
     assert outcome == 'started'
-    # Let the held _drain task finish.
-    await asyncio.gather(*list(detached._run_tasks))
-    assert requeued, 'the queued_autosend items were not re-queued'
-    cid, text, kw = requeued[0]
-    assert cid == 7
-    assert text == 'queued mid-turn'
-    assert kw.get('images') == ['a.png']
-    assert kw.get('attachments') == [{'name': 'f.txt'}]
-    assert kw.get('skills') == ['/x']
+    # Let the notification turn AND its follow-up task finish.
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks))
+
+    # Two turns fired: the notification, then the hand-off -- the queued
+    # item was DELIVERED, not left waiting for an unrelated turn.
+    assert len(fired) == 2
+    follow = fired[1]
+    assert follow['cid'] == 7
+    assert follow['text'] == 'queued mid-turn'
+    assert follow['kw'].get('image_paths') == ['a.png']
+    assert follow['kw'].get('attachments') == [{'name': 'f.txt'}]
+    assert follow['kw'].get('skill_names') == ['/x']
+
+
+@pytest.mark.asyncio
+async def test_autosend_handoff_fires_even_when_queue_would_wait(monkeypatch):
+    """Regression for the round-2 finding: a re-queue alone parks the
+    items until an UNRELATED turn happens to drain them (and loses them
+    on a backend restart). The follow-up turn must fire on its own
+    (review #1112)."""
+    import json as _json
+
+    from backend.agent import loop as loop_mod
+
+    items = [{'id': 1, 'text': 'queued mid-turn'}]
+    events = [
+        '{"type": "queued_autosend", "items": ' + _json.dumps(items) + '}',
+    ]
+
+    fired: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        if len(fired) == 1:
+            for line in events:
+                yield line
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: pytest.fail(
+                            'items parked in the queue instead of fired'))
+
+    async def _fake_get_conversation(cid):
+        return {'workspace': ''}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, 'get_conversation', _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, '_resolve_turn_scope', lambda conv: ('', None, ''),
+    )
+
+    await detached._deliver(7, 'notification text', None)
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks))
+
+    assert fired == ['notification text', 'queued mid-turn']
+
+
+# ------------------------------------------- review round 2 (#1112)
+
+def test_log_tail_keeps_a_long_final_line(tmp_path):
+    """A log whose last line is longer than the whole read window still
+    reports its END: the old seek-and-discard-first-line dropped the
+    entire tail and notified an empty log (review #1112)."""
+    path = tmp_path / "longline.log"
+    with open(path, "w") as fh:
+        fh.write("first-line" + chr(10))
+        fh.write("y" * (detached._TAIL_READ_BYTES + 4096) + chr(10))
+
+    tail = detached._log_tail_sync(str(path), 3)
+
+    assert tail, 'the long final line was discarded: empty tail'
+    assert tail.endswith("y" * 100)
+    assert len(tail) <= detached._TAIL_TEXT_CAP + 4
+    assert set(tail) <= {"y", ".", chr(10)}  # the tail's own bytes only
+
+
+def test_log_tail_read_is_fixed_size_on_a_growing_log(tmp_path):
+    """The tail reads exactly _TAIL_READ_BYTES from the end: a log that
+    grows while the read runs cannot push the read past the bound
+    (review #1112). Observed through the real reader: the read is one
+    fixed-size os.read call from a position computed once."""
+    path = tmp_path / "growing.log"
+    with open(path, "wb") as fh:
+        fh.write(b"x" * (detached._TAIL_READ_BYTES + 1024))
+
+    sizes: list = []
+
+    class _Handle:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self._fh.close()
+
+        def seek(self, *a):
+            return self._fh.seek(*a)
+
+        def read(self, n=-1):
+            sizes.append(n)
+            return self._fh.read(n)
+
+    import builtins
+
+    real_open = builtins.open
+
+    def _spy_open(p, mode="r", *a, **k):
+        fh = real_open(p, mode, *a, **k)
+        return _Handle(fh) if mode == "rb" else fh
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(builtins, "open", _spy_open)
+    try:
+        tail = detached._log_tail_sync(str(path), 3)
+    finally:
+        mp.undo()
+
+    assert tail.endswith("x" * 10)
+    assert sizes == [detached._TAIL_READ_BYTES]
+
+
+@pytest.mark.asyncio
+async def test_sweep_retains_a_row_while_its_kill_is_in_flight(monkeypatch):
+    """A sweep must not drop a row stop_process is still killing: the
+    outcome (kill failed, process alive) has to find the row and restore
+    it -- a mid-kill prune loses the row AND its future notification
+    (review #1112)."""
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    detached.note_run_started(7)
+    entry = _spawn(4242, 7, gen=detached._generation_of(7))
+    # The stubbed _alive reports synthetic pids dead, which would make a
+    # failed kill's "still alive?" restore check untestable; this row is
+    # the process under test and reports alive.
+    monkeypatch.setattr(detached, "_alive", lambda pid: True)
+
+    started = threading.Event()
+    release = threading.Event()
+    real_kill = detached._kill_tree
+
+    def _slow_kill(pid, **kw):
+        started.set()
+        release.wait(timeout=5)
+        return False  # the kill fails; the process is still alive
+
+    detached._kill_tree = _slow_kill
+    stop_task = asyncio.create_task(detached.stop_process("", 4242))
+    try:
+        # Yield until the event loop hands the coroutine to the kill's
+        # worker thread (a bare Event.wait here blocks the only thread the
+        # task could run on -- it never starts).
+        while not started.is_set():
+            await asyncio.sleep(0.05)
+        # A full sweep (and a list prune) run while the kill is in flight:
+        # the row survives both.
+        await detached._sweep_once()
+        detached._prune_dead()
+        assert detached._recorded(4242) is entry
+        release.set()
+        result = await stop_task
+    finally:
+        detached._kill_tree = real_kill
+
+    assert result.get("stopped") is False
+    # The failed kill restored the row: unmarked, eligible to notify.
+    assert entry.get("stopped") is False
+    assert entry.get("stopping") is False
+
+
+@pytest.mark.asyncio
+async def test_pending_handler_honors_the_stopped_mark(monkeypatch, deliver_spy):
+    """A claimed (stopped) row that reached the pending list anyway is
+    dropped by the sweep, never delivered (review #1112)."""
+    entry = _spawn(4242, 7, gen=1)
+    entry["stopped"] = True
+    detached._pending.append(entry)
+
+    delivered = await detached._sweep_once()
+
+    assert delivered == []
+    assert deliver_spy == []
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='remote Windows schemas are Windows-only')

@@ -131,6 +131,92 @@ async def _notification_text(entry: dict) -> str:
     return "\n".join(lines)
 
 
+async def _followup_turn(conversation_id: int, items: list[dict], *,
+                         workspace: str, model: str, effort,
+                         subagent_scope: str) -> None:
+    """Deliver the items a notification turn handed off (messages the user
+    queued during its final model call) as a follow-up turn, WITHOUT
+    waiting for an unrelated one (review #1112).
+
+    The items carry everything the queue item carried: text, images,
+    attachments and skills. A turn claimed by a user in the meantime
+    drains them through its own boundary path (re-queue); a failed fire
+    re-queues them so a later turn or retry can still reach the user.
+    Runs inside the notification's ``_drain`` task: the caller's stream
+    has already ended, so this turn starts after the claim was released."""
+    from backend.agent import loop as loop_mod
+
+    if not items:
+        return
+    # Claim race: the user (or another continuation) claimed the
+    # conversation in the gap. Queue the items -- the running turn's
+    # next boundary drains them through the normal path.
+    if loop_mod.agent_is_running(conversation_id):
+        for item in items:
+            loop_mod.enqueue_message(
+                conversation_id,
+                str(item.get("text") or ""),
+                skills=item.get("skills") or None,
+                images=item.get("images") or None,
+                attachments=item.get("attachments") or None,
+            )
+        return
+
+    text = "\n\n".join(str(item.get("text") or "") for item in items)
+    images: list = []
+    attachments: list[dict] = []
+    skills: list[str] = []
+    for item in items:
+        images.extend(item.get("images") or [])
+        attachments.extend(item.get("attachments") or [])
+        skills.extend(item.get("skills") or [])
+
+    async def _fire() -> None:
+        try:
+            async for line in loop_mod.run_agent(
+                conversation_id,
+                text,
+                workspace,
+                image_paths=images or None,
+                skill_names=skills or None,
+                attachments=attachments or None,
+                model_override=model,
+                effort_override=effort,
+                subagent_scope=subagent_scope,
+                # The user's own queued message, fired by the watcher:
+                # a continuation of the conversation's run family, not a
+                # superseding user run -- no generation stamp.
+                is_notification=True,
+            ):
+                if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                    # A turn claimed in the gap: the running turn's
+                    # boundary drains the queue. Re-queue and stop.
+                    for item in items:
+                        loop_mod.enqueue_message(
+                            conversation_id,
+                            str(item.get("text") or ""),
+                            skills=item.get("skills") or None,
+                            images=item.get("images") or None,
+                            attachments=item.get("attachments") or None,
+                        )
+                    return
+        except Exception:  # noqa: BLE001 - the hand-off must survive a failed fire
+            log.exception("detached hand-off follow-up turn on %s failed",
+                          conversation_id)
+            for item in items:
+                loop_mod.enqueue_message(
+                    conversation_id,
+                    str(item.get("text") or ""),
+                    skills=item.get("skills") or None,
+                    images=item.get("images") or None,
+                    attachments=item.get("attachments") or None,
+                )
+
+    task = asyncio.create_task(_fire())
+    _run_tasks.add(task)
+    task.add_done_callback(_run_tasks.discard)
+
+
 async def _deliver(conversation_id: int, text: str,
                    run_generation: int | None = None) -> str:
     """Deliver one notification into the owning conversation: queue when the
@@ -179,6 +265,7 @@ async def _deliver(conversation_id: int, text: str,
 
     async def _drain() -> None:
         try:
+            handoff: list[dict] = []
             async for line in loop_mod.run_agent(
                 conversation_id,
                 text,
@@ -206,25 +293,28 @@ async def _deliver(conversation_id: int, text: str,
                 # queued_autosend hand-off (review #1112): a message the
                 # user queued during this turn's final model call rides home
                 # as a hand-off event -- the queue was already drained, so
-                # ignoring the event would LOSE the message. Re-queue the
-                # items (text, images, attachments, skills preserved) right
-                # here, while this turn is still mid-teardown, so the next
-                # turn (user or watcher) drains them through the normal
-                # boundary path.
+                # ignoring the event would LOSE the message. The items are
+                # collected here and delivered as a follow-up turn once this
+                # run's stream has ended and its claim is released: a
+                # re-queue alone only waits for an unrelated turn and dies
+                # with the process, it never auto-sends.
                 if '"type": "queued_autosend"' in line or \
                         '"type":"queued_autosend"' in line:
                     try:
                         ev = json.loads(line)
                     except (json.JSONDecodeError, TypeError):
                         continue
-                    for item in ev.get("items") or []:
-                        loop_mod.enqueue_message(
-                            conversation_id,
-                            str(item.get("text") or ""),
-                            skills=item.get("skills") or None,
-                            images=item.get("images") or None,
-                            attachments=item.get("attachments") or None,
-                        )
+                    handoff.extend(ev.get("items") or [])
+            # The notification run's stream just ended: its claim is
+            # released (run_agent's finally). Hand the queued items over
+            # NOW -- before any newer run can claim the conversation and
+            # swallow them into its own queue.
+            if handoff:
+                await _followup_turn(
+                    conversation_id, handoff,
+                    workspace=conv.get("workspace") or "",
+                    model=model, effort=effort, subagent_scope=subagent_scope,
+                )
         except Exception:  # noqa: BLE001 - a failed fire must not kill the watcher
             log.exception("detached-process notification run on %s failed",
                           conversation_id)
@@ -291,13 +381,19 @@ async def _sweep_once() -> list[dict]:
                           "outcome": outcome})
 
     with _lock:
-        handoff = list(_pending)
+        # A claimed row that reached the pending list anyway (a race) is
+        # dropped, never delivered (review #1112).
+        handoff = [e for e in _pending if not e.get("stopped")]
         _pending.clear()
         stale: list[dict] = []
         for pid, entry in list(_REGISTRY.items()):
             if entry.get("stopped"):
-                # A caller-requested stop: claimed, never notified. Drop it.
-                _REGISTRY.pop(pid, None)
+                # A caller-requested stop: claimed, never notified. Drop it
+                # -- but only once any kill has finished: a row still being
+                # killed is retained so a failed kill can restore it
+                # (review #1112). stop_process pops it on the outcome.
+                if not entry.get("stopping"):
+                    _REGISTRY.pop(pid, None)
                 continue
             if not _still_ours(pid, entry.get("create_time")):
                 _REGISTRY.pop(pid, None)
@@ -613,7 +709,17 @@ def _prune_dead() -> None:
     if stale:
         with _lock:
             for pid, entry in stale:
+                # A row a stop_process is still killing is RETAINED until
+                # the kill outcome is known (review #1112): a prune that
+                # drops it mid-kill loses the row, and when the kill then
+                # fails the mark-clearing has nothing to restore -- the
+                # process runs on, unnotified forever. stop_process's own
+                # pop is the outcome handler.
+                if entry.get("stopping"):
+                    continue
                 _REGISTRY.pop(pid, None)
+                # The pending handler honors the mark (review #1112): a
+                # claimed row never hands its exit over for delivery.
                 if entry.get("stopped") or not entry.get("conversation_id"):
                     continue
                 # A reused-PID row (alive but no longer ours) is stale, not
@@ -658,34 +764,44 @@ _TAIL_READ_BYTES = 256 * 1024
 _TAIL_TEXT_CAP = 8192
 
 
-def _read_tail_lines(fh, lines: int) -> str:
-    """Read the last ``lines`` lines from an open, already-positioned file
-    object (the read ends at the current EOF). Synchronous on purpose: the
-    async callers wrap it in ``asyncio.to_thread`` so the file I/O never
-    runs on the event loop."""
-    buf = ""
-    for row in fh:
-        buf = row if len(buf) + len(row) >= 16384 else buf + row
-        buf = "".join(buf.splitlines(keepends=True)[-lines:])
-    return buf.rstrip("\r\n")
-
-
 def _log_tail_sync(path: str, lines: int = NOTIFY_TAIL_LINES) -> str:
-    """Byte-bounded tail of ``path``: seek to the last ``_TAIL_READ_BYTES``
-    and read forward from there, so a multi-gigabyte log costs one bounded
-    read, never a full-file read."""
+    """Byte-bounded tail of ``path``: exactly ``_TAIL_READ_BYTES`` from the
+    end of the file (one fixed-size read, so a log that grows mid-read
+    cannot push the read past the bound), never a full-file read.
+
+    A leading partial line is dropped only when it is really partial (the
+    window started before a line break); a file whose last line is longer
+    than the whole window keeps its end -- discarding a long final line
+    would report the log as empty (review #1112)."""
     try:
-        with open(path, "r", errors="replace") as fh:
+        # Binary read: the window is measured in bytes and decoded here, so
+        # a log without a trailing newline (or a single giant line) never
+        # trips a text-mode readline that swallows the whole tail.
+        with open(path, "rb") as fh:
             try:
                 size = fh.seek(0, os.SEEK_END)
-                if size > _TAIL_READ_BYTES:
-                    fh.seek(size - _TAIL_READ_BYTES)
-                    fh.readline()  # drop the partial first line
-                else:
-                    fh.seek(0)  # whole file fits: read it from the start
+                start = max(0, size - _TAIL_READ_BYTES)
+                fh.seek(start)
+                data = fh.read(_TAIL_READ_BYTES).decode("utf-8", "replace")
             except OSError:
-                fh.seek(0)
-            data = _read_tail_lines(fh, lines)
+                return ""
+        if start > 0:
+            if "\n" in data:
+                # The window began inside a line: drop that partial first
+                # line -- but only when a SECOND break proves a real line
+                # follows it. A window whose only break is at the very end
+                # is the tail of a single long final line (its own newline
+                # landed exactly on the boundary); dropping it would report
+                # the log as empty (review #1112).
+                head, sep, rest = data.partition("\n")
+                if rest and "\n" in rest:
+                    data = rest
+            # Trailing newline stripped on the text path before too, and
+            # the cap counts text, not the line break.
+            data = data.rstrip("\r\n")
+        # The last ``lines`` lines of the window (the notification's
+        # line-count bound, on top of the byte and text caps).
+        data = "".join(data.splitlines(keepends=True)[-lines:]).rstrip("\r\n")
     except OSError:
         return ""
     if len(data) > _TAIL_TEXT_CAP:
@@ -873,10 +989,13 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
         return {"stopped": False, "error": f"pid {pid} no longer belongs to the spawned process"}
 
     # #1105: a caller-requested stop is not a completion the conversation
-    # needs to hear about -- but the flag must be set BEFORE the kill is
+    # needs to hear about -- but the flags must be set BEFORE the kill is
     # awaited: the worker thread can kill the child while we await, and a
-    # watcher sweep in that window would otherwise claim and deliver the
-    # exit as a normal completion (review #1112).
+    # watcher sweep or list prune in that window would otherwise claim,
+    # deliver or drop the row while the outcome is unknown (review #1112).
+    # ``stopping`` retains the row (sweep, prune) until this coroutine sees
+    # the outcome; ``stopped`` suppresses the notification everywhere.
+    entry["stopping"] = True
     entry["stopped"] = True
 
     # _kill_tree runs taskkill (Windows) or killpg (POSIX) with a timeout, so
@@ -894,6 +1013,7 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
     # the conversation is still owed.
     if not killed and _alive(pid):
         entry["stopped"] = False
+        entry["stopping"] = False
         return {
             "stopped": False,
             "pid": int(pid),
