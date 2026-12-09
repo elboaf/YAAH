@@ -72,6 +72,27 @@ def _restore_global_config():
     cfgmod.CONFIG_PATH.write_text(snapshot, encoding="utf-8")
 
 
+# The #1101 access-mode hold keeps module-level state in backend.agent.loop
+# (_pending_mode_changes opened by a settings save or an exit_plan approval,
+# _in_flight_tools registered per tool call). A test that opens a pending
+# record and never settles it (no frontend polls in the suite) leaks it into
+# every later test in the same worker: a later gate reading a DIFFERENT mode
+# holds for the 5 s backstop and its 2 s approval budget expires - the
+# shard-1 red this fixture fixes (test_exit_plan_approval's approve path
+# opens a 'full' record; test_non_batch_calls_carry_duration_ms then reads
+# 'ask' and self-deadlocks). Reset both registries around EVERY test, the
+# same per-test isolation the config-restore fixture promises.
+@pytest.fixture(autouse=True)
+def _reset_access_mode_state():
+    from backend.agent import loop as _loop
+
+    _loop._pending_mode_changes.clear()
+    _loop._in_flight_tools.clear()
+    yield
+    _loop._pending_mode_changes.clear()
+    _loop._in_flight_tools.clear()
+
+
 @pytest.fixture(autouse=True)
 def _gc_after_test():
     yield
