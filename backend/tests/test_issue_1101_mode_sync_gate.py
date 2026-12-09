@@ -161,11 +161,15 @@ async def test_config_save_opens_the_record_and_tape_acks():
         snap = await c.get("/api/agents/tape",
                            params={"conversation_id": 7, "access_mode": "ask"})
         assert snap.json().get("pending_mode") == "full"
+        # Round 3: the frontend reads `pendingMode` - assert the key the
+        # tape actually ships, not just the documented spelling.
+        assert snap.json().get("pendingMode") == "full"
         assert loop._pending_mode_changes  # stale poll: still pending
 
         snap = await c.get("/api/agents/tape",
                            params={"conversation_id": 7, "access_mode": "full"})
         assert "pending_mode" not in snap.json()
+        assert "pendingMode" not in snap.json()
         assert loop._pending_mode_changes == {}
 
         # Reset for the next test.

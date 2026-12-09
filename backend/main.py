@@ -2038,7 +2038,12 @@ async def api_agents_tape(conversation_id: int, after: int = 0,
 
     rec = _pending_mode_changes.get(0)
     if rec is not None:
+        # Round 3 (CodeRabbit): the frontend reads `pendingMode` (the api()
+        # helper returns the parsed JSON verbatim - no key translation), so
+        # ship both spellings: the snake_case key stays the documented one,
+        # the camelCase key is what the tape poll's fast-apply reads.
         result["pending_mode"] = rec["mode"]
+        result["pendingMode"] = rec["mode"]
     return result
 
 
