@@ -2022,8 +2022,12 @@ def _pending_acked(rec: dict) -> bool:
     slot, so the phone can settle the record while the desktop's chip
     still shows the old mode. That corner is knowingly bounded, not
     closed: a per-client identity protocol would change the round-2
-    design and is out of this PR's scope. The bounded hold timeout is the
-    backstop for every un-acked corner. A client that never polls
+    design and is out of this PR's scope. The bounded hold timeout
+    bounds how long the gate WAITS for un-acked clients - it does NOT
+    bound how long an indicator can stay stale (in the shared-conversation
+    case one ack releases the gate immediately, stale chip and all; the
+    stale chip self-heals via the client's own 2 s config re-read).
+    A client that never polls
     contributes no entry and cannot wedge the wait; an empty registry (no
     interactive stream anywhere) is vacuously acked - nothing is watching.
     """
