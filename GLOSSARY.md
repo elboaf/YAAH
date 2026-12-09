@@ -275,3 +275,37 @@ _Avoid_: "adopted skills" (YAAH deliberately does not run `interceptor skills ad
 **Pinned installer manifest**:
 The committed `backend/agent/interceptor_manifest.json` recording the exact release asset URL + SHA-256 YAAH will download and silently run, plus the upstream version and the Elastic License 2.0 note. The only way what YAAH installs ever changes is a deliberate, reviewable one-line bump of this file — never a live refetch. Read fresh on every status call; a hash mismatch or 404 fails the install cleanly with no side effects.
 _Avoid_: "the pinned version" alone (the pin is URL + hash, not a version number); bumping the pin casually (it is the trust boundary — treat like a dependency-lock edit)
+
+### Slot cache
+
+**Persona**:
+One cache identity: a (router, model, system prompt, tools fingerprint) combination. Bins never cross personas — a bin banked under one persona is never restored by another.
+_Avoid_: "model" alone (the persona is wider than the model); prompt cache (unqualified)
+
+**Bin**:
+One saved copy of the model slot's state on the router's disk, named under its persona. Two kinds: BASE and conv.
+_Avoid_: checkpoint file (implies llama.cpp's own wording); cache file
+
+**BASE bin**:
+The persona's bare system-prompt state, banked at the first message that needs it. Every NEW conversation on the persona restores it at the gate instead of re-prefilling the system prompt.
+_Avoid_: base cache; system cache
+
+**Conv bin**:
+One conversation's own saved state (`conv-<id>.bin`), overwritten by the turn-end flush. A conversation that went cold restores its own last conv bin instead of re-prefilling its whole history from the BASE.
+_Avoid_: session bin; chat cache
+
+**Bank**:
+To save a bin to disk after the slot holds the state worth keeping. Banking happens at the gate (BASE) or at the flush (conv); a bank that never happened leaves the next turn to re-prefill.
+_Avoid_: persist (implies the database); write-back
+
+**Turn-start gate**:
+The check that runs BEFORE a turn's first model call — never mid-run — deciding what the slot must restore (the conversation's conv bin, or the persona's BASE) and warming the router child when needed.
+_Avoid_: pre-turn hook; slot warmup (the gate decides; warming is one outcome)
+
+**Turn-end flush**:
+The save that runs AFTER a turn's model activity is done — the point where the conversation's conv bin is (re)banked.
+_Avoid_: post-turn save (unqualified); commit
+
+**Tools fingerprint**:
+The hash of the tool schemas a call carries, folded into the BASE bin's identity. Chat templates render tools at the HEAD of the prompt, so a bin banked under a different tool set shares no usable prefix with the next turn — the fingerprint makes that bin's mismatch visible instead of silent.
+_Avoid_: tool hash (the fingerprint covers schemas, not names); toolset version
