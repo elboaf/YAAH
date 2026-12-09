@@ -65,8 +65,11 @@ NOTIFY_TAIL_LINES = 20
 # still owed to a live run.
 _convs: dict[int, int] = {}
 
-# (conversation_id, pid) pairs whose exit was already delivered or claimed.
-_notified: set[tuple[int, int]] = set()
+# (conversation_id, pid, spawn_id) triples whose exit was already delivered
+# or claimed. The per-spawn id makes the claim precise: repeated sweeps of
+# ONE spawn stay suppressed, while a later spawn the OS happened to give the
+# same pid is a different claim and notifies on its own.
+_notified: set[tuple[int, int, int]] = set()
 
 # Exits removed from the registry before the watcher could see them (the
 # list read prunes dead rows to keep the listing honest). Each entry waits
@@ -102,11 +105,11 @@ def _generation_of(conversation_id: int) -> int:
     return _convs.get(int(conversation_id), 0)
 
 
-def _notification_text(entry: dict) -> str:
+async def _notification_text(entry: dict) -> str:
     """The ``<task-notification>`` payload: task id, status, and the output
     path plus tail -- modeled on YCode's completion message, so the model
     knows exactly what finished and where its output lives."""
-    tail = _log_tail(str(entry.get("log_path") or ""), NOTIFY_TAIL_LINES)
+    tail = await _log_tail(str(entry.get("log_path") or ""), NOTIFY_TAIL_LINES)
     lines = [
         "<task-notification>",
         f"task_id: pid {entry.get('pid')}",
@@ -127,15 +130,28 @@ def _notification_text(entry: dict) -> str:
     return "\n".join(lines)
 
 
-async def _deliver(conversation_id: int, text: str) -> str:
+async def _deliver(conversation_id: int, text: str,
+                   run_generation: int | None = None) -> str:
     """Deliver one notification into the owning conversation: queue when the
     conversation is mid-turn (the queue drains at the next step boundary),
     otherwise start a turn. Mirrors the wake bridge's posture (#688): the
     per-conversation run lock stays the one guard; a notification never
-    fights it."""
+    fights it.
+
+    ``run_generation`` (the generation the SPAWN carried) is rechecked at
+    every point where the conversation's state may have moved under us --
+    the sweep checked it before calling, but each await below can race a
+    newer run starting (review #1112): a completion of a superseded run
+    must not queue into the new run or start a turn after it ended.
+    ``None`` keeps the check off (direct callers, tests)."""
     from backend.agent import loop as loop_mod
 
     if loop_mod.agent_is_running(conversation_id):
+        if run_generation is not None and \
+                _generation_of(conversation_id) != run_generation:
+            log.info("detached-process notification for %s dropped: its run "
+                     "was superseded before the busy queue", conversation_id)
+            return "superseded"
         loop_mod.enqueue_message(conversation_id, text)
         return "queued"
 
@@ -146,6 +162,13 @@ async def _deliver(conversation_id: int, text: str) -> str:
         log.info("detached-process notification target %s is gone; dropped",
                  conversation_id)
         return "gone"
+
+    # The DB read above could have raced a newer run: recheck before firing.
+    if run_generation is not None and \
+            _generation_of(conversation_id) != run_generation:
+        log.info("detached-process notification for %s dropped: its run "
+                 "was superseded during the delivery read", conversation_id)
+        return "superseded"
 
     # The target is a user chat: its pinned model/effort/sub-agent scope
     # lives on the conversation row. Same resolution the wake bridge uses.
@@ -188,7 +211,7 @@ def _claim_and_drop(pid: int, entry: dict) -> None:
     conv_id = entry.get("conversation_id")
     if conv_id:
         with _lock:
-            _notified.add((int(conv_id), int(pid)))
+            _notified.add((int(conv_id), int(pid), int(entry.get("spawn_id") or 0)))
 
 
 async def _sweep_once() -> list[dict]:
@@ -209,7 +232,10 @@ async def _sweep_once() -> list[dict]:
         conv_id = entry.get("conversation_id")
         if not conv_id:
             return  # spawn-less row (tests, direct _record): nothing to notify
-        key = (int(conv_id), pid)
+        # Per-spawn claim: the key names THIS spawn, not just the pid, so a
+        # later spawn the OS gave the same pid is claimed and notified on
+        # its own (review #1112: the old (conv, pid) key suppressed it).
+        key = (int(conv_id), pid, int(entry.get("spawn_id") or 0))
         with _lock:
             if key in _notified:
                 return  # already delivered or claimed: never notify twice
@@ -223,8 +249,11 @@ async def _sweep_once() -> list[dict]:
                 "(gen %s) was superseded", pid, entry.get("run_generation"),
             )
             return
-        text = _notification_text(entry)
-        outcome = await _deliver(int(conv_id), text)
+        text = await _notification_text(entry)
+        outcome = await _deliver(
+            int(conv_id), text,
+            int(entry.get("run_generation") or 0),
+        )
         log.info("detached-process exit pid=%s conv=%s delivered=%s",
                  pid, conv_id, outcome)
         delivered.append({"pid": pid, "conversation_id": int(conv_id),
@@ -264,8 +293,12 @@ async def _watch_loop() -> None:
         while True:
             await asyncio.sleep(WATCHER_TICK_SECONDS)
             with _lock:
-                has_rows = bool(_REGISTRY)
-            if not has_rows:
+                # Both surfaces gate a sweep: a list read can prune the LAST
+                # dead row into ``_pending``, leaving the registry empty with
+                # a completion waiting -- skipping on _REGISTRY alone would
+                # strand it until another process starts (review #1112).
+                has_work = bool(_REGISTRY) or bool(_pending)
+            if not has_work:
                 continue
             try:
                 await _sweep_once()
@@ -489,10 +522,16 @@ def _resolve_log_path(workspace: str, log_path: str | None) -> str:
     return p
 
 
+_spawn_seq = 0  # per-spawn identity for the watcher's claim key (below)
+
+
 def _record(pid, *, command, cwd, log_path, conversation_id,
             run_generation=None) -> dict:
+    global _spawn_seq
+    _spawn_seq += 1
     entry = {
         "pid": pid,
+        "spawn_id": _spawn_seq,
         "command": command,
         "cwd": cwd,
         "log_path": log_path,
@@ -580,13 +619,53 @@ async def _wait_for_port(port: int, timeout: float, proc=None) -> bool:
         await asyncio.sleep(_READINESS_POLL_INTERVAL)
 
 
-def _log_tail(path: str, lines: int = 20) -> str:
+# Notification-tail bounds: at most this many bytes are read from the end of
+# the log, and the text embedded in a notification is capped on top of the
+# line count -- a huge log, or one gigantic line, cannot bloat the watcher or
+# the transcript (review #1112).
+_TAIL_READ_BYTES = 256 * 1024
+_TAIL_TEXT_CAP = 8192
+
+
+def _read_tail_lines(fh, lines: int) -> str:
+    """Read the last ``lines`` lines from an open, already-positioned file
+    object (the read ends at the current EOF). Synchronous on purpose: the
+    async callers wrap it in ``asyncio.to_thread`` so the file I/O never
+    runs on the event loop."""
+    buf = ""
+    for row in fh:
+        buf = row if len(buf) + len(row) >= 16384 else buf + row
+        buf = "".join(buf.splitlines(keepends=True)[-lines:])
+    return buf.rstrip("\r\n")
+
+
+def _log_tail_sync(path: str, lines: int = NOTIFY_TAIL_LINES) -> str:
+    """Byte-bounded tail of ``path``: seek to the last ``_TAIL_READ_BYTES``
+    and read forward from there, so a multi-gigabyte log costs one bounded
+    read, never a full-file read."""
     try:
         with open(path, "r", errors="replace") as fh:
-            data = fh.read()
+            try:
+                size = fh.seek(0, os.SEEK_END)
+                if size > _TAIL_READ_BYTES:
+                    fh.seek(size - _TAIL_READ_BYTES)
+                    fh.readline()  # drop the partial first line
+                else:
+                    fh.seek(0)  # whole file fits: read it from the start
+            except OSError:
+                fh.seek(0)
+            data = _read_tail_lines(fh, lines)
     except OSError:
         return ""
-    return "\n".join(data.splitlines()[-lines:])
+    if len(data) > _TAIL_TEXT_CAP:
+        data = "...\n" + data[-_TAIL_TEXT_CAP:]
+    return data
+
+
+async def _log_tail(path: str, lines: int = NOTIFY_TAIL_LINES) -> str:
+    """The watcher-path tail: same bounded read as ``_log_tail_sync`` but
+    off the event loop (the notification text is built inside ``_sweep_once``)."""
+    return await asyncio.to_thread(_log_tail_sync, path, lines)
 
 
 async def spawn_detached(
@@ -689,7 +768,7 @@ async def spawn_detached(
                     f"port {int(ready_port)} did not accept a connection within "
                     f"{timeout:g}s; tail of {log_file}:"
                 ),
-                "log_tail": _log_tail(log_file),
+                "log_tail": _log_tail_sync(log_file),
             }
 
     return {
@@ -762,6 +841,13 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
             _REGISTRY.pop(pid, None)
         return {"stopped": False, "error": f"pid {pid} no longer belongs to the spawned process"}
 
+    # #1105: a caller-requested stop is not a completion the conversation
+    # needs to hear about -- but the flag must be set BEFORE the kill is
+    # awaited: the worker thread can kill the child while we await, and a
+    # watcher sweep in that window would otherwise claim and deliver the
+    # exit as a normal completion (review #1112).
+    entry["stopped"] = True
+
     # _kill_tree runs taskkill (Windows) or killpg (POSIX) with a timeout, so
     # it blocks. Run it in a worker thread; keep the registry lookup, the
     # process-identity check, and the failure handling in the coroutine. This
@@ -772,7 +858,11 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
     # Keep the row and refuse to report success when the kill failed and the
     # PID is still alive: the process keeps running, so the row must survive
     # (a retry can still stop it, and the duplicate check still sees it).
+    # The stop-in-progress mark comes off with it: the process is alive and
+    # the caller never got their stop, so a later real exit is a completion
+    # the conversation is still owed.
     if not killed and _alive(pid):
+        entry["stopped"] = False
         return {
             "stopped": False,
             "pid": int(pid),
@@ -781,11 +871,9 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
         }
 
     with _lock:
+        # Any path that still sees the row (a late prune, a racing sweep)
+        # drops it silently: the caller asked for the stop.
         _REGISTRY.pop(pid, None)
-        # #1105: a caller-requested stop is not a completion the conversation
-        # needs to hear about. Mark the row so any path that still sees it
-        # (a late prune) drops it silently.
-        entry["stopped"] = True
 
     return {
         "stopped": True,

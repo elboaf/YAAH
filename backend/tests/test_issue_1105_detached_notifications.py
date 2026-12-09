@@ -57,7 +57,8 @@ def deliver_spy(monkeypatch):
     """Capture every ``_deliver`` call instead of running a turn."""
     calls: list[tuple[int, str]] = []
 
-    async def _spy(conversation_id: int, text: str) -> str:
+    async def _spy(conversation_id: int, text: str,
+                   run_generation: int | None = None) -> str:
         calls.append((conversation_id, text))
         return "started"
 
@@ -131,7 +132,7 @@ async def test_superseded_run_drops_notification(deliver_spy):
     assert delivered == []
     assert deliver_spy == []
     # Claimed: even a generation rollback cannot resurrect it.
-    assert (7, 4244) in detached._notified
+    assert any(k[0] == 7 and k[1] == 4244 for k in detached._notified)
 
 
 @pytest.mark.asyncio
@@ -282,7 +283,7 @@ async def test_sweep_failure_is_contained(monkeypatch):
     failure is contained and the other rows still deliver."""
     calls: list[tuple[int, str]] = []
 
-    async def _spy(cid, text):
+    async def _spy(cid, text, run_generation=None):
         calls.append((cid, text))
         return "started"
 
@@ -399,7 +400,7 @@ async def test_run_agent_stamps_the_generation(monkeypatch):
 
     delivered_spy: list = []
 
-    async def _spy(cid, text):
+    async def _spy(cid, text, run_generation=None):
         delivered_spy.append((cid, text))
         return "started"
 
@@ -435,4 +436,119 @@ async def test_run_agent_stamps_the_generation(monkeypatch):
     delivered = await detached._sweep_once()
     assert delivered == []
     assert delivered_spy == []
-    assert (7, 4252) in detached._notified
+    assert any(k[0] == 7 and k[1] == 4252 for k in detached._notified)
+
+
+# ------------------------------------------------------------ review fixes
+
+@pytest.mark.asyncio
+async def test_reused_pid_notifies_for_the_new_spawn(deliver_spy):
+    """The claim key names the spawn, not just the pid: when the OS reuses
+    the pid of an exited spawn for a new one in the same conversation, the
+    new spawn's completion still notifies (review #1112: the old
+    (conv, pid) key suppressed it forever)."""
+    detached.note_run_started(7)
+    first = _spawn(4244, 7, gen=detached._generation_of(7))
+    detached._notified.add(
+        (7, 4244, int(first["spawn_id"]))
+    )  # the first spawn's exit was already claimed
+    _spawn(4244, 7, gen=detached._generation_of(7))  # pid reused by a new spawn
+
+    delivered = await detached._sweep_once()
+
+    assert [d["pid"] for d in delivered] == [4244]
+    assert len(deliver_spy) == 1
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_sweeps_pending_when_registry_empty(monkeypatch):
+    """A list read that prunes the LAST dead row into _pending must not
+    strand the completion: the watch loop sweeps on _pending alone
+    (review #1112: the registry-empty guard skipped every sweep)."""
+    sweeps = []
+
+    async def _fake_sweep():
+        sweeps.append(True)
+        return []
+
+    monkeypatch.setattr(detached, "_sweep_once", _fake_sweep)
+    monkeypatch.setattr(detached, "WATCHER_TICK_SECONDS", 0.01)
+    detached._pending.append({"pid": 4244, "conversation_id": 7})
+
+    task = asyncio.create_task(detached._watch_loop())
+    try:
+        deadline = time.monotonic() + 5
+        while not sweeps and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert sweeps, "watch loop never swept with only _pending rows"
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+def test_log_tail_is_byte_bounded(tmp_path):
+    """A log larger than the read bound still tails correctly, and a
+    notification-sized cap holds: only the last lines / last 8 KiB of text
+    come back (review #1112)."""
+    path = tmp_path / "big.log"
+    filler = "x" * 4096
+    with open(path, "w") as fh:
+        fh.write((filler + chr(10)) * 200)  # ~820 KB
+        fh.write("final-line" + chr(10))
+
+    tail = detached._log_tail_sync(str(path), 3)
+
+    assert tail.endswith("final-line")
+    assert len(tail) <= detached._TAIL_TEXT_CAP + 4  # cap + the ellipsis line
+    assert tail.count(chr(10)) < 50
+
+
+@pytest.mark.asyncio
+async def test_deliver_drops_when_generation_moves_during_the_read(monkeypatch):
+    """The generation is rechecked after the delivery read: a run that
+    starts while _deliver awaits the DB read supersedes the completion
+    (review #1112)."""
+    from backend.agent import loop as loop_mod
+
+    async def _slow_get_conversation(cid):
+        detached.note_run_started(cid)  # a newer run starts during the read
+        return {"workspace": ""}
+
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: False)
+    import backend.db.database as db_mod
+
+    async def _get(cid):
+        return await _slow_get_conversation(cid)
+
+    monkeypatch.setattr(db_mod, "get_conversation", _get)
+
+    outcome = await detached._deliver(7, "text", 0)
+
+    assert outcome == "superseded"
+
+
+@pytest.mark.asyncio
+async def test_failed_kill_restores_notification_eligibility():
+    """A kill that fails and leaves the process alive must not leave the
+    stop-in-progress mark on: the row survives, unmarked, so a later real
+    exit is still a completion (review #1112)."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        detached.note_run_started(7)
+        entry = _spawn(proc.pid, 7, gen=detached._generation_of(7))
+        real_kill = detached._kill_tree
+        try:
+            detached._kill_tree = lambda pid, **kw: False
+            result = await detached.stop_process("", proc.pid)
+        finally:
+            detached._kill_tree = real_kill
+
+        assert result.get("stopped") is False
+        assert entry.get("stopped") is False
+        assert detached._recorded(proc.pid) is entry
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
