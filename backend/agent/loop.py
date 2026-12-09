@@ -2478,6 +2478,13 @@ async def run_agent(
     # the turn runs there. '' = sub-agent: auto (global setting > parent).
     subagent_scope: str = "",
     user_meta: dict | None = None,
+    # #1112 review: True for the detached watcher's OWN notification turn
+    # (a continuation of the spawning run): the generation is NOT stamped,
+    # so sibling spawns' completions stay eligible for delivery.
+    is_notification: bool = False,
+    # Same posture for the wake bridge (#688): a wake-fired turn is a
+    # continuation, not a superseding user run -- no generation stamp.
+    is_wake: bool = False,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -2517,9 +2524,20 @@ async def run_agent(
     # the process exits, the watcher delivers a completion only if the
     # generation still matches -- a spawn whose run has ended (superseded)
     # is claimed and dropped, never fired at a later turn.
+    #
+    # The watcher's OWN notification turn (``is_notification``) must NOT
+    # stamp: it is a continuation of the run that spawned the process, not
+    # a superseding user run. Stamping here would advance the generation
+    # and permanently drop the sibling spawns' completions (review #1112:
+    # spawn A and B, A exits, the notification turn for A advances the
+    # generation, B's exit no longer matches and is claimed-and-dropped).
     from backend.agent import detached as detached_mod
 
-    detached_mod.note_run_started(conversation_id)
+    # Wake-fired turns are continuations too (#1105 family): the bridge
+    # fires the same queue/start-or-fire posture, and a stamp from them
+    # would drop sibling detached spawns' completions just the same.
+    if not (is_notification or is_wake):
+        detached_mod.note_run_started(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,

@@ -18,6 +18,7 @@ is gated to ``os.name == "nt"``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -185,6 +186,14 @@ async def _deliver(conversation_id: int, text: str,
                 model_override=model,
                 effort_override=effort,
                 subagent_scope=subagent_scope,
+                # #1112 review: a notification turn is a continuation, not a
+                # superseding user run -- run_agent must not stamp the
+                # generation here (sibling spawns stay eligible). The tag is
+                # persisted on the message row like the scheduler's
+                # agent_prompt chip, so a transcript reader can tell the
+                # turn was fired by the watcher.
+                is_notification=True,
+                user_meta={"detached_notification": True},
             ):
                 # Idle->busy race: a turn started between the busy-check and
                 # the claim. run_agent refuses with a non-fatal kind=busy
@@ -194,6 +203,28 @@ async def _deliver(conversation_id: int, text: str,
                 if '"kind": "busy"' in line or '"kind":"busy"' in line:
                     loop_mod.enqueue_message(conversation_id, text)
                     return
+                # queued_autosend hand-off (review #1112): a message the
+                # user queued during this turn's final model call rides home
+                # as a hand-off event -- the queue was already drained, so
+                # ignoring the event would LOSE the message. Re-queue the
+                # items (text, images, attachments, skills preserved) right
+                # here, while this turn is still mid-teardown, so the next
+                # turn (user or watcher) drains them through the normal
+                # boundary path.
+                if '"type": "queued_autosend"' in line or \
+                        '"type":"queued_autosend"' in line:
+                    try:
+                        ev = json.loads(line)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    for item in ev.get("items") or []:
+                        loop_mod.enqueue_message(
+                            conversation_id,
+                            str(item.get("text") or ""),
+                            skills=item.get("skills") or None,
+                            images=item.get("images") or None,
+                            attachments=item.get("attachments") or None,
+                        )
         except Exception:  # noqa: BLE001 - a failed fire must not kill the watcher
             log.exception("detached-process notification run on %s failed",
                           conversation_id)

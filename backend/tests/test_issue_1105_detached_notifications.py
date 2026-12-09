@@ -552,3 +552,136 @@ async def test_failed_kill_restores_notification_eligibility():
     finally:
         proc.kill()
         proc.wait(timeout=5)
+
+
+
+# ------------------------------------------------- review group 2 (#1112)
+
+async def _truthy_claim(cid, *a, **k):
+    """A _try_begin_run_excluding_remote_lease stand-in that claims."""
+    return True
+
+
+async def _empty_claimed(*a, **k):
+    """A _run_agent_claimed stand-in: one event, then done."""
+    yield '{}'
+
+
+@pytest.mark.asyncio
+async def test_notification_turn_does_not_stamp_the_generation(monkeypatch):
+    """A notification turn is a continuation, not a superseding user
+    run: run_agent must not stamp the generation, or the sibling
+    spawns' completions die (review #1112, loop.py)."""
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, '_try_begin_run_excluding_remote_lease',
+                        _truthy_claim)
+    monkeypatch.setattr(loop_mod, 'register_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, 'unregister_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, '_run_agent_claimed', _empty_claimed)
+    monkeypatch.setattr(loop_mod, '_drain_in_flight', lambda cid: [])
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+
+    [ev async for ev in loop_mod.run_agent(
+        7, 'notification', '', is_notification=True)]
+
+    assert detached._generation_of(7) == gen
+
+
+@pytest.mark.asyncio
+async def test_user_run_still_stamps_the_generation(monkeypatch):
+    """The superseding half stays intact: a genuine user run advances
+    the generation exactly as before (review #1112 regression guard)."""
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, '_try_begin_run_excluding_remote_lease',
+                        _truthy_claim)
+    monkeypatch.setattr(loop_mod, 'register_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, 'unregister_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, '_run_agent_claimed', _empty_claimed)
+    monkeypatch.setattr(loop_mod, '_drain_in_flight', lambda cid: [])
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+
+    [ev async for ev in loop_mod.run_agent(7, 'user message', '')]
+
+    assert detached._generation_of(7) == gen + 1
+
+
+@pytest.mark.asyncio
+async def test_wake_fired_turn_does_not_stamp(monkeypatch):
+    """Same continuation posture for the wake bridge: is_wake runs
+    leave the generation alone (review #1112, loop.py)."""
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, '_try_begin_run_excluding_remote_lease',
+                        _truthy_claim)
+    monkeypatch.setattr(loop_mod, 'register_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, 'unregister_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, '_run_agent_claimed', _empty_claimed)
+    monkeypatch.setattr(loop_mod, '_drain_in_flight', lambda cid: [])
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+
+    [ev async for ev in loop_mod.run_agent(
+        7, 'wake prompt', '', is_wake=True)]
+
+    assert detached._generation_of(7) == gen
+
+
+@pytest.mark.asyncio
+async def test_deliver_reruns_queued_autosend_items(monkeypatch):
+    """A queued_autosend hand-off from the notification turn is
+    re-queued, not dropped: the user's message queued during the final
+    model call survives with text, images, attachments and skills
+    (review #1112)."""
+    import json as _json
+
+    from backend.agent import loop as loop_mod
+
+    items = [{'id': 1, 'text': 'queued mid-turn', 'images': ['a.png'],
+              'attachments': [{'name': 'f.txt'}], 'skills': ['/x']}]
+    events = [
+        '{"type": "queued_autosend", "items": ' + _json.dumps(items) + '}',
+    ]
+
+    async def _fake_run_agent(*a, **k):
+        for line in events:
+            yield line
+
+    requeued: list = []
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    monkeypatch.setattr(
+        loop_mod, 'enqueue_message',
+        lambda cid, text, **kw: requeued.append((cid, text, kw)),
+    )
+
+    async def _fake_get_conversation(cid):
+        return {'workspace': ''}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, 'get_conversation', _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, '_resolve_turn_scope', lambda conv: ('', None, ''),
+    )
+
+    outcome = await detached._deliver(7, 'notification text', None)
+
+    assert outcome == 'started'
+    # Let the held _drain task finish.
+    await asyncio.gather(*list(detached._run_tasks))
+    assert requeued, 'the queued_autosend items were not re-queued'
+    cid, text, kw = requeued[0]
+    assert cid == 7
+    assert text == 'queued mid-turn'
+    assert kw.get('images') == ['a.png']
+    assert kw.get('attachments') == [{'name': 'f.txt'}]
+    assert kw.get('skills') == ['/x']

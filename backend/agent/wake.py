@@ -303,6 +303,10 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
                 model_override=model,
                 effort_override=effort,
                 subagent_scope=subagent_scope,
+                # #1112 review: a wake-fired turn is a continuation, not a
+                # superseding user run -- no detached generation stamp, so
+                # sibling spawns' completions stay eligible.
+                is_wake=True,
             ):
                 # Idle->busy race: the target started a turn between our
                 # busy-check and the claim. run_agent refuses with a
