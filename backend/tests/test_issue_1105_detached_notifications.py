@@ -1431,3 +1431,136 @@ async def test_continuation_turn_keeps_the_stored_session_goal(monkeypatch):
     goal_writes = [w for w in writes if 'session_goal' in w]
     assert goal_writes, 'a genuine user run stopped writing the session goal'
     assert goal_writes[0]['session_goal'] ==         '<task-notification>pid 42 exited</task-notification>'
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_still_settles_the_marks(monkeypatch):
+    """A stop whose caller task is CANCELLED mid-kill (the turn's Stop
+    action, a client disconnect) must still settle the registry: the kill
+    worker finishes, and the outcome is applied by a task that survives
+    the cancellation -- the marks are not stranded, and a failed kill's
+    later real exit is still reported (review #1112 round 5)."""
+    import threading
+
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    detached.note_run_started(7)
+    entry = _spawn(4242, 7, gen=detached._generation_of(7))
+    monkeypatch.setattr(detached, "_alive", lambda pid: True)
+
+    started = threading.Event()
+    release = threading.Event()
+    real_kill = detached._kill_tree
+
+    def _slow_kill(pid, **kw):
+        started.set()
+        release.wait(timeout=5)
+        return False  # the kill fails; the process is still alive
+
+    detached._kill_tree = _slow_kill
+    stop_task = asyncio.create_task(detached.stop_process("", 4242))
+    try:
+        while not started.is_set():
+            await asyncio.sleep(0.05)
+        # Cancel the CALLER while the kill is in flight.
+        stop_task.cancel()
+        try:
+            await stop_task
+        except asyncio.CancelledError:
+            pass
+        # The settle task awaits the kill worker; let it finish.
+        release.set()
+        # Drain the settle task.
+        while detached._run_tasks:
+            await asyncio.gather(*list(detached._run_tasks),
+                                 return_exceptions=True)
+            await asyncio.sleep(0)
+    finally:
+        detached._kill_tree = real_kill
+
+    # The marks settled: the failed kill restored the row, unmarked and
+    # notification-eligible -- no stranded 'stopping' row.
+    assert entry.get("stopped") is False
+    assert entry.get("stopping") is False
+    assert detached._recorded(4242) is entry
+
+
+@pytest.mark.asyncio
+async def test_overlapping_stops_do_not_notify_a_stopped_process(monkeypatch):
+    """Two stops for the same PID share the row. The first kill FAILS
+    while the second is still in flight: clearing the marks there would
+    let the sweep see an unmarked dead row and deliver a normal-exit
+    notification for a process the caller asked to stop. The failed kill
+    clears the marks only when no other stop is outstanding (review
+    #1112 round 5).
+
+    The test drives the actual window: the first stop's kill fails and
+    tries to clear the marks WHILE the second stop is mid-kill, and a
+    sweep runs in that window. On the unfixed code the sweep sees an
+    unmarked dead row and delivers; with the refcount the row stays
+    suppressed until the second stop settles."""
+    import threading
+
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    detached.note_run_started(7)
+    entry = _spawn(4242, 7, gen=detached._generation_of(7))
+    # Liveness flips per phase: alive while the first stop's kill runs
+    # (so the failed-kill branch is the one under test), then dead for
+    # the sweep window (a sweep that sees the row unmarked would
+    # deliver -- that is the bug being tested against).
+    state = {"alive": True}
+    monkeypatch.setattr(detached, "_alive", lambda pid: state["alive"])
+
+    first_started = threading.Event()
+    first_release = threading.Event()
+    second_started = threading.Event()
+    second_release = threading.Event()
+    real_kill = detached._kill_tree
+    calls = {"n": 0}
+
+    def _slow_kill(pid, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # The FIRST stop: fail while the second is mid-kill.
+            first_started.set()
+            first_release.wait(timeout=5)
+            return False
+        # The SECOND stop: hold until the sweep window has run.
+        second_started.set()
+        second_release.wait(timeout=5)
+        return True
+
+    detached._kill_tree = _slow_kill
+    first = asyncio.create_task(detached.stop_process("", 4242))
+    try:
+        while not first_started.is_set():
+            await asyncio.sleep(0.05)
+        second = asyncio.create_task(detached.stop_process("", 4242))
+        while not second_started.is_set():
+            await asyncio.sleep(0.05)
+        # The window: the first stop's kill is about to fail and clear
+        # (or, unfixed, ALREADY cleared) the marks while the second is
+        # in flight and the row is dead.
+        first_release.set()
+        r1 = await first
+        # The process is gone now: the sweep window.
+        state["alive"] = False
+        # A sweep NOW: on the unfixed code the first stop cleared the
+        # marks, the row is dead and unmarked -> a normal-exit delivery
+        # for a process the caller asked to stop. With the refcount the
+        # second stop is still outstanding -> the row stays suppressed.
+        delivered = await detached._sweep_once()
+        second_release.set()
+        r2 = await second
+    finally:
+        detached._kill_tree = real_kill
+
+    assert r1.get("stopped") is False
+    assert r2.get("stopped") is True
+    # The stopped process never notified: the sweep in the window stayed
+    # quiet because the second stop was still outstanding.
+    assert delivered == [], (
+        "a stopped process reported as a normal exit: " + str(delivered))

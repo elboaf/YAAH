@@ -1107,45 +1107,97 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
     # awaited: the worker thread can kill the child while we await, and a
     # watcher sweep or list prune in that window would otherwise claim,
     # deliver or drop the row while the outcome is unknown (review #1112).
-    # ``stopping`` retains the row (sweep, prune) until this coroutine sees
-    # the outcome; ``stopped`` suppresses the notification everywhere.
+    # ``stopping`` retains the row (sweep, prune) until the outcome is
+    # known; ``stopped`` suppresses the notification everywhere.
+    #
+    # Review #1112 round 5: overlapping stops share the row. A failed kill
+    # clears the marks only when NO stop is still in flight -- otherwise a
+    # concurrent successful kill's row could be seen by the sweep as an
+    # unmarked dead process and notified as a normal exit (the caller
+    # asked for the stop). ``_stops_in_flight`` refcounts the attempts.
     entry["stopping"] = True
     entry["stopped"] = True
+    entry["_stops_in_flight"] = int(entry.get("_stops_in_flight") or 0) + 1
 
     # _kill_tree runs taskkill (Windows) or killpg (POSIX) with a timeout, so
     # it blocks. Run it in a worker thread; keep the registry lookup, the
     # process-identity check, and the failure handling in the coroutine. This
     # route is awaited by POST /api/processes/stop, so a long kill must not
     # stall the event loop and other in-flight requests.
-    killed = await asyncio.to_thread(_kill_tree, pid)
+    #
+    # Review #1112 round 5: the caller's task can be CANCELLED while the
+    # kill is in flight (the turn's Stop action, a client disconnect) --
+    # the worker thread finishes, but a cancelled coroutine never applies
+    # the result, stranding the marks (the sweep and prune retain the row
+    # forever, and a failed kill's later real exit goes unreported). The
+    # kill is SHIELDED and the outcome settled by a task that survives the
+    # cancellation: the caller gets its result or its CancelledError, but
+    # the registry always reaches a settled state.
+    kill_task = asyncio.ensure_future(asyncio.to_thread(_kill_tree, pid))
 
-    # Keep the row and refuse to report success when the kill failed and the
-    # PID is still alive: the process keeps running, so the row must survive
-    # (a retry can still stop it, and the duplicate check still sees it).
-    # The stop-in-progress mark comes off with it: the process is alive and
-    # the caller never got their stop, so a later real exit is a completion
-    # the conversation is still owed.
-    if not killed and _alive(pid):
-        entry["stopped"] = False
-        entry["stopping"] = False
+    def _settle(killed: bool) -> dict:
+        """Apply the kill outcome to the row. Returns the caller's result
+        dict. Runs exactly once per stop attempt, cancellation or not."""
+        entry["_stops_in_flight"] = max(
+            0, int(entry.get("_stops_in_flight") or 1) - 1)
+        if not killed and _alive(pid):
+            if entry.get("_stops_in_flight"):
+                # The kill failed and the process is alive, but ANOTHER
+                # stop is still in flight: keep the row and the marks --
+                # that stop will settle the row. Clearing them here
+                # would let the sweep see an unmarked dead row and
+                # notify a normal exit for a stopped process (review
+                # #1112 round 5).
+                return {
+                    "stopped": False,
+                    "pid": int(pid),
+                    "killed": False,
+                    "error": "kill failed; the process is still running",
+                }
+            # Keep the row and refuse to report success when the kill
+            # failed and the PID is still alive: the process keeps
+            # running, so the row must survive (a retry can still stop
+            # it, and the duplicate check still sees it). The
+            # stop-in-progress mark comes off with it: the process is
+            # alive and the caller never got their stop, so a later
+            # real exit is a completion the conversation is still owed.
+            entry["stopped"] = False
+            entry["stopping"] = False
+            return {
+                "stopped": False,
+                "pid": int(pid),
+                "killed": False,
+                "error": "kill failed; the process is still running",
+            }
+        with _lock:
+            # Any path that still sees the row (a late prune, a racing
+            # sweep) drops it silently: the caller asked for the stop.
+            _REGISTRY.pop(pid, None)
         return {
-            "stopped": False,
+            "stopped": True,
             "pid": int(pid),
-            "killed": False,
-            "error": "kill failed; the process is still running",
+            "command": entry.get("command"),
+            "killed": killed,
         }
 
-    with _lock:
-        # Any path that still sees the row (a late prune, a racing sweep)
-        # drops it silently: the caller asked for the stop.
-        _REGISTRY.pop(pid, None)
+    try:
+        killed = await asyncio.shield(kill_task)
+    except asyncio.CancelledError:
+        # The caller is gone; the registry still owes a settled state.
+        # Settle from the (still-running or finished) kill task without
+        # propagating a result to anyone.
+        async def _settle_after_cancel() -> None:
+            try:
+                _settle(await kill_task)
+            except Exception:  # noqa: BLE001 - the settle must not raise
+                log.exception("detached stop settle after cancel on %s "
+                              "failed", pid)
 
-    return {
-        "stopped": True,
-        "pid": int(pid),
-        "command": entry.get("command"),
-        "killed": killed,
-    }
+        task = asyncio.ensure_future(_settle_after_cancel())
+        _run_tasks.add(task)
+        task.add_done_callback(_run_tasks.discard)
+        raise
+    return _settle(killed)
 
 
 def list_processes() -> list[dict]:
