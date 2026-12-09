@@ -309,3 +309,50 @@ async def test_search_sql_carries_limit(monkeypatch):
     assert search_sqls, "no search SQL was executed"
     for sql in search_sqls:
         assert "LIMIT" in sql.upper(), f"search SQL lacks LIMIT: {sql}"
+
+
+async def test_second_window_advances_offset_and_truncates(monkeypatch):
+    """#1115 nit (CodeRabbit review): pin the OFFSET advance and the
+    truncated flag through the REAL excerpt check.
+
+    max_results=1 makes the window 10 rows (_WINDOW_MULTIPLIER=10), so
+    twelve matching rows force the leg to page: the first window's ten
+    accepted candidates overflow max_results and set truncated, while a
+    leg that rejects every row in window one must still surface window
+    two's rows -- proving `offset += window` actually advances and that
+    the limit is applied after filtering.
+    """
+    conv_id = 1
+    await database.create_conversation("Test", "test-ws")
+    for i in range(12):
+        await database.add_message(conv_id, "user", f"alpha msg {i}")
+
+    # Half 1: all rows usable. max_results=1 -> the first window's
+    # second usable candidate overflows -> truncated=True, one match.
+    result = await database.search_all_workspaces("alpha", 1)
+    assert result["count"] == 1
+    assert result["truncated"] is True
+
+    # Half 2: window one (rows 1-10) rejects everything; the leg must
+    # advance to offset 10 and surface the rows in window two. Reject
+    # via _make_excerpt on the first ten rows seen, then let the rest
+    # through.
+    state = {"seen": 0}
+    real_excerpt = database._make_excerpt
+
+    def flaky(row, query, words):
+        result = real_excerpt(row, query, words)
+        if result is not None:
+            state["seen"] += 1
+            if state["seen"] <= 10:
+                return None
+        return result
+
+    monkeypatch.setattr(database, "_make_excerpt", flaky)
+    result = await database.search_all_workspaces("alpha", 1)
+    assert result["count"] == 1
+    assert result["truncated"] is True
+    # The leg read window one's ten rows AND window two's first two --
+    # the OFFSET advanced past the rejected window (11 = first
+    # overflow candidate; the 12th was never fetched).
+    assert state["seen"] == 12
