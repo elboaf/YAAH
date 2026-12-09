@@ -1278,8 +1278,8 @@ async def api_add_message(conversation_id: int, body: NewMessage):
 
 from fastapi.responses import StreamingResponse
 
+from backend.agent import config as cfgmod
 from backend.agent.config import (
-    CONFIG_PATH,
     load_config,
     qualify_model_scope,
     save_config,
@@ -4079,17 +4079,41 @@ def _remote_device_profiles() -> list[dict]:
     return [dict(profile) for profile in profiles if isinstance(profile, dict)]
 
 
+def _stored_remote_device_profiles() -> list[dict]:
+    """Issue #1109: the profile list AS STORED, without load_config's merge.
+
+    The poll routes pass the stored profiles through _remote_device_profiles()
+    (a merge view), refresh them in place, and hand the result back. Comparing
+    the result with load_config().get("remote_devices") would differ by
+    construction (merged copies), making every poll look like a change. This
+    reads the raw file so the guard in _save_remote_device_profiles compares
+    the actual on-disk state."""
+    try:
+        raw = json.loads(cfgmod.CONFIG_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    stored = raw.get("remote_devices") if isinstance(raw, dict) else None
+    return stored if isinstance(stored, list) else []
+
+
 def _save_remote_device_profiles(profiles: list[dict]) -> None:
     """Save device profiles including passphrases. On Unix, chmod the config
-    to owner-only (0600) since it now contains secrets."""
+    to owner-only (0600) since it now contains secrets.
+
+    Issue #1109: skip the write when nothing changed. The device routes poll
+    GET /api/remote/devices every 15 s (and on every sidebar refresh); the
+    profiles they rebuild are usually identical to what is stored, and each
+    poll used to rewrite the whole config file on the event loop."""
     import stat
 
-    save_config({"remote_devices": profiles})
+    if profiles == _stored_remote_device_profiles():
+        return
+    cfgmod.save_config({"remote_devices": profiles})
     # Restrict the config file to owner-readable/writable only (Unix only).
     # On Windows, the controlling host is the trust anchor (like YAAH_PASSPHRASE).
     if os.name == "posix":
         try:
-            os.chmod(CONFIG_PATH, stat.S_IRUSR | stat.S_IWUSR)
+            os.chmod(cfgmod.CONFIG_PATH, stat.S_IRUSR | stat.S_IWUSR)
         except OSError:
             pass
 
