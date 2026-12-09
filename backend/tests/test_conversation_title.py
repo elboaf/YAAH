@@ -50,7 +50,8 @@ def _setup_conversation(monkeypatch, title="New chat"):
         """Capture the title the loop tries to persist."""
         updates.append(title)
 
-    monkeypatch.setattr(loop, "get_conversation", fake_get_conversation)
+    # #1116: the title path reads through get_conversation_meta (narrow).
+    monkeypatch.setattr(loop, "get_conversation_meta", fake_get_conversation)
     monkeypatch.setattr(loop, "get_messages", fake_get_messages)
     monkeypatch.setattr(loop, "update_conversation", fake_update_conversation)
     return updates
@@ -175,7 +176,7 @@ def test_manual_titles_and_agent_chats_never_touched(monkeypatch, chat_type, cur
         async def fake_get_conversation(cid):
             return {"chat_type": "agent", "title": "New chat"}
 
-        monkeypatch.setattr(loop, "get_conversation", fake_get_conversation)
+        monkeypatch.setattr(loop, "get_conversation_meta", fake_get_conversation)
 
     title = asyncio.run(loop._generate_conversation_title(1, "x"))
     assert title is None

@@ -215,3 +215,144 @@ async def test_nonexistent_conversation():
     """Search on non-existent conversation returns empty results."""
     result = await database.search_conversation_history(9999, "anything", 10)
     assert result["count"] == 0
+
+async def test_search_window_advances_past_rejected_candidates(monkeypatch):
+    """#1115: when the excerpt check rejects candidates, the search keeps
+    scanning bounded windows instead of returning the early-break empty
+    result the old code produced -- and the paging is capped so a
+    pathological match set cannot be scanned end to end.
+
+    Two halves:
+    1. rejection of the first two rows still surfaces the third;
+    2. a leg that rejects EVERY row stops after the capped number of
+       windows (max_windows), never paging through the whole set.
+    """
+    conv_id = 1
+    await database.create_conversation("Test", "test-ws")
+    # Three messages, all matching "alpha". The first two will be
+    # rejected by the patched excerpt check; the third must surface.
+    await database.add_message(conv_id, "user", "alpha one")
+    await database.add_message(conv_id, "user", "alpha two")
+    await database.add_message(conv_id, "user", "alpha three")
+
+    real_excerpt = database._make_excerpt
+    rejected = {"n": 0}
+
+    def flaky_excerpt(row, query, words):
+        result = real_excerpt(row, query, words)
+        if result is not None and rejected["n"] < 2:
+            rejected["n"] += 1
+            return None
+        return result
+
+    monkeypatch.setattr(database, "_make_excerpt", flaky_excerpt)
+    result = await database.search_all_workspaces("alpha", 10)
+    assert result["count"] >= 1
+    assert any("three" in m["excerpt"] for m in result["matches"])
+
+    # Half 2: reject EVERY row; the search must terminate (capped windows)
+    # and return nothing rather than scan forever.
+    monkeypatch.setattr(
+        database, "_make_excerpt", lambda row, query, words: None
+    )
+    result = await database.search_all_workspaces("alpha", 10)
+    assert result["count"] == 0
+    assert result["truncated"] is False
+
+
+async def test_search_sql_carries_limit(monkeypatch):
+    """#1115: the ranked SQL must carry a LIMIT so SQLite stops at the
+    rank-ordered head instead of materializing the full match set.
+
+    The early-break loop must still be able to advance past a rejected
+    candidate, so the window is a bounded multiple of max_results.
+    """
+    conv_id = 1
+    await database.create_conversation("Test", "test-ws")
+    await database.add_message(
+        conv_id, "user", "We discussed the EXECUTORS pattern earlier"
+    )
+
+    seen_sql = []
+    real_connect = database.aiosqlite.connect
+
+    class SpyConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def execute(self, sql, params=()):
+            seen_sql.append(sql)
+            return await self._inner.execute(sql, params)
+
+        # row_factory and everything else forward to the real connection.
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __setattr__(self, name, value):
+            if name == "_inner":
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._inner, name, value)
+
+    async def spy_connect(*args, **kwargs):
+        conn = await real_connect(*args, **kwargs)
+        return SpyConnection(conn)
+
+    monkeypatch.setattr(database.aiosqlite, "connect", spy_connect)
+    result = await database.search_all_workspaces("EXECUT", 10)
+    assert result["count"] >= 1
+
+    search_sqls = [
+        s for s in seen_sql
+        if "conversation_search_index" in s and "MATCH" in s
+    ]
+    assert search_sqls, "no search SQL was executed"
+    for sql in search_sqls:
+        assert "LIMIT" in sql.upper(), f"search SQL lacks LIMIT: {sql}"
+
+
+async def test_second_window_advances_offset_and_truncates(monkeypatch):
+    """#1115 nit (CodeRabbit review): pin the OFFSET advance and the
+    truncated flag through the REAL excerpt check.
+
+    max_results=1 makes the window 10 rows (_WINDOW_MULTIPLIER=10), so
+    twelve matching rows force the leg to page: the first window's ten
+    accepted candidates overflow max_results and set truncated, while a
+    leg that rejects every row in window one must still surface window
+    two's rows -- proving `offset += window` actually advances and that
+    the limit is applied after filtering.
+    """
+    conv_id = 1
+    await database.create_conversation("Test", "test-ws")
+    for i in range(12):
+        await database.add_message(conv_id, "user", f"alpha msg {i}")
+
+    # Half 1: all rows usable. max_results=1 -> the first window's
+    # second usable candidate overflows -> truncated=True, one match.
+    result = await database.search_all_workspaces("alpha", 1)
+    assert result["count"] == 1
+    assert result["truncated"] is True
+
+    # Half 2: window one (rows 1-10) rejects everything; the leg must
+    # advance to offset 10 and surface the rows in window two. Reject
+    # via _make_excerpt on the first ten rows seen, then let the rest
+    # through.
+    state = {"seen": 0}
+    real_excerpt = database._make_excerpt
+
+    def flaky(row, query, words):
+        result = real_excerpt(row, query, words)
+        if result is not None:
+            state["seen"] += 1
+            if state["seen"] <= 10:
+                return None
+        return result
+
+    monkeypatch.setattr(database, "_make_excerpt", flaky)
+    result = await database.search_all_workspaces("alpha", 1)
+    assert result["count"] == 1
+    assert result["truncated"] is True
+    # The leg read window one's ten rows AND window two's first two --
+    # the OFFSET advanced past the rejected window (11 = first
+    # overflow candidate; the 12th was never fetched).
+    assert state["seen"] == 12

@@ -74,6 +74,7 @@ from backend.db.database import (
     add_message,
     assert_no_active_remote_edit_lease,
     get_conversation,
+    get_conversation_meta,
     get_db,
     get_last_user_message,
     get_messages,
@@ -343,7 +344,8 @@ async def _generate_conversation_title(
     reasoning_content; cancel_ev lets Stop cut the call instead of blocking
     done for minutes.
     """
-    conv = await get_conversation(conversation_id)
+    # #1116: the title path reads only chat_type + title - narrow meta read.
+    conv = await get_conversation_meta(conversation_id)
     if (conv or {}).get("chat_type") == "agent":
         return None
     current = _strip_provider_markup((conv or {}).get("title") or "")
@@ -1393,6 +1395,28 @@ def cancel_agent(conversation_id: int):
 _message_queues: dict[int, list[dict]] = {}
 _steer_flags: dict[int, asyncio.Event] = {}
 _queue_seq = 0
+# Review #1112 round 6: conversation -> the generation whose run ended in
+# a hard Stop (``note_run_stopped``). A stop holds the queue (the user's
+# intent: nothing auto-fires after Stop), and the finalization-window
+# rescue must not undo it -- the queued notice STAYS held until the user's
+# next run drains or drops it at the boundary. The mark is generation-
+# keyed: the moment a run claims the conversation (``note_run_started``),
+# the generation moves on and the hold lifts on its own -- no explicit
+# clear needed, and a newer run can never be blocked by an older Stop.
+_stopped_generations: dict[int, int] = {}
+
+
+def note_run_stopped(conversation_id: int, generation: int) -> None:
+    """Record that the run of THIS generation ended in a hard Stop."""
+    _stopped_generations[int(conversation_id)] = int(generation)
+
+
+def hold_after_stop(conversation_id: int, generation: int | None) -> bool:
+    """True when the conversation's last run ended in a hard Stop and no
+    newer run has claimed it -- the rescue's queue must stay held."""
+    if generation is None:
+        return False
+    return _stopped_generations.get(int(conversation_id)) == int(generation)
 
 
 def enqueue_message(
@@ -1401,8 +1425,15 @@ def enqueue_message(
     skills: list[str] | None = None,
     images: list[str] | None = None,
     attachments: list[dict] | None = None,
+    run_generation: int | None = None,
 ) -> dict:
-    """Queue a user message for the running conversation; returns the item."""
+    """Queue a user message for the running conversation; returns the item.
+
+    run_generation (review #1112 round 6): the run generation a QUEUED
+    NOTIFICATION is valid for. A stale-generation notice (the conversation
+    moved to a newer run before any consumer drained it) is dropped at the
+    drain instead of being persisted as ordinary user text. Ordinary user
+    messages carry none and are never dropped."""
     global _queue_seq
     _queue_seq += 1
     item = {
@@ -1412,6 +1443,8 @@ def enqueue_message(
         "images": images or [],
         "attachments": attachments or [],
     }
+    if run_generation is not None:
+        item["run_generation"] = int(run_generation)
     _message_queues.setdefault(conversation_id, []).append(item)
     return item
 
@@ -1444,6 +1477,18 @@ def _drain_queue(conversation_id: int) -> list[dict]:
     items = _message_queues.get(conversation_id) or []
     if items:
         _message_queues[conversation_id] = []
+    # Review #1112 round 6: a queued NOTIFICATION whose run generation has
+    # moved on (the conversation started a newer run before any consumer
+    # drained it) is stale -- dropping it here keeps it from being
+    # persisted as ordinary user text by a newer run's boundary. Ordinary
+    # user messages carry no run_generation and are never dropped.
+    if any("run_generation" in it for it in items):
+        from backend.agent import detached as _detached
+
+        current = _detached._generation_of(conversation_id)
+        items = [it for it in items
+                 if it.get("run_generation") is None
+                 or it["run_generation"] == current]
     return items
 
 
@@ -2478,6 +2523,13 @@ async def run_agent(
     # the turn runs there. '' = sub-agent: auto (global setting > parent).
     subagent_scope: str = "",
     user_meta: dict | None = None,
+    # #1112 review: True for the detached watcher's OWN notification turn
+    # (a continuation of the spawning run): the generation is NOT stamped,
+    # so sibling spawns' completions stay eligible for delivery.
+    is_notification: bool = False,
+    # Same posture for the wake bridge (#688): a wake-fired turn is a
+    # continuation, not a superseding user run -- no generation stamp.
+    is_wake: bool = False,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -2513,6 +2565,24 @@ async def run_agent(
     # leave an owner-loop entry for a run that never started, and must
     # not overwrite the live entry of the run that holds the claim.
     register_run_loop(conversation_id)
+    # #1105: stamp this run's generation. A detached spawn records it; when
+    # the process exits, the watcher delivers a completion only if the
+    # generation still matches -- a spawn whose run has ended (superseded)
+    # is claimed and dropped, never fired at a later turn.
+    #
+    # The watcher's OWN notification turn (``is_notification``) must NOT
+    # stamp: it is a continuation of the run that spawned the process, not
+    # a superseding user run. Stamping here would advance the generation
+    # and permanently drop the sibling spawns' completions (review #1112:
+    # spawn A and B, A exits, the notification turn for A advances the
+    # generation, B's exit no longer matches and is claimed-and-dropped).
+    from backend.agent import detached as detached_mod
+
+    # Wake-fired turns are continuations too (#1105 family): the bridge
+    # fires the same queue/start-or-fire posture, and a stamp from them
+    # would drop sibling detached spawns' completions just the same.
+    if not (is_notification or is_wake):
+        detached_mod.note_run_started(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,
@@ -2529,6 +2599,10 @@ async def run_agent(
             effort_override=effort_override,
             subagent_scope=subagent_scope,
             user_meta=user_meta,
+            # A notification/wake turn is a continuation: its user_text is
+            # not the user's own words and must not reset the session goal
+            # (review #1112 round 5).
+            continuation=bool(is_notification or is_wake),
         ):
             yield event
     finally:
@@ -2582,6 +2656,11 @@ async def _run_agent_claimed(
     # the turn runs there. '' = sub-agent: auto (global setting > parent).
     subagent_scope: str = "",
     user_meta: dict | None = None,
+    # Review #1112 round 5: True for a continuation turn (the watcher's
+    # notification turn, a wake-fired turn, a hand-off follow-up) -- the
+    # user_text is NOT the user's own words, so it must not replace the
+    # durable session goal (the completion verifier's objective).
+    continuation: bool = False,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -2658,6 +2737,16 @@ async def _run_agent_claimed(
     # Shared 6-site tail (emit → persist → stream event) for every early
     # exit / completion path that closes out file accounting. The finally
     # block keeps its own persist-only variant (no yield possible there).
+    def _mark_hard_stop() -> None:
+        """Record THIS run's generation as hard-stopped (review #1112 round
+        8) so the finalization-window rescue keeps any queued notice held.
+        Every `stopped` exit of the turn goes through here -- the boundary
+        checks and the ModelCancelled path alike -- so no stop path can
+        leave the rescue free to restart the conversation."""
+        from backend.agent import detached as detached_mod
+        note_run_stopped(conversation_id,
+                         detached_mod._generation_of(conversation_id))
+
     async def _finalize_file_changes() -> AsyncIterator[str]:
         nonlocal file_summary_emitted
         file_summary = await _emit_file_changes(
@@ -2709,25 +2798,42 @@ async def _run_agent_claimed(
     # never in the frozen system-prompt head, so prefix caching is untouched.
     # Best-effort: a failed write must not break the turn.
     session_goal = (turn_user_text or "").strip()
-    try:
-        await update_conversation(
-            conversation_id,
-            touch_updated_at=False,
-            # Pass the (possibly empty) string directly: update_conversation
-            # drops None-valued fields, so `session_goal or None` would leave a
-            # stale goal in place when the user sends an empty prompt. An empty
-            # string reaches the write boundary and is normalised to NULL there.
-            session_goal=session_goal,
-        )
-    except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
-        log.warning("session_goal_write_failed")
+    if continuation:
+        # Review #1112 round 5: a continuation turn (notification, wake,
+        # hand-off) carries synthetic user_text -- the <task-notification>
+        # payload, a wake prompt, a relayed queued message. It must NOT
+        # replace the durable session goal: the goal is the user's own
+        # objective, and the completion verifier audits against it. Keep
+        # the STORED goal (the re-read below would only override on a
+        # non-empty value; here an empty stored goal must clear the local
+        # too, or the notice text would become the verifier's objective).
+        try:
+            _g = await get_conversation(conversation_id)
+            _g_raw = (_g or {}).get("session_goal")
+            session_goal = (_g_raw or "").strip() if isinstance(_g_raw, str) else ""
+        except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
+            log.warning("session_goal_reread_failed")
+    else:
+        try:
+            await update_conversation(
+                conversation_id,
+                touch_updated_at=False,
+                # Pass the (possibly empty) string directly: update_conversation
+                # drops None-valued fields, so `session_goal or None` would leave a
+                # stale goal in place when the user sends an empty prompt. An empty
+                # string reaches the write boundary and is normalised to NULL there.
+                session_goal=session_goal,
+            )
+        except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
+            log.warning("session_goal_write_failed")
 
     # #868: after persisting this turn's root prompt, re-read the durable
     # objective from the row. A TodoWrite earlier in THIS run (or a resumed
     # run) may have refined session_goal; the re-injected tail (below) and the
     # verifier must see the refined summary, not the frozen root prompt.
     try:
-        _g = await get_conversation(conversation_id)
+        # #1116: session_goal is a meta column - narrow read.
+        _g = await get_conversation_meta(conversation_id)
         _g_raw = (_g or {}).get("session_goal")
         if isinstance(_g_raw, str) and _g_raw.strip():
             session_goal = _g_raw.strip()
@@ -2741,7 +2847,8 @@ async def _run_agent_claimed(
     # read for injection only. Best-effort: a failed read must not break the turn.
     session_todos: list[dict] = []
     try:
-        _conv = await get_conversation(conversation_id)
+        # #1116: session_todos is a meta column - narrow read.
+        _conv = await get_conversation_meta(conversation_id)
         _raw = (_conv or {}).get("session_todos")
         if _raw:
             _parsed = json.loads(_raw)
@@ -3240,6 +3347,7 @@ async def _run_agent_claimed(
     try:
         for _step in range(max_steps) if max_steps > 0 else itertools.count():
             if cancel_ev.is_set():
+                _mark_hard_stop()
                 async for _fev in _finalize_file_changes():
                     yield _fev
                 try:
@@ -3498,6 +3606,7 @@ async def _run_agent_claimed(
                     # UI — cosmetic next to losing the whole turn.
 
             if cancel_ev.is_set():
+                _mark_hard_stop()
                 async for _fev in _finalize_file_changes():
                     yield _fev
                 try:
@@ -3523,7 +3632,8 @@ async def _run_agent_claimed(
                 # re-stamped row guards the chat with another model's
                 # entry (#1103: 63k-entry chat silently under a 125k
                 # entry after the default moved; the turn 400ed).
-                _row_now = await get_conversation(conversation_id) or {}
+                # #1116: context_model is a meta column - narrow read.
+                _row_now = await get_conversation_meta(conversation_id) or {}
                 _model_id = (
                     model_override
                     or _row_now.get("context_model")
@@ -3560,7 +3670,8 @@ async def _run_agent_claimed(
                 # the chip's live value equals what the context endpoint
                 # reports after the turn — not a per-turn number that
                 # resets every turn.
-                _row_after = await get_conversation(conversation_id) or {}
+                # #1116: cost_spent is a meta column - narrow read.
+                _row_after = await get_conversation_meta(conversation_id) or {}
                 yield _ndjson(
                     {
                         "type": "usage",
@@ -3923,6 +4034,7 @@ async def _run_agent_claimed(
                 # duration instead of a stale one from the previous call.
                 _t0 = None
                 if cancel_ev.is_set():
+                    _mark_hard_stop()
                     async for _fev in _finalize_file_changes():
                         yield _fev
                     yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
@@ -4672,6 +4784,15 @@ async def _run_agent_claimed(
         # failure — no "turn failed" row, no queue autosend (a hard Stop
         # holds the queue; explicit silence wins, same as the boundary
         # checks).
+        # Review #1112 round 6: record the hard Stop so the finalization-
+        # window rescue keeps the queue held (a generation-keyed mark:
+        # it lifts the moment any newer run claims the conversation).
+        # Round 8: every other `stopped` exit marks too. Round 9: the mark
+        # goes FIRST -- a cancel landing mid-finalization (the awaits
+        # below can be cancelled; the claim releases in the finally)
+        # would otherwise skip the mark and let the rescue deliver the
+        # queued notice after Stop.
+        _mark_hard_stop()
         async for _fev in _finalize_file_changes():
             yield _fev
         # #388: bump updated_at once per run.

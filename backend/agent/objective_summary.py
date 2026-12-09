@@ -79,7 +79,8 @@ async def _model_hint_for(
     try:
         from backend.db import database
 
-        row = await database.get_conversation(conversation_id)
+        # #1116: model is a meta column - narrow read.
+        row = await database.get_conversation_meta(conversation_id)
         return (row or {}).get("model") or ""
     except Exception:  # noqa: BLE001 - a hint is an optimization, not a gate
         return ""

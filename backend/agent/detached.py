@@ -18,6 +18,7 @@ is gated to ``os.name == "nt"``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -29,6 +30,592 @@ import time
 import uuid
 
 log = logging.getLogger("yaah.detached")
+
+# ---------------------------------------------------------------------------
+# Completion notifications (issue #1105)
+#
+# ``spawn_detached`` was fire-and-forget: nothing told the conversation when
+# a detached process exited, so the model had to remember to poll
+# ``list_processes`` -- and usually did not. The watcher below turns it into
+# fire-and-continue-and-get-told: a lifespan task sweeps the registry, and
+# when a registered process is gone it delivers a ``<task-notification>``
+# into the OWNING conversation (exit code + log tail) through the same
+# queue/start-or-fire posture the wake bridge (#688) settled.
+#
+# Notifications are claimed once and dropped for a superseded generation:
+# - ``_NOTIFIED`` remembers every delivered (or suppressed) exit, so a row
+#   can never notify twice (a pruned row is also gone from the registry, so
+#   the set is what stops a re-recorded PID from re-notifying);
+# - ``_run_generation`` counts runs per conversation: a notification whose
+#   spawn predates the CURRENT run generation is stale -- the run that
+#   spawned the process has ended, so the notification is claimed (recorded)
+#   and dropped instead of firing a turn nobody asked for.
+# ---------------------------------------------------------------------------
+
+# How often the watcher sweeps the registry. Each sweep costs one liveness
+# check per row (a tasklist CSV parse, or psutil when installed); the sweep
+# only runs while rows exist, so an idle backend pays nothing.
+WATCHER_TICK_SECONDS = 2.0
+
+# Cap on the log tail embedded in a notification: enough to recognize the
+# failure, small enough that a chatty log cannot bloat the transcript.
+NOTIFY_TAIL_LINES = 20
+
+# Every conversation that ever spawned a watched process: {conversation_id:
+# run_generation}. The watcher reads it to decide whether a completion is
+# still owed to a live run.
+_convs: dict[int, int] = {}
+
+# (conversation_id, pid, spawn_id) triples whose exit was already delivered
+# or claimed. The per-spawn id makes the claim precise: repeated sweeps of
+# ONE spawn stay suppressed, while a later spawn the OS happened to give the
+# same pid is a different claim and notifies on its own.
+_notified: set[tuple[int, int, int]] = set()
+
+# Exits removed from the registry before the watcher could see them (the
+# list read prunes dead rows to keep the listing honest). Each entry waits
+# here for the watcher's next sweep to claim and deliver it. Capped: if the
+# watcher is not running, old completions are the first to go.
+_pending: list[dict] = []
+_PENDING_CAP = 500
+
+# The watcher task + its loop, and the strong refs to notification turns
+# (asyncio holds only weak refs to tasks -- an unreferenced one can be GC'd
+# mid-run and vanish silently; the wake bridge learned this the hard way).
+_task: asyncio.Task | None = None
+_loop: asyncio.AbstractEventLoop | None = None
+_run_tasks: set[asyncio.Task] = set()
+
+
+def note_run_started(conversation_id: int | None) -> None:
+    """Stamp a run generation for ``conversation_id``.
+
+    Called at the start of every claimed run (the loop) and by tests. A
+    detached spawn records the generation its conversation carried at spawn
+    time; a completion whose generation no longer matches is stale -- the
+    run that asked for it has ended -- and is claimed-and-dropped instead of
+    firing a turn. The entry is never removed while the backend lives, so a
+    generation comparison is always well-defined.
+    """
+    if not conversation_id:
+        return
+    _convs[int(conversation_id)] = _convs.get(int(conversation_id), 0) + 1
+
+
+def _generation_of(conversation_id: int) -> int:
+    return _convs.get(int(conversation_id), 0)
+
+
+async def _notification_text(entry: dict) -> str:
+    """The ``<task-notification>`` payload: task id, status, and the output
+    path plus tail -- modeled on YCode's completion message, so the model
+    knows exactly what finished and where its output lives."""
+    tail = await _log_tail(str(entry.get("log_path") or ""), NOTIFY_TAIL_LINES)
+    lines = [
+        "<task-notification>",
+        f"task_id: pid {entry.get('pid')}",
+        f"command: {entry.get('command')}",
+        f"status: exited (process no longer running)",
+        f"output_file: {entry.get('log_path')}",
+    ]
+    if tail:
+        lines += ["log_tail:", tail]
+    else:
+        lines.append("log_tail: (log file unreadable or empty)")
+    lines.append(
+        "This detached process was started by spawn_detached and is no "
+        "longer running. Read the output file when you need the result. "
+        "This notification is delivered once per process."
+    )
+    lines.append("</task-notification>")
+    return "\n".join(lines)
+
+
+def _requeue_items(conversation_id: int, items: list[dict]) -> None:
+    """Re-queue hand-off items through the normal queue path (the running
+    turn's next boundary drains them). Shared by every recovery route so
+    the item shape (text, images, attachments, skills) is preserved in
+    exactly one place (review #1112 round 5)."""
+    from backend.agent import loop as loop_mod
+
+    for item in items:
+        loop_mod.enqueue_message(
+            conversation_id,
+            str(item.get("text") or ""),
+            skills=item.get("skills") or None,
+            images=item.get("images") or None,
+            attachments=item.get("attachments") or None,
+            # Review #1112 round 9: keep the generation stamp. Hand-off
+            # items are drained queue items and can CARRY one; dropping
+            # the stamp here would let a superseded run's notice ride a
+            # newer run's boundary as ordinary user text (the drain's
+            # stale filter only sees stamped items).
+            run_generation=item.get("run_generation"),
+        )
+
+
+def _collect_autosend(line: str) -> list[dict] | None:
+    """Items of a ``queued_autosend`` hand-off event, or None when the line
+    is not one. The items were already REMOVED from the queue by the run
+    that emitted them -- a consumer that ignores the event loses the
+    message (review #1112 round 5)."""
+    if '"type": "queued_autosend"' not in line and '"type":"queued_autosend"' not in line:
+        return None
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return ev.get("items") or []
+
+
+# How long the queue-rescue re-check waits before looking again, and how
+# many times it looks. The finalization window is short (the verifier and
+# title awaits between the last drain and the claim release); a bounded
+# poll covers it without a permanent timer per queued notice.
+_RESCUE_POLL_SECONDS = 2.0
+_RESCUE_POLLS = 15
+
+
+def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
+                           run_generation: int | None) -> None:
+    """Watch a queued notification for the finalization window (review
+    #1112 round 5): when the owning conversation goes idle and OUR item is
+    still queued -- the run ended after its last drain and never picked it
+    up -- claim the item back and deliver it as a turn. A running turn
+    that drains the queue wins the race (remove_queued returns False) and
+    the rescue stays silent."""
+    from backend.agent import loop as loop_mod
+
+    async def _rescue() -> None:
+        try:
+            for _ in range(_RESCUE_POLLS):
+                await asyncio.sleep(_RESCUE_POLL_SECONDS)
+                if loop_mod.agent_is_running(conversation_id):
+                    continue  # still running: its boundary drains the queue
+                # Round 6: a HARD STOP holds the queue on purpose -- the
+                # user stopped the run and nothing auto-fires after Stop.
+                # The generation-keyed hold lifts on its own the moment a
+                # newer run claims the conversation (the generation moves
+                # on), so this only holds against the finalization window
+                # of the stopped run. The notice stays queued; the user's
+                # next run drains or drops it at the boundary.
+                if loop_mod.hold_after_stop(conversation_id,
+                                            run_generation):
+                    return
+                if not loop_mod.remove_queued(conversation_id, item_id):
+                    return  # taken: a running turn drained it (delivered)
+                              # or a newer run's boundary dropped it (stale)
+                if run_generation is not None and \
+                        _generation_of(conversation_id) != run_generation:
+                    log.info("detached-process notification for %s dropped: "
+                             "its run was superseded before the rescue",
+                             conversation_id)
+                    return
+                log.info("detached-process notification for %s rescued from "
+                         "the queue after the run finalized", conversation_id)
+                await _deliver(conversation_id, text, run_generation)
+                return
+        except Exception:  # the rescue must not kill the watcher
+            log.exception("detached-process queue rescue on %s failed",
+                          conversation_id)
+
+    task = asyncio.create_task(_rescue())
+    _run_tasks.add(task)
+    task.add_done_callback(_run_tasks.discard)
+
+
+async def _followup_turn(conversation_id: int, items: list[dict], *,
+                         workspace: str, model: str, effort,
+                         subagent_scope: str) -> None:
+    """Deliver the items a notification turn handed off (messages the user
+    queued during its final model call) as a follow-up turn, WITHOUT
+    waiting for an unrelated one (review #1112).
+
+    The items carry everything the queue item carried: text, images,
+    attachments and skills. A turn claimed by a user in the meantime
+    drains them through its own boundary path (re-queue); a failed fire
+    re-queues them so a later turn or retry can still reach the user.
+    Runs inside the notification's ``_drain`` task: the caller's stream
+    has already ended, so this turn starts after the claim was released.
+
+    The follow-up turn is itself a full run: a message the user queues
+    during ITS final model call rides home as its own ``queued_autosend``
+    hand-off (review #1112 round 5 -- ignoring it there lost the
+    message). Those items are collected and delivered as the next
+    follow-up, looping until a stream ends with none."""
+    from backend.agent import loop as loop_mod
+
+    if not items:
+        return
+    # Review #1112 round 9: a hand-off item can CARRY a generation stamp
+    # (drained queue items keep theirs). A tagged item whose generation
+    # has moved on is stale -- dropping it here keeps it from joining the
+    # joined text below as ordinary user text. Untagged items and tagged
+    # items that still match pass through.
+    current_gen = _generation_of(conversation_id)
+    items = [it for it in items
+             if it.get("run_generation") is None
+             or it["run_generation"] == current_gen]
+    if not items:
+        return
+    # Claim race: the user (or another continuation) claimed the
+    # conversation in the gap. Queue the items -- the running turn's
+    # next boundary drains them through the normal path.
+    if loop_mod.agent_is_running(conversation_id):
+        _requeue_items(conversation_id, items)
+        return
+
+    text = "\n\n".join(str(item.get("text") or "") for item in items)
+    images: list = []
+    attachments: list[dict] = []
+    skills: list[str] = []
+    for item in items:
+        images.extend(item.get("images") or [])
+        attachments.extend(item.get("attachments") or [])
+        skills.extend(item.get("skills") or [])
+
+    # The items this fire was asked to deliver. run_agent persists them
+    # as the user row BEFORE its later setup reads; once the stream has
+    # started producing events the input was accepted, and a failure
+    # after that point must NOT re-queue them -- a later turn would
+    # persist the same content a second time (review #1112 round 5).
+    accepted = False
+
+    async def _fire(pending: list[dict]) -> None:
+        nonlocal accepted
+        try:
+            handoff: list[dict] = []
+            async for line in loop_mod.run_agent(
+                conversation_id,
+                text,
+                workspace,
+                image_paths=images or None,
+                skill_names=skills or None,
+                attachments=attachments or None,
+                model_override=model,
+                effort_override=effort,
+                subagent_scope=subagent_scope,
+                # The user's own queued message, fired by the watcher:
+                # a continuation of the conversation's run family, not a
+                # superseding user run -- no generation stamp.
+                is_notification=True,
+            ):
+                accepted = True
+                if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                    # A turn claimed in the gap: the running turn's
+                    # boundary drains the queue. Re-queue and stop.
+                    _requeue_items(conversation_id, pending)
+                    return
+                ev_items = _collect_autosend(line)
+                if ev_items is not None:
+                    handoff.extend(ev_items)
+            # This follow-up's stream ended with its claim released. Any
+            # items the user queued during ITS final model call ride home
+            # as the next follow-up -- same hand-off path, until a stream
+            # ends with nothing left.
+            if handoff:
+                await _followup_turn(
+                    conversation_id, handoff,
+                    workspace=workspace, model=model, effort=effort,
+                    subagent_scope=subagent_scope,
+                )
+        except Exception:  # noqa: BLE001 - the hand-off must survive a failed fire
+            log.exception("detached hand-off follow-up turn on %s failed",
+                          conversation_id)
+            if not accepted:
+                # The input never reached run_agent (claim/setup failed
+                # before the persist): re-queue so a later turn still
+                # reaches the user. After acceptance the stored row is
+                # the recovery record -- re-queueing would duplicate it.
+                _requeue_items(conversation_id, pending)
+
+    task = asyncio.create_task(_fire(items))
+    _run_tasks.add(task)
+    task.add_done_callback(_run_tasks.discard)
+
+
+async def _deliver(conversation_id: int, text: str,
+                   run_generation: int | None = None) -> str:
+    """Deliver one notification into the owning conversation: queue when the
+    conversation is mid-turn (the queue drains at the next step boundary),
+    otherwise start a turn. Mirrors the wake bridge's posture (#688): the
+    per-conversation run lock stays the one guard; a notification never
+    fights it.
+
+    ``run_generation`` (the generation the SPAWN carried) is rechecked at
+    every point where the conversation's state may have moved under us --
+    the sweep checked it before calling, but each await below can race a
+    newer run starting (review #1112): a completion of a superseded run
+    must not queue into the new run or start a turn after it ended.
+    ``None`` keeps the check off (direct callers, tests)."""
+    from backend.agent import loop as loop_mod
+
+    if loop_mod.agent_is_running(conversation_id):
+        if run_generation is not None and \
+                _generation_of(conversation_id) != run_generation:
+            log.info("detached-process notification for %s dropped: its run "
+                     "was superseded before the busy queue", conversation_id)
+            return "superseded"
+        # Round 6: the item CARRIES its generation. The queued notice
+        # sits in a queue a NEWER run could drain and persist as ordinary
+        # user text (the finalization window below); the drain drops it
+        # instead when the generation has moved on.
+        item = loop_mod.enqueue_message(conversation_id, text,
+                                        run_generation=run_generation)
+        # Finalization window (review #1112 round 5): the run can end
+        # right after its last queue drain (verifier/title awaits sit
+        # between the drain and the claim release), so a notice queued
+        # here may never be drained -- the conversation goes idle with
+        # the notice still queued and no consumer until an unrelated
+        # run. A bounded re-check: once the conversation is idle again,
+        # claim OUR item back out of the queue and fire it. remove_queued
+        # returning False means a consumer already took it -- a RUNNING
+        # turn drained it at its boundary (stay quiet, no double
+        # delivery), or a newer run's boundary dropped it as stale.
+        _schedule_queue_rescue(conversation_id, int(item["id"]), text,
+                               run_generation)
+        return "queued"
+
+    from backend.db.database import get_conversation
+
+    conv = await get_conversation(conversation_id)
+    if conv is None:
+        log.info("detached-process notification target %s is gone; dropped",
+                 conversation_id)
+        return "gone"
+
+    # The DB read above could have raced a newer run: recheck before firing.
+    if run_generation is not None and \
+            _generation_of(conversation_id) != run_generation:
+        log.info("detached-process notification for %s dropped: its run "
+                 "was superseded during the delivery read", conversation_id)
+        return "superseded"
+
+    # The target is a user chat: its pinned model/effort/sub-agent scope
+    # lives on the conversation row. Same resolution the wake bridge uses.
+    from backend.main import _resolve_turn_scope
+
+    model, effort, subagent_scope = _resolve_turn_scope(conv)
+
+    async def _drain() -> None:
+        try:
+            handoff: list[dict] = []
+            refused = False
+            async for line in loop_mod.run_agent(
+                conversation_id,
+                text,
+                conv.get("workspace") or "",
+                model_override=model,
+                effort_override=effort,
+                subagent_scope=subagent_scope,
+                # #1112 review: a notification turn is a continuation, not a
+                # superseding user run -- run_agent must not stamp the
+                # generation here (sibling spawns stay eligible). The tag is
+                # persisted on the message row like the scheduler's
+                # agent_prompt chip, so a transcript reader can tell the
+                # turn was fired by the watcher.
+                is_notification=True,
+                user_meta={"detached_notification": True},
+            ):
+                # Idle->busy race: a turn started between the busy-check and
+                # the claim. run_agent refuses with a non-fatal kind=busy
+                # event -- recover the notification through the queue
+                # instead of dropping it (the queue drains at the running
+                # turn's next boundary). The generation is rechecked at
+                # queue time: a superseded notice must not ride into a
+                # newer run's queue (review #1112 round 5).
+                if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                    if run_generation is not None and \
+                            _generation_of(conversation_id) != run_generation:
+                        log.info("detached-process notification for %s "
+                                 "dropped at the busy fallback: its run was "
+                                 "superseded", conversation_id)
+                        return
+                    # Round 6: the item carries its generation so a newer
+                    # run's drain drops it instead of persisting it.
+                    loop_mod.enqueue_message(conversation_id, text,
+                                             run_generation=run_generation)
+                    return
+                # Remote edit lease refusal (review #1112 round 5): the
+                # run never started and the input was NOT persisted, but
+                # the exit was already claimed. Re-queue the notice so a
+                # later turn (after the lease clears) still delivers it --
+                # a claimed-and-lost completion is a silent loss.
+                if '"kind": "claim_refused"' in line or \
+                        '"kind":"claim_refused"' in line:
+                    refused = True
+                    # Round 6: generation-tagged like the busy re-queue
+                    # above -- a lease refusal must not hand the notice
+                    # to a newer run's drain either.
+                    loop_mod.enqueue_message(conversation_id, text,
+                                             run_generation=run_generation)
+                    return
+                # queued_autosend hand-off (review #1112): a message the
+                # user queued during this turn's final model call rides home
+                # as a hand-off event -- the queue was already drained, so
+                # ignoring the event would LOSE the message. The items are
+                # collected here and delivered as a follow-up turn once this
+                # run's stream has ended and its claim is released: a
+                # re-queue alone only waits for an unrelated turn and dies
+                # with the process, it never auto-sends.
+                ev_items = _collect_autosend(line)
+                if ev_items is not None:
+                    handoff.extend(ev_items)
+            # The notification run's stream just ended: its claim is
+            # released (run_agent's finally). A refused fire re-queued the
+            # notice above; nothing else to hand over.
+            if not refused and handoff:
+                await _followup_turn(
+                    conversation_id, handoff,
+                    workspace=conv.get("workspace") or "",
+                    model=model, effort=effort, subagent_scope=subagent_scope,
+                )
+        except Exception:  # noqa: BLE001 - a failed fire must not kill the watcher
+            log.exception("detached-process notification run on %s failed",
+                          conversation_id)
+
+    task = asyncio.create_task(_drain())
+    _run_tasks.add(task)
+    task.add_done_callback(_run_tasks.discard)
+    return "started"
+
+
+def _claim_and_drop(pid: int, entry: dict) -> None:
+    """Claim the exit of a stale/spawn-less row WITHOUT notifying: the run
+    that spawned it has ended (generation mismatch) or the row carries no
+    conversation to notify. Recorded so the row can never re-notify."""
+    conv_id = entry.get("conversation_id")
+    if conv_id:
+        with _lock:
+            _notified.add((int(conv_id), int(pid), int(entry.get("spawn_id") or 0)))
+
+
+async def _sweep_once() -> list[dict]:
+    """One watcher pass: find exited registered processes, claim each exit
+    exactly once, and deliver a notification for the live ones. Also claims
+    the exits a list read pruned into ``_pending`` first. Returns the
+    delivered notifications (tests observe this directly).
+
+    Exit code: a process reaped by the backend's own Popen would carry a
+    real code, but a detached child outlives every handle by design, so the
+    observable truth is "no longer running". A ``stop_process`` kill marks
+    the row stopped and its notification is suppressed -- the caller asked
+    for the stop, so a completion notice would be noise."""
+    delivered: list[dict] = []
+
+    async def _handle(entry: dict) -> None:
+        pid = int(entry["pid"])
+        conv_id = entry.get("conversation_id")
+        if not conv_id:
+            return  # spawn-less row (tests, direct _record): nothing to notify
+        # Per-spawn claim: the key names THIS spawn, not just the pid, so a
+        # later spawn the OS gave the same pid is claimed and notified on
+        # its own (review #1112: the old (conv, pid) key suppressed it).
+        key = (int(conv_id), pid, int(entry.get("spawn_id") or 0))
+        with _lock:
+            if key in _notified:
+                return  # already delivered or claimed: never notify twice
+            _notified.add(key)
+        # Superseded run? The conversation has moved to a newer run
+        # generation than the spawn carried -- the run that asked for this
+        # process has ended. Claimed above; drop it.
+        if _generation_of(int(conv_id)) != int(entry.get("run_generation") or 0):
+            log.info(
+                "detached-process notification for pid %s dropped: its run "
+                "(gen %s) was superseded", pid, entry.get("run_generation"),
+            )
+            return
+        text = await _notification_text(entry)
+        outcome = await _deliver(
+            int(conv_id), text,
+            int(entry.get("run_generation") or 0),
+        )
+        log.info("detached-process exit pid=%s conv=%s delivered=%s",
+                 pid, conv_id, outcome)
+        delivered.append({"pid": pid, "conversation_id": int(conv_id),
+                          "outcome": outcome})
+
+    with _lock:
+        # A claimed row that reached the pending list anyway (a race) is
+        # dropped, never delivered (review #1112).
+        handoff = [e for e in _pending if not e.get("stopped")]
+        _pending.clear()
+        stale: list[dict] = []
+        for pid, entry in list(_REGISTRY.items()):
+            if entry.get("stopped"):
+                # A caller-requested stop: claimed, never notified. Drop it
+                # -- but only once any kill has finished: a row still being
+                # killed is retained so a failed kill can restore it
+                # (review #1112). stop_process pops it on the outcome.
+                if not entry.get("stopping"):
+                    _REGISTRY.pop(pid, None)
+                continue
+            if not _still_ours(pid, entry.get("create_time")):
+                _REGISTRY.pop(pid, None)
+                # A row that is no longer OUR process (the PID was reused by
+                # a stranger) is stale, not an exit of ours: dropped with no
+                # completion. Only a genuinely dead process may notify.
+                if _alive(pid):
+                    continue
+                stale.append(entry)
+    for entry in handoff + stale:
+        try:
+            await _handle(entry)
+        except Exception:  # noqa: BLE001 - one bad row must not stall the sweep
+            log.exception("detached-process notification for pid %s failed",
+                          entry.get("pid"))
+    return delivered
+
+
+async def _watch_loop() -> None:
+    """The lifespan task: sweep the registry while any row exists, forever.
+    Every per-sweep failure is contained here (log and continue) -- the
+    watcher degrades, the backend never notices it exists."""
+    try:
+        while True:
+            await asyncio.sleep(WATCHER_TICK_SECONDS)
+            with _lock:
+                # Both surfaces gate a sweep: a list read can prune the LAST
+                # dead row into ``_pending``, leaving the registry empty with
+                # a completion waiting -- skipping on _REGISTRY alone would
+                # strand it until another process starts (review #1112).
+                has_work = bool(_REGISTRY) or bool(_pending)
+            if not has_work:
+                continue
+            try:
+                await _sweep_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - keep the watch alive
+                log.exception("detached-process watcher sweep failed")
+    except asyncio.CancelledError:
+        raise
+
+
+def start_process_watcher() -> bool:
+    """Start the completion-watcher task. Idempotent; called from the FastAPI
+    lifespan (a desktop backend always wants it -- every spawn_detached in
+    the process owes its conversation a completion notice)."""
+    global _task, _loop
+    if _task is not None and not _task.done():
+        return True
+    try:
+        _loop = asyncio.get_running_loop()
+    except RuntimeError:
+        log.warning("no running event loop; detached-process watcher not started")
+        return False
+    _task = asyncio.create_task(_watch_loop())
+    return True
+
+
+def stop_process_watcher() -> None:
+    """Cancel the watcher task (backend shutdown). Notification runs already
+    in flight finish naturally: the per-conversation run lock owns them."""
+    global _task
+    if _task is not None:
+        _task.cancel()
+        _task = None
+    _loop = None
 
 # Windows creation flags, taken from the subprocess module so the value is
 # exactly what the platform's CreateProcess honors, with 0 as the non-Windows
@@ -217,15 +804,23 @@ def _resolve_log_path(workspace: str, log_path: str | None) -> str:
     return p
 
 
-def _record(pid, *, command, cwd, log_path, conversation_id) -> dict:
+_spawn_seq = 0  # per-spawn identity for the watcher's claim key (below)
+
+
+def _record(pid, *, command, cwd, log_path, conversation_id,
+            run_generation=None) -> dict:
+    global _spawn_seq
+    _spawn_seq += 1
     entry = {
         "pid": pid,
+        "spawn_id": _spawn_seq,
         "command": command,
         "cwd": cwd,
         "log_path": log_path,
         "started": time.time(),
         "create_time": _create_time(pid),
         "conversation_id": conversation_id,
+        "run_generation": run_generation,
     }
     with _lock:
         _REGISTRY[pid] = entry
@@ -254,15 +849,41 @@ def _prune_dead() -> None:
     """Drop registry rows whose process is gone, so the list never accumulates
     dead entries (used by list_processes; keeps the registry honest). A row
     whose PID was reused by a different process is dropped too -- it is not
-    alive as *our* process."""
+    alive as *our* process.
+
+    Issue #1105: a pruned row's exit is not lost -- it moves to ``_pending``
+    for the watcher's next sweep to claim and deliver. Without the hand-off
+    the list read would eat the completion before the watcher ever saw it.
+    Rows that stop_process already claimed are marked ``stopped`` and drop
+    silently: the caller asked for the stop, so a completion notice would be
+    noise."""
     stale = [
-        pid for pid, entry in list(_REGISTRY.items())
+        (pid, entry) for pid, entry in list(_REGISTRY.items())
         if not _still_ours(pid, entry.get("create_time"))
     ]
     if stale:
         with _lock:
-            for pid in stale:
+            for pid, entry in stale:
+                # A row a stop_process is still killing is RETAINED until
+                # the kill outcome is known (review #1112): a prune that
+                # drops it mid-kill loses the row, and when the kill then
+                # fails the mark-clearing has nothing to restore -- the
+                # process runs on, unnotified forever. stop_process's own
+                # pop is the outcome handler.
+                if entry.get("stopping"):
+                    continue
                 _REGISTRY.pop(pid, None)
+                # The pending handler honors the mark (review #1112): a
+                # claimed row never hands its exit over for delivery.
+                if entry.get("stopped") or not entry.get("conversation_id"):
+                    continue
+                # A reused-PID row (alive but no longer ours) is stale, not
+                # an exit: dropped without a completion hand-off.
+                if _alive(pid):
+                    continue
+                _pending.append(entry)
+                while len(_pending) > _PENDING_CAP:
+                    _pending.pop(0)
 
 
 async def _wait_for_port(port: int, timeout: float, proc=None) -> bool:
@@ -290,13 +911,63 @@ async def _wait_for_port(port: int, timeout: float, proc=None) -> bool:
         await asyncio.sleep(_READINESS_POLL_INTERVAL)
 
 
-def _log_tail(path: str, lines: int = 20) -> str:
+# Notification-tail bounds: at most this many bytes are read from the end of
+# the log, and the text embedded in a notification is capped on top of the
+# line count -- a huge log, or one gigantic line, cannot bloat the watcher or
+# the transcript (review #1112).
+_TAIL_READ_BYTES = 256 * 1024
+_TAIL_TEXT_CAP = 8192
+
+
+def _log_tail_sync(path: str, lines: int = NOTIFY_TAIL_LINES) -> str:
+    """Byte-bounded tail of ``path``: exactly ``_TAIL_READ_BYTES`` from the
+    end of the file (one fixed-size read, so a log that grows mid-read
+    cannot push the read past the bound), never a full-file read.
+
+    A leading partial line is dropped only when it is really partial (the
+    window started before a line break); a file whose last line is longer
+    than the whole window keeps its end -- discarding a long final line
+    would report the log as empty (review #1112)."""
     try:
-        with open(path, "r", errors="replace") as fh:
-            data = fh.read()
+        # Binary read: the window is measured in bytes and decoded here, so
+        # a log without a trailing newline (or a single giant line) never
+        # trips a text-mode readline that swallows the whole tail.
+        with open(path, "rb") as fh:
+            try:
+                size = fh.seek(0, os.SEEK_END)
+                start = max(0, size - _TAIL_READ_BYTES)
+                fh.seek(start)
+                data = fh.read(_TAIL_READ_BYTES).decode("utf-8", "replace")
+            except OSError:
+                return ""
+        if start > 0:
+            if "\n" in data:
+                # The window began inside a line: drop that partial first
+                # line -- but only when a SECOND break proves a real line
+                # follows it. A window whose only break is at the very end
+                # is the tail of a single long final line (its own newline
+                # landed exactly on the boundary); dropping it would report
+                # the log as empty (review #1112).
+                head, sep, rest = data.partition("\n")
+                if rest and "\n" in rest:
+                    data = rest
+            # Trailing newline stripped on the text path before too, and
+            # the cap counts text, not the line break.
+            data = data.rstrip("\r\n")
+        # The last ``lines`` lines of the window (the notification's
+        # line-count bound, on top of the byte and text caps).
+        data = "".join(data.splitlines(keepends=True)[-lines:]).rstrip("\r\n")
     except OSError:
         return ""
-    return "\n".join(data.splitlines()[-lines:])
+    if len(data) > _TAIL_TEXT_CAP:
+        data = "...\n" + data[-_TAIL_TEXT_CAP:]
+    return data
+
+
+async def _log_tail(path: str, lines: int = NOTIFY_TAIL_LINES) -> str:
+    """The watcher-path tail: same bounded read as ``_log_tail_sync`` but
+    off the event loop (the notification text is built inside ``_sweep_once``)."""
+    return await asyncio.to_thread(_log_tail_sync, path, lines)
 
 
 async def spawn_detached(
@@ -381,7 +1052,8 @@ async def spawn_detached(
         fh.close()
 
     _record(proc.pid, command=str(command), cwd=str(cwd),
-            log_path=log_file, conversation_id=conversation_id)
+            log_path=log_file, conversation_id=conversation_id,
+            run_generation=_generation_of(conversation_id) if conversation_id else None)
 
     log.info("spawn_detached pid=%s cmd=%s log=%s", proc.pid, str(command), log_file)
 
@@ -398,7 +1070,7 @@ async def spawn_detached(
                     f"port {int(ready_port)} did not accept a connection within "
                     f"{timeout:g}s; tail of {log_file}:"
                 ),
-                "log_tail": _log_tail(log_file),
+                "log_tail": _log_tail_sync(log_file),
             }
 
     return {
@@ -468,36 +1140,117 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
     # spawned (matching creation time); a mismatch means the row is stale.
     if not _same_process(pid, entry.get("create_time")):
         with _lock:
-            _REGISTRY.pop(pid, None)
+            # Round 6: only remove the row THIS stop captured -- the
+            # identity check proved the pid moved, but a new spawn can
+            # already have re-registered the slot; popping by pid alone
+            # would delete the replacement row.
+            if _REGISTRY.get(pid) is entry:
+                _REGISTRY.pop(pid, None)
         return {"stopped": False, "error": f"pid {pid} no longer belongs to the spawned process"}
+
+    # #1105: a caller-requested stop is not a completion the conversation
+    # needs to hear about -- but the flags must be set BEFORE the kill is
+    # awaited: the worker thread can kill the child while we await, and a
+    # watcher sweep or list prune in that window would otherwise claim,
+    # deliver or drop the row while the outcome is unknown (review #1112).
+    # ``stopping`` retains the row (sweep, prune) until the outcome is
+    # known; ``stopped`` suppresses the notification everywhere.
+    #
+    # Review #1112 round 5: overlapping stops share the row. A failed kill
+    # clears the marks only when NO stop is still in flight -- otherwise a
+    # concurrent successful kill's row could be seen by the sweep as an
+    # unmarked dead process and notified as a normal exit (the caller
+    # asked for the stop). ``_stops_in_flight`` refcounts the attempts.
+    entry["stopping"] = True
+    entry["stopped"] = True
+    entry["_stops_in_flight"] = int(entry.get("_stops_in_flight") or 0) + 1
 
     # _kill_tree runs taskkill (Windows) or killpg (POSIX) with a timeout, so
     # it blocks. Run it in a worker thread; keep the registry lookup, the
     # process-identity check, and the failure handling in the coroutine. This
     # route is awaited by POST /api/processes/stop, so a long kill must not
     # stall the event loop and other in-flight requests.
-    killed = await asyncio.to_thread(_kill_tree, pid)
+    #
+    # Review #1112 round 5: the caller's task can be CANCELLED while the
+    # kill is in flight (the turn's Stop action, a client disconnect) --
+    # the worker thread finishes, but a cancelled coroutine never applies
+    # the result, stranding the marks (the sweep and prune retain the row
+    # forever, and a failed kill's later real exit goes unreported). The
+    # kill is SHIELDED and the outcome settled by a task that survives the
+    # cancellation: the caller gets its result or its CancelledError, but
+    # the registry always reaches a settled state.
+    kill_task = asyncio.ensure_future(asyncio.to_thread(_kill_tree, pid))
 
-    # Keep the row and refuse to report success when the kill failed and the
-    # PID is still alive: the process keeps running, so the row must survive
-    # (a retry can still stop it, and the duplicate check still sees it).
-    if not killed and _alive(pid):
+    def _settle(killed: bool) -> dict:
+        """Apply the kill outcome to the row. Returns the caller's result
+        dict. Runs exactly once per stop attempt, cancellation or not."""
+        entry["_stops_in_flight"] = max(
+            0, int(entry.get("_stops_in_flight") or 1) - 1)
+        if not killed and _alive(pid):
+            if entry.get("_stops_in_flight"):
+                # The kill failed and the process is alive, but ANOTHER
+                # stop is still in flight: keep the row and the marks --
+                # that stop will settle the row. Clearing them here
+                # would let the sweep see an unmarked dead row and
+                # notify a normal exit for a stopped process (review
+                # #1112 round 5).
+                return {
+                    "stopped": False,
+                    "pid": int(pid),
+                    "killed": False,
+                    "error": "kill failed; the process is still running",
+                }
+            # Keep the row and refuse to report success when the kill
+            # failed and the PID is still alive: the process keeps
+            # running, so the row must survive (a retry can still stop
+            # it, and the duplicate check still sees it). The
+            # stop-in-progress mark comes off with it: the process is
+            # alive and the caller never got their stop, so a later
+            # real exit is a completion the conversation is still owed.
+            entry["stopped"] = False
+            entry["stopping"] = False
+            return {
+                "stopped": False,
+                "pid": int(pid),
+                "killed": False,
+                "error": "kill failed; the process is still running",
+            }
+        with _lock:
+            # Any path that still sees the row (a late prune, a racing
+            # sweep) drops it silently: the caller asked for the stop.
+            # Round 6: remove ONLY the row this stop captured -- a
+            # cancelled stop can settle long after the kill, and a new
+            # spawn may have re-registered the same pid by then. Popping
+            # by pid alone would delete the replacement row: it would
+            # vanish from the listing, be unstoppable through the
+            # registry, and never notify its completion.
+            if _REGISTRY.get(pid) is entry:
+                _REGISTRY.pop(pid, None)
         return {
-            "stopped": False,
+            "stopped": True,
             "pid": int(pid),
-            "killed": False,
-            "error": "kill failed; the process is still running",
+            "command": entry.get("command"),
+            "killed": killed,
         }
 
-    with _lock:
-        _REGISTRY.pop(pid, None)
+    try:
+        killed = await asyncio.shield(kill_task)
+    except asyncio.CancelledError:
+        # The caller is gone; the registry still owes a settled state.
+        # Settle from the (still-running or finished) kill task without
+        # propagating a result to anyone.
+        async def _settle_after_cancel() -> None:
+            try:
+                _settle(await kill_task)
+            except Exception:  # noqa: BLE001 - the settle must not raise
+                log.exception("detached stop settle after cancel on %s "
+                              "failed", pid)
 
-    return {
-        "stopped": True,
-        "pid": int(pid),
-        "command": entry.get("command"),
-        "killed": killed,
-    }
+        task = asyncio.ensure_future(_settle_after_cancel())
+        _run_tasks.add(task)
+        task.add_done_callback(_run_tasks.discard)
+        raise
+    return _settle(killed)
 
 
 def list_processes() -> list[dict]:
@@ -594,7 +1347,17 @@ SCHEMAS = [
                 "optional working dir, and an optional ready_port to wait on "
                 "(the call blocks until that TCP port accepts a connection, "
                 "replacing a sleep-then-check). Returns the PID and log path; "
-                "read the log with read_file. Use stop_process to end it."
+                "read the log with read_file. Use stop_process to end it. "
+                # Review #1112: the task-notification promise below is a
+                # LOCAL-workspace promise. get_schemas()/get_help() swap
+                # this exact clause for the completion-check workflow on a
+                # remote target (tools._NOTIFY_CLAUSES) -- keep the copy in
+                # sync with that table.
+                "You do NOT need to wait on or poll the process: when it "
+                "exits, this conversation receives a task-notification "
+                "message with the exit status and the log path -- detach and "
+                "continue with other work, and the notification tells you "
+                "when it ends."
             ),
             "parameters": {
                 "type": "object",

@@ -744,7 +744,14 @@ async def repair_bare_model_scopes() -> dict:
     migration chain: it needs live provider catalogs (HTTP), and get_db runs
     on every API call â€” probing /models per request would be unacceptable.
     Hosted by lifespan instead (once per boot, before the scheduler starts);
-    tests invoke it directly and reset the flag themselves."""
+    tests invoke it directly and reset the flag themselves.
+
+    #1110 early return: the four scope columns are COUNT-ed first, and when
+    no bare id exists the function returns before ANY provider HTTP call.
+    On a database repaired on an earlier boot this removes every HTTP call
+    (and their 4 s/3 s timeouts) from the lifespan, so the server accepts
+    its first request without waiting on offline providers. The repair
+    itself is unchanged when bare rows exist."""
     global _repair_scope_done
     if _repair_scope_done:
         return {"repaired": 0, "skipped": True}
@@ -752,6 +759,21 @@ async def repair_bare_model_scopes() -> dict:
 
     from backend.agent.config import load_config
     from backend.agent.providers import list_all_models
+
+    # #1110: scan first, HTTP only when there is something to repair. Same
+    # predicate as the repair loop below, one COUNT per column.
+    async with open_db() as db:
+        bare = 0
+        for table in ("conversations", "agents"):
+            for col in ("model", "subagent_model"):
+                cur = await db.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}"
+                    f" WHERE {col} != '' AND {col} NOT LIKE '%::%'"
+                )
+                row = await cur.fetchone()
+                bare += row["n"]
+        if bare == 0:
+            return {"repaired": 0, "found": 0}
 
     cfg = load_config()
     active = cfg.get("active_provider") or ""
@@ -1134,6 +1156,41 @@ async def get_conversation(conversation_id: int) -> dict | None:
     if result is None:
         return None
     return result
+
+
+# #1116: the single-row meta read. The wide columns (frozen_system_prompt,
+# compaction_summary, persisted_skill_tail, system_prompt_override,
+# frozen_voice_gate, compaction_watermark, ...) are deliberately NOT in this
+# projection: several hot callers (the 5 s /api/agents poll's _agent_view,
+# the context endpoint, the title generator, the scheduler/wake/detached
+# fire paths, the turn-start scope resolution) read only these scalar
+# identity/routing columns, and SELECT * made every one of those reads drag
+# the frozen prompt head (25.8 MiB across rows on the live DB) through the
+# page cache. If a caller ever needs a wide column, it keeps get_conversation
+# - do not widen this list again.
+_CONVERSATION_META_COLUMNS = (
+    "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
+    " subagent_model, session_goal, session_todos, context_tokens,"
+    " context_model, cost_spent, completion_tokens_total"
+)
+
+
+async def get_conversation_meta(conversation_id: int) -> dict | None:
+    """The narrow single-row read: identity + routing columns only.
+
+    Same contract as get_conversation (None when the row is gone) without
+    the wide columns. Callers that need frozen_system_prompt /
+    compaction_summary / persisted_skill_tail / system_prompt_override /
+    compaction_watermark must use get_conversation.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            f"SELECT {_CONVERSATION_META_COLUMNS}"
+            " FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
 
 
 async def _get_conversation_row(conversation_id: int) -> dict | None:
@@ -1950,6 +2007,12 @@ async def get_messages(conversation_id: int):
         return rows
 
 
+# #1115: how many rows of rejection headroom one candidate window carries
+# (see search_all_workspaces). A named constant so the bound is legible
+# at every use site.
+_WINDOW_MULTIPLIER = 10
+
+
 def _build_fts_query(query: str):
     """Build the FTS5 query string and fuzzy fallback for a user query."""
     query = str(query or "").strip()
@@ -2172,6 +2235,15 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
 
     # No workspace filter — all conversations. Join on conversations
     # for title, but do not filter by workspace.
+    #
+    # #1115: the LIMIT lives in the SQL, not in Python. Without it,
+    # SQLite materializes and rank-sorts the ENTIRE match set before
+    # the first row is read (measured on the live DB: a fuzzy trigram
+    # query matching 258k rows cost 4.8 s to fetch whole, vs ~0.4 s
+    # with the limit pushed down). The window is a bounded multiple of
+    # max_results so the early-break loop below can still advance past
+    # a rejected candidate; when a window fills without overflowing the
+    # result set, the next window resumes after it (OFFSET).
     ranked_sql = """
         SELECT m.id, m.conversation_id, c.title, m.role, m.content,
                m.tool_calls, m.tool_call_id, m.sub_agent_transcript,
@@ -2180,7 +2252,8 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
         JOIN messages m ON m.id = conversation_search_index.rowid
         JOIN conversations c ON c.id = m.conversation_id
         WHERE conversation_search_index MATCH ?
-        ORDER BY conversation_search_index.rank ASC
+        ORDER BY conversation_search_index.rank ASC, m.id ASC
+        LIMIT ? OFFSET ?
     """
     search_queries = []
     if fts_query and fts_query != '""':
@@ -2188,6 +2261,16 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
     if fuzzy_query:
         search_queries.append(fuzzy_query)
 
+    # Bounded candidate window per leg, and a hard cap on the number of
+    # windows: a leg that rejects candidates window after window (or a
+    # match set of fully-empty-text rows) must not page through the whole
+    # set - each OFFSET window re-runs the rank sort, so unbounded paging
+    # would be quadratic where the old single streaming scan was linear.
+    # _WINDOW_MULTIPLIER rows of rejection headroom is generous: the
+    # excerpt check rejects only fully-empty-text rows (96 of 287k on the
+    # live DB), so one window almost always fills with candidates.
+    window = max_results * _WINDOW_MULTIPLIER
+    max_windows = 4
     candidates = []
     stopped = False
     async with open_db() as db:
@@ -2197,22 +2280,35 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
             # Restrict to transcript content fields; conversation_id is
             # indexed but we don't want numeric queries matching IDs
             # instead of actual message content.
-            cur = await db.execute(
-                ranked_sql,
-                (f"{{content tool_calls tool_call_id sub_agent_transcript}} : ({sq})",),
-            )
-            while len(candidates) <= max_results:
-                row = await cur.fetchone()
-                if row is None:
+            match_expr = f"{{content tool_calls tool_call_id sub_agent_transcript}} : ({sq})"
+            offset = 0
+            exhausted = False
+            windows = 0
+            while not exhausted and windows < max_windows:
+                windows += 1
+                cur = await db.execute(
+                    ranked_sql, (match_expr, window, offset),
+                )
+                window_rows = 0
+                while window_rows < window:
+                    row = await cur.fetchone()
+                    if row is None:
+                        # The match set ended inside this window.
+                        exhausted = True
+                        break
+                    window_rows += 1
+                    excerpt = _make_excerpt(row, query, words)
+                    if excerpt is not None:
+                        candidates.append(excerpt)
+                        if len(candidates) > max_results:
+                            stopped = True
+                            break
+                await cur.close()
+                if stopped:
                     break
-                excerpt = _make_excerpt(row, query, words)
-                if excerpt is not None:
-                    candidates.append(excerpt)
-                else:
+                if exhausted:
                     break
-            await cur.close()
-            if len(candidates) > max_results:
-                stopped = True
+                offset += window
 
     # Classify each result by kind: chat, tool, or sub-agent
     matches = []
