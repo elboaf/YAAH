@@ -2026,7 +2026,9 @@ def _pending_acked(rec: dict) -> bool:
     bounds how long the gate WAITS for un-acked clients - it does NOT
     bound how long an indicator can stay stale (in the shared-conversation
     case one ack releases the gate immediately, stale chip and all; the
-    stale chip self-heals via the client's own 2 s config re-read).
+    stale chip self-heals on the client's next SUCCESSFUL config re-read
+    (best-effort - AccessModeSync ignores failed reads, so staleness has
+    no hard bound while the backend is unreachable)).
     A client that never polls
     contributes no entry and cannot wedge the wait; an empty registry (no
     interactive stream anywhere) is vacuously acked - nothing is watching.
