@@ -224,9 +224,71 @@ def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
     task.add_done_callback(_run_tasks.discard)
 
 
+def deliver_notices(conversation_id: int, items: list[dict], *,
+                    workspace: str, model: str = "", effort=None,
+                    subagent_scope: str = "") -> None:
+    """Server-side continuation for generation-STAMPED queue items (#1133).
+
+    A queued detached notice that survives into a run-end drain must never
+    round-trip through the client: the client re-send path carries no stamp,
+    persists the notice as ordinary user text, and advances the generation --
+    which claim-and-drops sibling spawns' completions stamped with the older
+    generation. This entry point hands the stamped items to
+    ``_followup_turn`` instead: it rechecks each stamp against the CURRENT
+    generation before persistence (a superseded notice is dropped there) and
+    fires the follow-up turn with ``is_notification=True`` -- a continuation
+    that does NOT advance the generation, so sibling spawns stay eligible.
+
+    The caller (``loop._handoff_end_items``) has already REMOVED the items
+    from the queue, so a re-queue by ``_followup_turn``'s claim race keeps
+    the stamps and the next drain drops or delivers them correctly.
+
+    Scope: the caller's turn scope is authoritative. A notice item can
+    outlive the turn that queued it (a queued message survives into a later
+    run's end drain), so a caller passing a BLANK model/effort falls back
+    to the conversation row's own scope -- the same resolution ``_deliver``
+    uses -- rather than firing the follow-up on the global default.
+    """
+    if not items:
+        return
+    task = asyncio.create_task(
+        _deliver_notices_turn(conversation_id, items,
+                              workspace=workspace, model=model,
+                              effort=effort, subagent_scope=subagent_scope)
+    )
+    _run_tasks.add(task)
+    task.add_done_callback(_run_tasks.discard)
+
+
+async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
+                                workspace: str, model: str, effort,
+                                subagent_scope: str) -> None:
+    """Resolve the fire scope when the caller passed a blank one, then hand
+    the stamped items to ``_followup_turn`` (see ``deliver_notices``)."""
+    from backend.db.database import get_conversation
+
+    conv = await get_conversation(conversation_id)
+    if not model or effort is None or not workspace:
+        from backend.main import _resolve_turn_scope
+
+        row_model, row_effort, row_scope = _resolve_turn_scope(conv)
+        model = model or row_model
+        effort = row_effort if effort is None else effort
+        subagent_scope = subagent_scope or row_scope
+    if not workspace:
+        workspace = str((conv or {}).get("workspace") or "")
+    await _followup_turn(
+        conversation_id, items,
+        workspace=workspace, model=model, effort=effort,
+        subagent_scope=subagent_scope,
+        user_meta={"detached_notice_handoff": True},
+    )
+
+
 async def _followup_turn(conversation_id: int, items: list[dict], *,
                          workspace: str, model: str, effort,
-                         subagent_scope: str) -> None:
+                         subagent_scope: str,
+                         user_meta: dict | None = None) -> None:
     """Deliver the items a notification turn handed off (messages the user
     queued during its final model call) as a follow-up turn, WITHOUT
     waiting for an unrelated one (review #1112).
@@ -299,6 +361,7 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 # a continuation of the conversation's run family, not a
                 # superseding user run -- no generation stamp.
                 is_notification=True,
+                user_meta=user_meta,
             ):
                 accepted = True
                 if '"kind": "busy"' in line or '"kind":"busy"' in line:

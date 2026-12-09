@@ -1473,6 +1473,61 @@ def steer_agent(conversation_id: int) -> bool:
     return True
 
 
+def _handoff_end_items(
+    conversation_id: int,
+    *,
+    workspace: str,
+    model_override: str = "",
+    effort_override: str | None = None,
+    subagent_scope: str = "",
+) -> list[dict]:
+    """Split a run-end drain for the ``queued_autosend`` hand-off (#1133).
+
+    Ordinary queued messages (no ``run_generation`` stamp) keep the client
+    hand-off and are returned for the wire event. Generation-stamped items
+    are detached NOTICES: re-sending them through the client would persist
+    them as ordinary user text when the generation has moved on, and the
+    send itself would advance the generation -- claim-and-dropping sibling
+    spawns' completions stamped with the older generation. Stamped items
+    instead go to a server-side continuation (``detached.deliver_notices``)
+    that rechecks the stamp before persistence and fires the follow-up turn
+    WITHOUT a generation stamp. Best-effort: a scheduling failure re-queues
+    the notices (stamps kept) rather than losing them; the client hand-off
+    then carries nothing.
+    """
+    # #1133: split BEFORE the stale filter -- _drain_queue drops stamped
+    # items whose generation has moved on (correct for the boundary/injection
+    # paths), but the run-end hand-off must route EVERY stamped item to the
+    # server-side continuation, which rechecks the stamp itself. Draining
+    # with the filter first would silently swallow a live notice whenever
+    # the conversation's generation moved on between the notice's queue
+    # time and this drain.
+    items = _message_queues.get(conversation_id) or []
+    if items:
+        _message_queues[conversation_id] = []
+    stamped = [it for it in items if it.get("run_generation") is not None]
+    plain = [it for it in items if it.get("run_generation") is None]
+    if stamped:
+        from backend.agent import detached as _detached
+
+        try:
+            _detached.deliver_notices(
+                conversation_id,
+                stamped,
+                workspace=workspace,
+                model=model_override,
+                effort=effort_override,
+                subagent_scope=subagent_scope,
+            )
+        except Exception:  # noqa: BLE001 - a failed split must not lose the notices
+            log.exception(
+                "server-side notice continuation for %s failed; re-queueing",
+                conversation_id,
+            )
+            _detached._requeue_items(conversation_id, items)
+    return plain
+
+
 def _drain_queue(conversation_id: int) -> list[dict]:
     items = _message_queues.get(conversation_id) or []
     if items:
@@ -3914,7 +3969,16 @@ async def _run_agent_claimed(
                 _ext.add_done_callback(_extract_done)
                 # Natural-completion auto-send (#7): anything still queued
                 # rides home as a queued_autosend hand-off before done.
-                remaining = _drain_queue(conversation_id)
+                # #1133: generation-stamped items (detached notices) are
+                # split off first - they must never round-trip through the
+                # client as ordinary user text.
+                remaining = _handoff_end_items(
+                    conversation_id,
+                    workspace=turn_workspace,
+                    model_override=model_override,
+                    effort_override=effort_override,
+                    subagent_scope=subagent_scope,
+                )
                 if remaining:
                     yield _ndjson({"type": "queued_autosend", "items": remaining})
                 async for _fev in _finalize_file_changes():
@@ -4775,7 +4839,14 @@ async def _run_agent_claimed(
                     "skills": inj.get("skills", []),
                 }
             )
-        remaining = _drain_queue(conversation_id)
+        # #1133: stamped notices split off to the server-side continuation.
+        remaining = _handoff_end_items(
+            conversation_id,
+            workspace=turn_workspace,
+            model_override=model_override,
+            effort_override=effort_override,
+            subagent_scope=subagent_scope,
+        )
         if remaining and not cancel_ev.is_set():
             yield _ndjson({"type": "queued_autosend", "items": remaining})
 
@@ -4814,8 +4885,15 @@ async def _run_agent_claimed(
         except Exception:  # noqa: BLE001
             pass
         yield _ndjson({"type": "error", "message": str(e)})
+        # #1133: stamped notices split off to the server-side continuation.
         if not cancel_ev.is_set():
-            remaining = _drain_queue(conversation_id)
+            remaining = _handoff_end_items(
+                conversation_id,
+                workspace=turn_workspace,
+                model_override=model_override,
+                effort_override=effort_override,
+                subagent_scope=subagent_scope,
+            )
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     except Exception as e:  # noqa: BLE001
@@ -4833,8 +4911,15 @@ async def _run_agent_claimed(
         except Exception:  # noqa: BLE001
             pass
         yield _ndjson({"type": "error", "message": f"{type(e).__name__}: {e}"})
+        # #1133: stamped notices split off to the server-side continuation.
         if not cancel_ev.is_set():
-            remaining = _drain_queue(conversation_id)
+            remaining = _handoff_end_items(
+                conversation_id,
+                workspace=turn_workspace,
+                model_override=model_override,
+                effort_override=effort_override,
+                subagent_scope=subagent_scope,
+            )
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     finally:
