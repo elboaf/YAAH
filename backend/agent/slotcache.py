@@ -1037,6 +1037,15 @@ async def _flush_inner(
         # the next gate's hot-check matches exactly as with a fresh
         # save. No measurement (usage None / no prompt_tokens) or no
         # prior entry: always save (the conservative direction).
+        # The skip additionally requires:
+        # - the ledger entry's prompt_key equals base_name: a changed
+        #   identity (e.g. plan mode flips the tools list) must refresh
+        #   the checkpoint, or the ledger would keep the old key and
+        #   the bin would be rejected after sibling eviction/restart.
+        # - nonnegative growth: compaction SHRINKS the context, so a
+        #   negative delta under this guard would keep a pre-compaction
+        #   bin in place for another CONV_SAVE_MIN_TOKEN_GROWTH tokens
+        #   while the compacted prompt would barely match it.
         prev_entry = _bin_entry(ledger, bin_name)
         measured = None
         if isinstance(usage, dict):
@@ -1044,17 +1053,20 @@ async def _flush_inner(
                 measured = int(usage.get("prompt_tokens"))
             except (TypeError, ValueError):
                 measured = None
+        growth = None
+        if prev_entry is not None and measured is not None:
+            growth = measured - int(prev_entry.get("n_tokens") or 0)
         if (
             prev_entry is not None
-            and measured is not None
-            and measured - int(prev_entry.get("n_tokens") or 0)
-            < CONV_SAVE_MIN_TOKEN_GROWTH
+            and prev_entry.get("prompt_key") == base_name
+            and growth is not None
+            and 0 <= growth < CONV_SAVE_MIN_TOKEN_GROWTH
         ):
             log.info(
                 "slotcache: conv %s grew %d tokens since last save "
                 "(< %d) - skipping the rewrite",
                 conversation_id,
-                measured - int(prev_entry.get("n_tokens") or 0),
+                growth,
                 CONV_SAVE_MIN_TOKEN_GROWTH,
             )
             await _record_post_task(api_base, preset, conversation_id, base_name)

@@ -818,6 +818,93 @@ async def test_flush_saves_when_no_usage_measurement(
 
 
 @pytest.mark.asyncio
+async def test_flush_saves_when_identity_changed_or_growth_negative(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1123 review round: the growth-skip guard has two extra
+    conditions. (a) The ledger entry's prompt_key must equal the current
+    base_name - a changed identity (plan mode flips the tools list)
+    must refresh the checkpoint, or the ledger keeps the old key and a
+    cold restore rejects the bin. (b) Growth must be nonnegative -
+    compaction SHRINKS the context, and a negative delta under the
+    guard would keep a pre-compaction bin in place while the compacted
+    prompt barely matches it."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+    _fake_chat(monkeypatch, [])
+
+    # Establish a saved conv entry under the TOOLS identity.
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 5000},
+        tools=TOOLS,
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    # The recorded prompt_key is the TOOLS head; growth measured against
+    # the fake save's n_saved (120).
+
+    def saves():
+        return sum(
+            1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+        )
+
+    before = saves()
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+
+    # (b) Negative growth (compaction): measured below the recorded
+    # count. Must SAVE, not skip.
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 100},
+        tools=TOOLS,
+    )
+    assert saves() == before + 1
+
+    # (a) Changed identity: a different tools list -> different
+    # base_name. Even with small positive growth, the skip must not
+    # apply and the fresh save refreshes the ledger's prompt_key.
+    before = saves()
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    other_tools = [dict(t) for t in TOOLS]
+    other_tools[0]["function"]["name"] = other_tools[0]["function"]["name"] + "_x"
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 200},
+        tools=other_tools,
+    )
+    assert saves() == before + 1
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    new_base = sc.base_bin_name(
+        "http://h:8080/v1", "x2.m", "S" * 2000, other_tools
+    )
+    assert entry["prompt_key"] == new_base
+
+    # And with the SAME new identity + small growth, the skip applies
+    # again (the guard is not simply disabled for new keys).
+    before = saves()
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 210},
+        tools=other_tools,
+    )
+    assert saves() == before
+
+
+@pytest.mark.asyncio
 async def test_flush_records_post_task_even_when_save_fails(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
