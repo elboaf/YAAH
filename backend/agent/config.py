@@ -338,9 +338,16 @@ def set_active_model(provider: str, model: str):
 
 
 def set_last_workspace(workspace: str):
-    """Remember the workspace the UI last used (Q: persist across restarts)."""
+    """Remember the workspace the UI last used (Q: persist across restarts).
+
+    Issue #1109: this runs on EVERY turn. Skip the write when the stored
+    value already matches (casefold: the registry dedupes paths
+    case-insensitively, so C:/Proj and c:/proj are the same workspace) -
+    two turns in the same workspace cause one write, not two."""
     ws = (workspace or "").strip()
     if not ws or ws == ".":
+        return
+    if (load_config().get("last_workspace") or "").strip().casefold() == ws.casefold():
         return
     save_config({"last_workspace": ws})
 
