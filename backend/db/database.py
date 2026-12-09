@@ -744,7 +744,14 @@ async def repair_bare_model_scopes() -> dict:
     migration chain: it needs live provider catalogs (HTTP), and get_db runs
     on every API call â€” probing /models per request would be unacceptable.
     Hosted by lifespan instead (once per boot, before the scheduler starts);
-    tests invoke it directly and reset the flag themselves."""
+    tests invoke it directly and reset the flag themselves.
+
+    #1110 early return: the four scope columns are COUNT-ed first, and when
+    no bare id exists the function returns before ANY provider HTTP call.
+    On a database repaired on an earlier boot this removes every HTTP call
+    (and their 4 s/3 s timeouts) from the lifespan, so the server accepts
+    its first request without waiting on offline providers. The repair
+    itself is unchanged when bare rows exist."""
     global _repair_scope_done
     if _repair_scope_done:
         return {"repaired": 0, "skipped": True}
@@ -752,6 +759,21 @@ async def repair_bare_model_scopes() -> dict:
 
     from backend.agent.config import load_config
     from backend.agent.providers import list_all_models
+
+    # #1110: scan first, HTTP only when there is something to repair. Same
+    # predicate as the repair loop below, one COUNT per column.
+    async with open_db() as db:
+        bare = 0
+        for table in ("conversations", "agents"):
+            for col in ("model", "subagent_model"):
+                cur = await db.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}"
+                    f" WHERE {col} != '' AND {col} NOT LIKE '%::%'"
+                )
+                row = await cur.fetchone()
+                bare += row["n"]
+        if bare == 0:
+            return {"repaired": 0, "found": 0}
 
     cfg = load_config()
     active = cfg.get("active_provider") or ""
