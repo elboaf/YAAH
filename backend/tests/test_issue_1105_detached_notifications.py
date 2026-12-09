@@ -37,19 +37,45 @@ from backend.db.database import create_conversation
 _test_procs: list = []
 
 _real_alive = detached._alive
+_real_create_time = detached._create_time
+
+
+# Pids _spawn recorded as SYNTHETIC registry rows (the fixed 42xx values):
+# they never touch the real process table. A pid the tests registered as a
+# real Popen child (_test_procs) always defers to the real probe, and a pid
+# neither marked nor registered (an execute_tool-spawned child) also defers
+# to the real probe -- it IS a real child. The old <10000 threshold
+# misclassified a real child whose pid landed below it (review #1112 round
+# 5): selection is by test context now, not by a pid range.
+_SYNTHETIC_PIDS: set = set()
 
 
 def _stub_alive(pid) -> bool:
-    """Synthetic registry pids (the 42xx fixed values) are never probed
-    against the real process table -- they report dead so a sweep sees the
-    exit. Real pids (the tests' own Popen children) defer to the real
-    probe: their liveness IS the test's subject."""
+    """Synthetic registry pids are never probed against the real process
+    table -- they report dead so a sweep sees the exit. Real pids (the
+    tests' own Popen children) defer to the real probe: their liveness IS
+    the test's subject."""
     try:
-        if int(pid) < 10000:
-            return False
+        p = int(pid)
     except (TypeError, ValueError):
         return False
-    return _real_alive(pid)
+    if p in _SYNTHETIC_PIDS and p not in {int(x.pid) for x in _test_procs}:
+        return False
+    return _real_alive(p)
+
+
+def _stub_create_time(pid):
+    """Synthetic pids never reach psutil: a creation-time read for a pid
+    that may belong to a real, unrelated process is both a probe of that
+    process and a source of flakiness. Real children keep the real read
+    (their identity IS the test's subject)."""
+    try:
+        p = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if p in _SYNTHETIC_PIDS and p not in {int(x.pid) for x in _test_procs}:
+        return None
+    return _real_create_time(p)
 
 
 @pytest.fixture(autouse=True)
@@ -66,7 +92,9 @@ def _isolate_registry(monkeypatch):
     detached._notified.clear()
     detached._pending.clear()
     _test_procs.clear()
+    _SYNTHETIC_PIDS.clear()
     monkeypatch.setattr(detached, "_alive", _stub_alive)
+    monkeypatch.setattr(detached, "_create_time", _stub_create_time)
     yield
     for proc in _test_procs:
         try:
@@ -99,7 +127,13 @@ def _spawn(pid: int, conv_id, *, gen: int, command: str = "node server.js",
            log_path: str = "") -> dict:
     """Record a registry row as if spawn_detached had run it. Direct _record
     keeps the tests clock-free; the real spawn path is covered by the
-    end-to-end test below."""
+    end-to-end test below. The pid is marked SYNTHETIC (never probed
+    against the real process table) unless the test registered it as a
+    real Popen child in _test_procs."""
+    try:
+        _SYNTHETIC_PIDS.add(int(pid))
+    except (TypeError, ValueError):
+        pass
     return detached._record(
         pid, command=command, cwd=".", log_path=log_path or f"detached-{pid}.log",
         conversation_id=conv_id, run_generation=gen,
@@ -859,10 +893,14 @@ async def test_sweep_retains_a_row_while_its_kill_is_in_flight(monkeypatch):
     monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
     detached.note_run_started(7)
     entry = _spawn(4242, 7, gen=detached._generation_of(7))
-    # The stubbed _alive reports synthetic pids dead, which would make a
-    # failed kill's "still alive?" restore check untestable; this row is
-    # the process under test and reports alive.
-    monkeypatch.setattr(detached, "_alive", lambda pid: True)
+    # Liveness by phase: alive while the kill is in flight (the failed
+    # kill's "still alive?" restore check needs it), then DEAD for the
+    # prune pass -- a prune that sees the row dead MUST still retain it
+    # because the stopping mark is set (review #1112 round 5: with the
+    # row alive throughout, _prune_dead never selected it and the
+    # stopping guard was never exercised).
+    state = {"alive": True}
+    monkeypatch.setattr(detached, "_alive", lambda pid: state["alive"])
 
     started = threading.Event()
     release = threading.Event()
@@ -881,11 +919,16 @@ async def test_sweep_retains_a_row_while_its_kill_is_in_flight(monkeypatch):
         # task could run on -- it never starts).
         while not started.is_set():
             await asyncio.sleep(0.05)
-        # A full sweep (and a list prune) run while the kill is in flight:
-        # the row survives both.
+        # A full sweep runs while the kill is in flight: the row survives.
         await detached._sweep_once()
+        # The prune pass: the row now reports DEAD, so _prune_dead
+        # selects it -- and the stopping mark must retain it.
+        state["alive"] = False
         detached._prune_dead()
         assert detached._recorded(4242) is entry
+        # Restore live status before releasing the failing worker: the
+        # failed-kill restore check still sees a live process.
+        state["alive"] = True
         release.set()
         result = await stop_task
     finally:
@@ -900,8 +943,17 @@ async def test_sweep_retains_a_row_while_its_kill_is_in_flight(monkeypatch):
 @pytest.mark.asyncio
 async def test_pending_handler_honors_the_stopped_mark(monkeypatch, deliver_spy):
     """A claimed (stopped) row that reached the pending list anyway is
-    dropped by the sweep, never delivered (review #1112)."""
-    entry = _spawn(4242, 7, gen=1)
+    dropped by the sweep, never delivered (review #1112). The row carries
+    the CURRENT generation, so the stopped mark -- not a generation
+    mismatch -- is the reason it is suppressed (review #1112 round 5:
+    with a stale generation the generation check alone dropped the row
+    and the test passed even with the filter removed). The same row
+    WITHOUT the mark delivers, proving the mark is the difference."""
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+
+    # The marked row: suppressed by the stopped mark.
+    entry = _spawn(4242, 7, gen=gen)
     entry["stopped"] = True
     detached._pending.append(entry)
 
@@ -909,6 +961,16 @@ async def test_pending_handler_honors_the_stopped_mark(monkeypatch, deliver_spy)
 
     assert delivered == []
     assert deliver_spy == []
+
+    # The SAME row without the mark: delivered (the generation matches,
+    # so the only thing that suppressed the first was the mark).
+    entry2 = _spawn(4243, 7, gen=gen)
+    detached._pending.append(entry2)
+
+    delivered2 = await detached._sweep_once()
+
+    assert [d["pid"] for d in delivered2] == [4243]
+    assert len(deliver_spy) == 1
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='remote Windows schemas are Windows-only')
