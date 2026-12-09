@@ -179,6 +179,20 @@ _BG_WARN_POSIX = (
     "the output pipe can leak a wedging orphan. Use nohup or setsid for a "
     "server that must outlive the call."
 )
+# Review #1112: the task-notification promise holds only when the SPAWN
+# lands in a conversation this backend watches -- a remote Windows spawn
+# reaches the host's EXECUTORS without a conversation owner (the id is
+# injected in execute_tool, which the host's /api/remote/exec bypasses),
+# so its completion can never be delivered there. Remote targets keep the
+# explicit completion-check workflow instead of a false promise:
+# get_schemas() swaps the notification clause of every tool copy that
+# carries it (bash/powershell lead-in warning, spawn_detached schema) for
+# this text.
+_SPAWN_NOTIFY_REMOTE = (
+    "no completion notification arrives for a process spawned on a remote "
+    "host -- check it with list_processes and read its log file when you "
+    "need the result."
+)
 # Whichever host imports this module (the CLIENT) picks its own variant, so
 # the module-level constant stays valid as-is for callers that read it
 # directly. get_schemas() below re-picks from the RESOLVED TARGET host.
@@ -4002,6 +4016,39 @@ def get_schemas(workspace: str | None = None) -> list:
         from backend.agent import detached as detached_mod
 
         schemas = schemas + detached_mod.SCHEMAS
+    # Review #1112: on a REMOTE target the task-notification promise is
+    # false -- the spawn reaches the host's EXECUTORS without a
+    # conversation owner (execute_tool injects the id; the host's
+    # /api/remote/exec bypasses it), so the watcher can never deliver
+    # there. Swap the promise clause of EVERY schema that carries it (the
+    # shell lead-in warning and the detached schemas just appended) for
+    # the explicit completion-check workflow. Runs after all appends, so
+    # one pass covers every copy, on any client OS.
+    if remote_target:
+        _notify_clauses = (
+            "and this conversation gets a "
+            "task-notification when the process exits.",
+            "this conversation receives a task-notification "
+            "message with the exit status and the log path -- "
+            "detach and continue with other work, and the "
+            "notification tells you when it ends.",
+        )
+
+        def _drop_notify(desc: str) -> str:
+            for lead in _notify_clauses:
+                if lead in desc:
+                    return desc.replace(lead, _SPAWN_NOTIFY_REMOTE)
+            return desc
+
+        schemas = [
+            {**s, "function": {**s["function"],
+                               "description": _drop_notify(
+                                   s["function"]["description"])}}
+            if s["function"]["name"] in remote_mod._NO_COMPLETION_NOTIFY_TOOLS
+            and _SPAWN_NOTIFY_REMOTE not in s["function"]["description"]
+            else s
+            for s in schemas
+        ]
     # install_git installs on THIS machine with the client's bundled
     # installer, so it's only offered in local sessions when git is
     # actually missing and the installer shipped in this build.

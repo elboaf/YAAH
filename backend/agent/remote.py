@@ -88,6 +88,15 @@ REMOTE_TOOLS = {
     "list_processes",
 }
 
+# Review #1112: spawns that reach the host through the exec proxy carry no
+# conversation owner (the id is injected in execute_tool, which the host's
+# /api/remote/exec bypasses), so the completion watcher can never deliver
+# their exits. get_schemas() uses this set to drop the task-notification
+# promise from those tools' guidance for remote targets.
+_NO_COMPLETION_NOTIFY_TOOLS = frozenset({
+    "spawn_detached", "bash", "powershell",
+})
+
 # Host shell tools may legitimately run up to 300s; leave headroom.
 EXEC_TIMEOUT = 360.0
 

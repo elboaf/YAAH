@@ -685,3 +685,38 @@ async def test_deliver_reruns_queued_autosend_items(monkeypatch):
     assert kw.get('images') == ['a.png']
     assert kw.get('attachments') == [{'name': 'f.txt'}]
     assert kw.get('skills') == ['/x']
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='remote Windows schemas are Windows-only')
+def test_remote_target_drops_the_notification_promise(monkeypatch):
+    """Review #1112: a remote Windows spawn reaches the host without a
+    conversation owner, so the watcher can never deliver there. The
+    schema guidance for a remote target must not promise a
+    task-notification -- it must carry the completion-check workflow
+    instead."""
+    from backend.agent import remote as remote_mod
+    from backend.agent.tools import get_schemas
+
+    stub = remote_mod.RemoteSession(
+        'http://host:8765', 'p',
+        {'windows': True, 'hostname': 'stub', 'host_id': 'stub-host'},
+    )
+    remote_mod.register_remote(stub)
+    try:
+        schemas = get_schemas(workspace='remote:stub-host:C:/repo')
+        by_name = {s['function']['name']: s['function']['description']
+                   for s in schemas}
+        assert 'spawn_detached' in by_name
+        spawn_desc = by_name['spawn_detached']
+        assert 'task-notification' not in spawn_desc
+        assert 'list_processes' in spawn_desc
+        for name in ('bash', 'powershell'):
+            if name in by_name:
+                assert 'task-notification' not in by_name[name]
+                assert 'list_processes' in by_name[name]
+        # The LOCAL target keeps the promise (regression guard).
+        local = {s['function']['name']: s['function']['description']
+                 for s in get_schemas()}
+        assert 'task-notification' in local['spawn_detached']
+    finally:
+        remote_mod.clear_remote('stub-host')
