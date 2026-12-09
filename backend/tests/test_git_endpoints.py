@@ -536,3 +536,35 @@ def test_workspace_branch_select_checks_out_and_refuses_remote(client, tmp_path)
         json={"branch": "  "},
     )
     assert r.json()["ok"] is False
+
+
+def test_git_routes_read_the_conversation_row_once(client, tmp_path, monkeypatch):
+    """#1117: each git route resolves the conversation row exactly once.
+
+    The old shape called _conv_or_404 and then _conversation_git_root,
+    which re-read the same row - two row reads per request on the route
+    the status strip polls every 2 s. Spy on the row read _conv_or_404
+    actually performs (get_conversation_meta since #1116) and count.
+    """
+    import backend.db.database as database
+
+    repo = _repo_with_commit(tmp_path)
+    conv_id = _conversation(client, repo)
+
+    calls = {"rows": 0}
+    real_row = database.get_conversation_meta
+
+    async def spy_row(cid):
+        calls["rows"] += 1
+        return await real_row(cid)
+
+    monkeypatch.setattr(database, "get_conversation_meta", spy_row)
+
+    invalidate_git_caches(repo)
+    r = client.get(f"/api/conversations/{conv_id}/git-info")
+    assert r.status_code == 200, r.text
+
+    assert calls["rows"] == 1, (
+        f"git-info read the conversation row {calls['rows']} times; "
+        "expected exactly 1"
+    )
