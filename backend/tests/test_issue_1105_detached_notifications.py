@@ -1776,35 +1776,53 @@ async def test_every_stopped_exit_marks_the_generation(monkeypatch,
     that ends the turn through a boundary check -- not just the
     ModelCancelled path -- must leave the same hold behind, or the
     finalization-window rescue can restart the conversation after Stop.
-    The stub sets the run's cancel event at the chosen boundary: the top
-    of the next step, right after the model call, or before the next tool
-    call. Each case drives the real generator and asserts the `stopped`
-    event AND the mark."""
+
+    Each case fires the cancel at a point ONLY its boundary check can
+    catch, and asserts the per-case signature so removing that boundary's
+    mark (or guard) fails the case instead of passing vacuously
+    (review #1112 round 9 precision):
+
+    - top: cancel during the FIRST step's tool execution -- the next
+      step's top-of-step check is the only exit left; assert exactly ONE
+      model dispatch (no second call happened).
+    - post-call: cancel AFTER a clean dispatch -- the post-call check
+      ends the step BEFORE any tool runs; assert zero executions and no
+      second dispatch.
+    - tool-loop: cancel inside a MUTATING tool call -- two read calls
+      would batch concurrently (#1088) and the batch's own cancel path
+      would mask the boundary; a mutating call runs serially, so the
+      SECOND call's pre-execution check is the only exit left. Assert
+      the first call executed and the second did not."""
     from backend.agent import loop as loop_mod
-    from backend.agent import model_client
 
     calls = {'n': 0}
+    executed: list = []
 
     async def _noop(cid, *a, **k):
         return None
 
-    async def _stream_body(n):
+    def _call(n, i, name='get_help'):
+        return {'id': f'call_{n}_{i}', 'type': 'function',
+                'function': {'name': name, 'arguments': '{}'}}
+
+    async def _stream_body(n, two):
         yield {'type': 'content', 'text': 'ok'}
-        yield {'type': 'tool_calls', 'tool_calls': [
-            {'id': f'call_{n}', 'type': 'function',
-             'function': {'name': 'get_help', 'arguments': '{}'}}
-        ]}
+        # tool-loop: a read followed by a MUTATING call -- the read runs
+        # alone (a contiguous read-only run of one is not batched with a
+        # non-read sibling), and the mutating call takes the serial path,
+        # so its pre-execution boundary check is reachable.
+        yield {'type': 'tool_calls',
+               'tool_calls': ([_call(n, 0), _call(n, 1, 'write_file')]
+                              if two else [_call(n, 0)])}
         yield {'type': 'finish', 'finish_reason': 'tool_calls'}
 
     async def _fake_execute(name, args, workspace, call_id, box,
                             cancel_ev=None, **kw):
-        # The tool-loop case cancels INSIDE the first tool execution:
-        # read tools bypass the approval gate, so the execution itself is
-        # the cancel point -- the cancel is set when the NEXT call's
-        # pre-execution boundary check runs. A yield keeps this an async
-        # generator; an empty string is falsy, so the loop's progress
-        # wrapper skips it (no stray event in the stream).
-        if boundary == 'tool-loop' and calls['n'] == 1:
+        executed.append(call_id)
+        if boundary in ('top', 'tool-loop') and call_id == 'call_1_0':
+            # Cancel INSIDE the first tool execution: the execution
+            # itself is the cancel point -- the cancel is set before the
+            # next boundary check runs.
             cancel_ev.set()
         box['result'] = {'ok': True}
         yield {'type': 'tool_progress', 'text': ''}
@@ -1815,23 +1833,19 @@ async def test_every_stopped_exit_marks_the_generation(monkeypatch,
         ev = loop_mod._cancel_events.get(7)
         calls['n'] += 1
         n = calls['n']
-        if boundary == 'top' and n >= 2:
-            # Cancel BETWEEN steps: the step loop's top-of-step check
-            # ends the turn. The race functions are stubbed below so the
-            # dispatch itself never observes the set event.
-            ev.set()
-        elif boundary == 'post-call':
+        two = boundary == 'tool-loop'
+        if boundary == 'post-call':
             # Cancel AFTER a clean dispatch: the post-call boundary check
-            # ends the step. Same stubbing -- the cancel only ever rides
-            # the boundary checks, never the stream race.
+            # ends the step. The races are stubbed below, so the cancel
+            # only ever rides the boundary checks.
             async def _clean_then_cancel():
-                async for chunk in _stream_body(n):
+                async for chunk in _stream_body(n, two):
                     yield chunk
                 ev.set()
             return _clean_then_cancel()
 
         async def _stream():
-            async for chunk in _stream_body(n):
+            async for chunk in _stream_body(n, two):
                 yield chunk
 
         return _stream()
@@ -1875,10 +1889,6 @@ async def test_every_stopped_exit_marks_the_generation(monkeypatch,
     detached.note_run_started(7)
     gen = detached._generation_of(7)
 
-    # Drive the generator as a pump task and watch its cancel event the
-    # way cancel_agent does (through the registry, never a second event):
-    # the stub fires at the chosen boundary, so no external cancel is
-    # needed -- this only proves the event exists and waits the run out.
     collected: list = []
 
     async def _pump():
@@ -1887,9 +1897,8 @@ async def test_every_stopped_exit_marks_the_generation(monkeypatch,
             collected.append(ev)
 
     pump = asyncio.ensure_future(_pump())
-    # The run registers its cancel event BEFORE setup awaits, but the
-    # stub boundaries can settle the whole turn before the pump yields:
-    # await it first (bounded), then assert on the emitted events.
+    # The stub boundaries can settle the whole turn before the pump
+    # yields: await it first (bounded), then assert on the events.
     done, _ = await asyncio.wait({pump}, timeout=30)
     assert done, f'{boundary}: the run never ended after the stub fired'
 
@@ -1899,6 +1908,23 @@ async def test_every_stopped_exit_marks_the_generation(monkeypatch,
     assert 'stopped' in types, f'{boundary}: {types[:12]}'
     assert loop_mod.hold_after_stop(7, gen), (
         f'{boundary}: the stop did not mark the generation for the rescue')
+    if boundary == 'post-call':
+        # The post-call check runs BEFORE the tool loop: the cancel
+        # landed after a clean dispatch, so NO tool executed and there
+        # was no second model call.
+        assert calls['n'] == 1, f'{boundary}: {calls["n"]} dispatches'
+        assert executed == [], f'{boundary}: {executed}'
+    elif boundary == 'top':
+        # The cancel fired during step one's tool execution: exactly ONE
+        # model dispatch, and that one call executed before the cancel.
+        assert calls['n'] == 1, f'{boundary}: {calls["n"]} dispatches'
+        assert executed == ['call_1_0'], f'{boundary}: {executed}'
+    else:
+        # Two tool calls in step one: the FIRST executed, the second
+        # never reached execution (its pre-execution check ended the
+        # turn), and no second model dispatch happened.
+        assert executed == ['call_1_0'], f'{boundary}: {executed}'
+        assert calls['n'] == 1, f'{boundary}: {calls["n"]} dispatches'
     loop_mod._stopped_generations.pop(7, None)
 
 
