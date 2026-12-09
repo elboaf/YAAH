@@ -4016,11 +4016,23 @@ async def api_remote_exec(body: RemoteExec):
     fn = tools_mod.EXECUTORS.get(body.name)
     if body.name not in remote_mod.REMOTE_TOOLS or fn is None:
         raise HTTPException(status_code=400, detail=f"{body.name} is not a remote-capable tool")
+    # Review #1112 round 5 (security): conversation_id is the NOTIFICATION
+    # OWNER -- execute_tool injects it from the trusted local dispatch
+    # context, and this boundary has no trusted local context. A
+    # caller-supplied id would let a passphrase-authenticated peer name
+    # any host-local conversation and have the completion watcher fire a
+    # turn into it (the watcher treats the registry row's conversation_id
+    # as authority). Remote spawns are owner-less BY DESIGN (the schema
+    # promise is swapped for the completion-check workflow -- see
+    # remote._NO_COMPLETION_NOTIFY_TOOLS), so the caller-supplied owner
+    # is dropped here: a remote peer can never mint a notification owner.
+    args = {k: v for k, v in (body.args or {}).items()
+            if k != "conversation_id"}
     # Passed through as-is: every workspace the client can name here came
     # from this host's registry (already normalized by /api/workspaces on
     # THIS host), so re-normalizing would just re-apply the wrong OS's rules.
     try:
-        return await fn(workspace=body.workspace.strip(), **body.args)
+        return await fn(workspace=body.workspace.strip(), **args)
     except TypeError as e:
         return {"error": f"Bad arguments for {body.name}: {e}"}
     except Exception as e:  # noqa: BLE001 — mirror execute_tool's never-raise
