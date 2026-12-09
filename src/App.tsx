@@ -148,19 +148,31 @@ export function BackendRecoveryBanner() {
 
 /**
  * Access mode: loads the persisted `access_mode` config value into the store
- * at startup and follows live changes (plan-mode exit, other windows) via a
- * window event, mirroring the ui-scale pattern.
+ * at startup and follows live changes (plan-mode exit, other windows, the
+ * paired LAN browser) via a window event, mirroring the ui-scale pattern.
+ *
+ * #1101 (ADR-0033): the event is window-local, so it never crosses machines
+ * — a save from a paired phone left other clients' chips showing the old
+ * mode while the backend tool gate already read the new one (it re-reads
+ * config per call). The chip is backend truth, so this component also
+ * re-reads /api/config on visibility/focus changes and on a slow interval
+ * (60s), same shape as SayInChatSync's providers-changed re-apply. A
+ * window that just saved its own mode still wins between refetches: the
+ * local save already wrote the same value the refetch returns.
  */
-function AccessMode() {
+export function AccessModeSync() {
   useEffect(() => {
-    getConfig()
-      .then((c) => {
-        const m = c.access_mode
-        if (m === 'ask' || m === 'plan' || m === 'full') {
-          useAgent.getState().setAccessMode(m)
-        }
-      })
-      .catch(() => {})
+    const apply = () => {
+      getConfig()
+        .then((c) => {
+          const m = c.access_mode
+          if (m === 'ask' || m === 'plan' || m === 'full') {
+            useAgent.getState().setAccessMode(m)
+          }
+        })
+        .catch(() => {})
+    }
+    apply()
     const onChange = (e: Event) => {
       const mode = (e as CustomEvent<{ mode?: string }>).detail?.mode
       if (mode === 'ask' || mode === 'plan' || mode === 'full') {
@@ -168,7 +180,23 @@ function AccessMode() {
       }
     }
     window.addEventListener('yaah-access-mode-changed', onChange)
-    return () => window.removeEventListener('yaah-access-mode-changed', onChange)
+    document.addEventListener('visibilitychange', apply)
+    window.addEventListener('focus', apply)
+    // #1101 round 2: while ANY chat is open its tape poll (500 ms) carries
+    // this client's shown mode and picks up `pendingMode`; that is the
+    // fast path. The 2 s re-read below is the path for a desktop with no
+    // chat open - the review's regression shape: a phone saves `full`
+    // while the desktop stays focused and idle. The 60 s interval remains
+    // as the last-resort backstop.
+    const fast = window.setInterval(apply, 2_000)
+    const poll = window.setInterval(apply, 60_000)
+    return () => {
+      window.removeEventListener('yaah-access-mode-changed', onChange)
+      document.removeEventListener('visibilitychange', apply)
+      window.removeEventListener('focus', apply)
+      window.clearInterval(fast)
+      window.clearInterval(poll)
+    }
   }, [])
   return null
 }
@@ -325,7 +353,7 @@ function MainApp() {
           else cares. */}
       <NativeMenuGate />
       <UiScale />
-      <AccessMode />
+      <AccessModeSync />
       <SayInChatSync />
       <BackendRecoveryBanner />
       <RestoreSession />

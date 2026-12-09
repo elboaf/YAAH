@@ -1,9 +1,17 @@
-"""#1014 - LAN thin client: paired browser must not reach host-run routes.
+"""#1014 / #1101 - LAN thin client: paired browser stance.
 
 The four /api/remote/host/* routes are DELETED (the APK consumer is gone).
-The interceptor namespace and /api/remote/exec are refused on the LAN
-listener (409). PUT /api/config from the LAN listener accepts only the
-owner's allowlist (ui_scale, reasoning_effort, active_provider, max_steps);
+The interceptor namespace is refused on the LAN listener (409): that is
+the desktop's browser-control surface, not a workspace tool.
+
+ADR-0033 (owner decision, #1101) reversed ADR-0032's tool ban: a paired
+browser has TOOL PARITY with the desktop it pairs to. /api/remote/exec
+and DELETE /api/files are therefore NOT refused on the LAN listener, and
+access_mode is on the PUT /api/config allowlist - the phone manages its
+own run approvals. Pairing/hosting/credential admin stays desktop-only.
+
+PUT /api/config from the LAN listener accepts only the owner's allowlist
+(ui_scale, reasoning_effort, active_provider, max_steps, access_mode);
 any other key refuses the whole request (403).
 
 Tests run through the REAL LanDispatchApp dispatcher with a phone-shaped
@@ -73,7 +81,7 @@ async def test_host_routes_are_deleted(_clean):
     assert running.status_code == 404
 
 
-# ---- B. interceptor + exec refused on the LAN listener ----------------------
+# ---- B. interceptor refused; tool routes open (ADR-0033) --------------------
 
 
 async def test_paired_browser_refused_on_interceptor_status(_clean):
@@ -86,16 +94,21 @@ async def test_paired_browser_refused_on_interceptor_status(_clean):
     assert res.json()["detail"]["code"] == "lan_control_surface_only"
 
 
-async def test_paired_browser_refused_on_remote_exec(_clean):
-    """A paired phone gets 409 on POST /api/remote/exec."""
+async def test_paired_browser_reaches_remote_exec(_clean, tmp_path):
+    """ADR-0033 tool parity: the phone reaches POST /api/remote/exec and
+    the host runs the tool - not a 409 gate."""
     token = await _pair("phone")
     headers = {lan_host.TOKEN_HEADER: token}
     async with _phone_client() as c:
         res = await c.post("/api/remote/exec",
-                           json={"name": "bash", "workspace": "", "args": {}},
+                           json={"name": "read_file",
+                                 "workspace": str(tmp_path),
+                                 "args": {"path": "no-such-file.txt"}},
                            headers=headers)
-    assert res.status_code == 409
-    assert res.json()["detail"]["code"] == "lan_control_surface_only"
+    # 200 with an error payload = the route executed the tool; a 409
+    # would mean the LAN refusal is still in place.
+    assert res.status_code == 200, res.text
+    assert "error" in res.json()
 
 
 async def test_paired_browser_still_reaches_conversations(_clean):
@@ -144,17 +157,16 @@ async def test_paired_browser_config_non_allowlisted_key_refused(_clean):
     assert res.json()["detail"]["code"] == "settings_desktop_only"
 
 
-async def test_paired_browser_config_access_mode_refused(_clean):
-    """access_mode is NOT on the allowlist — a phone must not switch its
-    own run approvals off."""
+async def test_paired_browser_config_access_mode_allowed(_clean):
+    """ADR-0033 (#1101): access_mode IS on the LAN allowlist — the owner
+    decided a paired browser manages its own run approvals."""
     token = await _pair("phone")
     headers = {lan_host.TOKEN_HEADER: token}
     async with _phone_client() as c:
         res = await c.put("/api/config",
                           json={"access_mode": "full"},
                           headers=headers)
-    assert res.status_code == 403
-    assert res.json()["detail"]["code"] == "settings_desktop_only"
+    assert res.status_code == 200, res.text
 
 
 async def test_desktop_loopback_config_unchanged(_clean):
@@ -167,16 +179,17 @@ async def test_desktop_loopback_config_unchanged(_clean):
 # ---- D. Review round (2026-12-08): agents admin + file deletion -------
 
 
-async def test_paired_browser_refused_on_delete_files(_clean):
-    """A paired phone gets 409 on DELETE /api/files (tool-running reach)."""
+async def test_paired_browser_reaches_delete_files(_clean, tmp_path):
+    """ADR-0033 tool parity: DELETE /api/files is NOT refused on the LAN
+    listener anymore — the route is reached (404 for a missing path,
+    not a 409 gate)."""
     token = await _pair("phone")
     headers = {lan_host.TOKEN_HEADER: token}
     async with _phone_client() as c:
         res = await c.delete("/api/files",
-                             params={"workspace": "", "path": "x.txt"},
+                             params={"workspace": str(tmp_path), "path": "x.txt"},
                              headers=headers)
-    assert res.status_code == 409
-    assert res.json()["detail"]["code"] == "lan_control_surface_only"
+    assert res.status_code != 409, res.text
 
 
 async def test_paired_browser_refused_on_agent_admin_writes(_clean):
