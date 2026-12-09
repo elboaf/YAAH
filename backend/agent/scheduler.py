@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
     get_agent,
-    get_conversation,
+    get_conversation_meta,
     list_agents,
     list_instructions,
     trim_agent_transcript,
@@ -266,7 +266,8 @@ async def fire_agent(
 
     aid = agent["id"]
     conv_id = agent.get("conversation_id") or 0
-    conv = await get_conversation(conv_id) if conv_id else None
+    # #1116: the fire path reads only workspace + existence - narrow read.
+    conv = await get_conversation_meta(conv_id) if conv_id else None
     if conv is None:
         log.warning("agent %s: conversation is gone; disabling", aid)
         await _patch(aid, enabled=False, last_status="error",

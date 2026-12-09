@@ -125,7 +125,7 @@ def test_conversation_row_model_routes_the_call(client, monkeypatch):
     async def _row(cid):
         return {"id": cid, "model": "llama.cpp::qwen3-8b"}
 
-    monkeypatch.setattr(database, "get_conversation", _row)
+    monkeypatch.setattr(database, "get_conversation_meta", _row)
     r = client.post(
         "/api/summarize/objective",
         json={"text": LONG, "conversation_id": 7},
@@ -145,7 +145,7 @@ def test_row_lookup_failure_falls_back_to_active_model(client, monkeypatch):
     async def _boom(cid):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(database, "get_conversation", _boom)
+    monkeypatch.setattr(database, "get_conversation_meta", _boom)
     r = client.post(
         "/api/summarize/objective",
         json={"text": LONG, "conversation_id": 7},
@@ -164,7 +164,7 @@ def test_missing_row_falls_back_to_active_model(client, monkeypatch):
     async def _none(cid):
         return None
 
-    monkeypatch.setattr(database, "get_conversation", _none)
+    monkeypatch.setattr(database, "get_conversation_meta", _none)
     r = client.post(
         "/api/summarize/objective",
         json={"text": LONG, "conversation_id": 99},

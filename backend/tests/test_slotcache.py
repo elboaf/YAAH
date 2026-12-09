@@ -179,8 +179,9 @@ def test_base_bin_name_stable_and_keyed():
     b = sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS")
     c = sc.base_bin_name("http://h:8080/v1", "x2.m", "OTHER")
     # Round-6: the tools fingerprint is part of the identity - a bin banked
-    # under one tool set must never be found under another (and pre-fix
-    # tool-less bins orphan, since their names can no longer be produced).
+    # under one tool NAME set must never be found under another (and
+    # pre-fix tool-less bins orphan, since their names can no longer be
+    # produced).
     t1 = sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", TOOLS)
     t2 = sc.base_bin_name(
         "http://h:8080/v1", "x2.m", "SYS",
@@ -189,6 +190,41 @@ def test_base_bin_name_stable_and_keyed():
     assert t1 != a and t2 != a and t1 != t2
     assert sc.tools_fingerprint(None) != sc.tools_fingerprint(TOOLS)
     assert a == b and a != c and a.startswith("sys-") and a.endswith(".bin")
+
+
+def test_tools_fingerprint_keys_on_names_not_descriptions():
+    """Issue #1121: a description-only tool edit (the #770 bg-warn swap,
+    a reworded parameter) must NOT re-mint the persona. The template's
+    tools block moves when a tool is ADDED or REMOVED - the names - so the
+    names are the churn-sensitive part of the identity."""
+    base = [{"type": "function", "function": {"name": "bash", "description": "v1"}}]
+    reworded = [{"type": "function", "function": {"name": "bash", "description": "v2"}}]
+    added = base + [{"type": "function", "function": {"name": "exit_plan"}}]
+    removed = []
+    assert sc.tools_fingerprint(base) == sc.tools_fingerprint(reworded)
+    assert sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", base) == (
+        sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", reworded)
+    )
+    # A name set change (plan mode toggling exit_plan, an image-provider
+    # toggle adding generate_image) still re-keys - that is a real
+    # tools-block change at the prompt head (round-6).
+    assert sc.tools_fingerprint(base) != sc.tools_fingerprint(added)
+    assert sc.tools_fingerprint(base) != sc.tools_fingerprint(removed)
+    # Order in the list must not matter: the fingerprint sorts names.
+    assert sc.tools_fingerprint(base + added[1:]) == sc.tools_fingerprint(
+        list(reversed(base + added[1:]))
+    )
+
+
+def test_tools_fingerprint_plan_mode_toggle_kept_but_image_toggle_rekeys():
+    """#1121 concrete churn sources from the issue: plan mode appends
+    EXIT_PLAN_SCHEMA (a NAME change - re-keys by design, the tools block
+    genuinely moved); the fingerprint is names-only so a description-only
+    churn source never re-keys."""
+    plan_on = TOOLS + [{"type": "function", "function": {"name": "exit_plan"}}]
+    assert sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", TOOLS) != (
+        sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", plan_on)
+    )
 
 
 # Issue #639: the persona identity keys on the STABLE CORE of the head, not
@@ -368,15 +404,191 @@ def test_prune_conv_bins_noop_when_no_conv_bins():
 
 def test_prune_conv_bins_never_drops_base():
     # Even with a huge BASE entry, the prune only considers conv bins.
+    # Two conv bins: the sweep drops the oldest (conv-1) while the
+    # newest (conv-2) survives under the #1122 keep-newest guard.
     ledger = _led(
         dict(BASE, n_written=10**12, ts=0),
-        _conv("1", 10),
+        _conv("1", 10, ts=1),
+        _conv("2", 10, ts=2),
     )
     pruned = sc._prune_conv_bins(ledger, max_bytes=1)
     assert pruned is not None
     files = [b["file"] for b in pruned["bins"]]
     assert "sys-x.bin" in files
     assert "conv-1.bin" not in files
+    assert "conv-2.bin" in files
+
+
+def test_prune_conv_bins_single_over_ceiling_bin_survives():
+    """Issue #1122 trigger B: ONE conv bin whose recorded size exceeds
+    the ceiling must not wipe the set. Pre-fix the sweep dropped the fat
+    bin and kept walking (each drop did not reduce total below the
+    ceiling it was chasing), emptying the conv-bin list in one pass -
+    the full re-prefill regression #963 exists to prevent."""
+    ledger = _led(dict(BASE), _conv("1", 70 * 1024**3))
+    pruned = sc._prune_conv_bins(ledger, max_bytes=64 * 1024**3)
+    # Nothing may be dropped: the only conv bin IS the newest entry.
+    assert pruned is None
+    files = [b["file"] for b in ledger["bins"]]
+    assert "conv-1.bin" in files
+
+
+def test_prune_conv_bins_over_ceiling_set_keeps_newest():
+    """Issue #1122: a set over the ceiling keeps the NEWEST conv bin and
+    drops only as many older ones as needed - never the whole set."""
+    ledger = _led(
+        dict(BASE),
+        _conv("1", 40 * 1024**3, ts=1),
+        _conv("2", 40 * 1024**3, ts=2),
+    )
+    pruned = sc._prune_conv_bins(ledger, max_bytes=64 * 1024**3)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "conv-1.bin" not in files
+    assert "conv-2.bin" in files
+
+
+# ---------------------------------------------------------------------------
+# Issue #1122: ledger quarantine + n_written validation
+# ---------------------------------------------------------------------------
+
+
+def test_read_ledger_quarantines_corrupt_file(monkeypatch, tmp_path, caplog):
+    """Issue #1122 trigger C: an unparseable ledger is renamed aside
+    (.corrupt-<ts>) and the rename is logged - the content stays
+    recoverable instead of being silently replaced by the next write."""
+    path = tmp_path / "led.json"
+    path.write_text("{not json", "utf-8")
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: path)
+    with caplog.at_level("WARNING", logger="backend.agent.slotcache"):
+        assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+    quarantined = [p for p in tmp_path.iterdir() if p.name != "led.json"]
+    assert len(quarantined) == 1
+    assert quarantined[0].name.startswith("led.json.corrupt-")
+    assert quarantined[0].read_text("utf-8") == "{not json"
+    assert any("quarantined" in r.message for r in caplog.records)
+    # The quarantined file is gone from the live path: the next read is
+    # a clean first-boot {} (no compounding on a second read).
+    assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+
+
+def test_read_ledger_quarantines_non_dict_ledger(monkeypatch, tmp_path):
+    """A JSON file that is not an object (a truncated write landing as
+    e.g. a bare list) is quarantined the same way."""
+    path = tmp_path / "led.json"
+    path.write_text("[1, 2, 3]", "utf-8")
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: path)
+    assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+    quarantined = [p for p in tmp_path.iterdir() if p.name != "led.json"]
+    assert len(quarantined) == 1
+
+
+def test_read_ledger_missing_file_is_silent(monkeypatch, tmp_path, caplog):
+    """The normal first-boot case (no file yet) stays a silent {} - no
+    quarantine noise on a fresh install."""
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    with caplog.at_level("WARNING", logger="backend.agent.slotcache"):
+        assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+    assert not [r for r in caplog.records if "quarantine" in r.message]
+
+
+def test_validated_n_written_falls_back_to_estimate():
+    """Issue #1122 trigger A: a save response with tokens but no byte
+    count records a derived estimate, never a zero-byte entry."""
+    assert sc._validated_n_written({"n_saved": 120, "n_written": 4096}, 120) == 4096
+    est = sc._validated_n_written({"n_saved": 120}, 120)
+    assert est > 0
+    assert est == 120 * sc._BYTES_PER_TOKEN_ESTIMATE
+    assert sc._validated_n_written({"n_saved": 120, "n_written": 0}, 120) == est
+
+
+@pytest.mark.asyncio
+async def test_flush_does_not_record_zero_byte_entry(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1122: a save response that reports tokens but no n_written
+    lands in the ledger with a derived byte estimate, never 0."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # The save response loses its n_written field (a router proxy that
+    # strips it, a partial-write shape variation).
+    real_post = router.post
+
+    async def post_no_bytes(url, json=None, **kw):
+        resp = await real_post(url, json=json, **kw)
+        if "action=save" in url and resp.status_code == 200:
+            payload = resp.json()
+            payload.pop("n_written", None)
+            return _FakeResp(200, payload)
+        return resp
+
+    router.post = post_no_bytes
+
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    conv = [b for b in ledger["bins"] if b["file"] == "conv-42.bin"]
+    assert len(conv) == 1
+    assert conv[0]["n_written"] > 0
+    assert conv[0]["n_tokens"] > 0
+
+
+def test_prune_conv_bins_drops_stale_prompt_key_entries():
+    """Issue #1121: a tool-set toggle that re-mints the persona strands
+    every conv bin of the old persona - decide() gates conv-bin restore
+    on prompt_key == base_name, so those entries can never be restored
+    again. With current_base, the flush's prune drops them FIRST (dead
+    ledger weight), before the byte-ceiling pass."""
+    cur = "sys-x.bin"  # matches _conv()'s default prompt_key
+    stale = sc.base_bin_name(
+        "http://h:8080/v1", "x2.m", "S" * 2000,
+        TOOLS + [{"type": "function", "function": {"name": "exit_plan"}}],
+    )
+    ledger = _led(
+        dict(BASE),
+        _conv("1", 10, ts=1),                      # current persona
+        dict(_conv("2", 10, ts=2), prompt_key=stale),  # stranded
+    )
+    # Under the ceiling: WITHOUT current_base nothing is pruned (the old
+    # behavior); WITH it the stale entry goes.
+    assert sc._prune_conv_bins(ledger, max_bytes=100) is None
+    pruned = sc._prune_conv_bins(ledger, max_bytes=100, current_base=cur)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "conv-2.bin" not in files
+    assert "conv-1.bin" in files
+    assert cur in files
+    # The BASE entry is never touched even when its prompt_key differs.
+    ledger2 = _led(dict(BASE, file="sys-old.bin", prompt_key="sys-old.bin"))
+    assert sc._prune_conv_bins(ledger2, max_bytes=100, current_base=cur) is None
+
+
+def test_prune_conv_bins_stale_drop_then_ceiling():
+    """The stale pass and the byte-ceiling pass compose: drop the stale
+    entries first, then bound what remains."""
+    cur = "sys-x.bin"
+    ledger = _led(
+        dict(BASE, file=cur, prompt_key=cur),
+        dict(_conv("1", 10, ts=1), prompt_key="sys-old.bin"),
+        dict(_conv("2", 10, ts=2), prompt_key="sys-old.bin"),
+    )
+    pruned = sc._prune_conv_bins(ledger, max_bytes=5, current_base=cur)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "conv-1.bin" not in files and "conv-2.bin" not in files
+    assert cur in files
 
 
 # ---------------------------------------------------------------------------
@@ -699,6 +911,212 @@ async def test_flush_saves_conv_bin_and_keeps_next_gate_hot(
 
 
 @pytest.mark.asyncio
+async def test_flush_skips_save_under_growth_threshold(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1123 (ADR-0034): the turn-end flush rewrites the full KV
+    state on every turn. When the turn's measured context size (usage
+    .prompt_tokens) grew by less than CONV_SAVE_MIN_TOKEN_GROWTH since
+    the ledger's recorded entry, the save POST is skipped - and the
+    bookkeeping half still runs, so the next gate stays hot."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+    _fake_chat(monkeypatch, [])
+
+    # Turn 1: gate establishes the record; the flush saves with a big
+    # growth (no prior conv entry -> always saves).
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 5000},
+        tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    # The ledger records the SAVE response's n_saved (the fake router's
+    # fixed 120), not the measured prompt_tokens - the gate compares the
+    # measured growth against this recorded count.
+    assert entry["n_tokens"] == 120
+
+    # Turn 2: the conversation grew by 100 tokens past the recorded
+    # count (< 512). The save POST must NOT fire again; the record still
+    # refreshes so the next gate stays hot.
+    saves_before = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 3)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 220},
+        tools=TOOLS,
+    )
+    saves_after = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    assert saves_after == saves_before  # no rewrite
+    after = sc._SLOT_STATE[key]
+    assert after["conversation_id"] == 42
+    base_name = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    decision = sc.decide(
+        {"id_task": router.slot[0]["id_task"]}, after, boot, {},
+        42, False, base_name,
+    )
+    assert decision["reason"] == "hot"
+
+    # Turn 3: growth of 600 tokens past the recorded count (>= 512)
+    # saves again and refreshes the recorded entry.
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 720},
+        tools=TOOLS,
+    )
+    saves_final = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    assert saves_final == saves_before + 1
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    assert entry["n_tokens"] == 120
+
+
+@pytest.mark.asyncio
+async def test_flush_saves_when_no_usage_measurement(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1123: no measurement (usage None or no prompt_tokens)
+    means the conservative direction - always save, even with a prior
+    ledger entry."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+    _fake_chat(monkeypatch, [])
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, usage=None, tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+
+    # Second flush, still no usage: saves again (conservative).
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, usage={"completion_tokens": 10},
+        tools=TOOLS,
+    )
+    saves = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    assert saves == 2
+
+
+@pytest.mark.asyncio
+async def test_flush_saves_when_identity_changed_or_growth_negative(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1123 review round: the growth-skip guard has two extra
+    conditions. (a) The ledger entry's prompt_key must equal the current
+    base_name - a changed identity (plan mode flips the tools list)
+    must refresh the checkpoint, or the ledger keeps the old key and a
+    cold restore rejects the bin. (b) Growth must be nonnegative -
+    compaction SHRINKS the context, and a negative delta under the
+    guard would keep a pre-compaction bin in place while the compacted
+    prompt barely matches it."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+    _fake_chat(monkeypatch, [])
+
+    # Establish a saved conv entry under the TOOLS identity.
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 5000},
+        tools=TOOLS,
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    # The recorded prompt_key is the TOOLS head; growth measured against
+    # the fake save's n_saved (120).
+
+    def saves():
+        return sum(
+            1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+        )
+
+    before = saves()
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+
+    # (b) Negative growth (compaction): measured below the recorded
+    # count. Must SAVE, not skip.
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 100},
+        tools=TOOLS,
+    )
+    assert saves() == before + 1
+
+    # (a) Changed identity: a different tools list -> different
+    # base_name. Even with small positive growth, the skip must not
+    # apply and the fresh save refreshes the ledger's prompt_key.
+    before = saves()
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    other_tools = [dict(t) for t in TOOLS]
+    other_tools[0]["function"]["name"] = other_tools[0]["function"]["name"] + "_x"
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 200},
+        tools=other_tools,
+    )
+    assert saves() == before + 1
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    new_base = sc.base_bin_name(
+        "http://h:8080/v1", "x2.m", "S" * 2000, other_tools
+    )
+    assert entry["prompt_key"] == new_base
+
+    # And with the SAME new identity + small growth, the skip applies
+    # again (the guard is not simply disabled for new keys).
+    before = saves()
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 210},
+        tools=other_tools,
+    )
+    assert saves() == before
+
+
+@pytest.mark.asyncio
 async def test_flush_records_post_task_even_when_save_fails(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
@@ -931,6 +1349,132 @@ async def test_refresh_post_task_same_child_stays_hot(
     after = sc._SLOT_STATE[key]
     assert after["boot"] == boot
     assert after["id_task"] == router.slot[0]["id_task"]
+
+
+@pytest.mark.asyncio
+async def test_description_only_tool_churn_keeps_persona_and_conv_bin(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1121 end-to-end: a description-only tool-set change (the
+    #770 bg-warn swap family) must NOT re-mint the persona. Before the
+    fix the full-schema fingerprint moved, every banked bin went
+    invisible (prompt_key mismatch), and the next conversation paid a
+    full aux re-bootstrap while the old bins accumulated forever."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    # Turn 1: gate + flush under the v1 tool descriptions.
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    base_v1 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["file"] == "conv-42.bin" and b["prompt_key"] == base_v1
+               for b in ledger["bins"])
+
+    # Turn 2: SAME names, reworded descriptions (the churn source).
+    reworded = [
+        {"type": "function", "function": {"name": "bash", "description": "v2"}}
+    ]
+    router.posts.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=reworded,
+    )
+    # The identity did NOT move: the persona BASE entry kept its name,
+    # nothing was re-banked, and the conv bin entry was NOT stranded.
+    base_v2 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, reworded)
+    assert base_v1 == base_v2
+    saves = [f for u, f in router.posts if "action=save" in u]
+    assert not any(f.startswith("sys-") for f in saves)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    bases = [b for b in ledger["bins"] if b["kind"] == "base"]
+    assert len(bases) == 1 and bases[0]["file"] == base_v1
+    convs = [b for b in ledger["bins"] if b["kind"] == "turn"]
+    assert any(b["file"] == "conv-42.bin" and b["prompt_key"] == base_v2
+               for b in convs)
+    # The conv-bin eligibility check itself stayed satisfied (the #1121
+    # failure mode was prompt_key mismatch -> the bin went invisible).
+    conv_entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    assert conv_entry["prompt_key"] == base_v2
+
+
+@pytest.mark.asyncio
+async def test_real_tool_set_change_rekeys_but_keeps_base_fallback_and_prunes_stale(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1121 residual churn: a NAME-set change (plan mode toggling
+    exit_plan on) genuinely moves the template's tools block, so the
+    persona re-keys by design (round-6). The old conv bin must then be
+    invisible (no restore under the new head), the persona BASE
+    bootstrapped fresh, and the stranded conv entry dropped from the
+    ledger by the flush's stale-prompt-key prune - no permanent
+    accumulation of dead entries."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    # Turn 1 under the base tool set: gate + flush banks conv-42.
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    base_v1 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["file"] == "conv-42.bin" and b["prompt_key"] == base_v1
+               for b in ledger["bins"])
+
+    # Toggle: plan mode appends exit_plan (a NAME change).
+    plan_tools = TOOLS + [{"type": "function", "function": {"name": "exit_plan"}}]
+    base_v2 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, plan_tools)
+    assert base_v1 != base_v2
+
+    router.posts.clear()
+    chats.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=plan_tools,
+    )
+    # The stranded conv bin was NOT restored under the new head (round-6:
+    # a bin banked under a different tools block matches ~0 tokens).
+    restores = [f for u, f in router.posts if "action=restore" in u]
+    assert "conv-42.bin" not in restores
+    # The new persona had no BASE: it bootstrapped one this same turn.
+    assert len(chats) == 1
+    saves = [f for u, f in router.posts if "action=save" in u]
+    assert saves and saves[0] == base_v2
+
+    # The flush's prune drops the stranded conv entry (stale prompt_key)
+    # while keeping the current-persona entries.
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=plan_tools,
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    convs = [b for b in ledger["bins"] if b["kind"] == "turn"]
+    assert all(b["prompt_key"] == base_v2 for b in convs)
+    bases = [b for b in ledger["bins"] if b["kind"] == "base"]
+    assert any(b["file"] == base_v2 for b in bases)
 
 
 @pytest.mark.asyncio

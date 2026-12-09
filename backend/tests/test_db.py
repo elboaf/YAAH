@@ -4,7 +4,7 @@ from httpx import ASGITransport, AsyncClient
 
 from backend.main import app
 from backend.db.database import (
-    add_message, create_conversation, get_messages,
+    add_message, create_conversation, get_messages, update_conversation,
     upsert_remote_conversation, list_remote_conversations, get_remote_messages,
 ) 
 
@@ -192,3 +192,39 @@ async def test_messages_say_column_migration_on_legacy_db(monkeypatch, tmp_path)
         assert row["say"] is None
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_get_conversation_meta_excludes_wide_columns():
+    """#1116: the narrow single-row read must NOT carry the wide columns.
+
+    The projection is the contract: a caller that needs frozen_system_prompt
+    / compaction_summary / persisted_skill_tail / system_prompt_override /
+    compaction_watermark keeps get_conversation. This test pins the
+    exclusion so a future widening is caught.
+    """
+    from backend.db.database import create_conversation, get_conversation, get_conversation_meta
+
+    cid = await create_conversation("Meta probe")
+    await update_conversation(cid, system_prompt_override="be terse")
+
+    wide = await get_conversation(cid)
+    meta = await get_conversation_meta(cid)
+
+    wide_cols = {
+        "frozen_system_prompt", "frozen_system_prompt_ws", "frozen_voice_gate",
+        "compaction_summary", "compaction_watermark", "persisted_skill_tail",
+        "persisted_skill_tail_ws", "system_prompt_override",
+    }
+    assert wide_cols & set(wide), "the wide read should still carry the wide columns"
+    assert not (wide_cols & set(meta)), (
+        f"the meta read leaked wide columns: {wide_cols & set(meta)}"
+    )
+    # The meta read still carries the identity/routing columns.
+    for col in ("id", "title", "workspace", "chat_type", "model", "effort",
+                "subagent_model", "session_goal", "session_todos",
+                "context_tokens", "context_model", "cost_spent",
+                "completion_tokens_total"):
+        assert col in meta, f"meta read is missing {col}"
+    # Same row identity as the wide read.
+    assert meta["id"] == wide["id"] == cid
