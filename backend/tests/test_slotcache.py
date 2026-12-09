@@ -699,6 +699,125 @@ async def test_flush_saves_conv_bin_and_keeps_next_gate_hot(
 
 
 @pytest.mark.asyncio
+async def test_flush_skips_save_under_growth_threshold(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1123 (ADR-0034): the turn-end flush rewrites the full KV
+    state on every turn. When the turn's measured context size (usage
+    .prompt_tokens) grew by less than CONV_SAVE_MIN_TOKEN_GROWTH since
+    the ledger's recorded entry, the save POST is skipped - and the
+    bookkeeping half still runs, so the next gate stays hot."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+    _fake_chat(monkeypatch, [])
+
+    # Turn 1: gate establishes the record; the flush saves with a big
+    # growth (no prior conv entry -> always saves).
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    boot = sc._SLOT_STATE[key]["boot"]
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 5000},
+        tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    # The ledger records the SAVE response's n_saved (the fake router's
+    # fixed 120), not the measured prompt_tokens - the gate compares the
+    # measured growth against this recorded count.
+    assert entry["n_tokens"] == 120
+
+    # Turn 2: the conversation grew by 100 tokens past the recorded
+    # count (< 512). The save POST must NOT fire again; the record still
+    # refreshes so the next gate stays hot.
+    saves_before = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 3)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 220},
+        tools=TOOLS,
+    )
+    saves_after = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    assert saves_after == saves_before  # no rewrite
+    after = sc._SLOT_STATE[key]
+    assert after["conversation_id"] == 42
+    base_name = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    decision = sc.decide(
+        {"id_task": router.slot[0]["id_task"]}, after, boot, {},
+        42, False, base_name,
+    )
+    assert decision["reason"] == "hot"
+
+    # Turn 3: growth of 600 tokens past the recorded count (>= 512)
+    # saves again and refreshes the recorded entry.
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 720},
+        tools=TOOLS,
+    )
+    saves_final = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    assert saves_final == saves_before + 1
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    assert entry["n_tokens"] == 120
+
+
+@pytest.mark.asyncio
+async def test_flush_saves_when_no_usage_measurement(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1123: no measurement (usage None or no prompt_tokens)
+    means the conservative direction - always save, even with a prior
+    ledger entry."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+    _fake_chat(monkeypatch, [])
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, usage=None, tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+
+    # Second flush, still no usage: saves again (conservative).
+    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, usage={"completion_tokens": 10},
+        tools=TOOLS,
+    )
+    saves = sum(
+        1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
+    )
+    assert saves == 2
+
+
+@pytest.mark.asyncio
 async def test_flush_records_post_task_even_when_save_fails(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):

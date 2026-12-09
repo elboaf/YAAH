@@ -77,6 +77,19 @@ BASE_MIN_SYSTEM_CHARS = 1024
 # model's conv bins run at.
 CONV_BIN_MAX_BYTES = 64 * 1024 * 1024 * 1024
 
+# Issue #1123 (ADR-0034): the turn-end flush rewrites the FULL KV state
+# to disk on every completed turn (~3 GB per bin for a 35B-class model,
+# "wb"-truncate semantics), inline in the turn, even when the
+# conversation grew by a few hundred tokens. Skip the save when the
+# turn's measured context size (usage.prompt_tokens of the turn's last
+# model call) grew by less than this since the token count the ledger's
+# conv entry last recorded for this conversation. The stale-by-a-few-
+# hundred-tokens bin is nearly as good as a fresh one: the next turn's
+# hot path proves the slot still holds the prefix, and a cold restore
+# re-prefills only the delta. ADR-0034 leaves the exact number to
+# measurement; this is the first anchored estimate.
+CONV_SAVE_MIN_TOKEN_GROWTH = 512
+
 
 # ---------------------------------------------------------------------------
 # Volatile per-process slot state
@@ -939,7 +952,13 @@ async def flush(
     tools: the same list gate() got - it keys the prompt head (base_name).
     None skips the save: a flush-recorded prompt_key computed without the
     tools fingerprint would not match the next gate's, silently demoting
-    every later turn to base-fallback."""
+    every later turn to base-fallback.
+
+    Issue #1123 (ADR-0034): usage carries the turn's last model call's
+    usage blob. When its prompt_tokens grew by less than
+    CONV_SAVE_MIN_TOKEN_GROWTH since the ledger's recorded entry for this
+    conversation, the full-state save is SKIPPED (the bookkeeping half
+    still runs). None / no prompt_tokens: always save."""
     if tools is None:
         log.warning(
             "slotcache: flush without tools - skipping (prompt-key "
@@ -1002,6 +1021,44 @@ async def _flush_inner(
         bin_name = conv_bin_name(conversation_id)
         base_name = base_bin_name(api_base, preset, system_prompt, tools)
         router_base = _router_base(api_base)
+        # Issue #1123 (ADR-0034): growth-gated save. The flush rewrites
+        # the FULL KV state (~3 GB/bin for a 35B-class model, "wb"-
+        # truncate) on EVERY completed turn - inline in the turn's wall
+        # clock - even when the conversation grew by a few hundred
+        # tokens. The turn's last call measured the real context size
+        # (usage.prompt_tokens, persisted by set_conversation_usage);
+        # compare it against the token count the ledger's conv entry
+        # last recorded for this conversation. When the growth is under
+        # CONV_SAVE_MIN_TOKEN_GROWTH, SKIP the save: the bin is stale by
+        # less than the threshold, the next turn's hot path proves the
+        # slot still holds the prefix, and a cold restore re-prefills
+        # only the delta. The bookkeeping half is NOT skipped - the
+        # record below still refreshes the post-task fingerprint, so
+        # the next gate's hot-check matches exactly as with a fresh
+        # save. No measurement (usage None / no prompt_tokens) or no
+        # prior entry: always save (the conservative direction).
+        prev_entry = _bin_entry(ledger, bin_name)
+        measured = None
+        if isinstance(usage, dict):
+            try:
+                measured = int(usage.get("prompt_tokens"))
+            except (TypeError, ValueError):
+                measured = None
+        if (
+            prev_entry is not None
+            and measured is not None
+            and measured - int(prev_entry.get("n_tokens") or 0)
+            < CONV_SAVE_MIN_TOKEN_GROWTH
+        ):
+            log.info(
+                "slotcache: conv %s grew %d tokens since last save "
+                "(< %d) - skipping the rewrite",
+                conversation_id,
+                measured - int(prev_entry.get("n_tokens") or 0),
+                CONV_SAVE_MIN_TOKEN_GROWTH,
+            )
+            await _record_post_task(api_base, preset, conversation_id, base_name)
+            return
         try:
             save_resp = await _post_action(
                 router_base, 0, "save", preset, filename=bin_name
