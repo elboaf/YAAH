@@ -16,7 +16,7 @@ vi.mock('./api', async (importOriginal) => {
   return { ...actual, getConfig, updateConfig }
 })
 
-import { MemoryToggle } from './components'
+import { MemoryToggle } from './SettingsView'
 
 describe('MemoryToggle load failure (#169 return trip #2)', () => {
   beforeEach(() => {

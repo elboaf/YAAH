@@ -1,8 +1,12 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { BASE, IS_TAURI, getConfig, getMessages } from './api'
 import { IS_LAN_PAGE, LanConnectedBadge, LanPairGate, assertPaired } from './lanPairGate'
 import { quantizeUiScale } from './jitter'
-import { AgentChatLiveFollow, AgentRunWatcher, AgentSayWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, SettingsView, ToastStack, useModelList } from './components'
+import { AgentChatLiveFollow, AgentRunWatcher, AgentSayWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, ToastStack, useModelList } from './components'
+// #1111 item 4: Settings is a lazy chunk - the ~2500-line Settings surface
+// leaves the initial bundle. The import() below is what splits it; the idle
+// prefetch warms the chunk so opening Settings costs no network round-trip.
+const SettingsView = lazy(() => import('./SettingsView').then((m) => ({ default: m.SettingsView })))
 import { NativeMenuGate } from './nativeMenu'
 import { useAgent, persistConversationId } from './store'
 import { NotificationSounds } from './NotificationSounds'
@@ -373,15 +377,17 @@ function MainApp() {
       <LanConnectedBadge />
       <SmallScreenNav />
       {showSettings ? (
-        <SettingsView
-          onClose={() => {
-            setShowSettings(false)
-            // The old SettingsModal close ran this; keep it — a fresh probe
-            // after config edits, bypassing TTL (#685 strip comment).
-            void useAgent.getState().refreshGlobals()
-            refreshModels()
-          }}
-        />
+        <Suspense fallback={null}>
+          <SettingsView
+            onClose={() => {
+              setShowSettings(false)
+              // The old SettingsModal close ran this; keep it — a fresh probe
+              // after config edits, bypassing TTL (#685 strip comment).
+              void useAgent.getState().refreshGlobals()
+              refreshModels()
+            }}
+          />
+        </Suspense>
       ) : (
         <ChatPanel />
       )}

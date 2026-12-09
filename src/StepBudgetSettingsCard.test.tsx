@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 
-import { StepBudgetSettingsCard } from './components'
+import { StepBudgetSettingsCard } from './SettingsView'
 
 afterEach(() => {
   vi.restoreAllMocks()

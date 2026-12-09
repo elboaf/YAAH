@@ -14,7 +14,7 @@ vi.mock('./api', async (importOriginal) => {
   return { ...actual }
 })
 
-import { SAY_PERSONA_OPTIONS, SaySettingsCard } from './components'
+import { SAY_PERSONA_OPTIONS, SaySettingsCard } from './SettingsView'
 
 afterEach(() => cleanup())
 

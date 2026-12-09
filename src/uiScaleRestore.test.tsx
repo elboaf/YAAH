@@ -29,7 +29,7 @@ vi.mock('./api', async (importOriginal) => {
 })
 // call counter lives outside the module mock (hoisting) — attach via a probe
 
-import { InterfaceScaleCard, SettingsView } from './components'
+import { InterfaceScaleCard, SettingsView } from './SettingsView'
 import { getConfig } from './api'
 
 afterEach(() => cleanup())

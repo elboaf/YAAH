@@ -29,7 +29,7 @@ vi.mock('./api', async (importOriginal) => {
   }
 })
 
-import { BrowserControlSettingsCard } from './components'
+import { BrowserControlSettingsCard } from './SettingsView'
 
 // ---- Status fixtures straight from the manager's contract (t1) ----
 

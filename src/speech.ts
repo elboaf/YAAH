@@ -97,6 +97,11 @@ const SAY_TAG_CLOSE = /<\/\s*say\s*>/gi
 // that is a stream cut mid-opener. A complete opener — even unclosed — must
 // not delete the rest of the message at render time.
 const SAY_TAG_PARTIAL = /<\s*(?:s(?:a(?:y)?)?)?$/i
+// #1111 item 1: the unclosed-opener pattern as a MODULE CONSTANT. stripSay
+// ran on every render of every message and built `new RegExp(...)` twice per
+// call; a shared lastIndex-free constant removes the allocation. The regex
+// carries no 'g' flag, so .exec/.test never mutate state and sharing is safe.
+const SAY_TAG_UNCLOSED = new RegExp(SAY_TAG_UNCLOSED_SOURCE, 'i')
 // A briefing is at most SAY_MAX_CHARS long (mirrors speak.py). If an unclosed
 // opener has more than a briefing's worth of content after it, it cannot be a
 // truncated briefing — it's a stray tag in real chat, and the text must show.
@@ -107,9 +112,9 @@ function looksLikeTruncatedBriefing(unclosed: string): boolean {
 /** Remove spoken-briefing markup and a trailing truncated tag fragment. */
 export function stripSay(md: string): string {
   let out = md.replace(SAY_TAG_ANY, '')
-  const unclosed = out.match(new RegExp(SAY_TAG_UNCLOSED_SOURCE, 'i'))
+  const unclosed = out.match(SAY_TAG_UNCLOSED)
   if (unclosed && looksLikeTruncatedBriefing(unclosed[1])) {
-    out = out.replace(new RegExp(SAY_TAG_UNCLOSED_SOURCE, 'i'), '')
+    out = out.replace(SAY_TAG_UNCLOSED, '')
   }
   return out.replace(SAY_TAG_CLOSE, '').replace(SAY_TAG_PARTIAL, '')
 }

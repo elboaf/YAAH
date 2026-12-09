@@ -21,7 +21,7 @@ vi.mock('./api', async (importOriginal) => {
   return { ...actual, getConfig, updateConfig, getSandboxStatus }
 })
 
-import { SandboxSettingsCard } from './components'
+import { SandboxSettingsCard } from './SettingsView'
 
 // A Windows UA exercises the platform guard. Without it jsdom's default
 // UA (no "Windows") triggers the Windows-only guard and the card does
