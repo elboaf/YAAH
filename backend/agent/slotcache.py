@@ -77,6 +77,12 @@ BASE_MIN_SYSTEM_CHARS = 1024
 # model's conv bins run at.
 CONV_BIN_MAX_BYTES = 64 * 1024 * 1024 * 1024
 
+# Issue #1122: fallback bytes-per-token for a save response that reports
+# tokens but no n_written (the module docstring's ~3 GB/bin sizing is the
+# anchor: ~30 bytes per token covers both f16 and q8 KV shapes with
+# margin; an UNDER-count is what poisons the prune, so round up).
+_BYTES_PER_TOKEN_ESTIMATE = 32
+
 
 # ---------------------------------------------------------------------------
 # Volatile per-process slot state
@@ -106,6 +112,25 @@ def _slug(text: str) -> str:
     return "".join(out)[:80]
 
 
+def _validated_n_written(save_resp: dict, n_saved: int) -> int:
+    """Issue #1122: a save response that reports tokens but no byte
+    count must not land in the ledger as a zero-byte entry. The prune
+    math trusts n_written; a zero-byte conv bin is invisible to the
+    ceiling while the file it names occupies real disk. When n_written
+    is missing or zero, estimate it from the token count (the module
+    docstring's own ~3 GB/bin sizing is the anchor) so the ledger entry
+    carries a non-zero, conservative byte count."""
+    n_written = int(save_resp.get("n_written") or 0)
+    if n_written > 0:
+        return n_written
+    estimate = n_saved * _BYTES_PER_TOKEN_ESTIMATE
+    log.warning(
+        "slotcache: save reported %d tokens but no n_written; "
+        "recording estimate %d bytes", n_saved, estimate,
+    )
+    return estimate
+
+
 # ---------------------------------------------------------------------------
 # Ledger (bin registry under ~/.yaah/slotcache/<api>/<model>.json)
 # ---------------------------------------------------------------------------
@@ -119,11 +144,53 @@ def _ledger_path(api_base: str, model: str) -> Path:
 
 
 def read_ledger(api_base: str, model: str) -> dict:
+    """Read the persona's ledger. Issue #1122: a ledger that fails to
+    parse is QUARANTINED, not silently replaced. The old reader returned
+    {} on a parse error (by design, given the atomic-write discipline),
+    but the next _upsert_bin + _write_ledger then REPLACED the file with
+    a one-entry version - an external truncation or a partial file was
+    read as empty and made permanent, orphaning every bin in the lost
+    ledger (#975 ROUND6C had to repair that divergence by hand). The
+    unreadable file is renamed aside (.corrupt-<epoch>) so the content
+    stays recoverable and the divergence is visible; the OSError path
+    (missing file) is the normal first-boot case and stays silent. A
+    quarantine rename failure degrades to {} but is logged."""
+    path = _ledger_path(api_base, model)
     try:
-        data = json.loads(_ledger_path(api_base, model).read_text("utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        data = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
         return {}
+    except OSError as e:
+        log.warning("slotcache: ledger read failed: %s", e)
+        return {}
+    except ValueError:
+        try:
+            quarantined = path.with_name(
+                f"{path.name}.corrupt-{time.time_ns()}"
+            )
+            os.replace(path, quarantined)
+            log.warning(
+                "slotcache: ledger corrupt - quarantined as %s", quarantined
+            )
+        except OSError as e:
+            log.warning(
+                "slotcache: ledger corrupt and quarantine failed: %s", e
+            )
+        return {}
+    if not isinstance(data, dict):
+        try:
+            quarantined = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
+            os.replace(path, quarantined)
+            log.warning(
+                "slotcache: ledger not a JSON object - quarantined as %s",
+                quarantined,
+            )
+        except OSError as e:
+            log.warning(
+                "slotcache: ledger invalid and quarantine failed: %s", e
+            )
+        return {}
+    return data
 
 
 def _write_ledger(api_base: str, model: str, ledger: dict) -> None:
@@ -266,13 +333,25 @@ def _prune_conv_bins(ledger: dict, max_bytes: int = CONV_BIN_MAX_BYTES) -> dict:
     if total <= max_bytes:
         return None
     # Drop oldest first: sort by ts ascending (a hand-edited or torn
-    # ledger must not break the order).
+    # ledger must not break the order). Issue #1122: the sweep NEVER
+    # empties the conv-bin set - the newest entry always survives, even
+    # when one bin alone exceeds the ceiling. Without the guard the
+    # first honest recount over a fat bin drops it AND keeps walking
+    # (each zero-cost drop does not reduce total below the ceiling the
+    # loop is chasing), wiping every older conv bin in one pass: the
+    # full re-prefill regression #963 exists to prevent.
+    ordered = sorted(convs, key=lambda b: b.get("ts") or 0)
     dropped: list[str] = []
-    for b in sorted(convs, key=lambda b: b.get("ts") or 0):
+    for b in ordered[:-1]:
         if total <= max_bytes:
             break
         total -= int(b.get("n_written") or 0)
         dropped.append(b["file"])
+    if not dropped:
+        # The keep-newest guard fired: nothing may be dropped (a single
+        # over-ceiling bin, or all-zero byte counts). Report no-op so the
+        # caller does not rewrite the ledger.
+        return None
     updated = ledger
     for name in dropped:
         updated = _drop_bin(updated, name) or updated
@@ -795,14 +874,15 @@ async def _gate_inner(
             if int(save_resp.get("n_saved") or 0) <= 0:
                 log.info("slotcache: base save %s reported 0 tokens", base_name)
                 return
+            n_saved_base = int(save_resp.get("n_saved") or 0)
             ledger = read_ledger(api_base, preset)
             ledger = _upsert_bin(
                 ledger,
                 {
                     "file": base_name,
                     "kind": "base",
-                    "n_tokens": int(save_resp.get("n_saved") or 0),
-                    "n_written": int(save_resp.get("n_written") or 0),
+                    "n_tokens": n_saved_base,
+                    "n_written": _validated_n_written(save_resp, n_saved_base),
                     "boot": boot,
                     "id_task_at_save": slot.get("id_task"),
                     "prompt_key": base_name,
@@ -1037,7 +1117,9 @@ async def _flush_inner(
             "kind": "turn",
             "conversation_id": conversation_id,
             "n_tokens": n_saved,
-            "n_written": int(save_resp.get("n_written") or 0),
+            # Issue #1122: never record a zero-byte entry from a save
+            # that reports tokens but no byte count.
+            "n_written": _validated_n_written(save_resp, n_saved),
             "boot": boot,
             "id_task_at_save": slot.get("id_task"),
             "prompt_key": base_name,

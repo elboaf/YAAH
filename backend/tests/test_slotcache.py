@@ -368,15 +368,145 @@ def test_prune_conv_bins_noop_when_no_conv_bins():
 
 def test_prune_conv_bins_never_drops_base():
     # Even with a huge BASE entry, the prune only considers conv bins.
+    # Two conv bins: the sweep drops the oldest (conv-1) while the
+    # newest (conv-2) survives under the #1122 keep-newest guard.
     ledger = _led(
         dict(BASE, n_written=10**12, ts=0),
-        _conv("1", 10),
+        _conv("1", 10, ts=1),
+        _conv("2", 10, ts=2),
     )
     pruned = sc._prune_conv_bins(ledger, max_bytes=1)
     assert pruned is not None
     files = [b["file"] for b in pruned["bins"]]
     assert "sys-x.bin" in files
     assert "conv-1.bin" not in files
+    assert "conv-2.bin" in files
+
+
+def test_prune_conv_bins_single_over_ceiling_bin_survives():
+    """Issue #1122 trigger B: ONE conv bin whose recorded size exceeds
+    the ceiling must not wipe the set. Pre-fix the sweep dropped the fat
+    bin and kept walking (each drop did not reduce total below the
+    ceiling it was chasing), emptying the conv-bin list in one pass -
+    the full re-prefill regression #963 exists to prevent."""
+    ledger = _led(dict(BASE), _conv("1", 70 * 1024**3))
+    pruned = sc._prune_conv_bins(ledger, max_bytes=64 * 1024**3)
+    # Nothing may be dropped: the only conv bin IS the newest entry.
+    assert pruned is None
+    files = [b["file"] for b in ledger["bins"]]
+    assert "conv-1.bin" in files
+
+
+def test_prune_conv_bins_over_ceiling_set_keeps_newest():
+    """Issue #1122: a set over the ceiling keeps the NEWEST conv bin and
+    drops only as many older ones as needed - never the whole set."""
+    ledger = _led(
+        dict(BASE),
+        _conv("1", 40 * 1024**3, ts=1),
+        _conv("2", 40 * 1024**3, ts=2),
+    )
+    pruned = sc._prune_conv_bins(ledger, max_bytes=64 * 1024**3)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "conv-1.bin" not in files
+    assert "conv-2.bin" in files
+
+
+# ---------------------------------------------------------------------------
+# Issue #1122: ledger quarantine + n_written validation
+# ---------------------------------------------------------------------------
+
+
+def test_read_ledger_quarantines_corrupt_file(monkeypatch, tmp_path, caplog):
+    """Issue #1122 trigger C: an unparseable ledger is renamed aside
+    (.corrupt-<ts>) and the rename is logged - the content stays
+    recoverable instead of being silently replaced by the next write."""
+    path = tmp_path / "led.json"
+    path.write_text("{not json", "utf-8")
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: path)
+    with caplog.at_level("WARNING", logger="backend.agent.slotcache"):
+        assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+    quarantined = [p for p in tmp_path.iterdir() if p.name != "led.json"]
+    assert len(quarantined) == 1
+    assert quarantined[0].name.startswith("led.json.corrupt-")
+    assert quarantined[0].read_text("utf-8") == "{not json"
+    assert any("quarantined" in r.message for r in caplog.records)
+    # The quarantined file is gone from the live path: the next read is
+    # a clean first-boot {} (no compounding on a second read).
+    assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+
+
+def test_read_ledger_quarantines_non_dict_ledger(monkeypatch, tmp_path):
+    """A JSON file that is not an object (a truncated write landing as
+    e.g. a bare list) is quarantined the same way."""
+    path = tmp_path / "led.json"
+    path.write_text("[1, 2, 3]", "utf-8")
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: path)
+    assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+    quarantined = [p for p in tmp_path.iterdir() if p.name != "led.json"]
+    assert len(quarantined) == 1
+
+
+def test_read_ledger_missing_file_is_silent(monkeypatch, tmp_path, caplog):
+    """The normal first-boot case (no file yet) stays a silent {} - no
+    quarantine noise on a fresh install."""
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    with caplog.at_level("WARNING", logger="backend.agent.slotcache"):
+        assert sc.read_ledger("http://h:8080/v1", "x2.m") == {}
+    assert not [r for r in caplog.records if "quarantine" in r.message]
+
+
+def test_validated_n_written_falls_back_to_estimate():
+    """Issue #1122 trigger A: a save response with tokens but no byte
+    count records a derived estimate, never a zero-byte entry."""
+    assert sc._validated_n_written({"n_saved": 120, "n_written": 4096}, 120) == 4096
+    est = sc._validated_n_written({"n_saved": 120}, 120)
+    assert est > 0
+    assert est == 120 * sc._BYTES_PER_TOKEN_ESTIMATE
+    assert sc._validated_n_written({"n_saved": 120, "n_written": 0}, 120) == est
+
+
+@pytest.mark.asyncio
+async def test_flush_does_not_record_zero_byte_entry(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1122: a save response that reports tokens but no n_written
+    lands in the ledger with a derived byte estimate, never 0."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    # The save response loses its n_written field (a router proxy that
+    # strips it, a partial-write shape variation).
+    real_post = router.post
+
+    async def post_no_bytes(url, json=None, **kw):
+        resp = await real_post(url, json=json, **kw)
+        if "action=save" in url and resp.status_code == 200:
+            payload = resp.json()
+            payload.pop("n_written", None)
+            return _FakeResp(200, payload)
+        return resp
+
+    router.post = post_no_bytes
+
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    conv = [b for b in ledger["bins"] if b["file"] == "conv-42.bin"]
+    assert len(conv) == 1
+    assert conv[0]["n_written"] > 0
+    assert conv[0]["n_tokens"] > 0
 
 
 # ---------------------------------------------------------------------------
