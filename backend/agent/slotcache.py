@@ -25,6 +25,18 @@ One cache point per (router, model, system prompt) "persona":
    matched 1181/1192 tokens tool-less, 0/1448 with tools). The tools
    fingerprint is therefore part of the BASE bin's identity.
 
+   ISSUE #1121: the tool set is NOT stable between turns (image-provider
+   / memory / sandbox toggles, plan mode's exit_plan, install-git
+   availability), and a fingerprinted identity re-minted the persona on
+   every toggle - orphaning every banked bin and forcing a full re-
+   bootstrap. Identity now keys on the tools NAMES (the template's
+   tool-name block is what moves; descriptions only shrink the shared
+   prefix marginally); the aux prefill still carries the FULL turn
+   schemas. Residual churn (names actually added/removed) degrades
+   exactly like a prompt-head change: the stale bin is invisible, the
+   gate falls back to the persona BASE or re-bootstraps, and the old
+   bin stays invisible behind the new identity.
+
 2. Per-conversation bin - ONE stable file per conversation
    (conv-<id>.bin), OVERWRITTEN by the turn-end flush. Verified against
    llama.cpp source: the state save opens "wb" (truncate) and appends
@@ -157,12 +169,27 @@ def hash10(text: str) -> str:
 
 
 def tools_fingerprint(tools: list | None) -> str:
-    """Stable short hash of the call's tool schemas. The chat template
-    renders the tools block at the HEAD of the prompt (round-6 live
-    diagnosis), so it belongs in the BASE identity: a bin banked under a
-    different tool set shares ~no prefix with the real call and must not
-    be found."""
-    return hash10(json.dumps(tools or [], sort_keys=True))
+    """Stable short hash of the turn's tool NAMES (not the full schemas).
+
+    Issue #1121: the tool set legitimately changes between turns - an
+    image-provider toggle, the memory/sandbox switches, plan mode's
+    exit_plan, install-git availability. Hashing the full schemas
+    re-minted the persona identity on every toggle: every banked bin
+    (BASE and conv) went invisible, the next conversation paid a full
+    aux re-bootstrap, and the orphans accumulated with no delete API
+    (#557). The template's tools block moves when a tool is ADDED or
+    REMOVED (the names), so the names are the churn-sensitive part of
+    the identity; a description-only edit (the #770 bg-warn swap) keeps
+    the name set and therefore the persona. A restored bin under a
+    slightly different tool description still shares the system head, so
+    the prefix matcher absorbs it - the round-6 failure mode was a
+    DIFFERENT tools block at the head (0/1448 cached), not a reworded
+    field.
+    """
+    names = sorted(
+        (s or {}).get("function", {}).get("name", "") for s in (tools or [])
+    )
+    return hash10(json.dumps(names))
 
 
 def stable_core(system_prompt: str) -> str:
@@ -211,10 +238,11 @@ def stable_core(system_prompt: str) -> str:
 def base_bin_name(
     api_base: str, model: str, system_prompt: str, tools: list | None = None,
 ) -> str:
-    # tools_fingerprint() folds the tool schemas into the identity: the
-    # pre-tools-fingerprint names (sys-<hash of api+model+prompt>) cannot
-    # be produced by this function anymore, so every pre-fix tool-less bin
-    # orphans naturally (there is no bin-delete API - orphaning IS the
+    # tools_fingerprint() folds the tool NAMES into the identity: the
+    # pre-fingerprint names (sys-<hash of api+model+prompt>) and the
+    # full-schema fingerprint names (#1121's pre-fix form) cannot be
+    # produced by this function anymore, so every pre-fix tools-fingerprinted
+    # bin orphans naturally (there is no bin-delete API - orphaning IS the
     # cleanup).
     # Issue #639: the prompt side of the identity is the STABLE CORE, not
     # the full bytes - a volatile-tail change (memory index, AGENTS.md,
@@ -256,7 +284,11 @@ def _upsert_bin(ledger: dict, entry: dict) -> dict:
     return ledger
 
 
-def _prune_conv_bins(ledger: dict, max_bytes: int = CONV_BIN_MAX_BYTES) -> dict:
+def _prune_conv_bins(
+    ledger: dict,
+    max_bytes: int = CONV_BIN_MAX_BYTES,
+    current_base: str | None = None,
+) -> dict:
     """Issue #963: bound the per-persona conv-bin accumulation.
 
     Drops the OLDEST conv entries (kind == "turn") first until their
@@ -268,16 +300,43 @@ def _prune_conv_bins(ledger: dict, max_bytes: int = CONV_BIN_MAX_BYTES) -> dict:
     the user's to sweep (or a future #557 delete API reclaims them).
     BASE entries are never touched - the BASE is the persona's
     bootstrap and its bytes are small and constant. Returns the updated
-    ledger, or None when nothing was dropped (nothing to write)."""
+    ledger, or None when nothing was dropped (nothing to write).
+
+    Issue #1121: with ``current_base`` (the persona's CURRENT base bin
+    name), conv entries whose ``prompt_key`` no longer matches it are
+    dropped FIRST - a conv bin banked under a stale prompt head can
+    never be restored again (decide() gates on prompt_key == base), so
+    it is dead ledger weight, and a tool-set toggle that re-mints the
+    persona used to strand every conv bin of the old persona forever.
+    """
+    bins = ledger.get("bins", [])
+    stale_dropped = False
+    if current_base is not None:
+        stale = [
+            b for b in bins
+            if b.get("kind") == "turn"
+            and str(b.get("file", "")).startswith("conv-")
+            and b.get("prompt_key") != current_base
+        ]
+        if stale:
+            names = {b["file"] for b in stale}
+            kept = [b for b in bins if b.get("file") not in names]
+            ledger = dict(ledger)
+            ledger["bins"] = kept
+            stale_dropped = True
+            log.info(
+                "slotcache: dropped %d stale-prompt-key conv bin(s) "
+                "(persona re-minted, #1121)", len(names),
+            )
     convs = [
         b for b in ledger.get("bins", [])
         if b.get("kind") == "turn" and str(b.get("file", "")).startswith("conv-")
     ]
     if not convs:
-        return None
+        return ledger if stale_dropped else None
     total = sum(int(b.get("n_written") or 0) for b in convs)
     if total <= max_bytes:
-        return None
+        return ledger if stale_dropped else None
     # Drop oldest first: sort by ts ascending (a hand-edited or torn
     # ledger must not break the order).
     dropped: list[str] = []
@@ -1116,7 +1175,7 @@ async def _flush_inner(
         # Issue #963: keep the conv-bin set bounded (issue #953's disk
         # motivation). Prune BEFORE writing so a single atomic write both
         # lands the new entry and drops the oldest entries over the cap.
-        pruned = _prune_conv_bins(ledger)
+        pruned = _prune_conv_bins(ledger, current_base=base_name)
         if pruned is not None:
             ledger = pruned
         _write_ledger(api_base, preset, ledger)

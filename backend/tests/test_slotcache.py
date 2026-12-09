@@ -179,8 +179,9 @@ def test_base_bin_name_stable_and_keyed():
     b = sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS")
     c = sc.base_bin_name("http://h:8080/v1", "x2.m", "OTHER")
     # Round-6: the tools fingerprint is part of the identity - a bin banked
-    # under one tool set must never be found under another (and pre-fix
-    # tool-less bins orphan, since their names can no longer be produced).
+    # under one tool NAME set must never be found under another (and
+    # pre-fix tool-less bins orphan, since their names can no longer be
+    # produced).
     t1 = sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", TOOLS)
     t2 = sc.base_bin_name(
         "http://h:8080/v1", "x2.m", "SYS",
@@ -189,6 +190,41 @@ def test_base_bin_name_stable_and_keyed():
     assert t1 != a and t2 != a and t1 != t2
     assert sc.tools_fingerprint(None) != sc.tools_fingerprint(TOOLS)
     assert a == b and a != c and a.startswith("sys-") and a.endswith(".bin")
+
+
+def test_tools_fingerprint_keys_on_names_not_descriptions():
+    """Issue #1121: a description-only tool edit (the #770 bg-warn swap,
+    a reworded parameter) must NOT re-mint the persona. The template's
+    tools block moves when a tool is ADDED or REMOVED - the names - so the
+    names are the churn-sensitive part of the identity."""
+    base = [{"type": "function", "function": {"name": "bash", "description": "v1"}}]
+    reworded = [{"type": "function", "function": {"name": "bash", "description": "v2"}}]
+    added = base + [{"type": "function", "function": {"name": "exit_plan"}}]
+    removed = []
+    assert sc.tools_fingerprint(base) == sc.tools_fingerprint(reworded)
+    assert sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", base) == (
+        sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", reworded)
+    )
+    # A name set change (plan mode toggling exit_plan, an image-provider
+    # toggle adding generate_image) still re-keys - that is a real
+    # tools-block change at the prompt head (round-6).
+    assert sc.tools_fingerprint(base) != sc.tools_fingerprint(added)
+    assert sc.tools_fingerprint(base) != sc.tools_fingerprint(removed)
+    # Order in the list must not matter: the fingerprint sorts names.
+    assert sc.tools_fingerprint(base + added[1:]) == sc.tools_fingerprint(
+        list(reversed(base + added[1:]))
+    )
+
+
+def test_tools_fingerprint_plan_mode_toggle_kept_but_image_toggle_rekeys():
+    """#1121 concrete churn sources from the issue: plan mode appends
+    EXIT_PLAN_SCHEMA (a NAME change - re-keys by design, the tools block
+    genuinely moved); the fingerprint is names-only so a description-only
+    churn source never re-keys."""
+    plan_on = TOOLS + [{"type": "function", "function": {"name": "exit_plan"}}]
+    assert sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", TOOLS) != (
+        sc.base_bin_name("http://h:8080/v1", "x2.m", "SYS", plan_on)
+    )
 
 
 # Issue #639: the persona identity keys on the STABLE CORE of the head, not
@@ -377,6 +413,52 @@ def test_prune_conv_bins_never_drops_base():
     files = [b["file"] for b in pruned["bins"]]
     assert "sys-x.bin" in files
     assert "conv-1.bin" not in files
+
+
+def test_prune_conv_bins_drops_stale_prompt_key_entries():
+    """Issue #1121: a tool-set toggle that re-mints the persona strands
+    every conv bin of the old persona - decide() gates conv-bin restore
+    on prompt_key == base_name, so those entries can never be restored
+    again. With current_base, the flush's prune drops them FIRST (dead
+    ledger weight), before the byte-ceiling pass."""
+    cur = "sys-x.bin"  # matches _conv()'s default prompt_key
+    stale = sc.base_bin_name(
+        "http://h:8080/v1", "x2.m", "S" * 2000,
+        TOOLS + [{"type": "function", "function": {"name": "exit_plan"}}],
+    )
+    ledger = _led(
+        dict(BASE),
+        _conv("1", 10, ts=1),                      # current persona
+        dict(_conv("2", 10, ts=2), prompt_key=stale),  # stranded
+    )
+    # Under the ceiling: WITHOUT current_base nothing is pruned (the old
+    # behavior); WITH it the stale entry goes.
+    assert sc._prune_conv_bins(ledger, max_bytes=100) is None
+    pruned = sc._prune_conv_bins(ledger, max_bytes=100, current_base=cur)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "conv-2.bin" not in files
+    assert "conv-1.bin" in files
+    assert cur in files
+    # The BASE entry is never touched even when its prompt_key differs.
+    ledger2 = _led(dict(BASE, file="sys-old.bin", prompt_key="sys-old.bin"))
+    assert sc._prune_conv_bins(ledger2, max_bytes=100, current_base=cur) is None
+
+
+def test_prune_conv_bins_stale_drop_then_ceiling():
+    """The stale pass and the byte-ceiling pass compose: drop the stale
+    entries first, then bound what remains."""
+    cur = "sys-x.bin"
+    ledger = _led(
+        dict(BASE, file=cur, prompt_key=cur),
+        dict(_conv("1", 10, ts=1), prompt_key="sys-old.bin"),
+        dict(_conv("2", 10, ts=2), prompt_key="sys-old.bin"),
+    )
+    pruned = sc._prune_conv_bins(ledger, max_bytes=5, current_base=cur)
+    assert pruned is not None
+    files = [b["file"] for b in pruned["bins"]]
+    assert "conv-1.bin" not in files and "conv-2.bin" not in files
+    assert cur in files
 
 
 # ---------------------------------------------------------------------------
@@ -1137,6 +1219,132 @@ async def test_refresh_post_task_same_child_stays_hot(
     after = sc._SLOT_STATE[key]
     assert after["boot"] == boot
     assert after["id_task"] == router.slot[0]["id_task"]
+
+
+@pytest.mark.asyncio
+async def test_description_only_tool_churn_keeps_persona_and_conv_bin(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1121 end-to-end: a description-only tool-set change (the
+    #770 bg-warn swap family) must NOT re-mint the persona. Before the
+    fix the full-schema fingerprint moved, every banked bin went
+    invisible (prompt_key mismatch), and the next conversation paid a
+    full aux re-bootstrap while the old bins accumulated forever."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    # Turn 1: gate + flush under the v1 tool descriptions.
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    base_v1 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["file"] == "conv-42.bin" and b["prompt_key"] == base_v1
+               for b in ledger["bins"])
+
+    # Turn 2: SAME names, reworded descriptions (the churn source).
+    reworded = [
+        {"type": "function", "function": {"name": "bash", "description": "v2"}}
+    ]
+    router.posts.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=reworded,
+    )
+    # The identity did NOT move: the persona BASE entry kept its name,
+    # nothing was re-banked, and the conv bin entry was NOT stranded.
+    base_v2 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, reworded)
+    assert base_v1 == base_v2
+    saves = [f for u, f in router.posts if "action=save" in u]
+    assert not any(f.startswith("sys-") for f in saves)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    bases = [b for b in ledger["bins"] if b["kind"] == "base"]
+    assert len(bases) == 1 and bases[0]["file"] == base_v1
+    convs = [b for b in ledger["bins"] if b["kind"] == "turn"]
+    assert any(b["file"] == "conv-42.bin" and b["prompt_key"] == base_v2
+               for b in convs)
+    # The conv-bin eligibility check itself stayed satisfied (the #1121
+    # failure mode was prompt_key mismatch -> the bin went invisible).
+    conv_entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
+    assert conv_entry["prompt_key"] == base_v2
+
+
+@pytest.mark.asyncio
+async def test_real_tool_set_change_rekeys_but_keeps_base_fallback_and_prunes_stale(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1121 residual churn: a NAME-set change (plan mode toggling
+    exit_plan on) genuinely moves the template's tools block, so the
+    persona re-keys by design (round-6). The old conv bin must then be
+    invisible (no restore under the new head), the persona BASE
+    bootstrapped fresh, and the stranded conv entry dropped from the
+    ledger by the flush's stale-prompt-key prune - no permanent
+    accumulation of dead entries."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
+
+    chats: list = []
+    _fake_chat(monkeypatch, chats)
+    # Turn 1 under the base tool set: gate + flush banks conv-42.
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=TOOLS,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    base_v1 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["file"] == "conv-42.bin" and b["prompt_key"] == base_v1
+               for b in ledger["bins"])
+
+    # Toggle: plan mode appends exit_plan (a NAME change).
+    plan_tools = TOOLS + [{"type": "function", "function": {"name": "exit_plan"}}]
+    base_v2 = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, plan_tools)
+    assert base_v1 != base_v2
+
+    router.posts.clear()
+    chats.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt="S" * 2000,
+        tools=plan_tools,
+    )
+    # The stranded conv bin was NOT restored under the new head (round-6:
+    # a bin banked under a different tools block matches ~0 tokens).
+    restores = [f for u, f in router.posts if "action=restore" in u]
+    assert "conv-42.bin" not in restores
+    # The new persona had no BASE: it bootstrapped one this same turn.
+    assert len(chats) == 1
+    saves = [f for u, f in router.posts if "action=save" in u]
+    assert saves and saves[0] == base_v2
+
+    # The flush's prune drops the stranded conv entry (stale prompt_key)
+    # while keeping the current-persona entries.
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=plan_tools,
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    convs = [b for b in ledger["bins"] if b["kind"] == "turn"]
+    assert all(b["prompt_key"] == base_v2 for b in convs)
+    bases = [b for b in ledger["bins"] if b["kind"] == "base"]
+    assert any(b["file"] == base_v2 for b in bases)
 
 
 @pytest.mark.asyncio
