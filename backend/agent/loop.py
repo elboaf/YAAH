@@ -1393,6 +1393,28 @@ def cancel_agent(conversation_id: int):
 _message_queues: dict[int, list[dict]] = {}
 _steer_flags: dict[int, asyncio.Event] = {}
 _queue_seq = 0
+# Review #1112 round 6: conversation -> the generation whose run ended in
+# a hard Stop (``note_run_stopped``). A stop holds the queue (the user's
+# intent: nothing auto-fires after Stop), and the finalization-window
+# rescue must not undo it -- the queued notice STAYS held until the user's
+# next run drains or drops it at the boundary. The mark is generation-
+# keyed: the moment a run claims the conversation (``note_run_started``),
+# the generation moves on and the hold lifts on its own -- no explicit
+# clear needed, and a newer run can never be blocked by an older Stop.
+_stopped_generations: dict[int, int] = {}
+
+
+def note_run_stopped(conversation_id: int, generation: int) -> None:
+    """Record that the run of THIS generation ended in a hard Stop."""
+    _stopped_generations[int(conversation_id)] = int(generation)
+
+
+def hold_after_stop(conversation_id: int, generation: int | None) -> bool:
+    """True when the conversation's last run ended in a hard Stop and no
+    newer run has claimed it -- the rescue's queue must stay held."""
+    if generation is None:
+        return False
+    return _stopped_generations.get(int(conversation_id)) == int(generation)
 
 
 def enqueue_message(
@@ -1401,8 +1423,15 @@ def enqueue_message(
     skills: list[str] | None = None,
     images: list[str] | None = None,
     attachments: list[dict] | None = None,
+    run_generation: int | None = None,
 ) -> dict:
-    """Queue a user message for the running conversation; returns the item."""
+    """Queue a user message for the running conversation; returns the item.
+
+    run_generation (review #1112 round 6): the run generation a QUEUED
+    NOTIFICATION is valid for. A stale-generation notice (the conversation
+    moved to a newer run before any consumer drained it) is dropped at the
+    drain instead of being persisted as ordinary user text. Ordinary user
+    messages carry none and are never dropped."""
     global _queue_seq
     _queue_seq += 1
     item = {
@@ -1412,6 +1441,8 @@ def enqueue_message(
         "images": images or [],
         "attachments": attachments or [],
     }
+    if run_generation is not None:
+        item["run_generation"] = int(run_generation)
     _message_queues.setdefault(conversation_id, []).append(item)
     return item
 
@@ -1444,6 +1475,18 @@ def _drain_queue(conversation_id: int) -> list[dict]:
     items = _message_queues.get(conversation_id) or []
     if items:
         _message_queues[conversation_id] = []
+    # Review #1112 round 6: a queued NOTIFICATION whose run generation has
+    # moved on (the conversation started a newer run before any consumer
+    # drained it) is stale -- dropping it here keeps it from being
+    # persisted as ordinary user text by a newer run's boundary. Ordinary
+    # user messages carry no run_generation and are never dropped.
+    if any("run_generation" in it for it in items):
+        from backend.agent import detached as _detached
+
+        current = _detached._generation_of(conversation_id)
+        items = [it for it in items
+                 if it.get("run_generation") is None
+                 or it["run_generation"] == current]
     return items
 
 
@@ -4729,6 +4772,11 @@ async def _run_agent_claimed(
             await touch_updated_at(conversation_id)
         except Exception:  # noqa: BLE001
             pass
+        # Review #1112 round 6: record the hard Stop so the finalization-
+        # window rescue keeps the queue held (a generation-keyed mark:
+        # it lifts the moment any newer run claims the conversation).
+        note_run_stopped(conversation_id,
+                         detached_mod._generation_of(conversation_id))
         yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the

@@ -186,8 +186,19 @@ def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
                 await asyncio.sleep(_RESCUE_POLL_SECONDS)
                 if loop_mod.agent_is_running(conversation_id):
                     continue  # still running: its boundary drains the queue
+                # Round 6: a HARD STOP holds the queue on purpose -- the
+                # user stopped the run and nothing auto-fires after Stop.
+                # The generation-keyed hold lifts on its own the moment a
+                # newer run claims the conversation (the generation moves
+                # on), so this only holds against the finalization window
+                # of the stopped run. The notice stays queued; the user's
+                # next run drains or drops it at the boundary.
+                if loop_mod.hold_after_stop(conversation_id,
+                                            run_generation):
+                    return
                 if not loop_mod.remove_queued(conversation_id, item_id):
-                    return  # drained (or removed): a consumer got it
+                    return  # taken: a running turn drained it (delivered)
+                              # or a newer run's boundary dropped it (stale)
                 if run_generation is not None and \
                         _generation_of(conversation_id) != run_generation:
                     log.info("detached-process notification for %s dropped: "
@@ -328,7 +339,12 @@ async def _deliver(conversation_id: int, text: str,
             log.info("detached-process notification for %s dropped: its run "
                      "was superseded before the busy queue", conversation_id)
             return "superseded"
-        item = loop_mod.enqueue_message(conversation_id, text)
+        # Round 6: the item CARRIES its generation. The queued notice
+        # sits in a queue a NEWER run could drain and persist as ordinary
+        # user text (the finalization window below); the drain drops it
+        # instead when the generation has moved on.
+        item = loop_mod.enqueue_message(conversation_id, text,
+                                        run_generation=run_generation)
         # Finalization window (review #1112 round 5): the run can end
         # right after its last queue drain (verifier/title awaits sit
         # between the drain and the claim release), so a notice queued
@@ -336,8 +352,9 @@ async def _deliver(conversation_id: int, text: str,
         # the notice still queued and no consumer until an unrelated
         # run. A bounded re-check: once the conversation is idle again,
         # claim OUR item back out of the queue and fire it. remove_queued
-        # returning False means a running turn already drained it --
-        # stay quiet, no double delivery.
+        # returning False means a consumer already took it -- a RUNNING
+        # turn drained it at its boundary (stay quiet, no double
+        # delivery), or a newer run's boundary dropped it as stale.
         _schedule_queue_rescue(conversation_id, int(item["id"]), text,
                                run_generation)
         return "queued"
@@ -397,7 +414,10 @@ async def _deliver(conversation_id: int, text: str,
                                  "dropped at the busy fallback: its run was "
                                  "superseded", conversation_id)
                         return
-                    loop_mod.enqueue_message(conversation_id, text)
+                    # Round 6: the item carries its generation so a newer
+                    # run's drain drops it instead of persisting it.
+                    loop_mod.enqueue_message(conversation_id, text,
+                                             run_generation=run_generation)
                     return
                 # Remote edit lease refusal (review #1112 round 5): the
                 # run never started and the input was NOT persisted, but
@@ -407,7 +427,11 @@ async def _deliver(conversation_id: int, text: str,
                 if '"kind": "claim_refused"' in line or \
                         '"kind":"claim_refused"' in line:
                     refused = True
-                    loop_mod.enqueue_message(conversation_id, text)
+                    # Round 6: generation-tagged like the busy re-queue
+                    # above -- a lease refusal must not hand the notice
+                    # to a newer run's drain either.
+                    loop_mod.enqueue_message(conversation_id, text,
+                                             run_generation=run_generation)
                     return
                 # queued_autosend hand-off (review #1112): a message the
                 # user queued during this turn's final model call rides home
@@ -1099,7 +1123,12 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
     # spawned (matching creation time); a mismatch means the row is stale.
     if not _same_process(pid, entry.get("create_time")):
         with _lock:
-            _REGISTRY.pop(pid, None)
+            # Round 6: only remove the row THIS stop captured -- the
+            # identity check proved the pid moved, but a new spawn can
+            # already have re-registered the slot; popping by pid alone
+            # would delete the replacement row.
+            if _REGISTRY.get(pid) is entry:
+                _REGISTRY.pop(pid, None)
         return {"stopped": False, "error": f"pid {pid} no longer belongs to the spawned process"}
 
     # #1105: a caller-requested stop is not a completion the conversation
@@ -1172,7 +1201,14 @@ async def stop_process(workspace, pid, conversation_id=None) -> dict:
         with _lock:
             # Any path that still sees the row (a late prune, a racing
             # sweep) drops it silently: the caller asked for the stop.
-            _REGISTRY.pop(pid, None)
+            # Round 6: remove ONLY the row this stop captured -- a
+            # cancelled stop can settle long after the kill, and a new
+            # spawn may have re-registered the same pid by then. Popping
+            # by pid alone would delete the replacement row: it would
+            # vanish from the listing, be unstoppable through the
+            # registry, and never notify its completion.
+            if _REGISTRY.get(pid) is entry:
+                _REGISTRY.pop(pid, None)
         return {
             "stopped": True,
             "pid": int(pid),

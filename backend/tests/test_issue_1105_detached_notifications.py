@@ -220,7 +220,7 @@ async def test_busy_target_queues_instead_of_second_stream(monkeypatch):
     monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid: True)
     monkeypatch.setattr(
         loop_mod, "enqueue_message",
-        lambda cid, text: queued.append((cid, text)) or {"id": 1},
+        lambda cid, text, **kw: queued.append((cid, text)) or {"id": 1},
     )
 
     detached.note_run_started(7)
@@ -1626,3 +1626,155 @@ async def test_overlapping_stops_do_not_notify_a_stopped_process(monkeypatch):
     # quiet because the second stop was still outstanding.
     assert delivered == [], (
         "a stopped process reported as a normal exit: " + str(delivered))
+
+
+# ------------------------------------------------- review group round 6
+
+@pytest.mark.asyncio
+async def test_queued_notice_carries_its_generation(monkeypatch):
+    """The busy-queued notice CARRIES its generation (review #1112 round
+    6): the queue is consumer-visible, and a newer run's drain must be
+    able to tell a stale notice from the user's own queued text."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield '{}'
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: True)
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+    loop_mod._message_queues[7] = []
+
+    outcome = await detached._deliver(7, 'a notice', gen)
+    assert outcome == 'queued'
+    items = loop_mod.queue_items(7)
+    assert len(items) == 1
+    assert items[0].get('run_generation') == gen
+
+    # A newer run claimed the conversation: the drain drops the stale
+    # notice instead of handing it to the new run as ordinary user text.
+    detached.note_run_started(7)
+    assert loop_mod._drain_queue(7) == []
+    loop_mod._message_queues.pop(7, None)
+
+
+@pytest.mark.asyncio
+async def test_rescue_holds_the_queue_after_a_hard_stop(monkeypatch):
+    """A hard Stop holds the queue on purpose, and the finalization-window
+    rescue must not undo it (review #1112 round 6): the notice STAYS
+    queued -- no extra turn -- while the stop's generation is current.
+    Any newer run moves the generation and the hold lifts on its own."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+    running = {'on': True}
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield '{}'
+
+    async def _fake_get_conversation(cid):
+        return {'workspace': ''}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, 'get_conversation', _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, '_resolve_turn_scope', lambda conv: ('', None, ''),
+    )
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running',
+                        lambda cid: running['on'])
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: {'id': 51, 'text': text})
+    monkeypatch.setattr(detached, '_RESCUE_POLL_SECONDS', 0.01)
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+    loop_mod._message_queues[7] = [{'id': 51, 'text': 'a notice'}]
+
+    # The stopped run's generation is marked: the rescue must stay quiet
+    # even though the conversation is idle with the notice still queued.
+    loop_mod.note_run_stopped(7, gen)
+    outcome = await detached._deliver(7, 'a notice', gen)
+    assert outcome == 'queued'
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    assert fired == [], 'the rescue restarted a conversation after a hard Stop'
+    assert loop_mod.queue_items(7), 'the hold must KEEP the notice queued'
+
+    # A newer run claimed the conversation: the hold lifts on its own and
+    # the rescue can fire again for a same-generation notice.
+    detached.note_run_started(7)
+    loop_mod._message_queues[7] = [{'id': 51, 'text': 'a notice'}]
+    running['on'] = False  # the newer run finalized without draining
+    await detached._deliver(7, 'a notice', detached._generation_of(7))
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    assert fired == ['a notice']
+    loop_mod._message_queues.pop(7, None)
+    loop_mod._stopped_generations.pop(7, None)
+
+
+@pytest.mark.asyncio
+async def test_stop_settle_keeps_a_replacement_row(monkeypatch):
+    """The stop settle removes ONLY the row it captured (review #1112
+    round 6): a cancelled stop can settle long after the kill, and a new
+    spawn may have re-registered the same pid by then. Popping by pid
+    alone would delete the replacement row -- it would vanish from the
+    listing and never notify its completion."""
+    import threading
+
+    from backend.agent import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    detached.note_run_started(7)
+    entry = _spawn(4242, 7, gen=detached._generation_of(7))
+    monkeypatch.setattr(detached, "_alive", lambda pid: True)
+
+    started = threading.Event()
+    release = threading.Event()
+    real_kill = detached._kill_tree
+
+    def _slow_kill(pid, **kw):
+        started.set()
+        release.wait(timeout=5)
+        return True
+
+    detached._kill_tree = _slow_kill
+    stop_task = asyncio.create_task(detached.stop_process("", 4242))
+    try:
+        while not started.is_set():
+            await asyncio.sleep(0.05)
+        stop_task.cancel()
+        try:
+            await stop_task
+        except asyncio.CancelledError:
+            pass
+        # The cancelled stop's settle is pending; meanwhile a NEW spawn
+        # re-registered the same pid (the OS reused it).
+        replacement = _spawn(4242, 7, gen=detached._generation_of(7))
+        assert replacement is not entry
+        release.set()
+        while detached._run_tasks:
+            await asyncio.gather(*list(detached._run_tasks),
+                                 return_exceptions=True)
+            await asyncio.sleep(0)
+    finally:
+        detached._kill_tree = real_kill
+
+    # The replacement row survived the settle: the pid slot still holds
+    # the NEW spawn, not nothing.
+    assert detached._recorded(4242) is replacement
+    assert replacement not in detached._pending
