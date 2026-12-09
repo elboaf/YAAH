@@ -680,7 +680,24 @@ export const useAgent = create<AgentState>((set, get) => ({
   statusByConv: {},
   modelCallByConv: {},
   setModelCall: (key, mc) =>
-    set((s) => ({ modelCallByConv: { ...s.modelCallByConv, [key]: mc } })),
+    set((s) => {
+      // #1107: streamNdjson calls onModelCall(null) for EVERY non-model_call
+      // event (text deltas, thinking chunks, tool progress) - the same-value
+      // guard keeps that per-delta hot path from writing the store, the same
+      // rule setStatus has since #279.
+      const prev = s.modelCallByConv[key]
+      if (prev === mc) return s
+      if (
+        prev !== undefined &&
+        mc !== null &&
+        prev !== null &&
+        prev.provider === mc.provider &&
+        prev.model === mc.model
+      ) {
+        return s
+      }
+      return { modelCallByConv: { ...s.modelCallByConv, [key]: mc } }
+    }),
   draftDestination: null,
   pinDraftDestination: (ws) => set({ draftDestination: ws }),
   clearOrphanedDraftPin: () => {
@@ -1571,12 +1588,33 @@ export const useAgent = create<AgentState>((set, get) => ({
       // orphan every later delta. Skip — the live buffer is the truth.
       const st = s.statusByConv[key]
       if (st === 'thinking' || st === 'running-tool') return {}
-      return {
-        messagesByConv: {
-          ...s.messagesByConv,
-          [key]: buildMessages(rows),
-        },
+      const next = buildMessages(rows)
+      // #1107: the agent live-follow poll re-pulls the whole transcript every
+      // 2.5 s and loadHistory used to hand MessageView a fresh object per
+      // message - memo could never hit, so every message re-rendered per
+      // poll. Rebuild the array, but reuse each previous message object
+      // whose rebuilt counterpart is deep-equal to it: an unchanged
+      // message keeps its identity (memoised MessageViews skip their
+      // re-render) even when a later message changed; the array itself is
+      // new only when at least one object changed.
+      const prev = s.messagesByConv[key]
+      if (!prev) {
+        return { messagesByConv: { ...s.messagesByConv, [key]: next } }
       }
+      // Reuse by id: when a row is appended or a coalesced block grows, the
+      // messages whose content did not change keep their object identity
+      // anyway - only the changed/new ones get fresh objects. When nothing
+      // changed at all the previous array reference is kept (no write).
+      const prevById = new Map(prev.map((m) => [m.id, m]))
+      let changed = false
+      const reused = next.map((m) => {
+        const old = prevById.get(m.id)
+        if (old && deepEqualMessage(old, m)) return old
+        changed = true
+        return m
+      })
+      if (!changed && prev.length === next.length) return {}
+      return { messagesByConv: { ...s.messagesByConv, [key]: reused } }
     }),
 }))
 
@@ -1689,6 +1727,29 @@ export function lastAssistantId(key: string): string | null {
  * their tool calls pool into the block's trace. A message stays open across
  * emissions until a user row (or a plan-approval boundary) closes it.
  */
+/**
+ * Deep-equality for the #1107 history-reuse check. buildMessages output is
+ * plain JSON-shaped data (no live-only fields like startedAt), so a generic
+ * structural compare is safe at transcript sizes.
+ */
+function deepEqualMessage(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a === null || b === null) return a === b
+  if (typeof a !== 'object' || typeof b !== 'object') return a === b
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => deepEqualMessage(v, b[i]))
+  }
+  const ka = Object.keys(a as Record<string, unknown>)
+  const kb = Object.keys(b as Record<string, unknown>)
+  return (
+    ka.length === kb.length &&
+    ka.every((k) =>
+      deepEqualMessage((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+    )
+  )
+}
+
 export function buildMessages(
   rows: Parameters<AgentState['loadHistory']>[1],
 ): ChatMessage[] {
