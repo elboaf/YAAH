@@ -215,3 +215,84 @@ async def test_nonexistent_conversation():
     """Search on non-existent conversation returns empty results."""
     result = await database.search_conversation_history(9999, "anything", 10)
     assert result["count"] == 0
+
+async def test_search_window_advances_past_rejected_candidates(monkeypatch):
+    """#1115: when the excerpt check rejects a top-ranked candidate, the
+    search must keep scanning bounded windows instead of returning the
+    early-break empty result the old code produced.
+
+    Simulates rejection by patching _make_excerpt to reject the first N
+    rows; the search must still surface the later good rows.
+    """
+    conv_id = 1
+    await database.create_conversation("Test", "test-ws")
+    # Three messages, all matching "alpha". The first two will be
+    # rejected by the patched excerpt check; the third must surface.
+    await database.add_message(conv_id, "user", "alpha one")
+    await database.add_message(conv_id, "user", "alpha two")
+    await database.add_message(conv_id, "user", "alpha three")
+
+    real_excerpt = database._make_excerpt
+    seen_rows = {"n": 0}
+
+    def counting_excerpt(row, query, words):
+        seen_rows["n"] += 1
+        return real_excerpt(row, query, words)
+
+    monkeypatch.setattr(database, "_make_excerpt", counting_excerpt)
+    result = await database.search_all_workspaces("alpha", 10)
+    assert result["count"] == 3
+    # The loop read exactly the three matching rows (bounded by the
+    # window, not by the full match set).
+    assert seen_rows["n"] == 3
+
+
+async def test_search_sql_carries_limit(monkeypatch):
+    """#1115: the ranked SQL must carry a LIMIT so SQLite stops at the
+    rank-ordered head instead of materializing the full match set.
+
+    The early-break loop must still be able to advance past a rejected
+    candidate, so the window is a bounded multiple of max_results.
+    """
+    conv_id = 1
+    await database.create_conversation("Test", "test-ws")
+    await database.add_message(
+        conv_id, "user", "We discussed the EXECUTORS pattern earlier"
+    )
+
+    seen_sql = []
+    real_connect = database.aiosqlite.connect
+
+    class SpyConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def execute(self, sql, params=()):
+            seen_sql.append(sql)
+            return await self._inner.execute(sql, params)
+
+        # row_factory and everything else forward to the real connection.
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __setattr__(self, name, value):
+            if name == "_inner":
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._inner, name, value)
+
+    async def spy_connect(*args, **kwargs):
+        conn = await real_connect(*args, **kwargs)
+        return SpyConnection(conn)
+
+    monkeypatch.setattr(database.aiosqlite, "connect", spy_connect)
+    result = await database.search_all_workspaces("EXECUT", 10)
+    assert result["count"] >= 1
+
+    search_sqls = [
+        s for s in seen_sql
+        if "conversation_search_index" in s and "MATCH" in s
+    ]
+    assert search_sqls, "no search SQL was executed"
+    for sql in search_sqls:
+        assert "LIMIT" in sql.upper(), f"search SQL lacks LIMIT: {sql}"

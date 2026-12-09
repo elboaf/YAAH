@@ -2154,6 +2154,15 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
 
     # No workspace filter — all conversations. Join on conversations
     # for title, but do not filter by workspace.
+    #
+    # #1115: the LIMIT lives in the SQL, not in Python. Without it,
+    # SQLite materializes and rank-sorts the ENTIRE match set before
+    # the first row is read (measured on the live DB: a fuzzy trigram
+    # query matching 258k rows cost 4.8 s to fetch whole, vs ~0.4 s
+    # with the limit pushed down). The window is a bounded multiple of
+    # max_results so the early-break loop below can still advance past
+    # a rejected candidate; when a window fills without overflowing the
+    # result set, the next window resumes after it (OFFSET).
     ranked_sql = """
         SELECT m.id, m.conversation_id, c.title, m.role, m.content,
                m.tool_calls, m.tool_call_id, m.sub_agent_transcript,
@@ -2163,6 +2172,7 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
         JOIN conversations c ON c.id = m.conversation_id
         WHERE conversation_search_index MATCH ?
         ORDER BY conversation_search_index.rank ASC
+        LIMIT ? OFFSET ?
     """
     search_queries = []
     if fts_query and fts_query != '""':
@@ -2170,6 +2180,7 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
     if fuzzy_query:
         search_queries.append(fuzzy_query)
 
+    window = max_results * 10  # bounded candidate window per leg
     candidates = []
     stopped = False
     async with open_db() as db:
@@ -2179,22 +2190,33 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
             # Restrict to transcript content fields; conversation_id is
             # indexed but we don't want numeric queries matching IDs
             # instead of actual message content.
-            cur = await db.execute(
-                ranked_sql,
-                (f"{{content tool_calls tool_call_id sub_agent_transcript}} : ({sq})",),
-            )
-            while len(candidates) <= max_results:
-                row = await cur.fetchone()
-                if row is None:
+            match_expr = f"{{content tool_calls tool_call_id sub_agent_transcript}} : ({sq})"
+            offset = 0
+            exhausted = False
+            while not exhausted:
+                cur = await db.execute(
+                    ranked_sql, (match_expr, window, offset),
+                )
+                window_rows = 0
+                while window_rows < window:
+                    row = await cur.fetchone()
+                    if row is None:
+                        # The match set ended inside this window.
+                        exhausted = True
+                        break
+                    window_rows += 1
+                    excerpt = _make_excerpt(row, query, words)
+                    if excerpt is not None:
+                        candidates.append(excerpt)
+                        if len(candidates) > max_results:
+                            stopped = True
+                            break
+                await cur.close()
+                if stopped:
                     break
-                excerpt = _make_excerpt(row, query, words)
-                if excerpt is not None:
-                    candidates.append(excerpt)
-                else:
+                if exhausted:
                     break
-            await cur.close()
-            if len(candidates) > max_results:
-                stopped = True
+                offset += window
 
     # Classify each result by kind: chat, tool, or sub-agent
     matches = []
