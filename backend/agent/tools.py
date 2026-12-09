@@ -169,7 +169,9 @@ _BG_WARN_WINDOWS = (
     + "each call puts the child in a Job Object that is torn down the "
     "instant the call returns, so a backgrounded server dies with the "
     "call that started it. Start long-running servers with the "
-    "spawn_detached tool instead of nohup or Start-Process."
+    "spawn_detached tool instead of nohup or Start-Process — it "
+    "detaches and keeps the turn moving, and this conversation gets a "
+    "task-notification when the process exits."
 )
 _BG_WARN_POSIX = (
     _BG_WARN_LEAD
@@ -177,6 +179,56 @@ _BG_WARN_POSIX = (
     "the output pipe can leak a wedging orphan. Use nohup or setsid for a "
     "server that must outlive the call."
 )
+# Review #1112: the task-notification promise holds only when the SPAWN
+# lands in a conversation this backend watches -- a remote Windows spawn
+# reaches the host's EXECUTORS without a conversation owner (the id is
+# injected in execute_tool, which the host's /api/remote/exec bypasses),
+# so its completion can never be delivered there. Remote targets keep the
+# explicit completion-check workflow instead of a false promise:
+# get_schemas() swaps the notification clause of every tool copy that
+# carries it (bash/powershell lead-in warning, spawn_detached schema) for
+# this text.
+_SPAWN_NOTIFY_REMOTE = (
+    "no completion notification arrives for a process spawned on a remote "
+    "host -- check it with list_processes and read its log file when you "
+    "need the result."
+)
+
+# Review #1112: the promise clauses get_schemas() swaps for remote targets.
+# One table, one swapper -- schema descriptions, the get_help notes and the
+# HELP_DOCS copy all go through it, so no surface can keep a false promise.
+_NOTIFY_CLAUSES = (
+    # bash/powershell lead-in warning tail
+    "and this conversation gets a "
+    "task-notification when the process exits.",
+    # spawn_detached schema tail
+    "You do NOT need to wait on or poll the process: when it "
+    "exits, this conversation receives a task-notification "
+    "message with the exit status and the log path -- detach and "
+    "continue with other work, and the notification tells you "
+    "when it ends.",
+    # HELP_DOCS spawn_detached copy tail (em-dash variant)
+    "Do not wait on or poll the process: when it exits, this "
+    "conversation receives a task-notification message with the exit "
+    "status and the log path — detach and continue, and the "
+    "notification tells you when it ends.",
+)
+
+
+def _drop_notify_promise(text, remote: bool):
+    """Swap every task-notification promise clause in ``text`` for the
+    remote completion-check workflow. ``remote`` is the caller's resolved
+    answer to "does this call execute on a remote host?" -- True for a
+    namespaced workspace AND for the legacy connected mode (the connection
+    forwards REMOTE_TOOLS there too, review #1112 round 2). A no-op
+    passthrough for non-string results (a forwarded tool answer is
+    usually a dict)."""
+    if not isinstance(text, str) or not remote:
+        return text
+    for lead in _NOTIFY_CLAUSES:
+        if lead in text:
+            text = text.replace(lead, _SPAWN_NOTIFY_REMOTE)
+    return text
 # Whichever host imports this module (the CLIENT) picks its own variant, so
 # the module-level constant stays valid as-is for callers that read it
 # directly. get_schemas() below re-picks from the RESOLVED TARGET host.
@@ -354,7 +406,11 @@ HELP_DOCS: dict = {
         "single command line, an optional log_path (stdout/stderr; omit to "
         "default it under the workspace), an optional cwd, and an optional "
         "ready_port to poll (replaces sleep-then-check). Returns the PID "
-        "and log_path; read the log with read_file, end it with stop_process."
+        "and log_path; read the log with read_file, end it with stop_process. "
+        "Do not wait on or poll the process: when it exits, this "
+        "conversation receives a task-notification message with the exit "
+        "status and the log path — detach and continue, and the "
+        "notification tells you when it ends."
     ),
     "stop_process": (
         "Stop a process this backend started with spawn_detached, killing "
@@ -638,7 +694,10 @@ async def branch_select(
 
 async def get_help(workspace: str = "", tool_name: str = "") -> dict:
     name = (tool_name or "").strip()
-    schemas = {s["function"]["name"]: s for s in get_schemas()}
+    # Review #1112: resolve the schemas for the CALL's workspace, so a
+    # remote session's help carries the remote guidance (no false
+    # task-notification promise) instead of the local copy.
+    schemas = {s["function"]["name"]: s for s in get_schemas(workspace or None)}
     if not name:
         lines = [
             f"- {n}: {s['function'].get('description', '').splitlines()[0]}"
@@ -659,6 +718,16 @@ async def get_help(workspace: str = "", tool_name: str = "") -> dict:
     doc = {"name": name, "schema": schema["function"]["parameters"]}
     notes = HELP_DOCS.get(name)
     if notes:
+        # Review #1112: the help copy carries the same promise as the
+        # schema; swap it for a remote target -- namespaced workspace OR
+        # the legacy active connection (round 2: both paths).
+        from backend.agent import remote as remote_mod
+
+        remote = (
+            bool(workspace and remote_mod.parse_ns(workspace) is not None)
+            or remote_mod.get_remote() is not None
+        )
+        notes = _drop_notify_promise(notes, remote)
         doc["notes"] = notes
     return doc
 
@@ -3824,12 +3893,27 @@ async def execute_tool(
         host = remote_mod.get_remote(namespaced[0])
         if host is None:
             return {"error": "no connected remote device owns this workspace"}
-        return await host.exec_tool(name, arguments, workspace=workspace)
+        # Review #1112: a remote-forwarded call's RESULT may carry schema
+        # guidance (get_help answers run locally with the caller's
+        # workspace; other tools echo text). Swap any task-notification
+        # promise for the completion-check workflow on the way back, so no
+        # remote surface can promise a notification the watcher cannot
+        # deliver.
+        return _drop_notify_promise(
+            await host.exec_tool(name, arguments, workspace=workspace),
+            True,
+        )
     if namespaced is None and name in remote_mod.REMOTE_TOOLS:
         # Legacy connected mode remains supported during the API/UI migration.
         host = remote_mod.get_remote()
         if host is not None:
-            return await host.exec_tool(name, arguments, workspace=workspace)
+            # Same swap as the namespaced path above (review #1112): the
+            # legacy connection forwards remotely too, so the promise is
+            # false there as well.
+            return _drop_notify_promise(
+                await host.exec_tool(name, arguments, workspace=workspace),
+                True,
+            )
     fn = EXECUTORS.get(name)
     if fn is None:
         return {"error": f"Unknown tool: {name}. Available: {sorted(EXECUTORS)}"}
@@ -3965,12 +4049,17 @@ def get_schemas(workspace: str | None = None) -> list:
     """
     from backend.agent import remote as remote_mod
 
-    remote_target = workspace is not None and remote_mod.parse_ns(workspace) is not None
+    namespaced = workspace is not None and remote_mod.parse_ns(workspace) is not None
     host = (
         remote_mod.remote_for_workspace(workspace)
-        if remote_target
+        if namespaced
         else remote_mod.get_remote()
     )
+    # Review #1112 (round 2): the promise-swap decision covers BOTH remote
+    # paths -- a namespaced workspace AND the legacy active connection,
+    # whose turns execute remotely just the same (execute_tool forwards
+    # REMOTE_TOOLS there with no conversation owner).
+    remote_target = namespaced or host is not None
     windows = host.windows if host is not None else (os.name == "nt" and not remote_target)
     schemas = TOOLS_SCHEMA + [POWERSHELL_SCHEMA] if windows else TOOLS_SCHEMA
     # Issue #770: the shell guidance must match the TARGET host, not the client
@@ -3996,6 +4085,24 @@ def get_schemas(workspace: str | None = None) -> list:
         from backend.agent import detached as detached_mod
 
         schemas = schemas + detached_mod.SCHEMAS
+    # Review #1112: on a REMOTE target the task-notification promise is
+    # false -- the spawn reaches the host's EXECUTORS without a
+    # conversation owner (execute_tool injects the id; the host's
+    # /api/remote/exec bypasses it), so the watcher can never deliver
+    # there. Swap the promise clause of EVERY schema that carries it (the
+    # shell lead-in warning and the detached schemas just appended) for
+    # the explicit completion-check workflow. Runs after all appends, so
+    # one pass covers every copy, on any client OS.
+    if remote_target:
+        schemas = [
+            {**s, "function": {**s["function"],
+                               "description": _drop_notify_promise(
+                                   s["function"]["description"], True)}}
+            if s["function"]["name"] in remote_mod._NO_COMPLETION_NOTIFY_TOOLS
+            and _SPAWN_NOTIFY_REMOTE not in s["function"]["description"]
+            else s
+            for s in schemas
+        ]
     # install_git installs on THIS machine with the client's bundled
     # installer, so it's only offered in local sessions when git is
     # actually missing and the installer shipped in this build.
