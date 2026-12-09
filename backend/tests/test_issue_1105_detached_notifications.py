@@ -746,3 +746,63 @@ def test_remote_target_drops_the_notification_promise(monkeypatch):
         assert 'task-notification' in local['spawn_detached']
     finally:
         remote_mod.clear_remote('stub-host')
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='remote Windows schemas are Windows-only')
+def test_remote_help_text_drops_the_notification_promise():
+    """Review #1112 (round 2): get_help resolves its schemas for the CALL's
+    workspace, and the HELP_DOCS copy goes through the same swapper -- a
+    remote session's help must not promise a task-notification either."""
+    from backend.agent import remote as remote_mod
+    from backend.agent.tools import get_help
+
+    stub = remote_mod.RemoteSession(
+        'http://host:8765', 'p',
+        {'windows': True, 'hostname': 'stub', 'host_id': 'stub-host-2'},
+    )
+    remote_mod.register_remote(stub)
+    try:
+        res = asyncio.run(get_help(
+            workspace='remote:stub-host-2:C:/repo', tool_name='spawn_detached',
+        ))
+        notes = res.get('notes', '')
+        assert 'task-notification' not in notes
+        assert 'list_processes' in notes
+    finally:
+        remote_mod.clear_remote('stub-host-2')
+
+
+@pytest.mark.asyncio
+async def test_legacy_remote_forward_result_is_swapped(monkeypatch):
+    """Review #1112 (round 2): the LEGACY connected mode forwards remote
+    too (execute_tool's namespaced-is-None branch), so a forwarded result
+    carrying the promise gets the completion-check workflow on the way
+    back -- both remote paths, not just the namespaced one."""
+    from backend.agent import remote as remote_mod
+    from backend.agent import tools as tools_mod
+
+    promised = ('Start long-running servers with the spawn_detached tool '
+                'instead ' + chr(0x2014) + ' it detaches and keeps the turn '
+                'moving, and this conversation gets a task-notification '
+                'when the process exits.')
+    assert tools_mod._drop_notify_promise(promised, False) == promised
+
+    stub = remote_mod.RemoteSession(
+        'http://host:8765', 'p',
+        {'windows': True, 'hostname': 'stub', 'host_id': 'stub-host-3'},
+    )
+    remote_mod.set_remote(stub)
+
+    async def _fake_exec(name, args, workspace=''):
+        return promised
+
+    monkeypatch.setattr(stub, 'exec_tool', _fake_exec)
+    try:
+        # Legacy path: no namespace in the workspace, active host set.
+        # list_processes is in REMOTE_TOOLS and forwards; its (stubbed)
+        # string result carries the promise and must come back swapped.
+        res = await tools_mod.execute_tool('list_processes', {}, '')
+        assert 'task-notification' not in res
+        assert tools_mod._SPAWN_NOTIFY_REMOTE in res
+    finally:
+        remote_mod.clear_remote()

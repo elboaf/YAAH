@@ -1009,6 +1009,11 @@ SCHEMAS = [
                 "(the call blocks until that TCP port accepts a connection, "
                 "replacing a sleep-then-check). Returns the PID and log path; "
                 "read the log with read_file. Use stop_process to end it. "
+                # Review #1112: the task-notification promise below is a
+                # LOCAL-workspace promise. get_schemas()/get_help() swap
+                # this exact clause for the completion-check workflow on a
+                # remote target (tools._NOTIFY_CLAUSES) -- keep the copy in
+                # sync with that table.
                 "You do NOT need to wait on or poll the process: when it "
                 "exits, this conversation receives a task-notification "
                 "message with the exit status and the log path -- detach and "
