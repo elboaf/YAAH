@@ -2015,9 +2015,12 @@ def _pending_acked(rec: dict) -> bool:
 
     Clients are discovered from the live in-flight tool registry: a client
     streaming a turn is a connected client (its chat polls the tape at
-    500 ms and carries its ack there). A client that never polls
-    contributes no entry and cannot wedge the wait; an empty registry (no
-    interactive stream anywhere) is vacuously acked - nothing is watching.
+    500 ms and carries its ack there). Acks are keyed by conversation, so
+    ONE client watching two chats would ack once for both - the bounded
+    timeout is the backstop for that corner, not an identity protocol.
+    A client that never polls contributes no entry and cannot wedge the
+    wait; an empty registry (no interactive stream anywhere) is vacuously
+    acked - nothing is watching.
     """
     live: set[int] = set()
     for calls in _in_flight_tools.values():

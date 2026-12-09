@@ -71,6 +71,22 @@ async def test_all_clients_acking_releases_the_hold():
 
 
 @pytest.mark.asyncio
+async def test_one_of_two_clients_acking_does_not_settle():
+    """Round 3 coverage ask: multiple connected clients - one ack alone
+    must NOT settle the record while the other still shows the old mode."""
+    loop.note_access_mode_change("full")
+    _register_client(101)
+    _register_client(102)
+    assert not loop.ack_access_mode(101, "full")
+    assert loop._gate_mode_wait("ask") == loop._ACCESS_MODE_CHANGE_TIMEOUT
+    assert loop._gate_mode_wait("full") == loop._ACCESS_MODE_CHANGE_TIMEOUT
+    assert loop._pending_mode_changes  # still pending: 102 has not acked
+    assert loop.ack_access_mode(102, "full")
+    assert loop._gate_mode_wait("full") == 0.0
+    assert loop._pending_mode_changes == {}
+
+
+@pytest.mark.asyncio
 async def test_stale_mode_poll_does_not_ack():
     """A client whose chip still shows the OLD mode has not seen the
     change - its poll must not settle the record."""
@@ -90,8 +106,10 @@ async def test_no_connected_client_is_vacuously_acked():
 
 @pytest.mark.asyncio
 async def test_hold_is_bounded(monkeypatch):
-    """A client that never acks cannot wedge the loop: the hold lapses
-    after the timeout and the gate proceeds with the re-read mode."""
+    """The timeout path (round 3 coverage ask): a client that NEVER acks
+    cannot wedge the loop - the hold lapses after the bounded timeout and
+    the gate proceeds with the re-read mode. The bounded wait is the
+    dead-client backstop; the ack path is the normal one."""
     monkeypatch.setattr(loop, "_ACCESS_MODE_CHANGE_TIMEOUT", 0.05)
     # Pin the ambient mode: the re-read after the hold must see `ask`,
     # never a leaked `full` from another test file.
