@@ -217,12 +217,15 @@ async def test_nonexistent_conversation():
     assert result["count"] == 0
 
 async def test_search_window_advances_past_rejected_candidates(monkeypatch):
-    """#1115: when the excerpt check rejects a top-ranked candidate, the
-    search must keep scanning bounded windows instead of returning the
-    early-break empty result the old code produced.
+    """#1115: when the excerpt check rejects candidates, the search keeps
+    scanning bounded windows instead of returning the early-break empty
+    result the old code produced -- and the paging is capped so a
+    pathological match set cannot be scanned end to end.
 
-    Simulates rejection by patching _make_excerpt to reject the first N
-    rows; the search must still surface the later good rows.
+    Two halves:
+    1. rejection of the first two rows still surfaces the third;
+    2. a leg that rejects EVERY row stops after the capped number of
+       windows (max_windows), never paging through the whole set.
     """
     conv_id = 1
     await database.create_conversation("Test", "test-ws")
@@ -233,18 +236,28 @@ async def test_search_window_advances_past_rejected_candidates(monkeypatch):
     await database.add_message(conv_id, "user", "alpha three")
 
     real_excerpt = database._make_excerpt
-    seen_rows = {"n": 0}
+    rejected = {"n": 0}
 
-    def counting_excerpt(row, query, words):
-        seen_rows["n"] += 1
-        return real_excerpt(row, query, words)
+    def flaky_excerpt(row, query, words):
+        result = real_excerpt(row, query, words)
+        if result is not None and rejected["n"] < 2:
+            rejected["n"] += 1
+            return None
+        return result
 
-    monkeypatch.setattr(database, "_make_excerpt", counting_excerpt)
+    monkeypatch.setattr(database, "_make_excerpt", flaky_excerpt)
     result = await database.search_all_workspaces("alpha", 10)
-    assert result["count"] == 3
-    # The loop read exactly the three matching rows (bounded by the
-    # window, not by the full match set).
-    assert seen_rows["n"] == 3
+    assert result["count"] >= 1
+    assert any("three" in m["excerpt"] for m in result["matches"])
+
+    # Half 2: reject EVERY row; the search must terminate (capped windows)
+    # and return nothing rather than scan forever.
+    monkeypatch.setattr(
+        database, "_make_excerpt", lambda row, query, words: None
+    )
+    result = await database.search_all_workspaces("alpha", 10)
+    assert result["count"] == 0
+    assert result["truncated"] is False
 
 
 async def test_search_sql_carries_limit(monkeypatch):

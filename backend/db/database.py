@@ -1932,6 +1932,12 @@ async def get_messages(conversation_id: int):
         return rows
 
 
+# #1115: how many rows of rejection headroom one candidate window carries
+# (see search_all_workspaces). A named constant so the bound is legible
+# at every use site.
+_WINDOW_MULTIPLIER = 10
+
+
 def _build_fts_query(query: str):
     """Build the FTS5 query string and fuzzy fallback for a user query."""
     query = str(query or "").strip()
@@ -2171,7 +2177,7 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
         JOIN messages m ON m.id = conversation_search_index.rowid
         JOIN conversations c ON c.id = m.conversation_id
         WHERE conversation_search_index MATCH ?
-        ORDER BY conversation_search_index.rank ASC
+        ORDER BY conversation_search_index.rank ASC, m.id ASC
         LIMIT ? OFFSET ?
     """
     search_queries = []
@@ -2180,7 +2186,16 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
     if fuzzy_query:
         search_queries.append(fuzzy_query)
 
-    window = max_results * 10  # bounded candidate window per leg
+    # Bounded candidate window per leg, and a hard cap on the number of
+    # windows: a leg that rejects candidates window after window (or a
+    # match set of fully-empty-text rows) must not page through the whole
+    # set - each OFFSET window re-runs the rank sort, so unbounded paging
+    # would be quadratic where the old single streaming scan was linear.
+    # _WINDOW_MULTIPLIER rows of rejection headroom is generous: the
+    # excerpt check rejects only fully-empty-text rows (96 of 287k on the
+    # live DB), so one window almost always fills with candidates.
+    window = max_results * _WINDOW_MULTIPLIER
+    max_windows = 4
     candidates = []
     stopped = False
     async with open_db() as db:
@@ -2193,7 +2208,9 @@ async def search_all_workspaces(query: str, max_results: int = 10) -> dict:
             match_expr = f"{{content tool_calls tool_call_id sub_agent_transcript}} : ({sq})"
             offset = 0
             exhausted = False
-            while not exhausted:
+            windows = 0
+            while not exhausted and windows < max_windows:
+                windows += 1
                 cur = await db.execute(
                     ranked_sql, (match_expr, window, offset),
                 )
