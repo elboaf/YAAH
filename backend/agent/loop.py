@@ -4778,6 +4778,15 @@ async def _run_agent_claimed(
         # failure — no "turn failed" row, no queue autosend (a hard Stop
         # holds the queue; explicit silence wins, same as the boundary
         # checks).
+        # Review #1112 round 6: record the hard Stop so the finalization-
+        # window rescue keeps the queue held (a generation-keyed mark:
+        # it lifts the moment any newer run claims the conversation).
+        # Round 8: every other `stopped` exit marks too. Round 9: the mark
+        # goes FIRST -- a cancel landing mid-finalization (the awaits
+        # below can be cancelled; the claim releases in the finally)
+        # would otherwise skip the mark and let the rescue deliver the
+        # queued notice after Stop.
+        _mark_hard_stop()
         async for _fev in _finalize_file_changes():
             yield _fev
         # #388: bump updated_at once per run.
@@ -4785,11 +4794,6 @@ async def _run_agent_claimed(
             await touch_updated_at(conversation_id)
         except Exception:  # noqa: BLE001
             pass
-        # Review #1112 round 6: record the hard Stop so the finalization-
-        # window rescue keeps the queue held (a generation-keyed mark:
-        # it lifts the moment any newer run claims the conversation).
-        # Round 8: every other `stopped` exit marks too (_mark_hard_stop).
-        _mark_hard_stop()
         yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the
