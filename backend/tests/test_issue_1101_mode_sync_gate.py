@@ -87,6 +87,23 @@ async def test_one_of_two_clients_acking_does_not_settle():
 
 
 @pytest.mark.asyncio
+async def test_two_clients_one_conversation_share_one_ack_slot():
+    """Round 3 (CodeRabbit), the shared-conversation corner, pinned as
+    DOCUMENTED BEHAVIOR: acks key by conversation, not by client - a
+    phone and the desktop viewing the same conversation settle the record
+    with ONE ack, even while the desktop's chip still shows the old mode.
+    The bounded hold timeout is the backstop for this corner; closing it
+    needs a per-client identity protocol (out of this PR's scope)."""
+    loop.note_access_mode_change("full")
+    _register_client(5)  # one conversation, two viewers
+    # Phone acks; the desktop (same conv) has not polled with the new
+    # mode yet - but there is only ONE ack slot, and the phone filled it.
+    assert loop.ack_access_mode(5, "full")
+    assert loop._pending_mode_changes == {}
+    assert loop._gate_mode_wait("full") == 0.0
+
+
+@pytest.mark.asyncio
 async def test_stale_mode_poll_does_not_ack():
     """A client whose chip still shows the OLD mode has not seen the
     change - its poll must not settle the record."""
