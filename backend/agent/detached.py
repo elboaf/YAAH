@@ -145,6 +145,12 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             skills=item.get("skills") or None,
             images=item.get("images") or None,
             attachments=item.get("attachments") or None,
+            # Review #1112 round 9: keep the generation stamp. Hand-off
+            # items are drained queue items and can CARRY one; dropping
+            # the stamp here would let a superseded run's notice ride a
+            # newer run's boundary as ordinary user text (the drain's
+            # stale filter only sees stamped items).
+            run_generation=item.get("run_generation"),
         )
 
 
@@ -239,6 +245,17 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     follow-up, looping until a stream ends with none."""
     from backend.agent import loop as loop_mod
 
+    if not items:
+        return
+    # Review #1112 round 9: a hand-off item can CARRY a generation stamp
+    # (drained queue items keep theirs). A tagged item whose generation
+    # has moved on is stale -- dropping it here keeps it from joining the
+    # joined text below as ordinary user text. Untagged items and tagged
+    # items that still match pass through.
+    current_gen = _generation_of(conversation_id)
+    items = [it for it in items
+             if it.get("run_generation") is None
+             or it["run_generation"] == current_gen]
     if not items:
         return
     # Claim race: the user (or another continuation) claimed the

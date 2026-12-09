@@ -2050,3 +2050,76 @@ async def test_stop_settle_keeps_a_replacement_row(monkeypatch):
     # the NEW spawn, not nothing.
     assert detached._recorded(4242) is replacement
     assert replacement not in detached._pending
+
+
+@pytest.mark.asyncio
+async def test_requeue_keeps_the_generation_stamp(monkeypatch):
+    """A re-queued hand-off item KEEPS its generation stamp (review
+    #1112 round 9): hand-off items are drained queue items and can carry
+    one; dropping the stamp would let a superseded run's notice ride a
+    newer run's boundary as ordinary user text. Untagged items stay
+    untagged (the drain's filter only sees stamped items)."""
+    from backend.agent import loop as loop_mod
+
+    loop_mod._message_queues.pop(7, None)
+    items = [
+        {'id': 1, 'text': 'a notice', 'run_generation': 3},
+        {'id': 2, 'text': 'plain user text'},
+    ]
+    detached._requeue_items(7, items)
+    try:
+        queued = loop_mod.queue_items(7)
+        assert len(queued) == 2
+        stamped = [it for it in queued if 'run_generation' in it]
+        assert len(stamped) == 1, queued
+        assert stamped[0]['run_generation'] == 3
+        assert stamped[0]['text'] == 'a notice'
+    finally:
+        loop_mod._message_queues.pop(7, None)
+
+
+@pytest.mark.asyncio
+async def test_followup_turn_drops_stale_tagged_items(monkeypatch):
+    """A hand-off item whose generation has moved on is DROPPED before
+    the follow-up fires (review #1112 round 9): the joined text would
+    otherwise persist a superseded run's notice as ordinary user text.
+    Untagged items and same-generation items pass through."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield '{}'
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+    items = [
+        {'id': 1, 'text': 'current notice', 'run_generation': gen},
+        {'id': 2, 'text': 'stale notice', 'run_generation': gen - 1},
+        {'id': 3, 'text': 'plain user text'},
+    ]
+    await detached._followup_turn(
+        7, items, workspace='', model='', effort=None, subagent_scope='',
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+
+    assert fired == ['current notice\n\nplain user text'], fired
+
+    # All-stale: nothing fires at all.
+    fired.clear()
+    await detached._followup_turn(
+        7, [{'id': 4, 'text': 'stale only', 'run_generation': gen - 1}],
+        workspace='', model='', effort=None, subagent_scope='',
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    assert fired == [], fired
