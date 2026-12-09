@@ -2001,8 +2001,14 @@ async def test_rescue_holds_the_queue_after_a_hard_stop(monkeypatch):
     # The stopped run's generation is marked: the rescue must stay quiet
     # even though the conversation is idle with the notice still queued.
     loop_mod.note_run_stopped(7, gen)
+    # Queue while the conversation is BUSY (the notice rides the queue),
+    # then go idle BEFORE the first rescue poll: with the stub busy for
+    # every poll the hold would never be consulted and the test would
+    # pass without it (review #1112 round 9).
+    loop_mod._message_queues[7] = [{'id': 51, 'text': 'a notice'}]
     outcome = await detached._deliver(7, 'a notice', gen)
     assert outcome == 'queued'
+    running['on'] = False  # idle before the polls: the hold is the only thing left
     while detached._run_tasks:
         await asyncio.gather(*list(detached._run_tasks),
                              return_exceptions=True)
@@ -2011,11 +2017,13 @@ async def test_rescue_holds_the_queue_after_a_hard_stop(monkeypatch):
     assert loop_mod.queue_items(7), 'the hold must KEEP the notice queued'
 
     # A newer run claimed the conversation: the hold lifts on its own and
-    # the rescue can fire again for a same-generation notice.
+    # the rescue can fire again for a same-generation notice. Queue while
+    # busy, go idle before the polls -- the unheld notice FIRES.
     detached.note_run_started(7)
+    running['on'] = True
     loop_mod._message_queues[7] = [{'id': 51, 'text': 'a notice'}]
-    running['on'] = False  # the newer run finalized without draining
     await detached._deliver(7, 'a notice', detached._generation_of(7))
+    running['on'] = False
     while detached._run_tasks:
         await asyncio.gather(*list(detached._run_tasks),
                              return_exceptions=True)
