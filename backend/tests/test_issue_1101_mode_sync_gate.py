@@ -92,8 +92,10 @@ async def test_two_clients_one_conversation_share_one_ack_slot():
     DOCUMENTED BEHAVIOR: acks key by conversation, not by client - a
     phone and the desktop viewing the same conversation settle the record
     with ONE ack, even while the desktop's chip still shows the old mode.
-    The bounded hold timeout is the backstop for this corner; closing it
-    needs a per-client identity protocol (out of this PR's scope)."""
+    The bounded hold timeout bounds the gate's WAIT, not the indicator's
+    staleness (one ack releases immediately; the stale chip self-heals
+    via the client's 2 s config re-read); closing the corner needs a
+    per-client identity protocol (out of this PR's scope)."""
     loop.note_access_mode_change("full")
     _register_client(5)  # one conversation, two viewers
     # Phone acks; the desktop (same conv) has not polled with the new
