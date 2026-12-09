@@ -2554,6 +2554,10 @@ async def run_agent(
             effort_override=effort_override,
             subagent_scope=subagent_scope,
             user_meta=user_meta,
+            # A notification/wake turn is a continuation: its user_text is
+            # not the user's own words and must not reset the session goal
+            # (review #1112 round 5).
+            continuation=bool(is_notification or is_wake),
         ):
             yield event
     finally:
@@ -2607,6 +2611,11 @@ async def _run_agent_claimed(
     # the turn runs there. '' = sub-agent: auto (global setting > parent).
     subagent_scope: str = "",
     user_meta: dict | None = None,
+    # Review #1112 round 5: True for a continuation turn (the watcher's
+    # notification turn, a wake-fired turn, a hand-off follow-up) -- the
+    # user_text is NOT the user's own words, so it must not replace the
+    # durable session goal (the completion verifier's objective).
+    continuation: bool = False,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -2734,18 +2743,34 @@ async def _run_agent_claimed(
     # never in the frozen system-prompt head, so prefix caching is untouched.
     # Best-effort: a failed write must not break the turn.
     session_goal = (turn_user_text or "").strip()
-    try:
-        await update_conversation(
-            conversation_id,
-            touch_updated_at=False,
-            # Pass the (possibly empty) string directly: update_conversation
-            # drops None-valued fields, so `session_goal or None` would leave a
-            # stale goal in place when the user sends an empty prompt. An empty
-            # string reaches the write boundary and is normalised to NULL there.
-            session_goal=session_goal,
-        )
-    except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
-        log.warning("session_goal_write_failed")
+    if continuation:
+        # Review #1112 round 5: a continuation turn (notification, wake,
+        # hand-off) carries synthetic user_text -- the <task-notification>
+        # payload, a wake prompt, a relayed queued message. It must NOT
+        # replace the durable session goal: the goal is the user's own
+        # objective, and the completion verifier audits against it. Keep
+        # the STORED goal (the re-read below would only override on a
+        # non-empty value; here an empty stored goal must clear the local
+        # too, or the notice text would become the verifier's objective).
+        try:
+            _g = await get_conversation(conversation_id)
+            _g_raw = (_g or {}).get("session_goal")
+            session_goal = (_g_raw or "").strip() if isinstance(_g_raw, str) else ""
+        except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
+            log.warning("session_goal_reread_failed")
+    else:
+        try:
+            await update_conversation(
+                conversation_id,
+                touch_updated_at=False,
+                # Pass the (possibly empty) string directly: update_conversation
+                # drops None-valued fields, so `session_goal or None` would leave a
+                # stale goal in place when the user sends an empty prompt. An empty
+                # string reaches the write boundary and is normalised to NULL there.
+                session_goal=session_goal,
+            )
+        except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
+            log.warning("session_goal_write_failed")
 
     # #868: after persisting this turn's root prompt, re-read the durable
     # objective from the row. A TodoWrite earlier in THIS run (or a resumed

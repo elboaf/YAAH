@@ -1370,3 +1370,64 @@ async def test_rescue_stays_quiet_when_a_turn_drains(monkeypatch):
 
     # The rescue saw the item gone and stayed quiet: no extra turn.
     assert fired == []
+
+
+@pytest.mark.asyncio
+async def test_continuation_turn_keeps_the_stored_session_goal(monkeypatch):
+    """A notification/wake continuation turn carries synthetic user_text
+    (the <task-notification> payload): it must NOT replace the durable
+    session goal -- the user's own objective, which the completion
+    verifier audits against (review #1112 round 5, loop.py). A genuine
+    user run still writes the goal."""
+    from backend.agent import loop as loop_mod
+
+    writes: list = []
+
+    async def _noop(cid, *a, **k):
+        return None
+
+    async def _fake_update(cid, **kw):
+        writes.append(kw)
+        return None
+
+    async def _fake_get_conversation(cid):
+        return {'session_goal': "the user's real objective"}
+
+    async def _fake_get_messages(cid, **kw):
+        return []
+
+    monkeypatch.setattr(loop_mod, '_try_begin_run_excluding_remote_lease',
+                        _truthy_claim)
+    monkeypatch.setattr(loop_mod, 'register_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, 'unregister_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, '_drain_in_flight', lambda cid: [])
+    monkeypatch.setattr(loop_mod, 'add_message', _noop)
+    monkeypatch.setattr(loop_mod, 'update_conversation', _fake_update)
+    monkeypatch.setattr(loop_mod, 'get_conversation', _fake_get_conversation)
+    monkeypatch.setattr(loop_mod, 'get_messages', _fake_get_messages)
+    monkeypatch.setattr(loop_mod, 'load_config',
+                        lambda: {'completion_verifier': False})
+
+    async def _drive(continuation: bool) -> None:
+        # The session-goal block runs BEFORE the first yield; the model
+        # call after it hangs (no client stub), so the drive times out
+        # and closes -- the writes list is already settled by then.
+        gen = loop_mod._run_agent_claimed(
+            7, '<task-notification>pid 42 exited</task-notification>', '',
+            include_history=False, continuation=continuation,
+        )
+        try:
+            await asyncio.wait_for(gen.__anext__(), timeout=1.5)
+        except (asyncio.TimeoutError, Exception):
+            pass
+        await gen.aclose()
+
+    await _drive(continuation=True)
+    goal_writes = [w for w in writes if 'session_goal' in w]
+    assert goal_writes == [], 'a continuation turn wrote the session goal'
+
+    writes.clear()
+    await _drive(continuation=False)
+    goal_writes = [w for w in writes if 'session_goal' in w]
+    assert goal_writes, 'a genuine user run stopped writing the session goal'
+    assert goal_writes[0]['session_goal'] ==         '<task-notification>pid 42 exited</task-notification>'
