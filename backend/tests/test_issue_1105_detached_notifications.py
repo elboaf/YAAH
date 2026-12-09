@@ -28,22 +28,49 @@ import backend.agent.detached as detached
 from backend.db.database import create_conversation
 
 
+# Real child processes the tests spawned themselves: the ONLY pids the
+# teardown is allowed to kill (review #1112: the old teardown killed every
+# pid left in the registry -- including synthetic rows whose fixed pid can
+# belong to a real, unrelated process on the test machine).
+_test_procs: list = []
+
+_real_alive = detached._alive
+
+
+def _stub_alive(pid) -> bool:
+    """Synthetic registry pids (the 42xx fixed values) are never probed
+    against the real process table -- they report dead so a sweep sees the
+    exit. Real pids (the tests' own Popen children) defer to the real
+    probe: their liveness IS the test's subject."""
+    try:
+        if int(pid) < 10000:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return _real_alive(pid)
+
+
 @pytest.fixture(autouse=True)
-def _isolate_registry():
+def _isolate_registry(monkeypatch):
     """Every test starts from a clean watcher state and never leaves a
-    registry row, a pending exit, or a spawned process behind."""
+    registry row, a pending exit, or a spawned process behind.
+
+    Synthetic registry rows (fixed pids like 4242) never touch the OS:
+    ``_alive`` reports them dead without probing the real process table,
+    and the teardown only ever kills the ``Popen`` children this
+    fixture's tests created."""
     detached._REGISTRY.clear()
     detached._convs.clear()
     detached._notified.clear()
     detached._pending.clear()
+    _test_procs.clear()
+    monkeypatch.setattr(detached, "_alive", _stub_alive)
     yield
-    for pid in list(detached._REGISTRY):
+    for proc in _test_procs:
         try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(int(pid))],
-                               capture_output=True, timeout=10)
-            else:
-                os.kill(int(pid), 9)
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
         except Exception:
             pass
     detached._REGISTRY.clear()
@@ -216,6 +243,7 @@ async def test_stop_process_suppresses_the_notification(deliver_spy):
     """A caller-requested stop is not a completion: after stop_process the
     row is marked stopped and the watcher never notifies."""
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    _test_procs.append(proc)
     try:
         detached.note_run_started(7)
         _spawn(proc.pid, 7, gen=detached._generation_of(7))
@@ -232,23 +260,20 @@ async def test_stop_process_suppresses_the_notification(deliver_spy):
 
 
 @pytest.mark.asyncio
-async def test_reused_pid_row_is_not_a_completion(deliver_spy):
+async def test_reused_pid_row_is_not_a_completion(deliver_spy, monkeypatch):
     """A row whose PID was reused by a stranger is stale, not an exit of OUR
     process: dropped, never notified (the listing's identity check applies
     to the notification path too)."""
-    try:
-        import psutil
-    except ImportError:
-        pytest.skip("PID-reuse proof needs psutil's creation time")
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    _test_procs.append(proc)
     try:
         detached.note_run_started(7)
         _spawn(proc.pid, 7, gen=detached._generation_of(7))
         # Pretend the recorded creation time belongs to another process --
-        # exactly what a reused PID looks like: alive, not ours.
-        detached._REGISTRY[proc.pid]["create_time"] = (
-            (detached._create_time(proc.pid) or 0.0) - 3600.0
-        )
+        # exactly what a reused PID looks like: alive, not ours. The live
+        # creation time is stubbed (no psutil needed, no real probe).
+        monkeypatch.setattr(detached, "_create_time", lambda pid: 1.0)
+        detached._REGISTRY[proc.pid]["create_time"] = 3601.0
 
         delivered = await detached._sweep_once()
 
@@ -536,6 +561,7 @@ async def test_failed_kill_restores_notification_eligibility():
     stop-in-progress mark on: the row survives, unmarked, so a later real
     exit is still a completion (review #1112)."""
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    _test_procs.append(proc)
     try:
         detached.note_run_started(7)
         entry = _spawn(proc.pid, 7, gen=detached._generation_of(7))
