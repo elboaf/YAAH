@@ -806,3 +806,36 @@ async def test_legacy_remote_forward_result_is_swapped(monkeypatch):
         assert tools_mod._SPAWN_NOTIFY_REMOTE in res
     finally:
         remote_mod.clear_remote()
+
+
+@pytest.mark.asyncio
+async def test_legacy_connection_model_facing_surfaces_are_swapped():
+    """Review #1112 (round 2), model-facing surfaces: with a LEGACY
+    connection active (no namespace in the workspace), both surfaces the
+    model reads -- the offered schemas and get_help's notes -- must carry
+    the completion-check workflow, not the task-notification promise."""
+    from backend.agent import remote as remote_mod
+    from backend.agent.tools import get_schemas, get_help
+
+    stub = remote_mod.RemoteSession(
+        'http://host:8765', 'p',
+        {'windows': True, 'hostname': 'stub', 'host_id': 'stub-host-4'},
+    )
+    remote_mod.set_remote(stub)
+    try:
+        # Empty workspace = the legacy path (get_remote() fallback).
+        by_name = {s['function']['name']: s['function']['description']
+                   for s in get_schemas(workspace='')}
+        assert 'spawn_detached' in by_name
+        assert 'task-notification' not in by_name['spawn_detached']
+        assert 'list_processes' in by_name['spawn_detached']
+        for name in ('bash', 'powershell'):
+            if name in by_name:
+                assert 'task-notification' not in by_name[name]
+
+        res = await get_help(workspace='', tool_name='spawn_detached')
+        notes = res.get('notes', '')
+        assert 'task-notification' not in notes
+        assert 'list_processes' in notes
+    finally:
+        remote_mod.clear_remote()

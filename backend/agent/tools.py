@@ -719,13 +719,15 @@ async def get_help(workspace: str = "", tool_name: str = "") -> dict:
     notes = HELP_DOCS.get(name)
     if notes:
         # Review #1112: the help copy carries the same promise as the
-        # schema; swap it for a remote target's workspace.
+        # schema; swap it for a remote target -- namespaced workspace OR
+        # the legacy active connection (round 2: both paths).
         from backend.agent import remote as remote_mod
 
-        notes = _drop_notify_promise(
-            notes,
-            bool(workspace and remote_mod.parse_ns(workspace) is not None),
+        remote = (
+            bool(workspace and remote_mod.parse_ns(workspace) is not None)
+            or remote_mod.get_remote() is not None
         )
+        notes = _drop_notify_promise(notes, remote)
         doc["notes"] = notes
     return doc
 
@@ -4047,12 +4049,17 @@ def get_schemas(workspace: str | None = None) -> list:
     """
     from backend.agent import remote as remote_mod
 
-    remote_target = workspace is not None and remote_mod.parse_ns(workspace) is not None
+    namespaced = workspace is not None and remote_mod.parse_ns(workspace) is not None
     host = (
         remote_mod.remote_for_workspace(workspace)
-        if remote_target
+        if namespaced
         else remote_mod.get_remote()
     )
+    # Review #1112 (round 2): the promise-swap decision covers BOTH remote
+    # paths -- a namespaced workspace AND the legacy active connection,
+    # whose turns execute remotely just the same (execute_tool forwards
+    # REMOTE_TOOLS there with no conversation owner).
+    remote_target = namespaced or host is not None
     windows = host.windows if host is not None else (os.name == "nt" and not remote_target)
     schemas = TOOLS_SCHEMA + [POWERSHELL_SCHEMA] if windows else TOOLS_SCHEMA
     # Issue #770: the shell guidance must match the TARGET host, not the client
