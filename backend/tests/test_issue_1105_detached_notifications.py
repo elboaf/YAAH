@@ -18,6 +18,7 @@ tests which let the real ``_deliver`` run against stubbed modules.
 """
 import asyncio
 import builtins
+import json
 import os
 import subprocess
 import sys
@@ -1390,13 +1391,19 @@ async def test_rescue_stays_quiet_when_a_turn_drains(monkeypatch):
     from backend.agent import loop as loop_mod
 
     fired: list = []
+    # The conversation goes idle WITH the item already drained (a turn
+    # took it at its boundary). Round 6: the flip matters -- with a
+    # constant True the rescue never reaches the drained-item check and
+    # the test cannot catch a rescue that delivers anyway.
+    state = {'running': True}
 
     async def _fake_run_agent(cid, text, *a, **k):
         fired.append(text)
         yield '{}'
 
     monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
-    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: True)
+    monkeypatch.setattr(loop_mod, 'agent_is_running',
+                        lambda cid: state['running'])
     monkeypatch.setattr(loop_mod, 'enqueue_message',
                         lambda cid, text, **kw: {'id': 43, 'text': text})
 
@@ -1419,6 +1426,8 @@ async def test_rescue_stays_quiet_when_a_turn_drains(monkeypatch):
     loop_mod._message_queues[7] = [{'id': 43, 'text': 'drained in time'}]
     outcome = await detached._deliver(7, 'a notice', None)
     loop_mod._message_queues.pop(7, None)  # simulate the turn draining it
+    state['running'] = False  # the run finalized with the item drained:
+                              # the rescue now reaches the drained check
 
     assert outcome == 'queued'
     while detached._run_tasks:
@@ -1444,9 +1453,21 @@ async def test_continuation_turn_keeps_the_stored_session_goal(monkeypatch):
     from backend.agent import loop as loop_mod
 
     writes: list = []
+    reached_model: list = []
 
     async def _noop(cid, *a, **k):
         return None
+
+    async def _fake_chat(messages, *a, **kw):
+        # Round 6: a DETERMINISTIC model boundary. The real chat() reads
+        # its config inside model_client, so patching loop_mod.load_config
+        # did not stop a configured machine from sending the prompt to the
+        # provider; this stub records the call, then parks on its OWN
+        # event until the drive settles it (the drive asserts the turn
+        # reached exactly this boundary -- no provider, no timeout race).
+        reached_model.append(True)
+        reached.set()
+        await asyncio.Event().wait()
 
     async def _fake_update(cid, **kw):
         writes.append(kw)
@@ -1469,27 +1490,65 @@ async def test_continuation_turn_keeps_the_stored_session_goal(monkeypatch):
     monkeypatch.setattr(loop_mod, 'get_messages', _fake_get_messages)
     monkeypatch.setattr(loop_mod, 'load_config',
                         lambda: {'completion_verifier': False})
+    from backend.agent import model_client
+    from backend.agent import slotcache
+
+    # The slot-cache turn-start probe does real provider work before the
+    # model call; stub it to a no-op so the drive reaches the boundary.
+    async def _no_gate(*a, **k):
+        return None
+
+    monkeypatch.setattr(slotcache, 'gate', _no_gate)
+    monkeypatch.setattr(model_client, 'chat', _fake_chat)
 
     async def _drive(continuation: bool) -> None:
-        # The session-goal block runs BEFORE the first yield; the model
-        # call after it hangs (no client stub), so the drive times out
-        # and closes -- the writes list is already settled by then.
+        # Round 6: drive to the DETERMINISTIC model boundary instead of
+        # timing out against the real provider. The session-goal block
+        # runs BEFORE the model call, so the writes list is settled by
+        # the time the stub parks. The stub parks on its own event; the
+        # turn's cancel event (the Stop path) settles it -- ModelCancelled
+        # exits the retry loop without re-calling -- then aclose unwinds
+        # the run. A setup failure BEFORE the boundary now fails the
+        # assert below instead of passing silently (the old broad
+        # except did).
         gen = loop_mod._run_agent_claimed(
             7, '<task-notification>pid 42 exited</task-notification>', '',
             include_history=False, continuation=continuation,
         )
         try:
-            await asyncio.wait_for(gen.__anext__(), timeout=1.5)
-        except (asyncio.TimeoutError, Exception):
-            pass
-        await gen.aclose()
+            # Read events until the turn parks at the STUBBED model
+            # call (the first yields are setup events; the session-goal
+            # block runs before any of them).
+            for _ in range(50):
+                if reached_model:
+                    break
+                await asyncio.wait_for(gen.__anext__(), timeout=5)
+                # The stub runs as a task inside the race: give it a
+                # scheduling slice to record itself before we re-check.
+                await asyncio.sleep(0)
+            else:
+                pytest.fail('the turn never reached the model boundary')
+            # Settle the parked call the way Stop does: the cancel event
+            # makes the race tear the stub down (ModelCancelled exits the
+            # retry loop without re-calling), and the turn ends.
+            ev = loop_mod._cancel_events.get(7)
+            assert ev is not None, 'the turn registered no cancel event'
+            ev.set()
+            async for _ in gen:
+                pass
+        finally:
+            await gen.aclose()
 
+    reached_model.clear()
     await _drive(continuation=True)
+    assert reached_model == [True]
     goal_writes = [w for w in writes if 'session_goal' in w]
     assert goal_writes == [], 'a continuation turn wrote the session goal'
 
     writes.clear()
+    reached_model.clear()
     await _drive(continuation=False)
+    assert reached_model == [True]
     goal_writes = [w for w in writes if 'session_goal' in w]
     assert goal_writes, 'a genuine user run stopped writing the session goal'
     assert goal_writes[0]['session_goal'] ==         '<task-notification>pid 42 exited</task-notification>'
@@ -1629,6 +1688,55 @@ async def test_overlapping_stops_do_not_notify_a_stopped_process(monkeypatch):
 
 
 # ------------------------------------------------- review group round 6
+
+@pytest.mark.asyncio
+async def test_hard_stop_marks_the_generation_for_the_rescue(monkeypatch):
+    """The hard-Stop path records the generation mark the rescue gates
+    on (review #1112 round 6): a cancelled model call ends the turn as
+    `stopped` AND marks the conversation's generation, so the
+    finalization-window rescue holds the queue instead of restarting the
+    conversation."""
+    from backend.agent import loop as loop_mod
+    from backend.agent import model_client
+
+    async def _noop(cid, *a, **k):
+        return None
+
+    async def _raise_cancel(messages, *a, **kw):
+        raise model_client.ModelCancelled("cancelled by user")
+
+    async def _no_gate(*a, **k):
+        return None
+
+    monkeypatch.setattr(loop_mod, '_try_begin_run_excluding_remote_lease',
+                        _truthy_claim)
+    monkeypatch.setattr(loop_mod, 'register_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, 'unregister_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, '_drain_in_flight', lambda cid: [])
+    monkeypatch.setattr(loop_mod, 'add_message', _noop)
+    monkeypatch.setattr(loop_mod, 'update_conversation', _noop)
+    monkeypatch.setattr(loop_mod, 'get_conversation', _noop)
+    monkeypatch.setattr(loop_mod, 'get_messages', _noop)
+    monkeypatch.setattr(loop_mod, 'load_config',
+                        lambda: {'completion_verifier': False})
+    monkeypatch.setattr(loop_mod, 'touch_updated_at', _noop)
+    from backend.agent import model_client as mc
+    from backend.agent import slotcache
+
+    monkeypatch.setattr(slotcache, 'gate', _no_gate)
+    monkeypatch.setattr(mc, 'chat', _raise_cancel)
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+
+    events = [ev async for ev in loop_mod._run_agent_claimed(
+        7, 'go', '', include_history=False)]
+
+    types = [json.loads(ev).get('type') for ev in events]
+    assert 'stopped' in types, types
+    assert loop_mod.hold_after_stop(7, gen), (
+        'the hard Stop did not mark the generation for the rescue')
+
 
 @pytest.mark.asyncio
 async def test_queued_notice_carries_its_generation(monkeypatch):

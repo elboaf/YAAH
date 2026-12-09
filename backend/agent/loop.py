@@ -4775,6 +4775,8 @@ async def _run_agent_claimed(
         # Review #1112 round 6: record the hard Stop so the finalization-
         # window rescue keeps the queue held (a generation-keyed mark:
         # it lifts the moment any newer run claims the conversation).
+        from backend.agent import detached as detached_mod
+
         note_run_stopped(conversation_id,
                          detached_mod._generation_of(conversation_id))
         yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
