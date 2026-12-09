@@ -131,6 +131,82 @@ async def _notification_text(entry: dict) -> str:
     return "\n".join(lines)
 
 
+def _requeue_items(conversation_id: int, items: list[dict]) -> None:
+    """Re-queue hand-off items through the normal queue path (the running
+    turn's next boundary drains them). Shared by every recovery route so
+    the item shape (text, images, attachments, skills) is preserved in
+    exactly one place (review #1112 round 5)."""
+    from backend.agent import loop as loop_mod
+
+    for item in items:
+        loop_mod.enqueue_message(
+            conversation_id,
+            str(item.get("text") or ""),
+            skills=item.get("skills") or None,
+            images=item.get("images") or None,
+            attachments=item.get("attachments") or None,
+        )
+
+
+def _collect_autosend(line: str) -> list[dict] | None:
+    """Items of a ``queued_autosend`` hand-off event, or None when the line
+    is not one. The items were already REMOVED from the queue by the run
+    that emitted them -- a consumer that ignores the event loses the
+    message (review #1112 round 5)."""
+    if '"type": "queued_autosend"' not in line and '"type":"queued_autosend"' not in line:
+        return None
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return ev.get("items") or []
+
+
+# How long the queue-rescue re-check waits before looking again, and how
+# many times it looks. The finalization window is short (the verifier and
+# title awaits between the last drain and the claim release); a bounded
+# poll covers it without a permanent timer per queued notice.
+_RESCUE_POLL_SECONDS = 2.0
+_RESCUE_POLLS = 15
+
+
+def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
+                           run_generation: int | None) -> None:
+    """Watch a queued notification for the finalization window (review
+    #1112 round 5): when the owning conversation goes idle and OUR item is
+    still queued -- the run ended after its last drain and never picked it
+    up -- claim the item back and deliver it as a turn. A running turn
+    that drains the queue wins the race (remove_queued returns False) and
+    the rescue stays silent."""
+    from backend.agent import loop as loop_mod
+
+    async def _rescue() -> None:
+        try:
+            for _ in range(_RESCUE_POLLS):
+                await asyncio.sleep(_RESCUE_POLL_SECONDS)
+                if loop_mod.agent_is_running(conversation_id):
+                    continue  # still running: its boundary drains the queue
+                if not loop_mod.remove_queued(conversation_id, item_id):
+                    return  # drained (or removed): a consumer got it
+                if run_generation is not None and \
+                        _generation_of(conversation_id) != run_generation:
+                    log.info("detached-process notification for %s dropped: "
+                             "its run was superseded before the rescue",
+                             conversation_id)
+                    return
+                log.info("detached-process notification for %s rescued from "
+                         "the queue after the run finalized", conversation_id)
+                await _deliver(conversation_id, text, run_generation)
+                return
+        except Exception:  # the rescue must not kill the watcher
+            log.exception("detached-process queue rescue on %s failed",
+                          conversation_id)
+
+    task = asyncio.create_task(_rescue())
+    _run_tasks.add(task)
+    task.add_done_callback(_run_tasks.discard)
+
+
 async def _followup_turn(conversation_id: int, items: list[dict], *,
                          workspace: str, model: str, effort,
                          subagent_scope: str) -> None:
@@ -143,7 +219,13 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     drains them through its own boundary path (re-queue); a failed fire
     re-queues them so a later turn or retry can still reach the user.
     Runs inside the notification's ``_drain`` task: the caller's stream
-    has already ended, so this turn starts after the claim was released."""
+    has already ended, so this turn starts after the claim was released.
+
+    The follow-up turn is itself a full run: a message the user queues
+    during ITS final model call rides home as its own ``queued_autosend``
+    hand-off (review #1112 round 5 -- ignoring it there lost the
+    message). Those items are collected and delivered as the next
+    follow-up, looping until a stream ends with none."""
     from backend.agent import loop as loop_mod
 
     if not items:
@@ -152,14 +234,7 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     # conversation in the gap. Queue the items -- the running turn's
     # next boundary drains them through the normal path.
     if loop_mod.agent_is_running(conversation_id):
-        for item in items:
-            loop_mod.enqueue_message(
-                conversation_id,
-                str(item.get("text") or ""),
-                skills=item.get("skills") or None,
-                images=item.get("images") or None,
-                attachments=item.get("attachments") or None,
-            )
+        _requeue_items(conversation_id, items)
         return
 
     text = "\n\n".join(str(item.get("text") or "") for item in items)
@@ -171,8 +246,17 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
         attachments.extend(item.get("attachments") or [])
         skills.extend(item.get("skills") or [])
 
-    async def _fire() -> None:
+    # The items this fire was asked to deliver. run_agent persists them
+    # as the user row BEFORE its later setup reads; once the stream has
+    # started producing events the input was accepted, and a failure
+    # after that point must NOT re-queue them -- a later turn would
+    # persist the same content a second time (review #1112 round 5).
+    accepted = False
+
+    async def _fire(pending: list[dict]) -> None:
+        nonlocal accepted
         try:
+            handoff: list[dict] = []
             async for line in loop_mod.run_agent(
                 conversation_id,
                 text,
@@ -188,31 +272,36 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 # superseding user run -- no generation stamp.
                 is_notification=True,
             ):
+                accepted = True
                 if '"kind": "busy"' in line or '"kind":"busy"' in line:
                     # A turn claimed in the gap: the running turn's
                     # boundary drains the queue. Re-queue and stop.
-                    for item in items:
-                        loop_mod.enqueue_message(
-                            conversation_id,
-                            str(item.get("text") or ""),
-                            skills=item.get("skills") or None,
-                            images=item.get("images") or None,
-                            attachments=item.get("attachments") or None,
-                        )
+                    _requeue_items(conversation_id, pending)
                     return
+                ev_items = _collect_autosend(line)
+                if ev_items is not None:
+                    handoff.extend(ev_items)
+            # This follow-up's stream ended with its claim released. Any
+            # items the user queued during ITS final model call ride home
+            # as the next follow-up -- same hand-off path, until a stream
+            # ends with nothing left.
+            if handoff:
+                await _followup_turn(
+                    conversation_id, handoff,
+                    workspace=workspace, model=model, effort=effort,
+                    subagent_scope=subagent_scope,
+                )
         except Exception:  # noqa: BLE001 - the hand-off must survive a failed fire
             log.exception("detached hand-off follow-up turn on %s failed",
                           conversation_id)
-            for item in items:
-                loop_mod.enqueue_message(
-                    conversation_id,
-                    str(item.get("text") or ""),
-                    skills=item.get("skills") or None,
-                    images=item.get("images") or None,
-                    attachments=item.get("attachments") or None,
-                )
+            if not accepted:
+                # The input never reached run_agent (claim/setup failed
+                # before the persist): re-queue so a later turn still
+                # reaches the user. After acceptance the stored row is
+                # the recovery record -- re-queueing would duplicate it.
+                _requeue_items(conversation_id, pending)
 
-    task = asyncio.create_task(_fire())
+    task = asyncio.create_task(_fire(items))
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
 
@@ -239,7 +328,18 @@ async def _deliver(conversation_id: int, text: str,
             log.info("detached-process notification for %s dropped: its run "
                      "was superseded before the busy queue", conversation_id)
             return "superseded"
-        loop_mod.enqueue_message(conversation_id, text)
+        item = loop_mod.enqueue_message(conversation_id, text)
+        # Finalization window (review #1112 round 5): the run can end
+        # right after its last queue drain (verifier/title awaits sit
+        # between the drain and the claim release), so a notice queued
+        # here may never be drained -- the conversation goes idle with
+        # the notice still queued and no consumer until an unrelated
+        # run. A bounded re-check: once the conversation is idle again,
+        # claim OUR item back out of the queue and fire it. remove_queued
+        # returning False means a running turn already drained it --
+        # stay quiet, no double delivery.
+        _schedule_queue_rescue(conversation_id, int(item["id"]), text,
+                               run_generation)
         return "queued"
 
     from backend.db.database import get_conversation
@@ -266,6 +366,7 @@ async def _deliver(conversation_id: int, text: str,
     async def _drain() -> None:
         try:
             handoff: list[dict] = []
+            refused = False
             async for line in loop_mod.run_agent(
                 conversation_id,
                 text,
@@ -286,8 +387,26 @@ async def _deliver(conversation_id: int, text: str,
                 # the claim. run_agent refuses with a non-fatal kind=busy
                 # event -- recover the notification through the queue
                 # instead of dropping it (the queue drains at the running
-                # turn's next boundary).
+                # turn's next boundary). The generation is rechecked at
+                # queue time: a superseded notice must not ride into a
+                # newer run's queue (review #1112 round 5).
                 if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                    if run_generation is not None and \
+                            _generation_of(conversation_id) != run_generation:
+                        log.info("detached-process notification for %s "
+                                 "dropped at the busy fallback: its run was "
+                                 "superseded", conversation_id)
+                        return
+                    loop_mod.enqueue_message(conversation_id, text)
+                    return
+                # Remote edit lease refusal (review #1112 round 5): the
+                # run never started and the input was NOT persisted, but
+                # the exit was already claimed. Re-queue the notice so a
+                # later turn (after the lease clears) still delivers it --
+                # a claimed-and-lost completion is a silent loss.
+                if '"kind": "claim_refused"' in line or \
+                        '"kind":"claim_refused"' in line:
+                    refused = True
                     loop_mod.enqueue_message(conversation_id, text)
                     return
                 # queued_autosend hand-off (review #1112): a message the
@@ -298,18 +417,13 @@ async def _deliver(conversation_id: int, text: str,
                 # run's stream has ended and its claim is released: a
                 # re-queue alone only waits for an unrelated turn and dies
                 # with the process, it never auto-sends.
-                if '"type": "queued_autosend"' in line or \
-                        '"type":"queued_autosend"' in line:
-                    try:
-                        ev = json.loads(line)
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                    handoff.extend(ev.get("items") or [])
+                ev_items = _collect_autosend(line)
+                if ev_items is not None:
+                    handoff.extend(ev_items)
             # The notification run's stream just ended: its claim is
-            # released (run_agent's finally). Hand the queued items over
-            # NOW -- before any newer run can claim the conversation and
-            # swallow them into its own queue.
-            if handoff:
+            # released (run_agent's finally). A refused fire re-queued the
+            # notice above; nothing else to hand over.
+            if not refused and handoff:
                 await _followup_turn(
                     conversation_id, handoff,
                     workspace=conv.get("workspace") or "",

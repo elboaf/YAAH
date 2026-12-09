@@ -709,7 +709,13 @@ async def test_deliver_reruns_queued_autosend_items(monkeypatch):
     assert outcome == 'started'
     # Let the notification turn AND its follow-up task finish.
     while detached._run_tasks:
-        await asyncio.gather(*list(detached._run_tasks))
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
 
     # Two turns fired: the notification, then the hand-off -- the queued
     # item was DELIVERED, not left waiting for an unrelated turn.
@@ -765,7 +771,13 @@ async def test_autosend_handoff_fires_even_when_queue_would_wait(monkeypatch):
 
     await detached._deliver(7, 'notification text', None)
     while detached._run_tasks:
-        await asyncio.gather(*list(detached._run_tasks))
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
 
     assert fired == ['notification text', 'queued mid-turn']
 
@@ -1025,3 +1037,336 @@ async def test_legacy_connection_model_facing_surfaces_are_swapped():
         assert 'list_processes' in notes
     finally:
         remote_mod.clear_remote()
+
+
+# ------------------------------------------- review round 5 (#1112)
+
+async def test_claim_refused_requeues_the_notification(monkeypatch):
+    """A remote edit lease refusal (kind=claim_refused) is a PRE-START
+    refusal: the run never started and the input was not persisted, but
+    the exit was already claimed. The notice is re-queued so a later
+    turn -- after the lease clears -- still delivers it instead of the
+    completion being silently lost (review #1112 round 5)."""
+    from backend.agent import loop as loop_mod
+
+    queued: list = []
+    fired: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield '{"type": "error", "kind": "claim_refused", "fatal": false}'
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: queued.append(text))
+
+    async def _fake_get_conversation(cid):
+        return {'workspace': ''}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, 'get_conversation', _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, '_resolve_turn_scope', lambda conv: ('', None, ''),
+    )
+
+    outcome = await detached._deliver(7, 'notification text', None)
+
+    assert outcome == 'started'
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
+
+    assert queued == ['notification text']
+    assert fired == ['notification text']
+
+
+@pytest.mark.asyncio
+async def test_followup_turn_handles_its_own_autosend(monkeypatch):
+    """A message the user queues during the FOLLOW-UP turn's final model
+    call rides home as its own queued_autosend hand-off: the follow-up
+    consumer collects it and fires it as the next follow-up, instead of
+    the message being lost when the queue was already drained (review
+    #1112 round 5 -- the follow-up is itself a full run)."""
+    import json as _json
+
+    from backend.agent import loop as loop_mod
+
+    items_a = [{'id': 1, 'text': 'queued during notification turn'}]
+    items_b = [{'id': 2, 'text': 'queued during follow-up turn'}]
+    fired: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        if len(fired) == 1:
+            # The follow-up turn (delivering item A) has a message the
+            # user queued during ITS final model call: item B rides home
+            # as its own hand-off.
+            yield ('{"type": "queued_autosend", "items": '
+                   + _json.dumps(items_b) + '}')
+        # The second follow-up (delivering item B) fires clean.
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+
+    await detached._followup_turn(
+        7, items_a, workspace='', model='', effort=None, subagent_scope='',
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
+
+    # Two turns: the follow-up delivering item A, then the follow-up
+    # delivering item B -- the second hand-off was collected, not lost.
+    assert fired == [
+        'queued during notification turn',
+        'queued during follow-up turn',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_fire_after_acceptance_does_not_requeue(monkeypatch):
+    """run_agent persists the user row BEFORE its later setup reads. When
+    the stream raises AFTER acceptance, re-queueing the items would make
+    a later turn persist the same content a second time: the stored row
+    is the recovery record (review #1112 round 5)."""
+    from backend.agent import loop as loop_mod
+
+    queued: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        yield '{}'  # the stream started: the input was accepted
+        raise RuntimeError('setup read failed after the persist')
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: queued.append(text))
+
+    await detached._followup_turn(
+        7, [{'id': 1, 'text': 'the message'}],
+        workspace='', model='', effort=None, subagent_scope='',
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
+
+    assert queued == []
+
+
+@pytest.mark.asyncio
+async def test_pre_acceptance_failure_still_requeues(monkeypatch):
+    """The mirror: a failure BEFORE the stream produces any event (the
+    input never reached run_agent) must re-queue, so a later turn still
+    reaches the user (review #1112 round 5)."""
+    from backend.agent import loop as loop_mod
+
+    queued: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        raise RuntimeError('claim failed before the persist')
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: queued.append(text))
+
+    await detached._followup_turn(
+        7, [{'id': 1, 'text': 'the message'}],
+        workspace='', model='', effort=None, subagent_scope='',
+    )
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
+
+    assert queued == ['the message']
+
+
+@pytest.mark.asyncio
+async def test_busy_fallback_rechecks_the_generation(monkeypatch):
+    """The _drain busy fallback queues the notice without its own
+    generation recheck: when the conversation's generation moved on
+    between the sweep check and the refusal event, the superseded notice
+    must be dropped, not queued into the newer run (review #1112 round
+    5)."""
+    from backend.agent import loop as loop_mod
+
+    queued: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        # The conversation's generation moves on DURING the notification
+        # turn (a newer run claimed it), and run_agent refuses busy.
+        detached.note_run_started(7)
+        yield '{"type": "error", "kind": "busy", "fatal": false}'
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: False)
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: queued.append(text))
+
+    async def _fake_get_conversation(cid):
+        return {'workspace': ''}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, 'get_conversation', _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, '_resolve_turn_scope', lambda conv: ('', None, ''),
+    )
+
+    detached.note_run_started(7)
+    # The spawn carried generation 1; the fake run_agent above advances
+    # the conversation to generation 2 before the busy refusal lands, so
+    # the busy fallback's recheck must drop the stale notice.
+    outcome = await detached._deliver(7, 'stale notice', 1)
+
+    assert outcome == 'started'
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
+
+    assert queued == []
+
+
+@pytest.mark.asyncio
+async def test_queued_notice_rescued_after_finalization(monkeypatch):
+    """A notice queued during the finalization window (the run ended
+    after its last queue drain) must not strand: once the conversation
+    is idle again and OUR item is still queued, the rescue claims it
+    back and delivers it as a turn (review #1112 round 5)."""
+    from backend.agent import loop as loop_mod
+
+    item = {'id': 42, 'text': 'stranded notice'}
+    fired: list = []
+    # Busy at delivery time (the notice queues), idle afterward (the
+    # run finalized without draining -- the rescue's window).
+    state = {'running': True}
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield '{}'
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running',
+                        lambda cid: state['running'])
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: item)
+
+    # Seed the queue with our item: the running turn queued it but will
+    # finalize WITHOUT draining (the finalization window).
+    loop_mod._message_queues[7] = [item]
+
+    async def _fake_get_conversation(cid):
+        return {'workspace': ''}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, 'get_conversation', _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, '_resolve_turn_scope', lambda conv: ('', None, ''),
+    )
+    monkeypatch.setattr(detached, '_RESCUE_POLL_SECONDS', 0.01)
+
+    outcome = await detached._deliver(7, 'stranded notice', None)
+
+    # The run finalized: the conversation is idle, the item still queued.
+    state['running'] = False
+    assert outcome == 'queued'
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
+
+    # The rescue claimed the item back out of the queue and fired it.
+    assert fired == ['stranded notice']
+    assert loop_mod.queue_items(7) == []
+    loop_mod._message_queues.pop(7, None)
+
+
+@pytest.mark.asyncio
+async def test_rescue_stays_quiet_when_a_turn_drains(monkeypatch):
+    """The rescue must not double-deliver: when a running turn drains
+    the queue before the rescue's re-check, remove_queued returns False
+    and the rescue stays silent (review #1112 round 5)."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield '{}'
+
+    monkeypatch.setattr(loop_mod, 'run_agent', _fake_run_agent)
+    monkeypatch.setattr(loop_mod, 'agent_is_running', lambda cid: True)
+    monkeypatch.setattr(loop_mod, 'enqueue_message',
+                        lambda cid, text, **kw: {'id': 43, 'text': text})
+
+    async def _fake_get_conversation(cid):
+        return {'workspace': ''}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, 'get_conversation', _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, '_resolve_turn_scope', lambda conv: ('', None, ''),
+    )
+    monkeypatch.setattr(detached, '_RESCUE_POLL_SECONDS', 0.01)
+
+    # The queue holds the item; the conversation stays busy the whole
+    # time, then goes idle with the item ALREADY drained (a turn took
+    # it at its boundary).
+    loop_mod._message_queues[7] = [{'id': 43, 'text': 'drained in time'}]
+    outcome = await detached._deliver(7, 'a notice', None)
+    loop_mod._message_queues.pop(7, None)  # simulate the turn draining it
+
+    assert outcome == 'queued'
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        # Let the done-callbacks (which discard finished tasks from
+        # _run_tasks) run: gather of already-done tasks does not yield
+        # to the loop, and a chain that ends with done tasks would
+        # spin here forever (review #1112 round 5).
+        await asyncio.sleep(0)
+
+    # The rescue saw the item gone and stayed quiet: no extra turn.
+    assert fired == []
