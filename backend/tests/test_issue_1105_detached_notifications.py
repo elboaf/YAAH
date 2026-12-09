@@ -1458,6 +1458,12 @@ async def test_continuation_turn_keeps_the_stored_session_goal(monkeypatch):
     async def _noop(cid, *a, **k):
         return None
 
+    # Round 6: the stub parks on THIS shared event (a fresh one per
+    # drive) -- `reached` is not a bare list flag: the driver watches the
+    # list AND the event, so a stub that raises before setting the event
+    # cannot pass silently.
+    parked: list = []
+
     async def _fake_chat(messages, *a, **kw):
         # Round 6: a DETERMINISTIC model boundary. The real chat() reads
         # its config inside model_client, so patching loop_mod.load_config
@@ -1466,7 +1472,7 @@ async def test_continuation_turn_keeps_the_stored_session_goal(monkeypatch):
         # event until the drive settles it (the drive asserts the turn
         # reached exactly this boundary -- no provider, no timeout race).
         reached_model.append(True)
-        reached.set()
+        parked[-1].set()
         await asyncio.Event().wait()
 
     async def _fake_update(cid, **kw):
@@ -1511,32 +1517,54 @@ async def test_continuation_turn_keeps_the_stored_session_goal(monkeypatch):
         # the run. A setup failure BEFORE the boundary now fails the
         # assert below instead of passing silently (the old broad
         # except did).
+        ev_holder: list = [asyncio.Event()]
+        parked.append(ev_holder[0])
         gen = loop_mod._run_agent_claimed(
             7, '<task-notification>pid 42 exited</task-notification>', '',
             include_history=False, continuation=continuation,
         )
+        drive_err: list = []
+
+        async def _pump() -> None:
+            # Drain the generator concurrently: the turn parks INSIDE
+            # the model race (the stub call is a task there), so a
+            # sequential __anext__ loop can never observe the park.
+            # Any setup failure BEFORE the boundary lands here and
+            # fails the test loudly (the old broad except passed
+            # silently).
+            try:
+                async for _ in gen:
+                    pass
+            except Exception as exc:  # noqa: BLE001 - surfaced below
+                drive_err.append(exc)
+
+        pump = asyncio.create_task(_pump())
         try:
-            # Read events until the turn parks at the STUBBED model
-            # call (the first yields are setup events; the session-goal
-            # block runs before any of them).
-            for _ in range(50):
-                if reached_model:
-                    break
-                await asyncio.wait_for(gen.__anext__(), timeout=5)
-                # The stub runs as a task inside the race: give it a
-                # scheduling slice to record itself before we re-check.
-                await asyncio.sleep(0)
-            else:
-                pytest.fail('the turn never reached the model boundary')
+            # Wait for the turn to park at the STUBBED model call, and
+            # fail fast if the pump died first.
+            deadline = asyncio.get_running_loop().time() + 5
+            while not parked[-1].is_set():
+                if pump.done():
+                    if drive_err:
+                        raise drive_err[0]
+                    pytest.fail(
+                        'the generator ended before reaching the model '
+                        f'boundary (reached_model={reached_model})')
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail(
+                        'the turn never reached the model boundary '
+                        f'(reached_model={reached_model})')
+                await asyncio.sleep(0.01)
             # Settle the parked call the way Stop does: the cancel event
             # makes the race tear the stub down (ModelCancelled exits the
             # retry loop without re-calling), and the turn ends.
             ev = loop_mod._cancel_events.get(7)
             assert ev is not None, 'the turn registered no cancel event'
             ev.set()
-            async for _ in gen:
-                pass
+            await asyncio.wait_for(asyncio.shield(pump), timeout=5)
         finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
             await gen.aclose()
 
     reached_model.clear()
