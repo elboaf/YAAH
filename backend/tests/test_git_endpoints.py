@@ -542,9 +542,9 @@ def test_git_routes_read_the_conversation_row_once(client, tmp_path, monkeypatch
     """#1117: each git route resolves the conversation row exactly once.
 
     The old shape called _conv_or_404 and then _conversation_git_root,
-    which re-read the same row - two full-row reads per request on the
-    route the status strip polls every 2 s. Spy on the DB row read and
-    count.
+    which re-read the same row - two row reads per request on the route
+    the status strip polls every 2 s. Spy on the row read _conv_or_404
+    actually performs (get_conversation) and count.
     """
     import backend.db.database as database
 
@@ -552,13 +552,13 @@ def test_git_routes_read_the_conversation_row_once(client, tmp_path, monkeypatch
     conv_id = _conversation(client, repo)
 
     calls = {"rows": 0}
-    real_row = database._get_conversation_row
+    real_row = database.get_conversation
 
     async def spy_row(cid):
         calls["rows"] += 1
         return await real_row(cid)
 
-    monkeypatch.setattr(database, "_get_conversation_row", spy_row)
+    monkeypatch.setattr(database, "get_conversation", spy_row)
 
     invalidate_git_caches(repo)
     r = client.get(f"/api/conversations/{conv_id}/git-info")
