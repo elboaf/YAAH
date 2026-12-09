@@ -2735,6 +2735,16 @@ async def _run_agent_claimed(
     # Shared 6-site tail (emit → persist → stream event) for every early
     # exit / completion path that closes out file accounting. The finally
     # block keeps its own persist-only variant (no yield possible there).
+    def _mark_hard_stop() -> None:
+        """Record THIS run's generation as hard-stopped (review #1112 round
+        8) so the finalization-window rescue keeps any queued notice held.
+        Every `stopped` exit of the turn goes through here -- the boundary
+        checks and the ModelCancelled path alike -- so no stop path can
+        leave the rescue free to restart the conversation."""
+        from backend.agent import detached as detached_mod
+        note_run_stopped(conversation_id,
+                         detached_mod._generation_of(conversation_id))
+
     async def _finalize_file_changes() -> AsyncIterator[str]:
         nonlocal file_summary_emitted
         file_summary = await _emit_file_changes(
@@ -3333,6 +3343,7 @@ async def _run_agent_claimed(
     try:
         for _step in range(max_steps) if max_steps > 0 else itertools.count():
             if cancel_ev.is_set():
+                _mark_hard_stop()
                 async for _fev in _finalize_file_changes():
                     yield _fev
                 try:
@@ -3591,6 +3602,7 @@ async def _run_agent_claimed(
                     # UI — cosmetic next to losing the whole turn.
 
             if cancel_ev.is_set():
+                _mark_hard_stop()
                 async for _fev in _finalize_file_changes():
                     yield _fev
                 try:
@@ -4016,6 +4028,7 @@ async def _run_agent_claimed(
                 # duration instead of a stale one from the previous call.
                 _t0 = None
                 if cancel_ev.is_set():
+                    _mark_hard_stop()
                     async for _fev in _finalize_file_changes():
                         yield _fev
                     yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
@@ -4775,10 +4788,8 @@ async def _run_agent_claimed(
         # Review #1112 round 6: record the hard Stop so the finalization-
         # window rescue keeps the queue held (a generation-keyed mark:
         # it lifts the moment any newer run claims the conversation).
-        from backend.agent import detached as detached_mod
-
-        note_run_stopped(conversation_id,
-                         detached_mod._generation_of(conversation_id))
+        # Round 8: every other `stopped` exit marks too (_mark_hard_stop).
+        _mark_hard_stop()
         yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the

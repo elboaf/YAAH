@@ -1753,6 +1753,7 @@ async def test_hard_stop_marks_the_generation_for_the_rescue(monkeypatch):
 
     monkeypatch.setattr(slotcache, 'gate', _no_gate)
     monkeypatch.setattr(mc, 'chat', _raise_cancel)
+    loop_mod._stopped_generations.pop(7, None)
 
     detached.note_run_started(7)
     gen = detached._generation_of(7)
@@ -1764,6 +1765,141 @@ async def test_hard_stop_marks_the_generation_for_the_rescue(monkeypatch):
     assert 'stopped' in types, types
     assert loop_mod.hold_after_stop(7, gen), (
         'the hard Stop did not mark the generation for the rescue')
+    loop_mod._stopped_generations.pop(7, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['top', 'post-call', 'tool-loop'])
+async def test_every_stopped_exit_marks_the_generation(monkeypatch,
+                                                        boundary):
+    """ALL stop exits mark the generation (review #1112 round 8): a Stop
+    that ends the turn through a boundary check -- not just the
+    ModelCancelled path -- must leave the same hold behind, or the
+    finalization-window rescue can restart the conversation after Stop.
+    The stub sets the run's cancel event at the chosen boundary: the top
+    of the next step, right after the model call, or before the next tool
+    call. Each case drives the real generator and asserts the `stopped`
+    event AND the mark."""
+    from backend.agent import loop as loop_mod
+    from backend.agent import model_client
+
+    calls = {'n': 0}
+
+    async def _noop(cid, *a, **k):
+        return None
+
+    async def _stream_body(n):
+        yield {'type': 'content', 'text': 'ok'}
+        yield {'type': 'tool_calls', 'tool_calls': [
+            {'id': f'call_{n}', 'type': 'function',
+             'function': {'name': 'get_help', 'arguments': '{}'}}
+        ]}
+        yield {'type': 'finish', 'finish_reason': 'tool_calls'}
+
+    async def _fake_execute(name, args, workspace, call_id, box,
+                            cancel_ev=None, **kw):
+        # The tool-loop case cancels INSIDE the first tool execution:
+        # read tools bypass the approval gate, so the execution itself is
+        # the cancel point -- the cancel is set when the NEXT call's
+        # pre-execution boundary check runs. A yield keeps this an async
+        # generator; an empty string is falsy, so the loop's progress
+        # wrapper skips it (no stray event in the stream).
+        if boundary == 'tool-loop' and calls['n'] == 1:
+            cancel_ev.set()
+        box['result'] = {'ok': True}
+        yield {'type': 'tool_progress', 'text': ''}
+
+    async def _chat(messages, *a, **kw):
+        # The registry entry the run just made IS this turn's cancel
+        # event -- reach it the way cancel_agent does, never a second one.
+        ev = loop_mod._cancel_events.get(7)
+        calls['n'] += 1
+        n = calls['n']
+        if boundary == 'top' and n >= 2:
+            # Cancel BETWEEN steps: the step loop's top-of-step check
+            # ends the turn. The race functions are stubbed below so the
+            # dispatch itself never observes the set event.
+            ev.set()
+        elif boundary == 'post-call':
+            # Cancel AFTER a clean dispatch: the post-call boundary check
+            # ends the step. Same stubbing -- the cancel only ever rides
+            # the boundary checks, never the stream race.
+            async def _clean_then_cancel():
+                async for chunk in _stream_body(n):
+                    yield chunk
+                ev.set()
+            return _clean_then_cancel()
+
+        async def _stream():
+            async for chunk in _stream_body(n):
+                yield chunk
+
+        return _stream()
+
+    async def _no_gate(*a, **k):
+        return None
+
+    monkeypatch.setattr(loop_mod, '_try_begin_run_excluding_remote_lease',
+                        _truthy_claim)
+    monkeypatch.setattr(loop_mod, 'register_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, 'unregister_run_loop', lambda cid: None)
+    monkeypatch.setattr(loop_mod, '_drain_in_flight', lambda cid: [])
+    monkeypatch.setattr(loop_mod, 'add_message', _noop)
+    monkeypatch.setattr(loop_mod, 'update_conversation', _noop)
+    monkeypatch.setattr(loop_mod, 'get_conversation', _noop)
+    monkeypatch.setattr(loop_mod, 'get_messages', _noop)
+    monkeypatch.setattr(loop_mod, 'load_config',
+                        lambda: {'completion_verifier': False})
+    monkeypatch.setattr(loop_mod, 'touch_updated_at', _noop)
+    from backend.agent import model_client as mc
+    from backend.agent import slotcache
+
+    monkeypatch.setattr(slotcache, 'gate', _no_gate)
+    monkeypatch.setattr(mc, 'chat', _chat)
+    monkeypatch.setattr(loop_mod, '_execute_with_progress', _fake_execute)
+
+    # Neutralize the cancel RACES for the boundary cases: this test drives
+    # the BOUNDARY checks (top-of-step, post-call, tool-loop), and the
+    # races would turn an in-flight cancel into ModelCancelled first.
+    async def _pass_call(call, ev):
+        return await call
+
+    async def _pass_iter(stream, ev):
+        async for chunk in stream:
+            yield chunk
+
+    monkeypatch.setattr(loop_mod, '_race_model_call', _pass_call)
+    monkeypatch.setattr(loop_mod, '_race_stream_iter', _pass_iter)
+    loop_mod._stopped_generations.pop(7, None)
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+
+    # Drive the generator as a pump task and watch its cancel event the
+    # way cancel_agent does (through the registry, never a second event):
+    # the stub fires at the chosen boundary, so no external cancel is
+    # needed -- this only proves the event exists and waits the run out.
+    collected: list = []
+
+    async def _pump():
+        async for ev in loop_mod._run_agent_claimed(
+                7, 'go', '', include_history=False):
+            collected.append(ev)
+
+    pump = asyncio.ensure_future(_pump())
+    # The run registers its cancel event BEFORE setup awaits, but the
+    # stub boundaries can settle the whole turn before the pump yields:
+    # await it first (bounded), then assert on the emitted events.
+    done, _ = await asyncio.wait({pump}, timeout=30)
+    assert done, f'{boundary}: the run never ended after the stub fired'
+
+    events = [json.loads(ev) if isinstance(ev, str) else ev
+              for ev in collected]
+    types = [ev.get('type') for ev in events]
+    assert 'stopped' in types, f'{boundary}: {types[:12]}'
+    assert loop_mod.hold_after_stop(7, gen), (
+        f'{boundary}: the stop did not mark the generation for the rescue')
+    loop_mod._stopped_generations.pop(7, None)
 
 
 @pytest.mark.asyncio
