@@ -2093,7 +2093,12 @@ function MessageStopButton({ msgId }: { msgId: string }) {
 
 /** File preview as a modal overlay over the chat; Esc or backdrop closes. */
 export function PreviewModal() {
-  const { workspace, previewPath, setPreviewPath } = useAgent()
+  // #1107: field selectors instead of the full store - an unrelated write
+  // (model call, tape, another conversation's status) must not re-render
+  // the idle modal's host component.
+  const workspace = useAgent((s) => s.workspace)
+  const previewPath = useAgent((s) => s.previewPath)
+  const setPreviewPath = useAgent((s) => s.setPreviewPath)
   const [file, setFile] = useState<{
     path: string
     content: string
@@ -2165,7 +2170,9 @@ const clampPan = (v: number, max: number) => Math.min(max, Math.max(-max, v))
  * One shared instance is mounted in App, exactly like PreviewModal.
  */
 export function ImageLightbox() {
-  const { lightboxSrc, setLightboxSrc } = useAgent()
+  // #1107: field selectors, same rule as PreviewModal.
+  const lightboxSrc = useAgent((s) => s.lightboxSrc)
+  const setLightboxSrc = useAgent((s) => s.setLightboxSrc)
   const [zoom, setZoom] = useState(0) // index into LIGHTBOX_ZOOMS; 0 = fit-to-screen
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const drag = useRef<{ sx: number; sy: number; ox: number; oy: number; maxX: number; maxY: number } | null>(null)
@@ -3441,7 +3448,14 @@ export function ConversationList({
   addingDevice: boolean
   setAddingDevice: (value: boolean) => void
 }) {
-  const { conversationId, setConversationId, loadHistory, setWorkspace, newConversation, workspace } = useAgent()
+  // #1107: per-field selectors - only conversationId/workspace changes
+  // re-render the list; actions are stable store identities.
+  const conversationId = useAgent((s) => s.conversationId)
+  const setConversationId = useAgent((s) => s.setConversationId)
+  const loadHistory = useAgent((s) => s.loadHistory)
+  const setWorkspace = useAgent((s) => s.setWorkspace)
+  const newConversation = useAgent((s) => s.newConversation)
+  const workspace = useAgent((s) => s.workspace)
   // Per-conversation run status: rows with an in-flight turn show a spinner
   // (issue #10). Reference-stable selector — only re-renders on status writes.
   const statusByConv = useAgent((s) => s.statusByConv)
@@ -4647,7 +4661,14 @@ export const DEFAULT_LOCKSTEP_HINT = ' Also sets the default for new chats.'
 
 
 export function Sidebar() {
-  const { newConversation, workspace, setWorkspace, refreshGlobals, setConversationId, loadHistory } = useAgent()
+  // #1107: per-field selectors - actions are stable identities, only
+  // workspace/conversation switches re-render the sidebar.
+  const newConversation = useAgent((s) => s.newConversation)
+  const workspace = useAgent((s) => s.workspace)
+  const setWorkspace = useAgent((s) => s.setWorkspace)
+  const refreshGlobals = useAgent((s) => s.refreshGlobals)
+  const setConversationId = useAgent((s) => s.setConversationId)
+  const loadHistory = useAgent((s) => s.loadHistory)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [addingDevice, setAddingDevice] = useState(false)
   const [notice, setNotice] = useState<{ title: string; message: string } | null>(null)
@@ -10719,38 +10740,40 @@ export function Composer({
   /** Optional goal-checklist toggle button, rendered in the composer meta row. */
   goalButton?: ReactNode
 } = {}) {
-  const {
-    conversationId,
-    workspace,
-    appendUserMessage,
-    appendAssistantPlaceholder,
-    appendTextDelta,
-    setSay,
-    startToolCall,
-    appendToolOutput,
-    finishToolCall,
-    splitAtPlanApproval,
-    appendTape,
-    startSubAgent,
-    subAgentTextDelta,
-    subAgentToolStart,
-    subAgentToolProgress,
-    subAgentToolResult,
-    appendSubAgentTelemetry,
-    finishSubAgent,
-    settleSubAgents,
-    setStatus,
-    setModelCall,
-    setError,
-    adoptDraft,
-    setPendingQuestion,
-    setPendingApproval,
-    setPendingPlanApproval,
-
-    appendRawMessage,
-    setAbortController,
-    removeMessage,
-  } = useAgent()
+  // #1107: per-field selectors instead of the full store. Composer holds the
+  // Lexical editor - the most expensive full-store subscriber - so a write
+  // to any unrelated field (model call, tape, another conversation's status)
+  // must not re-render it. All the action fields are stable store
+  // identities; only conversationId/workspace are state.
+  const conversationId = useAgent((s) => s.conversationId)
+  const workspace = useAgent((s) => s.workspace)
+  const appendUserMessage = useAgent((s) => s.appendUserMessage)
+  const appendAssistantPlaceholder = useAgent((s) => s.appendAssistantPlaceholder)
+  const appendTextDelta = useAgent((s) => s.appendTextDelta)
+  const setSay = useAgent((s) => s.setSay)
+  const startToolCall = useAgent((s) => s.startToolCall)
+  const appendToolOutput = useAgent((s) => s.appendToolOutput)
+  const finishToolCall = useAgent((s) => s.finishToolCall)
+  const splitAtPlanApproval = useAgent((s) => s.splitAtPlanApproval)
+  const appendTape = useAgent((s) => s.appendTape)
+  const startSubAgent = useAgent((s) => s.startSubAgent)
+  const subAgentTextDelta = useAgent((s) => s.subAgentTextDelta)
+  const subAgentToolStart = useAgent((s) => s.subAgentToolStart)
+  const subAgentToolProgress = useAgent((s) => s.subAgentToolProgress)
+  const subAgentToolResult = useAgent((s) => s.subAgentToolResult)
+  const appendSubAgentTelemetry = useAgent((s) => s.appendSubAgentTelemetry)
+  const finishSubAgent = useAgent((s) => s.finishSubAgent)
+  const settleSubAgents = useAgent((s) => s.settleSubAgents)
+  const setStatus = useAgent((s) => s.setStatus)
+  const setModelCall = useAgent((s) => s.setModelCall)
+  const setError = useAgent((s) => s.setError)
+  const adoptDraft = useAgent((s) => s.adoptDraft)
+  const setPendingQuestion = useAgent((s) => s.setPendingQuestion)
+  const setPendingApproval = useAgent((s) => s.setPendingApproval)
+  const setPendingPlanApproval = useAgent((s) => s.setPendingPlanApproval)
+  const appendRawMessage = useAgent((s) => s.appendRawMessage)
+  const setAbortController = useAgent((s) => s.setAbortController)
+  const removeMessage = useAgent((s) => s.removeMessage)
   const status = useStatus()
   // Live ask_user card, for PTT question routing (mirror kept in a ref below
   // so the global-hotkey handlers never go stale).
