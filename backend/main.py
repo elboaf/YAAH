@@ -694,18 +694,18 @@ async def api_list_conversations():
     # Agent chats are a chat_type on the row itself (issue #41); the UI
     # pins them under their workspace from this field.
     return await list_conversations()
-async def _conv_or_404(conversation_id: int, *, wide: bool = False):
+async def _conv_or_404(conversation_id: int):
     """Fetch a conversation or raise 404. Replaces the repeated get-or-404 dance.
 
-    #1116: the default read is the NARROW meta projection (identity +
-    routing columns). Pass wide=True only for a caller that genuinely
-    reads a wide column (frozen_system_prompt, compaction_summary,
-    persisted_skill_tail, system_prompt_override, compaction_watermark).
+    #1116: the read is the NARROW meta projection (identity + routing
+    columns). Every route through this helper reads scalars only; a
+    caller that genuinely needs a wide column (frozen_system_prompt,
+    compaction_summary, persisted_skill_tail, system_prompt_override,
+    compaction_watermark) reads get_conversation directly, not this.
     """
-    from backend.db.database import get_conversation, get_conversation_meta
+    from backend.db.database import get_conversation_meta
 
-    fetch = get_conversation if wide else get_conversation_meta
-    conv = await fetch(conversation_id)
+    conv = await get_conversation_meta(conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     return conv
