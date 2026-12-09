@@ -1830,3 +1830,36 @@ async def test_provider_removal_repoints_dead_pins():
     # Idempotent: a second pass finds nothing.
     again = await repoint_dead_provider_pins({"alpha"})
     assert again["conversations"] == 0
+
+
+@pytest.mark.asyncio
+async def test_exec_drops_caller_supplied_notification_owner(monkeypatch):
+    """Review #1112 round 5 (security): conversation_id is the NOTIFICATION
+    OWNER -- execute_tool injects it from the trusted local dispatch
+    context. The remote exec boundary has no trusted local context, so a
+    caller-supplied id must be dropped: a passphrase-authenticated peer
+    must not be able to name any host-local conversation and have the
+    completion watcher fire a turn into it (remote spawns are owner-less
+    by design)."""
+    _set_host("hunter2")
+    seen = {}
+
+    async def fake_spawn(workspace, command="", conversation_id=None, **kw):
+        seen["conversation_id"] = conversation_id
+        return {"pid": 1, "started": True}
+
+    from backend.agent import tools as tools_mod
+
+    monkeypatch.setitem(tools_mod.EXECUTORS, "spawn_detached", fake_spawn)
+    async with await _client() as c:
+        res = await c.post(
+            "/api/remote/exec",
+            json={"name": "spawn_detached",
+                  "args": {"command": "node server.js",
+                           "conversation_id": 731}},
+            headers={"X-Yaah-Remote": "1", "X-Yaah-Passphrase": "hunter2"},
+        )
+    assert res.status_code == 200
+    # The caller-named owner never reached the executor: the spawn is
+    # owner-less, so the watcher can never deliver into chat 731.
+    assert seen["conversation_id"] is None
