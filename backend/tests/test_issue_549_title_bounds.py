@@ -11,7 +11,7 @@ from backend.agent import model_client
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path):
     with patch("backend.agent.loop.load_config") as lc, \
-         patch("backend.agent.loop.get_conversation") as gc, \
+         patch("backend.agent.loop.get_conversation_meta") as gc, \
          patch("backend.agent.loop.get_messages") as gm, \
          patch("backend.agent.loop.update_conversation") as uc:
         lc.return_value = {"api_base": "http://localhost:9999", "api_key": "test", "model": "gpt-4"}

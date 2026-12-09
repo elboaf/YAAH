@@ -45,7 +45,7 @@ import os
 import time
 
 from backend.agent.config import load_config
-from backend.db.database import get_conversation
+from backend.db.database import get_conversation_meta
 
 log = logging.getLogger("yaah.wake")
 
@@ -276,7 +276,9 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
     if loop_mod.agent_is_running(conversation_id):
         loop_mod.enqueue_message(conversation_id, prompt)
         return "queued"
-    conv = await get_conversation(conversation_id)
+    # #1116: the wake path reads workspace + the scope columns
+    # (_resolve_turn_scope) - all meta columns, narrow read.
+    conv = await get_conversation_meta(conversation_id)
     if conv is None:
         log.warning("wake target conversation %s is gone", conversation_id)
         return "gone"

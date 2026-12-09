@@ -1784,7 +1784,8 @@ async def _todo_read_executor(
     items: list[dict] = []
     if conversation_id is not None:
         try:
-            row = await database.get_conversation(conversation_id)
+            # #1116: session_todos is a meta column - narrow read.
+            row = await database.get_conversation_meta(conversation_id)
             raw = (row or {}).get("session_todos")
             if raw:
                 import json
