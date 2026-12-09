@@ -464,7 +464,7 @@ from backend.db.database import (
     add_message,
     create_conversation,
     delete_workspace,
-    get_conversation,
+    get_conversation_meta,
     get_messages,
     list_conversations,
     list_workspaces,
@@ -705,10 +705,17 @@ async def api_list_conversations():
     # pins them under their workspace from this field.
     return await list_conversations()
 async def _conv_or_404(conversation_id: int):
-    """Fetch a conversation or raise 404. Replaces the repeated get-or-404 dance."""
-    from backend.db.database import get_conversation
+    """Fetch a conversation or raise 404. Replaces the repeated get-or-404 dance.
 
-    conv = await get_conversation(conversation_id)
+    #1116: the read is the NARROW meta projection (identity + routing
+    columns). Every route through this helper reads scalars only; a
+    caller that genuinely needs a wide column (frozen_system_prompt,
+    compaction_summary, persisted_skill_tail, system_prompt_override,
+    compaction_watermark) reads get_conversation directly, not this.
+    """
+    from backend.db.database import get_conversation_meta
+
+    conv = await get_conversation_meta(conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     return conv
@@ -1533,7 +1540,7 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # next message runs inside the workspace it was moved TO, and a stale
     # client (or a hand-rolled request) can never stream the chat against
     # a directory it is no longer filed under.
-    conv = await get_conversation(conversation_id)
+    conv = await get_conversation_meta(conversation_id)
     turn_workspace = (conv or {}).get("workspace") or ""
     # Per-chat model + effort (#51/#76): resolve what this turn runs on.
     agent = None
@@ -1983,7 +1990,10 @@ async def _agent_view(agent: dict) -> dict:
     instructions = await list_instructions(agent["id"])
     conv = None
     if agent.get("conversation_id"):
-        conv = await get_conversation(agent["conversation_id"])
+        # #1116: the view reads only the chat's title - the narrow meta
+        # read, not SELECT *. This runs for every agent on every 5 s
+        # /api/agents poll.
+        conv = await get_conversation_meta(agent["conversation_id"])
     return {
         **agent,
         # SQLite ints -> JSON booleans for the UI.

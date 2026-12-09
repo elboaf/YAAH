@@ -74,6 +74,7 @@ from backend.db.database import (
     add_message,
     assert_no_active_remote_edit_lease,
     get_conversation,
+    get_conversation_meta,
     get_db,
     get_last_user_message,
     get_messages,
@@ -343,7 +344,8 @@ async def _generate_conversation_title(
     reasoning_content; cancel_ev lets Stop cut the call instead of blocking
     done for minutes.
     """
-    conv = await get_conversation(conversation_id)
+    # #1116: the title path reads only chat_type + title - narrow meta read.
+    conv = await get_conversation_meta(conversation_id)
     if (conv or {}).get("chat_type") == "agent":
         return None
     current = _strip_provider_markup((conv or {}).get("title") or "")
@@ -2830,7 +2832,8 @@ async def _run_agent_claimed(
     # run) may have refined session_goal; the re-injected tail (below) and the
     # verifier must see the refined summary, not the frozen root prompt.
     try:
-        _g = await get_conversation(conversation_id)
+        # #1116: session_goal is a meta column - narrow read.
+        _g = await get_conversation_meta(conversation_id)
         _g_raw = (_g or {}).get("session_goal")
         if isinstance(_g_raw, str) and _g_raw.strip():
             session_goal = _g_raw.strip()
@@ -2844,7 +2847,8 @@ async def _run_agent_claimed(
     # read for injection only. Best-effort: a failed read must not break the turn.
     session_todos: list[dict] = []
     try:
-        _conv = await get_conversation(conversation_id)
+        # #1116: session_todos is a meta column - narrow read.
+        _conv = await get_conversation_meta(conversation_id)
         _raw = (_conv or {}).get("session_todos")
         if _raw:
             _parsed = json.loads(_raw)
@@ -3628,7 +3632,8 @@ async def _run_agent_claimed(
                 # re-stamped row guards the chat with another model's
                 # entry (#1103: 63k-entry chat silently under a 125k
                 # entry after the default moved; the turn 400ed).
-                _row_now = await get_conversation(conversation_id) or {}
+                # #1116: context_model is a meta column - narrow read.
+                _row_now = await get_conversation_meta(conversation_id) or {}
                 _model_id = (
                     model_override
                     or _row_now.get("context_model")
@@ -3665,7 +3670,8 @@ async def _run_agent_claimed(
                 # the chip's live value equals what the context endpoint
                 # reports after the turn — not a per-turn number that
                 # resets every turn.
-                _row_after = await get_conversation(conversation_id) or {}
+                # #1116: cost_spent is a meta column - narrow read.
+                _row_after = await get_conversation_meta(conversation_id) or {}
                 yield _ndjson(
                     {
                         "type": "usage",

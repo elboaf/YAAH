@@ -1136,6 +1136,41 @@ async def get_conversation(conversation_id: int) -> dict | None:
     return result
 
 
+# #1116: the single-row meta read. The wide columns (frozen_system_prompt,
+# compaction_summary, persisted_skill_tail, system_prompt_override,
+# frozen_voice_gate, compaction_watermark, ...) are deliberately NOT in this
+# projection: several hot callers (the 5 s /api/agents poll's _agent_view,
+# the context endpoint, the title generator, the scheduler/wake/detached
+# fire paths, the turn-start scope resolution) read only these scalar
+# identity/routing columns, and SELECT * made every one of those reads drag
+# the frozen prompt head (25.8 MiB across rows on the live DB) through the
+# page cache. If a caller ever needs a wide column, it keeps get_conversation
+# - do not widen this list again.
+_CONVERSATION_META_COLUMNS = (
+    "id, title, workspace, created_at, updated_at, chat_type, model, effort,"
+    " subagent_model, session_goal, session_todos, context_tokens,"
+    " context_model, cost_spent, completion_tokens_total"
+)
+
+
+async def get_conversation_meta(conversation_id: int) -> dict | None:
+    """The narrow single-row read: identity + routing columns only.
+
+    Same contract as get_conversation (None when the row is gone) without
+    the wide columns. Callers that need frozen_system_prompt /
+    compaction_summary / persisted_skill_tail / system_prompt_override /
+    compaction_watermark must use get_conversation.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            f"SELECT {_CONVERSATION_META_COLUMNS}"
+            " FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
 async def _get_conversation_row(conversation_id: int) -> dict | None:
     """The raw row read: one SELECT."""
     async with open_db() as db:
