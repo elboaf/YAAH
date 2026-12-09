@@ -1778,9 +1778,11 @@ async def run_gate(
     # #1101 round 2: a mode changed from another client (a paired phone)
     # must not take effect before every connected client's indicator
     # shows it - hold the gate until the clients' fast poll acked, or the
-    # hold lapsed (a dead client cannot wedge the loop forever). Only a
-    # REAL hold re-reads: the caller-passed mode is otherwise
-    # authoritative (the main loop reads once per call).
+    # hold lapsed (a dead client cannot wedge the loop forever). Round 3:
+    # the hold applies even when `mode` IS the pending value (a gate that
+    # already read the new mode must still wait for the other clients'
+    # chips). Only a REAL hold re-reads: the caller-passed mode is
+    # otherwise authoritative (the main loop reads once per call).
     if await _hold_for_mode_change(mode):
         mode = current_access_mode()
     if risk == "read" or mode == "full":
@@ -2031,11 +2033,18 @@ def _pending_acked(rec: dict) -> bool:
 
 def _gate_mode_wait(mode: str) -> float:
     """Seconds this gate must hold before enforcing `mode` under a pending
-    access-mode change. 0.0 when there is no pending change, when `mode`
-    IS the pending value (the saving client's own indicator already shows
-    it), or when every connected client has acknowledged."""
+    access-mode change. 0.0 when there is no pending change or when every
+    connected client has acknowledged.
+
+    #1101 round 3 (CodeRabbit): reading the PENDING value is no longer a
+    pass-through. The old "the saving client's own indicator already shows
+    it" short-circuit let a phone-saved `full` run unsandboxed on the very
+    next tool call, while other clients' chips could still show `ask` (their
+    indicator only learns via its own poll). The hold now applies to the
+    pending value too - it releases the moment the clients ack, or at the
+    bounded backstop."""
     rec = _pending_mode_changes.get(0)
-    if rec is None or mode == rec["mode"]:
+    if rec is None:
         return 0.0
     if _pending_acked(rec):
         _pending_mode_changes.pop(0, None)
@@ -2044,14 +2053,16 @@ def _gate_mode_wait(mode: str) -> float:
 
 
 async def _hold_for_mode_change(mode: str) -> bool:
-    """Hold a gated call while a mode change from another client is still
-    unacknowledged. Polls in short steps so the hold releases the moment
-    the last client acks (the clients' tape poll runs at 500 ms); the
-    bounded timeout is the dead-client backstop, never the normal path.
-    Returns True when a hold actually happened - the caller must re-read
-    the mode then; False means the caller-passed mode stands."""
+    """Hold a gated call while a pending mode change is unacknowledged -
+    including when `mode` IS the pending value (round 3: reading the new
+    mode is not proof the other clients' chips show it). Polls in short
+    steps so the hold releases the moment every client acks (the clients'
+    tape poll runs at 500 ms); the bounded timeout is the dead-client
+    backstop, never the normal path. Returns True when a hold actually
+    happened - the caller must re-read the mode then; False means the
+    caller-passed mode stands (no record, or already acked)."""
     rec = _pending_mode_changes.get(0)
-    if rec is None or mode == rec["mode"]:
+    if rec is None:
         return False
     if _pending_acked(rec):
         _pending_mode_changes.pop(0, None)
@@ -2059,7 +2070,7 @@ async def _hold_for_mode_change(mode: str) -> bool:
     deadline = time.monotonic() + _ACCESS_MODE_CHANGE_TIMEOUT
     while True:
         rec = _pending_mode_changes.get(0)
-        if rec is None or mode == rec["mode"]:
+        if rec is None:
             return True
         if _pending_acked(rec):
             _pending_mode_changes.pop(0, None)

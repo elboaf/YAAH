@@ -45,13 +45,14 @@ def _register_client(conv_id: int):
 
 
 @pytest.mark.asyncio
-async def test_pending_change_holds_a_differing_mode():
-    """The review's shape: the phone saved `full`; a gate reading the new
-    `full` while a client still shows `ask` must NOT run unsandboxed
-    immediately - it holds until the clients ack."""
+async def test_pending_change_holds_every_gate_reader():
+    """The review's shape (round 3, corrected): the phone saved `full`; a
+    gate reading the new `full` while a client still shows `ask` must NOT
+    run unsandboxed immediately - reading the pending value is no longer a
+    pass-through, so BOTH readers hold until the clients ack."""
     loop.note_access_mode_change("full")
     _register_client(101)
-    assert loop._gate_mode_wait("full") == 0.0  # the saving client itself
+    assert loop._gate_mode_wait("full") == loop._ACCESS_MODE_CHANGE_TIMEOUT
     assert loop._gate_mode_wait("ask") == loop._ACCESS_MODE_CHANGE_TIMEOUT
 
 
@@ -62,7 +63,9 @@ async def test_all_clients_acking_releases_the_hold():
     _register_client(102)
     assert not loop.ack_access_mode(101, "full")
     assert loop.ack_access_mode(102, "full")
-    # Settled: the next gate reads no hold and the record is gone.
+    # Settled: the next gate reads no hold - for either reader - and the
+    # record is gone.
+    assert loop._gate_mode_wait("full") == 0.0
     assert loop._gate_mode_wait("ask") == 0.0
     assert loop._pending_mode_changes == {}
 
@@ -122,8 +125,12 @@ async def test_run_gate_holds_then_uses_the_acked_mode():
         loop.note_access_mode_change("full")
         _register_client(101)
         cancel = asyncio.Event()
+        # Round 3: mode="full" - the gate reads the PENDING value itself
+        # (the review's shape: the phone's save is already in config when
+        # the gate reads). Before round 3 this read passed the hold; now
+        # it holds until the client acks, then the re-read lets it through.
         task = asyncio.create_task(
-            loop.run_gate("bash", {"command": "echo hi"}, "c9", 1, cancel, mode="ask")
+            loop.run_gate("bash", {"command": "echo hi"}, "c9", 1, cancel, mode="full")
         )
         # Let the gate enter its hold FIRST (it polls every 50 ms);
         # acking before the gate ever looks would settle the record
@@ -135,6 +142,43 @@ async def test_run_gate_holds_then_uses_the_acked_mode():
             await asyncio.sleep(0.01)
         result = await asyncio.wait_for(task, timeout=2)
         assert result is None  # full mode: the tool ran without asking
+    finally:
+        cfgmod.CONFIG_PATH = saved_path
+        if cfgmod.CONFIG_PATH.exists():
+            cfgmod.CONFIG_PATH.unlink()
+
+
+@pytest.mark.asyncio
+async def test_gate_reading_the_pending_value_holds_end_to_end(monkeypatch):
+    """Round 3's exact shape, end to end: the phone saved `full` (config
+    already says `full`); the desktop chip still shows `ask` and its client
+    has an in-flight stream; a gate reading `full` must NOT run the tool
+    until that client acks. Before the round-3 fix the pending-value
+    short-circuit let this tool run unsandboxed immediately."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(loop, "_ACCESS_MODE_CHANGE_TIMEOUT", 0.5)
+    saved_path = cfgmod.CONFIG_PATH
+    try:
+        cfgmod.CONFIG_PATH = saved_path.with_name("cfg-1101-e2e.json")
+        cfgmod.CONFIG_PATH.write_text(json.dumps({"access_mode": "full"}))
+        loop.note_access_mode_change("full")
+        _register_client(101)  # desktop: in-flight stream, chip still 'ask'
+        cancel = asyncio.Event()
+        task = asyncio.create_task(
+            loop.run_gate("bash", {"command": "echo hi"}, "cE", 101, cancel, mode="full")
+        )
+        # The gate reads `full` == the pending value; it must still hold
+        # (no approval future, no completion) until the client acks.
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        assert "101:cE" not in loop._pending_answers
+        for _ in range(50):
+            if loop.ack_access_mode(101, "full"):
+                break
+            await asyncio.sleep(0.01)
+        result = await asyncio.wait_for(task, timeout=2)
+        assert result is None  # acked -> re-read `full` -> ran unsandboxed
     finally:
         cfgmod.CONFIG_PATH = saved_path
         if cfgmod.CONFIG_PATH.exists():
