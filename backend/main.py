@@ -903,7 +903,9 @@ async def api_conversation_git_branch(conversation_id: int):
     # mangle it into a client-local path.
     if parse_ns(ws) is not None:
         return {"branch": await current_git_branch(ws)}
-    root = await _conversation_git_root(conversation_id)
+    # #1117: hand the already-fetched row to the helper - one row read
+    # per request, not two (this route family is polled every 2 s).
+    root = await _conversation_git_root(conversation_id, conv)
     if root is None:
         return {"branch": None}
     return {"branch": await current_git_branch(root)}
@@ -926,7 +928,9 @@ async def api_conversation_git_info(conversation_id: int):
     # mangle it into a client-local path.
     if parse_ns(ws) is not None:
         return {"info": await git_workspace_info(ws)}
-    root = await _conversation_git_root(conversation_id)
+    # #1117: hand the already-fetched row to the helper - one row read
+    # per request, not two (this route family is polled every 2 s).
+    root = await _conversation_git_root(conversation_id, conv)
     if root is None:
         return {"info": None}
     return {"info": await git_workspace_info(root)}
@@ -945,21 +949,28 @@ async def api_conversation_git_branches(conversation_id: int):
     # strip already shows.
     if parse_ns(ws) is not None:
         return {"branches": await list_local_branches(ws)}
-    root = await _conversation_git_root(conversation_id)
+    # #1117: hand the already-fetched row to the helper - one row read
+    # per request, not two.
+    root = await _conversation_git_root(conversation_id, conv)
     if root is None:
         return {"branches": []}
     branches = await list_local_branches(root)
     return {"branches": branches}
 
 
-async def _conversation_git_root(conversation_id: int):
+async def _conversation_git_root(conversation_id: int, conv: dict | None = None):
     """The conversation's git root: the workspace checkout itself (the
     direct world - one tree, no per-chat worktree remap), or None when
     the session has no local git workspace (remote:/empty handled by
-    callers; non-repo workspaces surface git's own failure)."""
+    callers; non-repo workspaces surface git's own failure).
+
+    #1117: pass the already-fetched conversation row (the callers that
+    poll this every 2 s resolved it a moment ago for the remote check);
+    the helper re-reads the row only when no row was handed in."""
     from backend.agent.tools import workspace_root
 
-    conv = await _conv_or_404(conversation_id)
+    if conv is None:
+        conv = await _conv_or_404(conversation_id)
     ws = conv.get("workspace") or ""
     if not ws.strip() or ws.startswith("remote:"):
         return None
