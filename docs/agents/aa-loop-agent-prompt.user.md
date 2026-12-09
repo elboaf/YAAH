@@ -62,8 +62,10 @@ time to complete is a later run's task.
 
 ## S0 — pick the task (fixed order; first hit wins)
 
-1. An actionable PR: open, not draft, not gated, without `reviewed-ok`,
-   and passing S3 step 0 → Finalize (S3) on the OLDEST. A PR that fails
+1. An actionable PR: open, not draft, not gated, without `reviewed-ok` —
+   OR carrying `reviewed-ok` while its CI is RED for the head (the label
+   is stale then; S3 step 2b owns it) — and passing S3 step 0 → Finalize
+   (S3) on the OLDEST. A PR that fails
    S3 step 0 (CI still running, a round in progress, trigger blocked) is
    SKIPPED for this run — it must not block the queue. Take the next PR
    in age order; only when no PR is actionable, go on to 2.
@@ -74,7 +76,7 @@ time to complete is a later run's task.
 4. Nothing eligible → report idle, end.
 
 An item that already has an open PR, or that is already marked
-`reviewed-ok`, is skipped, not a task. This keeps the loop from livelocking
+`reviewed-ok` with green CI for the head, is skipped, not a task. This keeps the loop from livelocking
 and from piling new work on unlanded work. Finalize comes first on purpose:
 drain what is in flight before adding more.
 
@@ -246,7 +248,9 @@ the next-oldest).
      bot can resolve a thread WITH a correction or a test request — that
      is work owed, not closure) → ONE review round (step 4). Terminal
      ROUND-DONE.
-   - (b) CI RED for the head: a failing check is a finding. Read the
+   - (b) CI RED for the head: a failing check is a finding. This rule owns
+     the PR EVEN IF it carries `reviewed-ok` — the label is a claim, and
+     red CI disproves it: remove `reviewed-ok` first, then route. Read the
      failure (`gh pr checks <n>`; `gh run view <id> --log-failed` for the
      failing job). Read the failing test names first — the cheapest
      hypothesis is a real break in the diff. Then one of three:
@@ -286,7 +290,9 @@ the next-oldest).
      clean: threads resolved, CI green — awaiting owner merge". Terminal
      MARKED-FINISHED. Never add `merge-approved`. Never merge. NEVER add
      `reviewed-ok` when no completed review exists — that label claims a
-     review happened, and an unreviewed PR is not finished.
+     review happened, and an unreviewed PR is not finished. Symmetrically,
+     `reviewed-ok` never survives red CI: if a later run sees a failing
+     check on a labeled head, rule (b) removes the label and re-routes.
 3. TRIGGER RULE — reviews on this repo are manual-trigger only and the
    plan allows ONE review per hour; the trigger spends the owner's
    allowance. The owner has authorized it under this rule: post exactly

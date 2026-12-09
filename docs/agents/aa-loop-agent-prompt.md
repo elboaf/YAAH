@@ -57,8 +57,10 @@ is lost.
 
 ## S0 — pick the task (fixed order; first hit wins)
 
-1. An actionable PR: open, not draft, not gated, without `reviewed-ok`,
-   and passing S3 step 0 → Finalize (S3) on the OLDEST.
+1. An actionable PR: open, not draft, not gated, without `reviewed-ok` —
+   OR carrying `reviewed-ok` while its CI is RED for the head (the label
+   is stale then; S3 step 2b owns it) — and passing S3 step 0 → Finalize
+   (S3) on the OLDEST.
 2. An open issue labeled `AA-validated` and `ready-for-agent`, not gated,
    with no open PR referencing it → Implement (S2) on the OLDEST.
 3. An open issue eligible for validation (S1) → Validate (S1) on the
@@ -66,7 +68,7 @@ is lost.
 4. Nothing eligible → report idle, end.
 
 An item that already has an open PR, or that is already marked
-`reviewed-ok`, is skipped, not a task. This keeps the loop from livelocking
+`reviewed-ok` with green CI for the head, is skipped, not a task. This keeps the loop from livelocking
 and from piling new work on unlanded work. Finalize comes first on purpose:
 drain what is in flight before adding more.
 
@@ -232,7 +234,9 @@ the next-oldest).
      bot can resolve a thread WITH a correction or a test request — that
      is work owed, not closure) → ONE review round (step 4). Terminal
      ROUND-DONE.
-   - (b) CI RED: a failing check is a finding. In your diff → fix it in
+   - (b) CI RED: a failing check is a finding. This rule owns the PR EVEN
+     IF it carries `reviewed-ok` — the label is a claim, and red CI
+     disproves it: remove `reviewed-ok` first, then route. In your diff → fix it in
      the round (step 4). Reproduces on clean origin/master → the PR is
      blocked by master: add `ready-for-human`, comment the failing check
      names and the master repro. Terminal HANDOFF.
@@ -258,7 +262,9 @@ the next-oldest).
      clean: threads resolved, CI green — awaiting owner merge". Terminal
      MARKED-FINISHED. Never add `merge-approved`. Never merge. NEVER add
      `reviewed-ok` when no completed review exists — that label claims a
-     review happened, and an unreviewed PR is not finished.
+     review happened, and an unreviewed PR is not finished. Symmetrically,
+     `reviewed-ok` never survives red CI: if a later run sees a failing
+     check on a labeled head, rule (b) removes the label and re-routes.
 3. TRIGGER RULE — reviews on this repo are manual-trigger only and the
    plan allows ONE review per hour; the trigger spends the owner's
    allowance. The owner has authorized it under this rule: post exactly
