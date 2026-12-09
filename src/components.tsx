@@ -10209,8 +10209,16 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     s.conversationId === null ? undefined : s.contextByConv[String(s.conversationId)],
   )
   const [gitInfo, setGitInfo] = useState<GitInfo | null>(null)
+  // #1108: the git-info poll cadence. Hidden window -> no requests at all;
+  // idle with a stable work tree -> a slow cadence; busy or recently
+  // changed -> the fast cadence. The refs live across effect re-runs so a
+  // status flip does not reset the equal-run counter.
+  const gitEqualStreak = useRef(0)
+  const gitLastKey = useRef<string | null>(null)
   useEffect(() => {
     setGitInfo(null)
+    gitEqualStreak.current = 0
+    gitLastKey.current = null
     if (conversationId === null) return
     let cancelled = false
     // Exact context readout: persisted by the backend at every model call.
@@ -10226,22 +10234,51 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       })
       .catch(() => {})
     // Git cluster readout: TTL-cached backend read (branch, dirty, counts,
-    // hashes), re-polled every 2s while this session is on screen so
-    // terminal activity reflects without any push channel.
+    // hashes). #1108: the cadence adapts instead of a flat 2 s tick:
+    //   - hidden window: NO requests (the strip is not seen; the readout
+    //     refreshes on the visibilitychange resume tick);
+    //   - streaming (or just after a change): the fast 2 s cadence;
+    //   - idle with two consecutive equal results: a slow 12 s cadence.
+    // The data shown is unchanged; only the request rate adapts.
+    const FAST_MS = 2000
+    const SLOW_MS = 12000
+    const keyOf = (info: GitInfo | null): string =>
+      info === null
+        ? 'null'
+        : [info.branch, info.local_hash, info.remote_hash, info.ahead, info.behind,
+           info.added, info.deleted, info.dirty, info.untracked, info.changed,
+           info.offline ?? 0].join('|')
+    let timer = 0
+    const schedule = () => {
+      window.clearTimeout(timer)
+      if (cancelled || document.hidden) return
+      const idle = status === 'idle' && gitEqualStreak.current >= 2
+      timer = window.setTimeout(tick, idle ? SLOW_MS : FAST_MS)
+    }
     const tick = () => {
+      if (cancelled || document.hidden) return
       getGitInfo(conversationId)
         .then((r) => {
-          if (!cancelled) setGitInfo(r.info)
+          if (cancelled) return
+          setGitInfo(r.info)
+          const k = keyOf(r.info)
+          gitEqualStreak.current = k === gitLastKey.current ? gitEqualStreak.current + 1 : 0
+          gitLastKey.current = k
+          schedule()
         })
-        .catch(() => {})
+        .catch(() => schedule())
+    }
+    const onVisibility = () => {
+      if (!document.hidden && !cancelled) tick()
     }
     tick()
-    const poll = window.setInterval(tick, 2000)
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       cancelled = true
-      window.clearInterval(poll)
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [conversationId])
+  }, [conversationId, streaming, status])
   // After a UI-driven git command, refresh the readout immediately (the
   // backend already invalidated its caches) instead of waiting for the poll.
   const refreshGitInfo = useCallback(() => {
