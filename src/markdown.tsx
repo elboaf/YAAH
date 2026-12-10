@@ -1,8 +1,18 @@
 // Agent chat markdown rendering. react-markdown + remark-gfm, mapped onto the
 // app's existing zinc design language. Code blocks reuse the same CodeBlock
-// used by the file preview / file panel. No dangerouslySetInnerHTML anywhere:
+// used by the file preview / file panel. No dangerouslySetInnerHTML:
 // react-markdown builds elements, so untrusted content cannot inject markup.
 // Links are additionally restricted to http/https/mailto schemes.
+//
+// #1140 - THE ONE DOCUMENTED EXCEPTION: a ```mermaid fence (info string
+// `mermaid`, case-insensitive) renders as a Pele diagram via MermaidDiagram
+// below. Pele's output is an SVG string built from untrusted mermaid text,
+// so it is the one place a raw markup string exists here - and it is never
+// inserted raw: verifySvg (src/mermaid.ts) parses it and accepts only a
+// single <svg> root with no <script>, no <foreignObject>, no on* attributes,
+// and SVG-namespace-only elements. Anything that fails verification (or a
+// parse error, or an incomplete/unterminated fence mid-stream) falls back
+// to the plain code block exactly as today.
 //
 // #275 (selection stability): EVERY element component ReactMarkdown uses is a
 // module-level constant. React reconciles by element-type identity, so a
@@ -17,6 +27,7 @@ import {
   createContext,
   useContext,
   useLayoutEffect,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -34,6 +45,7 @@ import {
   fileAnchor,
   tokenizePathCandidates,
 } from './pathLinks'
+import { ensurePeleEngine, memoizedMermaidRender, isMermaidLang } from './mermaid'
 
 // ---------------------------------------------------------------- code views
 
@@ -77,6 +89,119 @@ export function CodeBlock({ code, lang, startLine = 1 }: { code: string; lang?: 
           </div>
         ))}
       </pre>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------- diagrams
+
+/**
+ * #1140: a mermaid fence drawn as a Pele diagram. Module-level constant
+ * (#275 identity rule - never built inside a render body).
+ *
+ * Streaming contract (settled in the #1140 triage grilling): while the
+ * source has never drawn, the plain code block shows - so an incomplete
+ * or invalid fence (including an unterminated fence mid-stream) renders
+ * as today's code block with no error UI spilling into the message. Once
+ * a source has drawn, the diagram STAYS drawn: a later delta that stops
+ * parsing (the stream appended into the fence body) keeps the last good
+ * diagram instead of flip-flopping back to code. A later VALID source
+ * redraws (CodeRabbit #1144) - the draw effect tracks the source, it is
+ * not pinned after the first draw. The copy button copies the source the
+ * current diagram was drawn from, same pattern as the code block's.
+ *
+ * The SVG comes from memoizedMermaidRender (memoized per source, verified
+ * single-<svg>, no script/foreignObject/on* - see src/mermaid.ts) and is
+ * inserted as a sanitized DOM subtree, never as a raw markup string.
+ */
+function MermaidDiagram({ source }: { source: string }) {
+  // svg is the settled decision state: null until a draw succeeds, then
+  // it never reverts to the code block mid-stream. Every later valid
+  // source redraws it in place; a later invalid source is ignored (the
+  // last good diagram stays - see the draw effect).
+  const [svg, setSvg] = useState<string | null>(null)
+  const hostRef = useRef<HTMLDivElement>(null)
+  // The verified, imported SVG node awaiting its host div (see the insert
+  // effect below).
+  const pendingEl = useRef<SVGSVGElement | null>(null)
+  const [engineReady, setEngineReady] = useState(false)
+  // The source the current diagram was drawn from - what the copy button
+  // hands over. A state (not a ref) so a redraw re-renders the button with
+  // the new source: a ref would silently copy the first draw's text.
+  const [drawnSource, setDrawnSource] = useState('')
+
+  useEffect(() => {
+    let cancelled = false
+    ensurePeleEngine().then(
+      () => {
+        if (!cancelled) setEngineReady(true)
+      },
+      () => {
+        // Chunk load failed: stay on the code-block fallback silently.
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Deps are [engineReady, source] (CodeRabbit #1144): the effect reruns
+  // for every new source, so a later valid delta redraws. `svg` is
+  // deliberately NOT a dep - including it would pin the first draw
+  // forever. A failed render returns before any state change, so the
+  // last good diagram (or the code block) simply stays: no flip-flop.
+  useEffect(() => {
+    if (!engineReady) return
+    let el: SVGSVGElement
+    let next: string
+    try {
+      // verifySvg (inside the memo) rejects anything that is not a clean
+      // single <svg>; a throw here keeps the code block / last good
+      // diagram. No error card.
+      next = memoizedMermaidRender(source)
+      // Parse in an inert document and import the node: the string itself
+      // never touches the live DOM as markup.
+      const doc = new DOMParser().parseFromString(next, 'image/svg+xml')
+      el = document.importNode(doc.documentElement, true) as unknown as SVGSVGElement
+    } catch {
+      // Parse error, unsupported type, verification failure: nothing
+      // changes. No error card, ever.
+      return
+    }
+    setDrawnSource(source)
+    pendingEl.current = el
+    setSvg(next)
+  }, [engineReady, source])
+
+  // Imperative insert after commit: the SVG subtree is verifier-owned,
+  // never React-managed children. The effect above fires BEFORE this
+  // component's re-render, so the host div does not exist yet - the
+  // layout effect chained onto the same commit (deps: svg) runs after the
+  // DOM update and finds it.
+  useLayoutEffect(() => {
+    if (svg === null) return
+    const el = pendingEl.current
+    pendingEl.current = null
+    if (el && el.parentNode !== hostRef.current) {
+      hostRef.current?.replaceChildren(el)
+    }
+  }, [svg])
+
+  if (svg === null) {
+    return <CodeBlock code={source} lang="mermaid" />
+  }
+  return (
+    <div
+      className="pele-diagram my-1 overflow-hidden rounded border border-zinc-700"
+      data-mermaid-diagram=""
+    >
+      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900 px-2 py-1">
+        <span className="font-mono text-[10px] text-zinc-500">mermaid</span>
+        <CopyButton text={drawnSource} />
+      </div>
+      {/* Horizontal scroll instead of illegible shrink; capped height with
+          internal scroll so a tall diagram stays navigable (#1140 AC). */}
+      <div ref={hostRef} className="pele-diagram-body max-h-[32rem] overflow-auto bg-zinc-900 p-3" />
     </div>
   )
 }
@@ -276,13 +401,20 @@ const MdCode = ({ children }: { children?: ReactNode }) => (
 // Fenced code block: extract text + language from the inner <code> element
 // and hand it to the same CodeBlock the file views use. Works for fences
 // with and without a language tag, and for unterminated fences mid-stream.
+// #1140: a `mermaid` fence (case-insensitive info string) is intercepted
+// here and drawn as a diagram; every other fence is byte-identical to
+// today. AgentMarkdown is the agent-chat surface (decided scope: tool
+// results and file previews render fences through CodeBlock directly and
+// keep the code view).
 const MdPre = ({ children }: { children?: ReactNode }) => {
   const codeEl = Array.isArray(children) ? children[0] : children
   const props = (typeof codeEl === 'object' && codeEl !== null && 'props' in codeEl
     ? (codeEl as { props?: { className?: string } }).props
     : undefined) ?? {}
   const lang = /language-([\w+-]+)/.exec(props.className ?? '')?.[1]
-  return <CodeBlock code={textOf(children)} lang={lang} />
+  const code = textOf(children)
+  if (isMermaidLang(lang)) return <MermaidDiagram source={code} />
+  return <CodeBlock code={code} lang={lang} />
 }
 
 const MdTable = ({ children }: { children?: ReactNode }) => (

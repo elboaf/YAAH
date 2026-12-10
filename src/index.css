@@ -917,3 +917,46 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
     font-size: 12px;
   }
 }
+
+/* #1140: mermaid diagram theming. Pele themes entirely through CSS
+   variables; these map the full --pele-* set onto the retuned zinc
+   ladder (#643) so a diagram matches the surrounding chat. Dark-only:
+   the app has one theme, no light tokens, no dark: conditionals.
+   --pele-bg stays transparent - the diagram body already sits on the
+   zinc-900 panel floor, and a hardcoded surface would float a lighter
+   box inside the message. */
+.pele-diagram {
+  --pele-bg: transparent;
+  --pele-fg: #d4d4d4; /* zinc-300 body ink */
+  --pele-muted: #8a8a8a; /* zinc-500 muted ink */
+  --pele-line: #8a8a8a; /* zinc-500 edges/lines */
+  --pele-surface: #252525; /* zinc-800 panels */
+  --pele-surface-alt: #1b1b1b; /* zinc-900 wells */
+  --pele-border: #555555; /* zinc-600 faint borders */
+  --pele-accent: #a8a8a8; /* zinc-400 secondary ink */
+  --pele-font: system-ui, sans-serif;
+  --pele-font-mono: 'JetBrains Mono', Consolas, monospace;
+  --pele-radius: 4px;
+  --pele-critical: #d4d4d4;
+  --pele-error: #a8a8a8;
+  --pele-fg-on-dark: #e6e6e6; /* zinc-200 */
+  --pele-fg-on-light: #1b1b1b; /* zinc-950 */
+  /* Chart series: the ink ladder, bright to dim - no new hues in a
+     Terminal-as-Accent app that retired its colored accents. */
+  --pele-series-1: #e6e6e6;
+  --pele-series-2: #d4d4d4;
+  --pele-series-3: #a8a8a8;
+  --pele-series-4: #8a8a8a;
+  --pele-series-5: #e6e6e6;
+  --pele-series-6: #d4d4d4;
+  --pele-series-7: #a8a8a8;
+  --pele-series-8: #8a8a8a;
+}
+
+/* The SVG carries width/height attributes and max-width:100% inline; let
+   it keep its natural size inside the scrollable body instead of
+   shrinking text illegibly (#1140 layout AC). */
+.pele-diagram-body > svg {
+  max-width: none;
+  height: auto;
+}

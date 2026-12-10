@@ -309,3 +309,13 @@ _Avoid_: post-turn save (unqualified); commit
 **Tools fingerprint**:
 The hash of the tool schemas a call carries, folded into the BASE bin's identity. Chat templates render tools at the HEAD of the prompt, so a bin banked under a different tool set shares no usable prefix with the next turn — the fingerprint makes that bin's mismatch visible instead of silent.
 _Avoid_: tool hash (the fingerprint covers schemas, not names); toolset version
+
+### Chat diagrams (#1140)
+
+**Diagram fence**:
+A fenced code block whose info string is `mermaid` (case-insensitive) in an agent chat message, drawn as a themed SVG diagram (Pele) instead of a code block. Distinct from an ordinary code fence: an incomplete or unparsable source renders as the plain code block, and a source that has drawn stays drawn (no flip-flop mid-stream). Tool results, file previews, and the composer never draw diagrams.
+_Avoid_: "mermaid block" (the fence is mermaid; the renderer is Pele); diagram card (there is no card - it is the message body)
+
+**Sanitize-then-insert**:
+The one documented exception to the chat markdown renderer's no-raw-HTML stance: a Pele render output is an SVG string built from untrusted mermaid text, so it is parsed in an inert document and verified (single `<svg>` root, no `<script>`, no `<foreignObject>`, no `on*` attributes, SVG-namespace-only elements) before its node is imported into the live DOM. Anything failing verification falls back to the plain code block.
+_Avoid_: "sanitizer" alone (this verifies and rejects; it does not rewrite); dangerouslySetInnerHTML (never used - the node is imported, the string never inserted)
