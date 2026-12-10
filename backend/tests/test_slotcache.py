@@ -647,7 +647,7 @@ def _prefill_slot_payload(id_task=5):
 
 
 def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
-                      extra=None):
+                      extra=None, prompt_key=None):
     """#1148 round 7: seed a #971 post-task record for THIS
     conversation on ``slot_id`` under the fixture's child fingerprint -
     the corroboration the no-memory bootstrap attribution requires.
@@ -656,11 +656,18 @@ def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
     must not be clobbered)."""
     ledger_path = tmp_path / "led.json"
     boot = sc.boot_fingerprint(_models_payload()["data"][0])
+    # Round 8: the anchor must be tied to the CURRENT prompt head (the
+    # no-memory bootstrap attribution skips a record banked under a
+    # previous tool set - it names where a PREVIOUS save targeted, never
+    # where THIS bootstrap landed). The default stays a STALE anchor;
+    # tests whose intent is the bootstrap corroboration pass the real
+    # base name via ``prompt_key``.
     record = {
         "file": sc.conv_bin_name(conversation_id), "kind": "turn",
         "n_tokens": 900, "n_written": 900, "boot": boot,
         "id_task_at_save": 5, "conversation_id": conversation_id,
-        "prompt_key": "sys-x.bin", "slot_target": slot_id, "ts": ts,
+        "prompt_key": prompt_key or "sys-x.bin", "slot_target": slot_id,
+        "ts": ts,
     }
     bins = [record] + list(extra or [])
     if ledger_path.exists():
@@ -670,6 +677,36 @@ def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
         except ValueError:
             pass
     ledger_path.write_text(json.dumps({"bins": bins}), encoding="utf-8")
+
+
+def _seed_desk_record(tmp_path, conversation_id, slot_id=0):
+    """Round 8: seed the ledger's "records" section with a desk record
+    tied to the CURRENT prompt head - the corroboration the no-memory
+    bootstrap attribution requires, WITHOUT making the conversation's
+    conv bin a restore candidate (the seed record's prompt_key stays
+    stale for that role)."""
+    ledger_path = tmp_path / "led.json"
+    boot = sc.boot_fingerprint(_models_payload()["data"][0])
+    ledger = {"bins": []}
+    if ledger_path.exists():
+        try:
+            ledger = json.loads(ledger_path.read_text("utf-8"))
+        except ValueError:
+            pass
+    records = ledger.get("records")
+    if not isinstance(records, dict):
+        records = {}
+    records[str(conversation_id)] = {
+        "boot": boot,
+        "slot_target": slot_id,
+        "id_task_at_save": 5,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "ts": 1,
+    }
+    ledger["records"] = records
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
 
 
 def _multi_slot_payload(id_task=5, n_prompts=(309, 55936)):
@@ -843,8 +880,9 @@ async def test_first_message_bootstraps_base(monkeypatch, tmp_path, clean_env, r
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
-    # Round 7: the #971 record corroborating the landing (no-memory gate).
-    _seed_conv_record(tmp_path, 42)
+    # Round 7: the #971 record corroborating the landing (no-memory
+    # gate). Round 8: the anchor must be tied to the CURRENT prompt head.
+    _seed_conv_record(tmp_path, 42, prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 
@@ -1656,7 +1694,8 @@ async def test_stale_sys_bin_dropped_and_fresh_base_bootstrapped(
     # Round 7: the #971 record corroborating the landing (no-memory
     # gate), appended so the stale entry survives.
     _seed_conv_record(tmp_path, 45, extra=[dict(BASE, file=stale,
-                                                prompt_key=stale)])
+                                                prompt_key=stale)],
+                      prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
     router.fail_restores.add(stale)
@@ -1743,9 +1782,13 @@ async def test_stale_base_bin_dropped_and_bootstrapped(
         {"bins": [dict(BASE, file=base, prompt_key=base)]},
     )
     # Round 7: the #971 record corroborating the landing (no-memory
-    # gate), appended so the base entry survives.
+    # gate), appended so the base entry survives. Round 8: the anchor
+    # must be tied to the CURRENT prompt head - but the conv-46 bin
+    # entry must stay INELIGIBLE (a stale prompt_key), so the desk
+    # record is seeded directly into the ledger's records section.
     _seed_conv_record(tmp_path, 46, extra=[dict(BASE, file=base,
                                                 prompt_key=base)])
+    _seed_desk_record(tmp_path, 46)
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
     router.fail_restores.add(base)
@@ -1874,8 +1917,14 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     # Round 7: mint 1's bootstrap needs a #971 record corroborating
-    # its landing (no-memory gate).
-    _seed_conv_record(tmp_path, 42)
+    # its landing (no-memory gate). Round 8: the anchor must be tied to
+    # the CURRENT prompt head (this mint's full prompt).
+    _seed_conv_record(
+        tmp_path, 42,
+        prompt_key=sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "STABLE CORE " * 150 + MEM, TOOLS
+        ),
+    )
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 
@@ -1896,8 +1945,14 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     # survives the tail change: restore-only gate, zero aux chats.
     # (Round 7: the #971 record corroborating mint 1's landing is
     # seeded here - mint 1's own ledger write replaced the file, and
-    # the restore path itself needs no record.)
-    _seed_conv_record(tmp_path, 99)
+    # the restore path itself needs no record. Round 8: the anchor must
+    # be tied to the CURRENT prompt head.)
+    _seed_conv_record(
+        tmp_path, 99,
+        prompt_key=sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", core + MEM, TOOLS
+        ),
+    )
     sc.reset_state()
     chats.clear()
     router.posts.clear()
@@ -2016,7 +2071,8 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     # Round 7: the #971 record corroborating the bootstrap landing.
-    _seed_conv_record(tmp_path, 42)
+    # Round 8: the anchor must be tied to the CURRENT prompt head.
+    _seed_conv_record(tmp_path, 42, prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 
@@ -2176,7 +2232,8 @@ async def test_second_new_conversation_after_cold_bootstrap_restores(
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     # Round 7: the #971 record corroborating the first turn's landing.
-    _seed_conv_record(tmp_path, 42)
+    # Round 8: the anchor must be tied to the CURRENT prompt head.
+    _seed_conv_record(tmp_path, 42, prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 

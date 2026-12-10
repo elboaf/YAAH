@@ -139,19 +139,27 @@ def test_decide_keeps_legit_conv_bin():
     assert d["bin"] == "conv-42.bin"
 
 
-def _seed_record(tmp_path, conversation_id, slot_id, boot=None, ts=1):
+def _seed_record(tmp_path, conversation_id, slot_id, boot=None, ts=1,
+                 prompt_key=None, id_task_at_save=5):
     """Seed the ledger with a #971 post-task record for THIS
     conversation on ``slot_id`` - the corroboration the no-memory
-    bootstrap attribution requires (round 7)."""
+    bootstrap attribution requires (round 7). Round 8: the record
+    defaults to the CURRENT prompt head (a real same-tool-set record);
+    ``prompt_key="sys-x.bin"`` seeds a STALE-tool-set anchor (the
+    finding-2 shape) and ``id_task_at_save`` overrides the anchor's
+    task id."""
     if boot is None:
         boot = _test_boot()
+    if prompt_key is None:
+        prompt_key = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
     ledger_path = tmp_path / "led.json"
     ledger_path.write_text(
         json.dumps({"bins": [{
             "file": sc.conv_bin_name(conversation_id), "kind": "turn",
             "n_tokens": 900, "n_written": 900, "boot": boot,
-            "id_task_at_save": 5, "conversation_id": conversation_id,
-            "prompt_key": "sys-x.bin", "slot_target": slot_id, "ts": ts,
+            "id_task_at_save": id_task_at_save,
+            "conversation_id": conversation_id,
+            "prompt_key": prompt_key, "slot_target": slot_id, "ts": ts,
         }]}),
         encoding="utf-8",
     )
@@ -1104,15 +1112,16 @@ async def test_bootstrap_equal_size_prefix_match_with_ledger_anchor_saves(
 async def test_bootstrap_concurrent_sibling_size_change_skips_save(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """#1148 review round 6: the concurrent case. A sibling request
-    moves the UNTRACKED slot's id_task during the bootstrap interval
-    while the bootstrap leaves no attributable footprint (it landed at
-    an equal size on the tracked desk). The round-5 check saw "the
-    tracked desk changed" and saved it as BASE - but with a sibling
-    moving on another desk, the tracked desk's change carries no
-    landing evidence (the cache lock does not hold sibling model
-    calls), so the observations cannot say where the bootstrap ran.
-    The save must be SKIPPED."""
+    """#1148 review round 6 (+ round 8 strengthening): the concurrent
+    case. A sibling request moves the UNTRACKED slot's id_task AND the
+    tracked slot changes size during the bootstrap interval. The
+    round-5 check saw "the tracked desk changed" and saved it as BASE
+    - but with a sibling moving on another desk, the tracked desk's
+    change carries no landing evidence (the cache lock does not hold
+    sibling model calls), so the observations cannot say where the
+    bootstrap ran. The save must be SKIPPED even though the tracked
+    slot is the sole REPLACEMENT - the sibling's task-id move makes the
+    whole window unattributable."""
     router = _Router()
     # Pre-call: slot 0 holds the aux leftovers (309), the tracked
     # conversation sits on slot 1 (55936), both at id_task 5.
@@ -1128,15 +1137,18 @@ async def test_bootstrap_concurrent_sibling_size_change_skips_save(
                            "conversation_id": 78, "id_task": 5,
                            "prompt_key": "pk", "slot": 1}
 
-    # The sibling moved slot 0's task id DURING the interval: the
-    # pre-call probe reads the pre-window, every later read the
-    # post-window. The bootstrap itself is invisible - it landed at an
-    # equal size on the tracked desk, leaving no size footprint.
+    # The sibling moved slot 0's task id DURING the interval AND the
+    # tracked slot changed size: the pre-call probe reads the pre-window,
+    # every later read the post-window. Round 8 (review): slot 1 keeps
+    # its task id 5 but changes size too - the assertion must
+    # distinguish the sole-footprint branch that REJECTS sibling
+    # movement from one that would save the tracked slot (with both
+    # snapshots equal the test only reached the no-size-change branch).
     pre_window = _multi_slot_payload(
         id_task=5, n_prompts=(309, 55936),
     )
     post_window = _multi_slot_payload(
-        id_tasks=(6, 5), n_prompts=(309, 55936),
+        id_tasks=(6, 5), n_prompts=(309, 56836),
     )
     moved = {"v": False}
 
@@ -1390,4 +1402,290 @@ async def test_bootstrap_no_memory_ledger_anchor_on_other_desk_skips_save(
         "the ledger anchor names a different desk than the one that "
         "changed - the save must be skipped, got "
         f"{saves}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Review round 8: replacement-child guard, prior-checkpoint anchor,
+# gate ownership on attribution skips, growth baseline vs the completed
+# prompt, and the main completion's slot at flush
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_child_replacement_drops_observations(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 8: the router REPLACES the child after the
+    bootstrap prefill. The post-probe reports the same numeric slot ids
+    under a NEW fingerprint: slot 1 is the sole replacement by size and
+    the stale ledger anchor names slot 1 - but the size change is the
+    replacement's own load, never the prefill's landing. The BASE save
+    must be SKIPPED (and the gate ownership still recorded, so the
+    turn-end flush can checkpoint)."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The stale #971 record names slot 1 (the conversation's last desk
+    # under the OLD child).
+    _seed_record(tmp_path, 84, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    # The replacement child reloaded: the same slot ids, new content.
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(800, 56836))
+    moved = {"v": False}
+    replaced_models = {
+        "data": [{
+            "id": PRESET,
+            "status": {"value": "loaded", "args": ["--port", "2"]},
+        }]
+    }
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        if "/v1/models" in path and moved["v"]:
+            # The child was replaced: a different spawn -> a different
+            # boot fingerprint.
+            return replaced_models
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=84,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the child was replaced during the bootstrap - the size change "
+        "is the replacement's load, not the prefill's landing; the save "
+        f"must be skipped, got {saves}"
+    )
+    # The gate ownership IS recorded: the turn-end flush can still
+    # checkpoint this conversation (round 8, gate-ownership fix).
+    assert sc._SLOT_STATE[key]["conversation_id"] == 84
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_prior_checkpoint_anchor_with_sibling_does_not_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 8: with empty in-process memory, a same-child
+    checkpoint from a PREVIOUS tool set still names slot 1. The
+    bootstrap replaces slot 0 at an equal size while a sibling changes
+    slot 1 - the prior checkpoint must NOT identify the current
+    bootstrap: the observations fit a sibling request (slot 1 changed,
+    slot 0's equal-size landing left no footprint), so the save must be
+    SKIPPED."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The prior checkpoint (previous tool set, same child) names slot 1:
+    # a STALE prompt_key - the record was banked under an older tool set,
+    # so it identifies where a PREVIOUS save targeted, never where THIS
+    # bootstrap landed.
+    _seed_record(tmp_path, 85, 1, prompt_key="sys-x.bin")
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    # Pre-call: slot 0 at 309, slot 1 at 55936, both id_task 5. The
+    # bootstrap replaces slot 0 AT AN EQUAL SIZE (309 -> 309, no size
+    # change) while the sibling grows slot 1 to 56836.
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
+    moved = {"v": False}
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=85,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "a prior checkpoint names where a PREVIOUS save targeted, not "
+        "where THIS bootstrap landed - with a sibling changing slot 1 "
+        f"the save must be skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 8: two turns from an EMPTY ledger with no
+    seeded record on a single-slot child. The first turn's bootstrap
+    attribution fails (no corroboration) and skips the BASE save - but
+    the gate ownership must still be recorded, so the turn-end flush
+    checkpoints the conversation. Without the ownership record the
+    conversation has NO checkpoint after the first turn, and the second
+    turn bootstraps the same prefix again (attribution failing
+    identically every turn)."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    chats: list = []
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        chats.append(messages)
+        # The prefill lands on the single desk at prefill size - a sole
+        # replacement, but with NO ledger record there is no
+        # corroboration, so the bootstrap attribution skips the save.
+        router.slot = [{"id": 0, "is_processing": False,
+                        "id_task": (router.slot[0].get("id_task") or 0) + 1,
+                        "n_prompt_tokens": 300}]
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+
+    # Turn 1: bootstrap attribution fails, the BASE save is skipped,
+    # but the gate ownership is recorded.
+    await sc.gate(
+        model="", effort="", conversation_id=90,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+    )
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert sc._SLOT_STATE[key]["conversation_id"] == 90, (
+        "the attribution skip must still record the gate ownership so "
+        "the turn-end flush can checkpoint"
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=90, system_prompt=SP,
+        usage={"prompt_tokens": 300}, tools=TOOLS,
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["file"] == "conv-90.bin" for b in ledger["bins"]), (
+        "a conversation bin must be saved after the first turn even "
+        "when the bootstrap's BASE attribution skipped, got "
+        f"{ledger['bins']}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_growth_baseline_agrees_with_completed_prompt(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 8: on a llama.cpp build whose idle /slots
+    entry reports the last request's prompt size, the slot's observation
+    right after the turn IS the completed prompt's size. Comparing it
+    with the saved bin's recorded size made every growing turn
+    "unreliable" and rewrote the full bin inline forever. When the
+    observation matches the measured prompt, the ledger's recorded size
+    is a valid baseline and the growth gate still skips a sub-threshold
+    growth."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    _seed_record(tmp_path, 91, 0)
+    sc._write_ledger(
+        API.rstrip("/"), PRESET,
+        {"bins": [
+            dict(BASE, file=base_name, prompt_key=base_name),
+            dict(BASE, file="conv-91.bin", kind="turn", prompt_key=base_name,
+                 n_tokens=5000, conversation_id=91),
+        ]},
+    )
+    # The gate establishes the record for this conversation.
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=91,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    router.posts.clear()
+    # The turn grew the prompt: measured 5100, and the slot's idle
+    # observation ADVANCED with the completed prompt (5100) - the
+    # llama.cpp shape the review flagged. The baseline (5000) is valid:
+    # the growth is 100 (< 512), so the rewrite must be SKIPPED.
+    router.slot = _slot_payload(
+        (router.slot[0].get("id_task") or 0) + 1, 5100,
+    )
+    await sc.flush(
+        model="", effort="", conversation_id=91, system_prompt=SP,
+        usage={"prompt_tokens": 5100}, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the slot's observation matches the completed prompt - the "
+        "baseline is valid and the sub-threshold growth must still skip "
+        f"the rewrite, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_saves_the_main_completion_slot_not_the_probe_pick(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 8: the gate restored BASE into slot 1 (the
+    record's target) while the flush's own probe selects idle slot 0
+    (biggest-desk fallback with dead memory). The main completion ran
+    on slot 1; saving the probe's pick overwrites conv-<id>.bin with a
+    stranger's state. The save must target the record's desk."""
+    router = _Router()
+    # Slot 0 is the biggest (9000) - the probe's biggest-desk fallback
+    # picks slot 0; the conversation's desk is slot 1.
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(9000, 5000))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    # The #971 record pins the conversation on slot 1 - the desk the
+    # gate's restore targeted and the main completion ran on. The
+    # in-process memory is DEAD (fresh worker): the flush's probe falls
+    # back to biggest-desk and picks slot 0.
+    _seed_record(tmp_path, 92, 1)
+    sc._write_ledger(
+        API.rstrip("/"), PRESET,
+        {"bins": [dict(BASE, file=base_name, prompt_key=base_name)]},
+    )
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=92,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    # The gate may have written its own record; re-seed so the ledger's
+    # #971 record for the conversation names slot 1 (the desk the main
+    # completion ran on) and the flush must follow it.
+    _seed_record(tmp_path, 92, 1)
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=92, system_prompt=SP,
+        usage={"prompt_tokens": 5000}, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves, "the flush must save the conversation's bin"
+    assert saves[0][0].startswith("http://h:8080/slots/1?"), (
+        "the save must target the record's desk (the main completion's "
+        f"slot), not the probe's biggest-desk pick, got {saves}"
     )
