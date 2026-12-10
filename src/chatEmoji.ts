@@ -39,7 +39,22 @@ const EMOJI_BASE =
 /** One emoji sequence: a base with any joiner run glued to it, or a bare
  *  joiner run (a stray FE0F after a plain character must not survive as
  *  invisible noise). */
-const EMOJI_SEQ = new RegExp(EMOJI_BASE + JOINERS + '*|' + JOINERS + '+', 'gu')
+/** #1161: monochrome text symbols the sweep must NOT touch. The 2600-27BF
+ *  and 2B00-2BFF blocks are mostly color-emoji, but they also hold a large
+ *  family of ordinary monochrome symbols - check marks, stars, hearts,
+ *  ballot boxes, dice - that the UI font renders fine and that carry no
+ *  emoji-presentation default; sweeping them deleted real prose silently.
+ *  The class is generated from unicode.org emoji-data.txt (Unicode 15.1):
+ *  every code point in the two blocks whose Emoji_Presentation is NOT Yes,
+ *  minus the twin-map bases 27A1/2B06/2B07/2714 that keep translating.
+ *  EMOJI_SEQ opens with a negative lookahead over it, so a mono base is
+ *  declined at the match start and survives in prose; a mono base with
+ *  FE0F (forced emoji presentation) is declined too - the lookahead sees
+ *  the base before the joiner run - and is stripped when it has no twin. */
+const EMOJI_SEQ = new RegExp(
+  '(?!' + '[\\u{2600}-\\u{2613}\\u{2616}-\\u{2647}\\u{2654}-\\u{267E}\\u{2680}-\\u{2692}\\u{2694}-\\u{26A0}\\u{26A2}-\\u{26A9}\\u{26AC}-\\u{26BC}\\u{26BF}-\\u{26C3}\\u{26C6}-\\u{26CD}\\u{26CF}-\\u{26D3}\\u{26D5}-\\u{26E9}\\u{26EB}-\\u{26F1}\\u{26F4}\\u{26F6}-\\u{26F9}\\u{26FB}-\\u{26FC}\\u{26FE}-\\u{2704}\\u{2706}-\\u{2709}\\u{270C}-\\u{2713}\\u{2715}-\\u{2727}\\u{2729}-\\u{274B}\\u{274D}\\u{274F}-\\u{2752}\\u{2756}\\u{2758}-\\u{2794}\\u{2798}-\\u{27A0}\\u{27A2}-\\u{27AF}\\u{27B1}-\\u{27BE}\\u{2B00}-\\u{2B05}\\u{2B08}-\\u{2B1A}\\u{2B1D}-\\u{2B4F}\\u{2B51}-\\u{2B54}\\u{2B56}-\\u{2BFF}]' + ')' + EMOJI_BASE + JOINERS + '*|' + JOINERS + '+',
+  'gu',
+)
 
 /** Fast-path gate: does this string carry ANY character the swap could
  *  touch? The overwhelming majority of messages fail this one test and

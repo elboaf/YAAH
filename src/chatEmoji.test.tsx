@@ -69,6 +69,41 @@ describe('swapChatEmoji', () => {
     expect(out).toContain('---')
   })
 
+  // --- #1161: monochrome symbols must survive in prose ------------------
+
+  it('keeps monochrome text symbols (check, star, heart, ballot box)', () => {
+    // The #1146 sweep deleted every U+2600-27BF / U+2B00-2BFF member
+    // without a twin - including ordinary monochrome symbols the UI font
+    // renders fine. They must pass through untouched now.
+    expect(swapChatEmoji('all tests pass \u{2713}')).toBe('all tests pass \u{2713}')
+    expect(swapChatEmoji('see \u{2605} for details')).toBe('see \u{2605} for details')
+    expect(swapChatEmoji('built with \u{2665}')).toBe('built with \u{2665}')
+    expect(swapChatEmoji('option \u{2610} one')).toBe('option \u{2610} one')
+    expect(swapChatEmoji('\u{2611} done')).toBe('\u{2611} done')
+    expect(swapChatEmoji('a \u{2600} b')).toBe('a \u{2600} b')
+  })
+
+  it('still translates the twin-mapped bases inside the mono blocks', () => {
+    // 27A1/2B06/2B07/2714 are NOT emoji-presentation-default but carry
+    // twins: the carve-out keeps them translating, not surviving raw.
+    expect(swapChatEmoji('go \u{27A1} now')).toBe('go -> now')
+    expect(swapChatEmoji('\u{2B06} up \u{2B07} down')).toBe('^ up v down')
+    expect(swapChatEmoji('\u{2714} done')).toBe('ok done')
+  })
+
+  it('strips the FE0F joiner but keeps a mono base as text', () => {
+    // A monochrome base with VS16: the joiner rule strips the FE0F, the
+    // mono base itself survives as text (the #1161 fix).
+    expect(swapChatEmoji('a \u{2600}\u{FE0F} b')).toBe('a \u{2600} b')
+    expect(swapChatEmoji('a \u{2614} b')).toBe('a b')
+  })
+
+  it('keeps color emoji stripping and twins unchanged', () => {
+    expect(swapChatEmoji('ship it\u{2728}')).toBe('ship it')
+    expect(swapChatEmoji('status \u{2705} green')).toBe('status ok green')
+    expect(swapChatEmoji('watch out \u{203C} now')).toBe('watch out !! now')
+  })
+
   // --- CodeRabbit round-1 regressions (PR #1147) -------------------------
 
   it('matches the punctuation twins outside the emoji blocks', () => {
