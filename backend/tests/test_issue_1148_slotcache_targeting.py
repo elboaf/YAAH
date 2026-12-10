@@ -1689,3 +1689,175 @@ async def test_flush_saves_the_main_completion_slot_not_the_probe_pick(
         "the save must target the record's desk (the main completion's "
         f"slot), not the probe's biggest-desk pick, got {saves}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Review round 9: identity-check failure on the post-probe, an anchor with
+# the CURRENT prompt key under sibling activity, and the flush's
+# unidentifiable-completion fallback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_post_probe_identity_failure_skips_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 9: the router REPLACES the child after the
+    bootstrap prefill, and the separate /v1/models re-read FAILS - the
+    old code degraded to the OLD fingerprint, attributed the
+    replacement child's observations to the old child, and saved the
+    replacement's context as BASE. The re-read's failure must skip the
+    save (the gate ownership is still recorded, so the turn-end flush
+    can checkpoint). The post-probe's OWN models entry still carries
+    the NEW fingerprint, so the replacement is detected either way -
+    the test pins that a FAILED identity read never falls back to the
+    old fingerprint and saves."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_record(tmp_path, 93, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    # The replacement child reloaded: the same slot ids, new content.
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(800, 56836))
+    moved = {"v": False}
+    replaced_models = {
+        "data": [{
+            "id": PRESET,
+            "status": {"value": "loaded", "args": ["--port", "2"]},
+        }]
+    }
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        if "/v1/models" in path and moved["v"]:
+            # The probe's OWN models read (first post-bootstrap call):
+            # the replacement's NEW fingerprint.
+            if not readd_failed["v"]:
+                readd_failed["v"] = True
+                return replaced_models
+            # The separate identity re-read FAILS: the old code fell
+            # back to the OLD fingerprint here.
+            raise sc._Degraded("models re-read failed")
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    readd_failed = {"v": False}
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=93,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the identity re-read failed during a child replacement - the "
+        "save must be skipped, never fall back to the old "
+        f"fingerprint, got {saves}"
+    )
+    assert sc._SLOT_STATE[key]["conversation_id"] == 93, (
+        "the identity-skip must still record the gate ownership"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_retains_checkpoint_when_completion_slot_unidentifiable(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 9: the turn's measurement does not match any
+    desk (the slot moved on after the turn), and the record names slot
+    1 while the probe selects slot 0. Neither is evidence of where the
+    main completion ran - the flush must RETAIN the previous checkpoint
+    instead of overwriting the record's desk."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(9000, 5000))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    _seed_record(tmp_path, 95, 1)
+    sc._write_ledger(
+        API.rstrip("/"), PRESET,
+        {"bins": [dict(BASE, file=base_name, prompt_key=base_name)]},
+    )
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=95,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    # Kill the in-process memory (a worker restart): the flush's probe
+    # then falls back to biggest-desk (slot 0) while the LEDGER record
+    # names slot 1. measured 7777 below matches NO desk: the
+    # completion's slot is unidentifiable and neither the probe's pick
+    # nor the record's desk is evidence of where it ran.
+    sc.reset_state()
+    router.posts.clear()
+    # measured 7777 matches NO desk (9000, 5000): unidentifiable.
+    await sc.flush(
+        model="", effort="", conversation_id=95, system_prompt=SP,
+        usage={"prompt_tokens": 7777}, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the completion's slot cannot be identified and no desk "
+        "matches the measurement - the previous checkpoint must be "
+        f"retained, not overwritten, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_measurement_outranks_disagreeing_record(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 9: the unique measurement match is slot 0
+    while the record names slot 1 - the record only names where an
+    EARLIER action targeted, so it cannot override the measurement.
+    The save must target the measured desk."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(9000, 5000))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    # The gate restores the BASE and its own post-restore record pins
+    # the conversation on slot 1 (the restore target). Kill the
+    # in-process memory so the flush reads the LEDGER record: it names
+    # slot 1 while the measurement matches slot 0 - the record
+    # disagrees with the measurement.
+    sc._write_ledger(
+        API.rstrip("/"), PRESET,
+        {"bins": [dict(BASE, file=base_name, prompt_key=base_name)]},
+    )
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=96,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    # NOTE: no reset_state() here - flush() requires the gate's
+    # ownership record; the disagreement comes from the LEDGER record
+    # (slot 1) vs the probe's selection. measured 9000 matches EXACTLY
+    # slot 0; the record names slot 1 - the measurement's unique match
+    # outranks the record.
+    await sc.flush(
+        model="", effort="", conversation_id=96, system_prompt=SP,
+        usage={"prompt_tokens": 9000}, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves, "the flush must save the conversation's bin"
+    assert saves[0][0].startswith("http://h:8080/slots/0?"), (
+        "the measurement's unique match outranks the record's desk - "
+        f"the save must target slot 0, got {saves}"
+    )
