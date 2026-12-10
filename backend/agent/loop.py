@@ -888,6 +888,11 @@ Guidelines:
 - Shell calls start in the selected workspace; no setup `cd` is needed.
 - Each shell call is a fresh process. `cd` does not persist; use workspace-relative
   paths unless the task specifically requires the main checkout.
+- To draw a diagram or flow chart for the user, write a ```mermaid fence in
+  your message: the chat UI renders it as a themed diagram (Pele) instead of
+  a code block. Do not hand-build SVG/PNG files or reach for image
+  generation for chat diagrams. Raw HTML is NOT rendered in chat - it shows
+  as literal text.
 
 Interview the user (ask_user tool):
 - Ask before consequential choices the user has not authorized and that

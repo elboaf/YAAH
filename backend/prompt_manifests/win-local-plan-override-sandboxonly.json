@@ -45,8 +45,8 @@
   "tool_schemas": [
     {
       "name": "bash",
-      "bytes": 1116,
-      "sha256": "d02de860012604f1114bf93f1b94214ae7f21ae610645af2279b0eb6a5e001e8"
+      "bytes": 1232,
+      "sha256": "e35d1b4c407ef43edb6f88c8b2c5d71dc1c46274714efe03bd20afe755d31531"
     },
     {
       "name": "get_help",
@@ -185,13 +185,13 @@
     },
     {
       "name": "powershell",
-      "bytes": 1064,
-      "sha256": "eeb2c8a2416034c8a8b62040ea5217259ab31184d0d394758a8e1ac48da42b91"
+      "bytes": 1180,
+      "sha256": "582c3082e8c90eb806b5c1bd902a2a99d6e3397b76b5c906db6ba37e90099691"
     },
     {
       "name": "spawn_detached",
-      "bytes": 1373,
-      "sha256": "34cbde6d6445d95768a302873f8782ee551795d63677bfe6e0f4d63ccf762f9c"
+      "bytes": 1614,
+      "sha256": "e7ab68018d99f1438f2aa6f64528f440f43a430d81f07db56609079855ced833"
     },
     {
       "name": "stop_process",
