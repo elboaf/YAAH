@@ -7,6 +7,10 @@ Resolution order (first hit wins):
 4. A built-in table of well-known model families (prefix match)
 5. None — the UI shows tokens without the % / bar
 
+For a llama.cpp router the reported value is the PER-SLOT window: the router
+splits `--ctx-size` across `--parallel` slots, so a single request runs
+`ctx-size / parallel` (#1156).
+
 Everything is best-effort by design: a wrong or missing number only costs
 the percentage display, never the exact token count (which comes from the
 API's usage.prompt_tokens).
@@ -170,13 +174,29 @@ async def _from_llamacpp_router(api_base: str, api_key: str, model: str) -> int 
                     result = _ctx_size_from_argv(status.get("args"))
                     if result is None:
                         result = _ctx_size_from_ini(status.get("preset"))
+                    if result is not None:
+                        # #1156: --ctx-size is the TOTAL pool; --parallel N
+                        # splits it across N slots, so a single request runs
+                        # n_ctx = ctx-size / N. Slot count: argv first, the
+                        # preset body only when argv supplies NO applicable
+                        # value (an explicit --parallel 1 must win over a
+                        # preset), and 1 when neither has one - a server
+                        # without the flag runs a single slot.
+                        parallel = _parallel_from_argv(status.get("args"))
+                        if parallel is None:
+                            parallel = _parallel_from_ini(status.get("preset"))
+                        result = _per_slot_ctx(result, parallel or 1)
                     break
     except (httpx.HTTPError, ValueError, TypeError):
         result = None
     _router_cache[key] = result
     _router_cached_at[key] = now
     if result:
-        log.info("context window for %s from router /v1/models args: %d", model, result)
+        log.info(
+            "context window for %s from router /v1/models args: %d (per-slot, #1156)",
+            model,
+            result,
+        )
     return result
 
 
@@ -209,6 +229,71 @@ def _ctx_size_from_ini(preset) -> int | None:
         if n > 0:
             return n
     return None
+
+
+def _parallel_from_argv(lines) -> int | None:
+    """--parallel out of an argv list, or None when argv supplies no
+    applicable value (flag absent, dangling, or invalid). None is distinct
+    from an explicit --parallel 1: the preset body is consulted only on
+    None, so a valid argv value always wins (#1157 review). Never zero or
+    negative (a division by zero would crash the probe)."""
+    if not lines:
+        return None
+    it = iter(lines)
+    for a in it:
+        s = str(a).strip()
+        val = None
+        if s == "--parallel":
+            val = next(it, None)
+        elif s.startswith("--parallel="):
+            val = s.split("=", 1)[1]
+        elif s.startswith("--parallel") and len(s) > len("--parallel"):
+            val = s[len("--parallel"):]
+        if val is None:
+            continue
+        try:
+            n = int(str(val).strip().strip('"').strip("'"))
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n
+    return None
+
+
+def _parallel_from_ini(preset) -> int | None:
+    """parallel out of a llama.cpp router preset body (ini-style lines,
+    `parallel = 2`), or None when absent — same 'no applicable value'
+    contract as the argv parser."""
+    if not isinstance(preset, str):
+        return None
+    for line in preset.splitlines():
+        s = line.strip()
+        if "=" not in s:
+            continue
+        k, _, v = s.partition("=")
+        k = k.strip().strip('"').strip("'").lower().lstrip("-")
+        if k != "parallel":
+            continue
+        try:
+            n = int(v.strip().strip('"').strip("'"))
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n
+    return None
+
+
+def _per_slot_ctx(ctx_size: int, parallel: int) -> int:
+    """The window a single request actually gets: llama.cpp splits --ctx-size
+    across --parallel slots, so each slot runs n_ctx = ctx_size / parallel
+    (#1156). The compaction gate and the UI bar must use this, not the
+    total pool: a 512k pool over 2 slots is a 256k request, and a trigger
+    computed from the pool fires after the session is already dead.
+    Floor-division, minimum 1 — a tiny pool over many slots still yields a
+    positive (if useless) window, never zero or negative."""
+    if ctx_size <= 0:
+        return 0
+    return max(1, ctx_size // max(1, parallel))
 
 
 def _ctx_size_from_argv(lines) -> int | None:
