@@ -759,9 +759,11 @@ async def test_bootstrap_prefix_match_saves_tracked_slot(
 ):
     """#1148 review round 3: the router's prefix-match shortcut - the
     bootstrap prefill matched the content the tracked desk already
-    holds, so NO desk's size changed across the call. The memory is
-    still attributable evidence that the conversation owns its desk,
-    so the save targets the tracked slot."""
+    holds, so NO desk's size changed across the call. Round 4 tightened
+    the attribution: the memory alone is not enough, the #971 post-task
+    record must corroborate it (the conversation's id_task pinned on
+    that desk, unmoved across the call) - with the anchor in place the
+    save targets the tracked slot."""
     router = _Router()
     router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
     router.n_saved = 900
@@ -933,4 +935,90 @@ async def test_bootstrap_skips_save_when_tracked_slot_not_observable(
     assert saves == [], (
         f"the tracked slot is not observable - the save must be "
         f"skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_equal_size_on_untracked_slot_skips_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 4: the bootstrap prefill lands on an UNTRACKED
+    desk at an EQUAL size - no desk's count changes across the call. An
+    unchanged size does not prove the remembered slot received the
+    prefill (the equal-size landing is indistinguishable from a prefix
+    match), so the save must be SKIPPED, not aimed at the remembered
+    slot."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    models = router.models["data"][0]
+    # Trusted memory: the conversation owns slot 1 under THIS child.
+    sc._SLOT_STATE[key] = {"boot": sc.boot_fingerprint(models),
+                           "conversation_id": 76, "id_task": 5,
+                           "prompt_key": None, "slot": 1}
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        # Slot 0's context is REPLACED at the SAME 309-token size; the
+        # remembered slot (1) is untouched. No count changed.
+        router.slot = _multi_slot_payload(id_task=6, n_prompts=(309, 55936))
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=76,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "an equal-size bootstrap on an untracked slot is not "
+        "attributable to the remembered slot - the save must be "
+        f"skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_equal_size_prefix_match_with_ledger_anchor_saves(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 4: the complementary case - no desk's size
+    changed AND the #971 post-task record pins the conversation on the
+    remembered desk with an id_task that did not move across the call.
+    That unchanged anchor is attributable evidence the conversation
+    owns its desk (the router's prefix-match shortcut), so the save
+    targets the remembered slot."""
+    router = _Router()
+    # Pre-call: no BASE bin in the ledger (a fresh worker) - the gate
+    # bootstraps; the conversation's desk is remembered (slot 1) with
+    # its id_task pinned by the post-task record.
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    models = router.models["data"][0]
+    # Trusted memory + anchor: the post-task record pins conversation
+    # 77 on slot 1 at id_task 5 - and slot 1 still sits at id_task 5.
+    sc._SLOT_STATE[key] = {"boot": sc.boot_fingerprint(models),
+                           "conversation_id": 77, "id_task": 5,
+                           "prompt_key": "pk", "slot": 1}
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        # The prefill matched the tracked desk's existing content:
+        # NO desk changes size across the call.
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=77,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves and saves[0][0].startswith("http://h:8080/slots/1?"), (
+        "the unchanged post-task anchor attributes the desk - the save "
+        f"must target the remembered slot, got {saves}"
     )

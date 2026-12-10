@@ -1137,17 +1137,22 @@ async def _gate_inner(
             # small prefill's landing: biggest-desk names the untouched
             # big desk, not the desk a small prefill landed on (round
             # 3). Two observations carry evidence:
-            # - the in-process memory (the tracked slot): while the
-            #   boot fingerprint is unchanged it says which desk the
-            #   conversation owns - the save targets it, whatever the
-            #   sizes did across the call (the prefill is a
-            #   full-context replacement; the router's prefix-match
-            #   can even leave the desk's size unchanged).
             # - with no memory, the single desk whose size CHANGED to a
             #   size no other desk holds: one prefill cannot have
             #   touched two desks, and a desk that changed into another
             #   desk's size swapped content with it (sibling activity),
             #   never the bootstrap's landing.
+            # - the in-process memory alone is NEVER sufficient (round
+            #   4): it anchors which desk the conversation owns, not
+            #   where THIS prefill landed. With a tracked slot and no
+            #   observable change, the only attribution left is the
+            #   in-process record the post-task refresh keeps (issue
+            #   #971): it pins the conversation's desk AND its id_task
+            #   from the LAST observation after aux traffic. The save
+            #   may follow it ONLY while that id_task did not move
+            #   across the call - a moved id_task is router/sibling
+            #   activity on the desk, and then the observations cannot
+            #   say where the prefill landed.
             # When attribution is uncertain or ambiguous, do not guess -
             # skip the BASE save (the next gate bootstraps again; a
             # wrong BASE is worse than a missing one).
@@ -1169,6 +1174,10 @@ async def _gate_inner(
             )
             pre_sizes = {s.get("id"): _n_obs(s) for s in _slots_snapshot}
             post_sizes = {s.get("id"): _n_obs(s) for s in (post_slots or [])}
+            pre_tasks = {s.get("id"): s.get("id_task") for s in _slots_snapshot}
+            post_tasks = {
+                s.get("id"): s.get("id_task") for s in (post_slots or [])
+            }
             changed = [
                 s
                 for s in (post_slots or [])
@@ -1217,13 +1226,45 @@ async def _gate_inner(
                     )
                     boot_slot = desk.get("id")
                 else:
-                    # No desk's size changed: the router's prefix-match
-                    # shortcut - the prefill matched the content the
-                    # desks already hold. The memory is still
-                    # attributable evidence that the conversation owns
-                    # its desk, so the save targets it.
-                    boot_observed = desk
-                    boot_slot = desk.get("id")
+                    # No desk's size changed: either the router's
+                    # prefix-match shortcut (the prefill matched the
+                    # content the desks already hold) or sibling
+                    # activity that left sizes alone. The memory says
+                    # which desk the conversation owns, but an
+                    # unchanged size proves nothing about where THIS
+                    # prefill landed (round 4): an equal-size bootstrap
+                    # on an UNTRACKED desk looks identical to a
+                    # prefix match. The only attribution left is the
+                    # #971 post-task record: the conversation's last
+                    # observation pinned its desk's id_task after the
+                    # aux traffic. The save may follow the memory ONLY
+                    # while that id_task did not move across the call -
+                    # a moved id_task is router/sibling activity on the
+                    # desk, and then the observations cannot say where
+                    # the prefill landed.
+                    anchor_task = (
+                        state.get("id_task")
+                        if state.get("conversation_id") == conversation_id
+                        and state.get("id_task") is not None
+                        else None
+                    )
+                    if (
+                        anchor_task is not None
+                        and pre_tasks.get(remembered) == anchor_task
+                        and post_tasks.get(remembered) == anchor_task
+                    ):
+                        boot_observed = desk
+                        boot_slot = desk.get("id")
+                    else:
+                        log.info(
+                            "slotcache: no desk's context changed across "
+                            "the bootstrap prefill and the tracked slot "
+                            "%s carries no unchanged ledger anchor - "
+                            "attribution uncertain - skipping the BASE "
+                            "save (#1148)",
+                            remembered,
+                        )
+                        return
             else:
                 replaced = [
                     s
