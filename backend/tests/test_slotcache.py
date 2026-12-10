@@ -633,8 +633,20 @@ def _models_payload(preset="x2.m", args=None):
     }
 
 
-def _slot_payload(id_task=5):
-    return [{"id": 0, "is_processing": False, "id_task": id_task}]
+def _slot_payload(id_task=5, n_prompt=1000):
+    return [{"id": 0, "is_processing": False, "id_task": id_task,
+             "n_prompt_tokens": n_prompt}]
+
+
+def _multi_slot_payload(id_task=5, n_prompts=(309, 55936)):
+    """#1148 live shape: a --parallel 2 child whose slot 0 holds the aux
+    leftovers (small n_prompt_tokens) and slot 1 holds the conversation
+    (big n_prompt_tokens)."""
+    return [
+        {"id": i, "is_processing": False, "id_task": id_task,
+         "n_prompt_tokens": n}
+        for i, n in enumerate(n_prompts)
+    ]
 
 
 class _Router:
@@ -653,6 +665,9 @@ class _Router:
         # #965 review: names in this set make action=save return 500
         # (the save POST fails; nothing is written, id_task unchanged).
         self.fail_saves: set[str] = set()
+        # #1148: n_saved reported by action=save (tests that need a
+        # size-distinct BASE vs conv save override it).
+        self.n_saved = 120
 
     async def get(self, url, **kw):
         self.gets.append(url)
@@ -670,8 +685,28 @@ class _Router:
         if "action=save" in url and fname in self.fail_saves:
             return _FakeResp(500, {"error": "Unable to save slot"})
         if self.task_bump:
-            self.slot = _slot_payload((self.slot[0].get("id_task") or 0) + 1)
-        return _FakeResp(200, {"id_slot": 0, "n_saved": 120, "n_written": 4096})
+            # Bump the id_task of every slot in the snapshot (the fake
+            # child's tasks all advance together).
+            bumped = [
+                dict(s, id_task=(s.get("id_task") or 0) + 1)
+                for s in self.slot
+            ]
+            self.slot = bumped
+        n_saved = self.n_saved
+        if "action=save" in url and fname == "conv-46.bin":
+            # The stale-conv tests seed a 100-token conv entry; a save
+            # reporting the same size would trip #1148's junk guard.
+            n_saved = 999
+        if "action=save" in url:
+            # #1148: the fake child's observed prompt size follows the
+            # save it just performed (the saved state IS the slot's
+            # content), so the growth-gate's slot-observed baseline
+            # agrees with the ledger record in single-slot tests.
+            self.slot = [
+                dict(s, n_prompt_tokens=n_saved) for s in self.slot
+            ]
+        return _FakeResp(200, {"id_slot": 0, "n_saved": n_saved,
+                               "n_written": 4096})
 
     def install(self, monkeypatch):
         # _get_json's contract: status-check + unwrap to the payload.
@@ -954,7 +989,10 @@ async def test_flush_skips_save_under_growth_threshold(
     saves_before = sum(
         1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
     )
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 3)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 3,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
@@ -976,7 +1014,10 @@ async def test_flush_skips_save_under_growth_threshold(
 
     # Turn 3: growth of 600 tokens past the recorded count (>= 512)
     # saves again and refreshes the recorded entry.
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
@@ -1017,7 +1058,10 @@ async def test_flush_saves_when_no_usage_measurement(
     assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
 
     # Second flush, still no usage: saves again (conservative).
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000, usage={"completion_tokens": 10},
@@ -1070,7 +1114,10 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
         )
 
     before = saves()
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
 
     # (b) Negative growth (compaction): measured below the recorded
     # count. Must SAVE, not skip.
@@ -1086,7 +1133,10 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
     # base_name. Even with small positive growth, the skip must not
     # apply and the fresh save refreshes the ledger's prompt_key.
     before = saves()
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     other_tools = [dict(t, function=dict(t["function"])) for t in TOOLS]
     other_tools[0]["function"]["name"] = other_tools[0]["function"]["name"] + "_x"
     await sc.flush(
@@ -1106,7 +1156,10 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
     # And with the SAME new identity + small growth, the skip applies
     # again (the guard is not simply disabled for new keys).
     before = saves()
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
@@ -1588,7 +1641,10 @@ async def test_stale_conv_bin_falls_back_to_live_base(
         "http://h:8080/v1", "x2.m",
         {"bins": [
             dict(BASE, file=base, prompt_key=base),
-            dict(CONV, file="conv-46.bin", prompt_key=base),
+            # #1148: a size distinct from the BASE's (n_tokens 90) - a
+            # conv entry AT the base's size is the junk signature and
+            # decide() would never offer it for restore.
+            dict(CONV, file="conv-46.bin", prompt_key=base, n_tokens=5000),
         ]},
     )
     chats: list = []

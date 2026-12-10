@@ -494,7 +494,12 @@ async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
     the turn as `stopped` right away. The checkpoint save POST runs with a
     30 s timeout and probes add more delay - an UNRACED inline await holds
     the run hostage past Stop. Successful checkpoints must stay awaited,
-    and the cancelled save attempt must be torn down, not orphaned."""
+    and the cancelled save attempt must be torn down, not orphaned.
+
+    #1148 reordered the turn tail: the checkpoint now runs AFTER the
+    verifier (and title), so by the Stop the verifier has already run -
+    the test's invariant is that the CANCELLED checkpoint settles the
+    turn, not that the verifier never ran."""
     import backend.agent.slotcache as slotcache
     from backend.db.database import create_conversation, update_conversation
 
@@ -516,8 +521,13 @@ async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
     # The loop calls through its own module global (backend.agent.slotcache).
     monkeypatch.setattr(loop.slotcache, "flush", fake_flush)
 
+    verifier_calls = {"n": 0}
+
     async def fake_verifier(*a, **k):
-        raise AssertionError("verifier must not run past a cancelled checkpoint")
+        # #1148: the verifier runs BEFORE the checkpoint now, so it has
+        # already completed when the Stop lands inside the flush.
+        verifier_calls["n"] += 1
+        return {"passed": True, "error": None, "usage": None}
 
     monkeypatch.setattr(loop.verify, "run_completion_verifier", fake_verifier)
 
@@ -539,11 +549,13 @@ async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
     events = await asyncio.wait_for(drained, 5)
 
     types = [e["type"] for e in events]
-    # The turn settles as a user stop - no done, no verifier, no hang.
+    # The turn settles as a user stop - no done, no hang. The verifier
+    # already ran (it precedes the checkpoint under #1148's ordering).
     assert types.count("stopped") == 1
     assert "done" not in types
     assert calls["flush"] == 1, "checkpoint must have been reached"
     assert calls["flush_done"] == 0, "the save attempt must be torn down"
+    assert verifier_calls["n"] == 1, "the verifier runs before the checkpoint"
 
 @pytest.mark.asyncio
 async def test_stop_during_post_task_refresh_settles_turn_as_stopped(

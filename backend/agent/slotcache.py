@@ -60,6 +60,42 @@ One cache point per (router, model, system prompt) "persona":
 The gate runs BEFORE the turn's first model call - never mid-run - and
 the flush only after the turn's model activity is done. Both are
 best-effort by contract: any doubt degrades to "no cache", never raises.
+
+ISSUE #1148 - ROUTER SLOT SEMANTICS (why every action targets a slot
+instead of hardcoding slot 0):
+
+On a child spawned with ``--parallel 2`` the router's ``/slots`` returns
+ALL slots of the loaded child and the ``?model=`` filter does not narrow
+them (ggml-org/llama.cpp#22373 and #18703 - both closed, not planned;
+the OpenAI-style API has no "use slot N" parameter). Slot placement is
+therefore NOT controllable: the router parks requests wherever it likes.
+The turn's small auxiliary completions (title, completion verifier)
+routinely land on slot 0 while the conversation itself runs on slot 1 -
+a slot-0-hardcoded module then saves the auxiliary leftovers as the
+conversation bin (a 309-token "conv" bin for a 55k-token conversation,
+live-diagnosed on herp 2026-12-10), the hot-check compares against a
+slot the conversation never touches, and the restore puts the bin where
+the conversation never looks (full re-prefill every run).
+
+YAAH can only OBSERVE where things landed, so the conversation's slot
+is tracked, never commanded:
+
+- After every save/restore the observed slot is remembered in-process
+  (the volatile per-process state), trusted while the worker lives (the
+  boot fingerprint is unchanged - a child swap invalidates it).
+- When the memory is dead (worker restart, YAAH restart) the fallback is
+  biggest-desk detection: the idle slot with the largest
+  ``n_prompt_tokens`` (#1148 live shape: 309 vs 55936).
+- The growth-gate (#1123) measures against the slot's own observed
+  ``n_prompt_tokens`` when the ledger has no usable record, so the gate
+  follows the conversation across child restarts instead of trusting a
+  stale token count.
+
+The flush also moved AFTER the turn's side calls (title + verifier) in
+loop.py (#1148): the conv-bin save now photographs a slot the side
+completions never parked on, and the inline pre-side-call flush (#963's
+ordering, added while slot 0 was assumed) is gone - it saved whatever
+the side calls' leftovers happened to hold.
 """
 
 from __future__ import annotations
@@ -509,10 +545,104 @@ async def _probe(api_base: str, preset: str):
         raise _Degraded(f"slots probe failed: {e}") from e
     if not isinstance(snapshot, list) or not snapshot:
         return None
-    slot = snapshot[0]
-    if not isinstance(slot, dict) or slot.get("is_processing"):
+    slots = [s for s in snapshot if isinstance(s, dict)]
+    if not slots:
+        return None
+    # #1148: the conversation's slot, not snapshot[0]. On a --parallel 2
+    # child /slots returns every slot and the router parks requests
+    # wherever it likes (the small aux completions land on slot 0, the
+    # conversation elsewhere), so the action sites must target the slot
+    # the conversation owns - tracked in-process, biggest-desk when the
+    # memory is dead. The returned slot is also what the probe-based
+    # paths read (id_task for the hot-check, n_prompt_tokens for the
+    # growth-gate), so it must be the conversation's slot, not slot 0.
+    # The memory's trust boundary is the CURRENT child's boot
+    # fingerprint: a child swap invalidates it (biggest-desk instead).
+    slot = _select_slot(
+        slots,
+        _SLOT_STATE.get(_state_key(api_base, preset)),
+        boot_fingerprint(entry),
+    )
+    if slot is None:
+        # Every slot of the child is mid-task: probing now would read a
+        # moving target. Degrade exactly like the old is_processing bail.
         return None
     return entry, slot
+
+
+def _select_slot(
+    slots: list, state: dict | None, boot_now: str = "",
+) -> dict | None:
+    """Pick the slot the conversation owns (#1148).
+
+    1. The in-process memory (the slot the last save/restore observed)
+       while it is valid: the record's boot fingerprint must match the
+       CURRENT child (``boot_now`` - a child swap invalidates it) and
+       the remembered slot must exist in the snapshot and be idle.
+    2. Biggest-desk fallback: the idle slot with the largest
+       n_prompt_tokens. The #1148 live shape is the aux leftovers on
+       slot 0 (309 tokens) vs the conversation on slot 1 (55936); with
+       no other signal, the biggest desk holds the conversation.
+
+    Returns None when every slot is busy (the caller degrades)."""
+    idle = [s for s in slots if not s.get("is_processing")]
+    if not idle:
+        return None
+    if (
+        state
+        and boot_now
+        and state.get("boot") == boot_now
+        and state.get("slot") is not None
+    ):
+        for s in idle:
+            if s.get("id") == state.get("slot"):
+                return s
+    def _nprompt(s):
+        try:
+            return int(s.get("n_prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return max(idle, key=_nprompt)
+
+
+async def _slot_action(
+    api_base: str, preset: str, id_slot: int, action: str, filename: str = "",
+) -> dict:
+    """POST a slot action at the TARGETED slot (#1148) and remember the
+    conversation's slot on success: every save/restore observation
+    re-anchors the in-process memory (and the post-task id_task record
+    _record_post_task writes right after carries the same slot)."""
+    data = await _post_action(
+        _router_base(api_base), id_slot, action, preset, filename=filename
+    )
+    key = _state_key(api_base, preset)
+    prev = _SLOT_STATE.get(key) or {}
+    if prev.get("boot") is not None:
+        # Only while the same child is alive (the boot fingerprint is
+        # the trust boundary; a changed child invalidates the memory
+        # anyway). The boot rides along untouched.
+        _SLOT_STATE[key] = dict(prev, slot=id_slot)
+    else:
+        # No record yet (a fresh worker's first action): anchor the
+        # slot under the CURRENT child's fingerprint so the next probe
+        # trusts it. The next _record_post_task replaces this with the
+        # full record (boot + id_task + prompt_key + slot).
+        try:
+            models = await _get_json(_router_base(api_base), "/v1/models", 5.0)
+        except Exception:  # noqa: BLE001 - no anchor without a probe
+            return data
+        entry = next(
+            (
+                m
+                for m in (models.get("data") or [])
+                if isinstance(m, dict) and m.get("id") == preset
+            ),
+            None,
+        )
+        if entry is None:
+            return data
+        _SLOT_STATE[key] = {"boot": boot_fingerprint(entry), "slot": id_slot}
+    return data
 
 
 async def _preset_not_loaded(api_base: str, preset: str) -> bool:
@@ -599,11 +729,28 @@ def decide(
     # must never be restored under a rebuilt one.
     conv_entry = _bin_entry(ledger, conv_bin_name(conversation_id))
     if conv_entry and conv_entry.get("prompt_key") == base_name:
-        return {
-            "action": "restore",
-            "bin": conv_entry.get("file"),
-            "reason": "conv-bin",
-        }
+        # #1148 sanity check: a conv bin banked at the BASE's token size
+        # is the hardcoding bug's signature (the saved slot held the aux
+        # prefill's leftovers, not the conversation). It restores as
+        # junk, so it is never a restore candidate - fall through to the
+        # BASE. The soft half (far below the last-known size) needs the
+        # slot's observed size and lives at the restore site.
+        base_entry_tokens = int(base_entry.get("n_tokens") or 0) if base_entry else 0
+        if (
+            base_entry
+            and int(conv_entry.get("n_tokens") or 0) == base_entry_tokens
+        ):
+            log.info(
+                "slotcache: conv bin %s matches the BASE token size "
+                "(%d) - treating it as junk, not restoring it (#1148)",
+                conv_entry.get("file"), base_entry_tokens,
+            )
+        else:
+            return {
+                "action": "restore",
+                "bin": conv_entry.get("file"),
+                "reason": "conv-bin",
+            }
     if base_entry:
         return {"action": "restore", "bin": base_name, "reason": "base-fallback"}
     # No checkpoint of any kind: bootstrapping the persona BASE also warms
@@ -802,8 +949,14 @@ async def _gate_inner(
             # erase-then-restore -> 7580/7597 cached, 1 s; restore over
             # prior content -> 0/7591 cached, ~70 s). Erase first: the
             # bin we restore is the full content the slot needs.
+            # #1148: erase the TARGETED slot (the conversation's), not
+            # slot 0 - erasing an aux leftover's slot does nothing for
+            # the bin about to be restored.
+            target_slot = slot.get("id")
             try:
-                await _post_action(_router_base(api_base), 0, "erase", preset)
+                await _post_action(
+                    _router_base(api_base), target_slot, "erase", preset
+                )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: pre-restore erase failed: %s", e)
             # ROUND6C (2026-10-26): a failed restore is a STALE LEDGER
@@ -825,8 +978,9 @@ async def _gate_inner(
             restored = None
             for cand in candidates:
                 try:
-                    await _post_action(
-                        _router_base(api_base), 0, "restore", preset,
+                    # #1148: restore onto the conversation's slot.
+                    await _slot_action(
+                        api_base, preset, target_slot, "restore",
                         filename=cand,
                     )
                     restored = cand
@@ -851,7 +1005,8 @@ async def _gate_inner(
                 # id_task themselves, so the recorded value must be read
                 # back afterwards.
                 recorded = await _record_post_task(
-                    api_base, preset, conversation_id, base_name
+                    api_base, preset, conversation_id, base_name,
+                    slot_target=target_slot,
                 )
                 log.info(
                     "slotcache: conv %s restored %s (%s)%s",
@@ -872,6 +1027,8 @@ async def _gate_inner(
                     "conversation_id": conversation_id,
                     "id_task": slot.get("id_task"),
                     "prompt_key": None,
+                    # #1148: the probe selected this desk; keep it.
+                    "slot": slot.get("id"),
                 }
                 return
             try:
@@ -931,14 +1088,20 @@ async def _gate_inner(
                     "conversation_id": conversation_id,
                     "id_task": slot.get("id_task"),
                     "prompt_key": None,
+                    # #1148: the probe selected this desk; keep it.
+                    "slot": slot.get("id"),
                 }
                 log.warning(
                     "slotcache: base prefill %s failed: %s", base_name, e
                 )
                 return
             try:
-                save_resp = await _post_action(
-                    _router_base(api_base), 0, "save", preset, filename=base_name
+                # #1148: the aux prefill above ran under the router's
+                # placement; the BASE is saved from the slot the probe
+                # selected (tracked / biggest-desk), not hardcoded 0.
+                boot_slot = slot.get("id")
+                save_resp = await _slot_action(
+                    api_base, preset, boot_slot, "save", filename=base_name
                 )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: base save %s failed: %s", base_name, e)
@@ -963,7 +1126,8 @@ async def _gate_inner(
             )
             _write_ledger(api_base, preset, ledger)
             recorded = await _record_post_task(
-                api_base, preset, conversation_id, base_name
+                api_base, preset, conversation_id, base_name,
+                slot_target=boot_slot,
             )
             log.info(
                 "slotcache: base %s bootstrapped (%d tokens) for conv %s%s",
@@ -983,6 +1147,8 @@ async def _gate_inner(
             "conversation_id": conversation_id,
             "id_task": slot.get("id_task"),
             "prompt_key": base_name if decision["reason"] == "hot" else None,
+            # #1148: the probe selected this desk; keep it.
+            "slot": slot.get("id"),
         }
         log.info(
             "slotcache: conv %s gate=%s (%s)",
@@ -1192,9 +1358,33 @@ async def _flush_inner(
                 measured = int(usage.get("prompt_tokens"))
             except (TypeError, ValueError):
                 measured = None
+        # #1148: the growth baseline is the ledger's conv entry ONLY
+        # while it is honest (same prompt head AND a size that still
+        # matches what the targeted slot observes). After the hardcoding
+        # fix a bin can be restored from a cold child whose observed
+        # size disagrees with the record; a stale baseline would then
+        # skip a save the conversation still needs. The slot's own
+        # n_prompt_tokens (the conversation's real size, tracked per
+        # #1148) is the authoritative baseline when it disagrees.
+        baseline_tokens = int(prev_entry.get("n_tokens") or 0) if prev_entry else None
+        try:
+            observed_prompt = int(slot.get("n_prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            observed_prompt = 0
+        if (
+            baseline_tokens is not None
+            and observed_prompt > 0
+            and observed_prompt != baseline_tokens
+        ):
+            log.info(
+                "slotcache: conv %s ledger size %d vs slot-observed %d - "
+                "the slot wins as the growth baseline (#1148)",
+                conversation_id, baseline_tokens, observed_prompt,
+            )
+            baseline_tokens = observed_prompt
         growth = None
-        if prev_entry is not None and measured is not None:
-            growth = measured - int(prev_entry.get("n_tokens") or 0)
+        if prev_entry is not None and measured is not None and baseline_tokens is not None:
+            growth = measured - baseline_tokens
         if (
             prev_entry is not None
             and prev_entry.get("prompt_key") == base_name
@@ -1211,8 +1401,11 @@ async def _flush_inner(
             await _record_post_task(api_base, preset, conversation_id, base_name)
             return
         try:
-            save_resp = await _post_action(
-                router_base, 0, "save", preset, filename=bin_name
+            # #1148: save the TARGETED slot (the conversation's), not
+            # hardcoded slot 0 - the aux completions that ran before the
+            # flush park their leftovers elsewhere.
+            save_resp = await _slot_action(
+                api_base, preset, slot.get("id"), "save", filename=bin_name
             )
         except (_Degraded, httpx.HTTPError) as e:
             # #965 review: the SAVE is best-effort, the bookkeeping is
@@ -1262,7 +1455,8 @@ async def _flush_inner(
             ledger = pruned
         _write_ledger(api_base, preset, ledger)
         recorded = await _record_post_task(
-            api_base, preset, conversation_id, base_name
+            api_base, preset, conversation_id, base_name,
+            slot_target=slot.get("id"),
         )
         log.info(
             "slotcache: saved %s (%d tokens, %d bytes) for conv %s%s",
@@ -1275,13 +1469,19 @@ async def _flush_inner(
 
 
 async def _record_post_task(
-    api_base: str, preset: str, conversation_id: int, prompt_key: str | None
+    api_base: str, preset: str, conversation_id: int, prompt_key: str | None,
+    slot_target: int | None = None,
 ) -> dict | None:
     """Re-probe after a save/restore/prefill and store the volatile
     fingerprint for this conversation. Best-effort: a failed re-probe
     leaves no record, so the next gate treats the slot as cold
     (conservative). prompt_key pins the record to the prompt head it was
-    built from (issue #557 review)."""
+    built from (issue #557 review).
+
+    #1148: ``slot_target`` is the slot the just-finished action targeted
+    (the conversation's desk). The record carries it so the NEXT gate's
+    probe selects the same desk (in-process memory, boot-trusted)
+    instead of falling back to biggest-desk on every turn."""
     probed = await _probe(api_base, preset)
     if probed is None:
         # Keep any prior record: popping it discarded the hotness
@@ -1318,6 +1518,10 @@ async def _record_post_task(
         "conversation_id": conversation_id,
         "id_task": slot.get("id_task"),
         "prompt_key": prompt_key,
+        # #1148: the conversation's desk, for the next gate's probe.
+        # An explicit action target wins (the record follows the action
+        # that just ran); otherwise the re-probe's own selection.
+        "slot": slot_target if slot_target is not None else slot.get("id"),
     }
     _SLOT_STATE[key] = record
     return record
