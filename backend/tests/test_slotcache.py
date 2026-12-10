@@ -647,7 +647,7 @@ def _prefill_slot_payload(id_task=5):
 
 
 def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
-                      extra=None, prompt_key=None):
+                      extra=None, prompt_key=None, id_task_at_save=5):
     """#1148 round 7: seed a #971 post-task record for THIS
     conversation on ``slot_id`` under the fixture's child fingerprint -
     the corroboration the no-memory bootstrap attribution requires.
@@ -665,7 +665,8 @@ def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
     record = {
         "file": sc.conv_bin_name(conversation_id), "kind": "turn",
         "n_tokens": 900, "n_written": 900, "boot": boot,
-        "id_task_at_save": 5, "conversation_id": conversation_id,
+        "id_task_at_save": id_task_at_save,
+        "conversation_id": conversation_id,
         "prompt_key": prompt_key or "sys-x.bin", "slot_target": slot_id,
         "ts": ts,
     }
@@ -2072,7 +2073,11 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     # Round 7: the #971 record corroborating the bootstrap landing.
     # Round 8: the anchor must be tied to the CURRENT prompt head.
-    _seed_conv_record(tmp_path, 42, prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
+    # Round 13: the record's banked id_task must match the desk's
+    # pre-window observation - this test's fake shows the desk at
+    # id_task 1 after the warm load, so the record banks 1.
+    _seed_conv_record(tmp_path, 42, id_task_at_save=1,
+                      prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 
@@ -2233,7 +2238,9 @@ async def test_second_new_conversation_after_cold_bootstrap_restores(
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     # Round 7: the #971 record corroborating the first turn's landing.
     # Round 8: the anchor must be tied to the CURRENT prompt head.
-    _seed_conv_record(tmp_path, 42, prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
+    # Round 13: banked at the id the fake shows the desk at (1).
+    _seed_conv_record(tmp_path, 42, id_task_at_save=1,
+                      prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 

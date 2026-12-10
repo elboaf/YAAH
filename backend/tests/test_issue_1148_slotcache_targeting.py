@@ -1540,6 +1540,75 @@ async def test_bootstrap_prior_checkpoint_anchor_with_sibling_does_not_save(
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_current_key_anchor_with_sibling_does_not_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 13: the prior checkpoint banked under the
+    CURRENT prompt head still names slot 1. The bootstrap replaces slot
+    0 AT AN EQUAL SIZE (no footprint of its own) while a sibling grows
+    slot 1 and moves its task id - the current-key tie alone is not
+    landing evidence, so the save must be SKIPPED. What separates this
+    shape from the round-7 positive control is the record's banked
+    id_task: the sibling moved the anchored desk's task id across the
+    call, so the record no longer describes this window and the sole
+    footprint can BE the sibling's."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The prior checkpoint was banked under the CURRENT tool set (the
+    # round-8 prompt-key tie passes) and names slot 1 at id_task 5.
+    _seed_record(tmp_path, 86, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    # Pre-call: slot 0 at 309, slot 1 at 55936, both id_task 5. The
+    # bootstrap replaces slot 0 AT AN EQUAL SIZE (no size footprint)
+    # while the sibling grows slot 1 AND moves its task id (5 -> 6).
+    # The sibling's task-id move lands BEFORE the prefill (the sibling
+    # is mid-flight when the bootstrap runs): the record banked slot 1
+    # at id_task 5, and the pre-window already shows slot 1 at 6 - the
+    # record does not describe the desk entering this window.
+    pre_window = _multi_slot_payload(
+        n_prompts=(309, 55936), id_tasks=[5, 6]
+    )
+    post_window = _multi_slot_payload(
+        n_prompts=(309, 56836), id_tasks=[5, 6]
+    )
+    moved = {"v": False}
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=86,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "a current-key record is not landing evidence while a sibling "
+        "moved the anchored desk's task id before the prefill - the "
+        "record does not describe the desk entering the window, the "
+        "equal-size bootstrap left no footprint of its own, so the "
+        f"save must be skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):

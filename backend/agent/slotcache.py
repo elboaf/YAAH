@@ -736,7 +736,11 @@ def _record_slot(ledger: dict, conversation_id: int, boot: str):
     interval (the bootstrap's equal-size landing elsewhere leaves no
     footprint), so callers must never treat the tie alone as landing
     evidence: the anchor's desk must also be unmoved across the
-    interval before the record corroborates a save."""
+    interval before the record corroborates a save.
+
+    Round 13: returns a 4th value, the record's OWN bank time (ts) -
+    the anchor's age, for callers that need to know whether the record
+    predates the window they are attributing."""
     best = None
     # Round 8: the desk record lives in the ledger's "records" section
     # (a conversation's LAST desk, never a bin) - the bins list stays
@@ -749,7 +753,7 @@ def _record_slot(ledger: dict, conversation_id: int, boot: str):
         if slot_target is not None:
             return (
                 slot_target, rec.get("id_task_at_save"),
-                rec.get("prompt_key"),
+                rec.get("prompt_key"), rec.get("ts"),
             )
     for entry in ledger.get("bins") or []:
         if entry.get("kind") != "turn":
@@ -765,8 +769,11 @@ def _record_slot(ledger: dict, conversation_id: int, boot: str):
             best = (
                 entry.get("ts"), slot_target,
                 entry.get("id_task_at_save"), entry.get("prompt_key"),
+                entry.get("ts"),
             )
-    return (best[1], best[2], best[3]) if best else (None, None, None)
+    return (best[1], best[2], best[3], best[4]) if best else (
+        None, None, None, None
+    )
 
 
 def decide(
@@ -1466,8 +1473,10 @@ async def _gate_inner(
                 # ledger is RE-READ here: the branch-local `ledger`
                 # predates the aux prefill and a concurrent sibling's
                 # save may have landed a record since.
-                anchor, anchor_task, anchor_prompt = _record_slot(
-                    read_ledger(api_base, preset), conversation_id, boot
+                anchor, anchor_task, anchor_prompt, _anchor_ts = (
+                    _record_slot(
+                        read_ledger(api_base, preset), conversation_id, boot
+                    )
                 )
 
                 replaced = [
@@ -1490,41 +1499,59 @@ async def _gate_inner(
                 # THIS bootstrap and nothing else. The anchor names the
                 # replaced desk, but a prior checkpoint only says where
                 # a PREVIOUS save targeted - it corroborates the landing
-                # ONLY while the anchor is UNDISTURBED and tied to THIS
-                # prompt head: NO desk's id_task moved across the call
-                # AND the record was banked under the current tool set.
+                # ONLY while the anchor is tied to THIS prompt head and
+                # observed on the desk it names (round 13, below).
                 anchor_tied = anchor_prompt == base_name
-                # Round 9 (finding 2, reopened): the tie alone is not
-                # landing evidence - a prior record with the CURRENT
-                # prompt key names where a PREVIOUS save targeted, and
-                # a sibling request can wear the anchor's name. The
-                # flagged shape (an equal-size bootstrap landing on one
-                # desk while a sibling changes another) is NOT
-                # separable from the round-7 positive control in the
-                # observations: both show a sole replacement on the
-                # anchored desk with no other desk's task id moving, so
-                # no task-based rule can skip one and save the other.
-                # The gate stays at the anchor's identity + the
-                # prompt-key tie; the residual shape is answered in the
-                # PR thread.
+                # Round 13 (finding 2, current-key variant): the
+                # prompt-key tie alone is not landing evidence - a
+                # prior record with the CURRENT prompt key names where
+                # a PREVIOUS save targeted, and a sibling request can
+                # wear the anchor's name. The separation is the record
+                # OBSERVED DESK: the #971 record publishes the anchor
+                # desk's id_task as observed AT THE SAVE, and the
+                # bootstrap's pre-window is the same pre-call
+                # observation - the anchor desk must sit at the banked
+                # task id BEFORE the aux prefill runs. When it does,
+                # the record describes the desk the conversation held
+                # entering this window, and the sole replacement on
+                # that desk is the bootstrap's footprint (the round-7
+                # positive control: a real banked record's task id is
+                # the anchored desk's observed id at save time, so
+                # the control is preserved). When the anchor desk's
+                # task id does NOT sit at the banked id - a sibling
+                # moved it before the prefill - the record does not
+                # describe the desk entering the window, the sole
+                # footprint can BE the sibling's (an equal-size
+                # bootstrap landing elsewhere leaves no size footprint
+                # of its own), and the save is skipped (the bot's
+                # current-key demand).
+                anchor_observed = (
+                    anchor_task is not None
+                    and pre_tasks.get(anchor) == anchor_task
+                )
                 if (
                     len(replaced) == 1
                     and replaced[0].get("id") == anchor
                     and anchor_tied
+                    and anchor_observed
                 ):
                     # Attributable: the one desk whose context was
                     # REPLACED (its new size belongs to no other desk),
                     # corroborated by the record tied to THIS prompt
-                    # head.
+                    # head AND observed on that desk entering the
+                    # window - the record describes the conversation's
+                    # pre-window desk, so the sole footprint is the
+                    # bootstrap's, not a sibling's.
                     boot_observed = replaced[0]
                     boot_slot = replaced[0].get("id")
                 else:
                     log.info(
                         "slotcache: bootstrap slot not attributable after "
                         "the aux prefill (%d replacement(s) observed, "
-                        "ledger anchor %s, anchor tied %s) - skipping "
-                        "the BASE save (#1148)",
+                        "ledger anchor %s, anchor tied %s, anchor "
+                        "observed %s) - skipping the BASE save (#1148)",
                         len(replaced), anchor, anchor_tied,
+                        anchor_observed,
                     )
                     _own_gate()
                     return
