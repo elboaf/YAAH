@@ -1087,7 +1087,7 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
     # apply and the fresh save refreshes the ledger's prompt_key.
     before = saves()
     router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
-    other_tools = [dict(t) for t in TOOLS]
+    other_tools = [dict(t, function=dict(t["function"])) for t in TOOLS]
     other_tools[0]["function"]["name"] = other_tools[0]["function"]["name"] + "_x"
     await sc.flush(
         model="", effort="", conversation_id=42,
