@@ -48,8 +48,6 @@ import {
   updateAgentInstruction,
   deleteAgentInstruction,
   type ScheduledAgent,
-  type AgentPolicy,
-  type AgentSayMode,
   type AgentScheduleType,
   type AgentBody,
   type AgentInstruction,
@@ -5073,14 +5071,8 @@ export function AgentForm({
   const [minutes, setMinutes] = useState(String(agent?.schedule_spec?.minutes ?? 60))
   const [time, setTime] = useState(agent?.schedule_spec?.time ?? '09:00')
   const [weekday, setWeekday] = useState(String(agent?.schedule_spec?.weekday ?? 0))
-  const [policy, setPolicy] = useState<AgentPolicy>(agent?.approval_policy ?? 'sandbox-only')
-  // #296: when a fire's spoken briefing gets spoken (default arrival).
-  const [sayMode, setSayMode] = useState<AgentSayMode>(agent?.say_mode ?? 'arrival')
   const [model, setModel] = useState(agent?.model ?? '')
   const [effort, setEffort] = useState(agent?.effort ?? '')
-  const [memory, setMemory] = useState(agent?.memory_enabled ?? true)
-  const [allowAsk, setAllowAsk] = useState(agent?.allow_ask_user ?? false)
-  const [retention, setRetention] = useState(String(agent?.retention ?? 0))
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
   const [busy, setBusy] = useState(false)
@@ -5160,16 +5152,14 @@ export function AgentForm({
             : scheduleType === 'daily'
               ? { time }
               : { weekday: parseInt(weekday, 10) || 0, time },
-        approval_policy: policy,
-        say_mode: sayMode,
         model: model.trim(),
         effort,
         // #383: the editor form has no sub-agent field yet — an edit
         // preserves the agent's stored scope (AgentBody requires it).
         subagent_model: agent?.subagent_model ?? '',
-        memory_enabled: memory,
-        allow_ask_user: allowAsk,
-        retention: Math.max(0, parseInt(retention, 10) || 0),
+        // #1139: no approval-policy / voice / memory / retention /
+        // ask-user knobs — v1 fires as a fixed profile; sending the old
+        // fields would 400 (the API forbids extra fields).
         notify_on_success: notify,
         enabled,
       }
@@ -5247,43 +5237,15 @@ export function AgentForm({
             )}
           </>
         )}
-        <label>
-          <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Approval policy</span>
-          <select className={agentInputCls} value={policy} onChange={(e) => setPolicy(e.target.value as AgentPolicy)}>
-            <option value="sandbox-only">sandbox-only</option>
-            <option value="autonomous">autonomous</option>
-          </select>
-        </label>
-        <label>
-          <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Voice</span>
-          <select
-            className={agentInputCls}
-            value={sayMode}
-            onChange={(e) => setSayMode(e.target.value as AgentSayMode)}
-          >
-            <option value="arrival">arrival — speak when fired</option>
-            <option value="visible">visible — speak when opened</option>
-          </select>
-        </label>
+        {/* #1139: approval policy, voice, memory, retention and ask-user
+            knobs are gone — v1 fires as a fixed profile (autonomous,
+            silent, fresh context, all runs kept, questions skipped). */}
       </div>
       <p className="text-[10px] leading-relaxed text-zinc-600">
-        {policy === 'sandbox-only'
-          ? 'Sandbox-only (default): tools that would need approval are skipped ("skipped: approval required") and the run continues — safe unattended.'
-          : 'Autonomous (opt-in): everything auto-approves, including shell commands and file edits — only for agents you trust.'}
+        Every run is autonomous — shell commands and file edits auto-approve,
+        questions are skipped with a note, and each fire starts from fresh
+        context. All runs stay in the pinned chat.
       </p>
-      <label className="flex items-center gap-1.5">
-        <input
-          type="checkbox"
-          checked={allowAsk}
-          onChange={(e) => setAllowAsk(e.target.checked)}
-        />
-        <span
-          className="text-[10px] text-zinc-400"
-          title="Leave off for unattended agents: questions are then skipped with a note and the run continues."
-        >
-          May ask questions — the agent may pause to ask you something and waits for your answer.
-        </span>
-      </label>
       <div className="flex flex-wrap items-end gap-2">
         <label>
           <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Model</span>
@@ -5348,16 +5310,8 @@ export function AgentForm({
             ))}
           </select>
         </label>
-        <label>
-          <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Retention (runs, 0 = all)</span>
-          <input className={`w-24 ${agentInputCls}`} value={retention} onChange={(e) => setRetention(e.target.value)} />
-        </label>
       </div>
       <div className="flex flex-wrap gap-4 text-[11px] text-zinc-400">
-        <label className="flex items-center gap-1.5">
-          <input type="checkbox" checked={memory} onChange={(e) => setMemory(e.target.checked)} />
-          Memory — include transcript history in each fire
-        </label>
         <label className="flex items-center gap-1.5">
           <input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} />
           Notify on completion
@@ -5534,7 +5488,9 @@ function AgentsDialog({
                     </span>
                     <span className="truncate font-mono text-xs text-zinc-200">{a.name}</span>
                     <span className="flex-1 truncate font-mono text-[10px] text-zinc-600">
-                      {a.schedule_text} · {a.approval_policy} · <span title={a.model || 'default (inherit active model)'}>{rowModelLabel(a)}</span>
+                      {/* #1139: schedule and model only — the approval
+                          policy (and the old say_mode piece) are gone. */}
+                      {a.schedule_text} · <span title={a.model || 'default (inherit active model)'}>{rowModelLabel(a)}</span>
                       {a.next_fire_at && a.enabled ? ` · next ${relTime(a.next_fire_at)}` : ''}
                     </span>
                   </div>
@@ -5635,14 +5591,9 @@ function agentToBody(a: ScheduledAgent, enabled: boolean): AgentBody {
     prompt: a.prompt,
     schedule_type: a.schedule_type,
     schedule_spec: a.schedule_spec,
-    approval_policy: a.approval_policy,
-    say_mode: a.say_mode,
     model: a.model,
     effort: a.effort,
     subagent_model: a.subagent_model,
-    memory_enabled: a.memory_enabled,
-    allow_ask_user: a.allow_ask_user,
-    retention: a.retention,
     notify_on_success: a.notify_on_success,
     enabled,
   }
@@ -6029,131 +5980,10 @@ export function AgentChatLiveFollow() {
   return null
 }
 
-// Fire-time spoken briefings (#296). A scheduled fire emits its briefing
-// onto the conversation's tape; this watcher is the speech consumer the
-// interactive stream has and the scheduled path never had. Per-agent
-// say_mode (maintainer decision on the issue, default 'arrival'):
-//
-//   arrival — speak as the fire emits it, background chat or not (the
-//             scheduler lives in the app process, so app-closed is
-//             already silent by construction);
-//   visible — hold the briefing until the conversation becomes the
-//             on-screen one, then speak it once.
-//
-// Both modes ride the same serialized SpeechPlayer queue the interactive
-// narrate effect uses (3-deep pending lane, supersede/stop aware) — no
-// new audio machinery. No double-speak exists by construction: the
-// narrate effect only engages during INTERACTIVE turns (streaming never
-// goes true for a fire), so the watcher is the only speaker on this path.
-
-/** Module-level ledger of say texts already processed, per conversation.
- *  The tape cursor's offset resume is the real guard (the buffer never
- *  replays old events); this is the belt-and-braces that also survives a
- *  cursor reset (e.g. the buffer reset between fires) colliding with a
- *  still-identical briefing text. Pruned FIFO-ish like the #237 latch. */
-const fireSaySeen = new Map<string, true>()
-const FIRE_SAY_LEDGER_CAP = 200
-export function _resetFireSayLedgerForTests(): void {
-  fireSaySeen.clear()
-}
-function markFireSay(convKey: string, text: string): void {
-  fireSaySeen.set(`${convKey}\u0000${text}`, true)
-  if (fireSaySeen.size > FIRE_SAY_LEDGER_CAP) {
-    const it = fireSaySeen.keys()
-    for (let i = 0; i < Math.floor(FIRE_SAY_LEDGER_CAP / 2); i++) {
-      const k = it.next()
-      if (k.done) break
-      fireSaySeen.delete(k.value)
-    }
-  }
-}
-
-/** One parked 'visible'-mode briefing: fires when its conversation becomes
- *  the on-screen one. Keyed by conversation (one hold per fire conversation
- *  — a NEW briefing text replaces the parked one: last-unsaid wins). */
-const parkedFireSays = new Map<string, { text: string }>()
-
-/** Consume the say events of one drained fire tape. `onScreen` decides
- *  speak-now (arrival mode, or visible mode with the chat up) vs park. */
-function consumeFireSayEvents(
-  convId: number,
-  events: Array<{ type: string; text?: string }>,
-  onScreen: boolean,
-  sayMode: 'arrival' | 'visible',
-): void {
-  const convKey = String(convId)
-  for (const ev of events) {
-    if (ev.type !== 'say') continue
-    const text = (ev.text ?? '').trim()
-    if (!text) continue
-    const dedupeKey = `${convKey}\u0000${text}`
-    if (fireSaySeen.has(dedupeKey)) continue
-    markFireSay(convKey, text)
-    if (sayMode === 'arrival' || onScreen) {
-      useTts.getState().speakMessage(`fire-${convKey}`, text, text)
-    } else {
-      parkedFireSays.set(convKey, { text })
-    }
-  }
-}
-
-/** Drain the parked 'visible' holds whose conversation is now on screen. */
-function drainParkedFireSays(onScreenKey: string | null): void {
-  if (onScreenKey === null || parkedFireSays.size === 0) return
-  const parked = parkedFireSays.get(onScreenKey)
-  if (!parked) return
-  parkedFireSays.delete(onScreenKey)
-  useTts.getState().speakMessage(`fire-${onScreenKey}`, parked.text, parked.text)
-}
-
-/** App-level watcher: speaks scheduled fires' spoken briefings (#296).
- *  Mounted once in App, next to AgentChatLiveFollow. Polls ONLY while some
- *  agent is running, and only the RUNNING agents' conversations — a fire
- *  is the sole producer of fire-tape say events, so the poll budget is
- *  zero when nothing is in flight. */
-export function AgentSayWatcher() {
-  const agents = useAgent((s) => s.agents)
-  const conversationId = useAgent((s) => s.conversationId)
-  const running = agents.filter((a) => a.running && a.conversation_id)
-  const runningKey = running.map((a) => `${a.id}:${a.conversation_id}:${a.say_mode ?? 'arrival'}`).join('|')
-  useEffect(() => {
-    if (running.length === 0) return
-    let alive = true
-    const cursors = new Map<number, number>()
-    const sayModeOf = new Map<number, 'arrival' | 'visible'>()
-    for (const a of running) {
-      cursors.set(a.conversation_id, 0)
-      sayModeOf.set(a.conversation_id, a.say_mode === 'visible' ? 'visible' : 'arrival')
-    }
-    const tick = () => {
-      if (!alive) return
-      for (const [cid, after] of cursors) {
-        getAgentTape(cid, after)
-          .then((res) => {
-            if (!alive) return
-            cursors.set(cid, res.offset)
-            const mode = sayModeOf.get(cid) ?? 'arrival'
-            const onScreen = conversationId === cid
-            consumeFireSayEvents(cid, res.events as Array<{ type: string; text?: string }>, onScreen, mode)
-          })
-          .catch(() => {})
-      }
-    }
-    tick()
-    const t = window.setInterval(tick, 1000)
-    return () => {
-      alive = false
-      window.clearInterval(t)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runningKey, conversationId])
-  // Parked 'visible' briefings speak when the conversation becomes the
-  // on-screen one — this effect is the "became visible" edge.
-  useEffect(() => {
-    drainParkedFireSays(conversationId === null ? null : String(conversationId))
-  }, [conversationId])
-  return null
-}
+// #1139: the #296 fire-speech feature (AgentSayWatcher, the say ledger,
+// and the parked-briefing holds) is REMOVED. Scheduled fires never speak;
+// the briefing text still reaches the pinned chat as readable text through
+// the tape relay. Interactive chat read-aloud is untouched.
 
 
 

@@ -1,23 +1,21 @@
 """Scheduled-fire spoken briefings (issue #296) — the consumption half.
 
-Generation and relay are already correct end to end: run_agent emits
+Generation and relay are correct end to end: run_agent emits
 {"type": "say", "text": ...} per briefing and the fire's _tape_append
-relays it into the tape buffer with text intact (_TAPE_FIELDS carries
-"text" — the maintainer triage note's correction to the issue body).
-What was missing is consumption: nothing rendered or spoke say events
-from the tape, and there was no per-agent fire-time speech policy.
+relays it into the tape buffer with text intact.
 
-These tests lock the backend half:
+#1139 retired the fire-SPEECH feature: scheduled agents v1 never speak
+(the AgentSayWatcher and the per-agent say_mode policy are gone). What
+remains guarded here is the readable-text path — the briefing text still
+reaches the tape (and with it the pinned chat) as text:
 
 - the fire relay must keep say text on the tape (a whitelist regression
-  would reintroduce #296's "bare type tag" drop — the exact bug the
-  maintainer's correction ruled out, so it stays guarded);
-- the per-agent say_mode setting (arrival | visible, default arrival —
-  the maintainer decision recorded on the issue): column migration, API
-  validation, and the editor round-trip.
+  would reintroduce #296's "bare type tag" drop);
+- the say_mode knob is retired from the API: a body still sending it
+  gets a 400 (the stored column stays as dead data — no migration).
 
-The frontend consumption (tape render + speak-on-arrival watcher) is
-covered by src/issue296SayFire.test.tsx.
+The frontend text path (tape render) is covered by
+src/issue296SayFire.test.tsx.
 """
 import asyncio
 import uuid
@@ -120,7 +118,7 @@ async def test_fire_relays_say_text_to_tape(fake_model, tmp_path):
     )
 
 
-# ------------------------------------------------- per-agent say_mode rails
+# ------------------------------------------- say_mode retired (#1139) rails
 
 
 def _client():
@@ -140,25 +138,28 @@ def _agent_body(**kw):
     return base
 
 
-def test_say_mode_defaults_to_arrival_and_round_trips():
-    """The maintainer decision: per-agent setting, default arrival."""
+def test_api_rejects_retired_fire_fields():
+    """#1139: the retired knobs (say_mode and friends) are gone from the
+    agent body — a client still sending one is rejected (FastAPI's
+    validation error for extra="forbid" is a 422), never a silent ignore.
+    The stored columns stay as dead data."""
+    with _client() as c:
+        r = c.post("/api/agents", json=_agent_body(say_mode="arrival"))
+        assert r.status_code == 422
+        for field, value in (
+            ("approval_policy", "autonomous"),
+            ("memory_enabled", False),
+            ("allow_ask_user", True),
+            ("retention", 5),
+        ):
+            r = c.post("/api/agents", json=_agent_body(**{field: value}))
+            assert r.status_code == 422, f"{field} must be rejected"
+
+
+def test_retired_fields_rejected_on_patch_too():
     with _client() as c:
         r = c.post("/api/agents", json=_agent_body())
         assert r.status_code == 200
-        body = r.json()
-        assert body["say_mode"] == "arrival"
-        aid = body["id"]
+        aid = r.json()["id"]
         r = c.patch(f"/api/agents/{aid}", json=_agent_body(say_mode="visible"))
-        assert r.status_code == 200
-        assert r.json()["say_mode"] == "visible"
-        # ...and the edit survives a re-read.
-        r = c.get("/api/agents")
-        assert r.status_code == 200
-        match = [a for a in r.json()["agents"] if a["id"] == aid]
-        assert match and match[0]["say_mode"] == "visible"
-
-
-def test_api_rejects_unknown_say_mode():
-    with _client() as c:
-        r = c.post("/api/agents", json=_agent_body(say_mode="sometimes"))
-        assert r.status_code == 400
+        assert r.status_code == 422
