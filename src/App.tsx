@@ -29,10 +29,13 @@ import { NotificationSounds } from './NotificationSounds'
    import is pending the pending element is on screen, so the boundary must
    NOT flip to the failure screen yet — it flips on the re-render after the
    rejection is cached. React caches the rejected payload for the page
-   session, so the only recovery is a reload — no "back" can restore
-   Settings. */
+   session, so no "back" can restore Settings — but the cached rejection
+   does NOT prevent rendering ChatPanel: a Back to chat action flips the
+   parent's page state, which unmounts this whole boundary (it wraps only
+   the Settings branch) and returns to chat. Reload stays for retrying
+   Settings in a fresh page session. */
 class SettingsChunkBoundary extends React.Component<
-  { children: React.ReactNode },
+  { children: React.ReactNode; onBackToChat: () => void },
   { failed: boolean }
 > {
   state = { failed: false }
@@ -47,14 +50,22 @@ class SettingsChunkBoundary extends React.Component<
       return (
         <div className="flex flex-1 flex-col items-center justify-center gap-3">
           <p className="text-xs text-red-400" role="alert">
-            Settings failed to load — the app must reload to try again.
+            Settings failed to load — reload the app to try Settings again.
           </p>
-          <button
-            className="rounded bg-orange-600 px-3 py-1.5 text-xs text-white hover:bg-orange-500"
-            onClick={() => window.location.reload()}
-          >
-            Reload
-          </button>
+          <div className="flex gap-2">
+            <button
+              className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-600"
+              onClick={this.props.onBackToChat}
+            >
+              Back to chat
+            </button>
+            <button
+              className="rounded bg-orange-600 px-3 py-1.5 text-xs text-white hover:bg-orange-500"
+              onClick={() => window.location.reload()}
+            >
+              Reload
+            </button>
+          </div>
         </div>
       )
     }
@@ -427,10 +438,11 @@ function MainApp() {
       {/* #988: "connected to <desktop>" chip, LAN pages only; a no-op on desktop. */}
       <LanConnectedBadge />
       <SmallScreenNav />
-      {/* The boundary wraps ALL branches so a rejected lazy import (which
-          can land while Settings is the pending fallback) is contained. */}
-      <SettingsChunkBoundary>
       {showSettings ? (
+        /* The boundary wraps ONLY the Settings branch: a rejected lazy
+           import is contained to the Settings surface, and its failure
+           screen's Back to chat unmounts the failed boundary itself. */
+        <SettingsChunkBoundary onBackToChat={() => setShowSettings(false)}>
         <Suspense
           fallback={
             /* #1111 review round: the old null fallback blanked the whole
@@ -460,10 +472,10 @@ function MainApp() {
             }}
           />
         </Suspense>
+        </SettingsChunkBoundary>
       ) : (
         <ChatPanel />
       )}
-      </SettingsChunkBoundary>
       <PreviewModal />
       <ImageLightbox />
       <ToastStack />

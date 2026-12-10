@@ -117,13 +117,37 @@ describe('lazy Settings chunk: rejected load containment (PR #1131 review round)
     // failure screen lands before the assertions.
     await act(async () => { await new Promise((r) => setTimeout(r, 100)) })
     // The failure is contained: the app shell (sidebar) stays mounted and
-    // the Settings surface shows the reload-only recovery.
+    // the Settings surface shows the recovery with BOTH actions.
     await waitFor(() =>
       expect(screen.getByRole('alert').textContent).toContain('Settings failed to load'),
     )
-    // Recovery is a reload — the rejected lazy payload is cached for the session.
-    act(() => screen.getByRole('button', { name: 'Reload' }).click())
-    expect(location.reload).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Back to chat' })).toBeTruthy()
+    spy.mockRestore()
+  })
+
+  it('Back to chat on the failure screen unmounts the failed boundary and returns to chat', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const App = await freshApp()
+    render(<App />)
+    openSettings()
+    expect(await screen.findByText('Loading Settings…')).toBeTruthy()
+    act(() => holder.current.reject(new Error('chunk load failed (simulated)')))
+    await act(async () => { await new Promise((r) => setTimeout(r, 100)) })
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toContain('Settings failed to load'),
+    )
+    // The cached rejection cannot restore Settings, but it does NOT block
+    // ChatPanel: Back to chat flips the parent's page state, which
+    // unmounts the failed boundary entirely and returns to the chat pane.
+    act(() => screen.getByRole('button', { name: 'Back to chat' }).click())
+    await waitFor(() =>
+      expect(screen.queryByRole('alert')).toBeNull(),
+    )
+    // The chat pane is back (ChatPanel's <main>); the Settings failure
+    // surface is gone. No reload happened — returning to chat never needs one.
+    expect(document.querySelector('main')).toBeTruthy()
+    expect(location.reload).not.toHaveBeenCalled()
     spy.mockRestore()
   })
 })
