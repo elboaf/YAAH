@@ -1676,7 +1676,10 @@ async def test_flush_saves_the_main_completion_slot_not_the_probe_pick(
     )
     # The gate may have written its own record; re-seed so the ledger's
     # #971 record for the conversation names slot 1 (the desk the main
-    # completion ran on) and the flush must follow it.
+    # completion ran on) and the flush must follow it. Round 10: the
+    # in-process memory is ALSO cleared - a stale in-process record
+    # naming slot 0 (the probe's selection) would make the flush save
+    # the wrong desk even when the LEDGER record names slot 1.
     _seed_record(tmp_path, 92, 1)
     router.posts.clear()
     await sc.flush(
@@ -1798,23 +1801,34 @@ async def test_flush_retains_checkpoint_when_completion_slot_unidentifiable(
         model="", effort="", conversation_id=95,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
     )
-    # Kill the in-process memory (a worker restart): the flush's probe
-    # then falls back to biggest-desk (slot 0) while the LEDGER record
-    # names slot 1. measured 7777 below matches NO desk: the
-    # completion's slot is unidentifiable and neither the probe's pick
-    # nor the record's desk is evidence of where it ran.
-    sc.reset_state()
+    # Round 10: the bot flagged the reset_state() that followed the
+    # gate - the flush's ownership guard then returned early and the
+    # test never reached the save decision (vacuous). The shape is
+    # rebuilt WITHOUT killing the memory: the gate restored the BASE
+    # into slot 0 (its record names slot 0), then slot 0 goes BUSY -
+    # the flush's probe cannot select a busy desk even with trusted
+    # memory, so it falls back to biggest-desk and picks slot 1 while
+    # the record names slot 0. measured 7777 matches NO desk: the
+    # completion's slot is unidentifiable and the record DISAGREES
+    # with the probe's selection - the checkpoint must be retained.
+    router.slot = [
+        {"id": 0, "is_processing": True, "id_task": 7,
+         "n_prompt_tokens": 3000},
+        {"id": 1, "is_processing": False, "id_task": 5,
+         "n_prompt_tokens": 5000},
+    ]
     router.posts.clear()
-    # measured 7777 matches NO desk (9000, 5000): unidentifiable.
+    # measured 7777 matches NO desk (3000, 5000): unidentifiable.
     await sc.flush(
         model="", effort="", conversation_id=95, system_prompt=SP,
         usage={"prompt_tokens": 7777}, tools=TOOLS,
     )
     saves = [(u, f) for u, f in router.posts if "action=save" in u]
     assert saves == [], (
-        "the completion's slot cannot be identified and no desk "
-        "matches the measurement - the previous checkpoint must be "
-        f"retained, not overwritten, got {saves}"
+        "the completion's slot cannot be identified, the record names "
+        "slot 0 while the probe selects slot 1, and no desk matches the "
+        "measurement - the previous checkpoint must be retained, not "
+        f"overwritten, got {saves}"
     )
 
 
@@ -1832,11 +1846,19 @@ async def test_flush_measurement_outranks_disagreeing_record(
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
-    # The gate restores the BASE and its own post-restore record pins
-    # the conversation on slot 1 (the restore target). Kill the
-    # in-process memory so the flush reads the LEDGER record: it names
-    # slot 1 while the measurement matches slot 0 - the record
-    # disagrees with the measurement.
+    # Round 10: the bot flagged that the old test never established a
+    # disagreeing record (the gate selected slot 0, so the record
+    # agreed and the override branch never ran). The shape is rebuilt
+    # to isolate the override: the gate restores the BASE into slot 1
+    # (slot 1 is the biggest at gate time) and its record pins the
+    # conversation on slot 1; then the desks change - slot 0 becomes
+    # the biggest - so the flush's probe picks slot 0, and measured
+    # 9000 matches slot 0 EXACTLY: the unique match IS the probe's
+    # pick while the record names slot 1. The record must NOT override
+    # the match: the save targets slot 0. (The pre-round-10 code
+    # entered the record branch here and retargeted the save to slot
+    # 1 - the exact override the bot flagged.)
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(5000, 9000))
     sc._write_ledger(
         API.rstrip("/"), PRESET,
         {"bins": [dict(BASE, file=base_name, prompt_key=base_name)]},
@@ -1846,11 +1868,17 @@ async def test_flush_measurement_outranks_disagreeing_record(
         model="", effort="", conversation_id=96,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
     )
-    # NOTE: no reset_state() here - flush() requires the gate's
-    # ownership record; the disagreement comes from the LEDGER record
-    # (slot 1) vs the probe's selection. measured 9000 matches EXACTLY
-    # slot 0; the record names slot 1 - the measurement's unique match
-    # outranks the record.
+    # Slot 1 (the record's desk) goes BUSY: the flush's probe cannot
+    # select it, falls back to biggest idle and picks slot 0 - the desk
+    # the measurement matches. The record names slot 1 and must NOT
+    # override the match.
+    router.slot = [
+        {"id": 0, "is_processing": False, "id_task": 5,
+         "n_prompt_tokens": 9000},
+        {"id": 1, "is_processing": True, "id_task": 7,
+         "n_prompt_tokens": 5000},
+    ]
+    router.posts.clear()
     await sc.flush(
         model="", effort="", conversation_id=96, system_prompt=SP,
         usage={"prompt_tokens": 9000}, tools=TOOLS,
@@ -1858,6 +1886,94 @@ async def test_flush_measurement_outranks_disagreeing_record(
     saves = [(u, f) for u, f in router.posts if "action=save" in u]
     assert saves, "the flush must save the conversation's bin"
     assert saves[0][0].startswith("http://h:8080/slots/0?"), (
-        "the measurement's unique match outranks the record's desk - "
-        f"the save must target slot 0, got {saves}"
+        "the measurement's unique match (the probe's pick) must NOT be "
+        f"overridden by the disagreeing record - save slot 0, got {saves}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Review round 10: the post-probe fingerprint is compared BEFORE the
+# re-read can overwrite it, and the flush's record-vs-match routing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_stale_reread_cannot_launder_replacement(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 10: the router REPLACES the child after the
+    bootstrap prefill. The post-probe carries the NEW fingerprint, but
+    the separate /v1/models re-read then reports the ORIGINAL
+    fingerprint (a stale or lying read). The old code let the
+    successful re-read OVERWRITE the probe's fingerprint before the
+    comparison, so the window matched and the replacement child's slot
+    observations were laundered as the old child's. The post-probe's
+    fingerprint must be compared FIRST: the replacement is detected and
+    the save skipped, no matter what the re-read says. Isolated per the
+    bot's demand: ONE changed slot (the sole footprint) and a matching
+    old-child ledger anchor - the attribution guard alone would SAVE,
+    so only the identity check can skip."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The old-child ledger anchor names slot 1 (the sole footprint).
+    _seed_record(tmp_path, 97, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    # The replacement child reloaded: the same slot ids, slot 1 grown
+    # (the sole size change) under a NEW fingerprint.
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
+    moved = {"v": False}
+    replaced_models = {
+        "data": [{
+            "id": PRESET,
+            "status": {"value": "loaded", "args": ["--port", "2"]},
+        }]
+    }
+    # The re-read reports the ORIGINAL fingerprint even after the
+    # replacement: a stale cache or a lying read.
+    stale_models = _models_payload()  # args ["--port", "1"] -> old boot
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        if "/v1/models" in path and moved["v"]:
+            # Call order after the bootstrap: the POST-PROBE's own
+            # models read comes first (inside _probe), then the
+            # separate identity re-read. The probe must see the NEW
+            # fingerprint; the re-read lies with the OLD one.
+            if not moved["probe_seen"]:
+                moved["probe_seen"] = True
+                return replaced_models
+            return stale_models
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    moved["probe_seen"] = False
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=97,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the post-probe carried the replacement's fingerprint but the "
+        "re-read reported the old one - the probe's fingerprint must "
+        f"win the comparison and the save must be skipped, got {saves}"
+    )
+    assert sc._SLOT_STATE[key]["conversation_id"] == 97, (
+        "the identity-skip must still record the gate ownership"
     )
