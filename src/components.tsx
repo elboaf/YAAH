@@ -7704,12 +7704,28 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
   // idle with a stable work tree -> a slow cadence; busy or recently
   // changed -> the fast cadence. The refs live across effect re-runs so a
   // status flip does not reset the equal-run counter.
+  //
+  // Status-flip blink fix: this effect re-runs on every `streaming`/`status`
+  // change — a run flips them at EVERY tool-call boundary. The old body
+  // opened with setGitInfo(null), which unmounted GitChipCluster until the
+  // next HTTP round-trip landed: the branch chip and the local/origin
+  // readout vanished and reappeared between tool calls, and the meta row
+  // reflowed (the ctx counter shifted right, the chat area stuttered).
+  // The readout is per-conversation data now: only a CONVERSATION change
+  // may clear it. A status flip just re-cadences the poll; the previous
+  // readout stays on screen until the fresh one lands.
   const gitEqualStreak = useRef(0)
   const gitLastKey = useRef<string | null>(null)
+  const gitInfoConvRef = useRef<number | null>(null)
   useEffect(() => {
-    setGitInfo(null)
-    gitEqualStreak.current = 0
-    gitLastKey.current = null
+    if (conversationId !== gitInfoConvRef.current) {
+      // A different conversation (or none): the readout on screen belongs
+      // to the old one — clear it, then start fresh.
+      gitInfoConvRef.current = conversationId
+      setGitInfo(null)
+      gitEqualStreak.current = 0
+      gitLastKey.current = null
+    }
     if (conversationId === null) return
     let cancelled = false
     // Exact context readout: persisted by the backend at every model call.
