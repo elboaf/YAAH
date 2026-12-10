@@ -1551,7 +1551,13 @@ async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
     conversation has NO checkpoint after the first turn, and the second
     turn bootstraps the same prefix again (attribution failing
     identically every turn)."""
+    from backend.agent import model_client
+
     router = _Router()
+    # The conv save records n_saved tokens; keep it at or above the
+    # conversation's observed size so the junk check (bin far below the
+    # last-known size) does not reject the banked bin on turn 2.
+    router.n_saved = 1200
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     chats: list = []
@@ -1559,18 +1565,27 @@ async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
         chats.append(messages)
-        # The prefill lands on the single desk at prefill size - a sole
-        # replacement, but with NO ledger record there is no
-        # corroboration, so the bootstrap attribution skips the save.
-        router.slot = [{"id": 0, "is_processing": False,
-                        "id_task": (router.slot[0].get("id_task") or 0) + 1,
-                        "n_prompt_tokens": 300}]
+        if len(chats) == 1:
+            # The bootstrap prefill lands on the single desk at prefill
+            # size - a sole replacement, but with NO ledger record there
+            # is no corroboration, so the attribution skips the save.
+            router.slot = [{"id": 0, "is_processing": False,
+                            "id_task": (router.slot[0].get("id_task") or 0) + 1,
+                            "n_prompt_tokens": 300}]
+        else:
+            # The main completion (round 10): the turn's real call grows
+            # the desk's prompt to the completed prompt's size.
+            router.slot = [{"id": 0, "is_processing": False,
+                            "id_task": (router.slot[0].get("id_task") or 0) + 1,
+                            "n_prompt_tokens": 1200}]
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
 
     # Turn 1: bootstrap attribution fails, the BASE save is skipped,
-    # but the gate ownership is recorded.
+    # but the gate ownership is recorded. The MAIN COMPLETION then runs
+    # (round 10: the bot asked for the completion to be simulated - the
+    # chat call grows the desk's prompt, the way a real turn does).
     await sc.gate(
         model="", effort="", conversation_id=90,
         is_new_conversation=True, system_prompt=SP, tools=TOOLS,
@@ -1580,15 +1595,41 @@ async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
         "the attribution skip must still record the gate ownership so "
         "the turn-end flush can checkpoint"
     )
+    # The main completion: a real model call on the conversation's desk.
+    await model_client.chat(
+        messages=[{"role": "user", "content": "hello"}],
+        tools=TOOLS, stream=False, model="", effort="",
+    )
+    # measured 1200 matches the desk's post-completion observation -
+    # the completion's slot IS identifiable.
     await sc.flush(
         model="", effort="", conversation_id=90, system_prompt=SP,
-        usage={"prompt_tokens": 300}, tools=TOOLS,
+        usage={"prompt_tokens": 1200}, tools=TOOLS,
     )
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
     assert any(b["file"] == "conv-90.bin" for b in ledger["bins"]), (
         "a conversation bin must be saved after the first turn even "
         "when the bootstrap's BASE attribution skipped, got "
         f"{ledger['bins']}"
+    )
+
+    # Turn 2 (round 10): the second turn must NOT bootstrap the same
+    # prefix again. The desk's id_task moved on (the main completion
+    # advanced it), so the hot-check cannot match - the gate must
+    # RESTORE the conv bin turn 1 banked instead of bootstrapping.
+    router.slot = [{"id": 0, "is_processing": False,
+                    "id_task": (router.slot[0].get("id_task") or 0) + 1,
+                    "n_prompt_tokens": 1200}]
+    router.posts.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=90,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    restores = [(u, f) for u, f in router.posts if "action=restore" in u]
+    bootstraps = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert restores and restores[0][1] == "conv-90.bin" and not bootstraps, (
+        "turn 2 must restore the conversation bin the first turn "
+        f"banked, not bootstrap the prefix again, got {router.posts}"
     )
 
 
