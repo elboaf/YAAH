@@ -190,10 +190,14 @@ async def test_fire_pipeline_prompt_memory_and_overrides(monkeypatch):
     assert "# Standing instructions" in captured["prompt"]
     assert "- ignore draft PRs" in captured["prompt"]
     assert "- keep it under 10 lines" in captured["prompt"]
-    assert captured["include_history"] is False  # memory toggle off
+    # #1139: the memory_enabled column is dead data — the fire hardsets
+    # fresh context no matter what the row stores.
+    assert captured["include_history"] is False
     assert captured["model"] == "gpt-x"
     assert captured["effort"] == "high"
-    assert captured["policy"] == "sandbox-only"
+    # #1139: the stored approval_policy column is dead data — every fire
+    # runs autonomous regardless of the stored value.
+    assert captured["policy"] == "autonomous"
     agent = await get_agent(agent_row["id"])
     assert agent["last_status"] == "ok"
     # Regular schedule advanced from fire time, never immediate.
@@ -330,21 +334,24 @@ async def test_retention_trim_keeps_last_n_runs():
 
 
 @pytest.mark.asyncio
-async def test_fire_threads_allow_ask_user(monkeypatch):
-    """The agent-level ask-user opt-in reaches run_agent so the loop knows
-    whether a scheduled run may block on a question."""
+async def test_fire_hardsets_fixed_profile_regardless_of_stored_row(monkeypatch):
+    """#1139: the fire path hardsets the v1 fixed profile — autonomous,
+    fresh context, questions skipped — no matter what the stored row says
+    (the columns are dead data, kept without migration)."""
     conv = await create_conversation("agent chat", chat_type="agent")
     agent_row = await create_agent(make_agent(
         conversation_id=conv,
-        approval_policy="autonomous",
+        approval_policy="sandbox-only",
         allow_ask_user=1,
+        memory_enabled=1,
     ))
 
     captured = {}
 
     async def fake_run(cid, prompt, workspace, *, policy, include_history,
                        model_override, effort_override, allow_ask_user, **_):
-        captured.update(policy=policy, allow_ask_user=allow_ask_user)
+        captured.update(policy=policy, allow_ask_user=allow_ask_user,
+                        include_history=include_history)
         return
         yield  # pragma: no cover
 
@@ -353,7 +360,31 @@ async def test_fire_threads_allow_ask_user(monkeypatch):
     assert await sched.fire_agent(agent) == "started"
     await drain_pending()
     assert captured["policy"] == "autonomous"
-    assert captured["allow_ask_user"] is True
+    assert captured["allow_ask_user"] is False
+    assert captured["include_history"] is False
+
+
+@pytest.mark.asyncio
+async def test_fire_never_trims_transcript_even_with_stored_retention(monkeypatch):
+    """#1139: keep all runs — a stored retention value must never trim the
+    pinned chat after a fire."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    for i in range(6):
+        await add_message(conv, "user", f"run {i}")
+        await add_message(conv, "assistant", f"answer {i}")
+    agent_row = await create_agent(make_agent(
+        conversation_id=conv, retention=2))
+
+    async def fake_run(*a, **kw):
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+    await drain_pending()
+    rows = await get_messages(conv)
+    assert len(rows) == 12  # nothing pruned — every run stays
 
 
 def test_tape_preserves_question_payload():
@@ -493,6 +524,222 @@ async def test_autonomous_auto_approves_despite_global_ask(fake_model, tmp_path,
     events = await _collect(loop.run_agent(cid, "go", str(tmp_path), policy="autonomous"))
     assert "approval_request" not in [e["type"] for e in events]
     assert (tmp_path / "a.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_stored_sandbox_only_agent_fires_autonomous_through_the_fire_path(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#1139 AC 2: a sandbox-only STORED agent fires autonomous through the
+    fire path itself — the gated write executes unattended, no approval
+    event ever appears (verified end to end, not just the DB value)."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(cfgmod, "DEFAULTS", {**cfgmod.DEFAULTS, "access_mode": "ask"})
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+
+    # The fire runs in the CONVERSATION's workspace (scheduler fires read
+    # conv["workspace"]) — pin it like test_bare_fire_runs_in_the_tree.
+    conv = await create_conversation(
+        "agent chat", workspace=str(tmp_path), chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv,
+        approval_policy="sandbox-only",  # the stored dead-data value
+    ))
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "w1", "type": "function",
+            "function": {"name": "write_file",
+                         "arguments": json.dumps({"path": "a.txt", "content": "hi"})},
+        }]},
+    ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
+
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+
+    async def wait_for_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_for_settle(), timeout=30)
+    # The gated tool EXECUTED unattended: the write landed, the run is ok.
+    from backend.agent.tools import workspace_root
+
+    assert (workspace_root(str(tmp_path)) / "a.txt").exists()
+    assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
+    events = sched.tape_snapshot(conv)["events"]
+    assert "approval_request" not in [e["type"] for e in events]
+
+
+@pytest.mark.asyncio
+async def test_fired_run_with_stored_ask_opt_in_skips_questions_and_completes(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#1139 AC 8: an allow_ask_user=true stored agent skips the question
+    with a note and completes — the fire path hardsets ask_user off."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(cfgmod, "DEFAULTS", {**cfgmod.DEFAULTS, "access_mode": "ask"})
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv, allow_ask_user=1))
+    ask_call = [{"type": "tool_calls", "tool_calls": [{
+        "id": "q1", "type": "function",
+        "function": {"name": "ask_user",
+                     "arguments": json.dumps({"question": "Deploy?"})},
+    }]}]
+    fake_model.append(ask_call)
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
+
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+
+    async def wait_for_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_for_settle(), timeout=30)
+    assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
+    events = sched.tape_snapshot(conv)["events"]
+    # No question card ever renders: the ask was skipped with a note.
+    assert "ask_user_request" not in [e["type"] for e in events]
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert "skipped" in str(result["result"])
+
+
+@pytest.mark.asyncio
+async def test_fired_run_builds_fresh_context_and_still_appends_its_output(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#1139 AC 3: a fire with prior transcript rows builds its prompt with
+    zero replayed history — while its own output still lands in the pinned
+    chat as a readable record."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    await add_message(conv, "user", "earlier fire output")
+    await add_message(conv, "assistant", "earlier answer")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv))
+
+    seen = {}
+
+    async def spy_chat(messages, tools=None, stream=True, model="", effort=""):
+        seen["messages"] = list(messages)
+        return FakeStream([
+            {"type": "content", "text": "this fire's report"},
+            {"type": "finish"},
+        ])
+
+    monkeypatch.setattr(loop.model_client, "chat", spy_chat)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+
+    async def wait_for_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_for_settle(), timeout=30)
+    # Zero replayed history: the only user row is this fire's own prompt.
+    user_texts = [m.get("content") for m in seen["messages"] if m["role"] == "user"]
+    assert not any("earlier fire output" in str(t) for t in user_texts)
+    assert not any("earlier answer" in str(t) for t in user_texts)
+    # The run's own output still appears in the pinned chat.
+    rows = await get_messages(conv)
+    assert any("this fire's report" in (r["content"] or "") for r in rows)
+
+
+
+@pytest.mark.asyncio
+async def test_fired_run_with_stored_ask_opt_in_skips_questions_and_completes(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#1139 AC 8: an allow_ask_user=true stored agent skips the question
+    with a note and completes — the fire path hardsets ask_user off."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(cfgmod, "DEFAULTS", {**cfgmod.DEFAULTS, "access_mode": "ask"})
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv, allow_ask_user=1))
+    ask_call = [{"type": "tool_calls", "tool_calls": [{
+        "id": "q1", "type": "function",
+        "function": {"name": "ask_user",
+                     "arguments": json.dumps({"question": "Deploy?"})},
+    }]}]
+    fake_model.append(ask_call)
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
+
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+
+    async def wait_for_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_for_settle(), timeout=30)
+    assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
+    events = sched.tape_snapshot(conv)["events"]
+    # No question card ever renders: the ask was skipped with a note.
+    assert "ask_user_request" not in [e["type"] for e in events]
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert "skipped" in str(result["result"])
+
+
+@pytest.mark.asyncio
+async def test_fired_run_builds_fresh_context_and_still_appends_its_output(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#1139 AC 3: a fire with prior transcript rows builds its prompt with
+    zero replayed history — while its own output still lands in the pinned
+    chat as a readable record."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    await add_message(conv, "user", "earlier fire output")
+    await add_message(conv, "assistant", "earlier answer")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv))
+
+    seen = {}
+
+    async def spy_chat(messages, tools=None, stream=True, model="", effort=""):
+        seen["messages"] = list(messages)
+        return FakeStream([
+            {"type": "content", "text": "this fire's report"},
+            {"type": "finish"},
+        ])
+
+    monkeypatch.setattr(loop.model_client, "chat", spy_chat)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+
+    async def wait_for_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_for_settle(), timeout=30)
+    # Zero replayed history: the only user row is this fire's own prompt.
+    user_texts = [m.get("content") for m in seen["messages"] if m["role"] == "user"]
+    assert not any("earlier fire output" in str(t) for t in user_texts)
+    assert not any("earlier answer" in str(t) for t in user_texts)
+    # The run's own output still appears in the pinned chat.
+    rows = await get_messages(conv)
+    assert any("this fire's report" in (r["content"] or "") for r in rows)
 
 
 @pytest.mark.asyncio
@@ -814,12 +1061,10 @@ async def test_stop_then_play_resumes_schedule_without_firing(tmp_path, monkeypa
         "prompt": agent_row["prompt"],
         "schedule_type": agent_row["schedule_type"],
         "schedule_spec": json.loads(agent_row["schedule_spec"]),
-        "approval_policy": agent_row["approval_policy"],
+        # #1139: the retired knobs are gone from the body — the API rejects
+        # them with 400.
         "model": agent_row["model"] or "",
         "effort": agent_row["effort"] or "",
-        "memory_enabled": bool(agent_row["memory_enabled"]),
-        "allow_ask_user": bool(agent_row["allow_ask_user"]),
-        "retention": agent_row["retention"] or 0,
         "notify_on_success": bool(agent_row["notify_on_success"]),
     }
 

@@ -907,10 +907,7 @@ export const refreshSkills = () =>
 
 // ---- Scheduled agents (issue #41) ----
 
-export type AgentPolicy = 'sandbox-only' | 'autonomous'
 export type AgentScheduleType = 'interval' | 'daily' | 'weekly'
-/** #296: when a fired run's spoken briefing gets spoken. */
-export type AgentSayMode = 'arrival' | 'visible'
 export interface AgentScheduleSpec {
   minutes?: number
   time?: string
@@ -932,17 +929,10 @@ export interface ScheduledAgent {
   schedule_type: AgentScheduleType
   schedule_spec: AgentScheduleSpec
   schedule_text: string
-  approval_policy: AgentPolicy
-  say_mode: AgentSayMode
   model: string
   effort: string
   /** #383: the agent's pinned sub-agent scope; '' = sub-agent: auto. */
   subagent_model: string
-  memory_enabled: boolean
-  /** #93: a scheduled run may ask the user a question and wait (its pinned
-   *  chat renders the card via the tape poll). */
-  allow_ask_user: boolean
-  retention: number
   notify_on_success: boolean
   enabled: boolean
   conversation_id: number
@@ -960,7 +950,9 @@ export interface AgentsPayload {
   retry: { retry_count: number; retry_backoff_minutes: number }
 }
 
-/** The edit/create form payload — the dialogue edits the whole record. */
+/** The edit/create form payload — the dialogue edits the whole record.
+ *  #1139: approval_policy / say_mode / memory_enabled / allow_ask_user /
+ *  retention are retired from the payload — the API rejects them (400). */
 export type AgentBody = Omit<
   ScheduledAgent,
   'id' | 'schedule_spec' | 'schedule_text' | 'running' | 'instructions' | 'chat_title' |

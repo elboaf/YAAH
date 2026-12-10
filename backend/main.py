@@ -2040,23 +2040,24 @@ async def _agent_view(agent: dict) -> dict:
 
 
 class AgentBody(BaseModel):
+    # #1139: scheduled agents v1 fires as a FIXED profile — every fire is
+    # autonomous, never speaks, starts from fresh context, keeps all runs,
+    # and never blocks on a question. The retired knobs (approval_policy,
+    # say_mode, memory_enabled, allow_ask_user, retention) are absent here
+    # on purpose: a client still sending one is rejected before the handler
+    # runs (FastAPI's extra="forbid" validation error), never a silent
+    # ignore. The stored columns stay as dead data.
+    model_config = {"extra": "forbid"}
+
     workspace: str = ""          # workspace path; "" = Default (home)
     name: str
     prompt: str
     schedule_type: str = "interval"          # interval | daily | weekly
     schedule_spec: dict = {}                 # see database.SCHEMA agents comment
-    approval_policy: str = "sandbox-only"    # sandbox-only | autonomous
-    # #296: when a fired run's spoken briefing gets spoken (default arrival).
-    say_mode: str = "arrival"
     model: str = ""                          # '' = active global model
     effort: str = ""                         # '' | provider-advertised effort
     # #383: the agent's pinned sub-agent scope ('' = sub-agent: auto).
     subagent_model: str = ""
-    memory_enabled: bool = True
-    # #93: agent-level opt-in — a scheduled run may ask the user a question
-    # (ask_user) and wait for the answer in its pinned chat.
-    allow_ask_user: bool = False
-    retention: int = 0                       # runs kept in the transcript; 0 = unlimited
     notify_on_success: bool = False
     enabled: bool = True
 
@@ -2114,10 +2115,8 @@ async def api_agents_add(body: AgentBody):
         raise HTTPException(status_code=400, detail="name is required")
     if not body.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt is required")
-    if body.approval_policy not in scheduler_mod.VALID_POLICIES:
-        raise HTTPException(status_code=400, detail="approval_policy must be sandbox-only or autonomous")
-    if body.say_mode not in scheduler_mod.VALID_SAY_MODES:
-        raise HTTPException(status_code=400, detail="say_mode must be arrival or visible")
+    # #1139: the retired knobs are rejected by extra="forbid" before the
+    # handler runs; the stored columns keep their schema defaults (dead data).
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
     # Direct world (#361): the pinned chat has no branch of its own - it runs
     # in the workspace tree.
@@ -2133,18 +2132,12 @@ async def api_agents_add(body: AgentBody):
         "prompt": body.prompt.strip(),
         "schedule_type": stype,
         "schedule_spec": spec,
-        "approval_policy": body.approval_policy,
-        # #296: fire-time speech policy.
-        "say_mode": body.say_mode,
         # #132: qualify a bare id — the agent's row must be self-describing
         # too (scheduler fires resolve through the same bare branch).
         "model": qualify_model_scope(body.model.strip()),
         "effort": body.effort.strip(),
         # #383: the pinned sub-agent scope, same complete-or-empty rule.
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
-        "memory_enabled": int(body.memory_enabled),
-        "allow_ask_user": int(body.allow_ask_user),
-        "retention": max(0, int(body.retention or 0)),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
         "conversation_id": conv_id,
@@ -2202,10 +2195,9 @@ async def api_agents_update(agent_id: str, body: AgentBody):
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    if body.approval_policy not in scheduler_mod.VALID_POLICIES:
-        raise HTTPException(status_code=400, detail="approval_policy must be sandbox-only or autonomous")
-    if body.say_mode not in scheduler_mod.VALID_SAY_MODES:
-        raise HTTPException(status_code=400, detail="say_mode must be arrival or visible")
+    # #1139: the retired knobs are rejected by extra="forbid" before the
+    # handler runs; a full-record replace leaves their stored (dead)
+    # columns untouched.
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
     fields = {
         "workspace": body.workspace,
@@ -2213,17 +2205,11 @@ async def api_agents_update(agent_id: str, body: AgentBody):
         "prompt": body.prompt.strip(),
         "schedule_type": stype,
         "schedule_spec": spec,
-        "approval_policy": body.approval_policy,
-        # #296: fire-time speech policy (full-record replace write path).
-        "say_mode": body.say_mode,
         # #132: qualify a bare id (full-record replace write path).
         "model": qualify_model_scope(body.model.strip()),
         "effort": body.effort.strip(),
         # #383: same rule on the full-record replace path.
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
-        "memory_enabled": int(body.memory_enabled),
-        "allow_ask_user": int(body.allow_ask_user),
-        "retention": max(0, int(body.retention or 0)),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
         # A schedule edit restarts the clock from now (never immediate).
