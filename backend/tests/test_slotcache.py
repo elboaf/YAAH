@@ -646,6 +646,32 @@ def _prefill_slot_payload(id_task=5):
              "n_prompt_tokens": 300}]
 
 
+def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
+                      extra=None):
+    """#1148 round 7: seed a #971 post-task record for THIS
+    conversation on ``slot_id`` under the fixture's child fingerprint -
+    the corroboration the no-memory bootstrap attribution requires.
+    ``extra`` adds ledger entries alongside the record; when the ledger
+    file already exists the entries are APPENDED (a test's own write
+    must not be clobbered)."""
+    ledger_path = tmp_path / "led.json"
+    boot = sc.boot_fingerprint(_models_payload()["data"][0])
+    record = {
+        "file": sc.conv_bin_name(conversation_id), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": boot,
+        "id_task_at_save": 5, "conversation_id": conversation_id,
+        "prompt_key": "sys-x.bin", "slot_target": slot_id, "ts": ts,
+    }
+    bins = [record] + list(extra or [])
+    if ledger_path.exists():
+        try:
+            bins = json.loads(ledger_path.read_text("utf-8")).get(
+                "bins", []) + bins
+        except ValueError:
+            pass
+    ledger_path.write_text(json.dumps({"bins": bins}), encoding="utf-8")
+
+
 def _multi_slot_payload(id_task=5, n_prompts=(309, 55936)):
     """#1148 live shape: a --parallel 2 child whose slot 0 holds the aux
     leftovers (small n_prompt_tokens) and slot 1 holds the conversation
@@ -817,6 +843,8 @@ async def test_first_message_bootstraps_base(monkeypatch, tmp_path, clean_env, r
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: the #971 record corroborating the landing (no-memory gate).
+    _seed_conv_record(tmp_path, 42)
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 
@@ -844,9 +872,10 @@ async def test_first_message_bootstraps_base(monkeypatch, tmp_path, clean_env, r
     saves = [f for _, f in router.posts]
     assert len(saves) == 1 and saves[0].startswith("sys-")
     assert not any("restore" in u for u, _ in router.posts)
-    # The ledger knows the BASE; the fingerprint is recorded post-save.
+    # The ledger knows the BASE (plus the round-7 seeded record); the
+    # fingerprint is recorded post-save.
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert [b["kind"] for b in ledger["bins"]] == ["base"]
+    assert [b["kind"] for b in ledger["bins"] if b["kind"] == "base"] == ["base"]
     # No torn-write temp left behind.
     assert not (tmp_path / "led.json.tmp").exists()
 
@@ -1624,6 +1653,10 @@ async def test_stale_sys_bin_dropped_and_fresh_base_bootstrapped(
         "http://h:8080/v1", "x2.m",
         {"bins": [dict(BASE, file=stale, prompt_key=stale)]},
     )
+    # Round 7: the #971 record corroborating the landing (no-memory
+    # gate), appended so the stale entry survives.
+    _seed_conv_record(tmp_path, 45, extra=[dict(BASE, file=stale,
+                                                prompt_key=stale)])
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
     router.fail_restores.add(stale)
@@ -1709,6 +1742,10 @@ async def test_stale_base_bin_dropped_and_bootstrapped(
         "http://h:8080/v1", "x2.m",
         {"bins": [dict(BASE, file=base, prompt_key=base)]},
     )
+    # Round 7: the #971 record corroborating the landing (no-memory
+    # gate), appended so the base entry survives.
+    _seed_conv_record(tmp_path, 46, extra=[dict(BASE, file=base,
+                                                prompt_key=base)])
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
     router.fail_restores.add(base)
@@ -1725,7 +1762,7 @@ async def test_stale_base_bin_dropped_and_bootstrapped(
     saves = [f for u, f in router.posts if "action=save" in u]
     assert saves and saves[0] == base
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert [b["file"] for b in ledger["bins"]] == [base]
+    assert [b["file"] for b in ledger["bins"] if b["kind"] == "base"] == [base]
 
 
 def test_build_payload_max_tokens_opt_in():
@@ -1836,6 +1873,9 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: mint 1's bootstrap needs a #971 record corroborating
+    # its landing (no-memory gate).
+    _seed_conv_record(tmp_path, 42)
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 
@@ -1850,10 +1890,14 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     assert len(chats) == 1
     assert chats[0]["messages"][0]["content"] == core + MEM
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    name = ledger["bins"][0]["file"]
+    name = [b["file"] for b in ledger["bins"] if b["kind"] == "base"][0]
 
     # Mint 2: NEW conversation, memory index changed in between. The name
     # survives the tail change: restore-only gate, zero aux chats.
+    # (Round 7: the #971 record corroborating mint 1's landing is
+    # seeded here - mint 1's own ledger write replaced the file, and
+    # the restore path itself needs no record.)
+    _seed_conv_record(tmp_path, 99)
     sc.reset_state()
     chats.clear()
     router.posts.clear()
@@ -1869,7 +1913,8 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     assert actions == ["erase", "restore"]  # pre-restore erase + the restore
     assert router.posts[-1][1] == name  # same persona bin, not a new one
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert [b["file"] for b in ledger["bins"]] == [name]  # ONE bin, not two
+    # ONE persona bin (the seeded #971 record is not a persona bin).
+    assert [b["file"] for b in ledger["bins"] if b["kind"] == "base"] == [name]
 
     # Mint 3: tail unchanged - still a restore, still the same single bin.
     sc.reset_state()
@@ -1970,6 +2015,8 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
     router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: the #971 record corroborating the bootstrap landing.
+    _seed_conv_record(tmp_path, 42)
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 
@@ -2128,6 +2175,8 @@ async def test_second_new_conversation_after_cold_bootstrap_restores(
     router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: the #971 record corroborating the first turn's landing.
+    _seed_conv_record(tmp_path, 42)
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
 

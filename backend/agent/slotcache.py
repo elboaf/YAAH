@@ -711,6 +711,32 @@ def boot_fingerprint(models_entry: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _record_slot(ledger: dict, conversation_id: int, boot: str):
+    """The desk the last #971 post-task record pinned for THIS
+    conversation under the CURRENT child, or None when no record
+    exists. The record is the only corroboration available when the
+    gate has no remembered slot (round 7): it names where the
+    conversation's last checkpoint landed, from an observation made
+    AFTER aux traffic, so it is evidence about the desk - never about
+    where a NEW bootstrap prefill landed. The boot filter is the
+    child-swap guard: a record under another child's fingerprint
+    names a desk that no longer exists."""
+    best = None
+    for entry in ledger.get("bins") or []:
+        if entry.get("kind") != "turn":
+            continue
+        if entry.get("conversation_id") != conversation_id:
+            continue
+        slot_target = entry.get("slot_target")
+        if slot_target is None:
+            continue
+        if entry.get("boot") != boot:
+            continue
+        if best is None or int(entry.get("ts") or 0) > int(best[0]):
+            best = (entry.get("ts"), slot_target)
+    return best[1] if best else None
+
+
 def decide(
     slot: dict | None,
     recorded: dict | None,
@@ -1289,6 +1315,31 @@ async def _gate_inner(
                     )
                     return
             else:
+                # Round 7 - the no-memory concurrent case. With no
+                # remembered slot there is no in-process memory to
+                # corroborate the landing (the ledger anchor path
+                # needs one), so the SOLE evidence is the size
+                # footprint - and a footprint is not an attribution:
+                # a sibling request that grew a desk during the same
+                # interval is indistinguishable from the bootstrap's
+                # landing. Require the ledger anchor to corroborate
+                # the replaced desk: the #971 post-task record for
+                # this conversation must be on this boot and name the
+                # same desk whose size changed to a new value. When
+                # attribution is uncertain (no record, or the record
+                # names another desk), skip the save - the next gate
+                # bootstraps again; a wrong BASE is worse than a
+                # missing one.
+                # The corroboration is the #971 post-task record:
+                # the most recent observation that named this
+                # conversation's desk. None -> unattributable. The
+                # ledger is RE-READ here: the branch-local `ledger`
+                # predates the aux prefill and a concurrent sibling's
+                # save may have landed a record since.
+                anchor = _record_slot(
+                    read_ledger(api_base, preset), conversation_id, boot
+                )
+
                 replaced = [
                     s
                     for s in (post_slots or [])
@@ -1296,7 +1347,7 @@ async def _gate_inner(
                     and post_sizes[s.get("id")] != pre_sizes[s.get("id")]
                     and post_sizes[s.get("id")] not in set(pre_sizes.values())
                 ]
-                if len(replaced) == 1:
+                if len(replaced) == 1 and replaced[0].get("id") == anchor:
                     # Attributable: the one desk whose context was
                     # REPLACED (its new size belongs to no other desk).
                     boot_observed = replaced[0]
@@ -1304,9 +1355,10 @@ async def _gate_inner(
                 else:
                     log.info(
                         "slotcache: bootstrap slot not attributable after "
-                        "the aux prefill (%d replacement(s) observed) - "
-                        "skipping the BASE save (#1148)",
-                        len(replaced),
+                        "the aux prefill (%d replacement(s) observed, "
+                        "ledger anchor %s) - skipping the BASE save "
+                        "(#1148)",
+                        len(replaced), anchor,
                     )
                     return
 
@@ -1336,6 +1388,10 @@ async def _gate_inner(
                     "boot": boot,
                     "id_task_at_save": boot_observed.get("id_task"),
                     "prompt_key": base_name,
+                    # #1148 round 7: the desk this save landed on, so
+                    # the NEXT gate (even with dead memory) has ledger
+                    # corroboration for the conversation's desk.
+                    "slot_target": boot_slot,
                     "ts": time.time(),
                 },
             )
@@ -1667,6 +1723,9 @@ async def _flush_inner(
             "boot": boot,
             "id_task_at_save": slot.get("id_task"),
             "prompt_key": base_name,
+            # #1148 round 7: the desk this checkpoint landed on - the
+            # ledger corroboration the no-memory bootstrap path needs.
+            "slot_target": slot.get("id"),
             "ts": time.time(),
         }
         ledger = _upsert_bin(ledger, entry)

@@ -139,12 +139,31 @@ def test_decide_keeps_legit_conv_bin():
     assert d["bin"] == "conv-42.bin"
 
 
+def _seed_record(tmp_path, conversation_id, slot_id, boot=None, ts=1):
+    """Seed the ledger with a #971 post-task record for THIS
+    conversation on ``slot_id`` - the corroboration the no-memory
+    bootstrap attribution requires (round 7)."""
+    if boot is None:
+        boot = _test_boot()
+    ledger_path = tmp_path / "led.json"
+    ledger_path.write_text(
+        json.dumps({"bins": [{
+            "file": sc.conv_bin_name(conversation_id), "kind": "turn",
+            "n_tokens": 900, "n_written": 900, "boot": boot,
+            "id_task_at_save": 5, "conversation_id": conversation_id,
+            "prompt_key": "sys-x.bin", "slot_target": slot_id, "ts": ts,
+        }]}),
+        encoding="utf-8",
+    )
+
 # ---------------------------------------------------------------------------
 # Fixtures (same shape as test_slotcache.py)
 # ---------------------------------------------------------------------------
 
 
 def _models_payload(args=None):
+    # Round 7: the seeded ledger records must carry THIS fingerprint,
+    # so the fixture's default args are part of the test contract.
     return {
         "data": [
             {
@@ -153,6 +172,11 @@ def _models_payload(args=None):
             }
         ]
     }
+
+
+def _test_boot():
+    """The boot fingerprint the router_cfg fixture's models serve."""
+    return sc.boot_fingerprint(_models_payload()["data"][0])
 
 
 def _slot_payload(id_task=5, n_prompt=1000):
@@ -288,6 +312,9 @@ async def test_gate_and_flush_target_conversation_slot(
     router.n_saved = 900  # a BASE-sized save, distinct from the conv bin's
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: the no-memory bootstrap attribution needs a #971 record
+    # corroborating the desk - seed one for conv 42 on slot 1.
+    _seed_record(tmp_path, 42, 1)
     chats: list = []
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
@@ -363,6 +390,8 @@ async def test_biggest_desk_fallback_when_memory_dead(
     router.slot = _multi_slot_payload()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: seed the #971 record corroborating the biggest desk.
+    _seed_record(tmp_path, 7, 1)
     chats: list = []
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
@@ -518,6 +547,8 @@ async def test_bootstrap_saves_the_observed_slot_not_the_pre_call_guess(
     router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: seed the #971 record corroborating slot 0 (the landing).
+    _seed_record(tmp_path, 60, 0)
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
@@ -553,6 +584,9 @@ async def test_flush_forces_save_when_baseline_unreliable(
     router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 5000))
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: seed the #971 record corroborating the bootstrap landing
+    # (slot 1); the test's own bins overwrite it right after the gate.
+    _seed_record(tmp_path, 61, 1)
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
     bins = {
         "bins": [
@@ -733,6 +767,8 @@ async def test_bootstrap_saves_the_small_changed_slot_not_the_big_untouched(
     router.n_saved = 900  # a BASE-sized save
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: seed the #971 record corroborating slot 0 (the landing).
+    _seed_record(tmp_path, 70, 0)
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
@@ -1197,12 +1233,11 @@ async def test_bootstrap_no_memory_concurrent_sibling_size_change_skips_save(
     """#1148 review round 7: the no-memory concurrent case. Slot 0
     stays at its aux-leftovers size (309) while a sibling request grows
     the untracked slot 1 (55936 -> 56836) during the bootstrap
-    interval. With NO remembered slot, the untracked-desk branch would
-    otherwise see one sole size-changed desk (slot 1) whose new size
-    belongs to no other desk and save it as BASE - but the change is
-    the sibling's footprint, not the bootstrap's landing (the tracked
-    desk never moved; the bootstrap is invisible at an equal size).
-    The save must be SKIPPED."""
+    interval. With NO remembered slot and NO ledger post-task record,
+    the untracked-desk branch has no corroboration for the landing -
+    a sole size change is a footprint, not an attribution (the
+    sibling's growth is indistinguishable from the bootstrap's) - so
+    the save must be SKIPPED."""
     router = _Router()
     # Pre-call: slot 0 holds the aux leftovers (309), slot 1 the
     # conversation (55936), both at id_task 5.
@@ -1249,4 +1284,110 @@ async def test_bootstrap_no_memory_concurrent_sibling_size_change_skips_save(
         "with no memory, a sole size change on the untracked desk is "
         "indistinguishable from a sibling's footprint - the save must "
         f"be skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_no_memory_ledger_anchor_on_replaced_desk_saves(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 7, positive control: the no-memory case with
+    a #971 post-task record pinning the replaced desk. The bootstrap
+    grew slot 1 into a size no other desk holds (replaced), and the
+    ledger's last conv record for THIS conversation names slot 1 -
+    memory-free but corroborated, so the save is attributable and
+    must target slot 1."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # A prior conv checkpoint for conv 81 pinned slot 1 (the #971
+    # record): the corroboration the untracked-desk branch needs.
+    _seed_record(tmp_path, 81, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
+    moved = {"v": False}
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=81,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves and saves[0][0].startswith("http://h:8080/slots/1?"), (
+        "the ledger anchor names the replaced desk - the save is "
+        f"attributable and must target slot 1, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_no_memory_ledger_anchor_on_other_desk_skips_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 7, negative control: the no-memory case whose
+    ledger record names a DIFFERENT desk than the one that changed.
+    The corroboration contradicts the footprint (the record says the
+    conversation's last checkpoint landed on slot 0 while slot 1 grew)
+    - the landing is not attributable and the save must be SKIPPED.
+    The pre-window's slot 0 keeps the aux leftovers' size (309) so the
+    post-window's slot 0 (56836) is a REPLACEMENT: without the anchor
+    gate the sole-replacement path would save slot 1."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The record pins slot 0 - a DIFFERENT desk than the one that grew.
+    _seed_record(tmp_path, 82, 0)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
+    moved = {"v": False}
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=82,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the ledger anchor names a different desk than the one that "
+        "changed - the save must be skipped, got "
+        f"{saves}"
     )
