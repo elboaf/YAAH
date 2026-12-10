@@ -79,6 +79,21 @@ describe('swapChatEmoji', () => {
     expect(swapChatEmoji('really \u{2049} yes')).toBe('really !? yes')
   })
 
+  it('translates presentation forms: VS16, skin tones, bare bases', () => {
+    // EMOJI_SEQ matches the maximal base+joiner run, so the twin lookup
+    // keys on the BASE code point. A VS16 presentation (‼️), a skin-tone
+    // modifier (👍🏻) and a bare base (➡ with no FE0F) must all
+    // translate - the exact-sequence map the first fix shipped silently
+    // DELETED these instead (found re-verifying CR #1147 round 2).
+    expect(swapChatEmoji('watch out \u{203C}\u{FE0F} now')).toBe('watch out !! now')
+    expect(swapChatEmoji('really \u{2049}\u{FE0F} yes')).toBe('really !? yes')
+    expect(swapChatEmoji('go \u{27A1} now')).toBe('go -> now')
+    expect(swapChatEmoji('nice \u{1F44D}\u{1F3FB} work')).toBe('nice +1 work')
+    expect(swapChatEmoji('Use \u{2B50}\u{FE0F}name\u{2B50} literally')).toBe(
+      'Use (star)name(star) literally',
+    )
+  })
+
   it('never emits a twin that markdown would re-parse (star)', () => {
     // ⭐name⭐ must stay literal - a bare `*` twin would become emphasis.
     const out = swapChatEmoji('Use \u{2B50}name\u{2B50} literally')

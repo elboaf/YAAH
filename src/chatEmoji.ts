@@ -46,9 +46,13 @@ const EMOJI_SEQ = new RegExp(EMOJI_BASE + JOINERS + '*|' + JOINERS + '+', 'gu')
  *  return untouched - no scan, no allocation. */
 const HAS_EMOJI = new RegExp(EMOJI_BASE + '|' + JOINERS, 'u')
 
-// Known glyphs -> text twin. The key includes any trailing joiner run so
-// ➡️ (arrow + FE0F) is matched as one entry. Twins are chosen so they
-// cannot be re-parsed as markdown syntax: a ⭐ pair must not become
+// Known glyph BASES -> text twin. The key is the bare base code point;
+// presentation joiners (VS16 emoji selector, skin-tone modifiers) are
+// ignored at lookup. EMOJI_SEQ matches the maximal base+joiner run, so an
+// exact-sequence map would miss the common presentations - ➡ bare, ‼️
+// with VS16, 👍 with a skin tone - and STRIP a twinned glyph instead of
+// translating it (CR #1147 round 2 verification). Twins are chosen so
+// they cannot be re-parsed as markdown syntax: a ⭐ pair must not become
 // emphasis (CR #1147), so the star twin is literal, never `*`.
 const GLYPH_TWINS: ReadonlyMap<string, string> = new Map([
   ['\u{2753}', '?'], // ❓ red question mark (the reported grill marker)
@@ -56,12 +60,12 @@ const GLYPH_TWINS: ReadonlyMap<string, string> = new Map([
   ['\u{2755}', '!'], // ❕ white exclamation mark
   ['\u{203C}', '!!'], // ‼ double exclamation
   ['\u{2049}', '!?'], // ⁉ exclamation question
-  ['\u{27A1}\u{FE0F}', '->'], // ➡️ right arrow (the reported reco marker)
-  ['\u{2B06}\u{FE0F}', '^'], // ⬆️ up arrow
-  ['\u{2B07}\u{FE0F}', 'v'], // ⬇️ down arrow
+  ['\u{27A1}', '->'], // ➡ right arrow (the reported reco marker)
+  ['\u{2B06}', '^'], // ⬆ up arrow
+  ['\u{2B07}', 'v'], // ⬇ down arrow
   ['\u{2705}', 'ok'], // ✅ green check
   ['\u{274C}', 'x'], // ❌ cross mark
-  ['\u{2714}\u{FE0F}', 'ok'], // ✔️ heavy check mark
+  ['\u{2714}', 'ok'], // ✔ heavy check mark
   ['\u{2B50}', '(star)'], // ⭐ star - literal, never `*` (CR #1147)
   ['\u{1F680}', '->'], // 🚀 rocket
   ['\u{1F525}', '!'], // 🔥 fire
@@ -184,7 +188,12 @@ export function swapChatEmoji(md: string): string {
       if (j > i && (codeLine || fence || link || inline)) break
       j++
     }
-    out += md.slice(i, j).replace(EMOJI_SEQ, (seq) => GLYPH_TWINS.get(seq) ?? '')
+    out += md
+      .slice(i, j)
+      .replace(
+        EMOJI_SEQ,
+        (seq) => GLYPH_TWINS.get(String.fromCodePoint(seq.codePointAt(0)!)) ?? '',
+      )
     i = j
   }
   // Space repair, scoped to gaps a conversion just left: collapse only
