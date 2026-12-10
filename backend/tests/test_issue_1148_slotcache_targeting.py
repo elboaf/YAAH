@@ -2024,22 +2024,31 @@ async def test_bootstrap_stale_reread_cannot_launder_replacement(
 async def test_flush_retains_checkpoint_when_record_and_probe_agree_without_measurement(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """#1148 review round 10 (thread re-flag): the disagreement test
-    covered record-vs-probe DISAGREEMENT, but the agreeing shape has
-    the same hole: the gate restores slot 1, the router places the main
-    completion on slot 0, and usage is ABSENT (no measurement at all).
-    The flush's probe then selects the remembered slot 1 (biggest-desk
-    cannot see the completion's leftovers), so record and probe AGREE -
-    and agreement is not attribution: it says both guess the same desk,
-    neither knows where the completion ran. The flush must RETAIN the
-    previous checkpoint instead of saving the agreed desk."""
+    """#1148 review round 11 (thread re-flag, rebuilt round 12): the
+    agreeing shape with a BUSY SIBLING and no measurement. The gate
+    restores into slot 1 (the biggest desk at gate time), so the record
+    names slot 1; the main completion then ran on slot 0 (the router's
+    placement) and slot 0 is STILL BUSY at flush (a sibling request is
+    mid-flight there). The flush's probe selects the remembered slot 1
+    (idle), so record and probe AGREE - but a busy sibling means the
+    completion's desk is not attributable, and usage is ABSENT (no
+    measurement at all). The flush must RETAIN the previous checkpoint
+    instead of saving the agreed desk. Round 11's guard checked
+    is_processing on the probe's SELECTED slot, which _select_slot can
+    never return busy - dead code; the guard now inspects the FULL
+    snapshot. The test asserts the gate and probe targets so the shape
+    is provably the agreeing one (round 11's test hit the
+    record-vs-probe disagreement branch instead and never exercised the
+    guard)."""
     router = _Router()
-    router.slot = _multi_slot_payload(id_task=5, n_prompts=(9000, 5000))
+    # Gate-time snapshot: slot 1 is the biggest (9000) - the gate's
+    # probe selects slot 1 and restores the BASE into it, so the record
+    # names slot 1. Slot 0 holds small leftovers (5000).
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(5000, 9000))
     router.n_saved = 900
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
-    _seed_record(tmp_path, 98, 1)
     sc._write_ledger(
         API.rstrip("/"), PRESET,
         {"bins": [dict(BASE, file=base_name, prompt_key=base_name)]},
@@ -2049,14 +2058,15 @@ async def test_flush_retains_checkpoint_when_record_and_probe_agree_without_meas
         model="", effort="", conversation_id=98,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
     )
-    # The gate restored into slot 1 (biggest at gate time), so the
-    # record names slot 1. The main completion then ran on slot 0 (the
-    # router's placement) and its slot went busy; the flush's probe
-    # cannot select a busy desk, and with the completion's leftovers
-    # below the bin size biggest-desk cannot see them either - it picks
-    # the remembered slot 1. usage is ABSENT: no measurement exists, so
-    # record and probe agree on slot 1 without any evidence about the
-    # completion's desk. The checkpoint must be retained.
+    # The gate targeted slot 1: every restore POST went to /slots/1.
+    gate_restores = [u for u, f in router.posts if "action=restore" in u]
+    assert gate_restores and all(
+        u.startswith("http://h:8080/slots/1?") for u in gate_restores
+    ), f"the gate must restore into slot 1 (the biggest desk), got {router.posts}"
+    # The main completion ran on slot 0 (the router's placement) and
+    # slot 0 is STILL BUSY at flush - a sibling request is mid-flight
+    # there. Slot 1 (the record's desk) stays idle with the leftover
+    # size. usage is ABSENT: no measurement exists.
     router.slot = [
         {"id": 0, "is_processing": True, "id_task": 7,
          "n_prompt_tokens": 200},
@@ -2068,10 +2078,14 @@ async def test_flush_retains_checkpoint_when_record_and_probe_agree_without_meas
         model="", effort="", conversation_id=98, system_prompt=SP,
         usage=None, tools=TOOLS,
     )
+    # The flush's probe selected slot 1 (the remembered, idle desk): the
+    # only POSTs are the retain path's bookkeeping - no save. (With the
+    # round-11 dead guard this shape SAVED slot 1: the agreeing idle
+    # desk was photographed while a sibling was busy.)
     saves = [(u, f) for u, f in router.posts if "action=save" in u]
     assert saves == [], (
-        "no measurement and the record's agreement is not evidence of "
-        "where the completion ran (it may have run on the busy slot 0) "
-        "- the previous checkpoint must be retained, not overwritten, "
-        f"got {saves}"
+        "no measurement, the record and probe agree on slot 1, but a "
+        "sibling is busy on slot 0 - the completion's desk is not "
+        "attributable and the previous checkpoint must be retained, "
+        f"not overwritten, got {saves}"
     )
