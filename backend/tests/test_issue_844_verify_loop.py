@@ -496,10 +496,11 @@ async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
     the run hostage past Stop. Successful checkpoints must stay awaited,
     and the cancelled save attempt must be torn down, not orphaned.
 
-    #1148 reordered the turn tail: the checkpoint now runs AFTER the
-    verifier (and title), so by the Stop the verifier has already run -
+    #1148 kept the checkpoint BEFORE the auxiliary completions (the
+    targeting fix moved the save to the conversation's tracked slot,
+    not the ordering), so by the Stop the verifier has NOT run yet -
     the test's invariant is that the CANCELLED checkpoint settles the
-    turn, not that the verifier never ran."""
+    turn, and that the aux calls after it never fire."""
     import backend.agent.slotcache as slotcache
     from backend.db.database import create_conversation, update_conversation
 
@@ -524,8 +525,8 @@ async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
     verifier_calls = {"n": 0}
 
     async def fake_verifier(*a, **k):
-        # #1148: the verifier runs BEFORE the checkpoint now, so it has
-        # already completed when the Stop lands inside the flush.
+        # #1148: the checkpoint runs BEFORE the verifier, so a Stop
+        # inside the flush means the verifier never runs.
         verifier_calls["n"] += 1
         return {"passed": True, "error": None, "usage": None}
 
@@ -549,13 +550,15 @@ async def test_stop_during_checkpoint_save_settles_turn_as_stopped(
     events = await asyncio.wait_for(drained, 5)
 
     types = [e["type"] for e in events]
-    # The turn settles as a user stop - no done, no hang. The verifier
-    # already ran (it precedes the checkpoint under #1148's ordering).
+    # The turn settles as a user stop - no done, no hang. The checkpoint
+    # precedes the verifier (#1148's ordering: save the clean prefix
+    # before any aux completion can reuse the slot), so the Stop inside
+    # the flush means the verifier never ran.
     assert types.count("stopped") == 1
     assert "done" not in types
     assert calls["flush"] == 1, "checkpoint must have been reached"
     assert calls["flush_done"] == 0, "the save attempt must be torn down"
-    assert verifier_calls["n"] == 1, "the verifier runs before the checkpoint"
+    assert verifier_calls["n"] == 0, "the verifier runs after the checkpoint"
 
 @pytest.mark.asyncio
 async def test_stop_during_post_task_refresh_settles_turn_as_stopped(

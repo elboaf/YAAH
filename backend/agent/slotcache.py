@@ -361,6 +361,34 @@ def conv_bin_name(conversation_id: int) -> str:
     return f"conv-{int(conversation_id)}.bin"
 
 
+def _n_obs(slot: dict | None) -> int:
+    """The slot's observed prompt size, 0 when absent/unparseable."""
+    try:
+        return int((slot or {}).get("n_prompt_tokens") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _conv_bin_rejected(conv_tokens: int, base_tokens: int, observed: int) -> str | None:
+    """#1148 junk-bin signature: a conv bin banked at the BASE's token
+    size, or far below the conversation's last-known size, is aux
+    leftovers - never a restore candidate.
+
+    ``observed`` is the slot's n_prompt_tokens (the conversation's real
+    size while the slot holds it; 0 when unknown - no soft check then).
+    ``base_tokens`` is the BASE entry's size. Returns a log reason, or
+    None when the bin is a legitimate checkpoint: a small conversation
+    whose bin matches what the slot observes is real, never junk."""
+    if base_tokens and conv_tokens == base_tokens:
+        return f"matches the BASE token size ({base_tokens})"
+    if observed and conv_tokens < observed // 4:
+        return (
+            f"far below the last-known conversation size "
+            f"({conv_tokens} < {observed})"
+        )
+    return None
+
+
 def _bin_entry(ledger: dict, name: str) -> dict | None:
     for entry in ledger.get("bins", []):
         if entry.get("file") == name:
@@ -548,6 +576,9 @@ async def _probe(api_base: str, preset: str):
     slots = [s for s in snapshot if isinstance(s, dict)]
     if not slots:
         return None
+    # The full snapshot rides along: callers that target an explicit
+    # slot need to verify that slot against the SAME observation
+    # (#1148 review round 2 - _record_post_task).
     # #1148: the conversation's slot, not snapshot[0]. On a --parallel 2
     # child /slots returns every slot and the router parks requests
     # wherever it likes (the small aux completions land on slot 0, the
@@ -567,7 +598,7 @@ async def _probe(api_base: str, preset: str):
         # Every slot of the child is mid-task: probing now would read a
         # moving target. Degrade exactly like the old is_processing bail.
         return None
-    return entry, slot
+    return entry, slot, slots
 
 
 def _select_slot(
@@ -733,17 +764,20 @@ def decide(
         # is the hardcoding bug's signature (the saved slot held the aux
         # prefill's leftovers, not the conversation). It restores as
         # junk, so it is never a restore candidate - fall through to the
-        # BASE. The soft half (far below the last-known size) needs the
-        # slot's observed size and lives at the restore site.
+        # BASE. The soft half (far below the conversation's last-known
+        # size, review round 2) uses the slot's observed n_prompt_tokens
+        # - the conversation's real size while the slot holds it.
         base_entry_tokens = int(base_entry.get("n_tokens") or 0) if base_entry else 0
-        if (
-            base_entry
-            and int(conv_entry.get("n_tokens") or 0) == base_entry_tokens
-        ):
+        reason = _conv_bin_rejected(
+            int(conv_entry.get("n_tokens") or 0),
+            base_entry_tokens,
+            _n_obs(slot),
+        )
+        if reason:
             log.info(
-                "slotcache: conv bin %s matches the BASE token size "
-                "(%d) - treating it as junk, not restoring it (#1148)",
-                conv_entry.get("file"), base_entry_tokens,
+                "slotcache: conv bin %s %s - treating it as junk, not "
+                "restoring it (#1148)",
+                conv_entry.get("file"), reason,
             )
         else:
             return {
@@ -928,7 +962,7 @@ async def _gate_inner(
             probed = await _probe(api_base, preset)
             if probed is None:
                 return
-        models_entry, slot = probed
+        models_entry, slot, _slots_snapshot = probed
         boot = boot_fingerprint(models_entry)
         ledger = read_ledger(api_base, preset)
         decision = decide(
@@ -1095,11 +1129,48 @@ async def _gate_inner(
                     "slotcache: base prefill %s failed: %s", base_name, e
                 )
                 return
+            # #1148 review round 2: the aux prefill ran under the
+            # router's placement - it is NOT guaranteed to have landed
+            # on the slot the probe selected. Observe where it actually
+            # parked BEFORE saving: the pre-call probe selection is a
+            # guess, and saving the wrong desk banks the old leftover
+            # as the new BASE. The post-call probe re-selects under the
+            # same rules (tracked slot while valid, biggest-desk when
+            # the memory is dead); when it cannot observe a slot, do
+            # not guess - skip the BASE save (the next gate bootstraps
+            # again; a wrong BASE is worse than a missing one).
+            boot_slot = None
+            boot_observed = slot  # fallback: the pre-call probe's slot
+            try:
+                post = await _probe(api_base, preset)
+                if post is not None:
+                    boot_observed = post[1]
+                    boot_slot = post[1].get("id")
+            except (_Degraded, httpx.HTTPError) as e:
+                log.warning("slotcache: post-bootstrap probe failed: %s", e)
+            if boot_slot is None:
+                # The re-probe could not observe a slot (degraded child).
+                # Fall back to the pre-call probe's slot ONLY while the
+                # memory still trusts it; otherwise do not guess - a
+                # wrong BASE is worse than a missing one.
+                state = _SLOT_STATE.get(key) or {}
+                if state.get("boot") == boot and state.get("slot") is not None:
+                    boot_observed = dict(slot, id=state.get("slot"))
+                    boot_slot = state.get("slot")
+                    log.info(
+                        "slotcache: post-bootstrap probe degraded - keeping "
+                        "the tracked slot %s (#1148)", boot_slot,
+                    )
+                else:
+                    log.info(
+                        "slotcache: bootstrap slot not observable after the "
+                        "aux prefill - skipping the BASE save (#1148)"
+                    )
+                    return
             try:
                 # #1148: the aux prefill above ran under the router's
-                # placement; the BASE is saved from the slot the probe
-                # selected (tracked / biggest-desk), not hardcoded 0.
-                boot_slot = slot.get("id")
+                # placement; the BASE is saved from the OBSERVED slot,
+                # not hardcoded 0 and not the pre-call guess.
                 save_resp = await _slot_action(
                     api_base, preset, boot_slot, "save", filename=base_name
                 )
@@ -1119,7 +1190,7 @@ async def _gate_inner(
                     "n_tokens": n_saved_base,
                     "n_written": _validated_n_written(save_resp, n_saved_base),
                     "boot": boot,
-                    "id_task_at_save": slot.get("id_task"),
+                    "id_task_at_save": boot_observed.get("id_task"),
                     "prompt_key": base_name,
                     "ts": time.time(),
                 },
@@ -1320,7 +1391,7 @@ async def _flush_inner(
             probed = await _probe(api_base, preset)
             if probed is None:
                 return
-        models_entry, slot = probed
+        models_entry, slot, _slots_snapshot = probed
         boot = boot_fingerprint(models_entry)
         ledger = read_ledger(api_base, preset)
         bin_name = conv_bin_name(conversation_id)
@@ -1358,32 +1429,40 @@ async def _flush_inner(
                 measured = int(usage.get("prompt_tokens"))
             except (TypeError, ValueError):
                 measured = None
-        # #1148: the growth baseline is the ledger's conv entry ONLY
-        # while it is honest (same prompt head AND a size that still
-        # matches what the targeted slot observes). After the hardcoding
-        # fix a bin can be restored from a cold child whose observed
-        # size disagrees with the record; a stale baseline would then
-        # skip a save the conversation still needs. The slot's own
-        # n_prompt_tokens (the conversation's real size, tracked per
-        # #1148) is the authoritative baseline when it disagrees.
+        # #1148: the growth baseline is the SAVED BIN's state. When the
+        # slot's observation DISAGREES with the ledger's recorded size,
+        # the delta measured against the record is meaningless - a bin at
+        # 5000 tokens vs an observation of 6000 would report zero growth
+        # and skip the save forever, and later turns repeat the trick
+        # while the bin stays at 5000 (the observation keeps chasing the
+        # record). An unreliable baseline FORCES the save: growth stays
+        # None and the skip below cannot fire. The skip is preserved for
+        # the honest case - a baseline that matches the observation with
+        # genuine growth under the threshold (ADR-0034's bounded
+        # staleness).
         baseline_tokens = int(prev_entry.get("n_tokens") or 0) if prev_entry else None
         try:
             observed_prompt = int(slot.get("n_prompt_tokens") or 0)
         except (TypeError, ValueError):
             observed_prompt = 0
-        if (
+        baseline_unreliable = bool(
             baseline_tokens is not None
             and observed_prompt > 0
             and observed_prompt != baseline_tokens
-        ):
+        )
+        if baseline_unreliable:
             log.info(
                 "slotcache: conv %s ledger size %d vs slot-observed %d - "
-                "the slot wins as the growth baseline (#1148)",
+                "the baseline is unreliable, forcing the save (#1148)",
                 conversation_id, baseline_tokens, observed_prompt,
             )
-            baseline_tokens = observed_prompt
         growth = None
-        if prev_entry is not None and measured is not None and baseline_tokens is not None:
+        if (
+            prev_entry is not None
+            and measured is not None
+            and baseline_tokens is not None
+            and not baseline_unreliable
+        ):
             growth = measured - baseline_tokens
         if (
             prev_entry is not None
@@ -1489,7 +1568,31 @@ async def _record_post_task(
         # the hot-check requires boot+id_task equality, which a dead child
         # cannot satisfy.
         return None
-    models_entry, slot = probed
+    models_entry, slot, _slots_snapshot = probed
+    # #1148 review round 2: an explicit slot_target must be OBSERVED on
+    # the same child before the record publishes its fingerprint. The
+    # re-probe's own selection can differ from the target (the target
+    # went busy and _select_slot fell back to another idle desk), and a
+    # record mixing one slot's id_task with another slot's id would send
+    # the next gate to the wrong desk. When the target is not in the
+    # snapshot, keep the prior record (the next gate treats the slot as
+    # cold - conservative, never wrong).
+    if slot_target is not None:
+        target = next(
+            (s for s in _slots_snapshot if s.get("id") == slot_target), None
+        )
+        if target is None:
+            log.info(
+                "slotcache: target slot %s not observable at re-probe - "
+                "keeping the prior record for conv %s (#1148)",
+                slot_target, conversation_id,
+            )
+            return None
+        # The task id and the slot id must come from the SAME desk:
+        # publish the target's own observation, never the re-probe's
+        # selection (which can fall back to another idle desk while the
+        # target went busy between the action and this re-probe).
+        slot = target
     boot = boot_fingerprint(models_entry)
     key = _state_key(api_base, preset)
     prev = _SLOT_STATE.get(key) or {}
@@ -1519,8 +1622,9 @@ async def _record_post_task(
         "id_task": slot.get("id_task"),
         "prompt_key": prompt_key,
         # #1148: the conversation's desk, for the next gate's probe.
-        # An explicit action target wins (the record follows the action
-        # that just ran); otherwise the re-probe's own selection.
+        # An explicit action target wins - and it was verified to be the
+        # observed slot above, so id_task and slot come from the same
+        # desk; otherwise the re-probe's own selection.
         "slot": slot_target if slot_target is not None else slot.get("id"),
     }
     _SLOT_STATE[key] = record

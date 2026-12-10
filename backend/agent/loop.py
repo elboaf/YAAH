@@ -3888,14 +3888,47 @@ async def _run_agent_claimed(
                             "Try shortening the request or splitting it into smaller steps.]",
                         }
                     )
-                # (#1148: the turn-end slot-cache flush moved AFTER the
-                # auxiliary completions below - verifier, then title. The
-                # pre-fix inline flush ran before them under the slot-0
-                # assumption; with the router's real slot placement the
-                # side calls park their leftovers on whichever desk the
-                # router picks, so the save must follow them and target
-                # the conversation's tracked slot. See slotcache.py's
-                # slot-semantics block.)
+                # Issue #557 (restored by #963, RETARGETED by #1148): the
+                # turn-end slot-cache checkpoint - save the just-finished
+                # conversation's single conv bin (the persona's BASE was
+                # already banked at the gate's bootstrap) - runs BEFORE the
+                # auxiliary completions below (verifier, then title). The
+                # side calls are real model completions: on a multi-slot
+                # child the router can park them on the conversation's
+                # slot, and a remembered slot id does NOT preserve its
+                # earlier contents - a save after them could photograph
+                # the aux leftovers as the conv bin. Saving first keeps
+                # the bin the clean conversation prefix. #1148's fix is
+                # the TARGETING: flush() saves the conversation's tracked
+                # slot, never a hardcoded slot 0, so the pre-fix ordering's
+                # slot-0 assumption is gone and save-before-aux is safe
+                # again. It must also run on every path that settles the
+                # turn from here - a Stop during verification or a
+                # verification loop bounded by max_steps still passes
+                # through this checkpoint. Awaited INLINE - the next turn's
+                # gate must observe the post-save fingerprint; a detached
+                # save would race a fast follow-up turn. Raced against
+                # cancel_ev (#965 review) so a Stop pressed mid-save
+                # settles the turn as `stopped` immediately: the save POST
+                # carries a 30 s timeout and probes add more delay, and an
+                # unraced inline await held the run hostage past Stop. A
+                # checkpoint that finishes first is still fully awaited
+                # (the next gate depends on it); the loser of the race is
+                # torn down.
+                if include_history:
+                    await _race_model_call(
+                        asyncio.create_task(
+                            slotcache.flush(
+                                model=model_override,
+                                effort=effort_override,
+                                conversation_id=conversation_id,
+                                system_prompt=system_prompt,
+                                usage=state.get("usage"),
+                                tools=tools,
+                            )
+                        ),
+                        cancel_ev,
+                    )
                 # #844 Stage C: gate completion on the post-turn verifier. The
                 # model marks its own stop (no more tool calls); the verifier
                 # independently audits the durable objective against real
@@ -3990,40 +4023,6 @@ async def _run_agent_claimed(
                 )
                 if title:
                     yield _ndjson({"type": "title", "title": title})
-                # Issue #557 (restored by #963, REORDERED by #1148): the
-                # turn-end slot-cache checkpoint - save the just-finished
-                # conversation's single conv bin (the persona's BASE was
-                # already banked at the gate's bootstrap) - runs AFTER the
-                # auxiliary completions (verifier, then title), not before
-                # them. With the router's real slot placement (#1148) the
-                # side calls' leftovers land wherever the router parks
-                # them, and flush() targets the conversation's tracked
-                # slot, so ordering the save after them keeps the photo
-                # clean: the bin holds the conversation prefix, and the
-                # pre-fix inline flush's slot-0 assumption is gone. Awaited
-                # INLINE - the next turn's gate must observe the post-save
-                # fingerprint; a detached save would race a fast follow-up
-                # turn. Raced against cancel_ev (#965 review) so a Stop
-                # pressed mid-save settles the turn as `stopped`
-                # immediately: the save POST carries a 30 s timeout and
-                # probes add more delay, and an unraced inline await held
-                # the run hostage past Stop. A checkpoint that finishes
-                # first is still fully awaited (the next gate depends on
-                # it); the loser of the race is torn down.
-                if include_history:
-                    await _race_model_call(
-                        asyncio.create_task(
-                            slotcache.flush(
-                                model=model_override,
-                                effort=effort_override,
-                                conversation_id=conversation_id,
-                                system_prompt=system_prompt,
-                                usage=state.get("usage"),
-                                tools=tools,
-                            )
-                        ),
-                        cancel_ev,
-                    )
                 # Issue #971: the verifier + title completions above ADVANCE
                 # the slot's id_task; flush() records the post-save
                 # fingerprint inline, but the turn's model activity is only

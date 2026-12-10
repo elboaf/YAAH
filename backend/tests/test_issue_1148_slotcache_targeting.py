@@ -439,3 +439,235 @@ async def test_flush_growth_baseline_follows_slot_observation(
         "slot observes a far bigger conversation"
     )
     assert saves[0][0].startswith("http://h:8080/slots/1?")
+
+# ---------------------------------------------------------------------------
+# Review round 2: ordering, soft size check, observed bootstrap slot,
+# forced save on unreliable baseline, same-desk task record
+# ---------------------------------------------------------------------------
+
+
+def test_decide_rejects_conv_bin_far_below_observed_size():
+    """#1148 review round 2 (soft half): a conv bin far below the
+    conversation's last-known size is aux leftovers even when its size
+    differs from the BASE's. The gate must fall back to the BASE.
+    A legitimate SMALL conversation (bin matches what the slot observes)
+    stays eligible."""
+    base = dict(BASE, n_tokens=900)
+    # Junk shape from the review: BASE 900, conv bin 309, slot observes
+    # 55936 -> 309 < 55936/4 -> reject.
+    junk = dict(base, file="conv-50.bin", kind="turn", n_tokens=309,
+                conversation_id=50, prompt_key="sys-x.bin")
+    d = sc.decide(
+        {"id_task": 99, "n_prompt_tokens": 55936},
+        None, "bootA", _led(base, junk), 50, False, "sys-x.bin",
+    )
+    assert d["action"] == "restore" and d["bin"] == "sys-x.bin"
+    # Legit small conversation: bin 309, slot observes 400 -> keep.
+    small = dict(base, file="conv-51.bin", kind="turn", n_tokens=309,
+                 conversation_id=51, prompt_key="sys-x.bin")
+    d = sc.decide(
+        {"id_task": 99, "n_prompt_tokens": 400},
+        None, "bootA", _led(base, small), 51, False, "sys-x.bin",
+    )
+    assert d["action"] == "restore" and d["bin"] == "conv-51.bin"
+    # No observation (slot size unknown): the soft check stays silent.
+    d = sc.decide(
+        {"id_task": 99},
+        None, "bootA", _led(base, junk), 50, False, "sys-x.bin",
+    )
+    assert d["action"] == "restore" and d["bin"] == "conv-50.bin"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_saves_the_observed_slot_not_the_pre_call_guess(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 2: the aux bootstrap prefill can park on a
+    DIFFERENT slot than the pre-call probe selected. The BASE save must
+    target the slot observed AFTER the call, not the guess."""
+    router = _Router()
+    # Pre-call: biggest desk is slot 1 (55936) - the probe selects it.
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        # The router parked the prefill on slot 0: swap the snapshot so
+        # the post-call probe observes slot 0 as the biggest desk.
+        router.slot = _multi_slot_payload(id_task=6, n_prompts=(70000, 309))
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=60,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves, "the BASE save must have run"
+    assert saves[0][0].startswith("http://h:8080/slots/0?"), (
+        f"the BASE must be saved from the OBSERVED slot, got {saves[0][0]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_forces_save_when_baseline_unreliable(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 2: the ledger's conv entry says 6000 but the
+    slot observes 5000 (the bin is AHEAD of what the slot holds). The
+    dangerous shape: measured against the record the growth is negative
+    or zero and the skip guard would keep the stale bin forever while
+    later turns repeat the trick. The disagreement forces the save."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 5000))
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    bins = {
+        "bins": [
+            dict(BASE, file=base_name, prompt_key=base_name),
+            dict(BASE, file="conv-61.bin", kind="turn", prompt_key=base_name,
+                 n_tokens=6000, conversation_id=61),
+        ]
+    }
+    # Establish the record for this conversation (gate).
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=61,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    sc._write_ledger(API.rstrip("/"), PRESET, bins)
+    router.posts.clear()
+    # The turn's last call observed 6000 - the SAME number the ledger
+    # recorded: against the record the growth is 0 (< 512, would skip),
+    # but the slot observes 5000 - the baseline is unreliable, so the
+    # save is forced.
+    await sc.flush(
+        model="", effort="", conversation_id=61, system_prompt=SP,
+        usage={"prompt_tokens": 6000}, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves and saves[0][1] == "conv-61.bin", (
+        "an unreliable baseline (ledger vs slot disagreement) must force "
+        "the save instead of comparing the prompt with itself"
+    )
+
+
+@pytest.mark.asyncio
+async def test_record_post_task_never_mixes_slots(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 2: when the explicit slot_target went busy and
+    the re-probe fell back to another desk, the record must NOT publish
+    the fallback slot's id_task under the target's id. Either the
+    target is observed (record follows it) or the prior record stays."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    # Prior record: the conversation owns slot 1.
+    sc._SLOT_STATE[key] = {"boot": "bootX", "conversation_id": 62,
+                           "id_task": 7, "prompt_key": "pk", "slot": 1}
+    # The re-probe sees slot 1 BUSY: _select_slot falls back to slot 0.
+    router.slot = [
+        {"id": 0, "is_processing": False, "id_task": 11, "n_prompt_tokens": 309},
+        {"id": 1, "is_processing": True, "id_task": 8, "n_prompt_tokens": 55936},
+    ]
+    rec = await sc._record_post_task(
+        API.rstrip("/"), PRESET, 62, "pk", slot_target=1,
+    )
+    assert rec is None, "the target slot is not observable - keep the prior record"
+    assert sc._SLOT_STATE[key]["id_task"] == 7, (
+        "the record must not publish another desk's id_task"
+    )
+    # Same-desk case: the target IS in the snapshot -> record follows it.
+    # (The prior record's boot must match the snapshot's child, or the
+    # child-change invalidation fires first - that is #971's rule.)
+    models = router.models["data"][0]
+    sc._SLOT_STATE[key]["boot"] = sc.boot_fingerprint(models)
+    router.slot = _multi_slot_payload(id_task=9, n_prompts=(309, 55936))
+    rec = await sc._record_post_task(
+        API.rstrip("/"), PRESET, 62, "pk", slot_target=1,
+    )
+    assert rec is not None
+    assert rec["slot"] == 1 and rec["id_task"] == 9
+
+
+@pytest.mark.asyncio
+async def test_flush_save_precedes_aux_completions(
+    tmp_path, monkeypatch,
+):
+    """#1148 review round 2 (loop.py ordering): the turn-end checkpoint
+    must run BEFORE the verifier and the title call - a remembered slot
+    id does not preserve its contents, so an aux completion that reuses
+    the conversation's slot would corrupt a save made after it."""
+    import json as _json
+
+    from backend.agent import loop
+    from backend.db.database import create_conversation, update_conversation
+
+    class FakeStream:
+        """Async iterator over preset stream events."""
+
+        def __init__(self, events):
+            self._events = list(events)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._events:
+                raise StopAsyncIteration
+            return self._events.pop(0)
+
+    async def collect(agent_gen):
+        out = []
+        async for e in agent_gen:
+            out.append(_json.loads(e))
+        return out
+
+    cid = await create_conversation("ordering check")
+    await update_conversation(cid, session_goal="do the thing")
+    # A real (non-"New chat") title makes the title path skip the model
+    # call; patch the meta read so the ordering test observes the title
+    # step's call site deterministically.
+    _real_meta = loop.get_conversation_meta
+
+    async def _meta_with_title(conversation_id):
+        meta = dict(await _real_meta(conversation_id) or {})
+        meta["title"] = "Fix bug A"
+        return meta
+
+    monkeypatch.setattr(loop, "get_conversation_meta", _meta_with_title)
+    ws = str(tmp_path)
+
+    order: list[str] = []
+
+    async def fake_flush(**kwargs):
+        order.append("flush")
+
+    async def fake_verifier(*a, **k):
+        order.append("verifier")
+        return {"passed": True, "error": None, "usage": None}
+
+    monkeypatch.setattr(loop.slotcache, "flush", fake_flush)
+    monkeypatch.setattr(loop.verify, "run_completion_verifier", fake_verifier)
+
+    async def fake_chat(messages, tools=None, stream=True, model="",
+                        effort=None, max_tokens=None):
+        if not stream:
+            order.append("title")
+            return {"choices": [{"message": {"content": "Order Check"}}]}
+        return FakeStream(
+            [{"type": "content", "text": "Done"}, {"type": "finish"}]
+        )
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+
+    events = await collect(loop.run_agent(cid, "Fix bug A", ws))
+    assert [e["type"] for e in events].count("done") == 1
+    assert order == ["flush", "verifier", "title"], (
+        f"the checkpoint must precede the aux completions, got {order}"
+    )
