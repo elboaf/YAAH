@@ -154,11 +154,6 @@ export function ensurePeleEngine(): Promise<void> {
   return engineReady
 }
 
-/** Test seam: pretend the engine is already loaded (or not). */
-export function __setPeleEngineReady(p: Promise<void> | null): void {
-  engineReady = p
-}
-
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 /**
@@ -172,8 +167,6 @@ export function verifySvg(svg: string): SVGSVGElement | null {
   if (doc.getElementsByTagName('parsererror').length > 0) return null
   const root = doc.documentElement
   if (root === null || root.tagName !== 'svg' || root.namespaceURI !== SVG_NS) return null
-  // documentElement is the ONLY element allowed: a second top-level node
-  // (sibling text is fine - whitespace) means this is not one clean diagram.
   const all = root.getElementsByTagName('*')
   for (let i = 0; i < all.length; i++) {
     const el = all[i]
