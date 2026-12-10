@@ -1129,44 +1129,124 @@ async def _gate_inner(
                     "slotcache: base prefill %s failed: %s", base_name, e
                 )
                 return
-            # #1148 review round 2: the aux prefill ran under the
+            # #1148 review rounds 2/3: the aux prefill ran under the
             # router's placement - it is NOT guaranteed to have landed
-            # on the slot the probe selected. Observe where it actually
-            # parked BEFORE saving: the pre-call probe selection is a
-            # guess, and saving the wrong desk banks the old leftover
-            # as the new BASE. The post-call probe re-selects under the
-            # same rules (tracked slot while valid, biggest-desk when
-            # the memory is dead); when it cannot observe a slot, do
-            # not guess - skip the BASE save (the next gate bootstraps
-            # again; a wrong BASE is worse than a missing one).
+            # on the slot the pre-call probe selected. Observe where it
+            # actually parked BEFORE saving, from ATTRIBUTABLE evidence
+            # only. The re-probe's own selection proves nothing about a
+            # small prefill's landing: biggest-desk names the untouched
+            # big desk, not the desk a small prefill landed on (round
+            # 3). Two observations carry evidence:
+            # - the in-process memory (the tracked slot): while the
+            #   boot fingerprint is unchanged it says which desk the
+            #   conversation owns - the save targets it, whatever the
+            #   sizes did across the call (the prefill is a
+            #   full-context replacement; the router's prefix-match
+            #   can even leave the desk's size unchanged).
+            # - with no memory, the single desk whose size CHANGED to a
+            #   size no other desk holds: one prefill cannot have
+            #   touched two desks, and a desk that changed into another
+            #   desk's size swapped content with it (sibling activity),
+            #   never the bootstrap's landing.
+            # When attribution is uncertain or ambiguous, do not guess -
+            # skip the BASE save (the next gate bootstraps again; a
+            # wrong BASE is worse than a missing one).
             boot_slot = None
             boot_observed = slot  # fallback: the pre-call probe's slot
+            post_slots = None
             try:
                 post = await _probe(api_base, preset)
                 if post is not None:
+                    post_slots = post[2]
                     boot_observed = post[1]
-                    boot_slot = post[1].get("id")
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: post-bootstrap probe failed: %s", e)
-            if boot_slot is None:
-                # The re-probe could not observe a slot (degraded child).
-                # Fall back to the pre-call probe's slot ONLY while the
-                # memory still trusts it; otherwise do not guess - a
-                # wrong BASE is worse than a missing one.
-                state = _SLOT_STATE.get(key) or {}
-                if state.get("boot") == boot and state.get("slot") is not None:
-                    boot_observed = dict(slot, id=state.get("slot"))
-                    boot_slot = state.get("slot")
+            state = _SLOT_STATE.get(key) or {}
+            remembered = (
+                state.get("slot")
+                if state.get("boot") == boot and state.get("slot") is not None
+                else None
+            )
+            pre_sizes = {s.get("id"): _n_obs(s) for s in _slots_snapshot}
+            post_sizes = {s.get("id"): _n_obs(s) for s in (post_slots or [])}
+            changed = [
+                s
+                for s in (post_slots or [])
+                if s.get("id") in pre_sizes
+                and post_sizes[s.get("id")] != pre_sizes[s.get("id")]
+            ]
+            if remembered is not None:
+                desk = next(
+                    (s for s in (post_slots or []) if s.get("id") == remembered),
+                    None,
+                )
+                if desk is None:
+                    # The tracked desk is not in the snapshot (child
+                    # swap): no observation says where the prefill
+                    # landed.
                     log.info(
-                        "slotcache: post-bootstrap probe degraded - keeping "
-                        "the tracked slot %s (#1148)", boot_slot,
-                    )
-                else:
-                    log.info(
-                        "slotcache: bootstrap slot not observable after the "
-                        "aux prefill - skipping the BASE save (#1148)"
+                        "slotcache: tracked slot %s not observable after "
+                        "the aux prefill - skipping the BASE save (#1148)",
+                        remembered,
                     )
                     return
+                if changed:
+                    # Some desk's context changed across the call -
+                    # that is the prefill's footprint. The memory
+                    # anchors WHICH desk the conversation owns, but
+                    # the observation anchors WHERE the prefill
+                    # landed: when they disagree the save would bank
+                    # the wrong desk's leftovers as the BASE, so skip
+                    # (the next gate bootstraps again).
+                    tracked_changed = any(
+                        s.get("id") == remembered for s in changed
+                    )
+                    if not tracked_changed:
+                        log.info(
+                            "slotcache: the bootstrap prefill changed "
+                            "desk(s) %s but the tracked slot is %s - "
+                            "attribution uncertain - skipping the BASE "
+                            "save (#1148)",
+                            [s.get("id") for s in changed], remembered,
+                        )
+                        return
+                    # The tracked desk IS the changed desk: the memory
+                    # and the observation agree.
+                    boot_observed = next(
+                        s for s in changed if s.get("id") == remembered
+                    )
+                    boot_slot = desk.get("id")
+                else:
+                    # No desk's size changed: the router's prefix-match
+                    # shortcut - the prefill matched the content the
+                    # desks already hold. The memory is still
+                    # attributable evidence that the conversation owns
+                    # its desk, so the save targets it.
+                    boot_observed = desk
+                    boot_slot = desk.get("id")
+            else:
+                replaced = [
+                    s
+                    for s in (post_slots or [])
+                    if s.get("id") in pre_sizes
+                    and post_sizes[s.get("id")] != pre_sizes[s.get("id")]
+                    and post_sizes[s.get("id")] not in set(pre_sizes.values())
+                ]
+                if len(replaced) == 1:
+                    # Attributable: the one desk whose context was
+                    # REPLACED (its new size belongs to no other desk).
+                    boot_observed = replaced[0]
+                    boot_slot = replaced[0].get("id")
+                else:
+                    log.info(
+                        "slotcache: bootstrap slot not attributable after "
+                        "the aux prefill (%d replacement(s) observed) - "
+                        "skipping the BASE save (#1148)",
+                        len(replaced),
+                    )
+                    return
+
+
             try:
                 # #1148: the aux prefill above ran under the router's
                 # placement; the BASE is saved from the OBSERVED slot,
