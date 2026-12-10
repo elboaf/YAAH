@@ -822,3 +822,89 @@ describe('buildMessages say hydration (#226)', () => {
     expect(msgs[0].say).toBeUndefined()
   })
 })
+
+// ------------------------------------------------------------------ #1165
+// The #1107 history-reuse path must not wipe live-only fields: a poll that
+// lands with changed row content replaces the rebuilt message object, and
+// the rebuild does not know about the live-only fields (say #66/#226,
+// queued #7, implementsPlan). The briefing captured mid-run used to vanish
+// until the next reload.
+
+describe('loadHistory reuse keeps live-only fields (#1165)', () => {
+  const sayRow = (id: number, role: string, content: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    role,
+    content,
+    images: null,
+    sub_agent_transcript: null,
+    tool_call_id: null,
+    tool_calls: null,
+    ...extra,
+  })
+
+  beforeEach(() => {
+    useAgent.setState({ messagesByConv: {}, statusByConv: {} })
+  })
+
+  it('a changed row with no say column does not wipe the live briefing', () => {
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'first emission'),
+    ])
+    useAgent.getState().setSay('42', 'db2', 'the live briefing')
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'first emission\nsecond emission'),
+    ])
+    expect(useAgent.getState().messagesByConv['42'][1].say).toBe('the live briefing')
+  })
+
+  it('an empty say column on a changed row does not wipe the live briefing', () => {
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'first emission'),
+    ])
+    useAgent.getState().setSay('42', 'db2', 'the live briefing')
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'first emission\nsecond emission', { say: '' }),
+    ])
+    expect(useAgent.getState().messagesByConv['42'][1].say).toBe('the live briefing')
+  })
+
+  it('a changed row WITH a say column takes the persisted briefing', () => {
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'first emission'),
+    ])
+    useAgent.getState().setSay('42', 'db2', 'the live briefing')
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'first emission\nsecond emission', { say: 'persisted briefing' }),
+    ])
+    expect(useAgent.getState().messagesByConv['42'][1].say).toBe('persisted briefing')
+  })
+
+  it('a queued echo survives a changed-row replacement', () => {
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'working'),
+    ])
+    // The optimistic queue echo (#7): queued rides on a user row the
+    // backend has not persisted yet; when a poll rebuilds the neighbours
+    // the flag must not be lost.
+    useAgent.setState((s) => ({
+      messagesByConv: {
+        ...s.messagesByConv,
+        '42': s.messagesByConv['42'].map((m) =>
+          m.id === 'db1' ? { ...m, queued: true } : m,
+        ),
+      },
+    }))
+    useAgent.getState().loadHistory(42, [
+      sayRow(1, 'user', 'go'),
+      sayRow(2, 'assistant', 'working\nstill working'),
+    ])
+    expect(useAgent.getState().messagesByConv['42'][0].queued).toBe(true)
+  })
+})

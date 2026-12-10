@@ -1611,7 +1611,18 @@ export const useAgent = create<AgentState>((set, get) => ({
         const old = prevById.get(m.id)
         if (old && deepEqualMessage(old, m)) return old
         changed = true
-        return m
+        if (!old) return m
+        // #1165: the rebuild does not know the live-only fields (say
+        // #66, queued #7, implementsPlan) - carrying the old object
+        // across the replacement keeps a mid-run briefing or a queue
+        // echo from vanishing when a poll lands with changed row
+        // content. A truthy field on the rebuilt row (e.g. a
+        // persisted say) always wins over the live one.
+        const patched = { ...m }
+        if (old.say && !patched.say) patched.say = old.say
+        if (old.queued && patched.queued === undefined) patched.queued = old.queued
+        if (old.implementsPlan && !patched.implementsPlan) patched.implementsPlan = old.implementsPlan
+        return patched
       })
       if (!changed && prev.length === next.length) return {}
       return { messagesByConv: { ...s.messagesByConv, [key]: reused } }
