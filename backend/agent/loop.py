@@ -1565,7 +1565,12 @@ def _handoff_end_items(
                     "server-side notice continuation for %s failed; re-queueing",
                     conversation_id,
                 )
-                _detached._requeue_items(conversation_id, items)
+                # #1151: re-queue ONLY the stamped notices. The plain items
+                # were already drained and are returned below for the client
+                # hand-off -- re-queueing them as well would double-deliver
+                # them (the client sends them as a fresh turn AND the next
+                # boundary drain persists the re-queued copy).
+                _detached._requeue_items(conversation_id, stamped)
     return plain
 
 
