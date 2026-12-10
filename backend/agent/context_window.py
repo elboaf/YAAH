@@ -177,13 +177,15 @@ async def _from_llamacpp_router(api_base: str, api_key: str, model: str) -> int 
                     if result is not None:
                         # #1156: --ctx-size is the TOTAL pool; --parallel N
                         # splits it across N slots, so a single request runs
-                        # n_ctx = ctx-size / N. Read the slot count from the
-                        # argv first, then the preset body; default 1 (a
-                        # server without the flag has one slot).
+                        # n_ctx = ctx-size / N. Slot count: argv first, the
+                        # preset body only when argv supplies NO applicable
+                        # value (an explicit --parallel 1 must win over a
+                        # preset), and 1 when neither has one - a server
+                        # without the flag runs a single slot.
                         parallel = _parallel_from_argv(status.get("args"))
-                        if parallel == 1:
+                        if parallel is None:
                             parallel = _parallel_from_ini(status.get("preset"))
-                        result = _per_slot_ctx(result, parallel)
+                        result = _per_slot_ctx(result, parallel or 1)
                     break
     except (httpx.HTTPError, ValueError, TypeError):
         result = None
@@ -229,12 +231,14 @@ def _ctx_size_from_ini(preset) -> int | None:
     return None
 
 
-def _parallel_from_argv(lines) -> int:
-    """--parallel out of an argv list. 1 when absent or invalid: a server
-    without the flag runs a single slot, so the raw --ctx-size stays correct.
-    Never zero/negative (a division by zero would crash the probe)."""
+def _parallel_from_argv(lines) -> int | None:
+    """--parallel out of an argv list, or None when argv supplies no
+    applicable value (flag absent, dangling, or invalid). None is distinct
+    from an explicit --parallel 1: the preset body is consulted only on
+    None, so a valid argv value always wins (#1157 review). Never zero or
+    negative (a division by zero would crash the probe)."""
     if not lines:
-        return 1
+        return None
     it = iter(lines)
     for a in it:
         s = str(a).strip()
@@ -253,14 +257,15 @@ def _parallel_from_argv(lines) -> int:
             continue
         if n > 0:
             return n
-    return 1
+    return None
 
 
-def _parallel_from_ini(preset) -> int:
+def _parallel_from_ini(preset) -> int | None:
     """parallel out of a llama.cpp router preset body (ini-style lines,
-    `parallel = 2`). 1 when absent — same single-slot default as argv."""
+    `parallel = 2`), or None when absent — same 'no applicable value'
+    contract as the argv parser."""
     if not isinstance(preset, str):
-        return 1
+        return None
     for line in preset.splitlines():
         s = line.strip()
         if "=" not in s:
@@ -275,7 +280,7 @@ def _parallel_from_ini(preset) -> int:
             continue
         if n > 0:
             return n
-    return 1
+    return None
 
 
 def _per_slot_ctx(ctx_size: int, parallel: int) -> int:

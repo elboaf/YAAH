@@ -92,6 +92,20 @@ async def test_router_prefers_argv_parallel_over_preset(router):
 
 
 @pytest.mark.asyncio
+async def test_router_explicit_argv_parallel_1_wins_over_preset(router):
+    # #1157 review: an explicit --parallel 1 in argv is a valid slot count
+    # and must NOT be overridden by a preset's parallel = 2 — the raw
+    # --ctx-size is the per-request window.
+    router(
+        _entry(
+            args=["--ctx-size", "262144", "--parallel", "1"],
+            preset="ctx-size = 524288\nparallel = 2\n",
+        )
+    )
+    assert await cw._from_llamacpp_router("http://h:8080/v1", "", "m") == 262144
+
+
+@pytest.mark.asyncio
 async def test_router_glued_parallel_flag(router):
     # --parallel=4 glue shape must parse too.
     router(_entry(args=["--ctx-size=262144", "--parallel=4"]))
@@ -100,7 +114,8 @@ async def test_router_glued_parallel_flag(router):
 
 @pytest.mark.asyncio
 async def test_router_invalid_parallel_falls_back_to_one(router):
-    # A garbage --parallel value must not crash or zero the window: default 1.
+    # A garbage --parallel value is 'no applicable value': argv says None,
+    # the preset has none either, single-slot default stands.
     router(_entry(args=["--ctx-size", "65536", "--parallel", "abc"]))
     assert await cw._from_llamacpp_router("http://h:8080/v1", "", "m") == 65536
 
@@ -123,15 +138,18 @@ def test_per_slot_ctx_helper():
 def test_parallel_from_argv_helper():
     assert cw._parallel_from_argv(["--parallel", "2"]) == 2
     assert cw._parallel_from_argv(["--parallel=3"]) == 3
-    assert cw._parallel_from_argv(["--parallel"]) == 1  # dangling flag
-    assert cw._parallel_from_argv(["--ctx-size", "100"]) == 1
-    assert cw._parallel_from_argv(None) == 1
+    assert cw._parallel_from_argv(["--parallel", "1"]) == 1  # explicit 1 is a value
+    assert cw._parallel_from_argv(["--parallel"]) is None  # dangling flag
+    assert cw._parallel_from_argv(["--ctx-size", "100"]) is None  # absent
+    assert cw._parallel_from_argv(["--parallel", "abc"]) is None  # invalid
+    assert cw._parallel_from_argv(None) is None
 
 
 def test_parallel_from_ini_helper():
     assert cw._parallel_from_ini("parallel = 2\n") == 2
     assert cw._parallel_from_ini("parallel=8") == 8
     assert cw._parallel_from_ini("-parallel = 4") == 4  # dashed key accepted
-    assert cw._parallel_from_ini("ctx-size = 1") == 1
-    assert cw._parallel_from_ini(None) == 1
-    assert cw._parallel_from_ini("parallel = abc") == 1
+    assert cw._parallel_from_ini("parallel = 1") == 1  # explicit 1 is a value
+    assert cw._parallel_from_ini("ctx-size = 1") is None  # absent
+    assert cw._parallel_from_ini(None) is None
+    assert cw._parallel_from_ini("parallel = abc") is None  # invalid
