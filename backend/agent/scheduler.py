@@ -31,7 +31,6 @@ from backend.db.database import (
     get_conversation_meta,
     list_agents,
     list_instructions,
-    trim_agent_transcript,
     update_agent as _db_update_agent,
 )
 
@@ -43,12 +42,11 @@ def _patch(agent_id: str, **fields) -> dict | None:
 log = logging.getLogger("yaah.scheduler")
 
 VALID_SCHEDULE_TYPES = ("interval", "daily", "weekly")
-VALID_POLICIES = ("sandbox-only", "autonomous")
-# #296: when a fired run's spoken briefing gets spoken — arrival (the
-# default: as the fire emits it, chat on screen or not) or visible (held
-# until the conversation becomes the on-screen one). Consumed by the
-# frontend's say watcher; the backend only stores and validates it.
-VALID_SAY_MODES = ("arrival", "visible")
+# #1139: scheduled agents v1 fires as a FIXED profile — every fire is
+# autonomous, never speaks, starts from fresh context, and keeps all runs.
+# The approval_policy / say_mode / memory_enabled / allow_ask_user /
+# retention columns stay in the schema as dead data (no migration, no
+# wipe); nothing below reads them. v2 will not reuse these fields.
 WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 # Interval bounds: below this would hammer the model provider; above a
@@ -324,16 +322,12 @@ async def fire_agent(
             conv_id,
             prompt,
             conv.get("workspace") or "",
-            agent["approval_policy"],
-            bool(agent["memory_enabled"]),
             # #132: qualify a legacy bare id at the fire site too — the
             # repair pass normally handles old rows at boot, but a boot
             # where providers were unreachable retries NEXT boot; a fire
             # in that window must not drift to ambient active_provider.
             qualify_model_scope(agent.get("model") or ""),
             agent.get("effort") or "",
-            agent.get("retention") or 0,
-            bool(agent.get("allow_ask_user")),
             one_shot=one_shot,
             # #383: fire through the agent's own sub-agent pin (qualified
             # like model — same #132 bare-id reasoning as above).
@@ -379,19 +373,19 @@ async def _run_and_settle(
     conv_id: int,
     prompt: str,
     workspace: str,
-    policy: str,
-    memory_enabled: bool,
     model: str,
     effort: str,
-    retention: int,
-    allow_ask_user: bool = False,
     one_shot: bool = False,
     # #383: the agent's pinned sub-agent scope ('' = sub-agent: auto).
     subagent_model: str = "",
 ):
     """Consume one fire's run to completion, then settle the outcome:
-    status recording (the toast source), global retry scheduling, and the
-    per-agent retention trim."""
+    status recording (the toast source) and global retry scheduling.
+
+    #1139: v1 fires as a fixed profile — autonomous, no questions, fresh
+    context every fire, all runs kept. The per-fire knobs (policy, memory,
+    retention trim, ask-user) are hardset below and the stored columns are
+    dead data; the trim machinery itself stays for v2."""
     from backend.agent.loop import run_agent
 
     ok, error_text = True, ""
@@ -401,11 +395,14 @@ async def _run_and_settle(
             conv_id,
             prompt,
             workspace,
-            policy=policy,
-            include_history=memory_enabled,
+            # #1139 fixed profile: everything auto-approves unattended;
+            # questions are skipped with a note (the run never blocks);
+            # the prompt starts fresh — no replayed transcript history.
+            policy="autonomous",
+            include_history=False,
             model_override=model,
             effort_override=effort,
-            allow_ask_user=allow_ask_user,
+            allow_ask_user=False,
             subagent_scope=subagent_model,
             # #198: tag the persisted effective-prompt row so the UI can
             # collapse it to a chip; content stays the model input verbatim.
@@ -451,9 +448,7 @@ async def _run_and_settle(
             last_finished_at=datetime.now().isoformat(timespec="seconds"),
             last_status=status,
         )
-        if retention > 0:
-            with contextlib.suppress(Exception):
-                await trim_agent_transcript(conv_id, retention)
+        # #1139: no retention trim for scheduled agents — every run stays.
         return
 
     if not ok:
@@ -491,9 +486,7 @@ async def _run_and_settle(
         _settle_source(ok, error_text),
     )
     await _patch(aid, last_finished_at=now_iso, last_status=status)
-    if retention > 0:
-        with contextlib.suppress(Exception):
-            await trim_agent_transcript(conv_id, retention)
+    # #1139: no retention trim for scheduled agents — every run stays.
 
 
 async def _ensure_future_slot(aid: str):

@@ -4495,7 +4495,14 @@ async def _run_agent_claimed(
                         # every client was shown. run_gate re-checks with
                         # the mode passed in, so the hold is not doubled.
                         if await _hold_for_mode_change(mode):
-                            mode = current_access_mode()
+                            # #1139 review round: a scheduled run's autonomous
+                            # override survives the hold - the hold only
+                            # synchronizes INTERACTIVE mode changes, and an
+                            # unattended fire must never wait for an answer.
+                            mode = (
+                                "full" if policy == "autonomous"
+                                else current_access_mode()
+                            )
                         if tool_risk(name) == "read" or mode == "full":
                             box: dict = {}
                             async for pev in _execute_with_progress(

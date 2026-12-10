@@ -2040,23 +2040,24 @@ async def _agent_view(agent: dict) -> dict:
 
 
 class AgentBody(BaseModel):
+    # #1139: scheduled agents v1 fires as a FIXED profile — every fire is
+    # autonomous, never speaks, starts from fresh context, keeps all runs,
+    # and never blocks on a question. The retired knobs (approval_policy,
+    # say_mode, memory_enabled, allow_ask_user, retention) are absent here
+    # on purpose: a client still sending one is rejected before the handler
+    # runs (FastAPI's extra="forbid" validation error), never a silent
+    # ignore. The stored columns stay as dead data.
+    model_config = {"extra": "forbid"}
+
     workspace: str = ""          # workspace path; "" = Default (home)
     name: str
     prompt: str
     schedule_type: str = "interval"          # interval | daily | weekly
     schedule_spec: dict = {}                 # see database.SCHEMA agents comment
-    approval_policy: str = "sandbox-only"    # sandbox-only | autonomous
-    # #296: when a fired run's spoken briefing gets spoken (default arrival).
-    say_mode: str = "arrival"
     model: str = ""                          # '' = active global model
     effort: str = ""                         # '' | provider-advertised effort
     # #383: the agent's pinned sub-agent scope ('' = sub-agent: auto).
     subagent_model: str = ""
-    memory_enabled: bool = True
-    # #93: agent-level opt-in — a scheduled run may ask the user a question
-    # (ask_user) and wait for the answer in its pinned chat.
-    allow_ask_user: bool = False
-    retention: int = 0                       # runs kept in the transcript; 0 = unlimited
     notify_on_success: bool = False
     enabled: bool = True
 
@@ -2103,21 +2104,86 @@ async def api_agents():
     return {"agents": views, "retry": {"retry_count": rc, "retry_backoff_minutes": rb}}
 
 
+_RETIRED_AGENT_FIELDS = frozenset({
+    "approval_policy", "say_mode", "memory_enabled", "allow_ask_user",
+    "retention",
+})
+
+
+def _retired_field_errors(exc) -> list[str]:
+    """#1139 review round: the retired agent knobs (approval_policy,
+    say_mode, memory_enabled, allow_ask_user, retention) are gone from
+    AgentBody, so extra="forbid" rejects a body still sending one. Those
+    rejections surface as a 400 (the issue's contract), not FastAPI's
+    default 422 - any OTHER validation error keeps its 422."""
+    from fastapi.exceptions import RequestValidationError
+
+    if isinstance(exc, RequestValidationError):
+        # FastAPI-shaped errors: ("body", "<field>", ...)
+        locs = [err.get("loc") or () for err in exc.errors()]
+    else:
+        # Raw pydantic ValidationError (direct model_validate): ("<field>",)
+        locs = [err.get("loc") or () for err in exc.errors()]
+    out = []
+    for loc in locs:
+        field = loc[-1] if len(loc) >= 2 and loc[0] == "body" else (loc[0] if loc else None)
+        if field is not None and str(field) in _RETIRED_AGENT_FIELDS:
+            out.append(str(field))
+    return out
+
+
+def _malformed_body_validation_error():
+    """#1139 review round: the agent routes parse the body by hand
+    (request.json()), which raises JSONDecodeError instead of FastAPI's
+    auto-parse 422. A malformed or empty body must keep that 422 - the
+    same shape FastAPI produced before the manual parse."""
+    from fastapi.exceptions import RequestValidationError
+
+    return RequestValidationError([
+        {
+            "type": "json_invalid",
+            "loc": ("body",),
+            "msg": "JSON decode error",
+            "input": None,
+            "ctx": {"error": "Invalid JSON"},
+        }
+    ])
+
+
 @app.post("/api/agents")
-async def api_agents_add(body: AgentBody):
+async def api_agents_add(request: Request):
     """Create an agent + its pinned chat (chat_type='agent'). The first
     fire is never immediate: it lands after the first interval / at the
     next clock slot."""
+    from fastapi.exceptions import RequestValidationError
+    from pydantic import ValidationError
+
+    try:
+        body = AgentBody.model_validate(await request.json())
+    except (RequestValidationError, ValidationError) as exc:
+        retired = _retired_field_errors(exc)
+        if retired:
+            raise HTTPException(
+                status_code=400,
+                detail=f"retired field(s) no longer accepted: "
+                       f"{', '.join(sorted(retired))}",
+            )
+        if isinstance(exc, ValidationError):
+            exc = RequestValidationError(exc.errors())
+        raise exc
+    except json.JSONDecodeError:
+        # #1139 review round: manual request.json() raises instead of the
+        # auto-parse 422 - malformed/empty bodies keep the 422.
+        raise _malformed_body_validation_error()
     from backend.agent.loop import agent_is_running
 
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="name is required")
     if not body.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt is required")
-    if body.approval_policy not in scheduler_mod.VALID_POLICIES:
-        raise HTTPException(status_code=400, detail="approval_policy must be sandbox-only or autonomous")
-    if body.say_mode not in scheduler_mod.VALID_SAY_MODES:
-        raise HTTPException(status_code=400, detail="say_mode must be arrival or visible")
+    # #1139: the retired knobs are rejected by extra="forbid" at the parse
+    # above (mapped to a 400); the stored columns keep their schema
+    # defaults (dead data).
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
     # Direct world (#361): the pinned chat has no branch of its own - it runs
     # in the workspace tree.
@@ -2133,18 +2199,12 @@ async def api_agents_add(body: AgentBody):
         "prompt": body.prompt.strip(),
         "schedule_type": stype,
         "schedule_spec": spec,
-        "approval_policy": body.approval_policy,
-        # #296: fire-time speech policy.
-        "say_mode": body.say_mode,
         # #132: qualify a bare id — the agent's row must be self-describing
         # too (scheduler fires resolve through the same bare branch).
         "model": qualify_model_scope(body.model.strip()),
         "effort": body.effort.strip(),
         # #383: the pinned sub-agent scope, same complete-or-empty rule.
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
-        "memory_enabled": int(body.memory_enabled),
-        "allow_ask_user": int(body.allow_ask_user),
-        "retention": max(0, int(body.retention or 0)),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
         "conversation_id": conv_id,
@@ -2194,18 +2254,37 @@ async def api_agents_model_effort(agent_id: str, body: AgentModelEffort):
 
 
 @app.patch("/api/agents/{agent_id}")
-async def api_agents_update(agent_id: str, body: AgentBody):
-    """Replace the agent's definition (the dialogue edits the whole record).
+async def api_agents_update(agent_id: str, request: Request):
+    """Replace the agent’s definition (the dialogue edits the whole record).
     A schedule edit recomputes next_fire from now — never immediately."""
     from backend.agent.loop import agent_is_running
+    from fastapi.exceptions import RequestValidationError
+    from pydantic import ValidationError
+
+    try:
+        body = AgentBody.model_validate(await request.json())
+    except (RequestValidationError, ValidationError) as exc:
+        retired = _retired_field_errors(exc)
+        if retired:
+            raise HTTPException(
+                status_code=400,
+                detail=f"retired field(s) no longer accepted: "
+                       f"{', '.join(sorted(retired))}",
+            )
+        if isinstance(exc, ValidationError):
+            exc = RequestValidationError(exc.errors())
+        raise exc
+    except json.JSONDecodeError:
+        # #1139 review round: manual request.json() raises instead of the
+        # auto-parse 422 - malformed/empty bodies keep the 422.
+        raise _malformed_body_validation_error()
 
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    if body.approval_policy not in scheduler_mod.VALID_POLICIES:
-        raise HTTPException(status_code=400, detail="approval_policy must be sandbox-only or autonomous")
-    if body.say_mode not in scheduler_mod.VALID_SAY_MODES:
-        raise HTTPException(status_code=400, detail="say_mode must be arrival or visible")
+    # #1139: the retired knobs are rejected by extra="forbid" at the parse
+    # above (mapped to a 400); a full-record replace leaves their stored
+    # (dead) columns untouched.
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
     fields = {
         "workspace": body.workspace,
@@ -2213,17 +2292,11 @@ async def api_agents_update(agent_id: str, body: AgentBody):
         "prompt": body.prompt.strip(),
         "schedule_type": stype,
         "schedule_spec": spec,
-        "approval_policy": body.approval_policy,
-        # #296: fire-time speech policy (full-record replace write path).
-        "say_mode": body.say_mode,
         # #132: qualify a bare id (full-record replace write path).
         "model": qualify_model_scope(body.model.strip()),
         "effort": body.effort.strip(),
         # #383: same rule on the full-record replace path.
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
-        "memory_enabled": int(body.memory_enabled),
-        "allow_ask_user": int(body.allow_ask_user),
-        "retention": max(0, int(body.retention or 0)),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
         # A schedule edit restarts the clock from now (never immediate).

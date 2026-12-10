@@ -2,7 +2,7 @@ import React, { lazy, Suspense, useEffect, useState } from 'react'
 import { BASE, IS_TAURI, getConfig, getMessages } from './api'
 import { IS_LAN_PAGE, LanConnectedBadge, LanPairGate, assertPaired } from './lanPairGate'
 import { quantizeUiScale } from './jitter'
-import { AgentChatLiveFollow, AgentRunWatcher, AgentSayWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, ToastStack, useModelList } from './components'
+import { AgentChatLiveFollow, AgentRunWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, ToastStack, useModelList } from './components'
 // #1111 item 4: Settings is a lazy chunk - the ~2500-line Settings surface
 // leaves the initial bundle. The import() below is what splits it; the idle
 // prefetch warms the chunk so opening Settings costs no network round-trip.
@@ -429,8 +429,7 @@ function MainApp() {
       {/* #457: backend-truth run-state parity for remote-device sidebar rows. */}
       <RemoteRunWatcher />
       <AgentChatLiveFollow />
-      {/* #296: speaks scheduled fires' spoken briefings (per-agent say_mode). */}
-      <AgentSayWatcher />
+      {/* #1139: the #296 fire-speech watcher is removed — fires never speak. */}
       <Sidebar />
       {/* FilesPanel is GUI-removed (see DESIGN.md Layout): the component and
           its wiring stay in components.tsx — restore by re-adding the mount:
