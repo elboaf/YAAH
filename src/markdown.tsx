@@ -39,6 +39,7 @@ import remarkBreaks from 'remark-breaks'
 import { highlightLine } from './codeview'
 import { openExternal } from './openExternal'
 import { stripSay } from './speech'
+import { swapChatEmoji } from './chatEmoji'
 import { useAgent } from './store'
 import {
   usePathTokens,
@@ -506,7 +507,9 @@ export function AgentMarkdown({ content }: { content: string }) {
   // probe, once for the markdown body) over the full, stream-growing text.
   // One call, memoized on content - both consumers share the result, and a
   // re-render that did not change the message skips the strip entirely.
-  const stripped = useMemo(() => stripSay(content), [content])
+  // #1146: the emoji glyph swap rides the same single pass - known emoji
+  // become text twins, unknown ones are stripped, code stays byte-identical.
+  const stripped = useMemo(() => swapChatEmoji(stripSay(content)), [content])
   const confirmed = usePathTokens(stripped, workspace || null)
   const onOpenPath: PathOpener = (path) => setPreviewPath(path)
   const scope = { confirmed, onOpenPath }
