@@ -1961,12 +1961,31 @@ async def _flush_inner(
             )
             await _record_post_task(api_base, preset, conversation_id, base_name)
             return
+        elif measured is None and slot.get("is_processing"):
+            # Round 11: no measurement AND the agreed desk is BUSY -
+            # the completion demonstrably did not run here (a busy
+            # slot serves no request), so the agreement is not
+            # attribution either. Retain. (The busy slot is the
+            # completion's plausible desk; photographing the agreed
+            # one would overwrite the checkpoint with a stranger's
+            # state.)
+            log.info(
+                "slotcache: conv %s's agreed desk %s is busy and no "
+                "desk matches the measurement (no usage) - the "
+                "completion ran elsewhere; retaining the previous "
+                "checkpoint (#1148)",
+                conversation_id, slot.get("id"),
+            )
+            await _record_post_task(api_base, preset, conversation_id, base_name)
+            return
         # (Round 10, the bot's first shape: no unique match AND the
-        # record AGREES with the probe's selection. The record names
-        # where the gate's own action targeted this same desk, so the
-        # pre-#1148 behavior stands - the flush photographs the
-        # conversation's desk. The record's desk is save evidence ONLY
-        # in this agreeing shape; a disagreeing record never saves.)
+        # record AGREES with the probe's selection on an IDLE desk.
+        # The record names where the gate's own action targeted this
+        # same desk, so the pre-#1148 behavior stands - the flush
+        # photographs the conversation's desk. The record's desk is
+        # save evidence ONLY in this agreeing shape; a disagreeing
+        # record never saves, and Round 11: an agreement on a BUSY
+        # desk is not evidence either - the branch above retains.)
         # (the match IS the probe's selection, or the record agrees
         # with it - fall through and save `slot`.)
         try:

@@ -2018,3 +2018,60 @@ async def test_bootstrap_stale_reread_cannot_launder_replacement(
     assert sc._SLOT_STATE[key]["conversation_id"] == 97, (
         "the identity-skip must still record the gate ownership"
     )
+
+
+@pytest.mark.asyncio
+async def test_flush_retains_checkpoint_when_record_and_probe_agree_without_measurement(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 10 (thread re-flag): the disagreement test
+    covered record-vs-probe DISAGREEMENT, but the agreeing shape has
+    the same hole: the gate restores slot 1, the router places the main
+    completion on slot 0, and usage is ABSENT (no measurement at all).
+    The flush's probe then selects the remembered slot 1 (biggest-desk
+    cannot see the completion's leftovers), so record and probe AGREE -
+    and agreement is not attribution: it says both guess the same desk,
+    neither knows where the completion ran. The flush must RETAIN the
+    previous checkpoint instead of saving the agreed desk."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(9000, 5000))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    _seed_record(tmp_path, 98, 1)
+    sc._write_ledger(
+        API.rstrip("/"), PRESET,
+        {"bins": [dict(BASE, file=base_name, prompt_key=base_name)]},
+    )
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=98,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    # The gate restored into slot 1 (biggest at gate time), so the
+    # record names slot 1. The main completion then ran on slot 0 (the
+    # router's placement) and its slot went busy; the flush's probe
+    # cannot select a busy desk, and with the completion's leftovers
+    # below the bin size biggest-desk cannot see them either - it picks
+    # the remembered slot 1. usage is ABSENT: no measurement exists, so
+    # record and probe agree on slot 1 without any evidence about the
+    # completion's desk. The checkpoint must be retained.
+    router.slot = [
+        {"id": 0, "is_processing": True, "id_task": 7,
+         "n_prompt_tokens": 200},
+        {"id": 1, "is_processing": False, "id_task": 5,
+         "n_prompt_tokens": 5000},
+    ]
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=98, system_prompt=SP,
+        usage=None, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "no measurement and the record's agreement is not evidence of "
+        "where the completion ran (it may have run on the busy slot 0) "
+        "- the previous checkpoint must be retained, not overwritten, "
+        f"got {saves}"
+    )
