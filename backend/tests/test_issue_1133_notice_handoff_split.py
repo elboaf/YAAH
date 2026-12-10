@@ -507,3 +507,115 @@ async def test_agent_pinned_chat_resolves_scope_through_the_agent(monkeypatch):
     # The AGENT's pinned scope fired the turn, not the conversation row's.
     assert fired and fired[0][1] == "agent-model", fired
     assert fired[0][2] == "high", fired
+
+
+# ---- review round (CodeRabbit, PR #1135): stable notice identity ---------
+
+
+@pytest.mark.asyncio
+async def test_requeued_notice_keeps_its_queue_identity(monkeypatch):
+    """A busy fire RE-QUEUES the notice (claim race): the re-queued item
+    keeps the ORIGINAL queue id, so the finalization-window rescue --
+    which watches one id -- still finds it instead of giving up and
+    leaving the notice stranded (CodeRabbit review round)."""
+    from backend.agent import loop as loop_mod
+
+    loop_mod._message_queues.pop(7, None)
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+    try:
+        # A replacement turn holds the claim: the continuation takes the
+        # claim-race route and re-queues the notice. Use a high sentinel
+        # id: _queue_seq is process-global and other tests leave it high,
+        # so a low id would fall back to a fresh id instead of being kept.
+        loop_mod._running_convs.add(7)
+        detached.deliver_notices(
+            7,
+            [{"id": 900001, "text": "notice", "run_generation": gen}],
+            workspace="", model="", effort=None, subagent_scope="",
+        )
+        while detached._run_tasks:
+            await asyncio.gather(*list(detached._run_tasks),
+                                 return_exceptions=True)
+            await asyncio.sleep(0)
+        queued = loop_mod.queue_items(7)
+        assert len(queued) == 1, queued
+        assert queued[0]["text"] == "notice"
+        assert queued[0]["run_generation"] == gen
+        # The re-queued item kept the ORIGINAL queue id.
+        assert queued[0]["id"] == 900001, queued
+    finally:
+        loop_mod._running_convs.discard(7)
+        loop_mod._message_queues.pop(7, None)
+
+
+@pytest.mark.asyncio
+async def test_rescue_fires_a_notice_requeued_under_the_same_id(monkeypatch):
+    """End of the race the review named: a replacement turn re-queues the
+    notice under its ORIGINAL id (the stable-identity fix), and the
+    rescue -- already watching that id -- claims it back and delivers
+    it instead of giving up and leaving the notice stranded."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield "{}"
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+    monkeypatch.setattr(loop_mod, "agent_is_running",
+                        lambda cid: cid in loop_mod._running_convs)
+    monkeypatch.setattr(detached, "_RESCUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(detached, "_RESCUE_POLLS", 20)
+
+    async def _fake_get_conversation(cid):
+        return {"workspace": ""}
+
+    import backend.db.database as db_mod
+    import backend.main as main_mod
+
+    monkeypatch.setattr(db_mod, "get_conversation", _fake_get_conversation)
+    monkeypatch.setattr(
+        main_mod, "_resolve_turn_scope", lambda conv: ("", None, ""),
+    )
+
+    loop_mod._message_queues[7] = []
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+    try:
+        # A run claimed the conversation: the notice queues (busy
+        # posture) and the rescue is already watching its id. _deliver
+        # is the single enqueue here (the queue must start empty: a
+        # leftover item with the same text would confuse the match).
+        loop_mod._running_convs.add(7)
+        loop_mod._message_queues[7] = []  # isolate from other tests' leftovers
+        outcome = await detached._deliver(7, "the notice", gen)
+        assert outcome == "queued"
+        queued = loop_mod.queue_items(7)
+        assert len(queued) == 1, queued
+        item = queued[0]
+
+        # The replacement turn takes the item at its boundary and
+        # re-queues it under the SAME id (the claim-race re-queue path).
+        drained = [it for it in loop_mod._drain_queue(7)
+                   if it["id"] == item["id"]]
+        assert drained, "the notice must be in the drained batch"
+        loop_mod._running_convs.add(7)
+        detached._requeue_items(7, drained)
+        loop_mod._running_convs.discard(7)
+        requeued = loop_mod.queue_items(7)
+        assert [it["id"] for it in requeued if it["text"] == "the notice"]             == [item["id"]], requeued
+
+        # The conversation is idle with the re-queued notice still in
+        # the queue: the rescue must claim it back and fire it.
+        while detached._run_tasks:
+            await asyncio.gather(*list(detached._run_tasks),
+                                 return_exceptions=True)
+            await asyncio.sleep(0)
+
+        assert fired == ["the notice"], fired
+        assert loop_mod.queue_items(7) == [], loop_mod.queue_items(7)
+    finally:
+        loop_mod._running_convs.discard(7)
+        loop_mod._message_queues.pop(7, None)

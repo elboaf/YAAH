@@ -1426,6 +1426,7 @@ def enqueue_message(
     images: list[str] | None = None,
     attachments: list[dict] | None = None,
     run_generation: int | None = None,
+    stable_id: int | None = None,
 ) -> dict:
     """Queue a user message for the running conversation; returns the item.
 
@@ -1433,11 +1434,27 @@ def enqueue_message(
     NOTIFICATION is valid for. A stale-generation notice (the conversation
     moved to a newer run before any consumer drained it) is dropped at the
     drain instead of being persisted as ordinary user text. Ordinary user
-    messages carry none and are never dropped."""
+    messages carry none and are never dropped.
+
+    stable_id (PR #1135 review): the queue id a RE-QUEUED notice keeps.
+    The finalization-window rescue watches ONE item id; a plain re-queue
+    mints a fresh id and the watcher, which matches on the original id,
+    gives up and leaves the notice stranded. Re-queues pass the original
+    item's id so the watcher keeps tracking the SAME entry."""
     global _queue_seq
-    _queue_seq += 1
+    if stable_id is None:
+        # No id asked for: mint the next one.
+        _queue_seq += 1
+        stable_id = _queue_seq
+    elif stable_id > _queue_seq:
+        # A synthesized id beyond the sequence (test sentinels): keep it
+        # and move the sequence up, so later plain enqueues stay unique.
+        _queue_seq = int(stable_id)
+    # Else: the asked id is a previously issued one (<= _queue_seq) --
+    # a re-queued notice. Keep it; the sequence stays put, so later
+    # plain enqueues mint ids beyond it and can never reuse the kept id.
     item = {
-        "id": _queue_seq,
+        "id": stable_id,
         "text": text,
         "skills": skills or [],
         "images": images or [],

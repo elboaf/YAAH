@@ -135,10 +135,17 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
     """Re-queue hand-off items through the normal queue path (the running
     turn's next boundary drains them). Shared by every recovery route so
     the item shape (text, images, attachments, skills) is preserved in
-    exactly one place (review #1112 round 5)."""
+    exactly one place (review #1112 round 5).
+
+    PR #1135 review: a re-queue keeps the item's queue ID. The
+    finalization-window rescue watches ONE id; a plain re-queue minted a
+    fresh id and the watcher -- which matches on the original id -- gave
+    up and left the re-queued notice stranded in the queue. Stable ids
+    keep the watcher tracking the SAME entry across every re-queue hop."""
     from backend.agent import loop as loop_mod
 
     for item in items:
+        stable = item.get("id")
         loop_mod.enqueue_message(
             conversation_id,
             str(item.get("text") or ""),
@@ -151,6 +158,10 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # newer run's boundary as ordinary user text (the drain's
             # stale filter only sees stamped items).
             run_generation=item.get("run_generation"),
+            # PR #1135 review: keep the queue id (only for real ints --
+            # synthesized hand-off items may lack it or carry sentinels;
+            # enqueue_message falls back to a fresh id then).
+            stable_id=stable if isinstance(stable, int) else None,
         )
 
 
