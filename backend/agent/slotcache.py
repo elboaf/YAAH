@@ -1150,13 +1150,14 @@ async def _gate_inner(
             #   #971): it pins the conversation's desk AND its id_task
             #   from the LAST observation after aux traffic. The save
             #   may follow it ONLY while that id_task did not move
-            #   across the call AND no OTHER desk's id_task moved
-            #   (round 5): a moved id_task is router/sibling activity,
-            #   and a sibling bootstrap on another desk at an equal
-            #   size looks exactly like a prefix match on the tracked
-            #   one - the remembered desk keeping its anchor proves
-            #   nothing while another desk moved. Then the
-            #   observations cannot say where the prefill landed.
+            #   across the call AND no OTHER desk moved at all
+            #   (rounds 5/6): a moved id_task is router/sibling
+            #   activity, and a sibling's size change during the same
+            #   interval proves only that SOME request ran on that
+            #   desk - it carries no evidence of where the bootstrap
+            #   landed, so an unchanged tracked anchor is not enough
+            #   while a sibling desk moved. Then the observations
+            #   cannot say where the prefill landed.
             # When attribution is uncertain or ambiguous, do not guess -
             # skip the BASE save (the next gate bootstraps again; a
             # wrong BASE is worse than a missing one).
@@ -1203,86 +1204,90 @@ async def _gate_inner(
                         remembered,
                     )
                     return
-                if changed:
-                    # Some desk's context changed across the call -
-                    # that is the prefill's footprint. The memory
-                    # anchors WHICH desk the conversation owns, but
-                    # the observation anchors WHERE the prefill
-                    # landed: when they disagree the save would bank
-                    # the wrong desk's leftovers as the BASE, so skip
-                    # (the next gate bootstraps again).
-                    tracked_changed = any(
-                        s.get("id") == remembered for s in changed
-                    )
-                    if not tracked_changed:
-                        log.info(
-                            "slotcache: the bootstrap prefill changed "
-                            "desk(s) %s but the tracked slot is %s - "
-                            "attribution uncertain - skipping the BASE "
-                            "save (#1148)",
-                            [s.get("id") for s in changed], remembered,
-                        )
-                        return
-                    # The tracked desk IS the changed desk: the memory
-                    # and the observation agree.
-                    boot_observed = next(
-                        s for s in changed if s.get("id") == remembered
-                    )
+                # Round 6 - the concurrent case. The observations must
+                # PIN the bootstrap's landing, and a size change alone
+                # never does: a sibling request can grow a desk during
+                # the same interval (the cache lock does not hold
+                # other chats' model calls), and a bootstrap that
+                # landed at an equal size leaves NO size footprint
+                # where it ran. Two facts are required before the
+                # save, and they are independent:
+                #
+                # 1. FOOTPRINT: exactly one desk's size changed
+                #    across the call, and it is the tracked desk.
+                #    The memory anchors WHICH desk the conversation
+                #    owns; the observation must anchor WHERE the
+                #    prefill landed. When a second desk moved too, or
+                #    the tracked desk did not change at all, the
+                #    landing is indistinguishable from a sibling's.
+                # 2. LEDGER ANCHOR: the #971 post-task record
+                #    corroborates the tracked desk - its id_task did
+                #    not move across the call AND no other desk's
+                #    id_task moved either. Without that, the tracked
+                #    desk's size change may BE the sibling's while
+                #    the bootstrap landed at an equal size on another
+                #    desk - the size change carries no landing
+                #    evidence (rounds 5/6).
+                #
+                # When either fact is missing, skip the save (the next
+                # gate bootstraps again; a wrong BASE is worse than a
+                # missing one).
+                changed_ids = [s.get("id") for s in changed]
+                sole_footprint = (
+                    len(changed) == 1
+                    and changed[0].get("id") == remembered
+                )
+                anchor_task = (
+                    state.get("id_task")
+                    if state.get("conversation_id") == conversation_id
+                    and state.get("id_task") is not None
+                    else None
+                )
+                anchor_held = (
+                    anchor_task is not None
+                    and pre_tasks.get(remembered) == anchor_task
+                    and post_tasks.get(remembered) == anchor_task
+                )
+                nothing_moved = not any(
+                    pre_tasks.get(sid) != post_tasks.get(sid)
+                    for sid in set(pre_tasks) | set(post_tasks)
+                )
+                if sole_footprint and anchor_held and nothing_moved:
+                    # The tracked desk is the only desk whose size
+                    # changed, and its ledger anchor is unchanged and
+                    # undisturbed: the memory and the observation
+                    # agree on the landing.
+                    boot_observed = changed[0]
+                    boot_slot = desk.get("id")
+                elif (
+                    not changed
+                    and nothing_moved
+                    and anchor_held
+                ):
+                    # No desk's size changed and no desk's id_task
+                    # moved: the router's prefix-match shortcut (the
+                    # prefill matched the content the desks already
+                    # hold). An unchanged size proves nothing about
+                    # where THIS prefill landed on its own (round 4:
+                    # an equal-size bootstrap on an UNTRACKED desk
+                    # looks identical), but the #971 anchor is
+                    # unchanged and undisturbed across the whole
+                    # interval - nothing moved anywhere - so the
+                    # prefill ran where the memory says the
+                    # conversation lives.
+                    boot_observed = desk
                     boot_slot = desk.get("id")
                 else:
-                    # No desk's size changed: either the router's
-                    # prefix-match shortcut (the prefill matched the
-                    # content the desks already hold) or sibling
-                    # activity that left sizes alone. The memory says
-                    # which desk the conversation owns, but an
-                    # unchanged size proves nothing about where THIS
-                    # prefill landed (round 4): an equal-size bootstrap
-                    # on an UNTRACKED desk looks identical to a
-                    # prefix match. The only attribution left is the
-                    # #971 post-task record: the conversation's last
-                    # observation pinned its desk's id_task after the
-                    # aux traffic. The save may follow the memory ONLY
-                    # while that id_task did not move across the call -
-                    # a moved id_task is router/sibling activity on the
-                    # desk, and then the observations cannot say where
-                    # the prefill landed.
-                    anchor_task = (
-                        state.get("id_task")
-                        if state.get("conversation_id") == conversation_id
-                        and state.get("id_task") is not None
-                        else None
+                    log.info(
+                        "slotcache: bootstrap prefill landing not "
+                        "attributable (sole footprint on tracked: %s, "
+                        "ledger anchor held: %s, nothing moved: %s, "
+                        "changed desks: %s) - skipping the BASE save "
+                        "(#1148)",
+                        sole_footprint, anchor_held, nothing_moved,
+                        changed_ids,
                     )
-                    # Round 5: the remembered desk keeping its anchor
-                    # is NOT sufficient on its own. The router can run
-                    # an equal-size bootstrap on ANOTHER desk while the
-                    # remembered desk retains its recorded id_task -
-                    # the anchor then proves nothing about where THIS
-                    # prefill landed. A moved id_task on any desk is
-                    # router/sibling activity across the call, and the
-                    # observations cannot attribute the prefill: skip.
-                    anchor_held = (
-                        anchor_task is not None
-                        and pre_tasks.get(remembered) == anchor_task
-                        and post_tasks.get(remembered) == anchor_task
-                    )
-                    task_moved_elsewhere = any(
-                        sid != remembered
-                        and pre_tasks.get(sid) != post_tasks.get(sid)
-                        for sid in post_tasks
-                    )
-                    if anchor_held and not task_moved_elsewhere:
-                        boot_observed = desk
-                        boot_slot = desk.get("id")
-                    else:
-                        log.info(
-                            "slotcache: no desk's context changed across "
-                            "the bootstrap prefill and the tracked slot "
-                            "%s carries no unchanged, undisturbed ledger "
-                            "anchor - attribution uncertain - skipping "
-                            "the BASE save (#1148)",
-                            remembered,
-                        )
-                        return
+                    return
             else:
                 replaced = [
                     s
