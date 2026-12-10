@@ -28,9 +28,17 @@ env:
   PBS_ASSET: "cpython-3.12.16+20261110-x86_64-unknown-linux-gnu-install_only.tar.gz"
   PBS_SHA256: "c2f87d4b4e8db3abddb0f116c6ccfc503d0cbdbb9ee8faacddad1b679ec12e99"
 
+# The herp pool carries exactly TWO Linux runners, so CI schedules exactly
+# TWO jobs — one per runner, zero queueing (measured: a third job always
+# waited ~60-90s for a free runner). Job 1 is the frontend checks + backend
+# shard 0; job 2 is backend shard 1. The frontend checks run first inside
+# job 1: they are the cheapest gate (~75s) and a frontend failure reddens
+# the PR anyway, so there is nothing to gain from reporting shard 0's
+# tests after one (shard 1 still reports on its own job).
+
 jobs:
-  frontend:
-    name: Frontend build
+  frontend-and-shard-0:
+    name: Frontend + backend tests (shard 0)
     # herp pool (either runner): the Windows runners' default shell is
     # PowerShell and their execution policy blocks even `npm ci` - and
     # these are bash-flavored jobs. GitHub-hosted runners never carry
@@ -38,6 +46,8 @@ jobs:
     runs-on: Linux
     steps:
       - uses: actions/checkout@v4
+
+      # ---- Frontend checks (former standalone "Frontend build" job) ----
 
       - uses: actions/setup-node@v4
         with:
@@ -60,34 +70,18 @@ jobs:
       - name: Test (frontend)
         run: npm run test:frontend
 
+      # Build stays as the compile gate (typecheck of the production bundle).
+      # The frontend-dist artifact upload was dropped: nothing in the repo
+      # consumes it (verified: no workflow, script, or doc references it).
       - name: Build
         run: npm run build
 
-      - name: Upload dist artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: frontend-dist
-          path: dist/
-
-  backend:
-    name: Backend tests (shard ${{ matrix.shard }})
-    # herp pool: the two Linux runners take one shard each, so the suite's
-    # wall time is roughly half of the single-job era. The bare "Linux"
-    # label matches only the herp runners (GitHub-hosted runners never
-    # carry it).
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
-    runs-on: Linux
-    steps:
-      - uses: actions/checkout@v4
+      # ---- Backend shard 0 ----
 
       # #778: the backend suite runs on the same Ubuntu 26.04 pool the
       # Linux sidecar freeze uses — run it on the same pinned BASELINE
       # (non-x86-64-v3) CPython (see release.yml).
       - name: Provision baseline CPython (matches Linux sidecar freeze)
-        if: matrix.shard == 0
         shell: bash
         run: |
           set -euo pipefail
@@ -101,22 +95,33 @@ jobs:
           "$PYBIN/python" -VV
           echo "$PYBIN" >> "$GITHUB_PATH"
 
-      - uses: actions/setup-python@v5
-        if: matrix.shard != 0
+      # actions/cache snapshots finished venvs poorly: the venv hardcodes
+      # its build path into bin/ scripts and pyvenv.cfg, and the runner
+      # workspace path varies per job. Cache the pip download dir instead —
+      # the expensive half of a cold install is the wheel downloads — and
+      # keep venv creation cheap.
+      - name: Cache pip wheels
+        uses: actions/cache@v4
         with:
-          python-version: "3.12"
-          cache: pip
+          path: .pip-cache
+          key: pip-linux-${{ hashFiles('requirements.txt') }}
 
-      - name: Install dependencies
+      - name: Create test venv
+        shell: bash
         run: |
-          pip install -r requirements.txt
-          # The runner cache keys on requirements.txt only; pytest-shard and
-          # pytest-xdist are listed there, but a warm runner whose cache
-          # predates the pin would otherwise run unshardable/unparallel.
-          # Explicit here until the next full requirements refresh
-          # repopulates the cache.
-          python -c "import pytest_shard" 2>/dev/null || pip install "pytest-shard>=0.1.2"
-          python -c "import xdist" 2>/dev/null || pip install "pytest-xdist>=3.5"
+          set -euo pipefail
+          # PIP_CACHE_DIR points pip at the workspace cache above: the
+          # expensive half of a cold install is the wheel downloads, and
+          # the cache action can only snapshot workspace paths.
+          export PIP_CACHE_DIR="$PWD/.pip-cache"
+          python -m venv .venv-ci
+          .venv-ci/bin/pip install -r requirements.txt
+          # The pip cache keys on requirements.txt only; pytest-shard and
+          # pytest-xdist are listed there, but a warm cache that predates
+          # the pin would otherwise run unshardable/unparallel. Explicit
+          # here until the next full requirements refresh repopulates it.
+          .venv-ci/bin/python -c "import pytest_shard" 2>/dev/null || .venv-ci/bin/pip install "pytest-shard>=0.1.2"
+          .venv-ci/bin/python -c "import xdist" 2>/dev/null || .venv-ci/bin/pip install "pytest-xdist>=3.5"
 
       - name: Run tests
         run: |
@@ -125,7 +130,71 @@ jobs:
           # was the pre-#372 gap). Validated: xdist failure set identical to
           # serial; conftest env redirect is per-process so each worker gets
           # its own throwaway DB/config.
-          pytest backend/tests -v --shard-id ${{ matrix.shard }} --num-shards 2 \
+          .venv-ci/bin/pytest backend/tests -v --shard-id 0 --num-shards 2 \
+            -n 2 2>&1 | tee test-output.log
+          test ${PIPESTATUS[0]} -eq 0
+
+      # Logs are auth-gated on GitHub; surface failures via annotations,
+      # which are readable through the public API.
+      - name: Report failures
+        if: failure()
+        run: |
+          grep -E "^(FAILED|ERROR)" test-output.log | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+          tail -50 test-output.log | while IFS= read -r line; do echo "::error::$line"; done
+
+  shard-1:
+    name: Backend tests (shard 1)
+    # herp pool: this job and the frontend+shard-0 job take the two Linux
+    # runners one each, so the suite's wall time is the slowest shard with
+    # zero queueing. The bare "Linux" label matches only the herp runners
+    # (GitHub-hosted runners never carry it).
+    strategy:
+      fail-fast: false
+    runs-on: Linux
+    steps:
+      - uses: actions/checkout@v4
+
+      # #778 asymmetry note: shard 0 runs on the pinned PBS baseline
+      # interpreter (downloaded in the other job); this shard uses
+      # setup-python's 3.12, which is NOT the freeze baseline (see
+      # release.yml). Kept as-is: the baseline guarantee rides the shard
+      # that matches the sidecar freeze.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Same pip-wheel caching scheme as shard 0 (a venv snapshot would
+      # carry absolute paths that differ per runner workspace; the wheel
+      # cache is path-independent and kills the download cost, which is
+      # the bulk of the 3m+ setup-python miss measured on 2026-12-10).
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: .pip-cache
+          key: pip-linux-${{ hashFiles('requirements.txt') }}
+
+      - name: Create test venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PIP_CACHE_DIR="$PWD/.pip-cache"
+          python -m venv .venv-ci
+          .venv-ci/bin/pip install -r requirements.txt
+          # The pip cache keys on requirements.txt only; pytest-shard and
+          # pytest-xdist are listed there, but a warm cache that predates
+          # the pin would otherwise run unshardable/unparallel. Explicit
+          # here until the next full requirements refresh repopulates it.
+          .venv-ci/bin/python -c "import pytest_shard" 2>/dev/null || .venv-ci/bin/pip install "pytest-shard>=0.1.2"
+          .venv-ci/bin/python -c "import xdist" 2>/dev/null || .venv-ci/bin/pip install "pytest-xdist>=3.5"
+
+      - name: Run tests
+        run: |
+          # pytest-shard splits the suite across the two herp runners;
+          # xdist -n 2 parallelizes within each shard (single-core-per-shard
+          # was the pre-#372 gap). Validated: xdist failure set identical to
+          # serial; conftest env redirect is per-process so each worker gets
+          # its own throwaway DB/config.
+          .venv-ci/bin/pytest backend/tests -v --shard-id 1 --num-shards 2 \
             -n 2 2>&1 | tee test-output.log
           test ${PIPESTATUS[0]} -eq 0
 

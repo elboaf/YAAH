@@ -17,8 +17,11 @@ push** for agents, with CI as the safety net.
 ## Where the full suite runs (and nowhere else)
 
 1. **PR edge** — `.github/workflows/ci.yml` runs the full backend suite
-   (two shards) plus frontend typecheck and build on every push to an
-   open PR, against the merge result. Consecutive pushes cancel the
+   (two shards) plus frontend typecheck, vitest, and build on every push
+   to an open PR, against the merge result. The pool carries two Linux
+   runners and CI schedules exactly two jobs to match: one job runs the
+   frontend checks then backend shard 0, the other runs shard 1 — so
+   nothing queues. Consecutive pushes cancel the
    in-flight run, so a burst of pushes pays once: only the last push's
    run survives.
 2. **Release edge** — `.github/workflows/release.yml` runs the same
@@ -48,11 +51,11 @@ not suggestions.
    locally to fix. Red CI on your PR is a normal event and a return
    trip, not a catastrophe — never pre-pay the suite to avoid it.
 
-3. **Frontend tests never run in CI.** CI's frontend job only
-   typechecks and builds; the ~80 vitest files under `src/` run only
-   when someone runs them locally. If you touch code covered by a
-   vitest file, run that file (`npx vitest run src/foo.test.tsx`).
-   CI will still build-check it, but tests do not gate frontend in CI.
+3. **Frontend tests DO run in CI.** CI's combined frontend+shard-0 job
+   typechecks, runs the ~80 vitest files under `src/`, and builds. If you
+   touch code covered by a vitest file, run that file locally first
+   (`npx vitest run src/foo.test.tsx`) — a frontend failure there
+   skips shard 0's backend tests in that job (shard 1 still runs).
 
 # Targeted-run commands
 
