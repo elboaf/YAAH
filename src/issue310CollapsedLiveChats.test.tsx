@@ -57,12 +57,25 @@ function conv(id: number, over: Partial<ConversationRow> = {}): ConversationRow 
 }
 
 async function mountCollapsed(convs: ConversationRow[], workspaces: WorkspaceRow[] = [wsRow()]) {
-  listConversations.mockResolvedValue(convs)
-  listWorkspaces.mockResolvedValue(workspaces)
+  let resolveConvs: (rows: ConversationRow[]) => void
+  let resolveWorkspaces: (rows: WorkspaceRow[]) => void
+  listConversations.mockImplementation(
+    () => new Promise<ConversationRow[]>((res) => { resolveConvs = res }),
+  )
+  listWorkspaces.mockImplementation(
+    () => new Promise<WorkspaceRow[]>((res) => { resolveWorkspaces = res }),
+  )
   render(<ConversationList addingDevice={false} setAddingDevice={() => {}} />)
-  // The group header proves the fetched rows have been grouped; row content
-  // lands a tick later (two independent promises).
+  // Both fetches are resolved together AFTER the component has mounted and
+  // subscribed, so the rows land in one committed render. Waiting only for
+  // the workspace header races the independent conversations promise: on a
+  // loaded CI runner the row tick can land first and a chat that should be
+  // hidden while collapsed is already visible (the #310 "nothing is live at
+  // mount" assertion failed deterministically in CI while passing locally).
+  resolveConvs!(convs)
+  resolveWorkspaces!(workspaces)
   await screen.findByText('demo')
+  await act(async () => {})
 }
 
 beforeEach(() => {
