@@ -203,8 +203,19 @@ def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
                                             run_generation):
                     return
                 if not loop_mod.remove_queued(conversation_id, item_id):
-                    return  # taken: a running turn drained it (delivered)
-                              # or a newer run's boundary dropped it (stale)
+                    # Taken. Two ways to get here: a consumer drained it
+                    # (delivered - stay quiet), or a busy fire RE-QUEUED
+                    # it under a FRESH item id (the re-queue path keeps
+                    # the stamp and the text). Watching only the original
+                    # id would exit without ever delivering the re-queued
+                    # notice, so sweep the queue for a live stamped
+                    # match and keep watching when one is still there.
+                    if run_generation is not None and any(
+                            it.get("run_generation") == run_generation
+                            and it.get("text") == text
+                            for it in loop_mod.queue_items(conversation_id)):
+                        continue
+                    return
                 if run_generation is not None and \
                         _generation_of(conversation_id) != run_generation:
                     log.info("detached-process notification for %s dropped: "
@@ -264,19 +275,42 @@ async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
                                 workspace: str, model: str, effort,
                                 subagent_scope: str) -> None:
     """Resolve the fire scope when the caller passed a blank one, then hand
-    the stamped items to ``_followup_turn`` (see ``deliver_notices``)."""
+    the stamped items to ``_followup_turn`` (see ``deliver_notices``).
+
+    Review round: the preparation (the conversation/agent reads below) runs
+    BEFORE the caller's run released its claim. A transient failure here
+    must not lose the notices -- ``_handoff_end_items`` already removed
+    them from the queue and its own re-queue only covers SYNCHRONOUS
+    scheduling failures -- so any failure re-queues the stamped items
+    (stamps kept) before exiting."""
     from backend.db.database import get_conversation
 
-    conv = await get_conversation(conversation_id)
-    if not model or effort is None or not workspace:
-        from backend.main import _resolve_turn_scope
+    try:
+        conv = await get_conversation(conversation_id)
+        agent = None
+        # Agent-pinned chat: the header selectors write through to the
+        # AGENT row, not the conversation row -- resolve through the
+        # owning agent exactly like ``api_agent_turn`` does, or a blank
+        # caller scope falls back to the conversation's stale/default
+        # values instead of the agent's pinned scope.
+        if conv is not None and (conv.get("chat_type") or "chat") == "agent":
+            from backend.db.database import get_agent_for_conversation
 
-        row_model, row_effort, row_scope = _resolve_turn_scope(conv)
-        model = model or row_model
-        effort = row_effort if effort is None else effort
-        subagent_scope = subagent_scope or row_scope
-    if not workspace:
-        workspace = str((conv or {}).get("workspace") or "")
+            agent = await get_agent_for_conversation(conversation_id)
+        if not model or effort is None or not workspace:
+            from backend.main import _resolve_turn_scope
+
+            row_model, row_effort, row_scope = _resolve_turn_scope(conv, agent)
+            model = model or row_model
+            effort = row_effort if effort is None else effort
+            subagent_scope = subagent_scope or row_scope
+        if not workspace:
+            workspace = str((conv or {}).get("workspace") or "")
+    except Exception:  # noqa: BLE001 - a failed preparation must not lose the notices
+        log.exception("detached notice preparation on %s failed; re-queueing",
+                      conversation_id)
+        _requeue_items(conversation_id, items)
+        return
     await _followup_turn(
         conversation_id, items,
         workspace=workspace, model=model, effort=effort,

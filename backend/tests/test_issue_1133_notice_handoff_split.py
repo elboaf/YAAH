@@ -231,7 +231,11 @@ class _FakeStream:
     def __aiter__(self):
         return self
 
-    def __anext__(self):
+    # Review round: __anext__ must return an AWAITABLE -- the race wraps it
+    # in asyncio.ensure_future, and a plain dict raises TypeError there.
+    # (The old sync version only passed because the unexpected-error
+    # handler performed the same queue split.)
+    async def __anext__(self):
         if not self._events:
             raise StopAsyncIteration
         return self._events.pop(0)
@@ -310,6 +314,10 @@ async def test_run_end_split_stamped_notice_never_reaches_client(
 
     events = await _collect(loop.run_agent(cid, "go", str(tmp_path)))
 
+    # Review round: the run must complete SUCCESSFULLY -- the split is not
+    # allowed to pass through the unexpected-error handler.
+    assert not [e for e in events if e["type"] == "error"], events
+    assert any(e["type"] == "done" for e in events), events
     auto = [e for e in events if e["type"] == "queued_autosend"]
     assert len(auto) == 1
     assert [it["text"] for it in auto[0]["items"]] == ["what got done?"]
@@ -379,3 +387,123 @@ async def test_steer_endpoint_split_stamped_notice_never_returned(monkeypatch):
     _steer_flags.pop(cid, None)
     r = client.post(f"/api/agent/{cid}/steer")
     assert r.status_code == 409
+
+
+# ---- review round: deferred delivery, requeue-on-failed-prep, agent scope --
+
+
+@pytest.mark.asyncio
+async def test_owned_run_holds_notices_and_fires_after_claim_release(
+        patch_model, no_title_model, no_extract, monkeypatch, tmp_path):
+    """Review round: the OWNING run's end drain holds the stamped notice
+    (fire_after_release=True) -- deliver_notices must NOT fire while the
+    claim is still held -- and run_agent's finally flushes it AFTER the
+    release, so the continuation never sees the conversation as busy."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("i1133-deferred")
+    patch_model(_FakeClient())
+
+    calls: list = []
+    busy_seen: list = []
+
+    def _fake_deliver(cid_, items, **kw):
+        calls.append((cid_, [it["text"] for it in items]))
+        # The flush point must be AFTER the claim release: a continuation
+        # fired here must find the conversation idle.
+        busy_seen.append(loop.agent_is_running(cid_))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    loop.enqueue_message(cid, "<task-notification>", run_generation=7)
+
+    events = await _collect(loop.run_agent(cid, "go", str(tmp_path)))
+
+    assert not [e for e in events if e["type"] == "error"], events
+    assert any(e["type"] == "done" for e in events), events
+    assert calls == [(cid, ["<task-notification>"])], calls
+    assert busy_seen == [False], busy_seen
+    # Nothing stranded: the held notices were flushed, the queue is empty.
+    assert loop._pending_notices.get(cid) in (None, [])
+    assert loop.queue_items(cid) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_notice_preparation_requeues_stamped_items(monkeypatch):
+    """Review round: a transient failure in the continuation's preparation
+    (the get_conversation read) must not LOSE the notice -- _handoff_end_
+    items already removed it from the queue and cannot catch an async
+    failure, so the continuation re-queues it with its stamp kept."""
+    from backend.agent import loop as loop_mod
+
+    cid = 9201
+    loop_mod._message_queues.pop(cid, None)
+    loop_mod._pending_notices.pop(cid, None)
+
+    async def _boom(cid_):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("backend.db.database.get_conversation", _boom)
+
+    try:
+        detached.deliver_notices(
+            cid,
+            [{"id": 1, "text": "<task-notification>", "run_generation": 3}],
+            workspace="", model="", effort=None, subagent_scope="",
+        )
+        while detached._run_tasks:
+            await asyncio.gather(*list(detached._run_tasks),
+                                 return_exceptions=True)
+            await asyncio.sleep(0)
+        queued = loop_mod.queue_items(cid)
+        assert len(queued) == 1
+        assert queued[0]["run_generation"] == 3
+    finally:
+        loop_mod._message_queues.pop(cid, None)
+
+
+@pytest.mark.asyncio
+async def test_agent_pinned_chat_resolves_scope_through_the_agent(monkeypatch):
+    """Review round: an agent-pinned chat's selectors write to the AGENT
+    row; a blank caller scope must resolve through the owning agent (like
+    api_agent_turn), not the conversation row's stale/default values."""
+    from backend.agent import loop as loop_mod
+    from backend.db.database import create_conversation, create_agent
+
+    cid = await create_conversation("i1133-agent-scope", chat_type="agent")
+    await create_agent({"id": "i1133-agent", "name": "pinned",
+                        "workspace": "agent-ws",
+                        "conversation_id": cid, "model": "agent-model",
+                        "effort": "high"})
+    fired: list = []
+
+    async def _fake_run_agent(cid_, text, *a, **k):
+        fired.append((text, k.get("model_override"),
+                      k.get("effort_override")))
+        yield "{}"
+
+    async def _fake_get_conversation(cid_):
+        return {"workspace": "agent-ws", "chat_type": "agent",
+                "model": "stale-row-model", "effort": "low"}
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+    monkeypatch.setattr(loop_mod, "agent_is_running", lambda cid_: False)
+    monkeypatch.setattr("backend.db.database.get_conversation",
+                        _fake_get_conversation)
+
+    detached.note_run_started(cid)
+    gen = detached._generation_of(cid)
+    try:
+        detached.deliver_notices(
+            cid, [{"id": 1, "text": "notice", "run_generation": gen}],
+            workspace="", model="", effort=None, subagent_scope="",
+        )
+        while detached._run_tasks:
+            await asyncio.gather(*list(detached._run_tasks),
+                                 return_exceptions=True)
+            await asyncio.sleep(0)
+    finally:
+        loop_mod._message_queues.pop(cid, None)
+
+    # The AGENT's pinned scope fired the turn, not the conversation row's.
+    assert fired and fired[0][1] == "agent-model", fired
+    assert fired[0][2] == "high", fired
