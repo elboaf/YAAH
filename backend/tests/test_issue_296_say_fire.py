@@ -140,12 +140,12 @@ def _agent_body(**kw):
 
 def test_api_rejects_retired_fire_fields():
     """#1139: the retired knobs (say_mode and friends) are gone from the
-    agent body — a client still sending one is rejected (FastAPI's
-    validation error for extra="forbid" is a 422), never a silent ignore.
-    The stored columns stay as dead data."""
+    agent body — a client still sending one is rejected with a 400 (the
+    issue's contract), never a silent ignore. The stored columns stay as
+    dead data."""
     with _client() as c:
         r = c.post("/api/agents", json=_agent_body(say_mode="arrival"))
-        assert r.status_code == 422
+        assert r.status_code == 400, f"say_mode must be a 400, got {r.status_code}"
         for field, value in (
             ("approval_policy", "autonomous"),
             ("memory_enabled", False),
@@ -153,7 +153,15 @@ def test_api_rejects_retired_fire_fields():
             ("retention", 5),
         ):
             r = c.post("/api/agents", json=_agent_body(**{field: value}))
-            assert r.status_code == 422, f"{field} must be rejected"
+            assert r.status_code == 400, f"{field} must be rejected with 400"
+
+
+def test_unrelated_validation_error_stays_422():
+    """Only the retired-field rejections are mapped to 400; any other
+    validation error (a missing required field) keeps FastAPI's 422."""
+    with _client() as c:
+        r = c.post("/api/agents", json={"prompt": "p"})  # no name
+        assert r.status_code == 422
 
 
 def test_retired_fields_rejected_on_patch_too():
@@ -162,4 +170,4 @@ def test_retired_fields_rejected_on_patch_too():
         assert r.status_code == 200
         aid = r.json()["id"]
         r = c.patch(f"/api/agents/{aid}", json=_agent_body(say_mode="visible"))
-        assert r.status_code == 422
+        assert r.status_code == 400, f"say_mode must be a 400 on PATCH too, got {r.status_code}"

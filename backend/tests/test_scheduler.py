@@ -527,6 +527,53 @@ async def test_autonomous_auto_approves_despite_global_ask(fake_model, tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_autonomous_override_survives_a_mode_change_hold(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#1139 review round: a client saves the global mode while a fire's
+    tool call is in flight. The #1101 hold fires and the old code re-read
+    the global mode, clobbering the autonomous override - the scheduled
+    write then parked on an approval_request nobody would answer. The
+    override must survive the hold: the write executes, no gate event."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+    monkeypatch.setattr(loop, "_pending_mode_changes", {})
+    loop._in_flight_tools.clear()
+
+    def fake_load():
+        return {"access_mode": "ask"}
+
+    monkeypatch.setattr(loop, "load_config", fake_load)
+
+    # An interactive client is connected (its in-flight tool call is the
+    # registry entry the hold discovers) and a mode change is pending, so
+    # the hold runs the full bounded timeout - the longest possible window
+    # for a clobber.
+    loop._track_tool_start(999, {"conv_id": 999, "call_id": "x1", "name": "bash"})
+    loop.note_access_mode_change("ask")
+
+    cid = await create_conversation("t")
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "w1", "type": "function",
+            "function": {"name": "write_file",
+                         "arguments": json.dumps({"path": "a.txt", "content": "hi"})},
+        }]},
+    ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
+
+    events = await _collect(loop.run_agent(cid, "go", str(tmp_path), policy="autonomous"))
+    loop._in_flight_tools.clear()
+
+    types = [e["type"] for e in events]
+    assert "approval_request" not in types
+    assert (tmp_path / "a.txt").exists()
+    assert events[-1]["type"] == "done"
+
+
+@pytest.mark.asyncio
 async def test_stored_sandbox_only_agent_fires_autonomous_through_the_fire_path(
     fake_model, tmp_path, monkeypatch,
 ):
