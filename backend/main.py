@@ -2809,7 +2809,18 @@ async def api_export_conversation(conversation_id: int):
     from fastapi.responses import Response
 
     content = "\n".join(lines)
-    safe_title = "".join(c for c in conv["title"] if c.isalnum() or c in " -_").strip() or "conversation"
+    # #1159: header values are latin-1 on the wire, so the filename must
+    # be ASCII: isalnum() is True for CJK/Cyrillic/accented letters, which
+    # made the latin-1 encoder raise UnicodeEncodeError (500) before the
+    # response was sent. The transcript body keeps full Unicode.
+    safe_title = (
+        "".join(
+            c
+            for c in conv["title"]
+            if c.isascii() and (c.isalnum() or c in " -_")
+        ).strip()
+        or "conversation"
+    )
     return Response(
         content=content,
         media_type="text/markdown",
