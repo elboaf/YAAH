@@ -1529,11 +1529,32 @@ async def _gate_inner(
                     anchor_task is not None
                     and pre_tasks.get(anchor) == anchor_task
                 )
+                # Round 14 (concurrent DURING-window sibling): the pre-window
+                # observation proves what the anchor desk held ENTERING the
+                # window - it says nothing about the window itself. A sibling
+                # can move the anchored desk's id_task while the aux prefill is
+                # in flight, and an equal-size bootstrap landing on ANOTHER
+                # desk leaves no size footprint of its own - the sole size
+                # change in the window would then BE the sibling's, and the
+                # save would bank the sibling's context as BASE. The anchored
+                # desk must therefore be undisturbed across the WHOLE interval:
+                # its task id must hold from the pre-window through the
+                # post-probe. (The round-6 no-other-desk-moved rule is NOT
+                # applied here: the router mints a fresh task id per
+                # completion, so a sibling request ticks the task ids
+                # of desks it touches - an id_task move on another desk
+                # carries no landing evidence about THIS bootstrap; the
+                # sole-footprint check plus the anchor hold carry it.)
+                anchor_held_across = (
+                    anchor is not None
+                    and pre_tasks.get(anchor) == post_tasks.get(anchor)
+                )
                 if (
                     len(replaced) == 1
                     and replaced[0].get("id") == anchor
                     and anchor_tied
                     and anchor_observed
+                    and anchor_held_across
                 ):
                     # Attributable: the one desk whose context was
                     # REPLACED (its new size belongs to no other desk),
@@ -1549,9 +1570,10 @@ async def _gate_inner(
                         "slotcache: bootstrap slot not attributable after "
                         "the aux prefill (%d replacement(s) observed, "
                         "ledger anchor %s, anchor tied %s, anchor "
-                        "observed %s) - skipping the BASE save (#1148)",
+                        "observed %s, anchor held across %s) - skipping "
+                        "the BASE save (#1148)",
                         len(replaced), anchor, anchor_tied,
-                        anchor_observed,
+                        anchor_observed, anchor_held_across,
                     )
                     _own_gate()
                     return

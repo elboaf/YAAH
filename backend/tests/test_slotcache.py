@@ -641,7 +641,11 @@ def _slot_payload(id_task=5, n_prompt=1000):
 def _prefill_slot_payload(id_task=5):
     """The single desk AFTER the aux bootstrap prefill landed on it: a
     full-context replacement at the prefill's size (a 2000-char system
-    prompt + template overhead renders to a few hundred tokens)."""
+    prompt + template overhead renders to a few hundred tokens).
+    Round 14: the task id HOLDS across the bootstrap window - the
+    prefill is not an action the router re-tasks, and the round-14
+    attribution requires the anchored desk's id_task to be undisturbed
+    from the pre-window through the post-probe."""
     return [{"id": 0, "is_processing": False, "id_task": id_task,
              "n_prompt_tokens": 300}]
 
@@ -761,9 +765,16 @@ class _Router:
             return _FakeResp(500, {"error": "Unable to restore slot"})
         if "action=save" in url and fname in self.fail_saves:
             return _FakeResp(500, {"error": "Unable to save slot"})
-        if self.task_bump:
+        if self.task_bump and "action=erase" not in url:
             # Bump the id_task of every slot in the snapshot (the fake
-            # child's tasks all advance together).
+            # child's tasks all advance together). Erase is EXEMPT: the
+            # round-14 bootstrap attribution reads the anchor desk's
+            # id_task across the gate's window, and a uniform bump on
+            # the pre-restore erase would fabricate anchor movement the
+            # real router's erase-then-restore cycle does not produce
+            # inside the bootstrap window (the erase runs BEFORE the
+            # prefill; the attribution's pre-window is the gate's own
+            # pre-call probe).
             bumped = [
                 dict(s, id_task=(s.get("id_task") or 0) + 1)
                 for s in self.slot

@@ -330,7 +330,10 @@ async def test_gate_and_flush_target_conversation_slot(
         # The prefill lands on the biggest desk (slot 1): its context
         # is REPLACED at prefill size - the single attributable
         # landing. Slot 0 keeps its leftovers untouched.
-        router.slot = _multi_slot_payload(id_task=6, n_prompts=(309, 800))
+                # Round 14: the prefill's landing desk keeps its task id
+        # (a uniform bump would fabricate sibling activity); the
+        # anchor must hold across the window for the save.
+        router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 800))
         chats.append({"messages": messages, "tools": tools})
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -407,7 +410,8 @@ async def test_biggest_desk_fallback_when_memory_dead(
         # The prefill lands ON the biggest desk (slot 1): its context
         # is REPLACED at prefill size - the single attributable landing.
         # Slot 0 keeps its leftovers untouched.
-        router.slot = _multi_slot_payload(id_task=6, n_prompts=(309, 800))
+                # Round 14: anchor task id holds across the window.
+        router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 800))
         chats.append({"messages": messages, "tools": tools})
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -564,7 +568,8 @@ async def test_bootstrap_saves_the_observed_slot_not_the_pre_call_guess(
         # REPLACED at prefill size (the bootstrap's landing), while
         # slot 1 keeps the old conversation untouched. The save must
         # follow the attributable landing, not the untouched big desk.
-        router.slot = _multi_slot_payload(id_task=6, n_prompts=(800, 309))
+                # Round 14: anchor task id holds across the window.
+        router.slot = _multi_slot_payload(id_task=5, n_prompts=(800, 309))
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -782,7 +787,8 @@ async def test_bootstrap_saves_the_small_changed_slot_not_the_big_untouched(
                    max_tokens=None):
         # The router parked the prefill on slot 0: slot 0 grows to the
         # system prompt's size, slot 1 (the conversation) is UNCHANGED.
-        router.slot = _multi_slot_payload(id_task=6, n_prompts=(800, 55936))
+                # Round 14: anchor task id holds across the window.
+        router.slot = _multi_slot_payload(id_task=5, n_prompts=(800, 55936))
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -1605,6 +1611,125 @@ async def test_bootstrap_current_key_anchor_with_sibling_does_not_save(
         "record does not describe the desk entering the window, the "
         "equal-size bootstrap left no footprint of its own, so the "
         f"save must be skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_anchor_moved_during_window_skips_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 14 (concurrent DURING-window sibling): the
+    record's banked id_task matches the anchored desk's PRE-window
+    observation (round 13's separation passes), but a sibling grows
+    the anchored desk DURING the bootstrap window (its id_task moves
+    5 -> 6 with the request) while the bootstrap lands at an equal size
+    on the other desk - the sole size change in the window IS the
+    sibling's, and without independent attribution the landing is
+    uncertain, so the BASE save must be SKIPPED."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The record banked slot 0 (the conversation's desk) at id_task 5
+    # under the CURRENT prompt head: the round-13 separation passes.
+    _seed_record(tmp_path, 87, 0)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    # Pre-window: slot 0 at 309/id_task 5, slot 1 at 55936/id_task 5.
+    # During the window the sibling grows the ANCHORED desk (slot 0
+    # 309 -> 56836, id_task 5 -> 6 - the sibling's request ran there);
+    # the bootstrap lands at an equal size on slot 1 (55936 -> 55936,
+    # no footprint of its own). The sole size change is the sibling's.
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    post_window = _multi_slot_payload(
+        n_prompts=(56836, 55936), id_tasks=[6, 5]
+    )
+    moved = {"v": False}
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=87,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the anchored desk moved DURING the window (sibling request, "
+        "id_task 5 -> 6) and the equal-size bootstrap left no footprint "
+        "of its own - the sole size change can be the sibling's, the "
+        f"landing is uncertain and the save must be skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_anchor_desk_grew_during_window_saves(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 14, positive control: the anchored desk is
+    the SOLE size change across the window and its id_task HOLDS from
+    the pre-window through the post-probe - the footprint and the
+    undisturbed anchor agree on the landing, the save is attributable
+    and must target the anchored desk (the during-window rule rejects
+    only a DISTURBED anchor, never this shape)."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _seed_record(tmp_path, 88, 0)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    # Pre-window: slot 0 at 309/id_task 5, slot 1 at 55936/id_task 5.
+    # During the window the bootstrap grows the anchored desk (slot 0
+    # 309 -> 56836) into a size no other desk holds - the round-7
+    # positive control shape: the anchor's id_task HOLDS across the
+    # window and the anchored desk is the sole size change.
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(56836, 55936))
+    moved = {"v": False}
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=88,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves and saves[0][0].startswith("http://h:8080/slots/0?"), (
+        "the anchored desk grew during the window and is the sole size "
+        "change - the footprint and the anchor agree, the save is "
+        f"attributable and must target slot 0, got {saves}"
     )
 
 
