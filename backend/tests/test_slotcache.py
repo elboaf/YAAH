@@ -528,7 +528,7 @@ async def test_flush_does_not_record_zero_byte_entry(
     router.post = post_no_bytes
 
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
@@ -633,8 +633,96 @@ def _models_payload(preset="x2.m", args=None):
     }
 
 
-def _slot_payload(id_task=5):
-    return [{"id": 0, "is_processing": False, "id_task": id_task}]
+def _slot_payload(id_task=5, n_prompt=1000):
+    return [{"id": 0, "is_processing": False, "id_task": id_task,
+             "n_prompt_tokens": n_prompt}]
+
+
+def _prefill_slot_payload(id_task=5):
+    """The single desk AFTER the aux bootstrap prefill landed on it: a
+    full-context replacement at the prefill's size (a 2000-char system
+    prompt + template overhead renders to a few hundred tokens).
+    Round 14: the task id HOLDS across the bootstrap window - the
+    prefill is not an action the router re-tasks, and the round-14
+    attribution requires the anchored desk's id_task to be undisturbed
+    from the pre-window through the post-probe."""
+    return [{"id": 0, "is_processing": False, "id_task": id_task,
+             "n_prompt_tokens": 300}]
+
+
+def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
+                      extra=None, prompt_key=None, id_task_at_save=5):
+    """#1148 round 7: seed a #971 post-task record for THIS
+    conversation on ``slot_id`` under the fixture's child fingerprint -
+    the corroboration the no-memory bootstrap attribution requires.
+    ``extra`` adds ledger entries alongside the record; when the ledger
+    file already exists the entries are APPENDED (a test's own write
+    must not be clobbered)."""
+    ledger_path = tmp_path / "led.json"
+    boot = sc.boot_fingerprint(_models_payload()["data"][0])
+    # Round 8: the anchor must be tied to the CURRENT prompt head (the
+    # no-memory bootstrap attribution skips a record banked under a
+    # previous tool set - it names where a PREVIOUS save targeted, never
+    # where THIS bootstrap landed). The default stays a STALE anchor;
+    # tests whose intent is the bootstrap corroboration pass the real
+    # base name via ``prompt_key``.
+    record = {
+        "file": sc.conv_bin_name(conversation_id), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": boot,
+        "id_task_at_save": id_task_at_save,
+        "conversation_id": conversation_id,
+        "prompt_key": prompt_key or "sys-x.bin", "slot_target": slot_id,
+        "ts": ts,
+    }
+    bins = [record] + list(extra or [])
+    if ledger_path.exists():
+        try:
+            bins = json.loads(ledger_path.read_text("utf-8")).get(
+                "bins", []) + bins
+        except ValueError:
+            pass
+    ledger_path.write_text(json.dumps({"bins": bins}), encoding="utf-8")
+
+
+def _seed_desk_record(tmp_path, conversation_id, slot_id=0):
+    """Round 8: seed the ledger's "records" section with a desk record
+    tied to the CURRENT prompt head - the corroboration the no-memory
+    bootstrap attribution requires, WITHOUT making the conversation's
+    conv bin a restore candidate (the seed record's prompt_key stays
+    stale for that role)."""
+    ledger_path = tmp_path / "led.json"
+    boot = sc.boot_fingerprint(_models_payload()["data"][0])
+    ledger = {"bins": []}
+    if ledger_path.exists():
+        try:
+            ledger = json.loads(ledger_path.read_text("utf-8"))
+        except ValueError:
+            pass
+    records = ledger.get("records")
+    if not isinstance(records, dict):
+        records = {}
+    records[str(conversation_id)] = {
+        "boot": boot,
+        "slot_target": slot_id,
+        "id_task_at_save": 5,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "ts": 1,
+    }
+    ledger["records"] = records
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+
+def _multi_slot_payload(id_task=5, n_prompts=(309, 55936)):
+    """#1148 live shape: a --parallel 2 child whose slot 0 holds the aux
+    leftovers (small n_prompt_tokens) and slot 1 holds the conversation
+    (big n_prompt_tokens)."""
+    return [
+        {"id": i, "is_processing": False, "id_task": id_task,
+         "n_prompt_tokens": n}
+        for i, n in enumerate(n_prompts)
+    ]
 
 
 class _Router:
@@ -647,12 +735,20 @@ class _Router:
         self.gets: list[str] = []
         self.posts: list[tuple[str, str]] = []
         self.task_bump = True
+        # #1148 round 3: the fake chat models the bootstrap prefill's
+        # full-context replacement once (the desk lands at the
+        # prefill's size), so the post-call attribution can attribute
+        # the landing.
+        self.bumped_for_prefill = False
         # ROUND6C: names in this set make action=restore return 500, the
         # way the real router fails on a bin file that no longer exists.
         self.fail_restores: set[str] = set()
         # #965 review: names in this set make action=save return 500
         # (the save POST fails; nothing is written, id_task unchanged).
         self.fail_saves: set[str] = set()
+        # #1148: n_saved reported by action=save (tests that need a
+        # size-distinct BASE vs conv save override it).
+        self.n_saved = 120
 
     async def get(self, url, **kw):
         self.gets.append(url)
@@ -669,9 +765,42 @@ class _Router:
             return _FakeResp(500, {"error": "Unable to restore slot"})
         if "action=save" in url and fname in self.fail_saves:
             return _FakeResp(500, {"error": "Unable to save slot"})
-        if self.task_bump:
-            self.slot = _slot_payload((self.slot[0].get("id_task") or 0) + 1)
-        return _FakeResp(200, {"id_slot": 0, "n_saved": 120, "n_written": 4096})
+        if self.task_bump and "action=erase" not in url:
+            # Bump the id_task of every slot in the snapshot (the fake
+            # child's tasks all advance together). Erase is EXEMPT: the
+            # round-14 bootstrap attribution reads the anchor desk's
+            # id_task across the gate's window, and a uniform bump on
+            # the pre-restore erase would fabricate anchor movement the
+            # real router's erase-then-restore cycle does not produce
+            # inside the bootstrap window (the erase runs BEFORE the
+            # prefill; the attribution's pre-window is the gate's own
+            # pre-call probe).
+            bumped = [
+                dict(s, id_task=(s.get("id_task") or 0) + 1)
+                for s in self.slot
+            ]
+            self.slot = bumped
+        n_saved = self.n_saved
+        if "action=save" in url and fname == "conv-46.bin":
+            # The stale-conv tests seed a 100-token conv entry; a save
+            # reporting the same size would trip #1148's junk guard.
+            n_saved = 999
+        if "action=save" in url:
+            # #1148: the fake child's observed prompt size follows the
+            # save it just performed (the saved state IS the slot's
+            # content), so the growth-gate's slot-observed baseline
+            # agrees with the ledger record in single-slot tests. The
+            # update targets the SAVED desk only: rewriting every
+            # desk's size would fabricate a size change the round-3
+            # bootstrap attribution reads as a replacement landing.
+            target = int(url.split("/slots/")[1].split("?")[0])
+            self.slot = [
+                dict(s, n_prompt_tokens=n_saved)
+                if s.get("id") == target else dict(s)
+                for s in self.slot
+            ]
+        return _FakeResp(200, {"id_slot": 0, "n_saved": n_saved,
+                               "n_written": 4096})
 
     def install(self, monkeypatch):
         # _get_json's contract: status-check + unwrap to the payload.
@@ -719,7 +848,8 @@ def router_cfg(monkeypatch):
     monkeypatch.setattr("backend.agent.model_client.load_config", lambda: cfg)
 
 
-def _fake_chat(monkeypatch, calls: list, payload=None, raise_exc=None):
+def _fake_chat(monkeypatch, calls: list, payload=None, raise_exc=None,
+               router=None):
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
         calls.append(
@@ -728,6 +858,16 @@ def _fake_chat(monkeypatch, calls: list, payload=None, raise_exc=None):
         )
         if raise_exc is not None:
             raise raise_exc
+        if router is not None and not router.bumped_for_prefill:
+            # The aux bootstrap prefill is a full-context replacement:
+            # the desk that received it lands at the prefill's size.
+            # The single-slot fixture's desk goes from its stale size
+            # to the prefill's size - the round-3 attribution reads
+            # that as the attributable landing (issue #1148).
+            router.bumped_for_prefill = True
+            router.slot = _prefill_slot_payload(
+                id_task=(router.slot[0].get("id_task") or 0) if router.slot else 5
+            )
         return payload or {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -752,8 +892,11 @@ async def test_first_message_bootstraps_base(monkeypatch, tmp_path, clean_env, r
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: the #971 record corroborating the landing (no-memory
+    # gate). Round 8: the anchor must be tied to the CURRENT prompt head.
+    _seed_conv_record(tmp_path, 42, prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     await sc.gate(
         model="", effort="", conversation_id=42,
@@ -779,9 +922,10 @@ async def test_first_message_bootstraps_base(monkeypatch, tmp_path, clean_env, r
     saves = [f for _, f in router.posts]
     assert len(saves) == 1 and saves[0].startswith("sys-")
     assert not any("restore" in u for u, _ in router.posts)
-    # The ledger knows the BASE; the fingerprint is recorded post-save.
+    # The ledger knows the BASE (plus the round-7 seeded record); the
+    # fingerprint is recorded post-save.
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert [b["kind"] for b in ledger["bins"]] == ["base"]
+    assert [b["kind"] for b in ledger["bins"] if b["kind"] == "base"] == ["base"]
     # No torn-write temp left behind.
     assert not (tmp_path / "led.json.tmp").exists()
 
@@ -819,7 +963,7 @@ async def test_bootstrap_aux_carries_turn_tools(
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     turn_tools = [
         {"type": "function", "function": {"name": "bash",
@@ -858,7 +1002,7 @@ async def test_flush_saves_conv_bin_and_keeps_next_gate_hot(
 
     # Turn 1: gate establishes the record at the slot's initial id_task.
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
@@ -923,7 +1067,7 @@ async def test_flush_skips_save_under_growth_threshold(
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
-    _fake_chat(monkeypatch, [])
+    _fake_chat(monkeypatch, [], router=router)
 
     # Turn 1: gate establishes the record; the flush saves with a big
     # growth (no prior conv entry -> always saves).
@@ -954,7 +1098,10 @@ async def test_flush_skips_save_under_growth_threshold(
     saves_before = sum(
         1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
     )
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 3)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 3,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
@@ -976,7 +1123,10 @@ async def test_flush_skips_save_under_growth_threshold(
 
     # Turn 3: growth of 600 tokens past the recorded count (>= 512)
     # saves again and refreshes the recorded entry.
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
@@ -1003,7 +1153,7 @@ async def test_flush_saves_when_no_usage_measurement(
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
-    _fake_chat(monkeypatch, [])
+    _fake_chat(monkeypatch, [], router=router)
 
     await sc.gate(
         model="", effort="", conversation_id=42,
@@ -1017,7 +1167,10 @@ async def test_flush_saves_when_no_usage_measurement(
     assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
 
     # Second flush, still no usage: saves again (conservative).
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000, usage={"completion_tokens": 10},
@@ -1045,7 +1198,7 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
-    _fake_chat(monkeypatch, [])
+    _fake_chat(monkeypatch, [], router=router)
 
     # Establish a saved conv entry under the TOOLS identity.
     await sc.gate(
@@ -1070,7 +1223,10 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
         )
 
     before = saves()
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
 
     # (b) Negative growth (compaction): measured below the recorded
     # count. Must SAVE, not skip.
@@ -1086,7 +1242,10 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
     # base_name. Even with small positive growth, the skip must not
     # apply and the fresh save refreshes the ledger's prompt_key.
     before = saves()
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     other_tools = [dict(t, function=dict(t["function"])) for t in TOOLS]
     other_tools[0]["function"]["name"] = other_tools[0]["function"]["name"] + "_x"
     await sc.flush(
@@ -1106,7 +1265,10 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
     # And with the SAME new identity + small growth, the skip applies
     # again (the guard is not simply disabled for new keys).
     before = saves()
-    router.slot = _slot_payload((router.slot[0].get("id_task") or 0) + 1)
+    router.slot = _slot_payload(
+            (router.slot[0].get("id_task") or 0) + 1,
+            router.slot[0].get("n_prompt_tokens", 1000),
+        )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
@@ -1134,7 +1296,7 @@ async def test_flush_records_post_task_even_when_save_fails(
 
     # Turn: gate establishes the record, completions advance id_task.
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
@@ -1188,7 +1350,7 @@ async def test_refresh_post_task_keeps_next_gate_hot_after_aux_calls(
 
     # Turn 1: gate establishes the record, flush saves the conv bin.
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
@@ -1267,7 +1429,7 @@ async def test_refresh_post_task_child_change_invalidates_hotness(
 
     # Turn 1: gate establishes the record, flush saves the conv bin.
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
@@ -1331,7 +1493,7 @@ async def test_refresh_post_task_same_child_stays_hot(
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
 
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
@@ -1366,7 +1528,7 @@ async def test_description_only_tool_churn_keeps_persona_and_conv_bin(
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
 
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     # Turn 1: gate + flush under the v1 tool descriptions.
     await sc.gate(
         model="", effort="", conversation_id=42,
@@ -1427,7 +1589,7 @@ async def test_real_tool_set_change_rekeys_but_keeps_base_fallback_and_prunes_st
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
 
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     # Turn 1 under the base tool set: gate + flush banks conv-42.
     await sc.gate(
         model="", effort="", conversation_id=42,
@@ -1487,7 +1649,7 @@ async def test_flush_requires_tools(
     router = _Router()
     router.install(monkeypatch)
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     sc._SLOT_STATE[sc._state_key("http://h:8080/v1", "x2.m")] = {
         "boot": "bootA", "conversation_id": 42, "id_task": 5, "prompt_key": "sys-x.bin",
     }
@@ -1508,7 +1670,7 @@ async def test_gate_without_tools_never_banks(monkeypatch, tmp_path, clean_env, 
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     await sc.gate(
         model="", effort="", conversation_id=44,
@@ -1541,8 +1703,13 @@ async def test_stale_sys_bin_dropped_and_fresh_base_bootstrapped(
         "http://h:8080/v1", "x2.m",
         {"bins": [dict(BASE, file=stale, prompt_key=stale)]},
     )
+    # Round 7: the #971 record corroborating the landing (no-memory
+    # gate), appended so the stale entry survives.
+    _seed_conv_record(tmp_path, 45, extra=[dict(BASE, file=stale,
+                                                prompt_key=stale)],
+                      prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     router.fail_restores.add(stale)
     writes: list[list[str]] = []
     real_write = sc._write_ledger
@@ -1588,11 +1755,14 @@ async def test_stale_conv_bin_falls_back_to_live_base(
         "http://h:8080/v1", "x2.m",
         {"bins": [
             dict(BASE, file=base, prompt_key=base),
-            dict(CONV, file="conv-46.bin", prompt_key=base),
+            # #1148: a size distinct from the BASE's (n_tokens 90) - a
+            # conv entry AT the base's size is the junk signature and
+            # decide() would never offer it for restore.
+            dict(CONV, file="conv-46.bin", prompt_key=base, n_tokens=5000),
         ]},
     )
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     router.fail_restores.add("conv-46.bin")
 
     await sc.gate(
@@ -1623,8 +1793,16 @@ async def test_stale_base_bin_dropped_and_bootstrapped(
         "http://h:8080/v1", "x2.m",
         {"bins": [dict(BASE, file=base, prompt_key=base)]},
     )
+    # Round 7: the #971 record corroborating the landing (no-memory
+    # gate), appended so the base entry survives. Round 8: the anchor
+    # must be tied to the CURRENT prompt head - but the conv-46 bin
+    # entry must stay INELIGIBLE (a stale prompt_key), so the desk
+    # record is seeded directly into the ledger's records section.
+    _seed_conv_record(tmp_path, 46, extra=[dict(BASE, file=base,
+                                                prompt_key=base)])
+    _seed_desk_record(tmp_path, 46)
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     router.fail_restores.add(base)
 
     await sc.gate(
@@ -1639,7 +1817,7 @@ async def test_stale_base_bin_dropped_and_bootstrapped(
     saves = [f for u, f in router.posts if "action=save" in u]
     assert saves and saves[0] == base
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert [b["file"] for b in ledger["bins"]] == [base]
+    assert [b["file"] for b in ledger["bins"] if b["kind"] == "base"] == [base]
 
 
 def test_build_payload_max_tokens_opt_in():
@@ -1727,7 +1905,7 @@ async def test_bootstrap_skips_short_system_prompt(monkeypatch, tmp_path, clean_
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     await sc.gate(
         model="", effort="", conversation_id=42,
@@ -1750,8 +1928,17 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     router = _Router()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: mint 1's bootstrap needs a #971 record corroborating
+    # its landing (no-memory gate). Round 8: the anchor must be tied to
+    # the CURRENT prompt head (this mint's full prompt).
+    _seed_conv_record(
+        tmp_path, 42,
+        prompt_key=sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "STABLE CORE " * 150 + MEM, TOOLS
+        ),
+    )
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     core = "STABLE CORE " * 150  # > BASE_MIN_SYSTEM_CHARS
     await sc.gate(
@@ -1764,10 +1951,20 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     assert len(chats) == 1
     assert chats[0]["messages"][0]["content"] == core + MEM
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    name = ledger["bins"][0]["file"]
+    name = [b["file"] for b in ledger["bins"] if b["kind"] == "base"][0]
 
     # Mint 2: NEW conversation, memory index changed in between. The name
     # survives the tail change: restore-only gate, zero aux chats.
+    # (Round 7: the #971 record corroborating mint 1's landing is
+    # seeded here - mint 1's own ledger write replaced the file, and
+    # the restore path itself needs no record. Round 8: the anchor must
+    # be tied to the CURRENT prompt head.)
+    _seed_conv_record(
+        tmp_path, 99,
+        prompt_key=sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", core + MEM, TOOLS
+        ),
+    )
     sc.reset_state()
     chats.clear()
     router.posts.clear()
@@ -1783,7 +1980,8 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     assert actions == ["erase", "restore"]  # pre-restore erase + the restore
     assert router.posts[-1][1] == name  # same persona bin, not a new one
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert [b["file"] for b in ledger["bins"]] == [name]  # ONE bin, not two
+    # ONE persona bin (the seeded #971 record is not a persona bin).
+    assert [b["file"] for b in ledger["bins"] if b["kind"] == "base"] == [name]
 
     # Mint 3: tail unchanged - still a restore, still the same single bin.
     sc.reset_state()
@@ -1806,7 +2004,7 @@ async def test_new_conversation_restores_base_without_prefill(monkeypatch, tmp_p
     router.install(monkeypatch)
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     await sc.gate(
         model="", effort="", conversation_id=43,
@@ -1823,7 +2021,7 @@ async def test_hot_skip_after_restore_stays_hot(monkeypatch, tmp_path, clean_env
     router.install(monkeypatch)
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     await sc.gate(model="", effort="", conversation_id=42,
                   is_new_conversation=True, system_prompt="S" * 2000,
@@ -1858,7 +2056,7 @@ async def test_gate_busy_lock_proceeds_ungated(monkeypatch, tmp_path, clean_env,
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     lock = sc.slot_lock("http://h:8080/v1", "x2.m")
     await lock.acquire()
     try:
@@ -1884,8 +2082,15 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
     router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: the #971 record corroborating the bootstrap landing.
+    # Round 8: the anchor must be tied to the CURRENT prompt head.
+    # Round 13: the record's banked id_task must match the desk's
+    # pre-window observation - this test's fake shows the desk at
+    # id_task 1 after the warm load, so the record banks 1.
+    _seed_conv_record(tmp_path, 42, id_task_at_save=1,
+                      prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
@@ -1894,6 +2099,11 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
         # The warm load completed: the router now reports the child loaded.
         router.models = _models_payload()
         router.slot = _slot_payload(id_task=1)
+        if messages and messages[0].get("role") == "system":
+            # The aux bootstrap prefill landed on the desk: a
+            # full-context replacement at the prefill's size (the
+            # round-3 attribution's evidence).
+            router.slot = _prefill_slot_payload(id_task=1)
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -1981,7 +2191,7 @@ async def test_unloaded_cold_warmup_fails_degrades(monkeypatch, tmp_path, clean_
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     probe_calls = {"n": 0}
 
     async def always_unloaded(api_base, preset):
@@ -2037,8 +2247,13 @@ async def test_second_new_conversation_after_cold_bootstrap_restores(
     router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7: the #971 record corroborating the first turn's landing.
+    # Round 8: the anchor must be tied to the CURRENT prompt head.
+    # Round 13: banked at the id the fake shows the desk at (1).
+    _seed_conv_record(tmp_path, 42, id_task_at_save=1,
+                      prompt_key=sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS))
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
@@ -2046,6 +2261,10 @@ async def test_second_new_conversation_after_cold_bootstrap_restores(
                       "tools": tools})
         router.models = _models_payload()
         router.slot = _slot_payload(id_task=1)
+        if messages and messages[0].get("role") == "system":
+            # The aux bootstrap prefill landed on the desk: a
+            # full-context replacement at the prefill's size.
+            router.slot = _prefill_slot_payload(id_task=1)
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -2090,7 +2309,7 @@ async def test_unloaded_preset_router_error_stays_silent(
     monkeypatch.setattr(sc, "_get_json", _get)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     chats: list = []
-    _fake_chat(monkeypatch, chats)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(model="", effort="", conversation_id=42,
                   is_new_conversation=True, system_prompt="S" * 2000,
                   tools=TOOLS)

@@ -60,6 +60,47 @@ One cache point per (router, model, system prompt) "persona":
 The gate runs BEFORE the turn's first model call - never mid-run - and
 the flush only after the turn's model activity is done. Both are
 best-effort by contract: any doubt degrades to "no cache", never raises.
+
+ISSUE #1148 - ROUTER SLOT SEMANTICS (why every action targets a slot
+instead of hardcoding slot 0):
+
+On a child spawned with ``--parallel 2`` the router's ``/slots`` returns
+ALL slots of the loaded child and the ``?model=`` filter does not narrow
+them (ggml-org/llama.cpp#22373 and #18703 - both closed, not planned;
+the OpenAI-style API has no "use slot N" parameter). Slot placement is
+therefore NOT controllable: the router parks requests wherever it likes.
+The turn's small auxiliary completions (title, completion verifier)
+routinely land on slot 0 while the conversation itself runs on slot 1 -
+a slot-0-hardcoded module then saves the auxiliary leftovers as the
+conversation bin (a 309-token "conv" bin for a 55k-token conversation,
+live-diagnosed on herp 2026-12-10), the hot-check compares against a
+slot the conversation never touches, and the restore puts the bin where
+the conversation never looks (full re-prefill every run).
+
+YAAH can only OBSERVE where things landed, so the conversation's slot
+is tracked, never commanded:
+
+- After every save/restore the observed slot is remembered in-process
+  (the volatile per-process state), trusted while the worker lives (the
+  boot fingerprint is unchanged - a child swap invalidates it).
+- When the memory is dead (worker restart, YAAH restart) the fallback is
+  biggest-desk detection: the idle slot with the largest
+  ``n_prompt_tokens`` (#1148 live shape: 309 vs 55936).
+- The growth-gate (#1123) measures against the slot's own observed
+  ``n_prompt_tokens`` when the ledger has no usable record, so the gate
+  follows the conversation across child restarts instead of trusting a
+  stale token count.
+
+The flush's checkpoint runs BEFORE the turn's side calls (verifier,
+then title) in loop.py (#1148): the conv-bin save photographs the
+clean conversation prefix, never the slot an auxiliary completion
+replaced. The checkpoint IS the pre-side-call flush (#963's ordering,
+added while slot 0 was assumed) - still awaited inline at the same
+spot in loop.py - retargeted by #1148 to save the conversation's
+tracked slot instead of a hardcoded slot 0, so it can no longer
+photograph whatever the side calls' leftovers happened to hold.
+refresh_post_task() runs AFTER the side calls, re-reading the id_task
+they advanced so the next gate's hot-check still matches.
 """
 
 from __future__ import annotations
@@ -325,6 +366,34 @@ def conv_bin_name(conversation_id: int) -> str:
     return f"conv-{int(conversation_id)}.bin"
 
 
+def _n_obs(slot: dict | None) -> int:
+    """The slot's observed prompt size, 0 when absent/unparseable."""
+    try:
+        return int((slot or {}).get("n_prompt_tokens") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _conv_bin_rejected(conv_tokens: int, base_tokens: int, observed: int) -> str | None:
+    """#1148 junk-bin signature: a conv bin banked at the BASE's token
+    size, or far below the conversation's last-known size, is aux
+    leftovers - never a restore candidate.
+
+    ``observed`` is the slot's n_prompt_tokens (the conversation's real
+    size while the slot holds it; 0 when unknown - no soft check then).
+    ``base_tokens`` is the BASE entry's size. Returns a log reason, or
+    None when the bin is a legitimate checkpoint: a small conversation
+    whose bin matches what the slot observes is real, never junk."""
+    if base_tokens and conv_tokens == base_tokens:
+        return f"matches the BASE token size ({base_tokens})"
+    if observed and conv_tokens < observed // 4:
+        return (
+            f"far below the last-known conversation size "
+            f"({conv_tokens} < {observed})"
+        )
+    return None
+
+
 def _bin_entry(ledger: dict, name: str) -> dict | None:
     for entry in ledger.get("bins", []):
         if entry.get("file") == name:
@@ -509,10 +578,107 @@ async def _probe(api_base: str, preset: str):
         raise _Degraded(f"slots probe failed: {e}") from e
     if not isinstance(snapshot, list) or not snapshot:
         return None
-    slot = snapshot[0]
-    if not isinstance(slot, dict) or slot.get("is_processing"):
+    slots = [s for s in snapshot if isinstance(s, dict)]
+    if not slots:
         return None
-    return entry, slot
+    # The full snapshot rides along: callers that target an explicit
+    # slot need to verify that slot against the SAME observation
+    # (#1148 review round 2 - _record_post_task).
+    # #1148: the conversation's slot, not snapshot[0]. On a --parallel 2
+    # child /slots returns every slot and the router parks requests
+    # wherever it likes (the small aux completions land on slot 0, the
+    # conversation elsewhere), so the action sites must target the slot
+    # the conversation owns - tracked in-process, biggest-desk when the
+    # memory is dead. The returned slot is also what the probe-based
+    # paths read (id_task for the hot-check, n_prompt_tokens for the
+    # growth-gate), so it must be the conversation's slot, not slot 0.
+    # The memory's trust boundary is the CURRENT child's boot
+    # fingerprint: a child swap invalidates it (biggest-desk instead).
+    slot = _select_slot(
+        slots,
+        _SLOT_STATE.get(_state_key(api_base, preset)),
+        boot_fingerprint(entry),
+    )
+    if slot is None:
+        # Every slot of the child is mid-task: probing now would read a
+        # moving target. Degrade exactly like the old is_processing bail.
+        return None
+    return entry, slot, slots
+
+
+def _select_slot(
+    slots: list, state: dict | None, boot_now: str = "",
+) -> dict | None:
+    """Pick the slot the conversation owns (#1148).
+
+    1. The in-process memory (the slot the last save/restore observed)
+       while it is valid: the record's boot fingerprint must match the
+       CURRENT child (``boot_now`` - a child swap invalidates it) and
+       the remembered slot must exist in the snapshot and be idle.
+    2. Biggest-desk fallback: the idle slot with the largest
+       n_prompt_tokens. The #1148 live shape is the aux leftovers on
+       slot 0 (309 tokens) vs the conversation on slot 1 (55936); with
+       no other signal, the biggest desk holds the conversation.
+
+    Returns None when every slot is busy (the caller degrades)."""
+    idle = [s for s in slots if not s.get("is_processing")]
+    if not idle:
+        return None
+    if (
+        state
+        and boot_now
+        and state.get("boot") == boot_now
+        and state.get("slot") is not None
+    ):
+        for s in idle:
+            if s.get("id") == state.get("slot"):
+                return s
+    def _nprompt(s):
+        try:
+            return int(s.get("n_prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return max(idle, key=_nprompt)
+
+
+async def _slot_action(
+    api_base: str, preset: str, id_slot: int, action: str, filename: str = "",
+) -> dict:
+    """POST a slot action at the TARGETED slot (#1148) and remember the
+    conversation's slot on success: every save/restore observation
+    re-anchors the in-process memory (and the post-task id_task record
+    _record_post_task writes right after carries the same slot)."""
+    data = await _post_action(
+        _router_base(api_base), id_slot, action, preset, filename=filename
+    )
+    key = _state_key(api_base, preset)
+    prev = _SLOT_STATE.get(key) or {}
+    if prev.get("boot") is not None:
+        # Only while the same child is alive (the boot fingerprint is
+        # the trust boundary; a changed child invalidates the memory
+        # anyway). The boot rides along untouched.
+        _SLOT_STATE[key] = dict(prev, slot=id_slot)
+    else:
+        # No record yet (a fresh worker's first action): anchor the
+        # slot under the CURRENT child's fingerprint so the next probe
+        # trusts it. The next _record_post_task replaces this with the
+        # full record (boot + id_task + prompt_key + slot).
+        try:
+            models = await _get_json(_router_base(api_base), "/v1/models", 5.0)
+        except Exception:  # noqa: BLE001 - no anchor without a probe
+            return data
+        entry = next(
+            (
+                m
+                for m in (models.get("data") or [])
+                if isinstance(m, dict) and m.get("id") == preset
+            ),
+            None,
+        )
+        if entry is None:
+            return data
+        _SLOT_STATE[key] = {"boot": boot_fingerprint(entry), "slot": id_slot}
+    return data
 
 
 async def _preset_not_loaded(api_base: str, preset: str) -> bool:
@@ -548,6 +714,71 @@ def boot_fingerprint(models_entry: dict) -> str:
 # ---------------------------------------------------------------------------
 # Decision core (pure - unit-testable without HTTP)
 # ---------------------------------------------------------------------------
+
+
+def _record_slot(ledger: dict, conversation_id: int, boot: str):
+    """The desk the last #971 post-task record pinned for THIS
+    conversation under the CURRENT child, or None when no record
+    exists. The record is the only corroboration available when the
+    gate has no remembered slot (round 7): it names where the
+    conversation's last checkpoint landed, from an observation made
+    AFTER aux traffic, so it is evidence about the desk - never about
+    where a NEW bootstrap prefill landed. The boot filter is the
+    child-swap guard: a record under another child's fingerprint
+    names a desk that no longer exists.
+
+    Round 8: returns (slot, id_task_at_save, prompt_key) so callers
+    can require the anchor to be UNDISTURBED and tied to THIS prompt
+    head - a record whose id_task moved across the call names a desk a
+    sibling request touched during the interval, and a record banked
+    under a DIFFERENT prompt head (a previous tool set) names where a
+    PREVIOUS save targeted, never where THIS bootstrap landed.
+
+    Round 9 (#1148 review): the record is the #971 post-task
+    fingerprint - it names the desk the conversation's LAST save or
+    restore targeted, nothing more. A record with the CURRENT prompt
+    key can still name a desk a sibling request moved during the
+    interval (the bootstrap's equal-size landing elsewhere leaves no
+    footprint), so callers must never treat the tie alone as landing
+    evidence: the anchor's desk must also be unmoved across the
+    interval before the record corroborates a save.
+
+    Round 13: returns a 4th value, the record's OWN bank time (ts) -
+    the anchor's age, for callers that need to know whether the record
+    predates the window they are attributing."""
+    best = None
+    # Round 8: the desk record lives in the ledger's "records" section
+    # (a conversation's LAST desk, never a bin) - the bins list stays
+    # pure real checkpoints, so a desk record can never resurrect a
+    # dropped/junk bin entry. Pre-round-8 records (kind=turn entries
+    # carrying slot_target) are still read as a fallback.
+    rec = (ledger.get("records") or {}).get(str(conversation_id))
+    if isinstance(rec, dict) and rec.get("boot") == boot:
+        slot_target = rec.get("slot_target")
+        if slot_target is not None:
+            return (
+                slot_target, rec.get("id_task_at_save"),
+                rec.get("prompt_key"), rec.get("ts"),
+            )
+    for entry in ledger.get("bins") or []:
+        if entry.get("kind") != "turn":
+            continue
+        if entry.get("conversation_id") != conversation_id:
+            continue
+        slot_target = entry.get("slot_target")
+        if slot_target is None:
+            continue
+        if entry.get("boot") != boot:
+            continue
+        if best is None or int(entry.get("ts") or 0) > int(best[0]):
+            best = (
+                entry.get("ts"), slot_target,
+                entry.get("id_task_at_save"), entry.get("prompt_key"),
+                entry.get("ts"),
+            )
+    return (best[1], best[2], best[3], best[4]) if best else (
+        None, None, None, None
+    )
 
 
 def decide(
@@ -599,11 +830,31 @@ def decide(
     # must never be restored under a rebuilt one.
     conv_entry = _bin_entry(ledger, conv_bin_name(conversation_id))
     if conv_entry and conv_entry.get("prompt_key") == base_name:
-        return {
-            "action": "restore",
-            "bin": conv_entry.get("file"),
-            "reason": "conv-bin",
-        }
+        # #1148 sanity check: a conv bin banked at the BASE's token size
+        # is the hardcoding bug's signature (the saved slot held the aux
+        # prefill's leftovers, not the conversation). It restores as
+        # junk, so it is never a restore candidate - fall through to the
+        # BASE. The soft half (far below the conversation's last-known
+        # size, review round 2) uses the slot's observed n_prompt_tokens
+        # - the conversation's real size while the slot holds it.
+        base_entry_tokens = int(base_entry.get("n_tokens") or 0) if base_entry else 0
+        reason = _conv_bin_rejected(
+            int(conv_entry.get("n_tokens") or 0),
+            base_entry_tokens,
+            _n_obs(slot),
+        )
+        if reason:
+            log.info(
+                "slotcache: conv bin %s %s - treating it as junk, not "
+                "restoring it (#1148)",
+                conv_entry.get("file"), reason,
+            )
+        else:
+            return {
+                "action": "restore",
+                "bin": conv_entry.get("file"),
+                "reason": "conv-bin",
+            }
     if base_entry:
         return {"action": "restore", "bin": base_name, "reason": "base-fallback"}
     # No checkpoint of any kind: bootstrapping the persona BASE also warms
@@ -781,7 +1032,7 @@ async def _gate_inner(
             probed = await _probe(api_base, preset)
             if probed is None:
                 return
-        models_entry, slot = probed
+        models_entry, slot, _slots_snapshot = probed
         boot = boot_fingerprint(models_entry)
         ledger = read_ledger(api_base, preset)
         decision = decide(
@@ -802,8 +1053,14 @@ async def _gate_inner(
             # erase-then-restore -> 7580/7597 cached, 1 s; restore over
             # prior content -> 0/7591 cached, ~70 s). Erase first: the
             # bin we restore is the full content the slot needs.
+            # #1148: erase the TARGETED slot (the conversation's), not
+            # slot 0 - erasing an aux leftover's slot does nothing for
+            # the bin about to be restored.
+            target_slot = slot.get("id")
             try:
-                await _post_action(_router_base(api_base), 0, "erase", preset)
+                await _post_action(
+                    _router_base(api_base), target_slot, "erase", preset
+                )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: pre-restore erase failed: %s", e)
             # ROUND6C (2026-10-26): a failed restore is a STALE LEDGER
@@ -825,8 +1082,9 @@ async def _gate_inner(
             restored = None
             for cand in candidates:
                 try:
-                    await _post_action(
-                        _router_base(api_base), 0, "restore", preset,
+                    # #1148: restore onto the conversation's slot.
+                    await _slot_action(
+                        api_base, preset, target_slot, "restore",
                         filename=cand,
                     )
                     restored = cand
@@ -851,7 +1109,8 @@ async def _gate_inner(
                 # id_task themselves, so the recorded value must be read
                 # back afterwards.
                 recorded = await _record_post_task(
-                    api_base, preset, conversation_id, base_name
+                    api_base, preset, conversation_id, base_name,
+                    slot_target=target_slot,
                 )
                 log.info(
                     "slotcache: conv %s restored %s (%s)%s",
@@ -872,6 +1131,8 @@ async def _gate_inner(
                     "conversation_id": conversation_id,
                     "id_task": slot.get("id_task"),
                     "prompt_key": None,
+                    # #1148: the probe selected this desk; keep it.
+                    "slot": slot.get("id"),
                 }
                 return
             try:
@@ -931,14 +1192,482 @@ async def _gate_inner(
                     "conversation_id": conversation_id,
                     "id_task": slot.get("id_task"),
                     "prompt_key": None,
+                    # #1148: the probe selected this desk; keep it.
+                    "slot": slot.get("id"),
                 }
                 log.warning(
                     "slotcache: base prefill %s failed: %s", base_name, e
                 )
                 return
+            # #1148 review rounds 2/3: the aux prefill ran under the
+            # router's placement - it is NOT guaranteed to have landed
+            # on the slot the pre-call probe selected. Observe where it
+            # actually parked BEFORE saving, from ATTRIBUTABLE evidence
+            # only. The re-probe's own selection proves nothing about a
+            # small prefill's landing: biggest-desk names the untouched
+            # big desk, not the desk a small prefill landed on (round
+            # 3). Two observations carry evidence:
+            # - with no memory, the single desk whose size CHANGED to a
+            #   size no other desk holds: one prefill cannot have
+            #   touched two desks, and a desk that changed into another
+            #   desk's size swapped content with it (sibling activity),
+            #   never the bootstrap's landing.
+            # - the in-process memory alone is NEVER sufficient (round
+            #   4): it anchors which desk the conversation owns, not
+            #   where THIS prefill landed. With a tracked slot and no
+            #   observable change, the only attribution left is the
+            #   in-process record the post-task refresh keeps (issue
+            #   #971): it pins the conversation's desk AND its id_task
+            #   from the LAST observation after aux traffic. The save
+            #   may follow it ONLY while that id_task did not move
+            #   across the call AND no OTHER desk moved at all
+            #   (rounds 5/6): a moved id_task is router/sibling
+            #   activity, and a sibling's size change during the same
+            #   interval proves only that SOME request ran on that
+            #   desk - it carries no evidence of where the bootstrap
+            #   landed, so an unchanged tracked anchor is not enough
+            #   while a sibling desk moved. Then the observations
+            #   cannot say where the prefill landed.
+            # When attribution is uncertain or ambiguous, do not guess -
+            # skip the BASE save (the next gate bootstraps again; a
+            # wrong BASE is worse than a missing one).
+            # Round 8: every attribution-skip below records the gate
+            # ownership BEFORE returning, so the turn-end flush can
+            # still checkpoint this conversation. flush()/refresh()
+            # require that record - a bare return used to leave a
+            # single-slot conversation with no checkpoint at all, and
+            # the next turn bootstrapped the same prefix again (the
+            # attribution failing identically on every turn).
+            boot_slot = None
+            boot_observed = slot  # fallback: the pre-call probe's slot
+            post_slots = None
+            post_models_entry = None
+            # Round 10: the post-probe's OWN fingerprint is compared
+            # FIRST, before any /v1/models re-read can overwrite it.
+            # None means "the probe carries no usable identity" - that
+            # must NOT silently become the ORIGINAL boot fingerprint,
+            # or a re-read reporting the old fingerprint would then
+            # match and the window would attribute a replacement
+            # child's slot observations to the old child.
+            post_boot = None
+            post_boot_checked = False
             try:
-                save_resp = await _post_action(
-                    _router_base(api_base), 0, "save", preset, filename=base_name
+                post = await _probe(api_base, preset)
+                if post is not None:
+                    post_slots = post[2]
+                    boot_observed = post[1]
+                    post_models_entry, post_boot = post[0], boot_fingerprint(post[0])
+                    post_boot_checked = True
+            except (_Degraded, httpx.HTTPError) as e:
+                log.warning("slotcache: post-bootstrap probe failed: %s", e)
+
+            def _own_gate() -> None:
+                # Same record the plain-skip path publishes further
+                # down: the conversation owns this gate, the flush may
+                # checkpoint, and the prompt head is NOT extended (only
+                # a hot decision extends hotness).
+                _SLOT_STATE[key] = {
+                    "boot": boot,
+                    "conversation_id": conversation_id,
+                    "id_task": slot.get("id_task"),
+                    "prompt_key": None,
+                    "slot": slot.get("id"),
+                }
+
+            # Round 15 (finding 2): the PRE-call probe reads /v1/models
+            # BEFORE /slots - a child swap BETWEEN those two reads pairs
+            # the OLD fingerprint with the NEW child's slot data, and
+            # the post-probe comparison below cannot see it (the
+            # post-probe reads the new child consistently). The
+            # identity of the window's OWN models read is therefore
+            # re-checked here: a re-read that reports a DIFFERENT
+            # fingerprint than the probe's entry means the window straddles
+            # a child swap - the slot observations belong to the other
+            # child and the save is dropped.
+            # Round 16 (finding 2 follow-up): BOTH identity re-reads
+            # must AGREE with the probe's fingerprint. The first
+            # re-read can fail or omit the preset; when it does and a
+            # later successful read reports the replacement child, the
+            # window's slot data (A's models entry, B's slots) would
+            # still reach the attribution under the OLD boot - the
+            # probe's entry is never re-checked against a later read.
+            # A mismatch from EITHER successful re-read drops the
+            # window; a failed/absent read carries no identity and
+            # never launders (the probe's read stands).
+            pre_entry_boot = boot
+
+            async def _reread_boot() -> bool:
+                """One /v1/models identity re-read. True when the read
+                succeeded and its fingerprint MATCHED the probe's
+                (identity corroborated); False when it MISMATCHED (the
+                window straddles a child swap - drop). A failed or
+                absent-preset read returns True: it carries no
+                identity, the probe's read stands, and it can never
+                launder a replacement."""
+                try:
+                    models_re = await _get_json(
+                        _router_base(api_base), "/v1/models", 5.0
+                    )
+                    entry_re = next(
+                        (
+                            m
+                            for m in (models_re.get("data") or [])
+                            if isinstance(m, dict) and m.get("id") == preset
+                        ),
+                        None,
+                    )
+                    if entry_re is None:
+                        return True
+                    if boot_fingerprint(entry_re) != pre_entry_boot:
+                        log.info(
+                            "slotcache: child changed between the pre-call "
+                            "models and slots reads - dropping the "
+                            "bootstrap observations (#1148)"
+                        )
+                        return False
+                    return True
+                except Exception:  # noqa: BLE001 - the probe's read stands when the re-read fails
+                    return True
+
+            if not await _reread_boot():
+                _own_gate()
+                return
+            state = _SLOT_STATE.get(key) or {}
+            if post_boot_checked and post_boot != boot:
+                # The probe's own models entry already proves the
+                # replacement - no re-read needed (and a successful
+                # re-read reporting the OLD fingerprint must never
+                # launder the observations past the comparison).
+                log.info(
+                    "slotcache: child replaced during the bootstrap - "
+                    "dropping the bootstrap observations (#1148)"
+                )
+                _own_gate()
+                return
+
+            # Round 8: a REPLACEMENT child invalidates the whole window.
+            # The router can replace the child after the bootstrap
+            # prefill; the post-probe then reports the same numeric slot
+            # ids under a NEW fingerprint - a size change on such a slot
+            # is the replacement's own load, never the prefill's landing
+            # (the slot ids are recycled, so "the sole desk that changed"
+            # can name a desk the prefill never touched). The
+            # post-probe's models entry is the only place the new
+            # fingerprint is visible, so the check lives here - the
+            # attribution code below only ever sees slot dicts.
+            # Round 9: a separate /v1/models re-read can FAIL or omit
+            # the preset, and the fallback to the old fingerprint then
+            # attributes a replacement child's observations to the old
+            # child. The post-probe's OWN models fingerprint (when the
+            # probe succeeded) is authoritative and is compared ABOVE,
+            # before this re-read can overwrite it. Round 10: the
+            # re-read now only FILLS IN the fingerprint when the probe
+            # carried no usable entry, and when neither source carries
+            # the child's identity the window stays unattributable
+            # (post_boot None) and the save is skipped.
+            # Round 16 (finding 2 follow-up): this second read is an
+            # identity read like the first - a SUCCESSFUL read that
+            # reports a different fingerprint than the probe's drops
+            # the window too (the first re-read may have failed or
+            # omitted the preset, and this read then reports the
+            # replacement child while the window still carries the
+            # probe's models entry). It still only FILLS IN post_boot
+            # when the probe carried no usable entry (round 10) - a
+            # re-read can never overwrite the probe's observed
+            # fingerprint.
+            try:
+                models_resp = await _get_json(
+                    _router_base(api_base), "/v1/models", 5.0
+                )
+                post_entry = next(
+                    (
+                        m
+                        for m in (models_resp.get("data") or [])
+                        if isinstance(m, dict) and m.get("id") == preset
+                    ),
+                    None,
+                )
+                if post_entry is not None:
+                    re_boot2 = boot_fingerprint(post_entry)
+                    if re_boot2 != pre_entry_boot:
+                        log.info(
+                            "slotcache: child changed between the pre-call "
+                            "models and slots reads (second re-read) - "
+                            "dropping the bootstrap observations (#1148)"
+                        )
+                        _own_gate()
+                        return
+                    if post_boot is None:
+                        # Round 10: the re-read only supplies the
+                        # identity the probe did not carry. When the
+                        # probe already observed the child (same
+                        # fingerprint - the early check above passed),
+                        # the re-read can never overwrite it: a stale
+                        # or lying re-read reporting the ORIGINAL
+                        # fingerprint must not launder a replacement's
+                        # slot observations past the comparison.
+                        post_boot = re_boot2
+            except Exception:  # noqa: BLE001 - keep whatever the probe saw
+                pass
+            if post_boot != boot:
+                log.info(
+                    "slotcache: child replaced during the bootstrap - "
+                    "dropping the bootstrap observations (#1148)"
+                )
+                _own_gate()
+                return
+            remembered = (
+                state.get("slot")
+                if state.get("boot") == boot and state.get("slot") is not None
+                else None
+            )
+            pre_sizes = {s.get("id"): _n_obs(s) for s in _slots_snapshot}
+            post_sizes = {s.get("id"): _n_obs(s) for s in (post_slots or [])}
+            pre_tasks = {s.get("id"): s.get("id_task") for s in _slots_snapshot}
+            post_tasks = {
+                s.get("id"): s.get("id_task") for s in (post_slots or [])
+            }
+            changed = [
+                s
+                for s in (post_slots or [])
+                if s.get("id") in pre_sizes
+                and post_sizes[s.get("id")] != pre_sizes[s.get("id")]
+            ]
+            if remembered is not None:
+                desk = next(
+                    (s for s in (post_slots or []) if s.get("id") == remembered),
+                    None,
+                )
+                if desk is None:
+                    # The tracked desk is not in the snapshot (child
+                    # swap): no observation says where the prefill
+                    # landed.
+                    log.info(
+                        "slotcache: tracked slot %s not observable after "
+                        "the aux prefill - skipping the BASE save (#1148)",
+                        remembered,
+                    )
+                    _own_gate()
+                    return
+                # Round 6 - the concurrent case. The observations must
+                # PIN the bootstrap's landing, and a size change alone
+                # never does: a sibling request can grow a desk during
+                # the same interval (the cache lock does not hold
+                # other chats' model calls), and a bootstrap that
+                # landed at an equal size leaves NO size footprint
+                # where it ran. Two facts are required before the
+                # save, and they are independent:
+                #
+                # 1. FOOTPRINT: exactly one desk's size changed
+                #    across the call, and it is the tracked desk.
+                #    The memory anchors WHICH desk the conversation
+                #    owns; the observation must anchor WHERE the
+                #    prefill landed. When a second desk moved too, or
+                #    the tracked desk did not change at all, the
+                #    landing is indistinguishable from a sibling's.
+                # 2. LEDGER ANCHOR: the #971 post-task record
+                #    corroborates the tracked desk - its id_task did
+                #    not move across the call AND no other desk's
+                #    id_task moved either. Without that, the tracked
+                #    desk's size change may BE the sibling's while
+                #    the bootstrap landed at an equal size on another
+                #    desk - the size change carries no landing
+                #    evidence (rounds 5/6).
+                #
+                # When either fact is missing, skip the save (the next
+                # gate bootstraps again; a wrong BASE is worse than a
+                # missing one).
+                changed_ids = [s.get("id") for s in changed]
+                sole_footprint = (
+                    len(changed) == 1
+                    and changed[0].get("id") == remembered
+                )
+                anchor_task = (
+                    state.get("id_task")
+                    if state.get("conversation_id") == conversation_id
+                    and state.get("id_task") is not None
+                    else None
+                )
+                anchor_held = (
+                    anchor_task is not None
+                    and pre_tasks.get(remembered) == anchor_task
+                    and post_tasks.get(remembered) == anchor_task
+                )
+                nothing_moved = not any(
+                    pre_tasks.get(sid) != post_tasks.get(sid)
+                    for sid in set(pre_tasks) | set(post_tasks)
+                )
+                if sole_footprint and anchor_held and nothing_moved:
+                    # The tracked desk is the only desk whose size
+                    # changed, and its ledger anchor is unchanged and
+                    # undisturbed: the memory and the observation
+                    # agree on the landing.
+                    boot_observed = changed[0]
+                    boot_slot = desk.get("id")
+                elif (
+                    not changed
+                    and nothing_moved
+                    and anchor_held
+                ):
+                    # No desk's size changed and no desk's id_task
+                    # moved: the router's prefix-match shortcut (the
+                    # prefill matched the content the desks already
+                    # hold). An unchanged size proves nothing about
+                    # where THIS prefill landed on its own (round 4:
+                    # an equal-size bootstrap on an UNTRACKED desk
+                    # looks identical), but the #971 anchor is
+                    # unchanged and undisturbed across the whole
+                    # interval - nothing moved anywhere - so the
+                    # prefill ran where the memory says the
+                    # conversation lives.
+                    boot_observed = desk
+                    boot_slot = desk.get("id")
+                else:
+                    log.info(
+                        "slotcache: bootstrap prefill landing not "
+                        "attributable (sole footprint on tracked: %s, "
+                        "ledger anchor held: %s, nothing moved: %s, "
+                        "changed desks: %s) - skipping the BASE save "
+                        "(#1148)",
+                        sole_footprint, anchor_held, nothing_moved,
+                        changed_ids,
+                    )
+                    _own_gate()
+                    return
+            else:
+                # Round 7 - the no-memory concurrent case. With no
+                # remembered slot there is no in-process memory to
+                # corroborate the landing (the ledger anchor path
+                # needs one), so the SOLE evidence is the size
+                # footprint - and a footprint is not an attribution:
+                # a sibling request that grew a desk during the same
+                # interval is indistinguishable from the bootstrap's
+                # landing. Require the ledger anchor to corroborate
+                # the replaced desk: the #971 post-task record for
+                # this conversation must be on this boot and name the
+                # same desk whose size changed to a new value. When
+                # attribution is uncertain (no record, or the record
+                # names another desk), skip the save - the next gate
+                # bootstraps again; a wrong BASE is worse than a
+                # missing one.
+                # The corroboration is the #971 post-task record:
+                # the most recent observation that named this
+                # conversation's desk. None -> unattributable. The
+                # ledger is RE-READ here: the branch-local `ledger`
+                # predates the aux prefill and a concurrent sibling's
+                # save may have landed a record since.
+                anchor, anchor_task, anchor_prompt, _anchor_ts = (
+                    _record_slot(
+                        read_ledger(api_base, preset), conversation_id, boot
+                    )
+                )
+
+                replaced = [
+                    s
+                    for s in (post_slots or [])
+                    if s.get("id") in pre_sizes
+                    and post_sizes[s.get("id")] != pre_sizes[s.get("id")]
+                    and post_sizes[s.get("id")] not in set(pre_sizes.values())
+                ]
+                # Round 8: the corroboration is only sound when the
+                # observations ALSO pin the bootstrap's landing - the
+                # replaced desk must be the ONLY desk whose size moved
+                # across the call (the sole footprint). A second desk's
+                # movement is indistinguishable from the bootstrap's
+                # activity: the pre-existing checkpoint names where a
+                # PREVIOUS save targeted, never where THIS prefill
+                # landed, and a sibling that moved another desk during
+                # the interval makes the window unattributable.
+                # Round 8 (finding 2): the corroboration must describe
+                # THIS bootstrap and nothing else. The anchor names the
+                # replaced desk, but a prior checkpoint only says where
+                # a PREVIOUS save targeted - it corroborates the landing
+                # ONLY while the anchor is tied to THIS prompt head and
+                # observed on the desk it names (round 13, below).
+                anchor_tied = anchor_prompt == base_name
+                # Round 13 (finding 2, current-key variant): the
+                # prompt-key tie alone is not landing evidence - a
+                # prior record with the CURRENT prompt key names where
+                # a PREVIOUS save targeted, and a sibling request can
+                # wear the anchor's name. The separation is the record
+                # OBSERVED DESK: the #971 record publishes the anchor
+                # desk's id_task as observed AT THE SAVE, and the
+                # bootstrap's pre-window is the same pre-call
+                # observation - the anchor desk must sit at the banked
+                # task id BEFORE the aux prefill runs. When it does,
+                # the record describes the desk the conversation held
+                # entering this window, and the sole replacement on
+                # that desk is the bootstrap's footprint (the round-7
+                # positive control: a real banked record's task id is
+                # the anchored desk's observed id at save time, so
+                # the control is preserved). When the anchor desk's
+                # task id does NOT sit at the banked id - a sibling
+                # moved it before the prefill - the record does not
+                # describe the desk entering the window, the sole
+                # footprint can BE the sibling's (an equal-size
+                # bootstrap landing elsewhere leaves no size footprint
+                # of its own), and the save is skipped (the bot's
+                # current-key demand).
+                anchor_observed = (
+                    anchor_task is not None
+                    and pre_tasks.get(anchor) == anchor_task
+                )
+                # Round 14 (concurrent DURING-window sibling): the pre-window
+                # observation proves what the anchor desk held ENTERING the
+                # window - it says nothing about the window itself. A sibling
+                # can move the anchored desk's id_task while the aux prefill is
+                # in flight, and an equal-size bootstrap landing on ANOTHER
+                # desk leaves no size footprint of its own - the sole size
+                # change in the window would then BE the sibling's, and the
+                # save would bank the sibling's context as BASE. The anchored
+                # desk must therefore be undisturbed across the WHOLE interval:
+                # its task id must hold from the pre-window through the
+                # post-probe. (The round-6 no-other-desk-moved rule is NOT
+                # applied here: the router mints a fresh task id per
+                # completion, so a sibling request ticks the task ids
+                # of desks it touches - an id_task move on another desk
+                # carries no landing evidence about THIS bootstrap; the
+                # sole-footprint check plus the anchor hold carry it.)
+                anchor_held_across = (
+                    anchor is not None
+                    and pre_tasks.get(anchor) == post_tasks.get(anchor)
+                )
+                if (
+                    len(replaced) == 1
+                    and replaced[0].get("id") == anchor
+                    and anchor_tied
+                    and anchor_observed
+                    and anchor_held_across
+                ):
+                    # Attributable: the one desk whose context was
+                    # REPLACED (its new size belongs to no other desk),
+                    # corroborated by the record tied to THIS prompt
+                    # head AND observed on that desk entering the
+                    # window - the record describes the conversation's
+                    # pre-window desk, so the sole footprint is the
+                    # bootstrap's, not a sibling's.
+                    boot_observed = replaced[0]
+                    boot_slot = replaced[0].get("id")
+                else:
+                    log.info(
+                        "slotcache: bootstrap slot not attributable after "
+                        "the aux prefill (%d replacement(s) observed, "
+                        "ledger anchor %s, anchor tied %s, anchor "
+                        "observed %s, anchor held across %s) - skipping "
+                        "the BASE save (#1148)",
+                        len(replaced), anchor, anchor_tied,
+                        anchor_observed, anchor_held_across,
+                    )
+                    _own_gate()
+                    return
+
+
+            try:
+                # #1148: the aux prefill above ran under the router's
+                # placement; the BASE is saved from the OBSERVED slot,
+                # not hardcoded 0 and not the pre-call guess.
+                save_resp = await _slot_action(
+                    api_base, preset, boot_slot, "save", filename=base_name
                 )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: base save %s failed: %s", base_name, e)
@@ -956,14 +1685,19 @@ async def _gate_inner(
                     "n_tokens": n_saved_base,
                     "n_written": _validated_n_written(save_resp, n_saved_base),
                     "boot": boot,
-                    "id_task_at_save": slot.get("id_task"),
+                    "id_task_at_save": boot_observed.get("id_task"),
                     "prompt_key": base_name,
+                    # #1148 round 7: the desk this save landed on, so
+                    # the NEXT gate (even with dead memory) has ledger
+                    # corroboration for the conversation's desk.
+                    "slot_target": boot_slot,
                     "ts": time.time(),
                 },
             )
             _write_ledger(api_base, preset, ledger)
             recorded = await _record_post_task(
-                api_base, preset, conversation_id, base_name
+                api_base, preset, conversation_id, base_name,
+                slot_target=boot_slot,
             )
             log.info(
                 "slotcache: base %s bootstrapped (%d tokens) for conv %s%s",
@@ -983,6 +1717,8 @@ async def _gate_inner(
             "conversation_id": conversation_id,
             "id_task": slot.get("id_task"),
             "prompt_key": base_name if decision["reason"] == "hot" else None,
+            # #1148: the probe selected this desk; keep it.
+            "slot": slot.get("id"),
         }
         log.info(
             "slotcache: conv %s gate=%s (%s)",
@@ -1154,7 +1890,7 @@ async def _flush_inner(
             probed = await _probe(api_base, preset)
             if probed is None:
                 return
-        models_entry, slot = probed
+        models_entry, slot, _slots_snapshot = probed
         boot = boot_fingerprint(models_entry)
         ledger = read_ledger(api_base, preset)
         bin_name = conv_bin_name(conversation_id)
@@ -1192,9 +1928,78 @@ async def _flush_inner(
                 measured = int(usage.get("prompt_tokens"))
             except (TypeError, ValueError):
                 measured = None
+        # #1148: the growth baseline is the SAVED BIN's state. When the
+        # slot's observation DISAGREES with the ledger's recorded size,
+        # the delta measured against the record is meaningless - a bin at
+        # 5000 tokens vs an observation of 6000 would report zero growth
+        # and skip the save forever, and later turns repeat the trick
+        # while the bin stays at 5000 (the observation keeps chasing the
+        # record). An unreliable baseline FORCES the save: growth stays
+        # None and the skip below cannot fire. The skip is preserved for
+        # the honest case - a baseline that matches the observation with
+        # genuine growth under the threshold (ADR-0034's bounded
+        # staleness).
+        # Round 8 (#1148 review): the completed turn's own measurement
+        # IS an observation - on a llama.cpp build whose idle /slots
+        # entry reports the last request's prompt size, the slot's
+        # number right after the turn is the COMPLETED PROMPT's size,
+        # and comparing it with the saved bin's recorded size makes
+        # every growing turn "unreliable" and rewrites the full bin
+        # inline forever. When the slot's observation matches the
+        # measured prompt (the slot demonstrably holds what the turn
+        # just ran), the ledger's recorded size is a valid baseline.
+        # When it matches neither (the slot holds something else - a
+        # sibling's leftovers, a stale record), the baseline stays
+        # unreliable and the save is forced.
+        baseline_tokens = int(prev_entry.get("n_tokens") or 0) if prev_entry else None
+        # Round 15 (finding 4): the growth baseline is the COMPLETED
+        # PROMPT's size, and the completed prompt's size is observed on
+        # the desk the measurement NAMES - not on whichever desk the
+        # flush's probe happened to select. The unique measurement match
+        # is resolved BEFORE the baseline is computed: when the measured
+        # prompt matches exactly one desk, that desk's observation is
+        # the turn's real footprint; the probe's pick is used only when
+        # no unique match exists. (Without this, a probe selecting a
+        # different slot - a sibling's 9000-token desk while the
+        # conversation completed 100 tokens on its own - marked the
+        # baseline unreliable and forced a full bin rewrite for a
+        # sub-threshold growth.) The prompt-key and nonnegative-growth
+        # checks below are unchanged.
+        if measured is not None and measured > 0:
+            _match = [
+                s for s in _slots_snapshot
+                if isinstance(s, dict) and _n_obs(s) == measured
+            ]
+            baseline_slot = _match[0] if len(_match) == 1 else slot
+        else:
+            baseline_slot = slot
+        try:
+            observed_prompt = int(baseline_slot.get("n_prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            observed_prompt = 0
+        observation_agrees = bool(
+            measured is not None and observed_prompt > 0 and measured == observed_prompt
+        )
+        baseline_unreliable = bool(
+            baseline_tokens is not None
+            and observed_prompt > 0
+            and observed_prompt != baseline_tokens
+            and not observation_agrees
+        )
+        if baseline_unreliable:
+            log.info(
+                "slotcache: conv %s ledger size %d vs slot-observed %d - "
+                "the baseline is unreliable, forcing the save (#1148)",
+                conversation_id, baseline_tokens, observed_prompt,
+            )
         growth = None
-        if prev_entry is not None and measured is not None:
-            growth = measured - int(prev_entry.get("n_tokens") or 0)
+        if (
+            prev_entry is not None
+            and measured is not None
+            and baseline_tokens is not None
+            and not baseline_unreliable
+        ):
+            growth = measured - baseline_tokens
         if (
             prev_entry is not None
             and prev_entry.get("prompt_key") == base_name
@@ -1210,9 +2015,160 @@ async def _flush_inner(
             )
             await _record_post_task(api_base, preset, conversation_id, base_name)
             return
+        # Round 8 (#1148 review): the save must photograph the desk
+        # that served the COMPLETED main request, not whichever desk
+        # the flush's own probe selects. The gate's restore/bootstrap
+        # records the conversation's target in the LEDGER's #971 entry
+        # (slot_target); when that desk disagrees with the probe's
+        # selection (the gate restored BASE into a different desk, e.g.
+        # the memory was dead and biggest-desk picked another), the
+        # main completion ran on the record's desk while the probe
+        # selects the biggest - saving the probe's pick overwrites
+        # conv-<id>.bin with a stranger's state. When the completed
+        # request's desk cannot be identified (no slot_target on this
+        # child's record), retain the previous checkpoint instead of
+        # overwriting it: a stale bin still prefix-matches; a wrong bin
+        # is worse than none.
+        # The observation tied to the COMPLETED main request: when the
+        # turn's measurement (usage.prompt_tokens) matches EXACTLY ONE
+        # desk's observed size, that desk demonstrably holds what the
+        # turn just ran - the main completion's desk. The probe's own
+        # selection (biggest-desk with dead memory) and the record's
+        # desk are NOT evidence of where the completion ran.
+        identified = None
+        if measured is not None and measured > 0:
+            matches = [
+                s for s in _slots_snapshot
+                if isinstance(s, dict) and _n_obs(s) == measured
+            ]
+            if len(matches) == 1:
+                identified = matches[0]
+        state_rec = _SLOT_STATE.get(key) or {}
+        # Round 10: the in-process memory counts as evidence ONLY while
+        # it is TRUSTED - it names this conversation's desk under this
+        # child's boot. Otherwise the LEDGER record is the only desk
+        # source, and a stale in-process record (another conversation,
+        # another child) can no longer shadow it.
+        record_slot = _record_slot(ledger, conversation_id, boot)[0]
+        if (
+            state_rec.get("conversation_id") == conversation_id
+            and state_rec.get("boot") == boot
+            and state_rec.get("slot") is not None
+        ):
+            # The in-process memory is the FRESHER observation (the
+            # gate's own action record for this conversation, this
+            # child): it outranks the LEDGER record, which may be an
+            # older or sibling-banked desk.
+            record_slot = state_rec.get("slot")
+        # Round 9: the unique match is EVIDENCE about where the
+        # completion ran, so it outranks the record's desk in EVERY
+        # branch - the record only names where an earlier action
+        # targeted, and a record that disagrees with the measurement
+        # cannot override it. When no desk matches the measurement
+        # (usage absent, or the desk moved on after the turn), the
+        # record's desk is NOT evidence either: retain the previous
+        # checkpoint instead of overwriting it with a stranger's state.
+        # Round 10: the record's desk is save evidence ONLY when the
+        # measurement did not pinpoint a desk AND the record AGREES
+        # with the probe's selection (both sources name the same desk).
+        # A record that DISAGREES with the probe's selection - with or
+        # without a unique measurement match - is not evidence of where
+        # the COMPLETED request ran: with a match, the match wins; with
+        # no match, the checkpoint is retained instead of overwritten.
+        # The old "save the record's desk against the probe's
+        # selection" branch is retired: the disagreement says nothing
+        # about the completion's desk, and photographing either guess
+        # risks a stranger's state.
+        if identified is not None:
+            if identified.get("id") != slot.get("id"):
+                log.info(
+                    "slotcache: conv %s's completed request matches "
+                    "slot %s (%d tokens) while the probe selects %s - "
+                    "saving the completion's desk (#1148)",
+                    conversation_id, identified.get("id"), measured,
+                    slot.get("id"),
+                )
+                slot = identified
+            # (the match IS the probe's selection: save it.)
+        elif record_slot is None:
+            log.info(
+                "slotcache: conv %s has no slot record at flush - "
+                "retaining the previous checkpoint (#1148)",
+                conversation_id,
+            )
+            # Round 15 (finding 5): ownership stays separate from
+            # hotness on an unattributed retain. This branch rejected
+            # the probe's selection as unattributable - the
+            # completion's desk is NOT established - so the record
+            # publishes NO prompt head: prompt_key None. A record
+            # carrying base_name would let the NEXT gate's hot-check
+            # match on a desk this flush just rejected (the tail
+            # refresh preserves the record), and the conversation
+            # would skip restoring the bin it still needs.
+            await _record_post_task(api_base, preset, conversation_id, None)
+            return
+        elif record_slot != slot.get("id"):
+            # Round 10: no unique measurement match, and the record
+            # DISAGREES with the probe's selection. The record only
+            # names where an earlier action targeted - it cannot say
+            # the completion ran there - so the checkpoint is retained
+            # instead of overwritten with a stranger's state. (Round 9
+            # saved the record's desk in this shape; that branch is
+            # retired.)
+            log.info(
+                "slotcache: conv %s's record names %s while the probe "
+                "selects %s and no desk matches the measurement - "
+                "retaining the previous checkpoint (#1148)",
+                conversation_id, record_slot, slot.get("id"),
+            )
+            # Round 15 (finding 5): no prompt head on the retain - the
+            # conversation's slot is not established, so the record
+            # must not mark any desk hot for this prompt head.
+            await _record_post_task(api_base, preset, conversation_id, None)
+            return
+        elif measured is None and any(
+            s.get("is_processing") for s in _slots_snapshot
+        ):
+            # Round 12 (review round 11 re-flag): no measurement AND a
+            # slot in the snapshot is BUSY. The probe's selected slot
+            # is ALWAYS idle (_select_slot picks idle only), so the
+            # busy check must inspect the FULL snapshot: a busy slot
+            # means another request is mid-flight on some desk, and
+            # with no measurement the completion's desk is not
+            # attributable - the busy desk is where traffic plausibly
+            # moved, and photographing the agreed idle desk would
+            # overwrite the checkpoint with a stranger's state.
+            # Retain. (Round 11 checked is_processing on the selected
+            # slot, which can never be busy - dead code.)
+            log.info(
+                "slotcache: conv %s's agreed desk %s has a busy sibling "
+                "and no desk matches the measurement (no usage) - the "
+                "completion's desk is not attributable; retaining the "
+                "previous checkpoint (#1148)",
+                conversation_id, slot.get("id"),
+            )
+            # Round 15 (finding 5): no prompt head on the retain - the
+            # busy sibling makes every desk in the snapshot a stranger's
+            # possibility, so none may be marked hot for this head.
+            await _record_post_task(api_base, preset, conversation_id, None)
+            return
+        # (Round 10, the bot's first shape: no unique match AND the
+        # record AGREES with the probe's selection on an IDLE desk, with
+        # NO busy sibling in the snapshot. The record names where the
+        # gate's own action targeted this same desk, so the
+        # pre-#1148 behavior stands - the flush photographs the
+        # conversation's desk. The record's desk is save evidence ONLY
+        # in this agreeing shape; a disagreeing record never saves,
+        # and Round 12: an agreement while ANY sibling slot is busy is
+        # not evidence either - the branch above retains.)
+        # (the match IS the probe's selection, or the record agrees
+        # with it - fall through and save `slot`.)
         try:
-            save_resp = await _post_action(
-                router_base, 0, "save", preset, filename=bin_name
+            # #1148: save the TARGETED slot (the conversation's), not
+            # hardcoded slot 0 - the aux completions that ran before the
+            # flush park their leftovers elsewhere.
+            save_resp = await _slot_action(
+                api_base, preset, slot.get("id"), "save", filename=bin_name
             )
         except (_Degraded, httpx.HTTPError) as e:
             # #965 review: the SAVE is best-effort, the bookkeeping is
@@ -1251,6 +2207,9 @@ async def _flush_inner(
             "boot": boot,
             "id_task_at_save": slot.get("id_task"),
             "prompt_key": base_name,
+            # #1148 round 7: the desk this checkpoint landed on - the
+            # ledger corroboration the no-memory bootstrap path needs.
+            "slot_target": slot.get("id"),
             "ts": time.time(),
         }
         ledger = _upsert_bin(ledger, entry)
@@ -1262,7 +2221,8 @@ async def _flush_inner(
             ledger = pruned
         _write_ledger(api_base, preset, ledger)
         recorded = await _record_post_task(
-            api_base, preset, conversation_id, base_name
+            api_base, preset, conversation_id, base_name,
+            slot_target=slot.get("id"),
         )
         log.info(
             "slotcache: saved %s (%d tokens, %d bytes) for conv %s%s",
@@ -1275,13 +2235,19 @@ async def _flush_inner(
 
 
 async def _record_post_task(
-    api_base: str, preset: str, conversation_id: int, prompt_key: str | None
+    api_base: str, preset: str, conversation_id: int, prompt_key: str | None,
+    slot_target: int | None = None,
 ) -> dict | None:
     """Re-probe after a save/restore/prefill and store the volatile
     fingerprint for this conversation. Best-effort: a failed re-probe
     leaves no record, so the next gate treats the slot as cold
     (conservative). prompt_key pins the record to the prompt head it was
-    built from (issue #557 review)."""
+    built from (issue #557 review).
+
+    #1148: ``slot_target`` is the slot the just-finished action targeted
+    (the conversation's desk). The record carries it so the NEXT gate's
+    probe selects the same desk (in-process memory, boot-trusted)
+    instead of falling back to biggest-desk on every turn."""
     probed = await _probe(api_base, preset)
     if probed is None:
         # Keep any prior record: popping it discarded the hotness
@@ -1289,7 +2255,31 @@ async def _record_post_task(
         # the hot-check requires boot+id_task equality, which a dead child
         # cannot satisfy.
         return None
-    models_entry, slot = probed
+    models_entry, slot, _slots_snapshot = probed
+    # #1148 review round 2: an explicit slot_target must be OBSERVED on
+    # the same child before the record publishes its fingerprint. The
+    # re-probe's own selection can differ from the target (the target
+    # went busy and _select_slot fell back to another idle desk), and a
+    # record mixing one slot's id_task with another slot's id would send
+    # the next gate to the wrong desk. When the target is not in the
+    # snapshot, keep the prior record (the next gate treats the slot as
+    # cold - conservative, never wrong).
+    if slot_target is not None:
+        target = next(
+            (s for s in _slots_snapshot if s.get("id") == slot_target), None
+        )
+        if target is None:
+            log.info(
+                "slotcache: target slot %s not observable at re-probe - "
+                "keeping the prior record for conv %s (#1148)",
+                slot_target, conversation_id,
+            )
+            return None
+        # The task id and the slot id must come from the SAME desk:
+        # publish the target's own observation, never the re-probe's
+        # selection (which can fall back to another idle desk while the
+        # target went busy between the action and this re-probe).
+        slot = target
     boot = boot_fingerprint(models_entry)
     key = _state_key(api_base, preset)
     prev = _SLOT_STATE.get(key) or {}
@@ -1318,6 +2308,38 @@ async def _record_post_task(
         "conversation_id": conversation_id,
         "id_task": slot.get("id_task"),
         "prompt_key": prompt_key,
+        # #1148: the conversation's desk, for the next gate's probe.
+        # An explicit action target wins - and it was verified to be the
+        # observed slot above, so id_task and slot come from the same
+        # desk; otherwise the re-probe's own selection.
+        "slot": slot_target if slot_target is not None else slot.get("id"),
     }
     _SLOT_STATE[key] = record
+    # Round 8 (#1148 review): the record's desk is ALSO persisted in
+    # the LEDGER as a kind=turn entry (file conv-<id>.bin, slot_target
+    # set). The in-process record dies with the worker; the flush needs
+    # the desk the main completion ran on even after a restart, and
+    # _record_slot() reads exactly this shape. A pre-round-8 entry
+    # without slot_target simply never corroborates (the flush retains
+    # the previous checkpoint instead of overwriting it).
+    # Only a CHECKPOINT record (a prompt head, not None) earns a ledger
+    # desk record: a bootstrap skip publishes prompt_key=None, and
+    # banking that would name the wrong desk for the next bootstrap.
+    if slot_target is not None and prompt_key is not None:
+        try:
+            ledger = read_ledger(api_base, preset)
+            records = ledger.get("records")
+            if not isinstance(records, dict):
+                records = {}
+            records[str(conversation_id)] = {
+                "boot": boot,
+                "slot_target": slot_target,
+                "id_task_at_save": slot.get("id_task"),
+                "prompt_key": prompt_key,
+                "ts": time.time(),
+            }
+            ledger["records"] = records
+            _write_ledger(api_base, preset, ledger)
+        except OSError as e:  # noqa: BLE001 - best-effort, never fatal
+            log.warning("slotcache: slot_target ledger write failed: %s", e)
     return record
