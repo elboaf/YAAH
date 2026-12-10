@@ -393,6 +393,33 @@ button.lg-row:disabled:hover { background: none; }
    stays muted; the explicit em/strong colors still win over both. */
 .mv-card .agent-md blockquote p { color: #a8a8a8; }
 .mv-card .agent-md hr { border: 0; border-top: 1px solid #333333; margin: 14px 0; }
+/* Local-only scope (#1149 spec guard): the ramp applies to the LOCAL agent
+   chat only. The RemoteTranscriptDialog reuses MessageView inside its panel,
+   and its cached transcript carries no local/remote marker - the ramp cannot
+   be derived from the message itself - so the remote panel cancels every
+   ramp rule that reaches it. Equal specificity, later in the sheet, so the
+   cancel wins; the remote viewer keeps the pre-ramp (system stack) look,
+   per the #1149 scope guard "verify no unintended family change there". */
+.remote-transcript-panel .mv-card .agent-md,
+.remote-transcript-panel .mv-card .agent-md p,
+.remote-transcript-panel .mv-card .agent-md li { font-family: ui-sans-serif, system-ui, sans-serif; }
+.remote-transcript-panel .mv-card .agent-md p { font-size: revert; line-height: revert; letter-spacing: revert; color: revert; margin: revert; }
+.remote-transcript-panel .mv-card .agent-md h1, .remote-transcript-panel .mv-card .agent-md h2,
+.remote-transcript-panel .mv-card .agent-md h3, .remote-transcript-panel .mv-card .agent-md h4,
+.remote-transcript-panel .mv-card .agent-md h5, .remote-transcript-panel .mv-card .agent-md h6 { font-size: revert; font-weight: revert; letter-spacing: revert; color: revert; margin: revert; line-height: revert; text-transform: revert; }
+.remote-transcript-panel .mv-card .agent-md ul, .remote-transcript-panel .mv-card .agent-md ol { margin: revert; padding-left: revert; }
+.remote-transcript-panel .mv-card .agent-md ul { list-style: revert; }
+.remote-transcript-panel .mv-card .agent-md ol { list-style-type: revert; }
+.remote-transcript-panel .mv-card .agent-md ul > li { margin: revert; }
+.remote-transcript-panel .mv-card .agent-md ul > li::before { content: revert; }
+.remote-transcript-panel .mv-card .agent-md ol > li { margin: revert; }
+.remote-transcript-panel .mv-card .agent-md ol > li::marker { color: revert; font-variant-numeric: revert; }
+.remote-transcript-panel .mv-card .agent-md blockquote { border-left: revert; padding-left: revert; color: revert; margin: revert; font-style: revert; }
+.remote-transcript-panel .mv-card .agent-md blockquote p { color: revert; }
+.remote-transcript-panel .mv-card .agent-md hr { margin: revert; }
+.remote-transcript-panel .mv-card .space-y-1 { margin-top: revert !important; margin-bottom: revert !important; row-gap: revert !important; }
+.remote-transcript-panel .mv-card em { color: revert; }
+.remote-transcript-panel .mv-card em.say-line { color: revert; }
 .mv-card code { font-size: 12px; padding: 1px 5px; background-color: #1b1b1b; border: 1px solid #333333; border-radius: 4px; }
 button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
 .lg-inputrow { display: flex; align-items: center; gap: 10px; padding: 5px 10px 7px; border-top: 1px solid rgba(51, 51, 51, 0.5); }
