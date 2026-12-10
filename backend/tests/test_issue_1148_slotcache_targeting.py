@@ -2494,21 +2494,19 @@ async def test_flush_unattributed_retain_does_not_mark_a_desk_hot(
     )
 
 
-@pytest.mark.asyncio
 async def test_bootstrap_failed_first_reread_then_replacement_skips_save(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """#1148 review round 16 (finding 2 follow-up): the router REPLACES
-    the child between the pre-call probe's /v1/models and /slots reads,
-    AND the gate's FIRST identity re-read fails. The round-15 fix
-    catches the swap only when a re-read SUCCEEDS; with the first
-    re-read dead, the second /v1/models read then reports the
-    replacement child - but the old code only used that read to FILL IN
-    post_boot when the probe carried none, so the window (A's models
-    entry + B's slot data) reached the attribution under the OLD boot
-    and saved B's slot as BASE. Every successful identity re-read must
-    now reject a fingerprint that differs from the probe's: the window
-    is dropped and the save skipped (gate ownership still recorded)."""
+    """#1148 review round 16 (finding 2 follow-up), test rebuilt per the
+    review: the window must REACH ATTRIBUTION if the second-read guard is
+    removed - so the test pins the exact read sequence the review named:
+    the post-bootstrap probe reports A (both its reads serve A), the
+    FIRST identity re-read FAILS, and the SECOND re-read reports B.
+    Only after both re-reads may the child flip. With the round-16
+    guard the second read rejects the mismatching fingerprint, the
+    window is dropped and the save skipped (gate ownership still
+    recorded); without it the window (A's models entry + B's slot
+    data) would flow into the attribution and save B's slot as BASE."""
     router = _Router()
     router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
     router.n_saved = 900
@@ -2531,25 +2529,44 @@ async def test_bootstrap_failed_first_reread_then_replacement_skips_save(
             "status": {"value": "loaded", "args": ["--port", "2"]},
         }]
     }
-    moved = {"v": False}
+    # Read script, one entry per /v1/models read in gate order:
+    #   1. the pre-call probe's models read      -> A (old child)
+    #   2. the post-bootstrap probe's read       -> A (the probe REPORTS
+    #      A, as the review requires)
+    #   3. the post-bootstrap probe's /slots read -> served via `moved`
+    #   4. the gate's FIRST identity re-read     -> FAILS (read #2 of
+    #      this counter: no identity, carries nothing)
+    #   5. the gate's SECOND identity re-read    -> B: the mismatch the
+    #      round-16 guard must reject
+    # The flip happens only AFTER the second re-read, so every read the
+    # old code made still saw A: with the second-read guard removed the
+    # window reaches attribution (the assertions below fail there).
     models_reads = {"n": 0}
+    moved = {"v": False}
 
     async def get_swapped(base, path, timeout):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         if "/v1/models" in path:
             models_reads["n"] += 1
-            if models_reads["n"] == 1:
+            n = models_reads["n"]
+            if n == 1:
                 # The pre-call probe's models read: the OLD child.
                 resp = await router.get(f"{base}{path}")
                 return resp.json()
-            if not moved["v"]:
-                # The gate's first identity re-read, BEFORE the aux
-                # prefill's chat call: the read FAILS (the router is
-                # momentarily unreachable) - no identity.
+            if n == 2:
+                # The post-bootstrap probe's models read: the probe
+                # REPORTS A (fingerprint matches the window's boot).
+                resp = await router.get(f"{base}{path}")
+                return resp.json()
+            if n == 3:
+                # The gate's FIRST identity re-read: FAILS - the router
+                # is momentarily unreachable. No identity; carries
+                # nothing; can never launder a replacement.
                 raise sc._Degraded("models re-read failed")
-            # Every later models read (the second identity read, the
-            # post-probe): the NEW child.
+            # n >= 4: the gate's SECOND identity re-read - the
+            # replacement child B. This is the read the round-16
+            # guard must reject against the probe's fingerprint.
             return replaced_models
         resp = await router.get(f"{base}{path}")
         if resp.status_code != 200:
@@ -2560,6 +2577,8 @@ async def test_bootstrap_failed_first_reread_then_replacement_skips_save(
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
+        # The aux prefill ran; from here on the router is B: every
+        # /slots read reports the new child's snapshot (slot 1 grown).
         moved["v"] = True
         return {"choices": [{"message": {"content": ""}}]}
 
@@ -2568,12 +2587,17 @@ async def test_bootstrap_failed_first_reread_then_replacement_skips_save(
         model="", effort="", conversation_id=98,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
     )
+    assert models_reads["n"] >= 4, (
+        "the sequence under test never ran: the probe's two models "
+        "reads, the failing first re-read, and the replacement "
+        f"second re-read - got {models_reads['n']} reads"
+    )
     saves = [(u, f) for u, f in router.posts if "action=save" in u]
     assert saves == [], (
         "the first identity re-read failed and the second reported the "
         "replacement child - the window pairs the old child's models "
-        "entry with the new child's slot data and must be dropped; "
-        f"the save must be skipped, got {saves}"
+        "entry with the new child's slot data and must be dropped "
+        f"before attribution; the save must be skipped, got {saves}"
     )
     assert sc._SLOT_STATE[key]["conversation_id"] == 98, (
         "the identity-skip must still record the gate ownership"
