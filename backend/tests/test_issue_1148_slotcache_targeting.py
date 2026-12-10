@@ -160,11 +160,15 @@ def _slot_payload(id_task=5, n_prompt=1000):
              "n_prompt_tokens": n_prompt}]
 
 
-def _multi_slot_payload(id_task=5, n_prompts=(309, 55936)):
+def _multi_slot_payload(id_task=5, n_prompts=(309, 55936),
+                        id_tasks=None):
     """#1148 live shape: slot 0 holds the aux leftovers (309 tokens),
-    slot 1 holds the conversation (55936)."""
+    slot 1 holds the conversation (55936). ``id_tasks`` overrides the
+    per-slot task ids (a sibling bootstrap moves ONE desk's id_task
+    while the other keeps its anchor - review round 5)."""
+    tasks = id_tasks if id_tasks is not None else [id_task] * len(n_prompts)
     return [
-        {"id": i, "is_processing": False, "id_task": id_task,
+        {"id": i, "is_processing": False, "id_task": tasks[i],
          "n_prompt_tokens": n}
         for i, n in enumerate(n_prompts)
     ]
@@ -942,12 +946,13 @@ async def test_bootstrap_skips_save_when_tracked_slot_not_observable(
 async def test_bootstrap_equal_size_on_untracked_slot_skips_save(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """#1148 review round 4: the bootstrap prefill lands on an UNTRACKED
-    desk at an EQUAL size - no desk's count changes across the call. An
-    unchanged size does not prove the remembered slot received the
-    prefill (the equal-size landing is indistinguishable from a prefix
-    match), so the save must be SKIPPED, not aimed at the remembered
-    slot."""
+    """#1148 review round 5: the router runs an equal-size bootstrap on
+    the UNTRACKED slot 0 while the remembered slot 1 RETAINS its
+    recorded anchor (id_task unchanged on slot 1, moved on slot 0). An
+    unchanged anchor on the remembered desk does not prove the
+    bootstrap ran there - the sibling's moved task id is the evidence
+    the prefill landed elsewhere - so the save must be SKIPPED, not
+    aimed at the remembered slot."""
     router = _Router()
     router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
     router.n_saved = 900
@@ -955,16 +960,20 @@ async def test_bootstrap_equal_size_on_untracked_slot_skips_save(
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     key = sc._state_key(API.rstrip("/"), PRESET)
     models = router.models["data"][0]
-    # Trusted memory: the conversation owns slot 1 under THIS child.
+    # Trusted memory + anchor: the conversation owns slot 1, pinned at
+    # id_task 5 by the post-task record.
     sc._SLOT_STATE[key] = {"boot": sc.boot_fingerprint(models),
                            "conversation_id": 76, "id_task": 5,
-                           "prompt_key": None, "slot": 1}
+                           "prompt_key": "pk", "slot": 1}
 
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
-        # Slot 0's context is REPLACED at the SAME 309-token size; the
-        # remembered slot (1) is untouched. No count changed.
-        router.slot = _multi_slot_payload(id_task=6, n_prompts=(309, 55936))
+        # ONLY slot 0's task id moves (5 -> 6): the sibling bootstrap
+        # ran there. Slot 1 keeps its anchor at 5 - but that unchanged
+        # anchor proves nothing while another desk moved.
+        router.slot = _multi_slot_payload(
+            n_prompts=(309, 55936), id_tasks=(6, 5),
+        )
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -975,7 +984,8 @@ async def test_bootstrap_equal_size_on_untracked_slot_skips_save(
     saves = [(u, f) for u, f in router.posts if "action=save" in u]
     assert saves == [], (
         "an equal-size bootstrap on an untracked slot is not "
-        "attributable to the remembered slot - the save must be "
+        "attributable to the remembered slot even though the "
+        "remembered slot keeps its anchor - the save must be "
         f"skipped, got {saves}"
     )
 
@@ -984,12 +994,14 @@ async def test_bootstrap_equal_size_on_untracked_slot_skips_save(
 async def test_bootstrap_equal_size_prefix_match_with_ledger_anchor_saves(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """#1148 review round 4: the complementary case - no desk's size
-    changed AND the #971 post-task record pins the conversation on the
-    remembered desk with an id_task that did not move across the call.
-    That unchanged anchor is attributable evidence the conversation
-    owns its desk (the router's prefix-match shortcut), so the save
-    targets the remembered slot."""
+    """#1148 review round 5: the complementary case - no desk's size
+    changed AND no desk's task id moved across the call, while the
+    #971 post-task record pins the conversation on the remembered desk
+    with an id_task that did not move. That unchanged, undisturbed
+    anchor is attributable evidence the router's prefix-match shortcut
+    ran on the tracked desk, so the save targets the remembered slot.
+    (Round 4's version had BOTH slots' task ids move - that shape is
+    the sibling-bootstrap case and now skips; see the test above.)"""
     router = _Router()
     # Pre-call: no BASE bin in the ledger (a fresh worker) - the gate
     # bootstraps; the conversation's desk is remembered (slot 1) with
@@ -1009,7 +1021,9 @@ async def test_bootstrap_equal_size_prefix_match_with_ledger_anchor_saves(
     async def chat(messages, tools=None, stream=False, model="", effort="",
                    max_tokens=None):
         # The prefill matched the tracked desk's existing content:
-        # NO desk changes size across the call.
+        # NO desk changes size, and NO desk's task id moves across the
+        # call (the snapshot is untouched - a pure prefix match).
+        router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)

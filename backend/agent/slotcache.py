@@ -1150,9 +1150,13 @@ async def _gate_inner(
             #   #971): it pins the conversation's desk AND its id_task
             #   from the LAST observation after aux traffic. The save
             #   may follow it ONLY while that id_task did not move
-            #   across the call - a moved id_task is router/sibling
-            #   activity on the desk, and then the observations cannot
-            #   say where the prefill landed.
+            #   across the call AND no OTHER desk's id_task moved
+            #   (round 5): a moved id_task is router/sibling activity,
+            #   and a sibling bootstrap on another desk at an equal
+            #   size looks exactly like a prefix match on the tracked
+            #   one - the remembered desk keeping its anchor proves
+            #   nothing while another desk moved. Then the
+            #   observations cannot say where the prefill landed.
             # When attribution is uncertain or ambiguous, do not guess -
             # skip the BASE save (the next gate bootstraps again; a
             # wrong BASE is worse than a missing one).
@@ -1248,20 +1252,34 @@ async def _gate_inner(
                         and state.get("id_task") is not None
                         else None
                     )
-                    if (
+                    # Round 5: the remembered desk keeping its anchor
+                    # is NOT sufficient on its own. The router can run
+                    # an equal-size bootstrap on ANOTHER desk while the
+                    # remembered desk retains its recorded id_task -
+                    # the anchor then proves nothing about where THIS
+                    # prefill landed. A moved id_task on any desk is
+                    # router/sibling activity across the call, and the
+                    # observations cannot attribute the prefill: skip.
+                    anchor_held = (
                         anchor_task is not None
                         and pre_tasks.get(remembered) == anchor_task
                         and post_tasks.get(remembered) == anchor_task
-                    ):
+                    )
+                    task_moved_elsewhere = any(
+                        sid != remembered
+                        and pre_tasks.get(sid) != post_tasks.get(sid)
+                        for sid in post_tasks
+                    )
+                    if anchor_held and not task_moved_elsewhere:
                         boot_observed = desk
                         boot_slot = desk.get("id")
                     else:
                         log.info(
                             "slotcache: no desk's context changed across "
                             "the bootstrap prefill and the tracked slot "
-                            "%s carries no unchanged ledger anchor - "
-                            "attribution uncertain - skipping the BASE "
-                            "save (#1148)",
+                            "%s carries no unchanged, undisturbed ledger "
+                            "anchor - attribution uncertain - skipping "
+                            "the BASE save (#1148)",
                             remembered,
                         )
                         return
