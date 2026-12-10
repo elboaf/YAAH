@@ -1188,3 +1188,65 @@ async def test_bootstrap_tracked_changed_alone_saves(
         "the tracked desk is the only desk that moved - the save must "
         f"target it, got {saves}"
     )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_no_memory_concurrent_sibling_size_change_skips_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 7: the no-memory concurrent case. Slot 0
+    stays at its aux-leftovers size (309) while a sibling request grows
+    the untracked slot 1 (55936 -> 56836) during the bootstrap
+    interval. With NO remembered slot, the untracked-desk branch would
+    otherwise see one sole size-changed desk (slot 1) whose new size
+    belongs to no other desk and save it as BASE - but the change is
+    the sibling's footprint, not the bootstrap's landing (the tracked
+    desk never moved; the bootstrap is invisible at an equal size).
+    The save must be SKIPPED."""
+    router = _Router()
+    # Pre-call: slot 0 holds the aux leftovers (309), slot 1 the
+    # conversation (55936), both at id_task 5.
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # NO _SLOT_STATE entry: this worker has no memory of the
+    # conversation's slot (fresh process / boot-fingerprint mismatch).
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    # Pre-call probe reads the pre-window; every later read the
+    # post-window: the sibling grew slot 1 by the bootstrap's size.
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
+    moved = {"v": False}
+
+    async def get_moved(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_moved)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        # The bootstrap ran and left NO footprint on slot 0 (equal-size
+        # landing); the sibling's growth on slot 1 becomes visible to
+        # the post-call probe from here on.
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=80,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "with no memory, a sole size change on the untracked desk is "
+        "indistinguishable from a sibling's footprint - the save must "
+        f"be skipped, got {saves}"
+    )
