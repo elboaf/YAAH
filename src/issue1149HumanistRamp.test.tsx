@@ -50,11 +50,12 @@ describe('#1149: humanist ramp v2', () => {
 
   it('sets body prose (p, li) in Source Sans 3 with the system fallback', () => {
     const block = rampBlock()
-    // Scoped to .agent-md (AgentMarkdown's wrapper): the card also carries
-    // non-markdown paragraphs (ledger rows p.lg-val--mono, say-line, the
-    // remote viewer's MessageView reuse) that must stay out of the ramp.
+    // Scoped to .agent-md (AgentMarkdown's wrapper), pinned on the wrapper
+    // itself: the card also carries non-markdown paragraphs (ledger rows
+    // p.lg-val--mono, say-line, the remote viewer's MessageView reuse) that
+    // must stay out of the ramp.
     expect(block).toMatch(
-      /\.mv-card \.agent-md p,\s*\.mv-card \.agent-md li\s*\{\s*font-family:\s*"Source Sans 3",\s*ui-sans-serif,\s*system-ui,\s*sans-serif;/,
+      /\.mv-card \.agent-md\s*\{\s*font-family:\s*"Source Sans 3",\s*ui-sans-serif,\s*system-ui,\s*sans-serif;/,
     )
     // Body metrics: 15.5px / 1.6 with the humanist letter-spacing.
     expect(block).toMatch(/\.mv-card \.agent-md p\s*\{[^}]*font-size:\s*15\.5px/)
@@ -70,9 +71,15 @@ describe('#1149: humanist ramp v2', () => {
     // h4 is the caps overline.
     expect(block).toMatch(/\.mv-card \.agent-md h4\s*\{[^}]*text-transform:\s*uppercase/)
     expect(block).toMatch(/\.mv-card \.agent-md h4\s*\{[^}]*letter-spacing:\s*0\.05em/)
-    // Spec: headings keep the system stack - no font-family on any heading
-    // rule (the prose rule is scoped to .agent-md p/li, so headings no
-    // longer inherit Source Sans through a list item either).
+    // Spec: headings keep the system stack. The wrapper rule gives every
+    // .agent-md descendant Source Sans, so a heading must EXPLICITLY set the
+    // system stack - otherwise a heading nested inside a list item inherits
+    // Source Sans from its li parent.
+    const headingRule = block.match(
+      /\.mv-card \.agent-md h1,\s*[^{]*h6\s*\{[^}]*font-family:\s*ui-sans-serif,\s*system-ui,\s*sans-serif;/,
+    )
+    expect(headingRule, 'the shared heading rule must set the system font stack explicitly').not.toBeNull()
+    // And no heading rule may ever name Source Sans.
     const headingRules = block.match(/\.mv-card \.agent-md h[1-6][^{]*\{[^}]*\}/g) ?? []
     expect(headingRules.length).toBeGreaterThan(0)
     for (const rule of headingRules) {

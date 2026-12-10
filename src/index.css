@@ -348,7 +348,12 @@ button.lg-row:disabled:hover { background: none; }
    (p.lg-val--mono), the say-line, and the RemoteTranscriptDialog surface
    that reuses MessageView outside the card. Scoping to the markdown
    boundary keeps all of those out of the ramp. */
-.mv-card .agent-md p, .mv-card .agent-md li { font-family: "Source Sans 3", ui-sans-serif, system-ui, sans-serif; }
+/* The ramp's prose family is pinned on .agent-md itself, NOT per p/li: a heading
+   nested inside a list item inherits the font from its li parent (the heading
+   rule carries no font-family of its own), which would flip nested headings to
+   Source Sans. Pinning the wrapper keeps list prose in Source Sans while every
+   heading - top-level and nested - inherits the system stack from the page. */
+.mv-card .agent-md { font-family: "Source Sans 3", ui-sans-serif, system-ui, sans-serif; }
 .mv-card .agent-md p { font-size: 15.5px; line-height: 1.6; letter-spacing: 0.004em; color: #d4d4d4; text-wrap: pretty; margin: 8px 0; }
 .mv-card strong { font-weight: 600; color: #e6e6e6; }
 .mv-card em { color: #a8a8a8; }
@@ -358,7 +363,10 @@ button.lg-row:disabled:hover { background: none; }
 .mv-card em.say-line { color: #8a8a8a; }
 /* Headings: system sans stays (spec: only body prose changes family).
    Preflight zeroes size/weight - the ramp restores the hierarchy. */
-.mv-card .agent-md h1, .mv-card .agent-md h2, .mv-card .agent-md h3, .mv-card .agent-md h4, .mv-card .agent-md h5, .mv-card .agent-md h6 { font-weight: 600; letter-spacing: -0.003em; color: #e6e6e6; margin: 18px 0 8px; line-height: 1.3; text-wrap: balance; }
+/* Explicit system stack on the heading rule: headings must NOT inherit the
+   wrapper's Source Sans (a heading inside a list item inherits from its li).
+   The list is Tailwind v4's default font-sans value, matching the app root. */
+.mv-card .agent-md h1, .mv-card .agent-md h2, .mv-card .agent-md h3, .mv-card .agent-md h4, .mv-card .agent-md h5, .mv-card .agent-md h6 { font-family: ui-sans-serif, system-ui, sans-serif; font-weight: 600; letter-spacing: -0.003em; color: #e6e6e6; margin: 18px 0 8px; line-height: 1.3; text-wrap: balance; }
 .mv-card .agent-md h1 { font-size: 20px; }
 .mv-card .agent-md h2 { font-size: 17px; }
 .mv-card .agent-md h3 { font-size: 15.5px; color: #d4d4d4; }
