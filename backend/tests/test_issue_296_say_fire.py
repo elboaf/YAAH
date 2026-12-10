@@ -171,3 +171,27 @@ def test_retired_fields_rejected_on_patch_too():
         aid = r.json()["id"]
         r = c.patch(f"/api/agents/{aid}", json=_agent_body(say_mode="visible"))
         assert r.status_code == 400, f"say_mode must be a 400 on PATCH too, got {r.status_code}"
+
+
+def test_malformed_json_body_stays_422():
+    """#1139 review round: the agent routes parse the body by hand, and a
+    manual request.json() raises JSONDecodeError instead of FastAPI's
+    auto-parse 422. Malformed (and empty) bodies must keep the 422 on
+    BOTH routes - never a 500."""
+    with _client() as c:
+        for method, url in (("post", "/api/agents"),):
+            r = getattr(c, method)(url, content=b'{"name": "x",,}',
+                                   headers={"Content-Type": "application/json"})
+            assert r.status_code == 422, f"malformed body on POST must be 422, got {r.status_code}"
+            r = getattr(c, method)(url, content=b"",
+                                   headers={"Content-Type": "application/json"})
+            assert r.status_code == 422, f"empty body on POST must be 422, got {r.status_code}"
+        r = c.post("/api/agents", json=_agent_body())
+        assert r.status_code == 200
+        aid = r.json()["id"]
+        r = c.patch(f"/api/agents/{aid}", content=b'{"name": "x",,}',
+                    headers={"Content-Type": "application/json"})
+        assert r.status_code == 422, f"malformed body on PATCH must be 422, got {r.status_code}"
+        r = c.patch(f"/api/agents/{aid}", content=b"",
+                    headers={"Content-Type": "application/json"})
+        assert r.status_code == 422, f"empty body on PATCH must be 422, got {r.status_code}"

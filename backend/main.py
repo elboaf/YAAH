@@ -2132,6 +2132,24 @@ def _retired_field_errors(exc) -> list[str]:
     return out
 
 
+def _malformed_body_validation_error():
+    """#1139 review round: the agent routes parse the body by hand
+    (request.json()), which raises JSONDecodeError instead of FastAPI's
+    auto-parse 422. A malformed or empty body must keep that 422 - the
+    same shape FastAPI produced before the manual parse."""
+    from fastapi.exceptions import RequestValidationError
+
+    return RequestValidationError([
+        {
+            "type": "json_invalid",
+            "loc": ("body",),
+            "msg": "JSON decode error",
+            "input": None,
+            "ctx": {"error": "Invalid JSON"},
+        }
+    ])
+
+
 @app.post("/api/agents")
 async def api_agents_add(request: Request):
     """Create an agent + its pinned chat (chat_type='agent'). The first
@@ -2153,6 +2171,10 @@ async def api_agents_add(request: Request):
         if isinstance(exc, ValidationError):
             exc = RequestValidationError(exc.errors())
         raise exc
+    except json.JSONDecodeError:
+        # #1139 review round: manual request.json() raises instead of the
+        # auto-parse 422 - malformed/empty bodies keep the 422.
+        raise _malformed_body_validation_error()
     from backend.agent.loop import agent_is_running
 
     if not body.name.strip():
@@ -2252,6 +2274,10 @@ async def api_agents_update(agent_id: str, request: Request):
         if isinstance(exc, ValidationError):
             exc = RequestValidationError(exc.errors())
         raise exc
+    except json.JSONDecodeError:
+        # #1139 review round: manual request.json() raises instead of the
+        # auto-parse 422 - malformed/empty bodies keep the 422.
+        raise _malformed_body_validation_error()
 
     existing = await db_get_agent(agent_id)
     if existing is None:
