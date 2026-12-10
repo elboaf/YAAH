@@ -91,11 +91,14 @@ is tracked, never commanded:
   follows the conversation across child restarts instead of trusting a
   stale token count.
 
-The flush also moved AFTER the turn's side calls (title + verifier) in
-loop.py (#1148): the conv-bin save now photographs a slot the side
-completions never parked on, and the inline pre-side-call flush (#963's
-ordering, added while slot 0 was assumed) is gone - it saved whatever
-the side calls' leftovers happened to hold.
+The flush's checkpoint runs BEFORE the turn's side calls (verifier,
+then title) in loop.py (#1148): the conv-bin save photographs the
+clean conversation prefix, never the slot an auxiliary completion
+replaced. The inline pre-side-call flush (#963's ordering, added
+while slot 0 was assumed) is gone - it saved whatever the side
+calls' leftovers happened to hold - and refresh_post_task() runs
+AFTER the side calls, re-reading the id_task they advanced so the
+next gate's hot-check still matches.
 """
 
 from __future__ import annotations
@@ -1269,6 +1272,41 @@ async def _gate_inner(
                     "slot": slot.get("id"),
                 }
 
+            # Round 15 (finding 2): the PRE-call probe reads /v1/models
+            # BEFORE /slots - a child swap BETWEEN those two reads pairs
+            # the OLD fingerprint with the NEW child's slot data, and
+            # the post-probe comparison below cannot see it (the
+            # post-probe reads the new child consistently). The
+            # identity of the window's OWN models read is therefore
+            # re-checked here: a re-read that reports a DIFFERENT
+            # fingerprint than the probe's entry means the window straddles
+            # a child swap - the slot observations belong to the other
+            # child and the save is dropped.
+            pre_entry_boot = boot
+            try:
+                models_re = await _get_json(
+                    _router_base(api_base), "/v1/models", 5.0
+                )
+                entry_re = next(
+                    (
+                        m
+                        for m in (models_re.get("data") or [])
+                        if isinstance(m, dict) and m.get("id") == preset
+                    ),
+                    None,
+                )
+                if entry_re is not None:
+                    re_boot = boot_fingerprint(entry_re)
+                    if re_boot != pre_entry_boot:
+                        log.info(
+                            "slotcache: child changed between the pre-call "
+                            "models and slots reads - dropping the "
+                            "bootstrap observations (#1148)"
+                        )
+                        _own_gate()
+                        return
+            except Exception:  # noqa: BLE001 - the probe's read stands when the re-read fails
+                pass
             state = _SLOT_STATE.get(key) or {}
             if post_boot_checked and post_boot != boot:
                 # The probe's own models entry already proves the
@@ -1869,8 +1907,29 @@ async def _flush_inner(
         # sibling's leftovers, a stale record), the baseline stays
         # unreliable and the save is forced.
         baseline_tokens = int(prev_entry.get("n_tokens") or 0) if prev_entry else None
+        # Round 15 (finding 4): the growth baseline is the COMPLETED
+        # PROMPT's size, and the completed prompt's size is observed on
+        # the desk the measurement NAMES - not on whichever desk the
+        # flush's probe happened to select. The unique measurement match
+        # is resolved BEFORE the baseline is computed: when the measured
+        # prompt matches exactly one desk, that desk's observation is
+        # the turn's real footprint; the probe's pick is used only when
+        # no unique match exists. (Without this, a probe selecting a
+        # different slot - a sibling's 9000-token desk while the
+        # conversation completed 100 tokens on its own - marked the
+        # baseline unreliable and forced a full bin rewrite for a
+        # sub-threshold growth.) The prompt-key and nonnegative-growth
+        # checks below are unchanged.
+        if measured is not None and measured > 0:
+            _match = [
+                s for s in _slots_snapshot
+                if isinstance(s, dict) and _n_obs(s) == measured
+            ]
+            baseline_slot = _match[0] if len(_match) == 1 else slot
+        else:
+            baseline_slot = slot
         try:
-            observed_prompt = int(slot.get("n_prompt_tokens") or 0)
+            observed_prompt = int(baseline_slot.get("n_prompt_tokens") or 0)
         except (TypeError, ValueError):
             observed_prompt = 0
         observation_agrees = bool(
@@ -1992,7 +2051,16 @@ async def _flush_inner(
                 "retaining the previous checkpoint (#1148)",
                 conversation_id,
             )
-            await _record_post_task(api_base, preset, conversation_id, base_name)
+            # Round 15 (finding 5): ownership stays separate from
+            # hotness on an unattributed retain. This branch rejected
+            # the probe's selection as unattributable - the
+            # completion's desk is NOT established - so the record
+            # publishes NO prompt head: prompt_key None. A record
+            # carrying base_name would let the NEXT gate's hot-check
+            # match on a desk this flush just rejected (the tail
+            # refresh preserves the record), and the conversation
+            # would skip restoring the bin it still needs.
+            await _record_post_task(api_base, preset, conversation_id, None)
             return
         elif record_slot != slot.get("id"):
             # Round 10: no unique measurement match, and the record
@@ -2008,7 +2076,10 @@ async def _flush_inner(
                 "retaining the previous checkpoint (#1148)",
                 conversation_id, record_slot, slot.get("id"),
             )
-            await _record_post_task(api_base, preset, conversation_id, base_name)
+            # Round 15 (finding 5): no prompt head on the retain - the
+            # conversation's slot is not established, so the record
+            # must not mark any desk hot for this prompt head.
+            await _record_post_task(api_base, preset, conversation_id, None)
             return
         elif measured is None and any(
             s.get("is_processing") for s in _slots_snapshot
@@ -2031,7 +2102,10 @@ async def _flush_inner(
                 "previous checkpoint (#1148)",
                 conversation_id, slot.get("id"),
             )
-            await _record_post_task(api_base, preset, conversation_id, base_name)
+            # Round 15 (finding 5): no prompt head on the retain - the
+            # busy sibling makes every desk in the snapshot a stranger's
+            # possibility, so none may be marked hot for this head.
+            await _record_post_task(api_base, preset, conversation_id, None)
             return
         # (Round 10, the bot's first shape: no unique match AND the
         # record AGREES with the probe's selection on an IDLE desk, with

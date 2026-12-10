@@ -2283,3 +2283,212 @@ async def test_flush_retains_checkpoint_when_record_and_probe_agree_without_meas
         "attributable and the previous checkpoint must be retained, "
         f"not overwritten, got {saves}"
     )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_child_swap_between_models_and_slots_reads_skips_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 15 (finding 2): the router REPLACES the child
+    BETWEEN the pre-call probe's /v1/models read and its /slots read.
+    The window's boot carries the OLD fingerprint while the slot
+    snapshot is the NEW child's - and the post-probe reads the new
+    child consistently, so the post_boot vs boot comparison cannot see
+    the swap. The gate's own identity re-check (a /v1/models re-read
+    before the attribution) must catch it: the re-read reports the NEW
+    fingerprint, the window is dropped, and the save is skipped (gate
+    ownership still recorded)."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The stale #971 record names slot 1 (the sole footprint under the
+    # NEW child) - the attribution alone would SAVE, so only the
+    # identity re-check can skip.
+    _seed_record(tmp_path, 89, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    # The replacement child: same slot ids, slot 1 grown (the sole
+    # size change) - under a NEW fingerprint.
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
+    replaced_models = {
+        "data": [{
+            "id": PRESET,
+            "status": {"value": "loaded", "args": ["--port", "2"]},
+        }]
+    }
+    moved = {"v": False}
+    models_reads = {"n": 0}
+
+    async def get_swapped(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        if "/v1/models" in path:
+            models_reads["n"] += 1
+            if models_reads["n"] == 1:
+                # The pre-call probe's models read: the OLD child.
+                resp = await router.get(f"{base}{path}")
+                return resp.json()
+            # Every later models read (the gate's identity re-check,
+            # the post-probe): the NEW child.
+            return replaced_models
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_swapped)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=89,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the child was swapped between the pre-call models and slots "
+        "reads - the window's slot data belongs to the new child while "
+        "the boot carries the old fingerprint; the identity re-check "
+        f"must drop the window and skip the save, got {saves}"
+    )
+    assert sc._SLOT_STATE[key]["conversation_id"] == 89, (
+        "the identity-skip must still record the gate ownership"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_growth_baseline_reads_the_matched_slot(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 15 (finding 4): the growth-skip baseline must
+    read the COMPLETED PROMPT's size from the desk the measurement
+    NAMES, not from whichever desk the flush's probe selected. Shape:
+    the conversation completed 5100 tokens on slot 1; the probe's
+    biggest-desk pick is slot 0 (9000 - a sibling's desk). The old code
+    read slot 0's 9000, marked the 5000-token baseline unreliable, and
+    forced a full bin rewrite for a 100-token growth. The matched-slot
+    baseline (5100 == measured) is honest: the sub-threshold growth
+    must still SKIP the rewrite."""
+    router = _Router()
+    # Slot 0 is the biggest (9000): the flush's probe picks it. The
+    # conversation's desk is slot 1 at the completed prompt's size.
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(9000, 5100))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    _seed_record(tmp_path, 94, 1)
+    sc._write_ledger(
+        API.rstrip("/"), PRESET,
+        {"bins": [
+            dict(BASE, file=base_name, prompt_key=base_name),
+            dict(BASE, file="conv-94.bin", kind="turn", prompt_key=base_name,
+                 n_tokens=5000, conversation_id=94),
+        ]},
+    )
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=94,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    router.posts.clear()
+    # measured 5100 matches slot 1 uniquely - the baseline reads slot
+    # 1's observation (5100), agrees with the measurement, and the
+    # 100-token growth (< 512) skips the rewrite.
+    await sc.flush(
+        model="", effort="", conversation_id=94, system_prompt=SP,
+        usage={"prompt_tokens": 5100}, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the measurement uniquely names slot 1 (5100) - the baseline "
+        "must read the matched desk, not the probe's 9000-token pick; "
+        "the 100-token growth is sub-threshold and the rewrite must "
+        f"be skipped, got {saves}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_unattributed_retain_does_not_mark_a_desk_hot(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 15 (finding 5): on an unattributed retain the
+    record must NOT publish a prompt head. Shape: the gate restored the
+    BASE into slot 1, then slot 0 goes BUSY and usage is ABSENT - the
+    round-12 retain branch fires (the record and probe agree on slot 1,
+    but a busy sibling makes the completion's desk unattributable).
+    The old retain recorded base_name, so the record marked the
+    agreed desk HOT for this prompt head; the tail refresh preserved
+    it and the next gate could skip restoring the bin the conversation
+    still needs. The retain now records prompt_key None: the next
+    gate's hot-check cannot match, and the bin is restored."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(9000, 5000))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    _seed_record(tmp_path, 96, 1)
+    sc._write_ledger(
+        API.rstrip("/"), PRESET,
+        {"bins": [dict(BASE, file=base_name, prompt_key=base_name)]},
+    )
+    _fake_chat(monkeypatch, [])
+    await sc.gate(
+        model="", effort="", conversation_id=96,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    # The gate restored into slot 1 (the biggest desk). Now: slot 0
+    # busy (a sibling mid-flight), slot 1 idle at the leftover size,
+    # usage ABSENT - the round-12 retain branch.
+    router.slot = [
+        {"id": 0, "is_processing": True, "id_task": 7,
+         "n_prompt_tokens": 3000},
+        {"id": 1, "is_processing": False, "id_task": 5,
+         "n_prompt_tokens": 5000},
+    ]
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=96, system_prompt=SP,
+        usage=None, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the sibling is busy and usage is absent - the completion's "
+        f"desk is not attributable and the checkpoint must be retained, got {saves}"
+    )
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    rec = sc._SLOT_STATE.get(key) or {}
+    assert rec.get("prompt_key") is None, (
+        "the unattributed retain must not publish a prompt head - the "
+        "record must not mark any desk hot for this prompt head, got "
+        f"{rec}"
+    )
+    # And the NEXT gate must NOT read the record as hot: with no
+    # prompt head the hot-check cannot match, so the gate restores
+    # instead of skipping.
+    router.slot = [
+        {"id": 0, "is_processing": False, "id_task": 8,
+         "n_prompt_tokens": 3000},
+        {"id": 1, "is_processing": False, "id_task": 5,
+         "n_prompt_tokens": 5000},
+    ]
+    router.posts.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=96,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    restores = [u for u, f in router.posts if "action=restore" in u]
+    assert restores, (
+        "the retain's record carries no prompt head, so the next gate "
+        "must restore the bin instead of reading the record as hot, "
+        f"got {router.posts}"
+    )
