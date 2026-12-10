@@ -19,11 +19,13 @@ describe('swapChatEmoji', () => {
     )
   })
 
-  it('strips unknown emoji with a space repair', () => {
-    // 🎉 is not in the twin map -> stripped; no double space, no tofu.
-    expect(swapChatEmoji('done \u{1F389} ship it')).toBe('done ship it')
+  it('strips unknown emoji', () => {
+    // 🎉 is not in the twin map -> stripped. The interior-double collapse
+    // closes the gap its removal leaves; a single authored space stays
+    // (conservative, CR #1147 round 2).
     expect(swapChatEmoji('ship it\u{2728}')).toBe('ship it')
     expect(swapChatEmoji('ok\u{FE0F}')).toBe('ok')
+    expect(swapChatEmoji('a \u{1F389} b')).toBe('a b')
   })
 
   it('keeps code byte-identical', () => {
@@ -31,11 +33,11 @@ describe('swapChatEmoji', () => {
     expect(swapChatEmoji(fenced)).toBe(fenced)
     const inline = 'run `ls \u{1F44D}` now'
     expect(swapChatEmoji(inline)).toBe('run `ls \u{1F44D}` now')
-    // The space repair closes the gap a stripped twin leaves (same rule as
-    // speech.ts stripEmoji: "text ?" -> "text?"); the indented line keeps
-    // its bytes verbatim.
-    const indented = 'text \u{2753}\n\n    indented \u{2753} line'
-    expect(swapChatEmoji(indented)).toBe('text?\n\n    indented \u{2753} line')
+    // The ❓ twin keeps the authored space ("text ?"); the indented code
+    // line keeps its bytes verbatim - indent AND content, emoji included
+    // (it is code, CR #1147).
+    const indented = 'text \u{2753}\n\n    indented line \u{2753}'
+    expect(swapChatEmoji(indented)).toBe('text ?\n\n    indented line \u{2753}')
   })
 
   it('leaves prose arrows and plain text untouched', () => {
@@ -65,6 +67,63 @@ describe('swapChatEmoji', () => {
     expect(out).toContain('-> I recommend a branch and a PR.')
     expect(out).toContain('? **Q7**')
     expect(out).toContain('---')
+  })
+
+  // --- CodeRabbit round-1 regressions (PR #1147) -------------------------
+
+  it('matches the punctuation twins outside the emoji blocks', () => {
+    // ‼ (U+203C) and ⁉ (U+2049) carry twins but live outside U+2600+;
+    // detection and matching must see them. No space surgery: authored
+    // spaces stay (CR #1147 round 2).
+    expect(swapChatEmoji('watch out \u{203C} now')).toBe('watch out !! now')
+    expect(swapChatEmoji('really \u{2049} yes')).toBe('really !? yes')
+  })
+
+  it('never emits a twin that markdown would re-parse (star)', () => {
+    // ⭐name⭐ must stay literal - a bare `*` twin would become emphasis.
+    const out = swapChatEmoji('Use \u{2B50}name\u{2B50} literally')
+    expect(out).toBe('Use (star)name(star) literally')
+    expect(out).not.toContain('*')
+  })
+
+  it('a shorter fence cannot close a longer one', () => {
+    const src = '~~~~\n~~~\n\u{2705}\n~~~~'
+    expect(swapChatEmoji(src)).toBe(src)
+  })
+
+  it('protects multiline inline code spans', () => {
+    // CommonMark allows newlines inside a code span.
+    const src = 'a `b\nc\u{2705}` d'
+    expect(swapChatEmoji(src)).toBe(src)
+  })
+
+  it('preserves nested-list indentation during space repair', () => {
+    // The repair must not eat the two-space indent of a nested item.
+    const src = '- parent\n  - child \u{2705}'
+    expect(swapChatEmoji(src)).toBe('- parent\n  - child ok')
+  })
+
+  it('restores a fence nested inside an indented block without loss', () => {
+    // The CR#1147 nested-placeholder repro: an indented block whose lines
+    // look like fences; no NUL placeholders may leak and the bytes stay.
+    const src = '    ~~~\n    \u{2705}\n    ~~~'
+    const out = swapChatEmoji(src)
+    expect(out).toBe(src)
+    expect(out).not.toContain('\u0000')
+  })
+
+  it('never rewrites a link destination', () => {
+    const src = '[docs](https://example.com/\u{2705})'
+    expect(swapChatEmoji(src)).toBe(src)
+    const img = '![pic](https://x.dev/a\u{2753}b.png)'
+    expect(swapChatEmoji(img)).toBe(img)
+  })
+
+  it('transforms an emoji elsewhere without touching protected code', () => {
+    const src = 'ship \u{2753} it\n\n```js\nconst s = "\u{2705}"\n```\ndone \u{1F525}'
+    expect(swapChatEmoji(src)).toBe(
+      'ship ? it\n\n```js\nconst s = "\u{2705}"\n```\ndone !',
+    )
   })
 })
 
