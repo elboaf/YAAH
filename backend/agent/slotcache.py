@@ -94,11 +94,13 @@ is tracked, never commanded:
 The flush's checkpoint runs BEFORE the turn's side calls (verifier,
 then title) in loop.py (#1148): the conv-bin save photographs the
 clean conversation prefix, never the slot an auxiliary completion
-replaced. The inline pre-side-call flush (#963's ordering, added
-while slot 0 was assumed) is gone - it saved whatever the side
-calls' leftovers happened to hold - and refresh_post_task() runs
-AFTER the side calls, re-reading the id_task they advanced so the
-next gate's hot-check still matches.
+replaced. The checkpoint IS the pre-side-call flush (#963's ordering,
+added while slot 0 was assumed) - still awaited inline at the same
+spot in loop.py - retargeted by #1148 to save the conversation's
+tracked slot instead of a hardcoded slot 0, so it can no longer
+photograph whatever the side calls' leftovers happened to hold.
+refresh_post_task() runs AFTER the side calls, re-reading the id_task
+they advanced so the next gate's hot-check still matches.
 """
 
 from __future__ import annotations
@@ -1282,31 +1284,54 @@ async def _gate_inner(
             # fingerprint than the probe's entry means the window straddles
             # a child swap - the slot observations belong to the other
             # child and the save is dropped.
+            # Round 16 (finding 2 follow-up): BOTH identity re-reads
+            # must AGREE with the probe's fingerprint. The first
+            # re-read can fail or omit the preset; when it does and a
+            # later successful read reports the replacement child, the
+            # window's slot data (A's models entry, B's slots) would
+            # still reach the attribution under the OLD boot - the
+            # probe's entry is never re-checked against a later read.
+            # A mismatch from EITHER successful re-read drops the
+            # window; a failed/absent read carries no identity and
+            # never launders (the probe's read stands).
             pre_entry_boot = boot
-            try:
-                models_re = await _get_json(
-                    _router_base(api_base), "/v1/models", 5.0
-                )
-                entry_re = next(
-                    (
-                        m
-                        for m in (models_re.get("data") or [])
-                        if isinstance(m, dict) and m.get("id") == preset
-                    ),
-                    None,
-                )
-                if entry_re is not None:
-                    re_boot = boot_fingerprint(entry_re)
-                    if re_boot != pre_entry_boot:
+
+            async def _reread_boot() -> bool:
+                """One /v1/models identity re-read. True when the read
+                succeeded and its fingerprint MATCHED the probe's
+                (identity corroborated); False when it MISMATCHED (the
+                window straddles a child swap - drop). A failed or
+                absent-preset read returns True: it carries no
+                identity, the probe's read stands, and it can never
+                launder a replacement."""
+                try:
+                    models_re = await _get_json(
+                        _router_base(api_base), "/v1/models", 5.0
+                    )
+                    entry_re = next(
+                        (
+                            m
+                            for m in (models_re.get("data") or [])
+                            if isinstance(m, dict) and m.get("id") == preset
+                        ),
+                        None,
+                    )
+                    if entry_re is None:
+                        return True
+                    if boot_fingerprint(entry_re) != pre_entry_boot:
                         log.info(
                             "slotcache: child changed between the pre-call "
                             "models and slots reads - dropping the "
                             "bootstrap observations (#1148)"
                         )
-                        _own_gate()
-                        return
-            except Exception:  # noqa: BLE001 - the probe's read stands when the re-read fails
-                pass
+                        return False
+                    return True
+                except Exception:  # noqa: BLE001 - the probe's read stands when the re-read fails
+                    return True
+
+            if not await _reread_boot():
+                _own_gate()
+                return
             state = _SLOT_STATE.get(key) or {}
             if post_boot_checked and post_boot != boot:
                 # The probe's own models entry already proves the
@@ -1340,6 +1365,16 @@ async def _gate_inner(
             # carried no usable entry, and when neither source carries
             # the child's identity the window stays unattributable
             # (post_boot None) and the save is skipped.
+            # Round 16 (finding 2 follow-up): this second read is an
+            # identity read like the first - a SUCCESSFUL read that
+            # reports a different fingerprint than the probe's drops
+            # the window too (the first re-read may have failed or
+            # omitted the preset, and this read then reports the
+            # replacement child while the window still carries the
+            # probe's models entry). It still only FILLS IN post_boot
+            # when the probe carried no usable entry (round 10) - a
+            # re-read can never overwrite the probe's observed
+            # fingerprint.
             try:
                 models_resp = await _get_json(
                     _router_base(api_base), "/v1/models", 5.0
@@ -1352,16 +1387,26 @@ async def _gate_inner(
                     ),
                     None,
                 )
-                if post_entry is not None and post_boot is None:
-                    # Round 10: the re-read only supplies the identity
-                    # the probe did not carry. When the probe already
-                    # observed the child (same fingerprint - the early
-                    # check above passed), the re-read can never
-                    # overwrite it: a stale or lying re-read reporting
-                    # the ORIGINAL fingerprint must not launder a
-                    # replacement's slot observations past the
-                    # comparison.
-                    post_boot = boot_fingerprint(post_entry)
+                if post_entry is not None:
+                    re_boot2 = boot_fingerprint(post_entry)
+                    if re_boot2 != pre_entry_boot:
+                        log.info(
+                            "slotcache: child changed between the pre-call "
+                            "models and slots reads (second re-read) - "
+                            "dropping the bootstrap observations (#1148)"
+                        )
+                        _own_gate()
+                        return
+                    if post_boot is None:
+                        # Round 10: the re-read only supplies the
+                        # identity the probe did not carry. When the
+                        # probe already observed the child (same
+                        # fingerprint - the early check above passed),
+                        # the re-read can never overwrite it: a stale
+                        # or lying re-read reporting the ORIGINAL
+                        # fingerprint must not launder a replacement's
+                        # slot observations past the comparison.
+                        post_boot = re_boot2
             except Exception:  # noqa: BLE001 - keep whatever the probe saw
                 pass
             if post_boot != boot:

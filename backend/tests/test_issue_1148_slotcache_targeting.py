@@ -2492,3 +2492,89 @@ async def test_flush_unattributed_retain_does_not_mark_a_desk_hot(
         "must restore the bin instead of reading the record as hot, "
         f"got {router.posts}"
     )
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_failed_first_reread_then_replacement_skips_save(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1148 review round 16 (finding 2 follow-up): the router REPLACES
+    the child between the pre-call probe's /v1/models and /slots reads,
+    AND the gate's FIRST identity re-read fails. The round-15 fix
+    catches the swap only when a re-read SUCCEEDS; with the first
+    re-read dead, the second /v1/models read then reports the
+    replacement child - but the old code only used that read to FILL IN
+    post_boot when the probe carried none, so the window (A's models
+    entry + B's slot data) reached the attribution under the OLD boot
+    and saved B's slot as BASE. Every successful identity re-read must
+    now reject a fingerprint that differs from the probe's: the window
+    is dropped and the save skipped (gate ownership still recorded)."""
+    router = _Router()
+    router.slot = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The stale #971 record names slot 1 (the sole footprint under the
+    # NEW child) - the attribution alone would SAVE, so only the
+    # identity re-check can skip.
+    _seed_record(tmp_path, 98, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    assert key not in sc._SLOT_STATE
+
+    pre_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
+    # The replacement child: same slot ids, slot 1 grown (the sole
+    # size change) - under a NEW fingerprint.
+    post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
+    replaced_models = {
+        "data": [{
+            "id": PRESET,
+            "status": {"value": "loaded", "args": ["--port", "2"]},
+        }]
+    }
+    moved = {"v": False}
+    models_reads = {"n": 0}
+
+    async def get_swapped(base, path, timeout):
+        if "/slots?" in path:
+            return post_window if moved["v"] else pre_window
+        if "/v1/models" in path:
+            models_reads["n"] += 1
+            if models_reads["n"] == 1:
+                # The pre-call probe's models read: the OLD child.
+                resp = await router.get(f"{base}{path}")
+                return resp.json()
+            if not moved["v"]:
+                # The gate's first identity re-read, BEFORE the aux
+                # prefill's chat call: the read FAILS (the router is
+                # momentarily unreachable) - no identity.
+                raise sc._Degraded("models re-read failed")
+            # Every later models read (the second identity read, the
+            # post-probe): the NEW child.
+            return replaced_models
+        resp = await router.get(f"{base}{path}")
+        if resp.status_code != 200:
+            raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+        return resp.json()
+
+    monkeypatch.setattr(sc, "_get_json", get_swapped)
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        moved["v"] = True
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    await sc.gate(
+        model="", effort="", conversation_id=98,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+    )
+    saves = [(u, f) for u, f in router.posts if "action=save" in u]
+    assert saves == [], (
+        "the first identity re-read failed and the second reported the "
+        "replacement child - the window pairs the old child's models "
+        "entry with the new child's slot data and must be dropped; "
+        f"the save must be skipped, got {saves}"
+    )
+    assert sc._SLOT_STATE[key]["conversation_id"] == 98, (
+        "the identity-skip must still record the gate ownership"
+    )
