@@ -16,7 +16,7 @@ vi.mock('./api', async (importOriginal) => {
   return { ...actual, getConfig, updateConfig }
 })
 
-import { McpSettingsCard } from './components'
+import { McpSettingsCard } from './SettingsView'
 
 const windowsAgent =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'

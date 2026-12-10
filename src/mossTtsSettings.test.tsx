@@ -60,7 +60,7 @@ vi.mock('./api', async (importOriginal) => {
   }
 })
 
-import { SettingsView } from './components'
+import { SettingsView } from './SettingsView'
 import { updateConfig } from './api'
 
 afterEach(() => cleanup())

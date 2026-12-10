@@ -1,11 +1,77 @@
-import { useEffect, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useState } from 'react'
 import { BASE, IS_TAURI, getConfig, getMessages } from './api'
 import { IS_LAN_PAGE, LanConnectedBadge, LanPairGate, assertPaired } from './lanPairGate'
 import { quantizeUiScale } from './jitter'
-import { AgentChatLiveFollow, AgentRunWatcher, AgentSayWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, SettingsView, ToastStack, useModelList } from './components'
+import { AgentChatLiveFollow, AgentRunWatcher, AgentSayWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, Sidebar, ToastStack, useModelList } from './components'
+// #1111 item 4: Settings is a lazy chunk - the ~2500-line Settings surface
+// leaves the initial bundle. The import() below is what splits it; the idle
+// prefetch warms the chunk so opening Settings costs no network round-trip.
+const SettingsView = lazy(() => import('./SettingsView').then((m) => ({ default: m.SettingsView })))
 import { NativeMenuGate } from './nativeMenu'
 import { useAgent, persistConversationId } from './store'
 import { NotificationSounds } from './NotificationSounds'
+
+/* #1111 review round: a rejected lazy-chunk import escapes Suspense and
+   reaches the ROOT ErrorBoundary in main.tsx, whose fallback replaces the
+   whole app with a reload screen. This Settings-scoped boundary contains
+   the failure to the Settings surface. It also catches a Settings render
+   throw — same containment, same trade.
+
+   The failure UI renders HERE, inside the boundary — it cannot live in the
+   parent. On failure the boundary re-renders its parent's children, and the
+   lazy element in that subtree still carries the rejected payload: React
+   re-throws while rendering those children, a re-thrown error from inside a
+   boundary's own children bypasses it, and the ROOT ErrorBoundary takes the
+   app down anyway. So the recovery screen must be the boundary's own
+   output.
+
+   The failure branch keys on the lazy component's identity: while the
+   import is pending the pending element is on screen, so the boundary must
+   NOT flip to the failure screen yet — it flips on the re-render after the
+   rejection is cached. React caches the rejected payload for the page
+   session, so no "back" can restore Settings — but the cached rejection
+   does NOT prevent rendering ChatPanel: a Back to chat action flips the
+   parent's page state, which unmounts this whole boundary (it wraps only
+   the Settings branch) and returns to chat. Reload stays for retrying
+   Settings in a fresh page session. */
+class SettingsChunkBoundary extends React.Component<
+  { children: React.ReactNode; onBackToChat: () => void },
+  { failed: boolean }
+> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  componentDidCatch(error: Error) {
+    console.error('[SettingsChunkBoundary]', error)
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3">
+          <p className="text-xs text-red-400" role="alert">
+            Settings failed to load — reload the app to try Settings again.
+          </p>
+          <div className="flex gap-2">
+            <button
+              className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-600"
+              onClick={this.props.onBackToChat}
+            >
+              Back to chat
+            </button>
+            <button
+              className="rounded bg-orange-600 px-3 py-1.5 text-xs text-white hover:bg-orange-500"
+              onClick={() => window.location.reload()}
+            >
+              Reload
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 
 /**
  * Recovery banner: when any API call finds the backend unreachable, poll
@@ -373,15 +439,40 @@ function MainApp() {
       <LanConnectedBadge />
       <SmallScreenNav />
       {showSettings ? (
-        <SettingsView
-          onClose={() => {
-            setShowSettings(false)
-            // The old SettingsModal close ran this; keep it — a fresh probe
-            // after config edits, bypassing TTL (#685 strip comment).
-            void useAgent.getState().refreshGlobals()
-            refreshModels()
-          }}
-        />
+        /* The boundary wraps ONLY the Settings branch: a rejected lazy
+           import is contained to the Settings surface, and its failure
+           screen's Back to chat unmounts the failed boundary itself. */
+        <SettingsChunkBoundary onBackToChat={() => setShowSettings(false)}>
+        <Suspense
+          fallback={
+            /* #1111 review round: the old null fallback blanked the whole
+               main pane with no way out while the chunk loaded. Status plus
+               a Back to chat button that returns immediately — no import
+               resolution needed. */
+            <div className="flex flex-1 flex-col items-center justify-center gap-3">
+              <p className="text-xs text-zinc-400" role="status">
+                Loading Settings…
+              </p>
+              <button
+                className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-600"
+                onClick={() => setShowSettings(false)}
+              >
+                Back to chat
+              </button>
+            </div>
+          }
+        >
+          <SettingsView
+            onClose={() => {
+              setShowSettings(false)
+              // The old SettingsModal close ran this; keep it — a fresh probe
+              // after config edits, bypassing TTL (#685 strip comment).
+              void useAgent.getState().refreshGlobals()
+              refreshModels()
+            }}
+          />
+        </Suspense>
+        </SettingsChunkBoundary>
       ) : (
         <ChatPanel />
       )}

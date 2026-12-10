@@ -17,6 +17,7 @@ import {
   createContext,
   useContext,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -369,7 +370,12 @@ const MARKDOWN_COMPONENTS = {
 export function AgentMarkdown({ content }: { content: string }) {
   const workspace = useAgent((s) => s.workspace)
   const setPreviewPath = useAgent((s) => s.setPreviewPath)
-  const confirmed = usePathTokens(stripSay(content), workspace || null)
+  // #1111 item 1: stripSay ran TWICE per render (once for the path-token
+  // probe, once for the markdown body) over the full, stream-growing text.
+  // One call, memoized on content - both consumers share the result, and a
+  // re-render that did not change the message skips the strip entirely.
+  const stripped = useMemo(() => stripSay(content), [content])
+  const confirmed = usePathTokens(stripped, workspace || null)
   const onOpenPath: PathOpener = (path) => setPreviewPath(path)
   const scope = { confirmed, onOpenPath }
   return (
@@ -379,7 +385,7 @@ export function AgentMarkdown({ content }: { content: string }) {
           remarkPlugins={[remarkGfm, remarkBreaks]}
           components={MARKDOWN_COMPONENTS}
         >
-          {stripSay(content)}
+          {stripped}
         </ReactMarkdown>
       </div>
     </MarkdownContext.Provider>

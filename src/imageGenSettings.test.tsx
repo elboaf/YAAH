@@ -14,7 +14,7 @@ vi.mock('./api', async (importOriginal) => {
   return { ...actual, probeImageProvider, getLoraCatalog }
 })
 
-import { ImageGenSettingsCard } from './components'
+import { ImageGenSettingsCard } from './SettingsView'
 
 const base = { provider: 'sdcpp', api_base: '' }
 
