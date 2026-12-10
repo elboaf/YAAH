@@ -515,7 +515,7 @@ export function AgentMarkdown({ content }: { content: string }) {
   const scope = { confirmed, onOpenPath }
   return (
     <MarkdownContext.Provider value={scope}>
-      <div className="space-y-1 break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+      <div className="agent-md space-y-1 break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
         <ReactMarkdown
           remarkPlugins={[remarkGfm, remarkBreaks]}
           components={MARKDOWN_COMPONENTS}

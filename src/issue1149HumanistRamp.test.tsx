@@ -50,29 +50,52 @@ describe('#1149: humanist ramp v2', () => {
 
   it('sets body prose (p, li) in Source Sans 3 with the system fallback', () => {
     const block = rampBlock()
+    // Scoped to .agent-md (AgentMarkdown's wrapper): the card also carries
+    // non-markdown paragraphs (ledger rows p.lg-val--mono, say-line, the
+    // remote viewer's MessageView reuse) that must stay out of the ramp.
     expect(block).toMatch(
-      /\.mv-card p,\s*\.mv-card li\s*\{\s*font-family:\s*"Source Sans 3",\s*ui-sans-serif,\s*system-ui,\s*sans-serif;/,
+      /\.mv-card \.agent-md p,\s*\.mv-card \.agent-md li\s*\{\s*font-family:\s*"Source Sans 3",\s*ui-sans-serif,\s*system-ui,\s*sans-serif;/,
     )
     // Body metrics: 15.5px / 1.6 with the humanist letter-spacing.
-    expect(block).toMatch(/\.mv-card p\s*\{[^}]*font-size:\s*15\.5px/)
-    expect(block).toMatch(/\.mv-card p\s*\{[^}]*line-height:\s*1\.6/)
-    expect(block).toMatch(/\.mv-card p\s*\{[^}]*letter-spacing:\s*0\.004em/)
+    expect(block).toMatch(/\.mv-card \.agent-md p\s*\{[^}]*font-size:\s*15\.5px/)
+    expect(block).toMatch(/\.mv-card \.agent-md p\s*\{[^}]*line-height:\s*1\.6/)
+    expect(block).toMatch(/\.mv-card \.agent-md p\s*\{[^}]*letter-spacing:\s*0\.004em/)
   })
 
   it('gives headings the ramp hierarchy (system sans stays)', () => {
     const block = rampBlock()
-    expect(block).toMatch(/\.mv-card h1\s*\{\s*font-size:\s*20px/)
-    expect(block).toMatch(/\.mv-card h2\s*\{\s*font-size:\s*17px/)
-    expect(block).toMatch(/\.mv-card h3\s*\{\s*font-size:\s*15\.5px/)
+    expect(block).toMatch(/\.mv-card \.agent-md h1\s*\{\s*font-size:\s*20px/)
+    expect(block).toMatch(/\.mv-card \.agent-md h2\s*\{\s*font-size:\s*17px/)
+    expect(block).toMatch(/\.mv-card \.agent-md h3\s*\{\s*font-size:\s*15\.5px/)
     // h4 is the caps overline.
-    expect(block).toMatch(/\.mv-card h4\s*\{[^}]*text-transform:\s*uppercase/)
-    expect(block).toMatch(/\.mv-card h4\s*\{[^}]*letter-spacing:\s*0\.05em/)
-    // Spec: headings keep the system stack - no font-family on any heading rule.
-    const headingRules = block.match(/\.mv-card h[1-6][^{]*\{[^}]*\}/g) ?? []
+    expect(block).toMatch(/\.mv-card \.agent-md h4\s*\{[^}]*text-transform:\s*uppercase/)
+    expect(block).toMatch(/\.mv-card \.agent-md h4\s*\{[^}]*letter-spacing:\s*0\.05em/)
+    // Spec: headings keep the system stack - no font-family on any heading
+    // rule (the prose rule is scoped to .agent-md p/li, so headings no
+    // longer inherit Source Sans through a list item either).
+    const headingRules = block.match(/\.mv-card \.agent-md h[1-6][^{]*\{[^}]*\}/g) ?? []
     expect(headingRules.length).toBeGreaterThan(0)
     for (const rule of headingRules) {
       expect(rule).not.toMatch(/Source Sans/)
     }
+  })
+
+  it('renders square bullets and restores ordered-list markers', () => {
+    const block = rampBlock()
+    // Square bullets: the 5px marker must carry NO border-radius (a 50%
+    // radius renders a circle; #1149 requires squares).
+    const bullet = block.match(/\.mv-card \.agent-md ul > li::before\s*\{[^}]*\}/)
+    expect(bullet, 'the bullet rule must exist').not.toBeNull()
+    expect(bullet![0]).not.toMatch(/border-radius/)
+    expect(bullet![0]).toMatch(/width:\s*5px/)
+    expect(bullet![0]).toMatch(/height:\s*5px/)
+    expect(bullet![0]).toMatch(/background:\s*#8a8a8a/)
+    // Ordered lists: preflight's list-style: none must be undone, or the
+    // numerals never render.
+    expect(block).toMatch(/\.mv-card \.agent-md ol\s*\{\s*list-style-type:\s*decimal;/)
+    // Blockquote paragraphs keep the muted ink (the ramp's p color would
+    // otherwise beat the blockquote's).
+    expect(block).toMatch(/\.mv-card \.agent-md blockquote p\s*\{\s*color:\s*#a8a8a8/)
   })
 
   it('guards the say briefing line against the bare em rule', () => {
