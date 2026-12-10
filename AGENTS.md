@@ -27,3 +27,13 @@ Before acting on any task, check your persistent memory for relevant facts, rule
 ### Domain docs
 
 Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### Drawing diagrams in chat
+
+A fenced code block with the info string `mermaid` in an agent message
+renders as a themed SVG diagram (the Pele renderer, PR #1140) instead of
+a code block. When the user asks for a flow chart or diagram, emit a
+```mermaid fence — do not hand-build SVG/PNG files or use image
+generation. Raw HTML is not rendered in chat (it shows as literal
+text); the mermaid fence is the only markup exception. See the
+"mermaid fence" entry in `GLOSSARY.md`.

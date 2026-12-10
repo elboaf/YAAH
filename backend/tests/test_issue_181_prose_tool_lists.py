@@ -212,3 +212,15 @@ def test_delegation_policy_single_source():
     assert DELEGATION_POLICY in tools.SCHEMAS["spawn_agent"]["function"]["description"]
     assert DELEGATION_POLICY in tools.HELP_DOCS["spawn_agent"]
     assert DELEGATION_POLICY in subagents.index_for_prompt()
+
+
+def test_fixed_core_teaches_the_mermaid_fence():
+    """The chat UI draws a ```mermaid fence as a Pele diagram (PR #1140),
+    but nothing in the agent's prompt or AGENTS.md used to say so - an
+    agent asked to draw a flow chart hand-built SVG files instead. Pin
+    the fixed-core guideline so the knowledge cannot silently drop."""
+    prompt = loop._default_system_prompt("")
+    assert "```mermaid fence" in prompt
+    assert "themed diagram" in prompt
+    # The no-raw-HTML boundary must stay explicit: chat renders no HTML.
+    assert "Raw HTML is NOT rendered" in prompt
