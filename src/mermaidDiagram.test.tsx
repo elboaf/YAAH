@@ -84,6 +84,10 @@ describe('#1140: mermaid fence interception', () => {
 })
 
 describe('#1140: streaming fallback - never break chat', () => {
+  // A wider valid source: the redraw assertions below compare the drawn
+  // output before/after, so the second source must render differently.
+  const FLOW2 = 'flowchart LR\n  A[hello] --> B[world] --> C[again]'
+  const FENCED2 = FENCE(FLOW2)
   it('an incomplete (unterminated) fence renders as a code block', async () => {
     // Mid-stream: the fence is open, the source is a prefix of valid text.
     const { container } = render(
@@ -119,6 +123,54 @@ describe('#1140: streaming fallback - never break chat', () => {
     expect(container.querySelector('[data-mermaid-diagram]')).not.toBeNull()
     expect(container.querySelector('[data-mermaid-diagram] svg')).not.toBeNull()
   })
+
+  it('a later valid source redraws the diagram (CodeRabbit #1144)', async () => {
+    // Regression: the draw effect used to pin the first draw - a later
+    // valid source never redrew. The stream appends INTO the fence, so
+    // the source grows and stays parseable.
+    const { container, rerender } = render(<AgentMarkdown content={FENCED} />)
+    await waitFor(() => {
+      expect(container.querySelector('[data-mermaid-diagram] svg')).not.toBeNull()
+    })
+    const first = container.querySelector('[data-mermaid-diagram] svg')!.outerHTML
+    rerender(<AgentMarkdown content={FENCED2} />)
+    await waitFor(() => {
+      const svg = container.querySelector('[data-mermaid-diagram] svg')
+      expect(svg).not.toBeNull()
+      expect(svg!.outerHTML).not.toBe(first)
+    })
+  })
+
+  it('a first-draw failure does not stick: a later valid source draws once the fence completes', async () => {
+    // Regression (CodeRabbit #1144): if the FIRST render fails while the
+    // engine is already ready, the old `svg !== null` guard could leave
+    // the code block up for the instance's lifetime. Mid-stream an
+    // incomplete (unterminated) fence is a plain code block; once the
+    // stream completes it, the diagram must draw.
+    const { container, rerender } = render(
+      <AgentMarkdown content={'```mermaid\nflowchart LR\n  A[hello] --'} />,
+    )
+    await waitFor(() => {
+      expect(container.querySelector('[data-mermaid-diagram]')).toBeNull()
+    })
+    rerender(<AgentMarkdown content={FENCED} />)
+    await waitFor(() => {
+      expect(container.querySelector('[data-mermaid-diagram] svg')).not.toBeNull()
+    })
+  })
+
+  it('a failed redraw keeps the last good diagram (no flip-flop back)', async () => {
+    const { container, rerender } = render(<AgentMarkdown content={FENCED} />)
+    await waitFor(() => {
+      expect(container.querySelector('[data-mermaid-diagram] svg')).not.toBeNull()
+    })
+    const good = container.querySelector('[data-mermaid-diagram] svg')!.outerHTML
+    // The stream appends bracket soup: the new source fails to parse.
+    rerender(<AgentMarkdown content={FENCE(FLOW + '\n  B[world[ broken [')} />)
+    expect(container.querySelector('[data-mermaid-diagram]')).not.toBeNull()
+    const now = container.querySelector('[data-mermaid-diagram] svg')!.outerHTML
+    expect(now).toBe(good)
+  })
 })
 
 describe('#1140: hostile payloads - sanitize-then-insert', () => {
@@ -128,29 +180,47 @@ describe('#1140: hostile payloads - sanitize-then-insert', () => {
     expect(verifySvg(svg)!.tagName.toLowerCase()).toBe('svg')
   })
 
+  // The hostile roots carry the SVG namespace (CodeRabbit #1144): without
+  // it verifySvg rejects at the root namespace check before the descendant
+  // rules ever run, and these tests would pass for the wrong reason. Each
+  // rejection is paired with its clean sibling, which must be accepted -
+  // so the pair proves the specific rule fired, not the namespace gate.
+  const NS = 'xmlns="http://www.w3.org/2000/svg"'
+
   it('verifySvg rejects a script element', () => {
-    expect(verifySvg('<svg><script>alert(1)</script></svg>')).toBeNull()
+    expect(verifySvg(`<svg ${NS}><script>alert(1)</script></svg>`)).toBeNull()
+    expect(verifySvg(`<svg ${NS}><rect /></svg>`)).not.toBeNull()
   })
 
   it('verifySvg rejects foreignObject', () => {
     expect(
       verifySvg(
-        '<svg><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject></svg>',
+        `<svg ${NS}><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject></svg>`,
       ),
     ).toBeNull()
+    expect(verifySvg(`<svg ${NS}><rect /></svg>`)).not.toBeNull()
   })
 
   it('verifySvg rejects on* event attributes', () => {
-    expect(verifySvg('<svg><rect onclick="alert(1)" /></svg>')).toBeNull()
-    expect(verifySvg('<svg><rect ONLOAD="alert(1)" /></svg>')).toBeNull()
+    expect(verifySvg(`<svg ${NS}><rect onclick="alert(1)" /></svg>`)).toBeNull()
+    expect(verifySvg(`<svg ${NS}><rect ONLOAD="alert(1)" /></svg>`)).toBeNull()
+    expect(verifySvg(`<svg ${NS}><rect /></svg>`)).not.toBeNull()
+  })
+
+  it('verifySvg rejects on* event attributes on the root <svg>', () => {
+    // The descendant scan never sees the root itself (CodeRabbit #1144):
+    // the root's own attributes are checked before the loop.
+    expect(verifySvg(`<svg ${NS} onload="alert(1)"><rect /></svg>`)).toBeNull()
+    expect(verifySvg(`<svg ${NS} ONCLICK="alert(1)"><rect /></svg>`)).toBeNull()
   })
 
   it('verifySvg rejects html-namespace elements inside the svg', () => {
     expect(
       verifySvg(
-        '<svg><div xmlns="http://www.w3.org/1999/xhtml">hack</div></svg>',
+        `<svg ${NS}><div xmlns="http://www.w3.org/1999/xhtml">hack</div></svg>`,
       ),
     ).toBeNull()
+    expect(verifySvg(`<svg ${NS}><rect /></svg>`)).not.toBeNull()
   })
 
   it('verifySvg rejects a non-svg root and malformed markup', () => {

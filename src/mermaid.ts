@@ -167,6 +167,12 @@ export function verifySvg(svg: string): SVGSVGElement | null {
   if (doc.getElementsByTagName('parsererror').length > 0) return null
   const root = doc.documentElement
   if (root === null || root.tagName !== 'svg' || root.namespaceURI !== SVG_NS) return null
+  // The on* check covers the root's own attributes too: a root
+  // `<svg onload=...>` is not in the descendant list, but the root is
+  // imported into the live document like any other node (CodeRabbit #1144).
+  for (let a = 0; a < root.attributes.length; a++) {
+    if (/^on/i.test(root.attributes[a].name)) return null
+  }
   const all = root.getElementsByTagName('*')
   for (let i = 0; i < all.length; i++) {
     const el = all[i]
@@ -188,7 +194,11 @@ export function verifySvg(svg: string): SVGSVGElement | null {
  * never take down message rendering.
  */
 export function renderVerifiedMermaid(source: string): string {
-  const result = render(source)
+  // responsive: false drops Pele's inline `max-width:100%;height:auto;`
+  // (CodeRabbit #1144): an inline declaration beats any stylesheet rule,
+  // so wide diagrams would shrink instead of scrolling horizontally. The
+  // scroll container and height cap live in CSS and are unaffected.
+  const result = render(source, { responsive: false })
   const svgEl = verifySvg(result.svg)
   if (svgEl === null) throw new Error('mermaid renderer output failed verification')
   return result.svg

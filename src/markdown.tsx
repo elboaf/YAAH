@@ -103,31 +103,32 @@ export function CodeBlock({ code, lang, startLine = 1 }: { code: string; lang?: 
  * source has never drawn, the plain code block shows - so an incomplete
  * or invalid fence (including an unterminated fence mid-stream) renders
  * as today's code block with no error UI spilling into the message. Once
- * a source has drawn, it STAYS a diagram: a later delta that stops
+ * a source has drawn, the diagram STAYS drawn: a later delta that stops
  * parsing (the stream appended into the fence body) keeps the last good
- * diagram instead of flip-flopping back to code. The copy button copies
- * the original mermaid source, same pattern as the code block's.
+ * diagram instead of flip-flopping back to code. A later VALID source
+ * redraws (CodeRabbit #1144) - the draw effect tracks the source, it is
+ * not pinned after the first draw. The copy button copies the source the
+ * current diagram was drawn from, same pattern as the code block's.
  *
  * The SVG comes from memoizedMermaidRender (memoized per source, verified
  * single-<svg>, no script/foreignObject/on* - see src/mermaid.ts) and is
  * inserted as a sanitized DOM subtree, never as a raw markup string.
  */
 function MermaidDiagram({ source }: { source: string }) {
-  // srcRef tracks the LATEST source; the pinned draw state (svg) never
-  // reverts once set, so a mid-stream source that stops parsing keeps the
-  // last good diagram (no flip-flop).
-  const srcRef = useRef(source)
-  srcRef.current = source
   // svg is the settled decision state: null until a draw succeeds, then
-  // pinned (never reverts to the code block mid-stream).
+  // it never reverts to the code block mid-stream. Every later valid
+  // source redraws it in place; a later invalid source is ignored (the
+  // last good diagram stays - see the draw effect).
   const [svg, setSvg] = useState<string | null>(null)
   const hostRef = useRef<HTMLDivElement>(null)
   // The verified, imported SVG node awaiting its host div (see the insert
   // effect below).
   const pendingEl = useRef<SVGSVGElement | null>(null)
   const [engineReady, setEngineReady] = useState(false)
-  // The source of the pinned diagram - what the copy button hands over.
-  const drawnSource = useRef<string>('')
+  // The source the current diagram was drawn from - what the copy button
+  // hands over. A state (not a ref) so a redraw re-renders the button with
+  // the new source: a ref would silently copy the first draw's text.
+  const [drawnSource, setDrawnSource] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -144,26 +145,33 @@ function MermaidDiagram({ source }: { source: string }) {
     }
   }, [])
 
+  // Deps are [engineReady, source] (CodeRabbit #1144): the effect reruns
+  // for every new source, so a later valid delta redraws. `svg` is
+  // deliberately NOT a dep - including it would pin the first draw
+  // forever. A failed render returns before any state change, so the
+  // last good diagram (or the code block) simply stays: no flip-flop.
   useEffect(() => {
-    if (!engineReady || svg !== null) return
+    if (!engineReady) return
     let el: SVGSVGElement
+    let next: string
     try {
       // verifySvg (inside the memo) rejects anything that is not a clean
-      // single <svg>; a throw here keeps the code block. No error card.
-      const source = memoizedMermaidRender(srcRef.current)
+      // single <svg>; a throw here keeps the code block / last good
+      // diagram. No error card.
+      next = memoizedMermaidRender(source)
       // Parse in an inert document and import the node: the string itself
       // never touches the live DOM as markup.
-      const doc = new DOMParser().parseFromString(source, 'image/svg+xml')
+      const doc = new DOMParser().parseFromString(next, 'image/svg+xml')
       el = document.importNode(doc.documentElement, true) as unknown as SVGSVGElement
     } catch {
-      // Parse error, unsupported type, verification failure: the code
-      // block stays. No error card, ever.
+      // Parse error, unsupported type, verification failure: nothing
+      // changes. No error card, ever.
       return
     }
-    drawnSource.current = srcRef.current
+    setDrawnSource(source)
     pendingEl.current = el
-    setSvg(source)
-  }, [engineReady, svg])
+    setSvg(next)
+  }, [engineReady, source])
 
   // Imperative insert after commit: the SVG subtree is verifier-owned,
   // never React-managed children. The effect above fires BEFORE this
@@ -189,7 +197,7 @@ function MermaidDiagram({ source }: { source: string }) {
     >
       <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900 px-2 py-1">
         <span className="font-mono text-[10px] text-zinc-500">mermaid</span>
-        <CopyButton text={drawnSource.current} />
+        <CopyButton text={drawnSource} />
       </div>
       {/* Horizontal scroll instead of illegible shrink; capped height with
           internal scroll so a tall diagram stays navigable (#1140 AC). */}
