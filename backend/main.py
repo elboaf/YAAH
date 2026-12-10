@@ -1749,9 +1749,23 @@ async def api_agent_steer(conversation_id: int):
     # Run ended before steer arrived (#460). Check for queued items that
     # need to be sent as a fresh turn. Return them to the client so it can
     # start the turn with the correct conversation context.
-    items = _drain_queue(conversation_id)
+    # #1133: generation-stamped items (detached notices) are split off to
+    # the server-side continuation first - the client re-send path carries
+    # no stamp, would persist the notice as ordinary user text, and would
+    # advance the generation (claim-and-dropping sibling spawns). The
+    # client hand-off keeps only the unstamped items. The conversation
+    # row's own scope resolves the follow-up's fire scope (blank caller
+    # scope -> row fallback inside deliver_notices).
+    from backend.agent.loop import _handoff_end_items, queue_items
+
+    had_any = bool(queue_items(conversation_id))
+    items = _handoff_end_items(conversation_id, workspace="")
     if items:
         return {"ok": True, "run_ended": True, "queued": items}
+    if had_any:
+        # Only stamped notices remained: handed to the server-side
+        # continuation; nothing for the client to send.
+        return {"ok": True}
     raise HTTPException(status_code=409, detail="conversation is not running")
 
 
