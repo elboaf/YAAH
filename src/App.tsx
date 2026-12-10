@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useState } from 'react'
 import { BASE, IS_TAURI, getConfig, getMessages } from './api'
 import { IS_LAN_PAGE, LanConnectedBadge, LanPairGate, assertPaired } from './lanPairGate'
 import { quantizeUiScale } from './jitter'
@@ -10,6 +10,57 @@ const SettingsView = lazy(() => import('./SettingsView').then((m) => ({ default:
 import { NativeMenuGate } from './nativeMenu'
 import { useAgent, persistConversationId } from './store'
 import { NotificationSounds } from './NotificationSounds'
+
+/* #1111 review round: a rejected lazy-chunk import escapes Suspense and
+   reaches the ROOT ErrorBoundary in main.tsx, whose fallback replaces the
+   whole app with a reload screen. This Settings-scoped boundary contains
+   the failure to the Settings surface. It also catches a Settings render
+   throw — same containment, same trade.
+
+   The failure UI renders HERE, inside the boundary — it cannot live in the
+   parent. On failure the boundary re-renders its parent's children, and the
+   lazy element in that subtree still carries the rejected payload: React
+   re-throws while rendering those children, a re-thrown error from inside a
+   boundary's own children bypasses it, and the ROOT ErrorBoundary takes the
+   app down anyway. So the recovery screen must be the boundary's own
+   output.
+
+   The failure branch keys on the lazy component's identity: while the
+   import is pending the pending element is on screen, so the boundary must
+   NOT flip to the failure screen yet — it flips on the re-render after the
+   rejection is cached. React caches the rejected payload for the page
+   session, so the only recovery is a reload — no "back" can restore
+   Settings. */
+class SettingsChunkBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  componentDidCatch(error: Error) {
+    console.error('[SettingsChunkBoundary]', error)
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3">
+          <p className="text-xs text-red-400" role="alert">
+            Settings failed to load — the app must reload to try again.
+          </p>
+          <button
+            className="rounded bg-orange-600 px-3 py-1.5 text-xs text-white hover:bg-orange-500"
+            onClick={() => window.location.reload()}
+          >
+            Reload
+          </button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 
 /**
  * Recovery banner: when any API call finds the backend unreachable, poll
@@ -376,8 +427,29 @@ function MainApp() {
       {/* #988: "connected to <desktop>" chip, LAN pages only; a no-op on desktop. */}
       <LanConnectedBadge />
       <SmallScreenNav />
+      {/* The boundary wraps ALL branches so a rejected lazy import (which
+          can land while Settings is the pending fallback) is contained. */}
+      <SettingsChunkBoundary>
       {showSettings ? (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            /* #1111 review round: the old null fallback blanked the whole
+               main pane with no way out while the chunk loaded. Status plus
+               a Back to chat button that returns immediately — no import
+               resolution needed. */
+            <div className="flex flex-1 flex-col items-center justify-center gap-3">
+              <p className="text-xs text-zinc-400" role="status">
+                Loading Settings…
+              </p>
+              <button
+                className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-600"
+                onClick={() => setShowSettings(false)}
+              >
+                Back to chat
+              </button>
+            </div>
+          }
+        >
           <SettingsView
             onClose={() => {
               setShowSettings(false)
@@ -391,6 +463,7 @@ function MainApp() {
       ) : (
         <ChatPanel />
       )}
+      </SettingsChunkBoundary>
       <PreviewModal />
       <ImageLightbox />
       <ToastStack />
