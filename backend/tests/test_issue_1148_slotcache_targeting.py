@@ -113,6 +113,18 @@ BASE = {
 }
 
 
+# Issue #1179: a replayed history + the chain fields a flush would have
+# recorded for it, so a conv entry can pass the content check.
+def _hist(n=8):
+    return [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i} " * 20}
+        for i in range(n)
+    ]
+
+
+CHAIN = dict(zip(("chain_key", "chain_len"), sc.chain_key_of(_hist(8))))
+
+
 def test_decide_drops_junk_conv_bin_matching_base_size():
     """A conv bin banked at the BASE's token size is the hardcoding
     bug's signature (the saved slot held the aux leftovers). It must
@@ -128,12 +140,14 @@ def test_decide_drops_junk_conv_bin_matching_base_size():
 
 
 def test_decide_keeps_legit_conv_bin():
-    """A size-distinct conv bin is a real checkpoint and restores."""
+    """A size-distinct conv bin with a recorded chain (#1179) matching
+    the replay is a real checkpoint and restores."""
     conv = dict(BASE, file="conv-42.bin", kind="turn", n_tokens=55000,
-                conversation_id=42, prompt_key="sys-x.bin")
+                conversation_id=42, prompt_key="sys-x.bin", **CHAIN)
     d = sc.decide(
         {"id_task": 99, "n_prompt_tokens": 55000},
         None, "bootA", _led(dict(BASE), conv), 42, False, "sys-x.bin",
+        history=_hist(8),
     )
     assert d["action"] == "restore"
     assert d["bin"] == "conv-42.bin"
@@ -356,21 +370,27 @@ async def test_gate_and_flush_target_conversation_slot(
 
     # Turn 2: the conversation's bin exists -> erase + restore, still
     # slot 1, even though the memory now says 1 and slot 0 is smaller.
+    # #1179: the seeded conv entry carries the chain recorded over the
+    # turn's replayed history, and the gate verifies against the same
+    # replay.
     router.posts.clear()
     router.slot = _multi_slot_payload()  # fresh id_tasks for the turn
     sc.reset_state()  # worker restart: memory dead, biggest-desk fallback
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    turn_history = _hist(8)
+    chain = dict(zip(("chain_key", "chain_len"), sc.chain_key_of(turn_history)))
     sc._write_ledger(
         API.rstrip("/"), PRESET,
         {"bins": [
             dict(BASE, file=base_name, prompt_key=base_name, n_tokens=900),
             dict(BASE, file="conv-42.bin", kind="turn", prompt_key=base_name,
-                 n_tokens=55000, conversation_id=42),
+                 n_tokens=55000, conversation_id=42, **chain),
         ]},
     )
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=turn_history,
     )
     assert _actions(router.posts) == ["erase", "restore"]
     assert _slots_of(router.posts) == ["1"]
@@ -381,7 +401,7 @@ async def test_gate_and_flush_target_conversation_slot(
     router.posts.clear()
     await sc.flush(
         model="", effort="", conversation_id=42,
-        system_prompt=SP, tools=TOOLS,
+        system_prompt=SP, tools=TOOLS, history=turn_history,
     )
     assert ("http://h:8080/slots/1?action=save", "conv-42.bin") in router.posts
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
@@ -520,29 +540,35 @@ def test_decide_rejects_conv_bin_far_below_observed_size():
     conversation's last-known size is aux leftovers even when its size
     differs from the BASE's. The gate must fall back to the BASE.
     A legitimate SMALL conversation (bin matches what the slot observes)
-    stays eligible."""
+    stays eligible. (#1179: every eligible entry here carries its chain
+    so the content check is not the thing under test.)"""
     base = dict(BASE, n_tokens=900)
+    hist = _hist(8)
+    chain = dict(zip(("chain_key", "chain_len"), sc.chain_key_of(hist)))
     # Junk shape from the review: BASE 900, conv bin 309, slot observes
     # 55936 -> 309 < 55936/4 -> reject.
     junk = dict(base, file="conv-50.bin", kind="turn", n_tokens=309,
-                conversation_id=50, prompt_key="sys-x.bin")
+                conversation_id=50, prompt_key="sys-x.bin", **chain)
     d = sc.decide(
         {"id_task": 99, "n_prompt_tokens": 55936},
         None, "bootA", _led(base, junk), 50, False, "sys-x.bin",
+        history=hist,
     )
     assert d["action"] == "restore" and d["bin"] == "sys-x.bin"
     # Legit small conversation: bin 309, slot observes 400 -> keep.
     small = dict(base, file="conv-51.bin", kind="turn", n_tokens=309,
-                 conversation_id=51, prompt_key="sys-x.bin")
+                 conversation_id=51, prompt_key="sys-x.bin", **chain)
     d = sc.decide(
         {"id_task": 99, "n_prompt_tokens": 400},
         None, "bootA", _led(base, small), 51, False, "sys-x.bin",
+        history=hist,
     )
     assert d["action"] == "restore" and d["bin"] == "conv-51.bin"
     # No observation (slot size unknown): the soft check stays silent.
     d = sc.decide(
         {"id_task": 99},
         None, "bootA", _led(base, junk), 50, False, "sys-x.bin",
+        history=hist,
     )
     assert d["action"] == "restore" and d["bin"] == "conv-50.bin"
 
@@ -1780,9 +1806,11 @@ async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
     # but the gate ownership is recorded. The MAIN COMPLETION then runs
     # (round 10: the bot asked for the completion to be simulated - the
     # chat call grows the desk's prompt, the way a real turn does).
+    turn_history = _hist(6)
     await sc.gate(
         model="", effort="", conversation_id=90,
         is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=turn_history,
     )
     key = sc._state_key(API.rstrip("/"), PRESET)
     assert sc._SLOT_STATE[key]["conversation_id"] == 90, (
@@ -1798,7 +1826,7 @@ async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
     # the completion's slot IS identifiable.
     await sc.flush(
         model="", effort="", conversation_id=90, system_prompt=SP,
-        usage={"prompt_tokens": 1200}, tools=TOOLS,
+        usage={"prompt_tokens": 1200}, tools=TOOLS, history=turn_history,
     )
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
     assert any(b["file"] == "conv-90.bin" for b in ledger["bins"]), (
@@ -1806,11 +1834,18 @@ async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
         "when the bootstrap's BASE attribution skipped, got "
         f"{ledger['bins']}"
     )
+    # #1179: the saved entry carries the chain so turn 2 can verify it.
+    conv_entry = next(b for b in ledger["bins"] if b["file"] == "conv-90.bin")
+    assert conv_entry.get("chain_key") and conv_entry.get("chain_len"), (
+        f"the conv entry must record the chain hash, got {conv_entry}"
+    )
 
     # Turn 2 (round 10): the second turn must NOT bootstrap the same
     # prefix again. The desk's id_task moved on (the main completion
     # advanced it), so the hot-check cannot match - the gate must
     # RESTORE the conv bin turn 1 banked instead of bootstrapping.
+    # #1179: the gate verifies the recorded chain against the same
+    # replay (the conversation only grew by the exempt tail).
     router.slot = [{"id": 0, "is_processing": False,
                     "id_task": (router.slot[0].get("id_task") or 0) + 1,
                     "n_prompt_tokens": 1200}]
@@ -1818,6 +1853,7 @@ async def test_two_turns_single_slot_empty_ledger_saves_conv_bin(
     await sc.gate(
         model="", effort="", conversation_id=90,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=turn_history,
     )
     restores = [(u, f) for u, f in router.posts if "action=restore" in u]
     bootstraps = [(u, f) for u, f in router.posts if "action=save" in u]

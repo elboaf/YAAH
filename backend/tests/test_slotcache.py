@@ -48,6 +48,25 @@ CONV = {
     "ts": 1,
 }
 
+
+# Issue #1179: a conv entry is restorable only with a recorded chain that
+# matches the replayed history. These helpers build a replay and the
+# entry fields flush() would have recorded for it.
+def _hist(n=8):
+    return [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i} " * 20}
+        for i in range(n)
+    ]
+
+
+def _conv_with_chain(history, **overrides):
+    key, n = sc.chain_key_of(history)
+    return dict(CONV, chain_key=key, chain_len=n, **overrides)
+
+
+HIST = _hist()
+CONV_CHAINED = _conv_with_chain(HIST)
+
 BASE = {
     "file": "sys-x.bin",
     "kind": "base",
@@ -81,14 +100,16 @@ def test_hot_when_boot_id_task_conversation_and_prompt_match():
 
 def test_cold_on_id_task_change_restores_own_conv_bin():
     d = sc.decide(
-        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV), 42, False, "sys-x.bin"
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=HIST,
     )
     assert d == {"action": "restore", "bin": "conv-42.bin", "reason": "conv-bin"}
 
 
 def test_cold_on_boot_change_child_restart():
     d = sc.decide(
-        {"id_task": 9}, dict(HOT_RECORD), "bootB", _led(CONV), 42, False, "sys-x.bin"
+        {"id_task": 9}, dict(HOT_RECORD), "bootB", _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=HIST,
     )
     assert d == {"action": "restore", "bin": "conv-42.bin", "reason": "conv-bin"}
 
@@ -97,9 +118,51 @@ def test_recorded_task_id_none_is_cold():
     # A fresh child omits id_task entirely (verified live) - never hot.
     recorded = dict(HOT_RECORD, id_task=None)
     d = sc.decide(
-        {"id_task": None}, recorded, "bootA", _led(CONV), 42, False, "sys-x.bin"
+        {"id_task": None}, recorded, "bootA", _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=HIST,
     )
     assert d["action"] == "restore"
+
+
+def test_recorded_chain_missing_or_mismatched_never_restores_conv_bin():
+    """Issue #1179: hash on save AND load. An entry with no recorded
+    chain (a pre-#1179 save, or a flush that saw no history) and an
+    entry whose recorded prefix no longer matches the replay (a
+    compaction fold, any non-append rewrite) are both cache misses -
+    the BASE fallback, never a conv restore."""
+    # Unverifiable: no chain fields recorded.
+    d = sc.decide(
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV), 42,
+        False, "sys-x.bin", history=HIST,
+    )
+    assert d == {"action": "bootstrap", "bin": "sys-x.bin", "reason": "need-base"}
+    # Definite mismatch: the fold replaced the prefix (summary injected,
+    # old rows gone) while the head hash is unchanged.
+    folded = [{"role": "user", "content": "<compacted_history>fold</compacted_history>"}] + HIST[-3:]
+    d = sc.decide(
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=folded,
+    )
+    assert d == {"action": "bootstrap", "bin": "sys-x.bin", "reason": "need-base"}
+    # The replay shrank below the recorded chain length: definite miss.
+    d = sc.decide(
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=HIST[:3],
+    )
+    assert d["action"] == "bootstrap"
+    # Append-only growth still matches: the steady state is preserved.
+    grown = HIST + [{"role": "user", "content": "next turn " * 30}]
+    d = sc.decide(
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=grown,
+    )
+    assert d == {"action": "restore", "bin": "conv-42.bin", "reason": "conv-bin"}
+    # No history passed at all: unverifiable, BASE fallback.
+    d = sc.decide(
+        {"id_task": 11}, dict(HOT_RECORD), "bootA", _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=None,
+    )
+    assert d["action"] == "bootstrap"
 
 
 def test_hot_rejected_when_prompt_head_changed():
@@ -313,10 +376,11 @@ def test_stable_core_no_flip_across_first_memory_save():
          "boot": "b", "id_task_at_save": 0, "prompt_key": old, "ts": 1},
         {"file": "conv-7.bin", "kind": "turn", "conversation_id": 7,
          "n_tokens": 100, "n_written": 1000, "boot": "b",
-         "id_task_at_save": 5, "prompt_key": old, "ts": 2},
+         "id_task_at_save": 5, "prompt_key": old, "ts": 2,
+         **dict(zip(("chain_key", "chain_len"), sc.chain_key_of(HIST)))},
     ]}
     d = sc.decide({"id_task": 9}, None, "b", ledger, 7,
-                  is_new_conversation=False, base_name=old)
+                  is_new_conversation=False, base_name=old, history=HIST)
     assert d["action"] == "restore" and d["bin"] == "conv-7.bin", d
 
 
@@ -1430,16 +1494,17 @@ async def test_refresh_post_task_child_change_invalidates_hotness(
     # Turn 1: gate establishes the record, flush saves the conv bin.
     chats: list = []
     _fake_chat(monkeypatch, chats, router=router)
+    turn_history = _hist(6)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     key = sc._state_key("http://h:8080/v1", "x2.m")
     boot_old = sc._SLOT_STATE[key]["boot"]
     await sc.flush(
         model="", effort="", conversation_id=42,
-        system_prompt="S" * 2000, tools=TOOLS,
+        system_prompt="S" * 2000, tools=TOOLS, history=turn_history,
     )
     # Debug: dump the ledger after flush.
     import json as _json
@@ -1462,7 +1527,7 @@ async def test_refresh_post_task_child_change_invalidates_hotness(
     ledger = _sc_mod.read_ledger("http://h:8080/v1", "x2.m")
     decision = _sc_mod.decide(
         {"id_task": router.slot[0]["id_task"]}, after, "boot-new", ledger,
-        42, False, base_name,
+        42, False, base_name, history=turn_history,
     )
     # The next gate goes cold and RESTORES the conv bin under the new
     # child (checkpoint reuse kept), instead of falsely skipping.
@@ -1475,7 +1540,7 @@ async def test_refresh_post_task_child_change_invalidates_hotness(
     bad = dict(after, boot="boot-new", id_task=router.slot[0]["id_task"])
     bad_decision = _sc_mod.decide(
         {"id_task": router.slot[0]["id_task"]}, bad, "boot-new", ledger,
-        42, False, base_name,
+        42, False, base_name, history=turn_history,
     )
     assert bad_decision["reason"] == "hot"
 
@@ -1757,8 +1822,12 @@ async def test_stale_conv_bin_falls_back_to_live_base(
             dict(BASE, file=base, prompt_key=base),
             # #1148: a size distinct from the BASE's (n_tokens 90) - a
             # conv entry AT the base's size is the junk signature and
-            # decide() would never offer it for restore.
-            dict(CONV, file="conv-46.bin", prompt_key=base, n_tokens=5000),
+            # decide() would never offer it for restore. #1179: the
+            # entry carries a chain recorded over _hist(8), so it stays
+            # chain-eligible and the stale-bin fallback below (the
+            # failed restore) is what this test exercises.
+            dict(CONV, file="conv-46.bin", prompt_key=base, n_tokens=5000,
+                 **dict(zip(("chain_key", "chain_len"), sc.chain_key_of(_hist(8))))),
         ]},
     )
     chats: list = []
@@ -1768,7 +1837,7 @@ async def test_stale_conv_bin_falls_back_to_live_base(
     await sc.gate(
         model="", effort="", conversation_id=46,
         is_new_conversation=False, system_prompt="S" * 2000,
-        tools=TOOLS,
+        tools=TOOLS, history=_hist(8),
     )
 
     assert ("http://h:8080/slots/0?action=restore", "conv-46.bin") in router.posts
@@ -2318,17 +2387,26 @@ async def test_unloaded_preset_router_error_stays_silent(
 
 def test_warm_candidate_matrix():
     base = dict(BASE, file="sys-x.bin", prompt_key="sys-x.bin")
-    conv = dict(CONV, file="conv-42.bin", prompt_key="sys-x.bin")
+    conv = _conv_with_chain(HIST, file="conv-42.bin", prompt_key="sys-x.bin")
     # New conversation: only the BASE is worth a load cycle.
     assert sc._warm_candidate(_led(base), 77, True, "sys-x.bin") == "sys-x.bin"
     assert sc._warm_candidate(_led(base), 77, True, "sys-other.bin") is None
-    # Existing conversation with its own conv bin: restore the conv bin.
-    assert sc._warm_candidate(_led(conv, base), 42, False, "sys-x.bin") == "conv-42.bin"
+    # Existing conversation with its own chain-verified conv bin: restore it.
+    assert sc._warm_candidate(
+        _led(conv, base), 42, False, "sys-x.bin", history=HIST,
+    ) == "conv-42.bin"
+    # Issue #1179: a chain-less (unverifiable) conv bin is a cache miss
+    # here too - fall back to the BASE.
+    chainless = dict(CONV, file="conv-42.bin", prompt_key="sys-x.bin")
+    assert sc._warm_candidate(
+        _led(chainless, base), 42, False, "sys-x.bin", history=HIST,
+    ) == "sys-x.bin"
     # Existing conversation, no conv bin: fall back to the BASE.
     assert sc._warm_candidate(_led(base), 42, False, "sys-x.bin") == "sys-x.bin"
     # Conv bin baked under another prompt head is invisible.
     assert sc._warm_candidate(
-        _led(dict(conv, prompt_key="sys-old.bin"), base), 42, False, "sys-x.bin"
+        _led(dict(conv, prompt_key="sys-old.bin"), base), 42, False,
+        "sys-x.bin", history=HIST,
     ) == "sys-x.bin"
     # Nothing banked: not worth a load cycle.
     assert sc._warm_candidate(_led(), 42, False, "sys-x.bin") is None
