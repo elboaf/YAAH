@@ -12,6 +12,20 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { render, waitFor, cleanup } from '@testing-library/react'
 
+// #1182 review (components.tsx thread): the audio-side pin. The mirror
+// and ChatPanel mount TOGETHER with TTS enabled and ready; a mirrored
+// text->say sequence must start NO audio on this client, while the
+// initiating path (runLiveByConv - this client owns the stream) still
+// narrates. Real player stub below: ttsSynthesize resolves instantly.
+const synthCalls: string[] = []
+
+// The component/store/speech imports stay INSIDE the tests (dynamic):
+// this file's vi.mock('./api') factory must be wired before the module
+// graph the component pulls in is first evaluated - a top-level static
+// import of './store' here would evaluate the store BEFORE the mock, and
+// the component would render against a SECOND store instance (#1182
+// review: the audio test caught exactly this split-brain).
+
 // Controllable hub feed; each test programs it.
 type Frame = { type: string; conversation_id: number; event: Record<string, unknown> }
 let feed: Frame[] = []
@@ -57,6 +71,18 @@ vi.mock('./api', async (importOriginal) => {
   const orig = await importOriginal<typeof import('./api')>()
   return {
     ...orig,
+    ttsSynthesize: vi.fn(async (text: string) => {
+      synthCalls.push(String(text))
+      return new Blob([new ArrayBuffer(8)])
+    }),
+    ttsStop: vi.fn(async () => {}),
+    ttsStatus: vi.fn(async () => ({ available: true, tts_enabled: true })),
+    getConfig: vi.fn(async () => ({})),
+    getContext: vi.fn(async () => ({ context_tokens: null, context_window: null, context_model: null })),
+    getGitInfo: vi.fn(async () => ({ info: {} })),
+    getConversation: vi.fn(async () => { throw new Error('unused') }),
+    updateAgentModelEffort: vi.fn(async () => ({})),
+    updateConversation: vi.fn(async () => ({})),
     getMessages: vi.fn(async () => []),
     // #1182 review round 2: the reconnect reconciler asks the tape poll
     // for the conversation's authoritative running flag. Each test
@@ -81,7 +107,7 @@ function emit(conversationId: number, event: Record<string, unknown>) {
 }
 
 describe('RunHubMirror (#1182)', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     feed = []
     listeners = []
     subscribeCalls = []
@@ -92,10 +118,14 @@ describe('RunHubMirror (#1182)', () => {
     tapeAttempts = 0
     tapeEvents = []
     tapeOffset = 0
+    synthCalls.length = 0
+    vi.mocked((await import('./api')).ttsSynthesize).mockClear()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup()
+    const { useTts } = await import('./speech')
+    useTts.getState().stop()
     vi.resetModules()
   })
 
@@ -111,8 +141,12 @@ describe('RunHubMirror (#1182)', () => {
       messagesByConv: { draft: [], '42': [] },
       statusByConv: {},
       pendingQuestions: {},
+      pendingApprovals: {},
+      pendingPlanApprovals: {},
+      errorByConv: {},
       runLiveByConv: {},
       tapeByConv: {},
+      mirroredAssistantIds: [],
     })
     render(<RunHubMirror />)
     return useAgent
@@ -445,6 +479,125 @@ describe('RunHubMirror (#1182)', () => {
         throw new Error('not idle yet')
       }
     })
+  })
+
+  it('a mirrored text->say sequence stays silent for the chat narration', async () => {
+    // #1182 review (components.tsx thread, text->say sequence): the
+    // initiating client owns the voice. A mirrored run's rows are
+    // registered in mirroredAssistantIds so ChatPanel's narration
+    // effects stay silent for them; the initiating client's own rows
+    // (no marker) keep narrating. This test pins the store contract
+    // the real narration effects read; the audio-side integration
+    // (real ChatPanel + real player, TTS enabled and ready) is pinned
+    // by narrationLatch.test.tsx.
+    const useAgent = await mount()
+    emit(42, { type: 'text', text: 'working' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('working'))) throw new Error('no text yet')
+    })
+    emit(42, { type: 'say', text: 'Run finished, all green.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.say)) throw new Error('say not captured yet')
+    })
+    // The mirrored row is marked so the narration effects skip it.
+    const mirrored = useAgent.getState().mirroredAssistantIds
+    expect(mirrored.length).toBe(1)
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    expect(mirrored).toContain(msgs.find((m) => m.say)?.id)
+    // The terminal frame settles the status; the marker is pruned by
+    // loadHistory (the buffer is replaced by the persisted rows, which
+    // no longer carry the mirrored placeholder).
+    emit(42, { type: 'done' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('not idle yet')
+      }
+    })
+    await waitFor(() => {
+      if (useAgent.getState().mirroredAssistantIds.length !== 0) {
+        throw new Error('marker not pruned by loadHistory')
+      }
+    })
+  })
+
+  it('audio: mirrored text->say starts no audio, initiating path still narrates', async () => {
+    // #1182 review: both components mounted, TTS enabled and ready.
+    // Dynamic imports ONLY (see the header note): the store binding the
+    // component renders from is the one imported here, after the mocks.
+    const { ChatPanel, RunHubMirror } = await import('./components')
+    const { useTts } = await import('./speech')
+    // @ts-expect-error test stub: instant-drain audio player.
+    globalThis.AudioContext = class {
+      state = 'running'
+      resume = async () => {}
+      destination = {}
+      createBufferSource() {
+        const src: {
+          buffer: null
+          onended: (() => void) | null
+          connect: () => void
+          start: () => void
+          stop: () => void
+        } = {
+          buffer: null,
+          onended: null,
+          connect: () => {},
+          start: () => {},
+          stop: () => {},
+        }
+        // Resolve immediately: chunks "play" instantly.
+        queueMicrotask(() => src.onended?.())
+        return src
+      }
+      decodeAudioData = async () => ({}) as AudioBuffer
+    }
+    useTts.setState({ enabled: true, ready: true, speaking: false, speakingMsgId: null, error: null })
+    const useAgent = await mount()
+    render(<ChatPanel />)
+
+    // The mirrored run: text then say (the sequence the review flagged).
+    emit(42, { type: 'text', text: 'Mirrored working text.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('Mirrored working text'))) {
+        throw new Error('no mirrored text yet')
+      }
+    })
+    emit(42, { type: 'say', text: 'Mirrored briefing, all green.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.say)) throw new Error('say not captured yet')
+    })
+    // Give the narration effects plenty of chances to misbehave.
+    await new Promise((r) => setTimeout(r, 300))
+    emit(42, { type: 'done' })
+    await new Promise((r) => setTimeout(r, 300))
+    // NO audio on the mirror: neither the verbatim text nor the briefing.
+    expect(synthCalls.some((t) => t.includes('Mirrored'))).toBe(false)
+
+    // The initiating path still narrates: this client owns the stream
+    // (runLiveByConv), the mirror stays silent, ChatPanel narrates its
+    // own row through the real effects.
+    synthCalls.length = 0
+    useAgent.setState((s) => ({
+      messagesByConv: {
+        ...s.messagesByConv,
+        '42': [
+          { id: 'u1', role: 'user', content: 'go' },
+          { id: 'a1', role: 'assistant', content: 'Initiating working text.', say: 'Initiating briefing.' },
+        ],
+      },
+      statusByConv: { ...s.statusByConv, '42': 'thinking' },
+      runLiveByConv: { ...s.runLiveByConv, '42': true },
+    }))
+    await waitFor(() => {
+      if (!synthCalls.some((t) => t.includes('Initiating briefing'))) {
+        throw new Error(`initiating narration never synthesized; calls: ${JSON.stringify(synthCalls)}`)
+      }
+    })
+    useTts.getState().stop()
   })
 
   it('a mirrored done settles status and reconciles', async () => {

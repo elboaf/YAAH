@@ -5964,6 +5964,13 @@ export function RunHubMirror() {
         // run in the same conversation must open a NEW row - streaming
         // into the removed id would be silently dropped (#1182 review).
         curId = null
+        // NOTE: the narration-silence marker is NOT cleared here. The
+        // run-end narration effect (ChatPanel) fires on this same
+        // terminal frame with the marker still set - clearing it here
+        // would let the fallback read speak the mirrored briefing.
+        // loadHistory (below) replaces the buffer with the persisted
+        // rows, and the marker is pruned to the ids still in the buffer
+        // by the reconciler / the next mirrored run.
         getMessages(conversationId)
           .then((rows) => useAgent.getState().loadHistory(conversationId, rows))
           .catch(() => {})
@@ -5989,8 +5996,12 @@ export function RunHubMirror() {
       // its own status write below would leave the dot stale).
       if (curId === null) {
         // First live event of a mirrored run: open the assistant
-        // placeholder the rows stream into.
+        // placeholder the rows stream into, and register it as MIRROR-
+        // OWNED so ChatPanel's narration effects stay silent for this
+        // run - the initiating client owns the voice (#1182 review:
+        // a text->say sequence must not narrate on the mirror).
         curId = st.appendAssistantPlaceholder(key)
+        st.setMirroredAssistantIds([...useAgent.getState().mirroredAssistantIds, curId])
       }
       // NOTE: the mirror never sets runLiveByConv - that flag means
       // "THIS client owns the initiating NDJSON stream", and setting
@@ -6135,6 +6146,16 @@ export function RunHubMirror() {
                 (a) => a.running && a.conversation_id === conversationId,
               )
             if (stillRunning || st2.runLiveByConv[key]) {
+              // The run continues (or this client owns it): the mirrored
+              // rows stay in the buffer, so keep the narration-silence
+              // marker aligned with the ids still present.
+              const alive = new Set(
+                (useAgent.getState().messagesByConv[key] ?? []).map((m) => m.id),
+              )
+              const kept = useAgent.getState().mirroredAssistantIds.filter((id) => alive.has(id))
+              if (kept.length !== useAgent.getState().mirroredAssistantIds.length) {
+                st2.setMirroredAssistantIds(kept)
+              }
               st2.loadHistory(conversationId, rows)
               return
             }
@@ -6144,6 +6165,7 @@ export function RunHubMirror() {
             // this conversation must open a NEW row (streaming into the
             // removed id would be silently dropped).
             curId = null
+            st2.setMirroredAssistantIds([])
             st2.setStatus(key, 'idle')
             st2.loadHistory(conversationId, rows)
           })
@@ -7714,6 +7736,9 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
   // window on any chat click). selectMessages returns a stable reference.
   const messages = useAgent(selectMessages)
   const status = useStatus()
+  // #1182: ids the live mirror opened for runs it does not own - the
+  // narration effects below stay silent for these rows.
+  const mirroredAssistantIds = useAgent((s) => s.mirroredAssistantIds)
   // #844 (follow-up): the on-screen conversation's durable objective, as a
   // stable string selector (re-renders only when the objective changes). The
   // iteration count derives from the already-reactive `messages` below, so the
@@ -7959,6 +7984,11 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     if (!streaming) return
     wasStreamingRef.current = true
     if (!ttsEnabled || !ttsReady || !lastAssistantId || !lastAssistantContent) return
+    // #1182: a mirrored run is silent. The live mirror (RunHubMirror)
+    // registers the ids of the rows IT opened for a run it does not own;
+    // the initiating client owns the voice, so the narration effects
+    // never arm on those rows (the text->say sequence included).
+    if (mirroredAssistantIds.includes(lastAssistantId)) return
     const msgSay = messages.find((m) => m.id === lastAssistantId)?.say
     let n = narrationRef.current
     if (!n || n.msgId !== lastAssistantId) {
@@ -8047,7 +8077,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     // (said path above), or handed over whole at the swap / run-end flush.
     // `spoken` therefore stays 0 until a flush runs, which is exactly what
     // makes those flushes append everything.
-  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, beginNarration])
+  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, beginNarration, mirroredAssistantIds])
   // Run finished → close the live narration; fall back to the classic
   // end-of-run read ONLY when nothing was narrated live (e.g. TTS was
   // enabled mid-run). Fires on the streaming→idle transition only (a
@@ -8061,6 +8091,10 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     }
     if (!wasStreamingRef.current) return // idle at mount / history load: stay silent
     wasStreamingRef.current = false
+    // #1182: a mirrored run's rows are silent as well - the run-end
+    // fallback read must not speak a briefing the initiating client
+    // already voiced.
+    if (lastAssistantId && mirroredAssistantIds.includes(lastAssistantId)) return
     const n = narrationRef.current
     if (n) {
       const msgSay = messages.find((m) => m.id === n.msgId)?.say
@@ -8088,7 +8122,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       lastAssistantContent,
       messages.find((m) => m.id === lastAssistantId)?.say,
     )
-  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage])
+  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage, mirroredAssistantIds])
   // ask_user appears → speak the question (options stay visual).
   const spokenQuestionRef = useRef<string | null>(null)
   useEffect(() => {

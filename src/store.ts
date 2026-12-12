@@ -358,6 +358,13 @@ interface AgentState {
    *  run's session_goal, so a mid-run read would clobber the fresh one. */
   runLiveByConv: Record<string, boolean>
   setRunLive: (key: string, live: boolean) => void
+  /** #1182: assistant message ids the live mirror (RunHubMirror) opened for
+   *  a run it does NOT own. ChatPanel's narration effects skip these rows:
+   *  the initiating client owns the voice, a mirrored run stays silent.
+   *  Entries are removed on the run's terminal frame and when loadHistory
+   *  replaces the buffer (the mirrored ids no longer exist). */
+  mirroredAssistantIds: string[]
+  setMirroredAssistantIds: (ids: string[]) => void
   /** #855: the durable multi-goal checklist per conversation, keyed by
    *  conversation id. Seeded from the conversation row's `session_todos`
    *  (authoritative — survives resume/restart) and updated live by
@@ -918,6 +925,8 @@ export const useAgent = create<AgentState>((set, get) => ({
     set((s) => ({
       runLiveByConv: { ...s.runLiveByConv, [key]: live },
     })),
+  mirroredAssistantIds: [],
+  setMirroredAssistantIds: (ids) => set({ mirroredAssistantIds: ids }),
   todosByConv: {},
   setTodos: (key, todos) =>
     set((s) => ({ todosByConv: { ...s.todosByConv, [key]: todos } })),
@@ -1598,8 +1607,18 @@ export const useAgent = create<AgentState>((set, get) => ({
       // re-render) even when a later message changed; the array itself is
       // new only when at least one object changed.
       const prev = s.messagesByConv[key]
+      // #1182: the buffer is being replaced by persisted rows - any
+      // mirror-owned id no longer in the rebuilt buffer is stale (the
+      // run's terminal frame already settled it); prune it so the
+      // narration-silence marker never outlives the mirrored rows.
+      const nextIds = new Set(next.map((m) => m.id))
+      const keptMirrored = s.mirroredAssistantIds.filter((id) => nextIds.has(id))
+      const mirroredPatch =
+        keptMirrored.length !== s.mirroredAssistantIds.length
+          ? { mirroredAssistantIds: keptMirrored }
+          : {}
       if (!prev) {
-        return { messagesByConv: { ...s.messagesByConv, [key]: next } }
+        return { messagesByConv: { ...s.messagesByConv, [key]: next }, ...mirroredPatch }
       }
       // Reuse by id: when a row is appended or a coalesced block grows, the
       // messages whose content did not change keep their object identity
@@ -1624,8 +1643,8 @@ export const useAgent = create<AgentState>((set, get) => ({
         if (old.implementsPlan && !patched.implementsPlan) patched.implementsPlan = old.implementsPlan
         return patched
       })
-      if (!changed && prev.length === next.length) return {}
-      return { messagesByConv: { ...s.messagesByConv, [key]: reused } }
+      if (!changed && prev.length === next.length) return mirroredPatch
+      return { messagesByConv: { ...s.messagesByConv, [key]: reused }, ...mirroredPatch }
     }),
 }))
 
