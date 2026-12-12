@@ -547,6 +547,13 @@ button.lg-row--else { border-top: 1px dashed rgba(51, 51, 51, 0.8); }
 .imp-scope-rail select:focus-visible { outline: none; color: #e6e6e6; box-shadow: 0 1px 0 0 #52525b; }
 .imp-scope-rail select:disabled { color: #52525b; cursor: default; }
 .imp-scope-rail select option { background: #1e1e1e; color: #d4d4d4; }
+/* Provider headers (optgroup labels) in the open popup: the model picker is
+   outside .imp-scope-rail's subtree for this rule, and the desktop webview
+   (WebView2) paints popup rows on the system color - light unless the app
+   tells the platform it is dark. Without this the headers render white
+   (white-on-white with the browser's default popup text). Options already
+   carry their own dark background from the rule above. */
+select optgroup { background: #1e1e1e; color: #a1a1aa; }
 .imp-rail-clip { flex: 0 0 auto; padding-right: 2px; }
 .imp-send {
   display: inline-flex;
