@@ -1161,3 +1161,111 @@ def test_ws_subscribe_ack_carries_the_tape_cursor():
                 assert ack["tape_cursor"] == 7
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+# ---- 11. review round 11: tape atomicity + the refused fire ----------
+
+def test_tape_snapshot_captures_events_and_cursor_as_one_step():
+    """#1182 review round 11 (CodeRabbit): the snapshot's events slice
+    and its offset are captured under the tape lock - a concurrent
+    writer can never slip an event between the two reads (the next pull
+    would then re-deliver it and the client's appendTape, which
+    concatenates without dedup, would double it). The lock is the
+    mechanism; this test pins the observable contract: the returned
+    events are EXACTLY the window [cursor, seq) the response reports -
+    never a wider slice from a later append."""
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "a"})
+        scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "b"})
+        snap = scheduler_mod.tape_snapshot(CONV, after=1)
+        # The window is [after, seq): exactly event "b", and the offset
+        # is the sequence PAST it.
+        assert [ev["text"] for ev in snap["events"]] == ["b"]
+        assert snap["offset"] == 2
+        # A second snapshot from the same cursor returns the same window
+        # plus anything appended after - never fewer, never a gap.
+        scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "c"})
+        snap2 = scheduler_mod.tape_snapshot(CONV, after=1)
+        assert [ev["text"] for ev in snap2["events"]] == ["b", "c"]
+        assert snap2["offset"] == 3
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+@pytest.mark.asyncio
+async def test_refused_fire_never_touches_the_winning_runs_buffer(monkeypatch):
+    """#1182 review round 11 (CodeRabbit): a scheduled fire that loses
+    the conversation's claim (an interactive run claimed it during the
+    fire's awaits) must never replace or settle the winner's live tape
+    buffer. The refused fire's run_agent stream yields a non-fatal
+    busy error; the fire's relay appends nothing and its finally leaves
+    the interactive buffer's running flag and owner tag intact."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    async def fake_claimed(*args, **kwargs):
+        # The refusal shape run_agent yields when the claim is held.
+        yield agent_loop._ndjson({
+            "type": "error",
+            "message": "a turn is already running in this conversation",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def scenario():
+        # The interactive run owns the conversation and its LIVE buffer.
+        scheduler_mod._tape_buffers[CONV] = {
+            "seq": 4, "running": True, "events": [], "owner": "interactive",
+        }
+        agent_loop._running_convs.add(CONV)
+        try:
+            await scheduler_mod._run_and_settle(
+                "one-shot-refused", CONV, "do the thing", "", "default",
+                "medium", one_shot=True,
+            )
+        finally:
+            agent_loop._running_convs.discard(CONV)
+        buf = scheduler_mod._tape_buffers.get(CONV)
+        # The winner's buffer is untouched: still live, still owned by
+        # the interactive run, sequence intact, nothing appended.
+        assert buf is not None
+        assert buf["running"] is True
+        assert buf["owner"] == "interactive"
+        assert buf["seq"] == 4
+        assert buf["events"] == []
+        # And the tape still reports the conversation as running - the
+        # refused fire did not settle it.
+        assert scheduler_mod.tape_snapshot(CONV)["running"] is True
+
+    try:
+        await scenario()
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_rearm_does_not_steal_a_settled_scheduled_buffer():
+    """#1182 review round 11: a SETTLED scheduled buffer (a fire that
+    finished) is re-armable by the next interactive run - the old
+    `running`-only check would have let a settled-but-still-flagged
+    buffer block the re-arm. A LIVE fire buffer stays untouched."""
+    from backend.agent import scheduler as scheduler_mod
+
+    settled = {
+        "seq": 7, "running": True, "events": [], "owner": "scheduled",
+        "settled": True,
+    }
+    scheduler_mod._tape_buffers[CONV] = settled
+    try:
+        scheduler_mod.rearm_interactive_tape(CONV)
+        buf = scheduler_mod._tape_buffers[CONV]
+        assert buf is not settled
+        assert buf["owner"] == "interactive"
+        assert buf["seq"] == 7  # the cumulative sequence continues
+        assert buf["running"] is True
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)

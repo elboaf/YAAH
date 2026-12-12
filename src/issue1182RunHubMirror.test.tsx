@@ -34,6 +34,12 @@ let subscribeCalls: number[] = []
 let unsubscribeCalls: number[] = []
 
 let reconcileCalls: Array<() => void> = []
+// #1182 review round 11: the subscribe-ack feed (hubOnAck). Each test
+// programs it; `emitAck` pushes an ack frame into every listener.
+let ackListeners: Array<(f: { type: string; conversation_id: number; tape_cursor?: number }) => void> = []
+function emitAck(frame: { type: string; conversation_id: number; tape_cursor?: number }) {
+  for (const l of [...ackListeners]) l(frame)
+}
 // What the mocked getAgentTape reports as `running` (per-conversation,
 // covering interactive runs the agent rows never see).
 let tapeRunning = false
@@ -67,6 +73,12 @@ vi.mock('./runHub', () => ({
     reconcileCalls.push(fn)
     return () => {
       reconcileCalls = reconcileCalls.filter((f) => f !== fn)
+    }
+  }),
+  hubOnAck: vi.fn((fn: (f: { type: string; conversation_id: number; tape_cursor?: number }) => void) => {
+    ackListeners.push(fn)
+    return () => {
+      ackListeners = ackListeners.filter((f) => f !== fn)
     }
   }),
   hubResetForTests: vi.fn(),
@@ -107,7 +119,18 @@ vi.mock('./api', async (importOriginal) => {
         // always returned the full array could never pin the offset
         // contract (a reconnect re-pulling from 0 would look identical
         // to a correct resume).
-        events: tapeEvents.slice(Math.max(0, after)),
+        // #1182 review round 11 (CodeRabbit): the backend's window is
+        // CUMULATIVE - `after` indexes the sequence, not the array.
+        // slice(after) on a 2-event array with after=3 returned
+        // NOTHING, while the backend serves both events (its window
+        // is [seq - len, seq) = [0, 2), and after clamps into it).
+        // Mirror scheduler.py's clamp: windowStart = seq - len,
+        // clampedAfter = max(0, min(after, seq) - windowStart), slice
+        // from clampedAfter. With seq = tapeEvents.length (the mock's
+        // arrays are the full retained window), windowStart = 0.
+        events: tapeEvents.slice(
+          Math.max(0, Math.min(after, tapeEvents.length)),
+        ),
       }
     }),
   }
@@ -133,6 +156,7 @@ describe('RunHubMirror (#1182)', () => {
     tapeEvents = []
     tapeOffset = 0
     tapeCalls = []
+    ackListeners = []
     historyRowsByConv = {}
     synthCalls.length = 0
     vi.mocked((await import('./api')).ttsSynthesize).mockClear()
@@ -632,11 +656,13 @@ describe('RunHubMirror (#1182)', () => {
     // new run's events index AFTER the old run's three.
     emit(42, { type: 'thinking', text: 'new run opens' })
     await new Promise((r) => setTimeout(r, 20))
-    // The second run's tape: the full cumulative buffer (the events the
-    // first drain already wrote are still readable) and the sequence
-    // PAST the new run's events. The response's offset re-seeds the
-    // cursor, so a client whose connection is newer than the buffer's
-    // history never holds a stale one.
+    // The second run's tape, in the backend's cumulative shape
+    // (#1182 review round 11, CodeRabbit): the retained window holds
+    // the events the first drain already wrote PLUS the new run's, and
+    // the sequence is past all of them. A chunk the mirror received
+    // LIVE before the reconnect ('new run opens', emitted above) is
+    // part of that window: the mock's cumulative clamp serves the
+    // window [0, 5) for after=3, exactly like scheduler.py.
     tapeEvents = [
       { type: 'thinking', text: 'old run event' },
       { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
@@ -660,6 +686,10 @@ describe('RunHubMirror (#1182)', () => {
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     expect(tape).toContain('new run one')
     expect(tape).toContain('bash pwd')
+    // #1182 review round 11: the chunk the mirror wrote LIVE (the
+    // 'new run opens' frame above) appears exactly once - the drain
+    // resumed from the response's cursor and never re-delivered it.
+    expect(tape.split('new run opens').length - 1).toBe(1)
   })
 
   it('a mirrored say event does not put the chat into a narrated state', async () => {
@@ -944,5 +974,293 @@ describe('RunHubMirror (#1182)', () => {
         throw new Error('not idle yet')
       }
     })
+  })
+  // ---- #1182 review round 11 (CodeRabbit) -------------------------------
+
+  it('a mirrored error strip is cleared by the next run terminal frame', async () => {
+    // #1182 review round 11 (CodeRabbit, "Clear the previous run's
+    // error"): a mirrored error stores a message; the next run streams
+    // and reaches idle WITHOUT clearing it - the local-send path that
+    // clears the strip never runs on a mirror. The mirror's terminal
+    // frame must clear the stored error on every non-error terminal.
+    const useAgent = await mount()
+    emit(42, { type: 'error', message: 'run one failed' })
+    await waitFor(() => {
+      if (useAgent.getState().errorByConv['42'] !== 'run one failed') {
+        throw new Error('error not stored yet')
+      }
+    })
+    // The next mirrored run streams and settles with done.
+    emit(42, { type: 'text', text: 'run two working' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'thinking') {
+        throw new Error('not thinking yet')
+      }
+    })
+    emit(42, { type: 'done' })
+    await waitFor(() => {
+      if (useAgent.getState().errorByConv['42'] !== null) {
+        throw new Error('the stale error strip survived the new run')
+      }
+    })
+  })
+
+  it('a mirrored model_call opens the row and clears a stale error', async () => {
+    // #1182 review round 11 (CodeRabbit): a model_call can arrive
+    // BEFORE the first row - it must open the mirrored placeholder
+    // (marked for narration silence) and clear the previous run's
+    // error strip, because the local-send clear never runs on a mirror.
+    const useAgent = await mount()
+    useAgent.setState({ errorByConv: { '42': 'stale error' } })
+    emit(42, { type: 'model_call' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (msgs.length === 0) throw new Error('no row opened by model_call')
+      if (!useAgent.getState().mirroredAssistantIds.includes(msgs[0].id)) {
+        throw new Error('the model_call row is not mirror-marked')
+      }
+      if (useAgent.getState().errorByConv['42'] !== null) {
+        throw new Error('the stale error survived the new run first frame')
+      }
+    })
+  })
+
+  it('reconciles when the subscription becomes active without a drop', async () => {
+    // #1182 review round 11 (CodeRabbit, "Reconcile when a conversation
+    // is re-subscribed"): switching away from a chat whose run another
+    // client finishes, then back, leaves a stale thinking status - the
+    // socket never dropped, so the reconnect hook never fires. The
+    // subscribe ack (the subscription becoming active) must reconcile.
+    const useAgent = await mount()
+    tapeRunning = false
+    useAgent.setState({
+      agents: [] as never,
+      statusByConv: { '42': 'thinking' },
+    })
+    // The mount's own reconcile already settled this; re-establish the
+    // stale state and fire the ack path (the re-subscribe case).
+    useAgent.setState({ statusByConv: { '42': 'thinking' } })
+    const placeholder = useAgent.getState().appendAssistantPlaceholder('42')
+    expect(reconcileCalls.length).toBeGreaterThanOrEqual(1)
+    emitAck({ type: 'subscribed', conversation_id: 42 })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('the ack reconcile did not settle the status')
+      }
+    })
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    expect(msgs.some((m) => m.id === placeholder)).toBe(false)
+  })
+
+  it('a stale settled snapshot never settles a newer mirrored run', async () => {
+    // #1182 review round 11 (CodeRabbit, "Reject a settled snapshot"):
+    // the tape request reports running:false for run A while the
+    // history request is pending; another client starts run B and a
+    // text frame opens B placeholder before the response applies.
+    // Applying A snapshot would settle B as idle and loadHistory
+    // would replace B row. The epoch fence must reject the stale
+    // snapshot and reconcile again instead.
+    const useAgent = await mount()
+    tapeRunning = false
+    // Hold the responses: resolve them only when the test says so.
+    let releaseTape: (v: { running: boolean; offset: number; events: never[] }) => void
+    const tapePromise = new Promise<{ running: boolean; offset: number; events: never[] }>((r) => {
+      releaseTape = r
+    })
+    const { getAgentTape } = await import('./api')
+    vi.mocked(getAgentTape).mockImplementationOnce(async () => tapePromise)
+    // Fire the reconcile (the mount initial reconcile consumed the
+    // first mock; this is a second, explicit attempt).
+    reconcileCalls[0]()
+    await new Promise((r) => setTimeout(r, 10))
+    // While the snapshot is in flight, a NEW run text frame lands.
+    emit(42, { type: 'text', text: 'new run B working' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'thinking') {
+        throw new Error('run B not streaming yet')
+      }
+    })
+    const bMsgs = useAgent.getState().messagesByConv['42'] ?? []
+    const bRow = bMsgs[bMsgs.length - 1]
+    expect(bRow).toBeDefined()
+    // The production truth for the fence's re-reconcile: the tape now
+    // reports the NEWER run as live (running:true). The stale snapshot
+    // still answers running:false (run A finished) - that is the whole
+    // point of the fence.
+    tapeRunning = true
+    // Now the stale snapshot answers: running:false (run A finished).
+    releaseTape!({ running: false, offset: 0, events: [] })
+    await new Promise((r) => setTimeout(r, 80))
+    // The stale verdict was rejected: B is still streaming, its row
+    // still in the buffer (loadHistory never replaced it). The fence's
+    // re-reconcile asked the tape again and got running:true.
+    expect(useAgent.getState().statusByConv['42']).toBe('thinking')
+    expect((useAgent.getState().messagesByConv['42'] ?? []).some((m) => m.id === bRow!.id)).toBe(true)
+  })
+
+  it('a second reconcile cancels the first attempt retry loop', async () => {
+    // #1182 review round 11 (CodeRabbit, "Cancel the previous
+    // reconciliation"): the first reconnect schedules a retry (the
+    // tape is down); a second reconcile starts before the retry
+    // succeeds. The first loop must be cancelled - its pending timer
+    // fires into a no-op and never writes to the store.
+    const useAgent = await mount()
+    tapeFail = true
+    // The mount initial reconcile failed -> a retry timer is pending.
+    await new Promise((r) => setTimeout(r, 30))
+    // A second reconcile starts (the replacement attempt).
+    reconcileCalls[0]()
+    tapeFail = false
+    tapeRunning = true
+    // Wait past the first attempt retry delay (250 ms backoff).
+    await new Promise((r) => setTimeout(r, 400))
+    // The dead loop timer fired into a no-op: no extra pull from it.
+    // The store settles cleanly through the live attempt only.
+    expect(useAgent.getState().statusByConv['42']).toBeUndefined()
+  })
+
+  it('a live run keeps its mirrored placeholder across a reconcile merge', async () => {
+    // #1182 review round 11 (CodeRabbit, "Preserve the current
+    // placeholder when tape reports a live run"): a say-first mirror
+    // holds a marked placeholder while the status is still idle. A
+    // running:true reconcile used to wholesale-replace the buffer
+    // (the store running-guard keys on the LOCAL status), drop the
+    // placeholder, and orphan curId. The merge must carry the row.
+    const useAgent = await mount()
+    tapeRunning = true
+    emit(42, { type: 'say', text: 'early briefing, run still live' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.say)) throw new Error('say not captured yet')
+    })
+    const rowId = (useAgent.getState().messagesByConv['42'] ?? [])
+      .find((m) => m.say)!.id
+    // Status still idle (a say-only mirror never sets one).
+    expect(useAgent.getState().statusByConv['42']).toBeUndefined()
+    tapeEvents = []
+    tapeOffset = 0
+    reconcileCalls[0]()
+    await new Promise((r) => setTimeout(r, 50))
+    // The row survived the merge, and the marker went with it.
+    expect((useAgent.getState().messagesByConv['42'] ?? []).some((m) => m.id === rowId)).toBe(true)
+    expect(useAgent.getState().mirroredAssistantIds).toContain(rowId)
+    // And a later text frame still streams into it.
+    emit(42, { type: 'text', text: 'late text after reconcile' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.id === rowId && m.content.includes('late text'))) {
+        throw new Error('the late delta did not land on the preserved row')
+      }
+    })
+  })
+
+  it('the finished reconcile does not clear another conversation marker', async () => {
+    // #1182 review round 11 (CodeRabbit, "Do not clear another
+    // conversation narration markers"): conversation 42 finished
+    // reconcile used to clear the GLOBAL marker list - dropping the
+    // marker of another conversation still mirroring a run, which
+    // ChatPanel could then narrate. The clear is scoped to this
+    // conversation markers.
+    const useAgent = await mount()
+    // Conversation 99 is mirroring a live run: its marker is registered.
+    const foreignId = useAgent.getState().appendMirroredAssistantPlaceholder('99')
+    useAgent.setState({
+      messagesByConv: { '42': [], '99': [{ id: foreignId, role: 'assistant', content: 'B working' }] },
+    })
+    tapeRunning = false
+    reconcileCalls[0]()
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('not settled yet')
+      }
+    })
+    // 42 settle dropped only 42 markers (there are none); 99 marker survived.
+    expect(useAgent.getState().mirroredAssistantIds).toContain(foreignId)
+  })
+
+  it('the owner map is pruned with the marker list on a history reload', async () => {
+    // #1182 review round 11 (CodeRabbit, "Remove owner entries when
+    // history removes their placeholders"): the old owner loop visited
+    // only SURVIVING ids, so an id pruned from mirroredAssistantIds
+    // kept its owner entry - and every later placeholder in the same
+    // conversation copied the stale entry. Both collections are pruned
+    // from the same retained-id set.
+    const useAgent = await mount()
+    const mirroredId = useAgent.getState().appendMirroredAssistantPlaceholder('42')
+    expect(useAgent.getState().mirroredOwnerByConv[mirroredId]).toBe('42')
+    // A history reload for 42 whose rows do not contain the placeholder:
+    // the marker AND its owner entry go together.
+    historyRowsByConv[42] = [
+      { id: 1, role: 'user', content: 'hello', tool_calls: null },
+      { id: 2, role: 'assistant', content: 'reply', tool_calls: null },
+    ]
+    const { getMessages } = await import('./api')
+    const rows = (await getMessages(42)) as never
+    useAgent.getState().loadHistory(42, rows)
+    expect(useAgent.getState().mirroredAssistantIds).not.toContain(mirroredId)
+    expect(useAgent.getState().mirroredOwnerByConv[mirroredId]).toBeUndefined()
+  })
+
+  it('a mirrored model_call does not narrate the previous run row', async () => {
+    // #1182 review round 11 (CodeRabbit, "Require initiating ownership
+    // before starting run narration"): a mirrored model_call sets the
+    // streaming status before any mirrored row exists. The narration
+    // effect must not arm on the PREVIOUS run unmarked, settled row -
+    // the ownership guard keys on who owns the live run, not on the
+    // last row id.
+    const { ChatPanel } = await import('./components')
+    const { useTts } = await import('./speech')
+    // @ts-expect-error test stub: instant-drain audio player.
+    globalThis.AudioContext = class {
+      state = 'running'
+      resume = async () => {}
+      destination = {}
+      createBufferSource() {
+        const src: {
+          buffer: null
+          onended: (() => void) | null
+          connect: () => void
+          start: () => void
+          stop: () => void
+        } = {
+          buffer: null,
+          onended: null,
+          connect: () => {},
+          start: () => {},
+          stop: () => {},
+        }
+        queueMicrotask(() => src.onended?.())
+        return src
+      }
+      decodeAudioData = async () => ({}) as AudioBuffer
+    }
+    useTts.setState({ enabled: true, ready: true, speaking: false, speakingMsgId: null, error: null })
+    const useAgent = await mount()
+    // The previous run persisted row: unmarked (it settled), and a
+    // briefing that a stray narration would speak.
+    useAgent.setState({
+      messagesByConv: {
+        draft: [],
+        '42': [
+          { id: 'u1', role: 'user', content: 'go' },
+          { id: 'a1', role: 'assistant', content: 'Previous reply.', say: 'Previous briefing, all green.' },
+        ],
+      },
+      statusByConv: {},
+      runLiveByConv: {},
+    })
+    render(<ChatPanel />)
+    // The new mirrored run FIRST frame is a model_call: status
+    // thinking. The narration effect must stay silent for the previous
+    // run row - this client owns no live run here.
+    emit(42, { type: 'model_call' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'thinking') {
+        throw new Error('model_call did not set the status')
+      }
+    })
+    await new Promise((r) => setTimeout(r, 300))
+    expect(synthCalls.some((t) => t.includes('Previous briefing'))).toBe(false)
+    useTts.getState().stop()
   })
 })

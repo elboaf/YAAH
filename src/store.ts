@@ -362,7 +362,10 @@ interface AgentState {
    *  a run it does NOT own. ChatPanel's narration effects skip these rows:
    *  the initiating client owns the voice, a mirrored run stays silent.
    *  Entries are removed on the run's terminal frame and when loadHistory
-   *  replaces the buffer (the mirrored ids no longer exist). */
+   *  replaces the buffer (the mirrored ids no longer exist).
+   *  #1182 review round 11: this list is DERIVED state - the owner map
+   *  (mirroredOwnerByConv) is the authoritative registry, and every write
+   *  keeps the two in sync from the same retained-id set. */
   mirroredAssistantIds: string[]
   /** #1182 review: the conversation each mirrored placeholder id belongs
    *  to - the prune in loadHistory can then scope itself to the
@@ -503,7 +506,15 @@ interface AgentState {
   settleSubAgents: (key: string, msgId: string) => void
 
   /** Load a conversation's persisted history into its local-owner buffer. */
-  loadHistory: (convId: number, rows: StoredMessage[]) => void
+  /** #1182 review round 11: `preserveIds` carries mirrored placeholder
+   *  ids that must SURVIVE the rebuild - a live mirrored run's rows are
+   *  not persisted yet, and a wholesale replace would drop them and
+   *  orphan every later delta (curId would point at a removed row). */
+  loadHistory: (
+    convId: number,
+    rows: StoredMessage[],
+    opts?: { preserveIds?: string[] },
+  ) => void
 }
 
 let nextId = 1
@@ -937,7 +948,21 @@ export const useAgent = create<AgentState>((set, get) => ({
     })),
   mirroredAssistantIds: [],
   mirroredOwnerByConv: {},
-  setMirroredAssistantIds: (ids) => set({ mirroredAssistantIds: ids }),
+  // #1182 review round 11: the writer keeps the owner map in sync too -
+  // a bare id-list write left the map's entries behind, and the next
+  // placeholder in the same conversation copied the stale entry.
+  setMirroredAssistantIds: (ids) =>
+    set((s) => {
+      const kept = new Set(ids)
+      const keptOwner: Record<string, string> = {}
+      for (const [id, conv] of Object.entries(s.mirroredOwnerByConv)) {
+        if (kept.has(id)) keptOwner[id] = conv
+      }
+      return {
+        mirroredAssistantIds: ids,
+        mirroredOwnerByConv: keptOwner,
+      }
+    }),
   todosByConv: {},
   setTodos: (key, todos) =>
     set((s) => ({ todosByConv: { ...s.todosByConv, [key]: todos } })),
@@ -1615,7 +1640,7 @@ export const useAgent = create<AgentState>((set, get) => ({
     }))
   },
 
-  loadHistory: (convId, rows) =>
+  loadHistory: (convId, rows, opts) =>
     set((s) => {
       const key = String(convId)
       // A live run owns this buffer right now (issue #10): the in-flight
@@ -1623,7 +1648,32 @@ export const useAgent = create<AgentState>((set, get) => ({
       // orphan every later delta. Skip — the live buffer is the truth.
       const st = s.statusByConv[key]
       if (st === 'thinking' || st === 'running-tool') return {}
-      const next = buildMessages(rows)
+      let next = buildMessages(rows)
+      // #1182 review round 11 (CodeRabbit, "Preserve the current
+      // placeholder when tape reports a live run"): the reconnect
+      // reconcile's live branch carries the conversation's mirrored
+      // placeholder ids across the rebuild. A `running:true` snapshot
+      // used to replace the buffer wholesale even for a mirror whose
+      // status was still idle (a say-first run): the placeholder was
+      // dropped, curId pointed at a removed row, and every later text
+      // and tool update was silently lost. The preserved rows are
+      // appended after the persisted ones, in their previous order -
+      // the mirror's tail stays the tail until the run settles and the
+      // terminal reconcile replaces the buffer with the persisted rows.
+      // Everything downstream (the marker prune, the reuse pass) reads
+      // `next`, so the preserved rows flow through it unchanged.
+      const preserveIds = opts?.preserveIds
+      if (preserveIds && preserveIds.length > 0) {
+        const prevBuf = s.messagesByConv[key] ?? []
+        const preserved = prevBuf.filter((m) => preserveIds.includes(m.id))
+        if (preserved.length > 0) {
+          const nextIdSet = new Set(next.map((m) => m.id))
+          next = [
+            ...next,
+            ...preserved.filter((m) => !nextIdSet.has(m.id)),
+          ]
+        }
+      }
       // #1107: the agent live-follow poll re-pulls the whole transcript every
       // 2.5 s and loadHistory used to hand MessageView a fresh object per
       // message - memo could never hit, so every message re-rendered per
@@ -1658,6 +1708,14 @@ export const useAgent = create<AgentState>((set, get) => ({
       // buffer without the id; foreign loads keep it.
       const nextIds = new Set(next.map((m) => m.id))
       const owner = s.mirroredOwnerByConv
+      // #1182 review round 11 (CodeRabbit): BOTH collections are pruned
+      // from the SAME retained-id set. The old owner loop iterated only
+      // the ids that SURVIVED the mirroredAssistantIds filter, so an id
+      // dropped there was never visited in the owner map - its entry
+      // outlived the placeholder, and every later placeholder in this
+      // conversation copied the stale entry again. One predicate, one
+      // pass: an id is kept when another conversation owns it, or this
+      // conversation's rebuilt rows still carry it.
       const keptMirrored = s.mirroredAssistantIds.filter(
         (id) => owner[id] !== key || nextIds.has(id),
       )
@@ -1665,16 +1723,18 @@ export const useAgent = create<AgentState>((set, get) => ({
       if (keptMirrored.length !== s.mirroredAssistantIds.length) {
         mirroredPatch.mirroredAssistantIds = keptMirrored
       }
+      const keptMirroredSet = new Set(keptMirrored)
       const keptOwner: Record<string, string> = {}
       let ownerChanged = false
-      for (const id of keptMirrored) {
-        if (owner[id] === key) {
-          ownerChanged = true // id survived in this conv's rebuilt rows
-        } else {
-          keptOwner[id] = owner[id]
+      for (const [id, conv] of Object.entries(owner)) {
+        if (keptMirroredSet.has(id)) {
+          keptOwner[id] = conv
+        } else if (conv === key) {
+          ownerChanged = true // this conv's placeholder left the buffer
         }
       }
-      if (ownerChanged) {
+      if (Object.keys(keptOwner).length !== Object.keys(owner).length
+          || ownerChanged) {
         mirroredPatch.mirroredOwnerByConv = keptOwner
       }
       if (!prev) {

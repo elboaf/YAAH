@@ -109,7 +109,7 @@ import {
 } from './api'
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
-import { hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect } from './runHub'
+import { hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -5942,6 +5942,15 @@ export function RunHubMirror() {
     // Subscribe the open chat (idempotent; re-subscribes on reconnect).
     hubSubscribe(conversationId)
     let curId: string | null = null
+    // #1182 review round 11 (CodeRabbit, "Reject a settled snapshot"):
+    // the live-activity epoch. Every live frame that establishes or
+    // feeds a run bumps it; a reconnect reconcile that requested its
+    // snapshot BEFORE the bump is stale and must not apply its status
+    // or history over the newer run (a `running:false` snapshot from a
+    // finished run A would settle run B, which another client started
+    // while the pull was in flight, and loadHistory would replace
+    // B's placeholder row).
+    let activityEpoch = 0
     const off = hubOnEvent((frame) => {
       if (frame.conversation_id !== conversationId) return
       // Dual-path guard: while THIS client owns a live stream for the
@@ -5951,11 +5960,24 @@ export function RunHubMirror() {
       const ev = frame.event as unknown as AgentEvent
       const st = useAgent.getState()
       if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+        activityEpoch += 1
         // Turn over: settle status, close any card, and reconcile the
         // rows with the persisted transcript (the mirror is a tail, not
         // a durable store).
         st.setStatus(key, ev.type === 'error' ? 'error' : 'idle')
-        if (ev.type === 'error') st.setError(key, ev.message ?? 'Unknown agent error')
+        // #1182 review round 11 (CodeRabbit, "Clear the previous run's
+        // error"): the mirror's terminal frame is the run-end signal -
+        // it settles the conversation's stored error on EVERY terminal
+        // frame, not only error frames. A previous run's error strip
+        // must not survive into the next run: the local-send path
+        // clears it on send, but a mirrored run never runs that path,
+        // so without this the strip from run A still shows while run B
+        // streams and settles to idle.
+        if (ev.type === 'error') {
+          st.setError(key, ev.message ?? 'Unknown agent error')
+        } else {
+          st.setError(key, null)
+        }
         st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
         st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
         st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
@@ -5985,7 +6007,20 @@ export function RunHubMirror() {
         (a) => a.running && a.conversation_id === conversationId,
       )
       if (ev.type === 'model_call') {
+        activityEpoch += 1
         st.setStatus(key, 'thinking')
+        // #1182 review round 11 (CodeRabbit, "Clear the previous run's
+        // error" / "model_call before the first row"): a model_call is
+        // the FIRST event that establishes a run - it can arrive before
+        // any text/tool frame. Open the mirrored row HERE (the generic
+        // first-live-event block below never runs for this branch), so
+        // the placeholder exists, carries the narration-silence marker,
+        // and a stale error strip is cleared with the new run's first
+        // signal.
+        if (curId === null) {
+          st.setError(key, null)
+          curId = st.appendMirroredAssistantPlaceholder(key)
+        }
         return
       }
       if (ev.type === 'title') {
@@ -6004,6 +6039,10 @@ export function RunHubMirror() {
       // server, so a NEW run's events index AFTER the old run's and the
       // next response's offset is past them - no client-side reset is
       // needed to avoid a stale cursor, and none is safe to make.
+      // #1182 review round 11: every live frame that feeds the run
+      // bumps the activity epoch - a reconnect snapshot requested
+      // before this frame is stale and must not settle the newer run.
+      activityEpoch += 1
       // Mirror status while the run is live (a text/tool event without
       // its own status write below would leave the dot stale).
       if (curId === null) {
@@ -6130,8 +6169,36 @@ export function RunHubMirror() {
     // RESPONSE carries the sequence past it, so events the socket
     // already delivered are never re-fetched by a later reconnect.
     let tapeOffset: number | null = null
+    // #1182 review round 11 (CodeRabbit, "Cancel the previous
+    // reconciliation"): the retry loop's state lives in a GENERATION
+    // object, not in per-reconnect locals. A second reconnect before
+    // the first attempt's retry succeeded used to replace the
+    // cancellation closure, leaving the FIRST loop uncancelled - it
+    // kept polling and could write to the old conversation. Every new
+    // attempt bumps the generation; a loop whose generation is stale
+    // cancels itself (its timer fires into a no-op).
+    let reconcileGen = 0
     let cancelRetry: () => void = () => {}
-    const offReconnect = hubOnReconnect(() => {
+    // The active reconcile's cancel handle: the subscription path
+    // cancels a still-running attempt before starting its own.
+    let activeCancel: (() => void) | null = null
+    const startReconcile = () => {
+      reconcileGen += 1
+      const gen = reconcileGen
+      // Cancel any attempt a previous subscription/reconnect left
+      // running before this one starts.
+      if (activeCancel) activeCancel()
+      let retryTimer: ReturnType<typeof setTimeout> | null = null
+      let disposed = false
+      const cancel = () => {
+        disposed = true
+        if (retryTimer !== null) clearTimeout(retryTimer)
+      }
+      activeCancel = cancel
+      cancelRetry = () => {
+        cancel()
+        if (activeCancel === cancel) activeCancel = null
+      }
       const s = useAgent.getState()
       if (s.runLiveByConv[key]) return  // this client owns the live stream
       // #1182 review round 2: the agent rows only carry SCHEDULED-agent
@@ -6154,9 +6221,7 @@ export function RunHubMirror() {
       // the retry loop continues until the tape answers - every failure
       // is unknown, never a verdict - and the loop is cancelled when
       // the mirror unmounts or the chat switches away.
-      let retryTimer: ReturnType<typeof setTimeout> | null = null
-      let disposed = false
-      const reconcile = () => {
+      const reconcile = (epochAtRequest: number) => {
         if (disposed) return
         // #1182 review round 10: every drain - first or later - polls
         // with the cursor the last TAPE RESPONSE reported (0 before
@@ -6174,6 +6239,20 @@ export function RunHubMirror() {
         ])
           .then(([rows, tape]) => {
             if (disposed) return
+            // #1182 review round 11 (CodeRabbit, "Reject a settled
+            // snapshot"): a live frame that landed AFTER this snapshot
+            // was requested means a NEWER run activity started while
+            // the pull was in flight. The snapshot's `running` verdict
+            // (and its rows) are stale: applying them would settle the
+            // newer run as idle and let loadHistory replace its
+            // placeholder. Reconcile again instead of settling - the
+            // re-reconcile requests the CURRENT epoch, so the loop only
+            // continues while newer frames keep landing (correct: keep
+            // catching up until the stream quiets).
+            if (epochAtRequest !== activityEpoch) {
+              reconcile(activityEpoch)
+              return
+            }
             const st2 = useAgent.getState()
             // #1182 review round 4: the tape is the ONLY catch-up source
             // for events the transcript never stores - a thinking event
@@ -6213,7 +6292,18 @@ export function RunHubMirror() {
               if (kept.length !== useAgent.getState().mirroredAssistantIds.length) {
                 st2.setMirroredAssistantIds(kept)
               }
-              st2.loadHistory(conversationId, rows)
+              // #1182 review round 11 (CodeRabbit, "Preserve the current
+              // placeholder when tape reports a live run"): a mirror that
+              // received `say` before any status-setting frame holds a
+              // marked placeholder while the status is still idle, and
+              // the store's running-guard keys on the LOCAL status - a
+              // `running:true` snapshot would wholesale-replace the
+              // buffer, drop the placeholder, and leave curId pointing
+              // at a removed row (every later text/tool update lost).
+              // Carry the live mirrored rows across the merge instead.
+              st2.loadHistory(conversationId, rows, {
+                preserveIds: kept,
+              })
               return
             }
             // A finished run: settle the stale status and drop the
@@ -6221,33 +6311,59 @@ export function RunHubMirror() {
             // temporary row with the persisted ones, and a later run in
             // this conversation must open a NEW row (streaming into the
             // removed id would be silently dropped).
+            // #1182 review round 11 (CodeRabbit, "Do not clear another
+            // conversation's narration markers"): the clear is SCOPED to
+            // this conversation's markers - another conversation still
+            // mirroring a run keeps its silence marker (the global
+            // clear used to drop it, and ChatPanel could then narrate
+            // that conversation's row).
             curId = null
-            st2.setMirroredAssistantIds([])
+            const ownerNow = useAgent.getState().mirroredOwnerByConv
+            st2.setMirroredAssistantIds(
+              useAgent.getState().mirroredAssistantIds.filter(
+                (id) => ownerNow[id] !== key,
+              ),
+            )
             st2.setStatus(key, 'idle')
             st2.loadHistory(conversationId, rows)
           })
           .catch(() => {
-            if (disposed) return
+            if (disposed || gen !== reconcileGen) return
             // Bounded backoff, unbounded horizon: 250 ms doubling to a
             // 8 s cap, retrying for as long as the tape stays down.
             const attempt = retryCount++
             const delay = Math.min(250 * 2 ** attempt, 8000)
-            retryTimer = setTimeout(() => reconcile(), delay)
+            retryTimer = setTimeout(
+              () => reconcile(activityEpoch),
+              delay,
+            )
           })
       }
       let retryCount = 0
       // The tape resume offset is declared in the EFFECT scope (above),
       // so it advances across reconnects instead of resetting to 0 on
       // every one (#1182 review round 8).
-      reconcile()
-      cancelRetry = () => {
-        disposed = true
-        if (retryTimer !== null) clearTimeout(retryTimer)
+      reconcile(activityEpoch)
+    }
+    // #1182 review round 11 (CodeRabbit, "Reconcile when a conversation
+    // is re-subscribed"): a run that finished while this client was
+    // UNSUBSCRIBED leaves a stale thinking status and a half-rendered
+    // placeholder, and the socket never dropped - the reconnect hook
+    // alone never fires. The subscribe ACK (the subscription becoming
+    // active, sent on every (re)connect and on a fresh subscribe) is
+    // the signal: reconcile then, not only after a drop. The mount
+    // itself does NOT reconcile - the mirror is a tail, and a fresh
+    // subscribe's ack arrives through the socket moments later.
+    const offReconnect = hubOnReconnect(() => startReconcile())
+    const offAck = hubOnAck((frame) => {
+      if (frame.type === 'subscribed' && frame.conversation_id === conversationId) {
+        startReconcile()
       }
     })
     return () => {
       off()
       offReconnect()
+      offAck()
       cancelRetry()
       // The subscription follows the open chat: leaving the conversation
       // unsubscribes it (the socket itself stays for the next chat).
@@ -7795,6 +7911,15 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
   // #1182: ids the live mirror opened for runs it does not own - the
   // narration effects below stay silent for these rows.
   const mirroredAssistantIds = useAgent((s) => s.mirroredAssistantIds)
+  // #1182 review round 11 (CodeRabbit, "Require initiating ownership
+  // before starting run narration"): a mirrored `model_call` sets the
+  // streaming status BEFORE any mirrored row exists, so the narration
+  // effect can still see the PREVIOUS run's assistant row - not marked
+  // (that run settled), so the id-only guard let it arm narration on a
+  // row that belongs to a finished run while the new mirrored run is
+  // still waiting for the model. The ownership guard below checks WHO
+  // owns the live run, not just the last row's id.
+  const runLiveByConv = useAgent((s) => s.runLiveByConv)
   // #844 (follow-up): the on-screen conversation's durable objective, as a
   // stable string selector (re-renders only when the objective changes). The
   // iteration count derives from the already-reactive `messages` below, so the
@@ -8045,6 +8170,15 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     // the initiating client owns the voice, so the narration effects
     // never arm on those rows (the text->say sequence included).
     if (mirroredAssistantIds.includes(lastAssistantId)) return
+    // #1182 review round 11: ownership, not just row identity - while a
+    // mirrored run is live (streaming status set by a mirrored frame,
+    // no local stream), NO row of this conversation narrates: the
+    // initiating client owns the voice for the whole run, including the
+    // window before the mirror's first row exists. runLiveByConv is
+    // only ever true for this client's own sends and a mirrored run
+    // never sets it, so a streaming status without local ownership IS
+    // the mirrored-run case.
+    if (streaming && !runLiveByConv[String(conversationId)]) return
     const msgSay = messages.find((m) => m.id === lastAssistantId)?.say
     let n = narrationRef.current
     if (!n || n.msgId !== lastAssistantId) {
@@ -8133,7 +8267,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     // (said path above), or handed over whole at the swap / run-end flush.
     // `spoken` therefore stays 0 until a flush runs, which is exactly what
     // makes those flushes append everything.
-  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, beginNarration, mirroredAssistantIds])
+  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, beginNarration, mirroredAssistantIds, runLiveByConv, conversationId])
   // Run finished → close the live narration; fall back to the classic
   // end-of-run read ONLY when nothing was narrated live (e.g. TTS was
   // enabled mid-run). Fires on the streaming→idle transition only (a
@@ -8178,7 +8312,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       lastAssistantContent,
       messages.find((m) => m.id === lastAssistantId)?.say,
     )
-  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage, mirroredAssistantIds])
+  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage, mirroredAssistantIds, runLiveByConv, conversationId])
   // ask_user appears → speak the question (options stay visual).
   const spokenQuestionRef = useRef<string | null>(null)
   useEffect(() => {

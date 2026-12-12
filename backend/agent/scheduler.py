@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
@@ -89,6 +90,20 @@ _fire_tasks: set[asyncio.Task] = set()
 TAPE_EVENT_CAP = 400
 _tape_buffers: dict[int, dict] = {}
 
+# #1182 review round 11 (CodeRabbit): guards every read-modify-write of
+# the tape buffers. The interactive writer (loop.py's tap) and the REST
+# reader (tape_snapshot) can run on DIFFERENT threads - the LAN host
+# serves its handlers through asyncio.to_thread - and an unguarded
+# snapshot could return an events slice from AFTER the captured cursor
+# (the next pull then re-delivers those events and the client's
+# appendTape, which concatenates without dedup, doubles them). A
+# threading.Lock (not an asyncio one) covers both shapes: CPython dict
+# ops are atomic under the GIL, but the slice + seq read must be ONE
+# step, and the writers' re-stamp/rearm/settle are read-modify-writes
+# too. Held only for microseconds of pure dict work - never across an
+# await.
+_tape_lock = threading.Lock()
+
 _TAPE_FIELDS = (
     "type", "text", "name", "command", "chunk", "result", "message",
     # #93: ask_user's payload — without args the open chat cannot render the
@@ -110,6 +125,19 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     running" forever. The live claim set (agent_is_running) is the
     authoritative answer for interactive runs; a fire keeps the buffer
     flag while its own task owns the conversation."""
+    from backend.agent.loop import agent_is_running
+
+    # #1182 review round 11 (CodeRabbit): the events slice and the offset
+    # are captured as ONE step under the tape lock - a writer on another
+    # thread must not be able to append between the two reads (the next
+    # pull would then re-deliver the appended event and the client's
+    # appendTape, which concatenates without dedup, would double it).
+    with _tape_lock:
+        return _tape_snapshot_locked(conv_id, after)
+
+
+def _tape_snapshot_locked(conv_id: int, after: int) -> dict:
+    """The buffer read of tape_snapshot - caller must hold _tape_lock."""
     from backend.agent.loop import agent_is_running
 
     buf = _tape_buffers.get(conv_id)
@@ -149,20 +177,30 @@ def rearm_interactive_tape(conv_id: int) -> None:
     fire that already owns the conversation (the fire stamps before
     iterating run_agent), and the fire's relay is that run's single
     writer - appending here as well would double every event.
+
+    #1182 review round 11 (CodeRabbit): a RUNNING buffer is only ever
+    the fire's own - the fire re-stamps before it calls run_agent - and
+    a refused fire (busy / claim refusal) must never be mistaken for
+    one. The refusal arrives as an error event carrying its kind, and
+    the fire's relay now retires exactly those buffers (owner="scheduled"
+    + settled), so the "live buffer" check below is what keeps the
+    fire's real buffer untouched.
     """
-    buf = _tape_buffers.get(conv_id)
-    if buf is not None and buf.get("running"):
-        # A live fire owns the tape: one writer per run.
-        return
-    # #1182 review round 8: the fresh buffer CONTINUES the conversation's
-    # cumulative sequence - a reset-to-0 here made every later interactive
-    # run replay from index 0 and starve a client resuming with the old
-    # run's offset. The events list is still fresh (the old run's events
-    # stay readable until the new appends trim them out).
-    _tape_buffers[conv_id] = {
-        "seq": buf["seq"] if buf is not None else 0,
-        "running": True, "events": [], "owner": "interactive",
-    }
+    with _tape_lock:
+        buf = _tape_buffers.get(conv_id)
+        if buf is not None and buf.get("running") and not buf.get("settled"):
+            # A live fire owns the tape: one writer per run.
+            return
+        # #1182 review round 8: the fresh buffer CONTINUES the
+        # conversation's cumulative sequence - a reset-to-0 here made
+        # every later interactive run replay from index 0 and starve a
+        # client resuming with the old run's offset. The events list is
+        # still fresh (the old run's events stay readable until the new
+        # appends trim them out).
+        _tape_buffers[conv_id] = {
+            "seq": buf["seq"] if buf is not None else 0,
+            "running": True, "events": [], "owner": "interactive",
+        }
 
 
 def settle_interactive_tape(conv_id: int) -> None:
@@ -173,22 +211,25 @@ def settle_interactive_tape(conv_id: int) -> None:
     the interactive set: a settled buffer is no longer a live writer, so
     the next interactive run re-arms its own instead of appending into a
     dead run's buffer (#1182 review round 4). A buffer a scheduled fire
-    owns is left alone - the fire's own finally settles it."""
-    buf = _tape_buffers.get(conv_id)
-    if buf is None:
-        return
-    if buf.get("owner") == "interactive":
-        buf["running"] = False
-        # A settled buffer is no longer a live writer: the next
-        # interactive run re-arms its own instead of appending into
-        # this dead run's buffer.
-        buf["owner"] = "settled"
+    owns is left alone - the fire's own finally settles it.
+
+    #1182 review round 11: the owner check + flag writes are one locked
+    # step - a concurrent snapshot must never observe the half-settled
+    # buffer (running already False while the owner tag still reads
+    # "interactive")."""
+    with _tape_lock:
+        buf = _tape_buffers.get(conv_id)
+        if buf is None:
+            return
+        if buf.get("owner") == "interactive":
+            buf["running"] = False
+            # A settled buffer is no longer a live writer: the next
+            # interactive run re-arms its own instead of appending into
+            # this dead run's buffer.
+            buf["owner"] = "settled"
 
 
 def _tape_append(conv_id: int, event: dict):
-    buf = _tape_buffers.setdefault(
-        conv_id, {"seq": 0, "running": False, "events": []}
-    )
     trimmed = {k: v for k in _TAPE_FIELDS if (v := event.get(k)) is not None}
     for k, v in trimmed.items():
         if isinstance(v, str) and len(v) > _TAPE_VALUE_CAP:
@@ -204,10 +245,21 @@ def _tape_append(conv_id: int, event: dict):
             }
         elif isinstance(v, list) and len(json.dumps(v, ensure_ascii=False)) > _TAPE_VALUE_CAP:
             trimmed[k] = {"truncated": True}
-    buf["events"].append(trimmed)
-    buf["seq"] += 1
-    if len(buf["events"]) > TAPE_EVENT_CAP:
-        del buf["events"][: len(buf["events"]) - TAPE_EVENT_CAP]
+    # #1182 review round 11 (CodeRabbit): the buffer mutation is one
+    # locked step - the events append, the seq bump and the trim are a
+    # single unit, so a concurrent snapshot can never slice a half-
+    # applied append. The hub cursor note stays OUTSIDE the lock (it
+    # takes the hub's own lock; no ordering hazard, and the note is a
+    # catch-up aid that must never hold the tape lock across modules).
+    with _tape_lock:
+        buf = _tape_buffers.setdefault(
+            conv_id, {"seq": 0, "running": False, "events": []}
+        )
+        buf["events"].append(trimmed)
+        buf["seq"] += 1
+        if len(buf["events"]) > TAPE_EVENT_CAP:
+            del buf["events"][: len(buf["events"]) - TAPE_EVENT_CAP]
+        seq = buf["seq"]
     # #1182 review round 10 (CodeRabbit, gap 1): every tape append also
     # advances the hub's per-conversation tape cursor. The cursor is the
     # sequence the buffer assigned, so the reconnect catch-up drain
@@ -217,7 +269,7 @@ def _tape_append(conv_id: int, event: dict):
     try:
         from backend.agent import hub as hub_mod
 
-        hub_mod.note_tape_seq(conv_id, buf["seq"])
+        hub_mod.note_tape_seq(conv_id, seq)
     except Exception:  # noqa: BLE001 - the cursor is a catch-up aid;
         # a hub import hiccup must never break a run's tape recording.
         log.debug("tape cursor note failed conv=%s", conv_id, exc_info=True)
@@ -495,11 +547,29 @@ async def _run_and_settle(
     # missed-events bug: a reconnect reconciler holding the old run's
     # offset (say 3) polled after=3 and the fresh run's events - indexed
     # from 0 - all fell before the cursor.
-    _prev = _tape_buffers.get(conv_id)
-    _tape_buffers[conv_id] = {
-        "seq": _prev["seq"] if _prev is not None else 0,
-        "running": True, "events": [], "owner": "scheduled",
-    }
+    # #1182 review round 11 (CodeRabbit): the re-stamp is one locked
+    # step, and it refuses to REPLACE a live buffer that is not this
+    # fire's. The claim check above (agent_is_running) races the claim
+    # itself: an interactive run can claim the conversation during the
+    # awaits below, and re-stamping over ITS live buffer would hand the
+    # run a settled/foreign tape - the interactive telemetry (thinking
+    # included) would stop recording and the reconnect catch-up would
+    # lose it. A refused fire (busy / claim refusal, #243) must never
+    # touch the winner's buffer: skip the stamp entirely, and the relay
+    # below refuses to append either (it only appends into a buffer the
+    # fire itself stamped).
+    stamped = False
+    with _tape_lock:
+        _prev = _tape_buffers.get(conv_id)
+        if not (_prev is not None and _prev.get("running")
+                and _prev.get("owner") != "scheduled"):
+            # No buffer, a settled one, or this fire's own (a retry of
+            # the same fire after a cancellation): stamp/refresh it.
+            _tape_buffers[conv_id] = {
+                "seq": _prev["seq"] if _prev is not None else 0,
+                "running": True, "events": [], "owner": "scheduled",
+            }
+            stamped = True
     try:
         async for line in run_agent(
             conv_id,
@@ -529,7 +599,10 @@ async def _run_and_settle(
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(event, dict):
+            if isinstance(event, dict) and stamped:
+                # Only the fire that STAMPED the buffer is its writer -
+                # a refused fire's stream (busy / claim refusal) appends
+                # nothing (round 11).
                 _tape_append(conv_id, event)
             if event.get("type") == "error" and event.get("fatal", True):
                 ok, error_text = False, str(event.get("message", "run failed"))
@@ -538,12 +611,19 @@ async def _run_and_settle(
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
         ok, error_text = False, str(exc)
     finally:
-        if conv_id in _tape_buffers:
-            _tape_buffers[conv_id]["running"] = False
-            # Retire the fire's buffer like a settled interactive one:
-            # the events stay readable for catch-up, but the buffer is
-            # no longer a live writer (#1182 review round 4).
-            _tape_buffers[conv_id]["settled"] = True
+        # Round 11: settle only the buffer THIS fire stamped - a refused
+        # fire must never clear the running flag of the run that won the
+        # conversation's claim.
+        if stamped:
+            with _tape_lock:
+                buf = _tape_buffers.get(conv_id)
+                if buf is not None and buf.get("owner") == "scheduled":
+                    buf["running"] = False
+                    # Retire the fire's buffer like a settled
+                    # interactive one: the events stay readable for
+                    # catch-up, but the buffer is no longer a live
+                    # writer (#1182 review round 4).
+                    buf["settled"] = True
 
     if one_shot:
         # #199: a one-shot's outcome never touches the schedule — no retry

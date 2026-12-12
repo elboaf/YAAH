@@ -19,6 +19,18 @@ export interface RunHubFrame {
   event: Record<string, unknown>
 }
 
+/** The subscribe ack the backend answers every `subscribe` with. `tape_cursor`
+ *  is the conversation's last-delivered tape sequence: a client that
+ *  missed the live tail (socket down, page reloaded) seeds its catch-up
+ *  offset from it instead of guessing 0 (#1182 review round 10). */
+export interface RunHubAckFrame {
+  type: 'subscribed' | 'unsubscribed'
+  conversation_id: number
+  tape_cursor?: number
+}
+
+export type RunHubAckListener = (frame: RunHubAckFrame) => void
+
 export type RunHubListener = (frame: RunHubFrame) => void
 
 let ws: WebSocket | null = null
@@ -36,6 +48,14 @@ let droppedSinceOpen = false
 // re-sends these on every (re)connect; unsubscribe removes them.
 const wanted = new Set<number>()
 const listeners = new Set<RunHubListener>()
+// Ack listeners: the mirror seeds its tape catch-up cursor from the
+// subscribe ack (#1182 review round 11).
+const ackListeners = new Set<RunHubAckListener>()
+
+export function hubOnAck(fn: RunHubAckListener): () => void {
+  ackListeners.add(fn)
+  return () => ackListeners.delete(fn)
+}
 
 function wsUrl(): string {
   // Same-origin page (LAN-served or dev): relative URL works. The Tauri
@@ -119,8 +139,19 @@ function connect() {
     } catch {
       return
     }
-    if (!frame || frame.type !== 'run_event') return
-    for (const listener of listeners) {
+    if (!frame) return
+    if (frame.type === 'subscribed' || frame.type === 'unsubscribed') {
+      for (const listener of [...ackListeners]) {
+        try {
+          listener(frame as unknown as RunHubAckFrame)
+        } catch {
+          // One bad ack listener must not kill the feed.
+        }
+      }
+      return
+    }
+    if (frame.type !== 'run_event') return
+    for (const listener of [...listeners]) {
       try {
         listener(frame)
       } catch {
@@ -185,5 +216,6 @@ export function hubResetForTests() {
   connecting = false
   wanted.clear()
   listeners.clear()
+  ackListeners.clear()
   reconcileCallbacks.clear()
 }
