@@ -406,11 +406,17 @@ async def _run_and_settle(
     from backend.agent.loop import run_agent
 
     ok, error_text = True, ""
-    # #1182 review: re-stamp the buffer for THIS fire. An interactive
-    # run in the same conversation may have left a finished buffer
-    # behind (run_agent records into it while a buffer exists); the
-    # fresh stamp clears the stale events and re-arms running=True.
-    _tape_buffers[conv_id] = {"seq": 0, "running": True, "events": []}
+    # #1182 review round 4: re-stamp the buffer for THIS fire. An
+    # interactive run in the same conversation may have left a finished
+    # buffer behind (run_agent records into it while a buffer exists);
+    # the fresh stamp clears the stale events and re-arms running=True.
+    # The owner tag marks THIS fire as the single tape writer: while it
+    # owns the buffer, run_agent's tap does NOT append - the fire's own
+    # relay below is the one writer (round 3 appended every event twice
+    # for a scheduled fire: once in run_agent's tap, once in the relay).
+    _tape_buffers[conv_id] = {
+        "seq": 0, "running": True, "events": [], "owner": "scheduled",
+    }
     try:
         async for line in run_agent(
             conv_id,

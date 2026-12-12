@@ -680,6 +680,49 @@ async def test_interactive_run_records_into_the_tape_for_catch_up(monkeypatch):
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
+def test_scheduled_fire_records_each_event_once(monkeypatch):
+    # #1182 review round 4 (Major): a scheduled fire used to append
+    # every event TWICE - run_agent's fan-out tap wrote it into the
+    # buffer AND the fire's own relay appended the same event again.
+    # The buffer now carries an owner tag: the tap writes only for an
+    # interactive-owned buffer, the fire (owner="scheduled") relays
+    # through its own single append.
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    async def fake_claimed(*args, **kwargs):
+        yield agent_loop._ndjson({"type": "text", "text": "pondering"})
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    async def fire():
+        # The REAL _run_and_settle: re-stamps the buffer, relays the
+        # run_agent stream through _tape_append, settles in the finally.
+        await scheduler_mod._run_and_settle(
+            "one-shot-1", CONV, "do the thing", "", "default", "medium",
+            one_shot=True,
+        )
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        asyncio.run(fire())
+        snap = scheduler_mod.tape_snapshot(CONV)
+        types = [ev["type"] for ev in snap["events"]]
+        # ONE entry per event - the tap did not double-write.
+        assert types == ["text", "done"]
+        assert snap["running"] is False
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
 def test_tape_running_flag_tracks_an_interactive_run(monkeypatch):
     # #1182 review round 2: the tape's `running` flag answers for ANY
     # run in the conversation. The interactive buffer used to keep

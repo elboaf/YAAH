@@ -2724,14 +2724,20 @@ async def run_agent(
     # (ADR-0035) and it used to exist only for scheduled fires - a
     # mirror client whose socket dropped mid-run could not recover the
     # missing events. Start the buffer HERE, inside the successful-claim
-    # body: a refused or busy attempt never touches it, and the fire
-    # path's own buffer creation below simply re-stamps it (same shape,
-    # no double events - the relay is the only writer).
+    # body. A scheduled fire ALREADY re-stamped the buffer as "scheduled"
+    # BEFORE calling run_agent (#1139 fire shape: _run_and_settle stamps,
+    # then iterates this generator) - that stamp must survive untouched
+    # so the fire's own relay stays the single writer (round 3 double-
+    # appended every event: this stamp overwrote the fire's buffer, then
+    # BOTH this tap and the fire's relay appended; round 4's first cut
+    # had the same collision one layer up). Only stamp when no live
+    # buffer exists - the fire path owns it in that case.
     from backend.agent import scheduler as scheduler_mod
 
-    scheduler_mod._tape_buffers[conversation_id] = {
-        "seq": 0, "running": True, "events": [], "owner": "interactive",
-    }
+    if conversation_id not in scheduler_mod._tape_buffers:
+        scheduler_mod._tape_buffers[conversation_id] = {
+            "seq": 0, "running": True, "events": [], "owner": "interactive",
+        }
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
@@ -2783,8 +2789,15 @@ async def run_agent(
                 _ev = json.loads(event)
             except (ValueError, TypeError):
                 _ev = None
-            if isinstance(_ev, dict) and conversation_id in scheduler_mod._tape_buffers:
-                scheduler_mod._tape_append(conversation_id, _ev)
+            # Single-writer rule (#1182 review round 4): the tape has
+            # ONE owner per run. run_agent's tap writes only for its own
+            # interactive buffer; a scheduled fire re-stamps the buffer
+            # with owner="scheduled" and its relay is the writer - the
+            # tap must not append the same event a second time.
+            if isinstance(_ev, dict):
+                _buf = scheduler_mod._tape_buffers.get(conversation_id)
+                if _buf is not None and _buf.get("owner") == "interactive":
+                    scheduler_mod._tape_append(conversation_id, _ev)
             yield event
     finally:
         # #1182 review round 2: the interactive run owns the tape buffer
