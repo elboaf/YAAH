@@ -208,6 +208,19 @@ def _tape_append(conv_id: int, event: dict):
     buf["seq"] += 1
     if len(buf["events"]) > TAPE_EVENT_CAP:
         del buf["events"][: len(buf["events"]) - TAPE_EVENT_CAP]
+    # #1182 review round 10 (CodeRabbit, gap 1): every tape append also
+    # advances the hub's per-conversation tape cursor. The cursor is the
+    # sequence the buffer assigned, so the reconnect catch-up drain
+    # (which polls with hub.tape_cursor) resumes exactly where the live
+    # paths stopped - events already delivered over the socket are
+    # never re-fetched by a later reconnect.
+    try:
+        from backend.agent import hub as hub_mod
+
+        hub_mod.note_tape_seq(conv_id, buf["seq"])
+    except Exception:  # noqa: BLE001 - the cursor is a catch-up aid;
+        # a hub import hiccup must never break a run's tape recording.
+        log.debug("tape cursor note failed conv=%s", conv_id, exc_info=True)
 
 
 # ---- schedule math ----------------------------------------------------------

@@ -151,6 +151,48 @@ def subscriber_count(conversation_id: int) -> int:
     return len(_subscribers.get(int(conversation_id), ()))
 
 
+# The per-conversation tape cursor (#1182 review round 10): every event
+# the fan-out tap publishes also lands on the tape (scheduler
+# ._tape_append), and the cursor is the tape sequence the event carries -
+# the SAME cumulative sequence number the tape poll reports as its
+# resume offset. The reconnect catch-up polls with this value instead of
+# a locally guessed one, so live frames and catch-up drains can never
+# overlap: everything the socket already delivered has a cursor the
+# next pull resumes from.
+_tape_seqs: dict[int, int] = {}
+
+
+def note_tape_seq(conversation_id, seq) -> None:
+    """Advance the conversation's tape cursor to `seq`.
+
+    Called by the tape writers right after each append (the value the
+    writer read off the buffer), so the cursor is the sequence the
+    buffer itself assigned - not a client-side guess. A non-numeric or
+    non-positive value is ignored: the cursor only ever moves forward
+    to a real tape index.
+    """
+    try:
+        s = int(seq)
+    except (TypeError, ValueError):
+        return
+    if s <= 0:
+        return
+    with _state_lock:
+        cur = _tape_seqs.get(int(conversation_id), 0)
+        if s > cur:
+            _tape_seqs[int(conversation_id)] = s
+
+
+def tape_cursor(conversation_id) -> int:
+    """The conversation's last-delivered tape sequence (0 = none)."""
+    try:
+        conv = int(conversation_id)
+    except (TypeError, ValueError):
+        return 0
+    with _state_lock:
+        return _tape_seqs.get(conv, 0)
+
+
 def _parse_event(line: str) -> dict | None:
     try:
         ev = json.loads(line)
@@ -285,6 +327,11 @@ async def _send_guarded(session, payload: str) -> None:
 
 
 def reset() -> None:
-    """Test seam: drop every subscription."""
+    """Test seam: drop every subscription AND every tape cursor.
+
+    A cursor left by one test must never bleed into the next: the
+    reconnect catch-up polls with it.
+    """
     with _state_lock:
         _subscribers.clear()
+        _tape_seqs.clear()

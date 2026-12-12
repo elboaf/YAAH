@@ -2235,8 +2235,16 @@ async def ws_run_events(websocket: WebSocket):
                 # Ack so the client (and the test suite) has a definite
                 # signal the subscription landed - the socket is a fire-
                 # and-forget feed otherwise.
+                # #1182 review round 10 (CodeRabbit, gap 1): the ack
+                # carries the conversation's tape cursor - the last
+                # event the tape holds for it. A client that missed the
+                # live tail (socket down, page reloaded) seeds its
+                # catch-up offset from this instead of guessing 0, so
+                # its first reconnect drain resumes from exactly what
+                # the backend already recorded.
                 await websocket.send_text(json.dumps(
-                    {"type": "subscribed", "conversation_id": conv_id}))
+                    {"type": "subscribed", "conversation_id": conv_id,
+                     "tape_cursor": hub_mod.tape_cursor(conv_id)}))
             elif kind == "unsubscribe" and conv_id > 0:
                 _unsubscribe(conv_id)
                 await websocket.send_text(json.dumps(

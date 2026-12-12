@@ -5992,16 +5992,18 @@ export function RunHubMirror() {
         if (ev.title) st.setTitle(conversationId, ev.title)
         return
       }
-      // #1182 review round 9: a NEW run in this conversation restarts
-      // the tape catch-up too. The backend keeps the resume sequence
-      // cumulative across runs, but the client may still hold an
-      // offset from an earlier connection (or an older buffer shape):
-      // draining with a stale cursor asks for events after an index
-      // the new run never reached and drops its events. The offset
-      // resets when the first live event of a new run OPENS A FRESH
-      // ROW (the terminal branch above returns before this point), so
-      // the next reconnect reconciles from the new run's start.
-      if (curId === null) tapeOffset = 0
+      // #1182 review round 10 (CodeRabbit, gap 1): the round-9 client-
+      // side reset (curId === null -> tapeOffset = 0) is GONE. It fired
+      // on the FIRST live frame of any run - including the very first
+      // event of the first run, before any drain had ever answered -
+      // and clobbered the cursor with 0, so the first catch-up re-
+      // fetched events the live paths had already written (the
+      // duplicate the backend cursor now prevents). The cursor is the
+      // offset the tape RESPONSE reports: it is the backend's own
+      // cumulative sequence, which every live event advances on the
+      // server, so a NEW run's events index AFTER the old run's and the
+      // next response's offset is past them - no client-side reset is
+      // needed to avoid a stale cursor, and none is safe to make.
       // Mirror status while the run is live (a text/tool event without
       // its own status write below would leave the dot stale).
       if (curId === null) {
@@ -6120,20 +6122,14 @@ export function RunHubMirror() {
     // tape doubled. Hoisting it makes the offset advance across
     // reconnects: each pull resumes where the last one ended, and only
     // events missed SINCE the last pull flow.
-    // #1182 review round 9 (CodeRabbit): null = this effect has not
-    // pulled the tape yet. The FIRST reconnect drain then pulls from 0
-    // and REPLACES the conversation's tape buffer, instead of appending
-    // the whole tape a second time on top of what the live mirror
-    // (socket frames) or AgentChatLiveFollow's poll (its own offset and
-    // resetTape) already wrote - appendTape concatenates without dedup.
-    // After that first pull the offset advances across reconnects.
+    // #1182 review round 10 (CodeRabbit, gap 1): the cursor is now the
+    // OFFSET THE TAPE RESPONSE reports - the backend's own cumulative
+    // sequence, which every live event advances on the server (the hub
+    // notes it at the fan-out tap). A live frame delivered between two
+    // drains never moves the cursor on the client, but the next pull's
+    // RESPONSE carries the sequence past it, so events the socket
+    // already delivered are never re-fetched by a later reconnect.
     let tapeOffset: number | null = null
-    // True until the effect's FIRST drain lands: that drain re-pulls the
-    // tape from 0 and REPLACES the buffer (the live paths - mirror
-    // frames, the poll - may have written chunks already; appending the
-    // full pull on top would double them, CodeRabbit's "Duplicate
-    // events"). Later reconnects resume from the cursor.
-    let firstDrainDone = false
     let cancelRetry: () => void = () => {}
     const offReconnect = hubOnReconnect(() => {
       const s = useAgent.getState()
@@ -6160,22 +6156,18 @@ export function RunHubMirror() {
       // the mirror unmounts or the chat switches away.
       let retryTimer: ReturnType<typeof setTimeout> | null = null
       let disposed = false
-      const reconcile = (first: boolean) => {
+      const reconcile = () => {
         if (disposed) return
-        // A first drain of this effect's life: the tape buffer may
-        // already hold events the live paths wrote (mirror frames, the
-        // poll's drained pull), and the drain re-pulls the tape from 0.
-        // Clear it first so the catch-up REPLACES the live-written tape
-        // instead of stacking on it (appendTape concatenates without
-        // dedup - the duplication CodeRabbit flagged). The reset rides
-        // with the pull, not before it: a failed pull must not wipe a
-        // tape the live paths still own.
-        // The `first` flag is computed by the caller from
-        // firstDrainDone - see the reconcile() call below.
+        // #1182 review round 10: every drain - first or later - polls
+        // with the cursor the last TAPE RESPONSE reported (0 before
+        // the first answer). The round-9 reset-on-first-drain is gone
+        // (it erased live-written chunks - gap 2); the cursor makes the
+        // first drain resume-mode like every later one.
         const pull = getAgentTape(
           conversationId,
-          first ? 0 : (tapeOffset ?? 0),
+          tapeOffset ?? 0,
         )
+
         Promise.all([
           getMessages(conversationId),
           pull,
@@ -6191,16 +6183,20 @@ export function RunHubMirror() {
             // same writes the live poll makes (tape chunks + the
             // ask_user card lane), then advance the offset so a later
             // pull never re-delivers them.
-            if (first) {
-              // Replace-mode: the pull answered, so the catch-up source
-              // is authoritative - drop the live-written tape (mirror
-              // frames, the poll's drained pull) and land the tape's
-              // own events, so nothing is appended twice.
-              st2.resetTape(key)
-            }
+            // #1182 review round 10 (CodeRabbit, gap 2): the first
+            // catch-up no longer RESETS the buffer. The round-9 fix
+            // reset on the first drain, but the reset fired when the
+            // response APPLIED - after the pull was already in flight -
+            // so a live frame that landed in that window (the mirror
+            // wrote it straight from the socket) was ERASED: the run
+            // had emitted the event and the client had shown it. No
+            // reset at all: the buffer is the live paths' append-only
+            // ledger and every pull is resume-mode off the cursor the
+            // RESPONSE reports (the backend's own sequence - gap 1),
+            // so a chunk written after the pull was requested is never
+            // re-fetched and nothing is ever dropped.
             drainTapeEvents(key, tape?.events ?? [])
             tapeOffset = tape?.offset ?? tapeOffset ?? 0
-            firstDrainDone = true
             const stillRunning =
               tape?.running ??
               st2.agents.some(
@@ -6236,14 +6232,14 @@ export function RunHubMirror() {
             // 8 s cap, retrying for as long as the tape stays down.
             const attempt = retryCount++
             const delay = Math.min(250 * 2 ** attempt, 8000)
-            retryTimer = setTimeout(() => reconcile(first), delay)
+            retryTimer = setTimeout(() => reconcile(), delay)
           })
       }
       let retryCount = 0
       // The tape resume offset is declared in the EFFECT scope (above),
       // so it advances across reconnects instead of resetting to 0 on
       // every one (#1182 review round 8).
-      reconcile(!firstDrainDone)
+      reconcile()
       cancelRetry = () => {
         disposed = true
         if (retryTimer !== null) clearTimeout(retryTimer)

@@ -502,17 +502,18 @@ describe('RunHubMirror (#1182)', () => {
     expect(afterSecond.split('event three').length - 1).toBe(1)
   })
 
-  it('the first reconnect drain does not duplicate tape the live paths already wrote', async () => {
-    // #1182 review round 9 (CodeRabbit, "Duplicate events"): the mirror
-    // writes tape chunks straight from the socket frames and
-    // AgentChatLiveFollow's poll drains the same tape with its own
-    // offset and a resetTape on run start - while the reconnect
-    // reconciler kept its own resume cursor. A first reconnect drain
-    // from offset 0 re-pulled the whole tape and appendTape (which
-    // concatenates without dedup) doubled every chunk the live paths
-    // had written. The reconciler's FIRST drain now resets the tape and
-    // pulls from 0, so the catch-up replaces the live-written tape
-    // instead of stacking on it.
+  it('the first reconnect drain never erases tape the live paths wrote while the pull was in flight', async () => {
+    // #1182 review round 10 (CodeRabbit, gap 2): the round-9 fix made
+    // the FIRST catch-up drain RESET the buffer - but the reset fired
+    // when the response APPLIED, after the pull was already in flight.
+    // A live frame that landed in that window (the mirror wrote it
+    // straight from the socket) was ERASED: the run had emitted the
+    // event, the client had shown it, and the catch-up silently
+    // deleted it. The reconciler no longer resets: the buffer is the
+    // live paths' append-only ledger, and the first pull lands on top.
+    // The pull below answers with NOTHING new (the tape cursor - the
+    // hub's own sequence - says everything was delivered), so the live
+    // chunk must survive untouched.
     const useAgent = await mount()
     // The live mirror already wrote these chunks from socket frames
     // (no scheduled-fire row: the mirror's own tape writes are active).
@@ -521,33 +522,76 @@ describe('RunHubMirror (#1182)', () => {
     const afterLive = useAgent.getState().tapeByConv['42'] ?? ''
     expect(afterLive).toContain('mirror-written chunk')
     expect(afterLive).toContain('bash ls')
-    // The tape catch-up source holds the SAME events (seq 0..1): a
-    // reconnect before this effect's first drain re-pulls from 0 and
-    // REPLACES the buffer, so the events land exactly once.
+    // The tape holds NOTHING the client has not seen (the backend
+    // cursor equals what the socket delivered): the first drain pulls
+    // with an empty answer.
+    tapeRunning = true
+    tapeEvents = []
+    tapeOffset = 0
+    reconcileCalls[0]()
+    await new Promise((r) => setTimeout(r, 50))
+    const afterReconnect = useAgent.getState().tapeByConv['42'] ?? ''
+    // The live-written chunks SURVIVED the first catch-up (the old
+    // resetTape-while-pending would have erased them).
+    expect(afterReconnect).toContain('mirror-written chunk')
+    expect(afterReconnect).toContain('bash ls')
+    expect(afterReconnect.split('mirror-written chunk').length - 1).toBe(1)
+    expect(afterReconnect.split('bash ls').length - 1).toBe(1)
+    // A second reconnect is resume-mode off the cursor the drain set:
+    // nothing new, nothing appended, nothing lost.
+    reconcileCalls[0]()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(tapeCalls).toEqual([0, 0])
+    expect(useAgent.getState().tapeByConv['42']).toBe(afterReconnect)
+  })
+
+  it('a live event arriving after the first catch-up is never re-delivered by a later reconnect', async () => {
+    // #1182 review round 10 (CodeRabbit, gap 1), client side: live
+    // events do not move the reconciler's cursor on the client - the
+    // catch-up resume now rides the offset the TAPE RESPONSE reports
+    // (the backend's own cumulative sequence, which every live event
+    // advances on the server). A live frame delivered between the
+    // first drain and the second reconnect is therefore never
+    // re-fetched: the second pull resumes from the cursor the tape
+    // reported, which is past the live event's sequence.
+    const useAgent = await mount()
     tapeRunning = true
     tapeEvents = [
-      { type: 'thinking', text: 'mirror-written chunk' },
-      { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
+      { type: 'thinking', text: 'first drain event' },
+      // The backend's cumulative sequence does not restart with the
+      // events array: the response's offset is the sequence PAST every
+      // event it carries (2 here), the same shape the backend serves.
+      { type: 'thinking', text: 'second drain event' },
     ]
     tapeOffset = 2
     reconcileCalls[0]()
     await waitFor(() => {
       const tape = useAgent.getState().tapeByConv['42'] ?? ''
-      if (!tape.includes('mirror-written chunk')) {
-        throw new Error('reconcile drain never landed')
+      if (!tape.includes('first drain event')) {
+        throw new Error('first drain never landed')
       }
     })
-    const afterReconnect = useAgent.getState().tapeByConv['42'] ?? ''
-    expect(afterReconnect.split('mirror-written chunk').length - 1).toBe(1)
-    expect(afterReconnect.split('bash ls').length - 1).toBe(1)
-    // The SECOND reconnect is resume-mode: it polls from the cursor the
-    // first drain advanced (2), so nothing new is appended and nothing
-    // is duplicated.
+    expect(tapeCalls).toEqual([0])
+    // A live frame lands after the first drain (the socket delivered
+    // it; the backend's sequence moved to 3, which the next RESPONSE
+    // will report).
+    emit(42, { type: 'thinking', text: 'live between reconnects' })
+    await new Promise((r) => setTimeout(r, 20))
+    // The second reconnect: the tape answers with nothing new (the
+    // live event was already delivered over the socket) and reports
+    // the sequence PAST it.
+    tapeEvents = []
+    tapeOffset = 3
     reconcileCalls[0]()
     await new Promise((r) => setTimeout(r, 50))
+    // The second pull resumed from the cursor the first RESPONSE
+    // reported (2) - not 1, not 0. A cursor that lagged the response's
+    // offset would re-fetch the second drain event and double it.
     expect(tapeCalls).toEqual([0, 2])
-    const afterSecond = useAgent.getState().tapeByConv['42'] ?? ''
-    expect(afterSecond).toBe(afterReconnect)
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    // The live event appears exactly once - the drain never re-delivered it.
+    expect(tape.split('live between reconnects').length - 1).toBe(1)
+    expect(tape.split('first drain event').length - 1).toBe(1)
   })
 
   it('a new run in the same conversation restarts the tape catch-up (no starvation)', async () => {
@@ -567,7 +611,8 @@ describe('RunHubMirror (#1182)', () => {
       { type: 'thinking', text: 'old run three' },
     ]
     tapeOffset = 3
-    // First run: drain advances the resume offset to 3.
+    // First run: drain advances the resume offset to 3 (the offset the
+    // tape response reported - the backend's cumulative sequence).
     reconcileCalls[0]()
     await waitFor(() => {
       const tape = useAgent.getState().tapeByConv['42'] ?? ''
@@ -580,11 +625,22 @@ describe('RunHubMirror (#1182)', () => {
     emit(42, { type: 'done' })
     await new Promise((r) => setTimeout(r, 20))
     // A NEW run in the same conversation: its first live event opens a
-    // fresh row and must reset the resume offset.
+    // fresh row. #1182 review round 10: the client-side reset is GONE
+    // (it clobbered the cursor on the first frame of ANY run - gap 1);
+    // the cursor is the offset the tape RESPONSE reports. The backend
+    // keeps the sequence cumulative across runs (scheduler.py), so the
+    // new run's events index AFTER the old run's three.
     emit(42, { type: 'thinking', text: 'new run opens' })
     await new Promise((r) => setTimeout(r, 20))
-    // The second run's tape: two events, indexed from the run's start.
+    // The second run's tape: the full cumulative buffer (the events the
+    // first drain already wrote are still readable) and the sequence
+    // PAST the new run's events. The response's offset re-seeds the
+    // cursor, so a client whose connection is newer than the buffer's
+    // history never holds a stale one.
     tapeEvents = [
+      { type: 'thinking', text: 'old run event' },
+      { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
+      { type: 'thinking', text: 'old run three' },
       { type: 'thinking', text: 'new run one' },
       { type: 'tool_start', name: 'bash', call_id: 't2', args: { command: 'pwd' } },
     ]
@@ -596,10 +652,11 @@ describe('RunHubMirror (#1182)', () => {
         throw new Error('the new run events were starved by the stale offset')
       }
     })
-    // The reconnect polled after=0 (the reset), NOT the old run's 3:
-    // a stale cursor would have requested events after index 3 and the
-    // mock (and the old backend) would have returned nothing.
-    expect(tapeCalls).toEqual([0, 0])
+    // The reconnect resumed from the cursor the first drain's RESPONSE
+    // reported (3), not from a reset 0 - and the response's offset (5,
+    // past the new run's events) re-seeded the cursor for every later
+    // drain.
+    expect(tapeCalls).toEqual([0, 3])
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     expect(tape).toContain('new run one')
     expect(tape).toContain('bash pwd')

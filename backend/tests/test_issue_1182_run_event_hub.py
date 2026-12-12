@@ -182,7 +182,10 @@ def test_ws_primary_listener_subscription_lifecycle():
         with client.websocket_connect("/ws") as ws:
             ws.send_text(json.dumps({"type": "subscribe", "conversation_id": CONV}))
             ack = json.loads(ws.receive_text())
-            assert ack == {"type": "subscribed", "conversation_id": CONV}
+            # #1182 review round 10: the ack carries the conversation's
+            # tape cursor (0 here - nothing was recorded for CONV).
+            assert ack == {"type": "subscribed", "conversation_id": CONV,
+                           "tape_cursor": hub.tape_cursor(CONV)}
             assert hub.subscriber_count(CONV) == 1
             # A garbage frame is ignored, the socket stays open.
             ws.send_text("not json")
@@ -201,7 +204,8 @@ def test_ws_disconnect_drops_every_subscription():
                 ws.send_text(json.dumps({"type": "subscribe", "conversation_id": cid}))
                 # Synchronize on the route's ack for each subscription.
                 ack = json.loads(ws.receive_text())
-                assert ack == {"type": "subscribed", "conversation_id": cid}
+                assert ack == {"type": "subscribed", "conversation_id": cid,
+                               "tape_cursor": hub.tape_cursor(cid)}
             assert hub.subscriber_count(CONV) == 1
             assert hub.subscriber_count(CONV + 1) == 1
         # The context exit closes the socket; the finally drops both.
@@ -242,7 +246,8 @@ def test_ws_lan_listener_accepts_a_paired_token(_lan):
                 ws.send_text(json.dumps({"type": "subscribe",
                                          "conversation_id": CONV}))
                 ack = json.loads(ws.receive_text())
-                assert ack == {"type": "subscribed", "conversation_id": CONV}
+                assert ack == {"type": "subscribed", "conversation_id": CONV,
+                               "tape_cursor": hub.tape_cursor(CONV)}
                 assert hub.subscriber_count(CONV) == 1
                 frames.append({"subscribed": True})
 
@@ -447,7 +452,8 @@ def test_ws_primary_listener_refuses_a_non_loopback_client_without_a_passphrase(
                 ws.send_text(json.dumps({"type": "subscribe",
                                          "conversation_id": CONV}))
                 ack = json.loads(ws.receive_text())
-                assert ack == {"type": "subscribed", "conversation_id": CONV}
+                assert ack == {"type": "subscribed", "conversation_id": CONV,
+                               "tape_cursor": hub.tape_cursor(CONV)}
     finally:
         save_config(saved)
 
@@ -485,7 +491,8 @@ def test_ws_origin_gate_applies_on_the_primary_listener():
                                              "conversation_id": CONV}))
                     ack = json.loads(ws.receive_text())
                     assert ack == {"type": "subscribed",
-                                   "conversation_id": CONV}
+                                   "conversation_id": CONV,
+                                   "tape_cursor": hub.tape_cursor(CONV)}
 
         # A foreign page is refused - and the refusal is a CLOSE, not a
         # silent accept: the handshake must never reach the subscribe
@@ -514,7 +521,8 @@ def test_ws_lan_listener_closes_a_revoked_session_socket(_lan):
             ws.send_text(json.dumps({"type": "subscribe",
                                      "conversation_id": CONV}))
             ack = json.loads(ws.receive_text())
-            assert ack == {"type": "subscribed", "conversation_id": CONV}
+            assert ack == {"type": "subscribed", "conversation_id": CONV,
+                               "tape_cursor": hub.tape_cursor(CONV)}
             assert hub.subscriber_count(CONV) == 1
             # Revoke the session the socket was paired with.
             sessions = lan_host.list_sessions()
@@ -553,7 +561,8 @@ def test_revocation_cuts_delivery_without_another_frame(_lan):
             ws.send_text(json.dumps({"type": "subscribe",
                                      "conversation_id": CONV}))
             ack = json.loads(ws.receive_text())
-            assert ack == {"type": "subscribed", "conversation_id": CONV}
+            assert ack == {"type": "subscribed", "conversation_id": CONV,
+                               "tape_cursor": hub.tape_cursor(CONV)}
             # A second, valid paired client stays subscribed.
             with client.websocket_connect(
                     f"/ws?token={token2}") as ws2:
@@ -675,7 +684,8 @@ def test_ws_lan_listener_accepts_a_paired_token_with_matching_origin(_lan):
                 ws.send_text(json.dumps({"type": "subscribe",
                                          "conversation_id": CONV}))
                 ack = json.loads(ws.receive_text())
-                assert ack == {"type": "subscribed", "conversation_id": CONV}
+                assert ack == {"type": "subscribed", "conversation_id": CONV,
+                               "tape_cursor": hub.tape_cursor(CONV)}
 
     run()
 
@@ -1041,5 +1051,113 @@ def test_tape_snapshot_clamps_a_cursor_beyond_the_buffer():
         # Cursor before the oldest buffered event: the whole window.
         behind = scheduler_mod.tape_snapshot(CONV, after=-5)
         assert [ev["text"] for ev in behind["events"]] == ["a", "b"]
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+# ---- 10. the tape cursor: live frames and catch-up never overlap ----------
+
+def test_tape_cursor_advances_with_every_tape_append():
+    """#1182 review round 10 (CodeRabbit, gap 1): the hub's per-
+    conversation tape cursor advances with every _tape_append - the
+    cursor is the sequence the buffer assigned, so a reconnect catch-up
+    drain that polls with it never re-fetches events the live paths
+    already delivered (appendTape concatenates without dedup)."""
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        assert hub.tape_cursor(CONV) == 0
+        scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "one"})
+        assert hub.tape_cursor(CONV) == 1
+        scheduler_mod._tape_append(CONV, {"type": "tool_start", "name": "bash"})
+        assert hub.tape_cursor(CONV) == 2
+        # The cursor only moves forward.
+        hub.note_tape_seq(CONV, 1)
+        assert hub.tape_cursor(CONV) == 2
+        # Junk values are ignored, never crash the writer.
+        hub.note_tape_seq(CONV, "not-a-number")
+        hub.note_tape_seq(CONV, None)
+        hub.note_tape_seq(CONV, -5)
+        assert hub.tape_cursor(CONV) == 2
+        # reset() clears the cursors (test isolation).
+        hub.reset()
+        assert hub.tape_cursor(CONV) == 0
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        hub.reset()
+
+
+@pytest.mark.asyncio
+async def test_interactive_run_tape_cursor_supports_reconnect_resume(monkeypatch):
+    """#1182 review round 10 (CodeRabbit, gap 1), end to end through the
+    run_agent tap: after an interactive run, the hub cursor equals the
+    tape sequence - a reconnect drain polling `after=cursor` gets NO
+    events back (the live mirror already delivered them over the
+    socket), while polling 0 still serves the full tape as the catch-up
+    source for a client that missed everything."""
+    from backend.agent import loop as agent_loop
+
+    async def fake_claimed(*args, **kwargs):
+        yield agent_loop._ndjson({"type": "thinking", "text": "pondering"})
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    hub.reset()
+    try:
+        lines = [
+            line
+            async for line in agent_loop.run_agent(
+                CONV, "hi", "", persist_user=False
+            )
+        ]
+        assert len(lines) == 2
+        snap0 = scheduler_mod.tape_snapshot(CONV, 0)
+        cursor = hub.tape_cursor(CONV)
+        assert cursor == snap0["offset"] == len(snap0["events"])
+        # Resume from the cursor: nothing new - the live frames carried
+        # these events, so a drain re-appending them would double the
+        # tape.
+        resume = scheduler_mod.tape_snapshot(CONV, cursor)
+        assert resume["events"] == []
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        hub.reset()
+
+
+def test_ws_subscribe_ack_carries_the_tape_cursor():
+    """#1182 review round 10 (CodeRabbit, gap 1): the subscribe ack
+    ships the conversation's tape cursor, so a client whose page
+    reloaded mid-run seeds its catch-up offset from the backend's own
+    sequence instead of guessing 0."""
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 6, "running": True, "events": [], "owner": "interactive",
+    }
+    # One real append: the writer advances both the buffer sequence and
+    # the hub cursor (the production shape - the cursor is the sequence
+    # the buffer assigned, never a hand-stamped dict).
+    scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "seeded"})
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws") as ws:
+                ws.send_text(json.dumps(
+                    {"type": "subscribe", "conversation_id": CONV}))
+                ack = json.loads(ws.receive_text())
+                assert ack["type"] == "subscribed"
+                assert ack["conversation_id"] == CONV
+                assert ack["tape_cursor"] == 7
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)

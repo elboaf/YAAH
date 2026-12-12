@@ -2798,6 +2798,15 @@ async def run_agent(
                 _buf = scheduler_mod._tape_buffers.get(conversation_id)
                 if _buf is not None and _buf.get("owner") == "interactive":
                     scheduler_mod._tape_append(conversation_id, _ev)
+                    # #1182 review round 10 (CodeRabbit, gap 1): live
+                    # frames and the reconnect catch-up must never
+                    # overlap. Every event the tape takes also advances
+                    # the hub's tape cursor (the sequence the buffer
+                    # assigned), so a reconnect drain polls from
+                    # exactly the events the socket already delivered
+                    # - a cursor from an earlier connection can no
+                    # longer make the drain re-fetch them.
+                    hub_mod.note_tape_seq(conversation_id, _buf["seq"])
             yield event
     finally:
         # #1182 review round 2: the interactive run owns the tape buffer
