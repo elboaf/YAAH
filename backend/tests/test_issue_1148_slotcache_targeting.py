@@ -1885,14 +1885,18 @@ async def test_flush_growth_baseline_agrees_with_completed_prompt(
         {"bins": [
             dict(BASE, file=base_name, prompt_key=base_name),
             dict(BASE, file="conv-91.bin", kind="turn", prompt_key=base_name,
-                 n_tokens=5000, conversation_id=91),
+                 n_tokens=5000, conversation_id=91, **CHAIN),
         ]},
     )
-    # The gate establishes the record for this conversation.
+    # The gate establishes the record for this conversation. The turn's
+    # replay rides along so the flush can record the chain (#1179) - the
+    # #1123 skip under test must see a USABLE prior entry.
     _fake_chat(monkeypatch, [])
+    turn_history = _hist(6)
     await sc.gate(
         model="", effort="", conversation_id=91,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=turn_history,
     )
     router.posts.clear()
     # The turn grew the prompt: measured 5100, and the slot's idle
@@ -1904,7 +1908,7 @@ async def test_flush_growth_baseline_agrees_with_completed_prompt(
     )
     await sc.flush(
         model="", effort="", conversation_id=91, system_prompt=SP,
-        usage={"prompt_tokens": 5100}, tools=TOOLS,
+        usage={"prompt_tokens": 5100}, tools=TOOLS, history=turn_history,
     )
     saves = [(u, f) for u, f in router.posts if "action=save" in u]
     assert saves == [], (
@@ -2427,13 +2431,15 @@ async def test_flush_growth_baseline_reads_the_matched_slot(
         {"bins": [
             dict(BASE, file=base_name, prompt_key=base_name),
             dict(BASE, file="conv-94.bin", kind="turn", prompt_key=base_name,
-                 n_tokens=5000, conversation_id=94),
+                 n_tokens=5000, conversation_id=94, **CHAIN),
         ]},
     )
     _fake_chat(monkeypatch, [])
+    turn_history = _hist(6)
     await sc.gate(
         model="", effort="", conversation_id=94,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=turn_history,
     )
     router.posts.clear()
     # measured 5100 matches slot 1 uniquely - the baseline reads slot
@@ -2441,7 +2447,7 @@ async def test_flush_growth_baseline_reads_the_matched_slot(
     # 100-token growth (< 512) skips the rewrite.
     await sc.flush(
         model="", effort="", conversation_id=94, system_prompt=SP,
-        usage={"prompt_tokens": 5100}, tools=TOOLS,
+        usage={"prompt_tokens": 5100}, tools=TOOLS, history=turn_history,
     )
     saves = [(u, f) for u, f in router.posts if "action=save" in u]
     assert saves == [], (

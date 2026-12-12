@@ -428,15 +428,17 @@ def conv_bin_name(conversation_id: int) -> str:
 # + final assistant) with margin.
 CHAIN_TAIL_EXEMPT = 4
 
-# How much of each message's content the fingerprint hashes: the head and
-# tail slices plus the length. Full bodies would make the hash quadratic
-# on huge transcripts for no extra safety (the length pins the body).
-_FP_HEAD_CHARS = 512
-_FP_TAIL_CHARS = 512
-
 
 def _msg_fingerprint(msg: dict) -> str:
-    """One link of the chain: a message's role + tool ids + content shape."""
+    """One link of the chain: a message's role + tool ids + full content.
+
+    The FULL body is hashed - no head/tail slicing: a middle edit in a
+    long tool result must move the fingerprint too (the checkpoint's
+    proof is only as strong as the weakest link). Linear in the total
+    bytes, so the cost is a few ms on MB-scale transcripts, twice a
+    turn. Tool-call ARGUMENTS are part of the prefilled prompt (a remote
+    snapshot can retain a call's id and name while changing what it
+    passed), so the whole tool_calls list is serialized in."""
     role = str(msg.get("role") or "")
     tc_id = str(msg.get("tool_call_id") or "")
     tcs = msg.get("tool_calls")
@@ -444,10 +446,10 @@ def _msg_fingerprint(msg: dict) -> str:
     if isinstance(tcs, list):
         tc_sig = json.dumps(
             [
-                [
-                    (t or {}).get("id", ""),
-                    ((t or {}).get("function") or {}).get("name", ""),
-                ]
+                {
+                    "id": (t or {}).get("id", ""),
+                    "function": (t or {}).get("function") or {},
+                }
                 for t in tcs
                 if isinstance(t, dict)
             ],
@@ -455,24 +457,24 @@ def _msg_fingerprint(msg: dict) -> str:
         )
     content = msg.get("content")
     if isinstance(content, list):
-        # Parts list (image-bearing messages): fingerprint the text parts'
-        # slices and the count and kind of the rest - the bytes of an image
-        # URL are stable, its pixel payload is not in the prompt anyway.
+        # Parts list (image-bearing messages): the text parts in full,
+        # plus the count of non-text parts - the image URL strings are
+        # the stable identity, the pixel payload is not in the prompt.
         texts = [
             str(p.get("text") or "")
             for p in content
             if isinstance(p, dict) and p.get("type") == "text"
         ]
         joined = "\n".join(texts)
-        other = sum(1 for p in content if not (isinstance(p, dict) and p.get("type") == "text"))
+        other = sum(
+            1 for p in content
+            if not (isinstance(p, dict) and p.get("type") == "text")
+        )
         shape = f"parts:{len(content)}:{other}"
     else:
         joined = str(content or "")
         shape = "text"
-    body = (
-        f"{role}|{tc_id}|{tc_sig}|{shape}|"
-        f"{len(joined)}|{joined[:_FP_HEAD_CHARS]}|{joined[-_FP_TAIL_CHARS:]}"
-    )
+    body = f"{role}|{tc_id}|{tc_sig}|{shape}|{joined}"
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
@@ -2227,6 +2229,18 @@ async def _flush_inner(
             and prev_entry.get("prompt_key") == base_name
             and growth is not None
             and 0 <= growth < CONV_SAVE_MIN_TOKEN_GROWTH
+            # Issue #1179 (CodeRabbit round 1, outside-diff finding):
+            # the skip may only KEEP a checkpoint the next gate can
+            # still use. A legacy entry (no chain) or one whose chain
+            # no longer matches the replay is unusable for every cold
+            # gate - keeping it would hold the conversation on the BASE
+            # fallback (a full history re-prefill after a fold) for
+            # turns on end, until growth happens to cross the
+            # threshold. Nonnegative prompt-token growth is not proof
+            # the replay was not rewritten (a fold can shrink or hold
+            # the size). When the chain does not verify, the rewrite
+            # happens now and mints a usable checkpoint.
+            and chain_matches(prev_entry, history) is True
         ):
             log.info(
                 "slotcache: conv %s grew %d tokens since last save "

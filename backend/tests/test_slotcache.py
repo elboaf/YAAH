@@ -1134,11 +1134,13 @@ async def test_flush_skips_save_under_growth_threshold(
     _fake_chat(monkeypatch, [], router=router)
 
     # Turn 1: gate establishes the record; the flush saves with a big
-    # growth (no prior conv entry -> always saves).
+    # growth (no prior conv entry -> always saves). The turn's replayed
+    # history rides along (#1179): the save records its chain.
+    turn_history = _hist(6)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     key = sc._state_key("http://h:8080/v1", "x2.m")
     boot = sc._SLOT_STATE[key]["boot"]
@@ -1146,7 +1148,7 @@ async def test_flush_skips_save_under_growth_threshold(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
         usage={"prompt_tokens": 5000},
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
@@ -1170,7 +1172,7 @@ async def test_flush_skips_save_under_growth_threshold(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
         usage={"prompt_tokens": 220},
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     saves_after = sum(
         1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
@@ -1195,7 +1197,7 @@ async def test_flush_skips_save_under_growth_threshold(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
         usage={"prompt_tokens": 720},
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     saves_final = sum(
         1 for u, f in router.posts if "action=save" in u and f == "conv-42.bin"
@@ -1264,17 +1266,21 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
     _seed_base_ledger(monkeypatch, tmp_path, "S" * 2000)
     _fake_chat(monkeypatch, [], router=router)
 
-    # Establish a saved conv entry under the TOOLS identity.
+    # Establish a saved conv entry under the TOOLS identity. Every flush
+    # in this test carries the same replayed history (#1179): the test's
+    # subject is the identity/growth guards, and a chain-less entry
+    # would force saves through the new unusable-checkpoint guard.
+    turn_history = _hist(6)
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt="S" * 2000,
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
         usage={"prompt_tokens": 5000},
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
     entry = next(b for b in ledger["bins"] if b["file"] == "conv-42.bin")
@@ -1298,7 +1304,7 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
         usage={"prompt_tokens": 100},
-        tools=TOOLS,
+        tools=TOOLS, history=turn_history,
     )
     assert saves() == before + 1
 
@@ -1316,7 +1322,7 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
         usage={"prompt_tokens": 200},
-        tools=other_tools,
+        tools=other_tools, history=turn_history,
     )
     assert saves() == before + 1
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
@@ -1337,7 +1343,7 @@ async def test_flush_saves_when_identity_changed_or_growth_negative(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
         usage={"prompt_tokens": 210},
-        tools=other_tools,
+        tools=other_tools, history=turn_history,
     )
     assert saves() == before
 

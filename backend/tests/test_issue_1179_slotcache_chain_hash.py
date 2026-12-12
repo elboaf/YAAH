@@ -139,23 +139,28 @@ def test_chain_key_of_empty_and_tiny_histories():
 
 def test_msg_fingerprint_covers_role_ids_and_content_shape():
     """The fingerprint must move when anything the server prefills
-    moves: role, tool_call ids, tool-call names, content (head AND
-    tail slices), and parts shape."""
+    moves: role, tool_call ids, tool-call names AND ARGUMENTS, the full
+    content (including edits in the middle of a long body), and parts
+    shape."""
     base = {"role": "user", "content": "x" * 800}
     f = sc._msg_fingerprint
     assert f(base) == f(dict(base))
     assert f(base) != f(dict(base, role="assistant"))
     assert f(base) != f(dict(base, content="y" * 800))
-    # Head and tail slices are both hashed.
-    head_edit = "y" * 512 + "x" * 288
-    tail_edit = "x" * 512 + "y" * 288
-    assert f(base) != f(dict(base, content=head_edit))
-    assert f(base) != f(dict(base, content=tail_edit))
-    # Tool metadata.
+    # An edit in the MIDDLE of a long body (the head and tail slices are
+    # identical): full-content hashing catches it.
+    mid_edit = "x" * 400 + "A" + "x" * 399
+    assert f(base) != f(dict(base, content=mid_edit))
+    # Tool metadata - including the ARGUMENTS (a remote snapshot can
+    # retain the id and name while changing what it passed).
     tool = {
         "role": "assistant", "content": "",
-        "tool_calls": [{"id": "c1", "function": {"name": "bash"}}],
+        "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": "{\"cmd\": \"ls\"}"}}],
     }
+    assert f(tool) != f(dict(
+        tool,
+        tool_calls=[{"id": "c1", "function": {"name": "bash", "arguments": "{\"cmd\": \"rm -rf /\"}"}}],
+    ))
     assert f(tool) != f(dict(tool, tool_calls=[{"id": "c2", "function": {"name": "bash"}}]))
     assert f(tool) != f(dict(tool, tool_calls=[{"id": "c1", "function": {"name": "read"}}]))
     # A tool RESULT row's tool_call_id.
@@ -179,6 +184,24 @@ def test_msg_fingerprint_covers_role_ids_and_content_shape():
     # the row is DROPPED from the digest list, which conservatively
     # shifts the chain (a corrupt replay can never launder a match).
     assert sc.history_chain_digests([base, "junk", None]) == [f(base)]
+
+
+def test_chain_matches_catches_middle_edit_in_long_tool_result():
+    """A 200KB tool result edited in the middle (same head, same tail,
+    similar length) must break the chain - the checkpoint's proof is
+    only as strong as the weakest link. The message sits INSIDE the
+    pinned window (not the exempt tail)."""
+    h = _hist(8)
+    big = {"role": "tool", "tool_call_id": "c1", "content": "log line\n" * 20000}
+    h_with_big = h[:3] + [big] + h[3:]  # index 3: inside the pinned window
+    key, n = sc.chain_key_of(h_with_big)
+    assert n > 3  # the big message's fingerprint is part of the key
+    entry = {"chain_key": key, "chain_len": n}
+    assert sc.chain_matches(entry, h_with_big) is True
+    tampered = list(h_with_big)
+    tampered[3] = dict(big, content="log line\n" * 10000 + "ERROR DETAIL\n" + "log line\n" * 9999)
+    # Same head, same tail, nearly the same length: only a middle edit.
+    assert sc.chain_matches(entry, tampered) is False
 
 
 # ---------------------------------------------------------------------------
@@ -504,4 +527,63 @@ async def test_loop_passes_history_to_gate_and_flush(tmp_path, monkeypatch):
     assert any(
         m.get("role") == "user" and "Fix bug A" in str(m.get("content", ""))
         for m in fh
+    )
+
+
+@pytest.mark.asyncio
+async def test_growth_skip_never_keeps_an_unusable_checkpoint(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """CodeRabbit round 1 (outside-diff finding): the #1123 sub-threshold
+    growth skip must not PIN an entry the next gate cannot use. A legacy
+    entry (no chain) or a chain mismatched against the replay must be
+    REWRITTEN (saving < 512 tokens of growth) even though the plain
+    skip conditions hold - otherwise every cold gate holds the
+    conversation on the BASE fallback until growth crosses the
+    threshold."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API, PRESET, SP, TOOLS)
+    hist = _hist(8)
+    key, n = sc.chain_key_of(hist)
+    # A LEGACY entry (no chain fields): usable by #1123's arithmetic
+    # (prompt_key matches, growth under threshold), unusable by the
+    # next gate's chain check.
+    _seed(tmp_path, base_name, {
+        "file": "conv-81.bin", "kind": "turn", "conversation_id": 81,
+        "n_tokens": 5000, "n_written": 50000, "boot": "bootA",
+        "id_task_at_save": 7, "prompt_key": base_name, "ts": 1,
+    })
+    await sc.gate(
+        model="", effort="", conversation_id=81,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=hist,
+    )
+    # The turn "grew" by 100 tokens (< 512): the plain #1123 skip would
+    # keep the legacy entry in place. It must save instead.
+    await sc.flush(
+        model="", effort="", conversation_id=81,
+        system_prompt=SP, usage={"prompt_tokens": 5100}, tools=TOOLS,
+        history=hist,
+    )
+    saves = [f for u, f in router.posts if "action=save" in u]
+    assert "conv-81.bin" in saves, (
+        f"an unusable checkpoint must be rewritten, saves={saves}"
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    conv = next(b for b in ledger["bins"] if b["file"] == "conv-81.bin")
+    assert conv.get("chain_key") == key and conv.get("chain_len") == n
+
+    # The control: the SAME sub-threshold turn with a VERIFIABLE entry
+    # still skips the rewrite (the #1123 behavior is intact).
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=81,
+        system_prompt=SP, usage={"prompt_tokens": 5150}, tools=TOOLS,
+        history=hist,
+    )
+    saves2 = [f for u, f in router.posts if "action=save" in u]
+    assert saves2 == [], (
+        f"a usable checkpoint must still skip the rewrite, saves={saves2}"
     )
