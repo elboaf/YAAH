@@ -266,6 +266,97 @@ def test_drop_session_removes_every_registration():
     assert hub.subscriber_count(CONV + 2) == 0
 
 
+def test_send_failure_closes_the_socket_and_drops_registrations():
+    # #1182 review round 2: a send failure or timeout drops the session
+    # AND closes the socket. A half-dead socket whose route still sits
+    # in receive_text() would otherwise stay "connected" while
+    # receiving nothing - the client must see the close and reconnect.
+    async def scenario():
+        closed = []
+
+        async def bad_send(payload):
+            raise RuntimeError("peer gone")
+
+        async def close():
+            closed.append(True)
+
+        session = {"send": bad_send, "close": close, "loop": None}
+        hub.subscribe(CONV, session)
+        hub.subscribe(CONV + 1, session)
+        hub.fanout_line(CONV, json.dumps({"type": "text", "text": "hi"}))
+        await asyncio.sleep(0.1)
+        assert hub.subscriber_count(CONV) == 0
+        assert hub.subscriber_count(CONV + 1) == 0
+        assert closed == [True]
+
+    asyncio.run(scenario())
+
+
+def test_send_timeout_closes_the_socket():
+    # Same contract for a wedged send (the SEND_TIMEOUT_S path): the
+    # socket is closed, not just unregistered.
+    async def scenario():
+        closed = []
+        started = asyncio.Event()
+
+        async def wedged_send(payload):
+            started.set()
+            await asyncio.Event().wait()  # never completes
+
+        async def close():
+            closed.append(True)
+
+        session = {"send": wedged_send, "close": close, "loop": None}
+        hub.subscribe(CONV, session)
+        # Shrink the bound so the test does not wait the full 5 s.
+        original = hub.SEND_TIMEOUT_S
+        hub.SEND_TIMEOUT_S = 0.1
+        try:
+            hub.fanout_line(CONV, json.dumps({"type": "text", "text": "hi"}))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            deadline = asyncio.get_event_loop().time() + 3
+            while not closed and asyncio.get_event_loop().time() < deadline:
+                await asyncio.sleep(0.05)
+            assert closed == [True]
+            assert hub.subscriber_count(CONV) == 0
+        finally:
+            hub.SEND_TIMEOUT_S = original
+
+    asyncio.run(scenario())
+
+
+def test_ws_client_reconnects_and_resubscribes_after_a_drop():
+    # #1182 review round 2: the disconnect/reconnect contract end to
+    # end - a client whose socket drops can open a NEW socket and
+    # subscribe again; the hub delivers to the new session and the dead
+    # one keeps nothing.
+    async def run():
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws") as ws1:
+                ws1.send_text(json.dumps({"type": "subscribe",
+                                          "conversation_id": CONV}))
+                ack = json.loads(ws1.receive_text())
+                assert ack["type"] == "subscribed"
+                # The first socket dies (client-side drop).
+            hub.fanout_line(CONV, json.dumps({"type": "text", "text": "lost"}))
+            # Reconnect: a fresh socket, same conversation.
+            with client.websocket_connect("/ws") as ws2:
+                ws2.send_text(json.dumps({"type": "subscribe",
+                                          "conversation_id": CONV}))
+                ack = json.loads(ws2.receive_text())
+                assert ack["type"] == "subscribed"
+                hub.fanout_line(CONV, json.dumps(
+                    {"type": "text", "text": "after-reconnect"}))
+                frame = json.loads(ws2.receive_text())
+                assert frame["type"] == "run_event"
+                assert frame["event"] == {"type": "text",
+                                          "text": "after-reconnect"}
+            # The dropped socket is gone from the registry: no leak.
+            assert hub.subscriber_count(CONV) == 0
+
+    asyncio.run(run())
+
+
 def test_fanout_schedules_cross_loop_delivery_on_the_owner_loop():
     # A session whose owning loop differs from the publisher's loop is
     # delivered via run_coroutine_threadsafe onto ITS loop - the send

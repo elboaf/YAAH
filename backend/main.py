@@ -2149,7 +2149,19 @@ async def ws_run_events(websocket: WebSocket):
     async def _send(payload: str) -> None:
         await websocket.send_text(payload)
 
-    session = {"send": _send, "loop": asyncio.get_running_loop()}
+    # #1182 review round 2: the session carries a close callable so the
+    # hub can close a socket whose send failed or timed out - a
+    # registration-less but still-open socket would sit connected and
+    # receive nothing. websocket.close() is safe to call after a
+    # disconnect (it no-ops on an already-closed state).
+    async def _close() -> None:
+        await websocket.close()
+
+    session = {
+        "send": _send,
+        "close": _close,
+        "loop": asyncio.get_running_loop(),
+    }
     # A LAN socket carries its pairing token so an already-open socket
     # loses its feed the moment its session is revoked (#1182 review).
     # A primary-listener socket has no session to revalidate.

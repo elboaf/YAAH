@@ -21,9 +21,10 @@ import logging
 log = logging.getLogger(__name__)
 
 # conversation id -> open client sessions subscribed to it (a list: a
-# session is a dict with a "send" coroutine callable and its owning
-# event loop, so unhashable). Duplicates are impossible: subscribe()
-# checks. drop_session() removes a session from every registration.
+# session is a dict with a "send" coroutine callable, its owning event
+# loop, and an optional "close" callable, so unhashable). Duplicates
+# are impossible: subscribe() checks. drop_session() removes a session
+# from every registration.
 _subscribers: dict[int, list] = {}
 
 # Bound on one send: a client that stops reading must never wedge the
@@ -136,17 +137,29 @@ def _fanout_line(conversation_id: int, line: str) -> None:
 
 
 async def _send_guarded(session, payload: str) -> None:
-    """Deliver one frame with a send timeout; drop the session on any
-    failure (the client reconnects and catches up from the tape)."""
+    """Deliver one frame with a send timeout; drop AND close the session
+    on any failure (the client reconnects and catches up from the tape)."""
     try:
         await asyncio.wait_for(session["send"](payload),
                                timeout=SEND_TIMEOUT_S)
     except Exception:  # noqa: BLE001 - any send failure drops the client
         # Socket-wide cleanup: one session may be registered under many
         # conversations, and a dead socket must stop receiving all of
-        # them (the route closes the socket itself; the client
-        # reconnects and catches up from the tape).
+        # them (#1182 review round 2). Closing is part of the drop: a
+        # send failure or timeout usually means the peer is gone, and a
+        # half-dead socket whose route still sits in receive_text()
+        # would stay "connected" while receiving nothing. close() is
+        # optional (test sessions may omit it) and idempotent-ish: a
+        # failure here is already covered by drop_session.
         drop_session(session)
+        close = session.get("close")
+        if close is not None:
+            try:
+                result = close()
+                if asyncio.isfuture(result) or asyncio.iscoroutine(result):
+                    await asyncio.wait_for(result, timeout=SEND_TIMEOUT_S)
+            except Exception:  # noqa: BLE001 - the socket is dropped anyway
+                pass
 
 
 def reset() -> None:
