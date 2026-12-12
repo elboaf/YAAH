@@ -6056,6 +6056,7 @@ export function RunHubMirror() {
     // ended while the socket was down would leave a stale thinking
     // status and a half-rendered placeholder. Re-pull the persisted
     // state once per dropped-then-reopened socket (#1182 review).
+    let cancelRetry: () => void = () => {}
     const offReconnect = hubOnReconnect(() => {
       const s = useAgent.getState()
       if (s.runLiveByConv[key]) return  // this client owns the live stream
@@ -6069,14 +6070,26 @@ export function RunHubMirror() {
       // A FAILED tape request is UNKNOWN, not "finished": falling back
       // to the scheduled-agent rows could settle an active interactive
       // run as idle and drop its live placeholder (#1182 review round
-      // 3). Retry a bounded number of times; while the status stays
-      // unknown, leave the live state alone rather than guess.
-      const reconcile = (attempt: number) => {
+      // 3). While the status stays unknown, leave the live state alone
+      // rather than guess.
+      // #1182 review round 4: the retries run with BACKOFF and do not
+      // give up. A bounded retry window (~500 ms) could expire while a
+      // run finished during a longer tape outage: the missed `done`
+      // never re-triggers reconciliation (the hub never replays and the
+      // socket stays open), leaving the chat stuck in `thinking`. So
+      // the retry loop continues until the tape answers - every failure
+      // is unknown, never a verdict - and the loop is cancelled when
+      // the mirror unmounts or the chat switches away.
+      let retryTimer: ReturnType<typeof setTimeout> | null = null
+      let disposed = false
+      const reconcile = () => {
+        if (disposed) return
         Promise.all([
           getMessages(conversationId),
           getAgentTape(conversationId, 0),
         ])
           .then(([rows, tape]) => {
+            if (disposed) return
             const st2 = useAgent.getState()
             const stillRunning =
               tape?.running ??
@@ -6097,16 +6110,25 @@ export function RunHubMirror() {
             st2.loadHistory(conversationId, rows)
           })
           .catch(() => {
-            if (attempt < 2) {
-              setTimeout(() => reconcile(attempt + 1), 250)
-            }
+            if (disposed) return
+            // Bounded backoff, unbounded horizon: 250 ms doubling to a
+            // 8 s cap, retrying for as long as the tape stays down.
+            const attempt = retryCount++
+            const delay = Math.min(250 * 2 ** attempt, 8000)
+            retryTimer = setTimeout(reconcile, delay)
           })
       }
-      reconcile(0)
+      let retryCount = 0
+      reconcile()
+      cancelRetry = () => {
+        disposed = true
+        if (retryTimer !== null) clearTimeout(retryTimer)
+      }
     })
     return () => {
       off()
       offReconnect()
+      cancelRetry()
       // The subscription follows the open chat: leaving the conversation
       // unsubscribes it (the socket itself stays for the next chat).
       hubUnsubscribe(conversationId)

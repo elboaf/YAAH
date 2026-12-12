@@ -343,6 +343,43 @@ describe('RunHubMirror (#1182)', () => {
     expect(msgs.some((m) => m.id === placeholder)).toBe(false)
   })
 
+  it('recovers reconciliation after a tape outage outlasts the retry window', async () => {
+    // #1182 review round 4: the run finishes while the socket is down
+    // AND the tape endpoint stays down longer than the old bounded
+    // retry window (~500 ms). The retries must NOT give up: they keep
+    // going with backoff until the tape answers, and the reconciliation
+    // completes on the first success - no socket reconnect involved.
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const useAgent = await mount()
+      tapeFail = true
+      useAgent.setState({
+        agents: [] as never,
+        statusByConv: { '42': 'thinking' },
+      })
+      const placeholder = useAgent.getState().appendAssistantPlaceholder('42')
+      expect(reconcileCalls.length).toBe(1)
+      reconcileCalls[0]()
+      // Outlast the old bounded window: the first three attempts fail.
+      await vi.advanceTimersByTimeAsync(20000)
+      expect(tapeAttempts).toBeGreaterThanOrEqual(4)
+      // The live state survives every failed attempt.
+      expect(useAgent.getState().statusByConv['42']).toBe('thinking')
+      // The tape recovers - WITHOUT another socket reconnect.
+      tapeFail = false
+      await vi.advanceTimersByTimeAsync(20000)
+      await waitFor(() => {
+        if (useAgent.getState().statusByConv['42'] !== 'idle') {
+          throw new Error('reconciliation never recovered after the outage')
+        }
+      })
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      expect(msgs.some((m) => m.id === placeholder)).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('a mirrored done settles status and reconciles', async () => {
     const useAgent = await mount()
     emit(42, { type: 'text', text: 'working' })
