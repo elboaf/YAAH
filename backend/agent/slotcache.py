@@ -101,6 +101,37 @@ tracked slot instead of a hardcoded slot 0, so it can no longer
 photograph whatever the side calls' leftovers happened to hold.
 refresh_post_task() runs AFTER the side calls, re-reading the id_task
 they advanced so the next gate's hot-check still matches.
+
+ISSUE #1179 - CONTENT-VERIFY THE CONV BIN AT SAVE AND LOAD:
+
+The llama-server slot save/restore API treats the filename as an opaque
+string - the harness owns bin selection, so the harness must itself
+prove the bin matches what it is about to restore (hash on save AND on
+load; a mismatch is a cache miss). The BASE identity already does this
+(base_bin_name re-hashes api+model+stable-core+tools at every gate).
+The conv bin did not: its ledger entry carried only the prompt HEAD
+key, so a bin whose covered prefix no longer exists in the replayed
+conversation still restored. The live shape: a compaction fold rewrites
+the replay to [summary + recent tail]; the conv bin saved the full
+pre-fold prefix; every check passed (head unchanged, token size huge -
+never junk) and the restore re-prefilled essentially everything past
+the system block - a multi-GB disk read buying ~zero cached tokens.
+
+The fix is a chain hash over the REPLAYED history (load_history()'s
+output - post-fold, post-image-prune; exactly the bytes the server
+prefilled): flush() fingerprints the history the turn just ran and
+records chain_key + chain_len on the conv entry; the gate re-fingerprints
+the current replay and restores the conv bin ONLY when the first
+chain_len fingerprints still hash to chain_key. Append-only growth
+(the normal case) keeps the prefix fingerprints identical, so
+steady-state restores still hit. Any history rewrite - a fold, a
+compaction watermark change - breaks the match and the gate falls back
+to the BASE restore, which is always a valid prefix. Entries without a
+chain_key (pre-#1179 saves, or a flush that saw no history) are
+unverifiable and follow the same conservative fallback: BASE, never
+the conv bin. The exempt tail (the newest messages) is left out of the
+key: the slot checkpoint is a prefix - the server re-prefills the tail
+delta anyway.
 """
 
 from __future__ import annotations
@@ -364,6 +395,145 @@ def base_bin_name(
 
 def conv_bin_name(conversation_id: int) -> str:
     return f"conv-{int(conversation_id)}.bin"
+
+
+# ---------------------------------------------------------------------------
+# Issue #1179: the conv bin's content chain - hash on save AND on load.
+#
+# The server treats the bin filename as an opaque string, so bin selection
+# is the harness's job and the only honest way to pick is to fingerprint
+# the content the bin covered at save time and compare it against the
+# content about to be restored at load time. The fingerprint rides the
+# LEDGER (the sidecar index - the bins themselves carry no metadata the
+# server would return), computed over the REPLAYED history (load_history()'s
+# output: post-compaction-fold, post-image-prune) because that is exactly
+# the token stream the slot prefilled.
+#
+# Per-message fingerprints instead of one whole-content hash: the normal
+# steady state is append-only growth, so the first N messages' fingerprints
+# are identical across turns and the prefix hash still matches after the
+# conversation grows. A whole-content hash would flip on every turn and
+# disable conv restores entirely.
+#
+# The exempt tail: the newest CHAIN_TAIL_EXEMPT messages are left out of
+# the key. The slot checkpoint is a PREFIX - the server re-prefills
+# whatever tail the conversation appended since the save anyway - so the
+# tail's content is not part of what the bin must match. The fingerprint
+# counts messages, not turns: every replayed message (user, assistant,
+# tool) is one link.
+# ---------------------------------------------------------------------------
+
+# The newest messages left out of the chain key (see above). 4 covers the
+# common end-of-turn shape (user + assistant-with-tool-calls + tool result
+# + final assistant) with margin.
+CHAIN_TAIL_EXEMPT = 4
+
+
+def _msg_fingerprint(msg: dict) -> str:
+    """One link of the chain: a message's role + tool ids + full content.
+
+    The FULL body is hashed - no head/tail slicing: a middle edit in a
+    long tool result must move the fingerprint too (the checkpoint's
+    proof is only as strong as the weakest link). Linear in the total
+    bytes, so the cost is a few ms on MB-scale transcripts, twice a
+    turn. Tool-call ARGUMENTS are part of the prefilled prompt (a remote
+    snapshot can retain a call's id and name while changing what it
+    passed), so the whole tool_calls list is serialized in."""
+    role = str(msg.get("role") or "")
+    tc_id = str(msg.get("tool_call_id") or "")
+    tcs = msg.get("tool_calls")
+    tc_sig = ""
+    if isinstance(tcs, list):
+        tc_sig = json.dumps(
+            [
+                {
+                    "id": (t or {}).get("id", ""),
+                    "function": (t or {}).get("function") or {},
+                }
+                for t in tcs
+                if isinstance(t, dict)
+            ],
+            sort_keys=True,
+        )
+    content = msg.get("content")
+    if isinstance(content, list):
+        # Parts list (image-bearing messages): the text parts in full,
+        # plus the count of non-text parts - the image URL strings are
+        # the stable identity, the pixel payload is not in the prompt.
+        texts = [
+            str(p.get("text") or "")
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        ]
+        joined = "\n".join(texts)
+        other = sum(
+            1 for p in content
+            if not (isinstance(p, dict) and p.get("type") == "text")
+        )
+        shape = f"parts:{len(content)}:{other}"
+    else:
+        joined = str(content or "")
+        shape = "text"
+    body = f"{role}|{tc_id}|{tc_sig}|{shape}|{joined}"
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def history_chain_digests(history: list | None) -> list[str]:
+    """Per-message fingerprints of the REPLAYED history (loop.load_history()
+    output). Empty for None / no messages."""
+    if not history:
+        return []
+    return [_msg_fingerprint(m) for m in history if isinstance(m, dict)]
+
+
+def chain_key_of(history: list | None) -> tuple[str, int] | None:
+    """(chain_key, chain_len) over the history's NON-EXEMPT prefix: the
+    combined hash of every fingerprint except the newest
+    CHAIN_TAIL_EXEMPT. None when there is nothing to key (no history, or
+    every message is exempt)."""
+    digests = history_chain_digests(history)
+    keep = digests[: max(0, len(digests) - CHAIN_TAIL_EXEMPT)]
+    if not keep:
+        return None
+    key = hashlib.sha256("".join(keep).encode("ascii")).hexdigest()[:20]
+    return key, len(keep)
+
+
+def _chain_entry_key(entry: dict) -> tuple[str, int] | None:
+    """The (key, length) a ledger entry recorded, or None when it carries
+    none (pre-#1179 entry, or a save with no keyable history)."""
+    key = entry.get("chain_key")
+    length = entry.get("chain_len")
+    if not isinstance(key, str) or not key:
+        return None
+    try:
+        n = int(length)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return key, n
+
+
+def chain_matches(entry: dict, history: list | None) -> bool | None:
+    """True when the entry's recorded chain still matches the current
+    replay's prefix; False on a definite mismatch; None when the entry is
+    UNVERIFIABLE (no recorded chain). None and False are decided by the
+    caller the same way for restore eligibility - the distinction exists
+    for the logs."""
+    rec = _chain_entry_key(entry)
+    if rec is None:
+        return None
+    digests = history_chain_digests(history)
+    key, n = rec
+    if len(digests) < n:
+        # The replay SHRANK below the saved prefix (a fold landed, rows
+        # dropped): the saved prefix is gone - definite mismatch.
+        return False
+    joined = "".join(digests[:n])
+    return (
+        hashlib.sha256(joined.encode("ascii")).hexdigest()[:20] == key
+    )
 
 
 def _n_obs(slot: dict | None) -> int:
@@ -789,6 +959,7 @@ def decide(
     conversation_id: int,
     is_new_conversation: bool,
     base_name: str,
+    history: list | None = None,
 ) -> dict:
     """Pure gate decision: what should happen before this turn's first
     model call.
@@ -805,6 +976,16 @@ def decide(
     conv bin, falling back to the BASE (issue #963: that is what keeps
     multi-chat prefill low - the conv bin holds the conversation's
     accumulated history, the BASE does not).
+
+    Issue #1179: ``history`` is the REPLAYED conversation (loop's
+    load_history() output - the same bytes the server would re-prefill).
+    A conv bin is a restore candidate only when its ledger entry's
+    recorded chain hash still matches the current replay's prefix
+    (chain_matches): hash on save AND on load. A mismatch (a compaction
+    fold, any non-append history rewrite) or an UNVERIFIABLE entry
+    (pre-#1179 save, no keyable history) degrades to the BASE - never a
+    conv restore. The BASE is always a valid prefix; the conv bin is
+    only provably one after the chain check.
     """
     if slot is None:
         return {"action": "skip", "bin": None, "reason": "no-slot-info"}
@@ -850,11 +1031,30 @@ def decide(
                 conv_entry.get("file"), reason,
             )
         else:
-            return {
-                "action": "restore",
-                "bin": conv_entry.get("file"),
-                "reason": "conv-bin",
-            }
+            # Issue #1179: the chain check - content-verify the bin
+            # against the CURRENT replay before restoring it. None
+            # (unverifiable: a pre-#1179 entry, or a save that recorded
+            # no chain) and False (definite mismatch: a fold, a
+            # watermark change, any non-append rewrite) both fall back
+            # to the BASE - a checkpoint whose covered prefix cannot be
+            # proven is a cache miss, and the BASE restore is always a
+            # valid prefix.
+            verdict = chain_matches(conv_entry, history)
+            if verdict is True:
+                return {
+                    "action": "restore",
+                    "bin": conv_entry.get("file"),
+                    "reason": "conv-bin",
+                }
+            log.info(
+                "slotcache: conv bin %s not restored - %s (#1179); "
+                "falling back to the BASE",
+                conv_entry.get("file"),
+                "no recorded chain to verify against"
+                if verdict is None
+                else "its recorded chain no longer matches the replayed "
+                "history",
+            )
     if base_entry:
         return {"action": "restore", "bin": base_name, "reason": "base-fallback"}
     # No checkpoint of any kind: bootstrapping the persona BASE also warms
@@ -903,6 +1103,7 @@ async def gate(
     system_prompt: str = "",
     tools: list | None = None,
     cancel_ev: asyncio.Event | None = None,
+    history: list | None = None,
 ) -> None:
     """Turn-start probe/restore/bootstrap. Best-effort by contract: never
     raises; any degrade means the turn follows exactly as without this
@@ -919,7 +1120,13 @@ async def gate(
     matching 1181/1192 tokens tool-less and 0/1448 with tools). It also
     keys the BASE bin name, so a bin banked under one tool set is never
     restored under another. None degrades to no caching, never to a
-    tools-less bank."""
+    tools-less bank.
+
+    history: the REPLAYED conversation (loop's load_history() output -
+    post-compaction-fold, post-image-prune), for the conv-bin chain
+    check (#1179). None disables the check: conv entries become
+    unverifiable and the gate falls back to the BASE (the conservative
+    direction)."""
     if tools is None:
         log.warning(
             "slotcache: gate without tools - refusing to bank a "
@@ -929,7 +1136,7 @@ async def gate(
     try:
         await _gate_inner(
             model, effort, conversation_id, is_new_conversation, system_prompt,
-            tools, cancel_ev,
+            tools, cancel_ev, history,
         )
     except Exception as e:  # noqa: BLE001 - degrade silently, always
         log.warning("slotcache: gate degraded: %s", e)
@@ -943,6 +1150,7 @@ async def _gate_inner(
     system_prompt: str,
     tools: list | None = None,
     cancel_ev: asyncio.Event | None = None,
+    history: list | None = None,
 ) -> None:
     from backend.agent import model_client
     from backend.agent.config import load_config
@@ -975,7 +1183,8 @@ async def _gate_inner(
                 return
             ledger = read_ledger(api_base, preset)
             warm_bin = _warm_candidate(
-                ledger, conversation_id, is_new_conversation, base_name
+                ledger, conversation_id, is_new_conversation, base_name,
+                history=history,
             )
             if warm_bin is None:
                 # Issue #699: no bin worth restoring (first-ever turn on
@@ -1043,6 +1252,7 @@ async def _gate_inner(
             conversation_id,
             is_new_conversation,
             base_name,
+            history=history,
         )
         restore_failed = False  # every candidate stale -> bootstrap below
         if decision["action"] == "restore":
@@ -1731,16 +1941,20 @@ def _warm_candidate(
     conversation_id: int,
     is_new_conversation: bool,
     base_name: str,
+    history: list | None = None,
 ) -> str | None:
     """The bin this turn would restore if the child were loaded - the
     restore branches of decide() minus the hot path (an unloaded child is
-    never hot). None = nothing worth a load cycle."""
+    never hot). None = nothing worth a load cycle. Issue #1179: the same
+    chain check as decide() - an unverifiable or mismatched conv bin is
+    a cache miss here too."""
     base_entry = _bin_entry(ledger, base_name)
     if is_new_conversation:
         return base_name if base_entry else None
     conv_entry = _bin_entry(ledger, conv_bin_name(conversation_id))
     if conv_entry and conv_entry.get("prompt_key") == base_name:
-        return conv_entry.get("file")
+        if chain_matches(conv_entry, history) is True:
+            return conv_entry.get("file")
     return base_name if base_entry else None
 
 
@@ -1807,6 +2021,7 @@ async def flush(
     system_prompt: str = "",
     usage: dict | None = None,
     tools: list | None = None,
+    history: list | None = None,
 ) -> None:
     """Turn-end checkpoint: save the slot (holding the just-finished turn's
     prefix) as this conversation's ONE bin, overwriting the previous one,
@@ -1833,7 +2048,15 @@ async def flush(
     usage blob. When its prompt_tokens grew by less than
     CONV_SAVE_MIN_TOKEN_GROWTH since the ledger's recorded entry for this
     conversation, the full-state save is SKIPPED (the bookkeeping half
-    still runs). None / no prompt_tokens: always save."""
+    still runs). None / no prompt_tokens: always save.
+
+    Issue #1179: history is the REPLAYED conversation the turn ran with
+    (loop's load_history() output at turn start). The conv entry records
+    its chain hash (chain_key + chain_len) so the next gate can prove the
+    bin still matches the replay before restoring it. An empty or absent
+    history records NO chain - the entry stays unverifiable and the next
+    gate falls back to the BASE for one turn (the conservative
+    direction)."""
     if tools is None:
         log.warning(
             "slotcache: flush without tools - skipping (prompt-key "
@@ -1842,7 +2065,7 @@ async def flush(
         return
     try:
         await _flush_inner(model, effort, conversation_id, system_prompt, usage,
-                           tools)
+                           tools, history)
     except Exception as e:  # noqa: BLE001 - degrade silently, always
         log.warning("slotcache: flush degraded: %s", e)
 
@@ -1854,6 +2077,7 @@ async def _flush_inner(
     system_prompt: str,
     usage: dict | None,
     tools: list | None = None,
+    history: list | None = None,
 ) -> None:
     from backend.agent import model_client
     from backend.agent.config import load_config
@@ -2005,6 +2229,18 @@ async def _flush_inner(
             and prev_entry.get("prompt_key") == base_name
             and growth is not None
             and 0 <= growth < CONV_SAVE_MIN_TOKEN_GROWTH
+            # Issue #1179 (CodeRabbit round 1, outside-diff finding):
+            # the skip may only KEEP a checkpoint the next gate can
+            # still use. A legacy entry (no chain) or one whose chain
+            # no longer matches the replay is unusable for every cold
+            # gate - keeping it would hold the conversation on the BASE
+            # fallback (a full history re-prefill after a fold) for
+            # turns on end, until growth happens to cross the
+            # threshold. Nonnegative prompt-token growth is not proof
+            # the replay was not rewritten (a fold can shrink or hold
+            # the size). When the chain does not verify, the rewrite
+            # happens now and mints a usable checkpoint.
+            and chain_matches(prev_entry, history) is True
         ):
             log.info(
                 "slotcache: conv %s grew %d tokens since last save "
@@ -2212,6 +2448,18 @@ async def _flush_inner(
             "slot_target": slot.get("id"),
             "ts": time.time(),
         }
+        # Issue #1179: fingerprint the conversation the bin covers - hash
+        # on save so the next gate can verify on load. The turn-start
+        # replay is the observation; its non-exempt prefix is what the
+        # recorded chain pins (the exempt tail is the save-side policy
+        # for how much live tail the bin is not accountable for - the
+        # load side verifies exactly the recorded prefix, however far
+        # the replay has grown since). No keyable history -> no chain
+        # fields: the entry stays unverifiable and the next gate falls
+        # back to the BASE for one turn.
+        chain = chain_key_of(history)
+        if chain is not None:
+            entry["chain_key"], entry["chain_len"] = chain
         ledger = _upsert_bin(ledger, entry)
         # Issue #963: keep the conv-bin set bounded (issue #953's disk
         # motivation). Prune BEFORE writing so a single atomic write both

@@ -3459,6 +3459,10 @@ async def _run_agent_claimed(
             system_prompt=system_prompt,
             tools=tools,
             cancel_ev=cancel_ev,
+            # Issue #1179: the replayed conversation for the conv-bin
+            # chain check - hash on load, matching the flush's save-side
+            # fingerprint of the same stream.
+            history=history,
         )
 
 
@@ -3935,6 +3939,11 @@ async def _run_agent_claimed(
                                 system_prompt=system_prompt,
                                 usage=state.get("usage"),
                                 tools=tools,
+                                # Issue #1179: hash on save - the replayed
+                                # conversation the turn ran with, so the
+                                # next gate can content-verify the bin on
+                                # load.
+                                history=history,
                             )
                         ),
                         cancel_ev,
