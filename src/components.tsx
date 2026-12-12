@@ -6274,7 +6274,22 @@ export function RunHubMirror() {
             // RESPONSE reports (the backend's own sequence - gap 1),
             // so a chunk written after the pull was requested is never
             // re-fetched and nothing is ever dropped.
-            drainTapeEvents(key, tape?.events ?? [])
+            // #1182 review round 11 (CodeRabbit, "Keep the scheduled
+            // poll as the sole scheduled-telemetry writer"): while a
+            // scheduled agent row for this conversation is RUNNING,
+            // AgentChatLiveFollow's poll owns the telemetry - it drains
+            // the same events from REST with its own cursor, and a
+            // second drain here would append the same events again
+            // (appendTape concatenates without dedup). The mirror
+            // still reads run status and reconciles history; only the
+            // telemetry append is skipped. (The live mirror handler
+            // carries the same guard - this is its reconnect twin.)
+            const scheduledOwnsTape = useAgent.getState().agents.some(
+              (a) => a.running && a.conversation_id === conversationId,
+            )
+            if (!scheduledOwnsTape) {
+              drainTapeEvents(key, tape?.events ?? [])
+            }
             tapeOffset = tape?.offset ?? tapeOffset ?? 0
             const stillRunning =
               tape?.running ??
@@ -6325,6 +6340,16 @@ export function RunHubMirror() {
               ),
             )
             st2.setStatus(key, 'idle')
+            // #1182 review round 11 (CodeRabbit, "Clear pending
+            // approvals when reconnect finds a finished run"): the run
+            // is over - the conversation's approval cards go with it
+            // (the same conversation-scoped cleanup the live terminal
+            // handler runs). A mirror that missed the decision AND the
+            // terminal frame must not keep showing a gate for a
+            // finished run.
+            st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+            st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+            st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
             st2.loadHistory(conversationId, rows)
           })
           .catch(() => {
@@ -6357,6 +6382,16 @@ export function RunHubMirror() {
     const offReconnect = hubOnReconnect(() => startReconcile())
     const offAck = hubOnAck((frame) => {
       if (frame.type === 'subscribed' && frame.conversation_id === conversationId) {
+        // #1182 review round 11 (CodeRabbit, analysis-chain follow-up):
+        // the ack's tape_cursor seeds the catch-up offset when the
+        // client has none yet (first subscribe, page reload): the
+        // first drain resumes from what the backend already recorded
+        // instead of guessing 0. A cursor the client already holds
+        // (a later reconnect) is never rewound by the ack.
+        if (tapeOffset === null && typeof frame.tape_cursor === 'number'
+            && frame.tape_cursor > 0) {
+          tapeOffset = frame.tape_cursor
+        }
         startReconcile()
       }
     })

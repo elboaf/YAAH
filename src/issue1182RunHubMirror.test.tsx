@@ -977,6 +977,37 @@ describe('RunHubMirror (#1182)', () => {
   })
   // ---- #1182 review round 11 (CodeRabbit) -------------------------------
 
+
+  it('the subscribe ack seeds the catch-up cursor so a live frame is never re-delivered', async () => {
+    // #1182 review round 11 (CodeRabbit, analysis-chain follow-up):
+    // the subscribe ack's tape_cursor seeds the client's catch-up
+    // offset when it has none yet. A live frame delivered before the
+    // first drain is past the ack's cursor (the backend's sequence
+    // moved when it recorded the event), so the first drain resumes
+    // from the seed and never re-fetches the live chunk - the
+    // in-flight ordering the erasure test could not reach.
+    const useAgent = await mount()
+    // The live frame lands first: the mirror writes it from the
+    // socket, the backend records it (sequence 1).
+    emit(42, { type: 'thinking', text: 'live before first drain' })
+    await new Promise((r) => setTimeout(r, 10))
+    // The subscribe ack arrives with the cursor past the live event.
+    emitAck({ type: 'subscribed', conversation_id: 42, tape_cursor: 1 })
+    await new Promise((r) => setTimeout(r, 10))
+    // The first drain pulls with the SEEDED cursor (1), not 0: the
+    // backend's window [1, seq) holds nothing new, and the offset
+    // re-seeds the cursor.
+    await waitFor(() => {
+      if (!tapeCalls.includes(1)) {
+        throw new Error(`the drain did not resume from the seeded cursor; calls: ${JSON.stringify(tapeCalls)}`)
+      }
+    })
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    // The live chunk appears exactly once - the socket wrote it, the
+    // drain never re-delivered it.
+    expect(tape.split('live before first drain').length - 1).toBe(1)
+  })
+
   it('a mirrored error strip is cleared by the next run terminal frame', async () => {
     // #1182 review round 11 (CodeRabbit, "Clear the previous run's
     // error"): a mirrored error stores a message; the next run streams
