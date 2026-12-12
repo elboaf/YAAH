@@ -18,7 +18,7 @@
     "@lexical/history": "^0.53.0",
     "@lexical/html": "^0.53.0",
     "@lexical/list": "^0.53.0",
-    "@lexical/overflow": "^0.53.0",
+    "@lexical/overflow": "^0.54.0",
     "@lexical/react": "^0.53.0",
     "@lexical/rich-text": "^0.53.0",
     "@lexical/utils": "^0.54.0",
