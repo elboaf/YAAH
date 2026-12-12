@@ -441,15 +441,19 @@ class LanDispatchApp:
         self.inner = inner_app
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.inner(scope, receive, send)
+            return
+        # Mark the scope so the middleware (and the #1182 /ws route)
+        # knows this connection arrived on the LAN listener: THERE, the
+        # pairing rules apply to everyone - a same-PC browser on the LAN
+        # port pairs exactly like a phone (#988: no special cases).
+        # Loopback trust belongs to the desktop's own 8765 listener,
+        # never to this one.
+        scope = {**scope, "yaah.lan_listener": True}
         if scope["type"] != "http":
             await self.inner(scope, receive, send)
             return
-        # Mark the scope so the middleware knows this request arrived on
-        # the LAN listener: THERE, the pairing rules apply to everyone -
-        # a same-PC browser on the LAN port pairs exactly like a phone
-        # (#988: no special cases). Loopback trust belongs to the
-        # desktop's own 8765 listener, never to this one.
-        scope = {**scope, "yaah.lan_listener": True}
         path = scope.get("path", "")
         if path == "/healthz" or path == "/api" or path.startswith("/api/"):
             await self.inner(scope, receive, send)

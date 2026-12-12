@@ -2746,6 +2746,15 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
         ):
+            # #1182: the ONE fan-out tap. Every event of an interactive
+            # turn flows here on its way to the initiating client's
+            # NDJSON response; the hub mirrors each one to the clients
+            # subscribed to this conversation (the live mirror). The
+            # initiating stream is untouched (dual-path) and the hub
+            # never blocks or replays - fire-and-forget.
+            from backend.agent import hub as hub_mod
+
+            hub_mod.fanout_line(conversation_id, event)
             yield event
     finally:
         unregister_run_loop(conversation_id)

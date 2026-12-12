@@ -108,6 +108,7 @@ import {
 } from './api'
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
+import { hubSubscribe, hubUnsubscribe, hubOnEvent } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -5890,6 +5891,145 @@ export function RemoteRunWatcher() {
     // activeRemoteKey is re-read from state each poll (not captured), so the
     // on-screen gate always reflects the current chat.
   }, [])
+  return null
+}
+
+/**
+ * #1182: the live mirror. The open chat subscribes to the run event hub
+ * over the shared /ws socket and renders every run event of its
+ * conversation that arrives from ANOTHER client (or a scheduled fire) -
+ * transcript rows, telemetry tape, the ask_user card, and status. The
+ * initiating client's own NDJSON stream is untouched (dual-path): events
+ * it already owns are skipped via runLiveByConv, so the two paths never
+ * double-render. Sending, steering, answering and cancelling stay on
+ * the existing REST routes - the mirror is read-only. Rows reconcile
+ * with the persisted transcript through the existing loadHistory path
+ * (the tape poll in AgentChatLiveFollow keeps doing the catch-up).
+ */
+export function RunHubMirror() {
+  const conversationId = useAgent((s) => s.conversationId)
+  useEffect(() => {
+    if (conversationId === null) return
+    const key = String(conversationId)
+    // Subscribe the open chat (idempotent; re-subscribes on reconnect).
+    hubSubscribe(conversationId)
+    let curId: string | null = null
+    const off = hubOnEvent((frame) => {
+      if (frame.conversation_id !== conversationId) return
+      // Dual-path guard: while THIS client owns a live stream for the
+      // conversation (its own send), the NDJSON response is the source
+      // of truth and the mirror stays silent.
+      if (useAgent.getState().runLiveByConv[key]) return
+      const ev = frame.event as unknown as AgentEvent
+      const st = useAgent.getState()
+      if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+        // Turn over: settle status, close any card, and reconcile the
+        // rows with the persisted transcript (the mirror is a tail, not
+        // a durable store).
+        st.setStatus(key, ev.type === 'error' ? 'error' : 'idle')
+        if (ev.type === 'error') st.setError(key, ev.message ?? 'Unknown agent error')
+        st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+        st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+        st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+        getMessages(conversationId)
+          .then((rows) => useAgent.getState().loadHistory(conversationId, rows))
+          .catch(() => {})
+        return
+      }
+      if (ev.type === 'model_call') {
+        st.setStatus(key, 'thinking')
+        return
+      }
+      if (ev.type === 'title') {
+        if (ev.title) st.setTitle(conversationId, ev.title)
+        return
+      }
+      // Mirror status while the run is live (a text/tool event without
+      // its own status write below would leave the dot stale).
+      if (curId === null) {
+        // First live event of a mirrored run: open the assistant
+        // placeholder the rows stream into.
+        curId = st.appendAssistantPlaceholder(key)
+      }
+      // NOTE: the mirror never sets runLiveByConv - that flag means
+      // "THIS client owns the initiating NDJSON stream", and setting
+      // it here would trip the dual-path guard above against the
+      // mirror's own subsequent frames.
+      if (ev.type === 'text' && ev.text) {
+        st.setStatus(key, 'thinking')
+        st.appendTextDelta(key, curId, ev.text)
+      } else if (ev.type === 'tool_start') {
+        st.setStatus(key, 'running-tool')
+        st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
+        const chunk = tapeChunkForEvent(ev)
+        if (chunk) st.appendTape(key, chunk)
+        if (ev.name === 'ask_user') {
+          const a = (ev.args ?? {}) as {
+            question?: string
+            options?: Array<{ label: string; description?: string }>
+          }
+          st.setPendingQuestion({
+            callId: ev.call_id ?? '',
+            question: a.question ?? '',
+            options: normalizeAskOptions(a.options),
+            convKey: key,
+          })
+        }
+        if (ev.name === 'exit_plan') {
+          const a = (ev.args ?? {}) as { plan?: string }
+          st.setPendingPlanApproval({
+            callId: ev.call_id ?? '',
+            plan: a.plan ?? '',
+            convKey: key,
+          })
+        }
+      } else if (ev.type === 'tool_progress') {
+        if (ev.chunk) {
+          st.appendToolOutput(key, curId, ev.call_id ?? '', ev.chunk)
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
+      } else if (ev.type === 'tool_result') {
+        st.finishToolCall(key, curId, ev.call_id ?? '', ev.result, ev.duration_ms)
+        const chunk = tapeChunkForEvent(ev)
+        if (chunk) st.appendTape(key, chunk)
+        if (ev.name === 'ask_user') {
+          st.setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
+        }
+        if (ev.name === 'exit_plan') {
+          st.setPendingPlanApproval((p) => (p && p.callId === ev.call_id ? null : p))
+        }
+      } else if (ev.type === 'thinking') {
+        const chunk = tapeChunkForEvent(ev)
+        if (chunk) st.appendTape(key, chunk)
+      } else if (ev.type === 'approval_request') {
+        st.setStatus(key, 'running-tool')
+        st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
+        st.setPendingApproval({
+          callId: ev.call_id ?? '',
+          tool: ev.name ?? 'tool',
+          args: (ev.args ?? {}) as Record<string, unknown>,
+          convKey: key,
+        })
+      } else if (ev.type === 'approval_decision') {
+        st.setPendingApproval((a) => (a && a.callId === ev.call_id ? null : a))
+      } else if (ev.type === 'note') {
+        st.appendRawMessage(key, {
+          id: `note-${Date.now()}`,
+          role: 'system',
+          content: JSON.stringify({ note: ev.text ?? '' }),
+        })
+      }
+      // A mirrored ask_user card can be answered on ANY client; the
+      // answer rides REST and the tool_result above closes the card.
+    })
+    return () => {
+      off()
+      // The subscription follows the open chat: leaving the conversation
+      // unsubscribes it (the socket itself stays for the next chat).
+      hubUnsubscribe(conversationId)
+    }
+  }, [conversationId])
   return null
 }
 

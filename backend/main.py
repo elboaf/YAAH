@@ -14,7 +14,7 @@ import os
 import queue
 import re
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend._version import __version__
@@ -2060,6 +2060,115 @@ class AgentBody(BaseModel):
     subagent_model: str = ""
     notify_on_success: bool = False
     enabled: bool = True
+
+
+# ---- #1182: the run event hub's WebSocket surface -------------------------
+# One endpoint on both listeners. The primary (8765) is loopback-trusted
+# like today's HTTP; the LAN listener (8766) demands the pairing token in
+# the handshake query, resolved through the SAME session resolver and
+# exact-origin gate as the M11 image `?token=` channel. The socket is a
+# LIVE-TAIL mirror only: a client that missed events while disconnected
+# catches up from the tape buffer over REST (never replayed here).
+#
+# Auth lives in the route, not the http middleware: a websocket scope is
+# not an http request, so BaseHTTPMiddleware never sees it. The handshake
+# rules are applied by hand, mirroring the middleware's LAN branch.
+
+@app.websocket("/ws")
+async def ws_run_events(websocket: WebSocket):
+    from fastapi import WebSocketDisconnect
+    from starlette.websockets import WebSocketState
+
+    from backend.agent import hub as hub_mod
+
+    scope = websocket.scope
+    # The token rides the query on BOTH listeners: a browser WebSocket
+    # cannot set custom headers, exactly like the M11 <img> channel.
+    # Read straight off the scope - a declared parameter would make
+    # FastAPI demand it as a REQUIRED query field on every handshake.
+    presented = (websocket.query_params.get("token") or "").strip()
+    on_lan = bool(scope.get("yaah.lan_listener"))
+
+    if on_lan:
+        from backend.agent import lan_host
+
+        # Exact-origin gate FIRST (#788 lesson, same order as the http
+        # middleware): resolving stamps last_seen, and presence must only
+        # move for handshakes that pass the origin gate.
+        origin = (websocket.headers.get("origin") or "").strip()
+        if origin:
+            host = (websocket.headers.get("host") or "").strip().lower()
+            scheme = scope.get("scheme") or "http"
+            if origin.lower() != f"{scheme}://{host}":
+                await websocket.close(code=1008)
+                return
+        session = lan_host.resolve_session(presented)
+        if session is None:
+            await websocket.close(code=1008)
+            return
+    # Primary listener: loopback-trusted like the HTTP surface. The
+    # uvicorn bind (127.0.0.1) is the gate; nothing else to check.
+
+    await websocket.accept()
+
+    # ONE session object per socket, shared by every conversation this
+    # client subscribes to: a send failure drops the whole socket's
+    # registrations at once (the client reconnects and re-subscribes).
+    async def _send(payload: str) -> None:
+        await websocket.send_text(payload)
+
+    session = {"send": _send, "conversation_id": 0}
+    subbed: set[int] = set()
+
+    def _subscribe(conv_id: int) -> None:
+        hub_mod.subscribe(conv_id, session)
+        subbed.add(conv_id)
+
+    def _unsubscribe(conv_id: int) -> None:
+        hub_mod.unsubscribe(conv_id, session)
+        subbed.discard(conv_id)
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                frame = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            kind = frame.get("type")
+            try:
+                conv_id = int(frame.get("conversation_id") or 0)
+            except (TypeError, ValueError):
+                conv_id = 0
+            if kind == "subscribe" and conv_id > 0:
+                _subscribe(conv_id)
+                # Ack so the client (and the test suite) has a definite
+                # signal the subscription landed - the socket is a fire-
+                # and-forget feed otherwise.
+                await websocket.send_text(json.dumps(
+                    {"type": "subscribed", "conversation_id": conv_id}))
+            elif kind == "unsubscribe" and conv_id > 0:
+                _unsubscribe(conv_id)
+                await websocket.send_text(json.dumps(
+                    {"type": "unsubscribed", "conversation_id": conv_id}))
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001 - any transport failure ends the socket
+        if websocket.client_state is not WebSocketState.DISCONNECTED:
+            try:
+                await websocket.close()
+            except Exception:  # noqa: BLE001
+                pass
+    finally:
+        for conv_id in list(subbed):
+            _unsubscribe(conv_id)
+        # Belt-and-braces: a session left registered anywhere (a frame
+        # race between the receive loop exiting and the guarded send's
+        # failure path) is dropped with the socket.
+        for conv_id in list(hub_mod._subscribers.keys()):
+            hub_mod.unsubscribe(conv_id, session)
 
 
 @app.get("/api/agents/tape")

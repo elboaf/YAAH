@@ -240,6 +240,14 @@ async def run_remote_turn(
             owner_id, conversation_id, user_text, workspace,
             model_override, effort_override,
         ):
+            # #1182: the hub fan-out tap for remote turns. Remote
+            # conversation ids are owner-qualified strings and have no
+            # local subscribers, so the hub's key coercion drops them
+            # without error; the tap exists so the shape stays one tap
+            # per run path (the settled design).
+            from backend.agent import hub as hub_mod
+
+            hub_mod.fanout_line(conversation_id, event)
             yield event
     finally:
         await remote_runs.release(owner_id, conversation_id)
