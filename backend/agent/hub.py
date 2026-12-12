@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 import logging
 
 log = logging.getLogger(__name__)
@@ -27,18 +29,37 @@ log = logging.getLogger(__name__)
 # from every registration.
 _subscribers: dict[int, list] = {}
 
+# Hub state lock: guards the subscription lists and each session's
+# delivery-gate bookkeeping. fanout_line reads the subscriber list under
+# it (a concurrent unsubscribe must never tear a list mid-iteration),
+# and revoke_session's callback takes it to cut a revoked socket.
+_state_lock = threading.Lock()
+
 # Bound on one send: a client that stops reading must never wedge the
 # fan-out of every other client. The route wraps ws.send in this timeout.
 SEND_TIMEOUT_S = 5.0
 
+# How often _fanout_line re-checks a session's delivery gate at most.
+# The gate is a cheap map lookup, but a busy conversation must not
+# serialize on the hub's state lock per event.
+GATE_CHECK_INTERVAL_S = 1.0
+
 
 def subscribe(conversation_id: int, session) -> None:
-    subs = _subscribers.setdefault(int(conversation_id), [])
-    if session not in subs:
-        subs.append(session)
+    with _state_lock:
+        subs = _subscribers.setdefault(int(conversation_id), [])
+        if session not in subs:
+            subs.append(session)
+        _gate_touch(session)
 
 
 def unsubscribe(conversation_id: int, session) -> None:
+    with _state_lock:
+        _unsubscribe_locked(conversation_id, session)
+
+
+def _unsubscribe_locked(conversation_id: int, session) -> None:
+    """Caller must hold _state_lock."""
     subs = _subscribers.get(int(conversation_id))
     if subs is None:
         return
@@ -56,8 +77,74 @@ def drop_session(session) -> None:
     any single conversation id would leave the dead socket subscribed
     (and later events would keep scheduling sends for it).
     """
-    for cid in list(_subscribers.keys()):
-        unsubscribe(cid, session)
+    with _state_lock:
+        for cid in list(_subscribers.keys()):
+            _unsubscribe_locked(cid, session)
+
+
+def _gate_touch(session) -> None:
+    """Start the gate re-check window for a session (subscribe time).
+
+    The first delivery after a subscribe is always gated; later
+    deliveries re-check at most every GATE_CHECK_INTERVAL_S.
+    """
+    session["_gate_checked"] = 0.0
+
+
+def _close_async(session) -> None:
+    """Best-effort socket close after a drop; NEVER block the caller.
+
+    The session's close callable awaits websocket.close(), which is
+    bound to the session's owning loop. Calling it synchronously from a
+    foreign thread deadlocks (the owner loop is busy waiting on the
+    caller), so the close is ALWAYS handed to the owner loop via
+    run_coroutine_threadsafe, without waiting for it: the gate already
+    cut delivery, the close only ends the client's wait. A caller that
+    is already ON the owner loop schedules it as a task instead.
+    """
+    close = session.get("close")
+    if close is None:
+        return
+    owner = session.get("loop")
+    try:
+        if owner is not None and not owner.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is owner:
+                # Same loop (the in-loop delivery gate): schedule.
+                owner.create_task(_await_close(close))
+            else:
+                asyncio.run_coroutine_threadsafe(_await_close(close), owner)
+        else:
+            # No owner loop (test sessions, closed loops): call inline.
+            result = close()
+            if asyncio.iscoroutine(result):
+                result.close()
+    except Exception:  # noqa: BLE001 - the gate already cut delivery
+        pass
+
+
+async def _await_close(close) -> None:
+    try:
+        await close()
+    except Exception:  # noqa: BLE001 - best-effort close
+        pass
+
+
+def revoke_session(session) -> None:
+    """Cut a session's feed the moment its authorization is revoked.
+
+    A client that sends no further subscribe frame must not keep
+    receiving events for its existing subscriptions (#1182 review):
+    the delivery gate is tripped now, every scheduled send checks it,
+    and the socket is closed so the client sees the disconnect.
+    """
+    with _state_lock:
+        session["_revoked"] = True
+    drop_session(session)
+    _close_async(session)
 
 
 def subscriber_count(conversation_id: int) -> int:
@@ -95,7 +182,8 @@ def _fanout_line(conversation_id: int, line: str) -> None:
     ev = _parse_event(line)
     if ev is None:
         return
-    subs = _subscribers.get(int(conversation_id))
+    with _state_lock:
+        subs = list(_subscribers.get(int(conversation_id)) or ())
     if not subs:
         return
     payload = json.dumps(
@@ -108,7 +196,9 @@ def _fanout_line(conversation_id: int, line: str) -> None:
     except RuntimeError:
         log.debug("hub: no running loop; event dropped conv=%s", conversation_id)
         return
-    for session in list(subs):
+    for session in subs:
+        if not _session_deliverable(session):
+            continue
         # Deliver each frame on the loop that OWNS the socket. The
         # publisher runs on the primary loop; a LAN socket's send awaits
         # a Uvicorn protocol bound to the LAN server thread's loop
@@ -136,10 +226,40 @@ def _fanout_line(conversation_id: int, line: str) -> None:
             return
 
 
+def _session_deliverable(session) -> bool:
+    """Delivery gate: a revoked (or send-failed) session never receives.
+
+    Checked BOTH here and inside _send_guarded: the fan-out schedules
+    sends onto the owning loop, and revocation can land between the
+    schedule and the send. Re-checks are throttled per session
+    (GATE_CHECK_INTERVAL_S) so a busy conversation does not serialize
+    on the hub lock per event. Returns False (and drops + closes the
+    session) on the first failing check.
+    """
+    now = time.monotonic()
+    if now - session.get("_gate_checked", 0.0) < GATE_CHECK_INTERVAL_S:
+        return True
+    with _state_lock:
+        session["_gate_checked"] = now
+        revoked = session.get("_revoked", False)
+    if revoked:
+        drop_session(session)
+        _close_async(session)
+        return False
+    return True
+
+
 async def _send_guarded(session, payload: str) -> None:
     """Deliver one frame with a send timeout; drop AND close the session
     on any failure (the client reconnects and catches up from the tape)."""
+    if not _session_deliverable(session):
+        return
     try:
+        # A revocation landing BETWEEN the fan-out check and this send
+        # is caught here: the gate is re-checked at delivery time.
+        with _state_lock:
+            if session.get("_revoked", False):
+                return
         await asyncio.wait_for(session["send"](payload),
                                timeout=SEND_TIMEOUT_S)
     except Exception:  # noqa: BLE001 - any send failure drops the client
@@ -151,6 +271,8 @@ async def _send_guarded(session, payload: str) -> None:
         # would stay "connected" while receiving nothing. close() is
         # optional (test sessions may omit it) and idempotent-ish: a
         # failure here is already covered by drop_session.
+        with _state_lock:
+            session["_revoked"] = True
         drop_session(session)
         close = session.get("close")
         if close is not None:
@@ -164,4 +286,5 @@ async def _send_guarded(session, payload: str) -> None:
 
 def reset() -> None:
     """Test seam: drop every subscription."""
-    _subscribers.clear()
+    with _state_lock:
+        _subscribers.clear()

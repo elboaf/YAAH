@@ -23,6 +23,10 @@ let reconcileCalls: Array<() => void> = []
 // What the mocked getAgentTape reports as `running` (per-conversation,
 // covering interactive runs the agent rows never see).
 let tapeRunning = false
+// #1182 review round 3: when set, the mocked getAgentTape REJECTS -
+// a failed status check is unknown, not "finished".
+let tapeFail = false
+let tapeAttempts = 0
 vi.mock('./runHub', () => ({
   hubSubscribe: vi.fn((cid: number) => {
     subscribeCalls.push(cid)
@@ -53,11 +57,15 @@ vi.mock('./api', async (importOriginal) => {
     // #1182 review round 2: the reconnect reconciler asks the tape poll
     // for the conversation's authoritative running flag. Each test
     // programs it via tapeRunning below.
-    getAgentTape: vi.fn(async () => ({
-      running: tapeRunning,
-      offset: 0,
-      events: [],
-    })),
+    getAgentTape: vi.fn(async () => {
+      tapeAttempts += 1
+      if (tapeFail) throw new Error('tape down')
+      return {
+        running: tapeRunning,
+        offset: 0,
+        events: [],
+      }
+    }),
   }
 })
 
@@ -76,6 +84,8 @@ describe('RunHubMirror (#1182)', () => {
     unsubscribeCalls = []
     reconcileCalls = []
     tapeRunning = false
+    tapeFail = false
+    tapeAttempts = 0
   })
 
   afterEach(() => {
@@ -281,6 +291,56 @@ describe('RunHubMirror (#1182)', () => {
         throw new Error('delta lost while run was active')
       }
     })
+  })
+
+  it('a failed tape request keeps the live state and retries', async () => {
+    const useAgent = await mount()
+    // #1182 review round 3: the reconnect reconciler's tape request
+    // FAILS while an interactive run is active. The failure is
+    // UNKNOWN, not "finished": the live status and placeholder must
+    // survive, and the reconciliation must be retried.
+    tapeFail = true
+    useAgent.setState({
+      agents: [] as never,
+      statusByConv: { '42': 'thinking' },
+    })
+    const placeholder = useAgent.getState().appendAssistantPlaceholder('42')
+    expect(reconcileCalls.length).toBe(1)
+    reconcileCalls[0]()
+    // The first attempt failed; retries follow on a timer.
+    await waitFor(() => {
+      if (tapeAttempts < 2) throw new Error('no retry after the failure')
+    })
+    expect(useAgent.getState().statusByConv['42']).toBe('thinking')
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    expect(msgs.some((m) => m.id === placeholder)).toBe(true)
+  })
+
+  it('reconciles once a retried tape request succeeds', async () => {
+    const useAgent = await mount()
+    // The first tape request fails, the retry succeeds and reports the
+    // run finished: the reconciliation completes on the retry.
+    tapeFail = true
+    useAgent.setState({
+      agents: [] as never,
+      statusByConv: { '42': 'thinking' },
+    })
+    const placeholder = useAgent.getState().appendAssistantPlaceholder('42')
+    reconcileCalls[0]()
+    await waitFor(() => {
+      if (tapeAttempts < 2) throw new Error('no retry yet')
+    })
+    // Still live while the status is unknown.
+    expect(useAgent.getState().statusByConv['42']).toBe('thinking')
+    // The retry succeeds with the run finished.
+    tapeFail = false
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('retry did not settle the status')
+      }
+    })
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    expect(msgs.some((m) => m.id === placeholder)).toBe(false)
   })
 
   it('a mirrored done settles status and reconciles', async () => {

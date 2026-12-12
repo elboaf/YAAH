@@ -6066,31 +6066,43 @@ export function RunHubMirror() {
       // deltas would target a removed id and be lost). The tape poll's
       // `running` covers every run in the conversation (interactive and
       // scheduled), so it is the authoritative completion check.
-      Promise.all([
-        getMessages(conversationId),
-        getAgentTape(conversationId, 0).catch(() => null),
-      ])
-        .then(([rows, tape]) => {
-          const st2 = useAgent.getState()
-          const stillRunning =
-            tape?.running ??
-            st2.agents.some(
-              (a) => a.running && a.conversation_id === conversationId,
-            )
-          if (stillRunning || st2.runLiveByConv[key]) {
+      // A FAILED tape request is UNKNOWN, not "finished": falling back
+      // to the scheduled-agent rows could settle an active interactive
+      // run as idle and drop its live placeholder (#1182 review round
+      // 3). Retry a bounded number of times; while the status stays
+      // unknown, leave the live state alone rather than guess.
+      const reconcile = (attempt: number) => {
+        Promise.all([
+          getMessages(conversationId),
+          getAgentTape(conversationId, 0),
+        ])
+          .then(([rows, tape]) => {
+            const st2 = useAgent.getState()
+            const stillRunning =
+              tape?.running ??
+              st2.agents.some(
+                (a) => a.running && a.conversation_id === conversationId,
+              )
+            if (stillRunning || st2.runLiveByConv[key]) {
+              st2.loadHistory(conversationId, rows)
+              return
+            }
+            // A finished run: settle the stale status and drop the
+            // placeholder BEFORE the reload - loadHistory replaces the
+            // temporary row with the persisted ones, and a later run in
+            // this conversation must open a NEW row (streaming into the
+            // removed id would be silently dropped).
+            curId = null
+            st2.setStatus(key, 'idle')
             st2.loadHistory(conversationId, rows)
-            return
-          }
-          // A finished run: settle the stale status and drop the
-          // placeholder BEFORE the reload - loadHistory replaces the
-          // temporary row with the persisted ones, and a later run in
-          // this conversation must open a NEW row (streaming into the
-          // removed id would be silently dropped).
-          curId = null
-          st2.setStatus(key, 'idle')
-          st2.loadHistory(conversationId, rows)
-        })
-        .catch(() => {})
+          })
+          .catch(() => {
+            if (attempt < 2) {
+              setTimeout(() => reconcile(attempt + 1), 250)
+            }
+          })
+      }
+      reconcile(0)
     })
     return () => {
       off()

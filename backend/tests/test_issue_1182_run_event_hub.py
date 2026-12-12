@@ -56,9 +56,11 @@ def _lan(monkeypatch):
                  "lan_hosting": {"enabled": True, "port": 8766}})
     monkeypatch.setattr(lan_host, "suppressed", lambda: False)
     lan_host._sessions.clear()
+    lan_host._socket_sessions.clear()
     lan_host._loaded = True
     yield
     lan_host._sessions.clear()
+    lan_host._socket_sessions.clear()
     save_config(saved)
 
 
@@ -515,6 +517,97 @@ def test_ws_lan_listener_closes_a_revoked_session_socket(_lan):
                 pass
     assert hub.subscriber_count(CONV) == 0
     assert hub.subscriber_count(CONV + 1) == 0
+
+
+def test_revocation_cuts_delivery_without_another_frame(_lan):
+    # #1182 review: a revoked device's open socket keeps NO feed - the
+    # delivery gate is tripped by the revocation itself, no further
+    # client frame needed, and the socket is closed and unregistered.
+    # A VALID paired client on another socket still receives events.
+    #
+    # The fan-out runs on the TestClient portal's loop (the same loop
+    # that owns both sockets): a fanout from ANY other thread has no
+    # running loop and the hub drops the event by design.
+    token = _pair()
+    token2 = _pair()
+
+    with TestClient(_lan_dispatch_app(),
+                    base_url="http://desktop-ip:8766") as client:
+        with client.websocket_connect(f"/ws?token={token}") as ws:
+            ws.send_text(json.dumps({"type": "subscribe",
+                                     "conversation_id": CONV}))
+            ack = json.loads(ws.receive_text())
+            assert ack == {"type": "subscribed", "conversation_id": CONV}
+            # A second, valid paired client stays subscribed.
+            with client.websocket_connect(
+                    f"/ws?token={token2}") as ws2:
+                ws2.send_text(json.dumps({"type": "subscribe",
+                                          "conversation_id": CONV}))
+                ack2 = json.loads(ws2.receive_text())
+                assert ack2["type"] == "subscribed"
+                assert hub.subscriber_count(CONV) == 2
+
+                # Revoke the first device only (the public rows
+                # never carry the token; match by creation order -
+                # the victim paired first).
+                sessions = lan_host.list_sessions()
+                assert len(sessions) == 2
+                victim = sessions[0]
+                assert lan_host.revoke_session(victim["id"]) is True
+
+                # The revoked socket is unregistered everywhere and
+                # its delivery gate is tripped.
+                assert hub.subscriber_count(CONV) == 1
+                assert not lan_host._socket_sessions.get(token)
+
+                # Fan out on the portal's loop: the revoked socket
+                # must receive NOTHING, the valid client still does.
+                async def _fanout():
+                    hub.fanout_line(CONV,
+                                    json.dumps({"type": "text",
+                                                "text": "hi"}))
+                client.portal.call(_fanout)
+                frame = json.loads(ws2.receive_text())
+                assert frame["type"] == "run_event"
+                assert frame["event"] == {"type": "text", "text": "hi"}
+                assert hub.subscriber_count(CONV) == 1
+
+
+def test_delivery_gate_drops_a_revoked_session_even_when_queued():
+    # The gate is checked at DELIVERY time, not just at fan-out: a send
+    # queued onto the owner loop before the revocation must not fire
+    # afterwards (#1182 review).
+    async def scenario():
+        got = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_send(payload):
+            started.set()
+            await release.wait()
+            got.append(payload)
+
+        async def close():
+            pass
+
+        session = {"send": slow_send, "close": close, "loop": None}
+        hub.subscribe(CONV, session)
+        task = asyncio.create_task(
+            hub._send_guarded(session, json.dumps({"type": "text"})))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        # Revoke while the send is IN FLIGHT (past the gate, inside the
+        # await): the frame is already on the wire - that is inherent to
+        # an in-flight send. What the gate must guarantee is that no
+        # FURTHER delivery happens and the socket is closed.
+        hub.revoke_session(session)
+        release.set()
+        await task
+        assert hub.subscriber_count(CONV) == 0
+        # A second frame queued AFTER the revocation never delivers.
+        await hub._send_guarded(session, json.dumps({"type": "text"}))
+        assert got == [json.dumps({"type": "text"})]  # only the in-flight one
+
+    asyncio.run(scenario())
 
 
 def test_ws_lan_listener_accepts_a_paired_token_with_matching_origin(_lan):

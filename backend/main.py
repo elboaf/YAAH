@@ -2166,6 +2166,14 @@ async def ws_run_events(websocket: WebSocket):
     # loses its feed the moment its session is revoked (#1182 review).
     # A primary-listener socket has no session to revalidate.
     token_for_auth = (lan_session or {}).get("token", "") if on_lan else ""
+    # Register the session against its token so a revocation cuts this
+    # open socket immediately - the hub trips the delivery gate and
+    # closes it, with no further frame from the client needed (#1182
+    # review). Unregistered when the socket dies (the finally below).
+    if on_lan and token_for_auth:
+        from backend.agent import lan_host as _lan_host_mod
+
+        _lan_host_mod.register_socket_sessions(token_for_auth, session)
 
     def _session_still_valid() -> bool:
         if not on_lan:
@@ -2238,6 +2246,11 @@ async def ws_run_events(websocket: WebSocket):
         # coroutine tracked - a send-failure race can leave registrations
         # behind), so a dead socket never receives another frame.
         hub_mod.drop_session(session)
+        if on_lan and token_for_auth:
+            from backend.agent import lan_host as _lan_host_mod
+
+            _lan_host_mod.unregister_socket_sessions(
+                token_for_auth, session)
 
 
 @app.get("/api/agents/tape")
