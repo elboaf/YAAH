@@ -486,10 +486,65 @@ async def test_interactive_run_records_into_the_tape_for_catch_up(monkeypatch):
         # stream is untouched (dual-path).
         types = [ev["type"] for ev in snap["events"]]
         assert types == ["text", "done"]
+        # #1182 review round 2: the run is OVER, so the tape must not
+        # report it as still running - a mirror reconciling a reconnect
+        # against `running` would otherwise keep a stale thinking state.
+        assert snap["running"] is False
         parsed = [json.loads(line) for line in lines]
         assert [ev["type"] for ev in parsed] == ["text", "done"]
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_tape_running_flag_tracks_an_interactive_run(monkeypatch):
+    # #1182 review round 2: the tape's `running` flag answers for ANY
+    # run in the conversation. The interactive buffer used to keep
+    # running=True forever (only the scheduler fire's finally cleared
+    # it), so a reconnect reconciler could never tell a finished
+    # interactive run from a still-active one.
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_claimed(*args, **kwargs):
+        started.set()
+        await release.wait()
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    async def scenario():
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        agent_loop._running_convs.discard(CONV)
+        gen = agent_loop.run_agent(CONV, "hi", "", persist_user=False)
+        task = asyncio.ensure_future(_drain(gen))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # Mid-run: the tape reports the conversation as running.
+        assert scheduler_mod.tape_snapshot(CONV)["running"] is True
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
+        # Run over: the flag is cleared AND the claim released - the
+        # buffer must not read as running anymore.
+        assert scheduler_mod.tape_snapshot(CONV)["running"] is False
+
+    async def _drain(gen):
+        async for _ in gen:
+            pass
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        agent_loop._running_convs.discard(CONV)
 
 
 def test_ws_lan_listener_refuses_a_cross_origin_handshake(_lan):

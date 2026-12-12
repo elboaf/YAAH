@@ -6059,18 +6059,34 @@ export function RunHubMirror() {
     const offReconnect = hubOnReconnect(() => {
       const s = useAgent.getState()
       if (s.runLiveByConv[key]) return  // this client owns the live stream
-      getMessages(conversationId)
-        .then((rows) => {
+      // #1182 review round 2: the agent rows only carry SCHEDULED-agent
+      // conversations - an interactive run another client started has no
+      // row, so the row scan below could settle a still-running
+      // interactive chat as idle and drop its live placeholder (later
+      // deltas would target a removed id and be lost). The tape poll's
+      // `running` covers every run in the conversation (interactive and
+      // scheduled), so it is the authoritative completion check.
+      Promise.all([
+        getMessages(conversationId),
+        getAgentTape(conversationId, 0).catch(() => null),
+      ])
+        .then(([rows, tape]) => {
           const st2 = useAgent.getState()
-          // The run may STILL be running (the socket dropped mid-run):
-          // keep the live status, just refresh the rows.
-          const stillRunning = st2.agents.some(
-            (a) => a.running && a.conversation_id === conversationId,
-          )
+          const stillRunning =
+            tape?.running ??
+            st2.agents.some(
+              (a) => a.running && a.conversation_id === conversationId,
+            )
           if (stillRunning || st2.runLiveByConv[key]) {
             st2.loadHistory(conversationId, rows)
             return
           }
+          // A finished run: settle the stale status and drop the
+          // placeholder BEFORE the reload - loadHistory replaces the
+          // temporary row with the persisted ones, and a later run in
+          // this conversation must open a NEW row (streaming into the
+          // removed id would be silently dropped).
+          curId = null
           st2.setStatus(key, 'idle')
           st2.loadHistory(conversationId, rows)
         })

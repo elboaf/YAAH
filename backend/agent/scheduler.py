@@ -95,12 +95,29 @@ _TAPE_VALUE_CAP = 2000
 
 def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     """Events appended to conv_id's buffer after index `after`, plus the
-    run state. `offset` lets the caller resume without re-fetching."""
+    run state. `offset` lets the caller resume without re-fetching.
+
+    #1182 review round 2: `running` answers for ANY run in the
+    conversation, not just a scheduled fire. The buffer's running flag
+    is stamped True by both owners (the scheduler fire and run_agent's
+    interactive claim) but only the scheduler's finally clears it - an
+    interactive run would leave the flag stuck True and read as "still
+    running" forever. The live claim set (agent_is_running) is the
+    authoritative answer for interactive runs; a fire keeps the buffer
+    flag while its own task owns the conversation."""
+    from backend.agent.loop import agent_is_running
+
     buf = _tape_buffers.get(conv_id)
     if buf is None:
-        return {"running": False, "offset": after, "events": []}
+        # No buffer: only a claimed run (interactive or a fire about to
+        # stamp) can be running.
+        return {"running": agent_is_running(conv_id), "offset": after, "events": []}
     return {
-        "running": buf["running"],
+        # The buffer flag is authoritative while its owner runs (the
+        # scheduler finally clears it); the live claim set catches the
+        # interactive run, whose own finally clears its owner-tagged
+        # buffer. Either True means a run is in flight.
+        "running": buf["running"] or agent_is_running(conv_id),
         "offset": buf["seq"],
         "events": buf["events"][max(0, after - (buf["seq"] - len(buf["events"]))):],
     }

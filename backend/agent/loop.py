@@ -2730,7 +2730,7 @@ async def run_agent(
     from backend.agent import scheduler as scheduler_mod
 
     scheduler_mod._tape_buffers[conversation_id] = {
-        "seq": 0, "running": True, "events": [],
+        "seq": 0, "running": True, "events": [], "owner": "interactive",
     }
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
@@ -2787,6 +2787,21 @@ async def run_agent(
                 scheduler_mod._tape_append(conversation_id, _ev)
             yield event
     finally:
+        # #1182 review round 2: the interactive run owns the tape buffer
+        # it stamped above - clear ITS running flag here, so the tape
+        # poll's `running` (and the mirror's reconnect reconciliation
+        # that reads it) never sees a finished interactive run as still
+        # running. A scheduled fire re-stamps its own buffer before
+        # relaying, so this only settles the buffer run_agent started.
+        from backend.agent import scheduler as scheduler_mod
+
+        _ibuf = scheduler_mod._tape_buffers.get(conversation_id)
+        if _ibuf is not None:
+            # A scheduled fire re-stamps the buffer at ITS start, so a
+            # buffer created after this run's claim belongs to a fire
+            # that already owns the conversation - leave its flag alone.
+            if _ibuf.get("owner") == "interactive":
+                _ibuf["running"] = False
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)

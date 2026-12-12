@@ -20,6 +20,9 @@ let subscribeCalls: number[] = []
 let unsubscribeCalls: number[] = []
 
 let reconcileCalls: Array<() => void> = []
+// What the mocked getAgentTape reports as `running` (per-conversation,
+// covering interactive runs the agent rows never see).
+let tapeRunning = false
 vi.mock('./runHub', () => ({
   hubSubscribe: vi.fn((cid: number) => {
     subscribeCalls.push(cid)
@@ -47,6 +50,14 @@ vi.mock('./api', async (importOriginal) => {
   return {
     ...orig,
     getMessages: vi.fn(async () => []),
+    // #1182 review round 2: the reconnect reconciler asks the tape poll
+    // for the conversation's authoritative running flag. Each test
+    // programs it via tapeRunning below.
+    getAgentTape: vi.fn(async () => ({
+      running: tapeRunning,
+      offset: 0,
+      events: [],
+    })),
   }
 })
 
@@ -64,6 +75,7 @@ describe('RunHubMirror (#1182)', () => {
     subscribeCalls = []
     unsubscribeCalls = []
     reconcileCalls = []
+    tapeRunning = false
   })
 
   afterEach(() => {
@@ -221,17 +233,52 @@ describe('RunHubMirror (#1182)', () => {
     expect(tape).not.toContain('bash ls')
   })
 
-  it('reconciles the open chat after a dropped-then-reopened socket', async () => {
+  it('reconciles the open chat after a dropped-then-reopened socket (run finished)', async () => {
     const useAgent = await mount()
     // A run ended while the socket was down: the store kept a stale
-    // thinking status. The reconnect callback must settle it and reload
-    // the persisted rows (#1182 review).
+    // thinking status AND a half-rendered placeholder. The tape says the
+    // conversation is no longer running; the reconnect callback must
+    // settle the status, drop the placeholder, and reload the persisted
+    // rows (#1182 review).
+    tapeRunning = false
+    const placeholder = useAgent.getState().appendAssistantPlaceholder('42')
     useAgent.setState({ statusByConv: { '42': 'thinking' } })
     expect(reconcileCalls.length).toBe(1)
     reconcileCalls[0]()
     await waitFor(() => {
       if (useAgent.getState().statusByConv['42'] !== 'idle') {
         throw new Error('reconnect did not settle the status')
+      }
+    })
+    // The finished run's placeholder is gone (curId reset + reload): a
+    // later run must open a NEW row, never stream into the removed id.
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    expect(msgs.some((m) => m.id === placeholder)).toBe(false)
+  })
+
+  it('keeps the live status when the tape reports an interactive run still active', async () => {
+    const useAgent = await mount()
+    // Another client's INTERACTIVE run is still active while this
+    // client's socket dropped and reopened. The agent rows carry no
+    // scheduled agent for the conversation, so the old row scan would
+    // wrongly settle it - the tape's running flag must keep the live
+    // status and the placeholder intact (#1182 review round 2).
+    tapeRunning = true
+    useAgent.setState({
+      agents: [] as never,
+      statusByConv: { '42': 'thinking' },
+    })
+    expect(reconcileCalls.length).toBe(1)
+    reconcileCalls[0]()
+    await new Promise((r) => setTimeout(r, 100))
+    expect(useAgent.getState().statusByConv['42']).toBe('thinking')
+    // And a mirrored text frame still streams into the placeholder.
+    emit(42, { type: 'text', text: 'still working' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      const joined = msgs.map((m) => m.content).join('')
+      if (!joined.includes('still working')) {
+        throw new Error('delta lost while run was active')
       }
     })
   })
