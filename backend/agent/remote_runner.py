@@ -240,14 +240,17 @@ async def run_remote_turn(
             owner_id, conversation_id, user_text, workspace,
             model_override, effort_override,
         ):
-            # #1182: the hub fan-out tap for remote turns. Remote
-            # conversation ids are owner-qualified strings and have no
-            # local subscribers, so the hub's key coercion drops them
-            # without error; the tap exists so the shape stays one tap
-            # per run path (the settled design).
-            from backend.agent import hub as hub_mod
-
-            hub_mod.fanout_line(conversation_id, event)
+            # #1182 review (Major): NO hub tap here. A remote turn's
+            # conversation id is the OWNER's raw id (often a plain
+            # number like "7"); the hub would int()-coerce it and fan
+            # the turn's text, tool args and terminal events out to
+            # every client subscribed to LOCAL conversation 7 - a
+            # cross-owner leak. Remote live-follow is deferred (#1183);
+            # when it lands, the tap must use an owner-qualified hub key
+            # end to end (never a bare remote id). The settled design's
+            # "one tap per run path" shape keeps its meaning: every run
+            # path funnels events through ONE place - the remote path's
+            # place is here, owner-qualified, not the local namespace.
             yield event
     finally:
         await remote_runs.release(owner_id, conversation_id)

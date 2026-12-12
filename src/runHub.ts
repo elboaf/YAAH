@@ -26,6 +26,11 @@ let connecting = false
 let closedByUs = false
 let reconnectDelay = 1000
 let reconnectTimer: number | null = null
+// Set when the socket dropped (not by us): the next successful open must
+// reconcile - a run may have ended while the socket was down, and the
+// hub never replays, so the store has to recover from REST (the mirror
+// subscribes this callback).
+let droppedSinceOpen = false
 
 // Subscriptions the client WANTS (the open conversation). The socket
 // re-sends these on every (re)connect; unsubscribe removes them.
@@ -53,8 +58,35 @@ function sendFrame(obj: Record<string, unknown>) {
   }
 }
 
+// Reconcile hook: the mirror registers a callback fired after a
+// (re)connect that followed a DROP - it re-pulls the open conversation's
+// state from REST so a run that ended while the socket was down does
+// not leave a stale thinking status or a half-rendered placeholder.
+const reconcileCallbacks = new Set<() => void>()
+
+export function hubOnReconnect(fn: () => void): () => void {
+  reconcileCallbacks.add(fn)
+  return () => reconcileCallbacks.delete(fn)
+}
+
+function fireReconcile() {
+  for (const fn of [...reconcileCallbacks]) {
+    try {
+      fn()
+    } catch {
+      // One bad reconciler must not block the others.
+    }
+  }
+}
+
 function connect() {
-  if (connecting) return
+  // Reuse a LIVE socket: a conversation change (or a re-subscribe) must
+  // never open a second connection while one is open or opening - the
+  // old socket would stay subscribed and every frame would be delivered
+  // twice (#1182 review).
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return
+  }
   connecting = true
   closedByUs = false
   let socket: WebSocket
@@ -72,6 +104,12 @@ function connect() {
     // Re-subscribe everything this client wants after a (re)connect.
     for (const convId of wanted) {
       sendFrame({ type: 'subscribe', conversation_id: convId })
+    }
+    // A reconnect after a drop: reconcile missed state (the hub is a
+    // live tail; it never replays what the socket missed).
+    if (droppedSinceOpen) {
+      droppedSinceOpen = false
+      fireReconcile()
     }
   }
   socket.onmessage = (ev) => {
@@ -93,7 +131,10 @@ function connect() {
   socket.onclose = () => {
     connecting = false
     if (ws === socket) ws = null
-    if (!closedByUs) scheduleReconnect()
+    if (!closedByUs) {
+      droppedSinceOpen = true
+      scheduleReconnect()
+    }
   }
   socket.onerror = () => {
     // onclose follows; nothing to do here.
@@ -138,9 +179,11 @@ export function hubResetForTests() {
     reconnectTimer = null
   }
   reconnectDelay = 1000
+  droppedSinceOpen = false
   ws?.close()
   ws = null
   connecting = false
   wanted.clear()
   listeners.clear()
+  reconcileCallbacks.clear()
 }

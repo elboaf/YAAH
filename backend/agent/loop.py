@@ -2720,6 +2720,19 @@ async def run_agent(
     # generation, B's exit no longer matches and is claimed-and-dropped).
     from backend.agent import detached as detached_mod
 
+    # #1182 review (Major): the tape is the reconnect catch-up source
+    # (ADR-0035) and it used to exist only for scheduled fires - a
+    # mirror client whose socket dropped mid-run could not recover the
+    # missing events. Start the buffer HERE, inside the successful-claim
+    # body: a refused or busy attempt never touches it, and the fire
+    # path's own buffer creation below simply re-stamps it (same shape,
+    # no double events - the relay is the only writer).
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[conversation_id] = {
+        "seq": 0, "running": True, "events": [],
+    }
+
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
     # would drop sibling detached spawns' completions just the same.
@@ -2755,6 +2768,23 @@ async def run_agent(
             from backend.agent import hub as hub_mod
 
             hub_mod.fanout_line(conversation_id, event)
+            # #1182 review (Major): the tape is the reconnect catch-up
+            # source, and it used to exist only for scheduled fires -
+            # an interactive run's events vanished for a client whose
+            # socket dropped mid-run (the hub never replays). Record
+            # every event into the per-conversation buffer the tape poll
+            # reads (started above, inside the successful-claim body).
+            # A scheduled fire re-stamps its own buffer before this
+            # generator starts and relays through its own append after
+            # it - one owner per fire, no double entries.
+            from backend.agent import scheduler as scheduler_mod
+
+            try:
+                _ev = json.loads(event)
+            except (ValueError, TypeError):
+                _ev = None
+            if isinstance(_ev, dict) and conversation_id in scheduler_mod._tape_buffers:
+                scheduler_mod._tape_append(conversation_id, _ev)
             yield event
     finally:
         unregister_run_loop(conversation_id)

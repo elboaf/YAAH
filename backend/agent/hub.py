@@ -21,8 +21,9 @@ import logging
 log = logging.getLogger(__name__)
 
 # conversation id -> open client sessions subscribed to it (a list: a
-# session is a dict with a "send" coroutine callable and the conversation
-# id, so unhashable). Duplicates are impossible: subscribe() checks.
+# session is a dict with a "send" coroutine callable and its owning
+# event loop, so unhashable). Duplicates are impossible: subscribe()
+# checks. drop_session() removes a session from every registration.
 _subscribers: dict[int, list] = {}
 
 # Bound on one send: a client that stops reading must never wedge the
@@ -44,6 +45,18 @@ def unsubscribe(conversation_id: int, session) -> None:
         subs.remove(session)
     if not subs:
         _subscribers.pop(int(conversation_id), None)
+
+
+def drop_session(session) -> None:
+    """Remove a session from EVERY conversation registration it holds.
+
+    The route registers one session under many conversation ids, so a
+    send failure or a disconnect must clean up socket-wide: relying on
+    any single conversation id would leave the dead socket subscribed
+    (and later events would keep scheduling sends for it).
+    """
+    for cid in list(_subscribers.keys()):
+        unsubscribe(cid, session)
 
 
 def subscriber_count(conversation_id: int) -> int:
@@ -90,13 +103,33 @@ def _fanout_line(conversation_id: int, line: str) -> None:
         ensure_ascii=False,
     )
     try:
-        loop = asyncio.get_running_loop()
+        _running = asyncio.get_running_loop()
     except RuntimeError:
         log.debug("hub: no running loop; event dropped conv=%s", conversation_id)
         return
     for session in list(subs):
+        # Deliver each frame on the loop that OWNS the socket. The
+        # publisher runs on the primary loop; a LAN socket's send awaits
+        # a Uvicorn protocol bound to the LAN server thread's loop
+        # (lan_host serves it in its own thread), and awaiting that from
+        # the primary loop touches a loop-bound primitive from the wrong
+        # loop (a paused transport's writable Event belongs to the LAN
+        # loop). The session records its owning loop at subscribe time;
+        # a cross-loop delivery is scheduled onto it via
+        # run_coroutine_threadsafe (its own send timeout applies there).
+        owner = session.get("loop")
+        if owner is not None and owner is not _running:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    _send_guarded(session, payload), owner
+                )
+            except RuntimeError:
+                # The owner loop is closed: drop this client - the
+                # socket dies with it, and the client reconnects.
+                drop_session(session)
+            continue
         try:
-            loop.create_task(_send_guarded(session, payload))
+            _running.create_task(_send_guarded(session, payload))
         except RuntimeError:
             # Loop closing under us - the run ended with the process.
             return
@@ -109,9 +142,11 @@ async def _send_guarded(session, payload: str) -> None:
         await asyncio.wait_for(session["send"](payload),
                                timeout=SEND_TIMEOUT_S)
     except Exception:  # noqa: BLE001 - any send failure drops the client
-        # The session dict carries its conversation id: unsubscribe
-        # exactly the registration it belongs to.
-        unsubscribe(session["conversation_id"], session)
+        # Socket-wide cleanup: one session may be registered under many
+        # conversations, and a dead socket must stop receiving all of
+        # them (the route closes the socket itself; the client
+        # reconnects and catches up from the tape).
+        drop_session(session)
 
 
 def reset() -> None:

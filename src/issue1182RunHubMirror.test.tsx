@@ -19,6 +19,7 @@ let listeners: Array<(f: Frame) => void> = []
 let subscribeCalls: number[] = []
 let unsubscribeCalls: number[] = []
 
+let reconcileCalls: Array<() => void> = []
 vi.mock('./runHub', () => ({
   hubSubscribe: vi.fn((cid: number) => {
     subscribeCalls.push(cid)
@@ -30,6 +31,12 @@ vi.mock('./runHub', () => ({
     listeners.push(listener)
     return () => {
       listeners = listeners.filter((l) => l !== listener)
+    }
+  }),
+  hubOnReconnect: vi.fn((fn: () => void) => {
+    reconcileCalls.push(fn)
+    return () => {
+      reconcileCalls = reconcileCalls.filter((f) => f !== fn)
     }
   }),
   hubResetForTests: vi.fn(),
@@ -56,6 +63,7 @@ describe('RunHubMirror (#1182)', () => {
     listeners = []
     subscribeCalls = []
     unsubscribeCalls = []
+    reconcileCalls = []
   })
 
   afterEach(() => {
@@ -151,6 +159,81 @@ describe('RunHubMirror (#1182)', () => {
     await new Promise((r) => setTimeout(r, 50))
     const msgs = useAgent.getState().messagesByConv['42'] ?? []
     expect(msgs.map((m) => m.content).join('')).not.toContain('duplicate')
+  })
+
+  it('captures a mirrored say briefing without starting audio', async () => {
+    const useAgent = await mount()
+    emit(42, { type: 'say', text: 'Run finished, all green.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.say)) throw new Error('say not captured yet')
+    })
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    expect(msgs.find((m) => m.say)?.say).toBe('Run finished, all green.')
+  })
+
+  it('a second mirrored run opens a fresh row after the first ended', async () => {
+    const useAgent = await mount()
+    // First run: text, then terminal. loadHistory replaces the rows with
+    // the persisted ones (the mocked getMessages returns []).
+    emit(42, { type: 'text', text: 'first run' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.map((m) => m.content).join('').includes('first run')) {
+        throw new Error('first run not mirrored yet')
+      }
+    })
+    emit(42, { type: 'done' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('not idle yet')
+      }
+    })
+    // Second run in the SAME conversation: its text must land on a new
+    // row, not on the placeholder loadHistory just replaced (#1182 review).
+    emit(42, { type: 'text', text: 'second run' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.map((m) => m.content).join('').includes('second run')) {
+        throw new Error('second run not mirrored yet')
+      }
+    })
+  })
+
+  it('a mirrored running scheduled fire does not double-append tape', async () => {
+    const useAgent = await mount()
+    // The agent row is RUNNING: AgentChatLiveFollow's tape poll owns the
+    // telemetry, so the hub mirror must not append the same chunk (#1182
+    // review - appendTape concatenates without dedup).
+    useAgent.setState({
+      agents: [{ running: true, conversation_id: 42 }] as never,
+    })
+    emit(42, { type: 'thinking', text: 'pondering the tape' })
+    emit(42, {
+      type: 'tool_start',
+      name: 'bash',
+      call_id: 't1',
+      args: { command: 'ls' },
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(tape).not.toContain('pondering the tape')
+    expect(tape).not.toContain('bash ls')
+  })
+
+  it('reconciles the open chat after a dropped-then-reopened socket', async () => {
+    const useAgent = await mount()
+    // A run ended while the socket was down: the store kept a stale
+    // thinking status. The reconnect callback must settle it and reload
+    // the persisted rows (#1182 review).
+    useAgent.setState({ statusByConv: { '42': 'thinking' } })
+    expect(reconcileCalls.length).toBe(1)
+    reconcileCalls[0]()
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('reconnect did not settle the status')
+      }
+    })
   })
 
   it('a mirrored done settles status and reconciles', async () => {

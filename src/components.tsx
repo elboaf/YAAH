@@ -108,7 +108,7 @@ import {
 } from './api'
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
-import { hubSubscribe, hubUnsubscribe, hubOnEvent } from './runHub'
+import { hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -5931,11 +5931,24 @@ export function RunHubMirror() {
         st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
         st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
         st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+        // Reset the run-local placeholder BEFORE the reload: loadHistory
+        // replaces the temporary row with the persisted ones, so a later
+        // run in the same conversation must open a NEW row - streaming
+        // into the removed id would be silently dropped (#1182 review).
+        curId = null
         getMessages(conversationId)
           .then((rows) => useAgent.getState().loadHistory(conversationId, rows))
           .catch(() => {})
         return
       }
+      // #1182 review: the tape poll owns a RUNNING scheduled fire's
+      // telemetry (AgentChatLiveFollow drains the same events from REST
+      // and appends tape chunks); the hub must not append the same tool
+      // and thinking events a second time - appendTape concatenates
+      // without dedup. The mirror still owns status and rows.
+      const agentRunning = useAgent.getState().agents.some(
+        (a) => a.running && a.conversation_id === conversationId,
+      )
       if (ev.type === 'model_call') {
         st.setStatus(key, 'thinking')
         return
@@ -5961,8 +5974,10 @@ export function RunHubMirror() {
       } else if (ev.type === 'tool_start') {
         st.setStatus(key, 'running-tool')
         st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
-        const chunk = tapeChunkForEvent(ev)
-        if (chunk) st.appendTape(key, chunk)
+        if (!agentRunning) {
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
         if (ev.name === 'ask_user') {
           const a = (ev.args ?? {}) as {
             question?: string
@@ -5986,13 +6001,17 @@ export function RunHubMirror() {
       } else if (ev.type === 'tool_progress') {
         if (ev.chunk) {
           st.appendToolOutput(key, curId, ev.call_id ?? '', ev.chunk)
-          const chunk = tapeChunkForEvent(ev)
-          if (chunk) st.appendTape(key, chunk)
+          if (!agentRunning) {
+            const chunk = tapeChunkForEvent(ev)
+            if (chunk) st.appendTape(key, chunk)
+          }
         }
       } else if (ev.type === 'tool_result') {
         st.finishToolCall(key, curId, ev.call_id ?? '', ev.result, ev.duration_ms)
-        const chunk = tapeChunkForEvent(ev)
-        if (chunk) st.appendTape(key, chunk)
+        if (!agentRunning) {
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
         if (ev.name === 'ask_user') {
           st.setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
         }
@@ -6000,8 +6019,18 @@ export function RunHubMirror() {
           st.setPendingPlanApproval((p) => (p && p.callId === ev.call_id ? null : p))
         }
       } else if (ev.type === 'thinking') {
-        const chunk = tapeChunkForEvent(ev)
-        if (chunk) st.appendTape(key, chunk)
+        if (!agentRunning) {
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
+      } else if (ev.type === 'say') {
+        // #1182 review: a say event carries the run's spoken briefing;
+        // capture it on the mirrored placeholder so say-only output has
+        // a body before terminal reconciliation - WITHOUT starting any
+        // audio (the initiating client owns the voice; a mirrored
+        // briefing is captured silently, like the store's setSay).
+        if (curId === null) curId = st.appendAssistantPlaceholder(key)
+        st.setSay(key, curId, ev.text ?? '')
       } else if (ev.type === 'approval_request') {
         st.setStatus(key, 'running-tool')
         st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
@@ -6023,8 +6052,33 @@ export function RunHubMirror() {
       // A mirrored ask_user card can be answered on ANY client; the
       // answer rides REST and the tool_result above closes the card.
     })
+    // A reconnect after a drop: the hub never replays, so a run that
+    // ended while the socket was down would leave a stale thinking
+    // status and a half-rendered placeholder. Re-pull the persisted
+    // state once per dropped-then-reopened socket (#1182 review).
+    const offReconnect = hubOnReconnect(() => {
+      const s = useAgent.getState()
+      if (s.runLiveByConv[key]) return  // this client owns the live stream
+      getMessages(conversationId)
+        .then((rows) => {
+          const st2 = useAgent.getState()
+          // The run may STILL be running (the socket dropped mid-run):
+          // keep the live status, just refresh the rows.
+          const stillRunning = st2.agents.some(
+            (a) => a.running && a.conversation_id === conversationId,
+          )
+          if (stillRunning || st2.runLiveByConv[key]) {
+            st2.loadHistory(conversationId, rows)
+            return
+          }
+          st2.setStatus(key, 'idle')
+          st2.loadHistory(conversationId, rows)
+        })
+        .catch(() => {})
+    })
     return () => {
       off()
+      offReconnect()
       // The subscription follows the open chat: leaving the conversation
       // unsubscribes it (the socket itself stays for the next chat).
       hubUnsubscribe(conversationId)

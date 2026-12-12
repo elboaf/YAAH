@@ -389,6 +389,10 @@ async def _run_and_settle(
     from backend.agent.loop import run_agent
 
     ok, error_text = True, ""
+    # #1182 review: re-stamp the buffer for THIS fire. An interactive
+    # run in the same conversation may have left a finished buffer
+    # behind (run_agent records into it while a buffer exists); the
+    # fresh stamp clears the stale events and re-arms running=True.
     _tape_buffers[conv_id] = {"seq": 0, "running": True, "events": []}
     try:
         async for line in run_agent(

@@ -10,6 +10,12 @@ The load-bearing guarantees under test:
    resolver + exact-origin gate as the M11 image channel).
 4. The socket is a live tail only: subscribe/unsubscribe frames drive the
    hub registry, and a disconnect drops every subscription.
+5. Review-round guarantees (#1182 review): a non-loopback primary-listener
+   client needs the host passphrase; an Origin header is checked on BOTH
+   listeners (ws -> http conversion); a revoked LAN session loses its
+   open socket's feed; drop_session removes a session from every
+   registration; an interactive run records its events into the tape so a
+   reconnecting client can catch up.
 """
 
 import asyncio
@@ -240,6 +246,250 @@ def test_ws_lan_listener_accepts_a_paired_token(_lan):
 
     asyncio.run(run())
     assert frames and frames[0]["subscribed"] is True
+
+
+def test_drop_session_removes_every_registration():
+    # A session subscribed to many conversations is dropped socket-wide:
+    # a send failure or a disconnect must never leave a dead socket
+    # registered under a conversation it no longer serves (#1182 review).
+    async def send(payload):
+        pass
+
+    session = {"send": send, "loop": None}
+    hub.subscribe(CONV, session)
+    hub.subscribe(CONV + 1, session)
+    hub.subscribe(CONV + 2, session)
+    assert hub.subscriber_count(CONV) == 1
+    hub.drop_session(session)
+    assert hub.subscriber_count(CONV) == 0
+    assert hub.subscriber_count(CONV + 1) == 0
+    assert hub.subscriber_count(CONV + 2) == 0
+
+
+def test_fanout_schedules_cross_loop_delivery_on_the_owner_loop():
+    # A session whose owning loop differs from the publisher's loop is
+    # delivered via run_coroutine_threadsafe onto ITS loop - the send
+    # must never be awaited from the wrong loop (the LAN listener runs
+    # on its own thread/loop; #1182 review).
+    import queue
+    import threading
+
+    async def scenario():
+        got = []
+
+        async def send(payload):
+            got.append(json.loads(payload))
+
+        q: "queue.Queue" = queue.Queue()
+
+        def owner():
+            loop = asyncio.new_event_loop()
+            q.put(loop)
+            loop.run_forever()
+            loop.close()
+
+        t = threading.Thread(target=owner, daemon=True)
+        t.start()
+        owner_loop = q.get(timeout=5)
+
+        session = {"send": send, "loop": owner_loop}
+        hub.subscribe(CONV, session)
+        hub.fanout_line(CONV, json.dumps({"type": "text", "text": "cross"}))
+        # The frame lands on the owner loop, not the publisher's.
+        deadline = asyncio.get_event_loop().time() + 2
+        while not got and asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert len(got) == 1
+        assert got[0]["event"] == {"type": "text", "text": "cross"}
+        owner_loop.call_soon_threadsafe(owner_loop.stop)
+
+    asyncio.run(scenario())
+
+
+def test_ws_primary_listener_refuses_a_non_loopback_client_without_a_passphrase():
+    # The packaged sidecar can bind 0.0.0.0: a non-loopback client on the
+    # PRIMARY listener must present the host passphrase (the query form),
+    # exactly like the http middleware's remote branch (#1182 review,
+    # Critical). No passphrase set => refuse.
+    from backend.agent import config as cfgmod
+
+    saved = load_config()
+    save_config({"remote": {"passphrase": ""}})
+    try:
+        refused = []
+
+        def run():
+            with TestClient(app, client=("203.0.113.9", 51234)) as client:
+                try:
+                    with client.websocket_connect("/ws") as ws:
+                        ws.receive_text()
+                except Exception:  # noqa: BLE001 - refusal shape varies
+                    refused.append(True)
+                    return
+            refused.append(False)
+
+        run()
+        assert refused == [True]
+
+        # With a passphrase set, the WRONG one is still refused...
+        save_config({"remote": {"passphrase": "sidecar-secret"}})
+        refused2 = []
+
+        def run2():
+            with TestClient(app, client=("203.0.113.9", 51234)) as client:
+                try:
+                    with client.websocket_connect("/ws?token=wrong") as ws:
+                        ws.receive_text()
+                except Exception:  # noqa: BLE001
+                    refused2.append(True)
+                    return
+            refused2.append(False)
+
+        run2()
+        assert refused2 == [True]
+
+        # ...and the right one opens the socket.
+        with TestClient(app, client=("203.0.113.9", 51234)) as client:
+            with client.websocket_connect("/ws?token=sidecar-secret") as ws:
+                ws.send_text(json.dumps({"type": "subscribe",
+                                         "conversation_id": CONV}))
+                ack = json.loads(ws.receive_text())
+                assert ack == {"type": "subscribed", "conversation_id": CONV}
+    finally:
+        save_config(saved)
+
+
+def test_ws_origin_gate_applies_on_the_primary_listener():
+    # A WebSocket handshake is not subject to CORS: a browser page from
+    # another origin must not be able to open a socket to the primary
+    # listener and tail run events (#1182 review, Critical). The Origin
+    # check runs on BOTH listeners, with the ws -> http scheme conversion.
+    saved = load_config()
+    save_config({"remote": {"passphrase": ""}})
+    try:
+        refused = []
+        with TestClient(app, client=("127.0.0.1", 51234)) as client:
+            try:
+                with client.websocket_connect(
+                    "/ws", headers={"Origin": "http://evil.example"}
+                ) as ws:
+                    ws.receive_text()
+            except Exception:  # noqa: BLE001
+                refused.append(True)
+                return
+        refused.append(False)
+        assert refused == [True]
+
+        # The listener's own origin passes: the ws-scope scheme converts
+        # to http before the comparison (#1182 review).
+        with TestClient(app, client=("127.0.0.1", 51234)) as client:
+            with client.websocket_connect(
+                "/ws", headers={"Origin": "http://testserver"}
+            ) as ws:
+                ws.send_text(json.dumps({"type": "subscribe",
+                                         "conversation_id": CONV}))
+                ack = json.loads(ws.receive_text())
+                assert ack == {"type": "subscribed", "conversation_id": CONV}
+    finally:
+        save_config(saved)
+
+
+def test_ws_lan_listener_closes_a_revoked_session_socket(_lan):
+    # Revoking a device cuts its ALREADY-OPEN socket: the next frame on
+    # it is refused and the socket closes (#1182 review; the http surface
+    # promises the immediate cutoff).
+    token = _pair()
+    with TestClient(_lan_dispatch_app(),
+                    base_url="http://desktop-ip:8766") as client:
+        with client.websocket_connect(f"/ws?token={token}") as ws:
+            ws.send_text(json.dumps({"type": "subscribe",
+                                     "conversation_id": CONV}))
+            ack = json.loads(ws.receive_text())
+            assert ack == {"type": "subscribed", "conversation_id": CONV}
+            assert hub.subscriber_count(CONV) == 1
+            # Revoke the session the socket was paired with.
+            sessions = lan_host.list_sessions()
+            assert len(sessions) == 1
+            assert lan_host.revoke_session(sessions[0]["id"]) is True
+            # The next subscribe frame hits the revalidation: the socket
+            # is closed, no ack is sent.
+            ws.send_text(json.dumps({"type": "subscribe",
+                                     "conversation_id": CONV + 1}))
+            try:
+                reply = ws.receive_text()
+                raise AssertionError(f"expected a close, got {reply!r}")
+            except AssertionError:
+                raise
+            except Exception:  # noqa: BLE001 - refusal shape varies
+                pass
+    assert hub.subscriber_count(CONV) == 0
+    assert hub.subscriber_count(CONV + 1) == 0
+
+
+def test_ws_lan_listener_accepts_a_paired_token_with_matching_origin(_lan):
+    # The paired-token acceptance path WITH a matching Origin header:
+    # the ws-scope scheme converts to http before the comparison, so the
+    # browser's real Origin (http://desktop-ip:8766) passes (#1182
+    # review - the old code compared against ws://desktop-ip:8766 and
+    # closed a legitimately paired browser). The Origin must equal the
+    # connection's own origin (the test client's transport origin), which
+    # is what a real browser sends for a same-origin page.
+    token = _pair()
+
+    def run():
+        with TestClient(_lan_dispatch_app(),
+                        base_url="http://testserver") as client:
+            with client.websocket_connect(
+                f"/ws?token={token}",
+                headers={"Origin": "http://testserver"},
+            ) as ws:
+                ws.send_text(json.dumps({"type": "subscribe",
+                                         "conversation_id": CONV}))
+                ack = json.loads(ws.receive_text())
+                assert ack == {"type": "subscribed", "conversation_id": CONV}
+
+    run()
+
+
+@pytest.mark.asyncio
+async def test_interactive_run_records_into_the_tape_for_catch_up(monkeypatch):
+    # ADR-0035's catch-up contract: a client whose socket drops mid-run
+    # recovers the missed events from the tape over REST. An ordinary
+    # chat used to produce NO tape events - the buffer only existed for
+    # scheduled fires (#1182 review, Major).
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    async def fake_claimed(*args, **kwargs):
+        yield agent_loop._ndjson({"type": "text", "text": "working"})
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        lines = [
+            line
+            async for line in agent_loop.run_agent(
+                CONV, "hi", "", persist_user=False
+            )
+        ]
+        snap = scheduler_mod.tape_snapshot(CONV)
+        # The events are on the tape (catch-up source), and the NDJSON
+        # stream is untouched (dual-path).
+        types = [ev["type"] for ev in snap["events"]]
+        assert types == ["text", "done"]
+        parsed = [json.loads(line) for line in lines]
+        assert [ev["type"] for ev in parsed] == ["text", "done"]
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
 
 
 def test_ws_lan_listener_refuses_a_cross_origin_handshake(_lan):
