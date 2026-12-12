@@ -15,7 +15,7 @@
     "test:frontend": "vitest run"
   },
   "dependencies": {
-    "@lexical/history": "^0.53.0",
+    "@lexical/history": "^0.54.0",
     "@lexical/html": "^0.53.0",
     "@lexical/list": "^0.53.0",
     "@lexical/overflow": "^0.53.0",
