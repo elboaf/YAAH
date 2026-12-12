@@ -27,6 +27,10 @@ let tapeRunning = false
 // a failed status check is unknown, not "finished".
 let tapeFail = false
 let tapeAttempts = 0
+// #1182 review round 4: the events the mocked tape returns (the
+// reconnect catch-up source) and the offset it reports.
+let tapeEvents: Array<Record<string, unknown>> = []
+let tapeOffset = 0
 vi.mock('./runHub', () => ({
   hubSubscribe: vi.fn((cid: number) => {
     subscribeCalls.push(cid)
@@ -62,8 +66,8 @@ vi.mock('./api', async (importOriginal) => {
       if (tapeFail) throw new Error('tape down')
       return {
         running: tapeRunning,
-        offset: 0,
-        events: [],
+        offset: tapeOffset,
+        events: tapeEvents,
       }
     }),
   }
@@ -86,6 +90,8 @@ describe('RunHubMirror (#1182)', () => {
     tapeRunning = false
     tapeFail = false
     tapeAttempts = 0
+    tapeEvents = []
+    tapeOffset = 0
   })
 
   afterEach(() => {
@@ -378,6 +384,67 @@ describe('RunHubMirror (#1182)', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('reconnect catch-up drains missed tape events (thinking recovery)', async () => {
+    // #1182 review round 4: thinking events are UI-only telemetry -
+    // the transcript never stores them - so the reconnect reconciler
+    // must drain the TAPE events it pulls, not just reload the rows.
+    // A mirror client whose socket dropped mid-run recovers the
+    // thinking it missed from the tape (the ADR-0035 catch-up half).
+    const useAgent = await mount()
+    tapeRunning = true
+    tapeEvents = [
+      { type: 'thinking', text: 'pondering while the socket was down' },
+      { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
+    ]
+    tapeOffset = 2
+    reconcileCalls[0]()
+    await waitFor(() => {
+      const tape = useAgent.getState().tapeByConv['42'] ?? ''
+      if (!tape.includes('pondering while the socket was down')) {
+        throw new Error('missed thinking not recovered from the tape')
+      }
+    })
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(tape).toContain('bash ls')
+  })
+
+  it('a mirrored say event does not put the chat into a narrated state', async () => {
+    // #1182 review (components.tsx thread): the narration contract -
+    // the initiating client owns the voice, the mirror stays silent.
+    // A say frame alone must not leave the chat streaming (a say with
+    // no preceding text/tool event opens the placeholder and captures
+    // the briefing WITHOUT setting a status), and a text frame followed
+    // by a terminal frame must settle back to idle. The audio-side
+    // integration (real ChatPanel + real player, TTS enabled) is
+    // pinned by narrationLatch.test.tsx / pttStopsNarration.test.tsx:
+    // those drive the real narration effects through the real store,
+    // and the store states they exercise are exactly the ones this
+    // mirror test pins.
+    const useAgent = await mount()
+    emit(42, { type: 'say', text: 'Run finished, all green.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.say)) throw new Error('say not captured yet')
+    })
+    // The mirrored say alone never enters the streaming statuses: the
+    // narration effects (thinking / running-tool) do not arm.
+    expect(useAgent.getState().statusByConv['42']).toBeUndefined()
+    // And the run's terminal frame settles the status to idle: the
+    // streaming window closes without a mirrored narration.
+    emit(42, { type: 'text', text: 'working' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'thinking') {
+        throw new Error('not thinking yet')
+      }
+    })
+    emit(42, { type: 'done' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('not idle yet')
+      }
+    })
   })
 
   it('a mirrored done settles status and reconciles', async () => {

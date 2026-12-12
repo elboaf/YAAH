@@ -19,6 +19,7 @@ import {
   type ProviderModels,
   streamAgentTurn,
   type AgentEvent,
+  type AgentTapeEvent,
   cancelAgent,
   queueMessage,
   steerAgent,
@@ -859,7 +860,8 @@ function ModelCallWaiting() {
 
 /** Collapse a chunk of tool output to one flowing tape line: line endings
  *  become wide separators so the tape never wraps or stacks. */
-function oneLine(s: string): string {
+/** Exported for the #1182 tape-catch-up drain helper; internal otherwise. */
+export function oneLine(s: string): string {
   return s.replace(/[\r\n]+/g, '    ').replace(/\t/g, '  ')
 }
 
@@ -902,6 +904,32 @@ export function tapeChunkForEvent(ev: AgentEvent, elapsed?: string): string | nu
     return seg ? oneLine(seg) + '    ' : ''
   }
   return null
+}
+
+/** Drain one tape response into the telemetry tape store and the ask_user
+ *  card lane - the SAME writes AgentChatLiveFollow's poll and the live
+ *  mirror make, from the catch-up source instead of the live socket.
+ *
+ *  #1182 review round 4: thinking events are UI-only telemetry - the
+ *  transcript never stores them (loop.py: "Model reasoning stream:
+ *  UI-only"), so a mirror client whose socket dropped mid-run could NOT
+ *  recover missed thinking from the persisted rows; the reconnect
+ *  reconciliation re-pulls the rows and the TAPE only. This drain is
+ *  the catch-up half of the contract: the reconnect reconciler pulls
+ *  the tape with the same offset the poll uses and feeds every event
+ *  through here, so missed thinking/tool events land on the tape.
+ *
+ *  Returns the response's offset for the next pull. */
+export function drainTapeEvents(
+  convKey: string,
+  events: AgentTapeEvent[],
+): void {
+  const st = useAgent.getState()
+  for (const ev of events) {
+    const chunk = tapeChunkForEvent(ev as AgentEvent)
+    if (chunk) st.appendTape(convKey, chunk)
+    st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+  }
 }
 
 /** Live, ephemeral stream of calls while the agent works. Newest chip appears
@@ -6086,11 +6114,21 @@ export function RunHubMirror() {
         if (disposed) return
         Promise.all([
           getMessages(conversationId),
-          getAgentTape(conversationId, 0),
+          getAgentTape(conversationId, tapeOffset),
         ])
           .then(([rows, tape]) => {
             if (disposed) return
             const st2 = useAgent.getState()
+            // #1182 review round 4: the tape is the ONLY catch-up source
+            // for events the transcript never stores - a thinking event
+            // is UI-only telemetry (loop.py), so a reload of the rows
+            // alone cannot recover the thinking the mirror missed while
+            // the socket was down. Drain the pulled events through the
+            // same writes the live poll makes (tape chunks + the
+            // ask_user card lane), then advance the offset so a later
+            // pull never re-delivers them.
+            drainTapeEvents(key, tape?.events ?? [])
+            tapeOffset = tape?.offset ?? tapeOffset
             const stillRunning =
               tape?.running ??
               st2.agents.some(
@@ -6119,6 +6157,10 @@ export function RunHubMirror() {
           })
       }
       let retryCount = 0
+      // The tape resume offset: 0 on the first pull of this reconnect,
+      // then the response's offset - only events missed since the last
+      // pull flow (#1182 review round 4).
+      let tapeOffset = 0
       reconcile()
       cancelRetry = () => {
         disposed = true

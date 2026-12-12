@@ -117,10 +117,55 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
         # scheduler finally clears it); the live claim set catches the
         # interactive run, whose own finally clears its owner-tagged
         # buffer. Either True means a run is in flight.
-        "running": buf["running"] or agent_is_running(conv_id),
+        # A settled buffer (a finished interactive run retired by
+        # settle_interactive_tape) never reports running: the claim set
+        # catches a new interactive run in flight.
+        "running": (buf["running"] and not buf.get("settled"))
+        or agent_is_running(conv_id),
         "offset": buf["seq"],
         "events": buf["events"][max(0, after - (buf["seq"] - len(buf["events"]))):],
     }
+
+
+def rearm_interactive_tape(conv_id: int) -> None:
+    """Stamp a fresh interactive tape buffer for an interactive run.
+
+    #1182 review round 4: a SETTLED buffer (a finished fire or a finished
+    interactive run) must never keep ownership of the conversation. A
+    scheduled fire re-stamps its own buffer unconditionally at its start;
+    an interactive run calls this inside its successful-claim body. A
+    still-RUNNING buffer is left untouched: it belongs to a scheduled
+    fire that already owns the conversation (the fire stamps before
+    iterating run_agent), and the fire's relay is that run's single
+    writer - appending here as well would double every event.
+    """
+    buf = _tape_buffers.get(conv_id)
+    if buf is not None and buf.get("running"):
+        # A live fire owns the tape: one writer per run.
+        return
+    _tape_buffers[conv_id] = {
+        "seq": 0, "running": True, "events": [], "owner": "interactive",
+    }
+
+
+def settle_interactive_tape(conv_id: int) -> None:
+    """Settle and RETIRE the conversation's interactive tape buffer.
+
+    The buffer stays in place (the reconnect catch-up poll still serves
+    its events), but its running flag clears and the owner tag leaves
+    the interactive set: a settled buffer is no longer a live writer, so
+    the next interactive run re-arms its own instead of appending into a
+    dead run's buffer (#1182 review round 4). A buffer a scheduled fire
+    owns is left alone - the fire's own finally settles it."""
+    buf = _tape_buffers.get(conv_id)
+    if buf is None:
+        return
+    if buf.get("owner") == "interactive":
+        buf["running"] = False
+        # A settled buffer is no longer a live writer: the next
+        # interactive run re-arms its own instead of appending into
+        # this dead run's buffer.
+        buf["owner"] = "settled"
 
 
 def _tape_append(conv_id: int, event: dict):
@@ -457,6 +502,10 @@ async def _run_and_settle(
     finally:
         if conv_id in _tape_buffers:
             _tape_buffers[conv_id]["running"] = False
+            # Retire the fire's buffer like a settled interactive one:
+            # the events stay readable for catch-up, but the buffer is
+            # no longer a live writer (#1182 review round 4).
+            _tape_buffers[conv_id]["settled"] = True
 
     if one_shot:
         # #199: a one-shot's outcome never touches the schedule — no retry

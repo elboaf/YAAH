@@ -457,32 +457,48 @@ def test_ws_origin_gate_applies_on_the_primary_listener():
     # another origin must not be able to open a socket to the primary
     # listener and tail run events (#1182 review, Critical). The Origin
     # check runs on BOTH listeners, with the ws -> http scheme conversion.
+    # The accepted set: the connection's own origin PLUS the exact
+    # _UI_ORIGINS set - the Tauri webview connects to the loopback
+    # sidecar by absolute origin, so its Origin (http://tauri.localhost)
+    # differs from the socket host and must still pass (#1182 review
+    # round 4).
     saved = load_config()
     save_config({"remote": {"passphrase": ""}})
     try:
-        refused = []
-        with TestClient(app, client=("127.0.0.1", 51234)) as client:
-            try:
+        def _refused(origin):
+            with TestClient(app, client=("127.0.0.1", 51234)) as client:
+                try:
+                    with client.websocket_connect(
+                        "/ws", headers={"Origin": origin}
+                    ) as ws:
+                        ws.receive_text()
+                except Exception:  # noqa: BLE001
+                    return True
+                return False
+
+        def _accepted(origin):
+            with TestClient(app, client=("127.0.0.1", 51234)) as client:
                 with client.websocket_connect(
-                    "/ws", headers={"Origin": "http://evil.example"}
+                    "/ws", headers={"Origin": origin}
                 ) as ws:
-                    ws.receive_text()
-            except Exception:  # noqa: BLE001
-                refused.append(True)
-                return
-        refused.append(False)
-        assert refused == [True]
+                    ws.send_text(json.dumps({"type": "subscribe",
+                                             "conversation_id": CONV}))
+                    ack = json.loads(ws.receive_text())
+                    assert ack == {"type": "subscribed",
+                                   "conversation_id": CONV}
+
+        # A foreign page is refused - and the refusal is a CLOSE, not a
+        # silent accept: the handshake must never reach the subscribe
+        # ack.
+        assert _refused("http://evil.example") is True
+        assert _refused("http://localhost:9999") is True
 
         # The listener's own origin passes: the ws-scope scheme converts
         # to http before the comparison (#1182 review).
-        with TestClient(app, client=("127.0.0.1", 51234)) as client:
-            with client.websocket_connect(
-                "/ws", headers={"Origin": "http://testserver"}
-            ) as ws:
-                ws.send_text(json.dumps({"type": "subscribe",
-                                         "conversation_id": CONV}))
-                ack = json.loads(ws.receive_text())
-                assert ack == {"type": "subscribed", "conversation_id": CONV}
+        _accepted("http://testserver")
+        # The Tauri webview origin passes even though the socket host is
+        # 127.0.0.1: the exact _UI_ORIGINS set covers it (#788 posture).
+        _accepted("http://tauri.localhost")
     finally:
         save_config(saved)
 
@@ -574,9 +590,16 @@ def test_revocation_cuts_delivery_without_another_frame(_lan):
 
 
 def test_delivery_gate_drops_a_revoked_session_even_when_queued():
-    # The gate is checked at DELIVERY time, not just at fan-out: a send
-    # queued onto the owner loop before the revocation must not fire
-    # afterwards (#1182 review).
+    # The gate is checked at DELIVERY time, not just at fan-out
+    # (#1182 review). Two orderings, both demanded by the review:
+    #
+    # 1. QUEUED-BEFORE / STARTED-AFTER: a send queued onto the owner
+    #    loop BEFORE the revocation must not fire once the send actually
+    #    starts - the gate is re-checked when the send runs, not only
+    #    when it is queued.
+    # 2. IN-FLIGHT: a send already past the gate when the revocation
+    #    lands is on the wire (inherent), but no FURTHER delivery
+    #    happens and the socket is closed.
     async def scenario():
         got = []
         started = asyncio.Event()
@@ -592,19 +615,41 @@ def test_delivery_gate_drops_a_revoked_session_even_when_queued():
 
         session = {"send": slow_send, "close": close, "loop": None}
         hub.subscribe(CONV, session)
-        task = asyncio.create_task(
+
+        # (1) Queue a send, then revoke BEFORE letting the send start.
+        # The queue point is modelled explicitly: the frame is created
+        # here but its guarded send has not run yet.
+        queued = asyncio.create_task(
             hub._send_guarded(session, json.dumps({"type": "text"})))
+        hub.revoke_session(session)
+        release.set()
+        await queued
+        assert got == []  # queued-before/started-after: dropped
+        assert hub.subscriber_count(CONV) == 0
+
+        # (2) A fresh session for the in-flight ordering.
+        got.clear()
+        started.clear()
+        release = asyncio.Event()
+
+        async def slow_send2(payload):
+            started.set()
+            await release.wait()
+            got.append(payload)
+
+        session2 = {"send": slow_send2, "close": close, "loop": None}
+        hub.subscribe(CONV, session2)
+        task = asyncio.create_task(
+            hub._send_guarded(session2, json.dumps({"type": "text"})))
         await asyncio.wait_for(started.wait(), timeout=2)
         # Revoke while the send is IN FLIGHT (past the gate, inside the
-        # await): the frame is already on the wire - that is inherent to
-        # an in-flight send. What the gate must guarantee is that no
-        # FURTHER delivery happens and the socket is closed.
-        hub.revoke_session(session)
+        # await): the frame is already on the wire.
+        hub.revoke_session(session2)
         release.set()
         await task
         assert hub.subscriber_count(CONV) == 0
         # A second frame queued AFTER the revocation never delivers.
-        await hub._send_guarded(session, json.dumps({"type": "text"}))
+        await hub._send_guarded(session2, json.dumps({"type": "text"}))
         assert got == [json.dumps({"type": "text"})]  # only the in-flight one
 
     asyncio.run(scenario())
@@ -719,6 +764,77 @@ def test_scheduled_fire_records_each_event_once(monkeypatch):
         # ONE entry per event - the tap did not double-write.
         assert types == ["text", "done"]
         assert snap["running"] is False
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+@pytest.mark.asyncio
+async def test_interactive_run_after_a_scheduled_fire_records_its_events(monkeypatch):
+    # #1182 review round 4: a scheduled fire's COMPLETED buffer used to
+    # stay in _tape_buffers, and the next interactive run in the same
+    # conversation saw a live buffer, kept its dead owner tag, and
+    # appended NOTHING - the catch-up tape went silent for every later
+    # interactive run. The fix: a settled buffer is re-armed by the next
+    # interactive run (rearm_interactive_tape), so its events land on a
+    # fresh interactive buffer.
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    async def fake_claimed(*args, **kwargs):
+        yield agent_loop._ndjson({"type": "text", "text": "pondering"})
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        # 1. A scheduled fire runs and completes: its buffer settles.
+        await scheduler_mod._run_and_settle(
+            "one-shot-1", CONV, "do the thing", "", "default", "medium",
+            one_shot=True,
+        )
+        fire_snap = scheduler_mod.tape_snapshot(CONV)
+        assert [ev["type"] for ev in fire_snap["events"]] == ["text", "done"]
+        assert fire_snap["running"] is False
+
+        # 2. A LATER interactive run in the same conversation records
+        #    its own events - the settled fire buffer does not swallow it.
+        lines = [
+            line
+            async for line in agent_loop.run_agent(
+                CONV, "hi", "", persist_user=False
+            )
+        ]
+        snap = scheduler_mod.tape_snapshot(CONV)
+        types = [ev["type"] for ev in snap["events"]]
+        assert types == ["text", "done"]
+        assert snap["running"] is False
+        parsed = [json.loads(line) for line in lines]
+        assert [ev["type"] for ev in parsed] == ["text", "done"]
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_rearm_leaves_a_live_fire_buffer_untouched(monkeypatch):
+    # The single-writer rule's other half: while a scheduled fire's
+    # buffer is LIVE (running), an interactive run's rearm must not
+    # replace it - the fire's relay is that run's one writer, and a
+    # re-stamp here would double every event (round 3's shape).
+    from backend.agent import scheduler as scheduler_mod
+
+    live = {"seq": 0, "running": True, "events": [], "owner": "scheduled"}
+    scheduler_mod._tape_buffers[CONV] = live
+    try:
+        scheduler_mod.rearm_interactive_tape(CONV)
+        assert scheduler_mod._tape_buffers[CONV] is live
+        assert scheduler_mod._tape_buffers[CONV]["owner"] == "scheduled"
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
 

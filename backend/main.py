@@ -2106,7 +2106,16 @@ async def ws_run_events(websocket: WebSocket):
             scheme = "https"
         elif scheme == "ws":
             scheme = "http"
-        if origin.lower() != f"{scheme}://{host}":
+        # The accepted set: the connection's OWN origin (a same-origin
+        # page - the LAN-served UI, the dev page, a test client) plus the
+        # known UI origins (#1182 review round 4: the Tauri webview
+        # connects to the loopback sidecar by absolute origin, so its
+        # Origin header is http(s)://tauri.localhost while the socket
+        # host is 127.0.0.1:8765 - a same-host comparison alone refused
+        # the real UI). _UI_ORIGINS is the exact-set posture of #788:
+        # no host pattern, no port drift.
+        own_origin = f"{scheme}://{host}"
+        if origin.lower() not in _UI_ORIGINS | {own_origin}:
             await websocket.close(code=1008)
             return
 

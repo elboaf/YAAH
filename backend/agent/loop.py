@@ -2730,14 +2730,14 @@ async def run_agent(
     # so the fire's own relay stays the single writer (round 3 double-
     # appended every event: this stamp overwrote the fire's buffer, then
     # BOTH this tap and the fire's relay appended; round 4's first cut
-    # had the same collision one layer up). Only stamp when no live
-    # buffer exists - the fire path owns it in that case.
+    # had the same collision one layer up). rearm_interactive_tape keeps
+    # a LIVE buffer untouched - the fire path owns it in that case - and
+    # a settled buffer (a finished run) is re-armed as this run's own:
+    # reusing a settled buffer left the dead owner tag in place and the
+    # later run appended nothing (#1182 review round 4).
     from backend.agent import scheduler as scheduler_mod
 
-    if conversation_id not in scheduler_mod._tape_buffers:
-        scheduler_mod._tape_buffers[conversation_id] = {
-            "seq": 0, "running": True, "events": [], "owner": "interactive",
-        }
+    scheduler_mod.rearm_interactive_tape(conversation_id)
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
@@ -2808,13 +2808,13 @@ async def run_agent(
         # relaying, so this only settles the buffer run_agent started.
         from backend.agent import scheduler as scheduler_mod
 
-        _ibuf = scheduler_mod._tape_buffers.get(conversation_id)
-        if _ibuf is not None:
-            # A scheduled fire re-stamps the buffer at ITS start, so a
-            # buffer created after this run's claim belongs to a fire
-            # that already owns the conversation - leave its flag alone.
-            if _ibuf.get("owner") == "interactive":
-                _ibuf["running"] = False
+        # Round 4: settle THIS run's buffer and retire it. A finished
+        # interactive buffer left behind used to be treated as a live
+        # owner by the NEXT interactive run in the same conversation -
+        # the later run saw a live buffer, kept the dead owner tag, and
+        # appended nothing. A scheduled fire re-stamps its own buffer at
+        # its start, so a fire that owns the conversation is untouched.
+        scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)
