@@ -913,3 +913,133 @@ def test_ws_lan_listener_refuses_a_cross_origin_handshake(_lan):
 
     asyncio.run(run())
     assert refused == [True]
+
+# ---- tape resume: cumulative seq across runs (#1182 review round 9) ----
+
+@pytest.mark.asyncio
+async def test_second_run_in_a_conversation_is_not_starved_by_a_stale_offset(monkeypatch):
+    # #1182 review round 9 (CodeRabbit, "Missed events in a later run"):
+    # the tape buffer used to reset seq to 0 at the start of every fire /
+    # interactive run, while the frontend's reconnect reconciler kept the
+    # PREVIOUS run's offset across reconnects. A client holding offset 3
+    # polled a fresh run with after=3 and every event - re-indexed from 0
+    # - fell before the cursor and was silently dropped. The sequence is
+    # now cumulative per conversation: the fresh run's events land AFTER
+    # the old cursor.
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    async def fake_claimed(*args, **kwargs):
+        yield agent_loop._ndjson({"type": "text", "text": "pondering"})
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        # 1. First scheduled fire: two events, seq ends at 2.
+        await scheduler_mod._run_and_settle(
+            "one-shot-1", CONV, "do the thing", "", "default", "medium",
+            one_shot=True,
+        )
+        first = scheduler_mod.tape_snapshot(CONV)
+        # The fake yields text+done per fire.
+        assert first["offset"] == 2
+        assert [ev["type"] for ev in first["events"]] == ["text", "done"]
+
+        # 2. A SECOND scheduled fire re-stamps the buffer but CONTINUES
+        #    the sequence: the fresh events are indexed from 3, not 0.
+        await scheduler_mod._run_and_settle(
+            "one-shot-2", CONV, "do the thing again", "", "default", "medium",
+            one_shot=True,
+        )
+        second = scheduler_mod.tape_snapshot(CONV)
+        assert second["offset"] == 4
+        assert second["events"][-2:] == [
+            {"type": "text", "text": "pondering"},
+            {"type": "done"},
+        ]
+
+        # 3. THE BUG SHAPE: a reconnect reconciler holding the FIRST
+        #    run's offset (2) polls the second run. The old buffer
+        #    (seq reset to 0) returned NOTHING - after=2 with two events
+        #    indexed 0..1 starved the cursor. The cumulative seq returns
+        #    the second run's events.
+        resuming = scheduler_mod.tape_snapshot(CONV, after=2)
+        assert [ev["type"] for ev in resuming["events"]] == ["text", "done"]
+        assert resuming["offset"] == 4
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+@pytest.mark.asyncio
+async def test_interactive_run_continues_the_sequence_across_runs(monkeypatch):
+    # The interactive half of the cumulative-seq fix: rearm_interactive_
+    # tape must CONTINUE a settled buffer's seq, so a client resuming
+    # with the previous run's offset still receives the next run's
+    # events (and the first events of a fresh conversation still start
+    # at 0).
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    async def fake_claimed(*args, **kwargs):
+        yield agent_loop._ndjson({"type": "text", "text": "pondering"})
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    async def _drain(gen):
+        async for _ in gen:
+            pass
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        # 1. First interactive run: events 0..1.
+        await _drain(agent_loop.run_agent(CONV, "hi", "", persist_user=False))
+        assert scheduler_mod.tape_snapshot(CONV)["offset"] == 2
+
+        # 2. Second interactive run in the same conversation: the fresh
+        #    buffer continues from 2; a poll with the old offset (2)
+        #    receives the new run's events instead of nothing.
+        await _drain(agent_loop.run_agent(CONV, "hi", "", persist_user=False))
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["offset"] == 4
+        resuming = scheduler_mod.tape_snapshot(CONV, after=2)
+        assert [ev["type"] for ev in resuming["events"]] == ["text", "done"]
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_tape_snapshot_clamps_a_cursor_beyond_the_buffer():
+    # Belt-and-braces for the slice clamp: a cursor above seq (or from a
+    # pre-reset buffer shape) can never index past the end or before the
+    # oldest buffered event.
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "a"})
+        scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "b"})
+        # Cursor beyond seq: nothing new, no crash, no negative index.
+        ahead = scheduler_mod.tape_snapshot(CONV, after=99)
+        assert ahead["events"] == []
+        assert ahead["offset"] == 2
+        # Cursor before the oldest buffered event: the whole window.
+        behind = scheduler_mod.tape_snapshot(CONV, after=-5)
+        assert [ev["text"] for ev in behind["events"]] == ["a", "b"]
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)

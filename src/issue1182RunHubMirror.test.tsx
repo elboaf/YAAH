@@ -45,6 +45,9 @@ let tapeAttempts = 0
 // reconnect catch-up source) and the offset it reports.
 let tapeEvents: Array<Record<string, unknown>> = []
 let tapeOffset = 0
+// #1182 review round 9: the `after` cursors the reconciler polled with,
+// in order - the duplicate-append and new-run tests pin these.
+let tapeCalls: number[] = []
 // Per-conversation rows the mocked getMessages resolves with.
 let historyRowsByConv: Record<number, unknown[]> = {}
 vi.mock('./runHub', () => ({
@@ -94,6 +97,7 @@ vi.mock('./api', async (importOriginal) => {
     // programs it via tapeRunning below.
     getAgentTape: vi.fn(async (_cid: number, after = 0) => {
       tapeAttempts += 1
+      tapeCalls.push(after)
       if (tapeFail) throw new Error('tape down')
       return {
         running: tapeRunning,
@@ -128,6 +132,7 @@ describe('RunHubMirror (#1182)', () => {
     tapeAttempts = 0
     tapeEvents = []
     tapeOffset = 0
+    tapeCalls = []
     historyRowsByConv = {}
     synthCalls.length = 0
     vi.mocked((await import('./api')).ttsSynthesize).mockClear()
@@ -495,6 +500,109 @@ describe('RunHubMirror (#1182)', () => {
     expect(afterSecond.split('event one').length - 1).toBe(1)
     expect(afterSecond.split('bash ls').length - 1).toBe(1)
     expect(afterSecond.split('event three').length - 1).toBe(1)
+  })
+
+  it('the first reconnect drain does not duplicate tape the live paths already wrote', async () => {
+    // #1182 review round 9 (CodeRabbit, "Duplicate events"): the mirror
+    // writes tape chunks straight from the socket frames and
+    // AgentChatLiveFollow's poll drains the same tape with its own
+    // offset and a resetTape on run start - while the reconnect
+    // reconciler kept its own resume cursor. A first reconnect drain
+    // from offset 0 re-pulled the whole tape and appendTape (which
+    // concatenates without dedup) doubled every chunk the live paths
+    // had written. The reconciler's FIRST drain now resets the tape and
+    // pulls from 0, so the catch-up replaces the live-written tape
+    // instead of stacking on it.
+    const useAgent = await mount()
+    // The live mirror already wrote these chunks from socket frames
+    // (no scheduled-fire row: the mirror's own tape writes are active).
+    emit(42, { type: 'thinking', text: 'mirror-written chunk' })
+    emit(42, { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } })
+    const afterLive = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(afterLive).toContain('mirror-written chunk')
+    expect(afterLive).toContain('bash ls')
+    // The tape catch-up source holds the SAME events (seq 0..1): a
+    // reconnect before this effect's first drain re-pulls from 0 and
+    // REPLACES the buffer, so the events land exactly once.
+    tapeRunning = true
+    tapeEvents = [
+      { type: 'thinking', text: 'mirror-written chunk' },
+      { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
+    ]
+    tapeOffset = 2
+    reconcileCalls[0]()
+    await waitFor(() => {
+      const tape = useAgent.getState().tapeByConv['42'] ?? ''
+      if (!tape.includes('mirror-written chunk')) {
+        throw new Error('reconcile drain never landed')
+      }
+    })
+    const afterReconnect = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(afterReconnect.split('mirror-written chunk').length - 1).toBe(1)
+    expect(afterReconnect.split('bash ls').length - 1).toBe(1)
+    // The SECOND reconnect is resume-mode: it polls from the cursor the
+    // first drain advanced (2), so nothing new is appended and nothing
+    // is duplicated.
+    reconcileCalls[0]()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(tapeCalls).toEqual([0, 2])
+    const afterSecond = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(afterSecond).toBe(afterReconnect)
+  })
+
+  it('a new run in the same conversation restarts the tape catch-up (no starvation)', async () => {
+    // #1182 review round 9 (CodeRabbit, "Missed events in a later run"):
+    // the backend now keeps the resume sequence cumulative across runs,
+    // but the client must not hold a STALE cursor either (an offset from
+    // an older buffer shape or an earlier connection). When the first
+    // live event of a NEW mirrored run opens a fresh row, the reconciler's
+    // resume offset resets to 0 - the next reconnect drain pulls the new
+    // run's events from its start instead of asking for an index the new
+    // run never reached.
+    const useAgent = await mount()
+    tapeRunning = true
+    tapeEvents = [
+      { type: 'thinking', text: 'old run event' },
+      { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
+      { type: 'thinking', text: 'old run three' },
+    ]
+    tapeOffset = 3
+    // First run: drain advances the resume offset to 3.
+    reconcileCalls[0]()
+    await waitFor(() => {
+      const tape = useAgent.getState().tapeByConv['42'] ?? ''
+      if (!tape.includes('old run event')) {
+        throw new Error('first drain never landed')
+      }
+    })
+    expect(tapeCalls).toEqual([0])
+    // A terminal frame ends the first run (the mirror settles it).
+    emit(42, { type: 'done' })
+    await new Promise((r) => setTimeout(r, 20))
+    // A NEW run in the same conversation: its first live event opens a
+    // fresh row and must reset the resume offset.
+    emit(42, { type: 'thinking', text: 'new run opens' })
+    await new Promise((r) => setTimeout(r, 20))
+    // The second run's tape: two events, indexed from the run's start.
+    tapeEvents = [
+      { type: 'thinking', text: 'new run one' },
+      { type: 'tool_start', name: 'bash', call_id: 't2', args: { command: 'pwd' } },
+    ]
+    tapeOffset = 5
+    reconcileCalls[0]()
+    await waitFor(() => {
+      const tape = useAgent.getState().tapeByConv['42'] ?? ''
+      if (!tape.includes('new run one')) {
+        throw new Error('the new run events were starved by the stale offset')
+      }
+    })
+    // The reconnect polled after=0 (the reset), NOT the old run's 3:
+    // a stale cursor would have requested events after index 3 and the
+    // mock (and the old backend) would have returned nothing.
+    expect(tapeCalls).toEqual([0, 0])
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(tape).toContain('new run one')
+    expect(tape).toContain('bash pwd')
   })
 
   it('a mirrored say event does not put the chat into a narrated state', async () => {

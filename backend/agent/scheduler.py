@@ -80,7 +80,12 @@ _fire_tasks: set[asyncio.Task] = set()
 # on purpose: runs live in this process, like _retry_state. Each entry
 # is {"seq": int, "running": bool, "events": [trimmed event dicts]} —
 # seq is the total appended so far (the frontend polls with `after`).
-# The buffer resets at the start of each fire.
+# The buffer resets at the start of each fire - but the sequence counter
+# does NOT (#1182 review round 8): `seq` is the resume key the frontend
+# polls with (`after`), and a per-run reset made every later run's events
+# replay from index 0. A reconnect reconciler holding the old run's
+# offset asked for `after=<old seq>` and the fresh run's events - all
+# indexed from 0 - fell before it and were silently dropped.
 TAPE_EVENT_CAP = 400
 _tape_buffers: dict[int, dict] = {}
 
@@ -123,7 +128,13 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
         "running": (buf["running"] and not buf.get("settled"))
         or agent_is_running(conv_id),
         "offset": buf["seq"],
-        "events": buf["events"][max(0, after - (buf["seq"] - len(buf["events"]))):],
+        # #1182 review round 8: `after` is a resume cursor from an earlier
+        # poll. Clamp it into the buffer's live window so an offset from a
+        # pre-reset buffer (or a cursor above seq) can never index before
+        # the oldest buffered event or past the end.
+        "events": buf["events"][
+            max(0, min(after, buf["seq"]) - (buf["seq"] - len(buf["events"])))
+        :],
     }
 
 
@@ -143,8 +154,14 @@ def rearm_interactive_tape(conv_id: int) -> None:
     if buf is not None and buf.get("running"):
         # A live fire owns the tape: one writer per run.
         return
+    # #1182 review round 8: the fresh buffer CONTINUES the conversation's
+    # cumulative sequence - a reset-to-0 here made every later interactive
+    # run replay from index 0 and starve a client resuming with the old
+    # run's offset. The events list is still fresh (the old run's events
+    # stay readable until the new appends trim them out).
     _tape_buffers[conv_id] = {
-        "seq": 0, "running": True, "events": [], "owner": "interactive",
+        "seq": buf["seq"] if buf is not None else 0,
+        "running": True, "events": [], "owner": "interactive",
     }
 
 
@@ -459,8 +476,16 @@ async def _run_and_settle(
     # owns the buffer, run_agent's tap does NOT append - the fire's own
     # relay below is the one writer (round 3 appended every event twice
     # for a scheduled fire: once in run_agent's tap, once in the relay).
+    # #1182 review round 8: the fire's buffer CONTINUES the cumulative
+    # sequence of any buffer the conversation left behind (a settled fire
+    # or interactive run). Resetting to 0 here was the other half of the
+    # missed-events bug: a reconnect reconciler holding the old run's
+    # offset (say 3) polled after=3 and the fresh run's events - indexed
+    # from 0 - all fell before the cursor.
+    _prev = _tape_buffers.get(conv_id)
     _tape_buffers[conv_id] = {
-        "seq": 0, "running": True, "events": [], "owner": "scheduled",
+        "seq": _prev["seq"] if _prev is not None else 0,
+        "running": True, "events": [], "owner": "scheduled",
     }
     try:
         async for line in run_agent(
