@@ -682,16 +682,21 @@ describe('RunHubMirror (#1182)', () => {
     emit(42, { type: 'thinking', text: 'new run opens' }, { tape_seq: 4 })
     await new Promise((r) => setTimeout(r, 20))
     // The second run's tape, in the backend's cumulative shape
-    // (#1182 review round 11, CodeRabbit): the retained window holds
-    // the events the first drain already wrote PLUS the new run's -
-    // INCLUDING the live event the socket delivered ('new run opens',
-    // sequence 4; the buffer is the append-only ledger). The mock's
-    // cumulative clamp serves the window [4, 6) for after=4, exactly
-    // like scheduler.py.
+    // (#1182 review round 11 + round 13, CodeRabbit): the retained
+    // window is the NEW RUN's own events - the live event the socket
+    // delivered ('new run opens', sequence 4) plus the two the buffer
+    // recorded after it. The window is SHORTER than the sequence (3
+    // events, offset 6), so the mock's cumulative clamp serves [4, 6)
+    // for after=4 - exactly like scheduler.py's clamp shape.
+    // #1182 review round 13 (CodeRabbit, "One part of the finding
+    // remains"): the fixture is the NEW RUN's own window - rearm starts
+    // the buffer fresh (scheduler.py keeps the cumulative sequence, the
+    // events list is new), so the retained window holds ONLY the new
+    // run's events. With the window SHORTER than the sequence (offset
+    // 6, three retained events), the mock's clamp must serve the last
+    // two events for after=4 - the exact shape the old fixture (which
+    // kept the old run's three events too) never exercised.
     tapeEvents = [
-      { type: 'thinking', text: 'old run event' },
-      { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
-      { type: 'thinking', text: 'old run three' },
       { type: 'thinking', text: 'new run opens' },
       { type: 'thinking', text: 'new run one' },
       { type: 'tool_start', name: 'bash', call_id: 't2', args: { command: 'pwd' } },

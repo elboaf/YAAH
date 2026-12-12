@@ -5952,6 +5952,15 @@ export function RunHubMirror() {
     // B's placeholder row).
     let activityEpoch = 0
     let tapeOffset: number | null = null
+    // #1182 review round 13 (CodeRabbit, "Two overlap cases remain"):
+    // the highest tape sequence this client has DELIVERED (rendered) -
+    // the socket-side twin of tapeOffset. A frame whose tape_seq is
+    // <= deliveredSeq was already written (REST drain or an earlier
+    // frame), so the handler must not append it again; and a catch-up
+    // response whose window starts ABOVE the last delivered sequence
+    // means events were missed (a disconnect gap) and must be re-pulled
+    // from the gap's start, never skipped over.
+    let deliveredSeq = -1
     // #1182 review round 10 (CodeRabbit, gap 1): the cursor is the
     // OFFSET THE TAPE RESPONSE reports - the backend's own cumulative
     // sequence. #1182 review round 12 (CodeRabbit, "tapeOffset does
@@ -5971,6 +5980,12 @@ export function RunHubMirror() {
       const st = useAgent.getState()
       if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
         activityEpoch += 1
+        // A terminal frame's own sequence (when stamped) is delivered
+        // with the frame - advance past it like every other frame.
+        const termSeq = (frame as { tape_seq?: number }).tape_seq
+        if (typeof termSeq === 'number' && termSeq > deliveredSeq) {
+          deliveredSeq = termSeq
+        }
         // Turn over: settle status, close any card, and reconcile the
         // rows with the persisted transcript (the mirror is a tail, not
         // a durable store).
@@ -6049,6 +6064,17 @@ export function RunHubMirror() {
       // server, so a NEW run's events index AFTER the old run's and the
       // next response's offset is past them - no client-side reset is
       // needed to avoid a stale cursor, and none is safe to make.
+      // #1182 review round 13 (CodeRabbit, "Two overlap cases remain"):
+      // the delivered-sequence check runs BEFORE any telemetry write.
+      // A frame whose tape_seq the client already delivered (a REST
+      // drain wrote it first, or a redelivered frame) must not append
+      // again - appendTape concatenates without dedup. The check reads
+      // deliveredSeq (updated at the frame's end below) so a frame the
+      // tape never recorded (no tape_seq) always renders.
+      {
+        const frameSeq = (frame as { tape_seq?: number }).tape_seq
+        if (typeof frameSeq === 'number' && frameSeq <= deliveredSeq) return
+      }
       // #1182 review round 11: every live frame that feeds the run
       // bumps the activity epoch - a reconnect snapshot requested
       // before this frame is stale and must not settle the newer run.
@@ -6168,8 +6194,9 @@ export function RunHubMirror() {
       // stamped its tape sequence (absent for events the tape never
       // records - model_call, done - and for a pre-round-12 backend).
       const seq = (frame as { tape_seq?: number }).tape_seq
-      if (typeof seq === 'number' && seq > (tapeOffset ?? -1)) {
-        tapeOffset = seq
+      if (typeof seq === 'number') {
+        if (seq > deliveredSeq) deliveredSeq = seq
+        if (seq > (tapeOffset ?? -1)) tapeOffset = seq
       }
     })
     // A reconnect after a drop: the hub never replays, so a run that
@@ -6246,9 +6273,10 @@ export function RunHubMirror() {
         // the first answer). The round-9 reset-on-first-drain is gone
         // (it erased live-written chunks - gap 2); the cursor makes the
         // first drain resume-mode like every later one.
+        const after0 = tapeOffset ?? 0
         const pull = getAgentTape(
           conversationId,
-          tapeOffset ?? 0,
+          after0,
         )
 
         Promise.all([
@@ -6305,10 +6333,37 @@ export function RunHubMirror() {
             const scheduledOwnsTape = useAgent.getState().agents.some(
               (a) => a.running && a.conversation_id === conversationId,
             )
+            let gapRepull = false
             if (!scheduledOwnsTape) {
-              drainTapeEvents(key, tape?.events ?? [])
+              const events = tape?.events ?? []
+              // #1182 review round 13 (CodeRabbit, "Two overlap cases
+              // remain" - the missed-range case): the response serves
+              // the window [offset - len, offset) clamped to `after`.
+              // If the window's first served index is ABOVE the last
+              // sequence this client delivered, events in between were
+              // missed (a disconnect gap the live frames never covered)
+              // - re-pull from the gap's start instead of letting the
+              // cursor skip over them. The response offset still wins
+              // for the NEXT pull once the gap is closed.
+              const respOffset = tape?.offset
+              if (typeof respOffset === 'number' && events.length > 0) {
+                const servedStart =
+                  Math.max(0, Math.min(after0, respOffset) - Math.max(0, respOffset - events.length))
+                // servedStart is an index into the cumulative sequence;
+                // the next expected delivered sequence is deliveredSeq+1.
+                if (deliveredSeq >= 0 && servedStart > deliveredSeq + 1) {
+                  tapeOffset = deliveredSeq + 1
+                  gapRepull = true
+                }
+              }
+              drainTapeEvents(key, events)
             }
-            tapeOffset = tape?.offset ?? tapeOffset ?? 0
+            // The response's offset wins for the NEXT pull, unless the
+            // gap check above moved the cursor back to a gap start (the
+            // gap re-pull's own response re-advances it).
+            if (!gapRepull) {
+              tapeOffset = tape?.offset ?? tapeOffset ?? 0
+            }
             const stillRunning =
               tape?.running ??
               st2.agents.some(
@@ -6321,7 +6376,19 @@ export function RunHubMirror() {
               const alive = new Set(
                 (useAgent.getState().messagesByConv[key] ?? []).map((m) => m.id),
               )
-              const kept = useAgent.getState().mirroredAssistantIds.filter((id) => alive.has(id))
+              // #1182 review round 13 (CodeRabbit, "Do not clear another
+              // conversation's narration markers" - the live branch):
+              // the prune is scoped to THIS conversation's markers -
+              // the global list holds markers for every conversation
+              // this client mirrors, and filtering it against only the
+              // current buffer's ids dropped the OTHER conversations'
+              // markers (their rows stay in the buffer, unmarked, and
+              // ChatPanel could narrate them). A marker survives while
+              // its own row is still present.
+              const ownerNowLive = useAgent.getState().mirroredOwnerByConv
+              const kept = useAgent.getState().mirroredAssistantIds.filter(
+                (id) => ownerNowLive[id] !== key || alive.has(id),
+              )
               if (kept.length !== useAgent.getState().mirroredAssistantIds.length) {
                 st2.setMirroredAssistantIds(kept)
               }
@@ -6351,12 +6418,17 @@ export function RunHubMirror() {
             // clear used to drop it, and ChatPanel could then narrate
             // that conversation's row).
             curId = null
-            const ownerNow = useAgent.getState().mirroredOwnerByConv
-            st2.setMirroredAssistantIds(
-              useAgent.getState().mirroredAssistantIds.filter(
-                (id) => ownerNow[id] !== key,
-              ),
-            )
+            // #1182 review round 13 (CodeRabbit, "Do not clear another
+            // conversation's narration markers" - the finished branch):
+            // the marker is RETAINED through the streaming-to-idle
+            // transition - the narration-silence learning requires the
+            // mirror to stay silent across it (the run-end narration
+            // effect fires on the same terminal frame with the marker
+            // still set; clearing it here let the fallback read speak
+            // the mirrored briefing). The clear happens AFTER
+            // loadHistory replaced the rows, scoped to markers whose
+            // own row is gone - another conversation's marker is never
+            // touched (the round-11 scoping stays).
             st2.setStatus(key, 'idle')
             // #1182 review round 11 (CodeRabbit, "Clear pending
             // approvals when reconnect finds a finished run"): the run
@@ -6369,6 +6441,17 @@ export function RunHubMirror() {
             st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
             st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
             st2.loadHistory(conversationId, rows)
+            // Now that the persisted rows replaced the mirrored ones,
+            // drop THIS conversation's markers whose rows are gone.
+            const ownerNow = useAgent.getState().mirroredOwnerByConv
+            const aliveNow = new Set(
+              (useAgent.getState().messagesByConv[key] ?? []).map((m) => m.id),
+            )
+            st2.setMirroredAssistantIds(
+              useAgent.getState().mirroredAssistantIds.filter(
+                (id) => ownerNow[id] !== key || aliveNow.has(id),
+              ),
+            )
           })
           .catch(() => {
             if (disposed || gen !== reconcileGen) return

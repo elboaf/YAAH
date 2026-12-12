@@ -166,6 +166,20 @@ def _tape_snapshot_locked(conv_id: int, after: int) -> dict:
     }
 
 
+def _conversation_claimed(conv_id: int) -> bool:
+    """True when SOME run holds the conversation's claim right now.
+
+    #1182 review round 13: rearm_interactive_tape runs inside a
+    successful-claim body, so a claimed conversation at this point is
+    claimed by a run that is NOT the one whose stamp left the live
+    buffer (the stamper lost the claim race). The claim set is the
+    authoritative ownership signal (the same source the stamp step's
+    re-check reads)."""
+    from backend.agent.loop import agent_is_running
+
+    return agent_is_running(conv_id)
+
+
 def rearm_interactive_tape(conv_id: int) -> None:
     """Stamp a fresh interactive tape buffer for an interactive run.
 
@@ -185,18 +199,44 @@ def rearm_interactive_tape(conv_id: int) -> None:
     the fire's relay now retires exactly those buffers (owner="scheduled"
     + settled), so the "live buffer" check below is what keeps the
     fire's real buffer untouched.
+    #
+    # #1182 review round 13 (CodeRabbit, "a race remains after the
+    # stamp"): the "live buffer is the fire's" assumption breaks in the
+    # window AFTER the fire's stamp and BEFORE its run_agent claim - an
+    # interactive run can claim the conversation there, and rearming
+    # must NOT leave the scheduled buffer in place: the fire's relay
+    # would stay the single writer while the winner records nowhere
+    # (the relay appends into the scheduled buffer, the interactive tap
+    # refuses a foreign owner). Ownership must follow the successful
+    # claim: a claimed conversation's live scheduled buffer is retired
+    # (settled - its events stay readable for catch-up) so this rearm
+    # arms a fresh interactive buffer. A fire whose claim SUCCEEDS
+    # never reaches this path with a foreign claim (its own claim is
+    # held), so retiring a claimed scheduled buffer is always the
+    # race case.
     """
     with _tape_lock:
         buf = _tape_buffers.get(conv_id)
         if buf is not None and buf.get("running") and not buf.get("settled"):
-            # A live fire owns the tape: one writer per run.
-            return
+            if not _conversation_claimed(conv_id):
+                # A live fire owns the tape: one writer per run.
+                return
+            # Claimed by someone else: the fire's stamp survived its
+            # own claim loss (round 13 race). Retire the scheduled
+            # buffer (settled - its events stay readable for catch-up)
+            # and fall through to the fresh interactive stamp below,
+            # which continues the conversation's cumulative sequence.
+            buf["running"] = False
+            buf["settled"] = True
         # #1182 review round 8: the fresh buffer CONTINUES the
         # conversation's cumulative sequence - a reset-to-0 here made
         # every later interactive run replay from index 0 and starve a
         # client resuming with the old run's offset. The events list is
         # still fresh (the old run's events stay readable until the new
         # appends trim them out).
+        # Round 13: a buffer retired by the race branch above is gone
+        # from the map's ownership view, but its sequence still counts -
+        # read the seq from the (retired) buffer before replacing it.
         _tape_buffers[conv_id] = {
             "seq": buf["seq"] if buf is not None else 0,
             "running": True, "events": [], "owner": "interactive",

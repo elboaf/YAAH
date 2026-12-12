@@ -1319,6 +1319,74 @@ async def test_fire_racing_a_late_claim_never_stamps_over_the_winner(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_rearm_retires_a_scheduled_buffer_when_the_conversation_is_claimed(monkeypatch):
+    """#1182 review round 13 (CodeRabbit, "a race remains after the
+    stamp"): the fire stamped its scheduled tape, then an interactive
+    run claimed the conversation DURING the fire's awaits - the
+    interactive run's rearm must NOT leave the scheduled buffer in
+    place. Ownership follows the successful claim: the claimed
+    conversation's live scheduled buffer is retired (settled - events
+    stay readable) and the rearm arms a fresh interactive buffer, so
+    the winner records its events and the fire's relay (whose finally
+    settles only what it stamped, and whose append refuses a foreign
+    buffer's owner) never writes into the winner's tape."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    # THE RACE STATE: the fire stamped a live scheduled buffer; the
+    # interactive run has claimed the conversation (agent_is_running)
+    # but has not rearmed yet.
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 7, "running": True, "events": [
+            {"type": "thinking", "text": "fire early event"},
+        ], "owner": "scheduled",
+    }
+    agent_loop._running_convs.add(CONV)
+    try:
+        # The interactive run's rearm (the real call site: inside
+        # run_agent's successful-claim body).
+        scheduler_mod.rearm_interactive_tape(CONV)
+        buf = scheduler_mod._tape_buffers.get(CONV)
+        assert buf is not None
+        # The winner now owns the tape and its events record.
+        assert buf["owner"] == "interactive"
+        assert buf["running"] is True
+        assert buf["seq"] == 7  # the cumulative sequence continues
+        assert buf["events"] == []
+        scheduler_mod._tape_append(CONV, {"type": "thinking", "text": "interactive works"})
+        assert [ev["type"] for ev in buf["events"]] == ["thinking"]
+        assert buf["seq"] == 8
+        # The snapshot serves the interactive run's events, not the
+        # retired scheduled buffer's.
+        snap = scheduler_mod.tape_snapshot(CONV, after=7)
+        assert snap["events"] == [{"type": "thinking", "text": "interactive works"}]
+        assert snap["offset"] == 8
+    finally:
+        agent_loop._running_convs.discard(CONV)
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_rearm_keeps_an_unclaimed_live_fire_buffer_untouched():
+    """The round-11 shape stays intact: NO claim on the conversation
+    means the live scheduled buffer is the fire's own - one writer per
+    run - and the rearm leaves it untouched."""
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 3, "running": True, "events": [], "owner": "scheduled",
+    }
+    try:
+        scheduler_mod.rearm_interactive_tape(CONV)
+        buf = scheduler_mod._tape_buffers.get(CONV)
+        assert buf is not None
+        assert buf["owner"] == "scheduled"
+        assert buf["running"] is True
+        assert "settled" not in buf
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+@pytest.mark.asyncio
 async def test_fanned_out_frames_carry_their_tape_sequence(monkeypatch):
     """#1182 review round 12 (CodeRabbit, "tapeOffset does not advance"):
     the run loop's fan-out tap stamps each recorded event's tape
