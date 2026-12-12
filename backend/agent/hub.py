@@ -228,11 +228,17 @@ def _fanout_line(conversation_id: int, line: str) -> None:
         subs = list(_subscribers.get(int(conversation_id)) or ())
     if not subs:
         return
-    payload = json.dumps(
-        {"type": "run_event", "conversation_id": int(conversation_id),
-         "event": ev},
-        ensure_ascii=False,
-    )
+    # #1182 review round 12 (CodeRabbit, "tapeOffset does not advance"):
+    # the tape sequence a tape-carrying frame's payload was stamped with
+    # (the run loop stamps it BEFORE fan-out so the client's catch-up
+    # cursor can advance past every delivered event) rides the frame
+    # beside the event - the client reads frame.tape_seq, never an
+    # event field.
+    frame = {"type": "run_event", "conversation_id": int(conversation_id),
+             "event": ev}
+    if isinstance(ev.get("tape_seq"), int):
+        frame["tape_seq"] = ev.pop("tape_seq")
+    payload = json.dumps(frame, ensure_ascii=False)
     try:
         _running = asyncio.get_running_loop()
     except RuntimeError:

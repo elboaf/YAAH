@@ -17,6 +17,13 @@ export interface RunHubFrame {
   type: string
   conversation_id: number
   event: Record<string, unknown>
+  /** The tape sequence the backend assigned this event (#1182 review
+   *  round 12). Present when the run's tape recorded the event; the
+   *  client's catch-up cursor advances past it so a later drain never
+   *  re-fetches (and re-appends) what the socket already delivered.
+   *  Absent for events the tape never records (model_call, done) and
+   *  for a pre-round-12 backend. */
+  tape_seq?: number
 }
 
 /** The subscribe ack the backend answers every `subscribe` with. `tape_cursor`

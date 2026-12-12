@@ -558,13 +558,30 @@ async def _run_and_settle(
     # touch the winner's buffer: skip the stamp entirely, and the relay
     # below refuses to append either (it only appends into a buffer the
     # fire itself stamped).
+    #
+    # #1182 review round 12 (CodeRabbit): the claim check alone still
+    # races - an interactive run can claim the conversation DURING the
+    # awaits below and arm its tape only later (run_agent rearms inside
+    # its successful-claim body). The claim set is the authoritative
+    # ownership signal, so it is re-checked INSIDE the locked step, at
+    # the exact moment the stamp is taken: a claimed conversation means
+    # the interactive run won - skip the stamp entirely. A refused fire
+    # then appends nothing (stamped=False) and its finally settles
+    # nothing, so the winner's tape keeps recording. (Without the
+    # re-check the fire's stamp left a live scheduled buffer the
+    # interactive rearm refused to take over - the run's events
+    # recorded nowhere and the relay wrote into a buffer nobody owned.)
     stamped = False
     with _tape_lock:
+        from backend.agent.loop import agent_is_running
+
         _prev = _tape_buffers.get(conv_id)
-        if not (_prev is not None and _prev.get("running")
-                and _prev.get("owner") != "scheduled"):
-            # No buffer, a settled one, or this fire's own (a retry of
-            # the same fire after a cancellation): stamp/refresh it.
+        if not (agent_is_running(conv_id)
+                or (_prev is not None and _prev.get("running")
+                    and _prev.get("owner") != "scheduled")):
+            # Unclaimed, no live foreign buffer, a settled one, or this
+            # fire's own (a retry of the same fire after a
+            # cancellation): stamp/refresh it.
             _tape_buffers[conv_id] = {
                 "seq": _prev["seq"] if _prev is not None else 0,
                 "running": True, "events": [], "owner": "scheduled",

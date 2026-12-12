@@ -81,6 +81,10 @@ describe('#717 ptt press stops narration', () => {
     useAgent.setState({
       conversationId: 7,
       statusByConv: { '7': 'thinking' },
+      // #1182 round 12: the initiating path owns the stream - send()
+      // sets runLiveByConv before the status; the narration ownership
+      // guard keys on it (this test drives a LOCAL run, not a mirror).
+      runLiveByConv: { '7': true },
       messagesByConv: {
         '7': [
           { id: 'u1', role: 'user', content: 'go' },

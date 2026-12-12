@@ -2765,25 +2765,16 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
         ):
-            # #1182: the ONE fan-out tap. Every event of an interactive
-            # turn flows here on its way to the initiating client's
-            # NDJSON response; the hub mirrors each one to the clients
-            # subscribed to this conversation (the live mirror). The
-            # initiating stream is untouched (dual-path) and the hub
-            # never blocks or replays - fire-and-forget.
-            from backend.agent import hub as hub_mod
-
-            hub_mod.fanout_line(conversation_id, event)
-            # #1182 review (Major): the tape is the reconnect catch-up
-            # source, and it used to exist only for scheduled fires -
-            # an interactive run's events vanished for a client whose
-            # socket dropped mid-run (the hub never replays). Record
-            # every event into the per-conversation buffer the tape poll
-            # reads (started above, inside the successful-claim body).
-            # A scheduled fire re-stamps its own buffer before this
-            # generator starts and relays through its own append after
-            # it - one owner per fire, no double entries.
             from backend.agent import scheduler as scheduler_mod
+
+            # #1182 review round 12 (CodeRabbit, "tapeOffset does not
+            # advance"): the TAPE WRITE comes first, so the frame's
+            # payload can carry the sequence the backend assigned. The
+            # client mirror advances its catch-up cursor past every
+            # frame whose event the tape recorded - an event the socket
+            # delivered between two pulls is never re-fetched (and
+            # re-appended) by a later drain.
+            from backend.agent import hub as hub_mod
 
             try:
                 _ev = json.loads(event)
@@ -2794,10 +2785,12 @@ async def run_agent(
             # interactive buffer; a scheduled fire re-stamps the buffer
             # with owner="scheduled" and its relay is the writer - the
             # tap must not append the same event a second time.
+            _tape_seq = None
             if isinstance(_ev, dict):
                 _buf = scheduler_mod._tape_buffers.get(conversation_id)
                 if _buf is not None and _buf.get("owner") == "interactive":
                     scheduler_mod._tape_append(conversation_id, _ev)
+                    _tape_seq = _buf["seq"]
                     # #1182 review round 10 (CodeRabbit, gap 1): live
                     # frames and the reconnect catch-up must never
                     # overlap. Every event the tape takes also advances
@@ -2806,7 +2799,31 @@ async def run_agent(
                     # exactly the events the socket already delivered
                     # - a cursor from an earlier connection can no
                     # longer make the drain re-fetch them.
-                    hub_mod.note_tape_seq(conversation_id, _buf["seq"])
+                    hub_mod.note_tape_seq(conversation_id, _tape_seq)
+            if _tape_seq is not None and isinstance(_ev, dict):
+                # Stamp the frame with its tape sequence. The stamp rides
+                # the FANNED-OUT payload only - the initiating client's
+                # NDJSON line is yielded verbatim (dual-path: its
+                # handleStreamEvent must see the exact event shape).
+                _fanout_payload = json.dumps({**_ev, "tape_seq": _tape_seq})
+            # #1182: the ONE fan-out tap. Every event of an interactive
+            # turn flows here on its way to the initiating client's
+            # NDJSON response; the hub mirrors each one to the clients
+            # subscribed to this conversation (the live mirror). The
+            # initiating stream is untouched (dual-path) and the hub
+            # never blocks or replays - fire-and-forget.
+            hub_mod.fanout_line(
+                conversation_id, _fanout_payload if _tape_seq is not None else event
+            )
+            # #1182 review (Major): the tape is the reconnect catch-up
+            # source, and it used to exist only for scheduled fires -
+            # an interactive run's events vanished for a client whose
+            # socket dropped mid-run (the hub never replays). Record
+            # every event into the per-conversation buffer the tape poll
+            # reads (started above, inside the successful-claim body).
+            # A scheduled fire re-stamps its own buffer before this
+            # generator starts and relays through its own append after
+            # it - one owner per fire, no double entries.
             yield event
     finally:
         # #1182 review round 2: the interactive run owns the tape buffer

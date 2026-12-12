@@ -1248,6 +1248,163 @@ async def test_refused_fire_never_touches_the_winning_runs_buffer(monkeypatch):
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
+@pytest.mark.asyncio
+async def test_fire_racing_a_late_claim_never_stamps_over_the_winner(monkeypatch):
+    """#1182 review round 12 (CodeRabbit, "race remains before that
+    point"): fire_agent's initial agent_is_running check passes, then an
+    interactive run claims the conversation DURING the fire's awaits -
+    before the fire stamps its tape and before the interactive run rearms
+    its own. The claim re-check inside the locked stamp step must see the
+    claim and SKIP the stamp: the fire appends nothing and settles
+    nothing, so the interactive run's rearm finds an unclaimed
+    conversation, arms its own buffer, and its events record.
+
+    The race the round-11 test could not reach: it started with the
+    interactive buffer ALREADY in place (a live buffer the round-11
+    guard already handled). Here the conversation is CLAIMED but has
+    NO buffer yet - the interactive run claimed during the fire's
+    awaits and has not rearmed. The stamp's claim re-check must see
+    the claim and skip: without it the fire stamped a scheduled buffer
+    over an unbuffered claim, and the interactive rearm (which refuses
+    a live foreign buffer) left the run recording nowhere."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    async def fake_run_agent(conversation_id, user_text, workspace, **kwargs):
+        # The interactive run's body: it claims + rearms INSIDE
+        # run_agent's successful-claim body (the real shape), and its
+        # tape tap (the real run_agent's body) records every event.
+        agent_loop._running_convs.add(CONV)
+        scheduler_mod.rearm_interactive_tape(CONV)
+        for ev in (
+            {"type": "thinking", "text": "interactive works"},
+            {"type": "done"},
+        ):
+            buf = scheduler_mod._tape_buffers.get(CONV)
+            if buf is not None and buf.get("owner") == "interactive":
+                scheduler_mod._tape_append(CONV, ev)
+            yield agent_loop._ndjson(ev)
+
+    # _run_and_settle imports run_agent from backend.agent.loop INSIDE
+    # the function body - patch the module attribute it reads.
+    monkeypatch.setattr("backend.agent.loop.run_agent", fake_run_agent)
+
+    # THE RACE WINDOW: fire_agent's initial agent_is_running check
+    # passed, then it awaited (_patch / list_instructions); the
+    # interactive run claimed the conversation in that window. The
+    # claim is therefore ALREADY held when _run_and_settle reaches its
+    # stamp step - the re-check inside the locked step must see it.
+    agent_loop._running_convs.add(CONV)
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        await scheduler_mod._run_and_settle(
+            "one-shot-race", CONV, "do the thing", "", "default",
+            "medium", one_shot=True,
+        )
+        # Assert INSIDE the try (before any teardown path can run): the
+        # fire never stamped - the buffer is the interactive run's, its
+        # events recorded, and its sequence intact (no foreign re-stamp
+        # reset it). The fire's relay appended nothing and its finally
+        # settled nothing (stamped=False).
+        buf = scheduler_mod._tape_buffers.get(CONV)
+        assert buf is not None
+        assert buf["owner"] == "interactive"
+        assert [ev["type"] for ev in buf["events"]] == ["thinking", "done"]
+        assert buf["seq"] == 2
+    finally:
+        # The interactive run's own teardown is not running here (the
+        # fake yields straight through run_agent's wrapper), so the
+        # claim must be released by hand.
+        agent_loop._running_convs.discard(CONV)
+
+
+@pytest.mark.asyncio
+async def test_fanned_out_frames_carry_their_tape_sequence(monkeypatch):
+    """#1182 review round 12 (CodeRabbit, "tapeOffset does not advance"):
+    the run loop's fan-out tap stamps each recorded event's tape
+    sequence onto the FANNED-OUT payload (the initiating NDJSON line
+    stays verbatim - dual-path). The client mirror advances its
+    catch-up cursor past every stamped frame, so an event the socket
+    delivered between two pulls is never re-fetched by a later drain."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    fanned: list[dict] = []
+    real_fanout = hub.fanout_line
+
+    def spy_fanout(conversation_id, event):
+        try:
+            fanned.append(json.loads(event) if isinstance(event, str) else dict(event))
+        except (ValueError, TypeError):
+            pass
+        return real_fanout(conversation_id, event)
+
+    monkeypatch.setattr(hub, "fanout_line", spy_fanout)
+
+    async def fake_claimed(*args, **kwargs):
+        yield agent_loop._ndjson({"type": "thinking", "text": "one"})
+        yield agent_loop._ndjson({"type": "done"})
+
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
+
+    async def fake_claim(cid):
+        return True
+
+    monkeypatch.setattr(
+        agent_loop, "_try_begin_run_excluding_remote_lease", fake_claim
+    )
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    hub.reset()
+    try:
+        lines = [
+            line
+            async for line in agent_loop.run_agent(
+                CONV, "hi", "", persist_user=False
+            )
+        ]
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        hub.reset()
+    # The payload handed to fan-out carries the sequence (the run loop
+    # stamps it before fan-out), and the initiating NDJSON lines are
+    # UNTOUCHED (no tape_seq on the stream the initiating client reads).
+    assert [ev.get("tape_seq") for ev in fanned] == [1, 2]
+    assert [json.loads(line) for line in lines] == [
+        {"type": "thinking", "text": "one"},
+        {"type": "done"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fanned_out_wire_frame_carries_tape_seq_beside_the_event():
+    """#1182 review round 12: the hub's wire frame carries the tape
+    sequence as a FRAME field beside the event (the client mirror reads
+    frame.tape_seq to advance its catch-up cursor) - the event payload
+    itself stays clean."""
+    got: list[dict] = []
+
+    async def send(payload):
+        got.append(json.loads(payload))
+
+    session = {"send": send, "conversation_id": CONV}
+    hub.subscribe(CONV, session)
+    try:
+        hub.fanout_line(CONV, json.dumps(
+            {"type": "thinking", "text": "stamped", "tape_seq": 7}))
+        # create_task needs a loop tick to actually run.
+        await asyncio.sleep(0.05)
+    finally:
+        hub.unsubscribe(CONV, session)
+    assert len(got) == 1, "no frame delivered"
+    frame = got[0]
+    assert frame["type"] == "run_event"
+    assert frame["conversation_id"] == CONV
+    assert frame["tape_seq"] == 7
+    assert "tape_seq" not in frame["event"]
+    assert frame["event"] == {"type": "thinking", "text": "stamped"}
+
+
 def test_rearm_does_not_steal_a_settled_scheduled_buffer():
     """#1182 review round 11: a SETTLED scheduled buffer (a fire that
     finished) is re-armable by the next interactive run - the old

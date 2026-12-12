@@ -5951,6 +5951,16 @@ export function RunHubMirror() {
     // while the pull was in flight, and loadHistory would replace
     // B's placeholder row).
     let activityEpoch = 0
+    let tapeOffset: number | null = null
+    // #1182 review round 10 (CodeRabbit, gap 1): the cursor is the
+    // OFFSET THE TAPE RESPONSE reports - the backend's own cumulative
+    // sequence. #1182 review round 12 (CodeRabbit, "tapeOffset does
+    // not advance"): a live frame ALSO moves the cursor - the frame
+    // carries the tape sequence the backend assigned, and the cursor
+    // advances past it, so an event the socket delivered between two
+    // pulls is never re-fetched (and re-appended; appendTape
+    // concatenates without dedup) by a later drain. A pull's RESPONSE
+    // offset still wins whenever it lands.
     const off = hubOnEvent((frame) => {
       if (frame.conversation_id !== conversationId) return
       // Dual-path guard: while THIS client owns a live stream for the
@@ -6053,6 +6063,14 @@ export function RunHubMirror() {
         // a text->say sequence must not narrate on the mirror).
         // One step: the placeholder AND its narration-silence marker
         // (and the owner map the scoped prune in loadHistory reads).
+        //
+        // #1182 review round 12 (CodeRabbit, "first-event case"): the
+        // hub is a live tail - a subscriber can MISS the run's
+        // model_call and receive text or tool_start first, so the
+        // model_call branch's error clear never runs. This branch is
+        // the run's first signal on EVERY path: clear the stale error
+        // strip here too (the local-send clear never runs on a mirror).
+        st.setError(key, null)
         curId = st.appendMirroredAssistantPlaceholder(key)
       }
       // NOTE: the mirror never sets runLiveByConv - that flag means
@@ -6146,6 +6164,13 @@ export function RunHubMirror() {
       }
       // A mirrored ask_user card can be answered on ANY client; the
       // answer rides REST and the tool_result above closes the card.
+      // The cursor advanced past this frame's event when the backend
+      // stamped its tape sequence (absent for events the tape never
+      // records - model_call, done - and for a pre-round-12 backend).
+      const seq = (frame as { tape_seq?: number }).tape_seq
+      if (typeof seq === 'number' && seq > (tapeOffset ?? -1)) {
+        tapeOffset = seq
+      }
     })
     // A reconnect after a drop: the hub never replays, so a run that
     // ended while the socket was down would leave a stale thinking
@@ -6161,14 +6186,7 @@ export function RunHubMirror() {
     // tape doubled. Hoisting it makes the offset advance across
     // reconnects: each pull resumes where the last one ended, and only
     // events missed SINCE the last pull flow.
-    // #1182 review round 10 (CodeRabbit, gap 1): the cursor is now the
-    // OFFSET THE TAPE RESPONSE reports - the backend's own cumulative
-    // sequence, which every live event advances on the server (the hub
-    // notes it at the fan-out tap). A live frame delivered between two
-    // drains never moves the cursor on the client, but the next pull's
-    // RESPONSE carries the sequence past it, so events the socket
-    // already delivered are never re-fetched by a later reconnect.
-    let tapeOffset: number | null = null
+
     // #1182 review round 11 (CodeRabbit, "Cancel the previous
     // reconciliation"): the retry loop's state lives in a GENERATION
     // object, not in per-reconnect locals. A second reconnect before
@@ -10061,6 +10079,14 @@ export function Composer({
     setSendError(null)
     setTurnError(bufKey, null)
     setError(bufKey, null)
+    // #1182 review round 12 (CodeRabbit, "resumeTurn ownership"): a
+    // resumed turn is this client's OWN local stream - send() sets
+    // runLiveByConv before the status and clears it in its finally.
+    // Without it the narration ownership guard suppressed the resumed
+    // turn's briefing entirely (streaming without local ownership IS
+    // the mirrored-run case), and the mirror's dual-path guards stayed
+    // open on a conversation this client was streaming.
+    useAgent.getState().setRunLive(bufKey, true)
     const asstId = appendAssistantPlaceholder(bufKey)
     const ac = new AbortController()
     setAbortController(bufKey, ac)
@@ -10095,6 +10121,8 @@ export function Composer({
     } finally {
       setSending(false)
       setAbortController(bufKey, null)
+      // The run is over - lift the ownership flag like send() does.
+      useAgent.getState().setRunLive(bufKey, false)
       setSendingKey((k) => (k === bufKey ? null : k))
     }
   }

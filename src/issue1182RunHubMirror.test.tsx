@@ -27,7 +27,7 @@ const synthCalls: string[] = []
 // review: the audio test caught exactly this split-brain).
 
 // Controllable hub feed; each test programs it.
-type Frame = { type: string; conversation_id: number; event: Record<string, unknown> }
+type Frame = { type: string; conversation_id: number; event: Record<string, unknown>; tape_seq?: number }
 let feed: Frame[] = []
 let listeners: Array<(f: Frame) => void> = []
 let subscribeCalls: number[] = []
@@ -123,13 +123,20 @@ vi.mock('./api', async (importOriginal) => {
         // CUMULATIVE - `after` indexes the sequence, not the array.
         // slice(after) on a 2-event array with after=3 returned
         // NOTHING, while the backend serves both events (its window
-        // is [seq - len, seq) = [0, 2), and after clamps into it).
-        // Mirror scheduler.py's clamp: windowStart = seq - len,
-        // clampedAfter = max(0, min(after, seq) - windowStart), slice
-        // from clampedAfter. With seq = tapeEvents.length (the mock's
-        // arrays are the full retained window), windowStart = 0.
+        // is [seq - len, seq), and after clamps into it).
+        // #1182 review round 12 (CodeRabbit): the sequence is
+        // tapeOffset (the cumulative counter the backend reports),
+        // NOT tapeEvents.length - the retained window can be SHORTER
+        // than the sequence (trimmed or partial fixtures), and the
+        // window start is seq - len exactly like scheduler.py's
+        // clamp. A fixture whose events stop before the sequence still
+        // serves the events it retains (the backend serves its window
+        // [seq - len, seq); the mock's fixtures keep the tail shape).
         events: tapeEvents.slice(
-          Math.max(0, Math.min(after, tapeEvents.length)),
+          Math.max(
+            0,
+            Math.min(after, tapeOffset) - Math.max(0, tapeOffset - tapeEvents.length),
+          ),
         ),
       }
     }),
@@ -137,9 +144,16 @@ vi.mock('./api', async (importOriginal) => {
 })
 
 /** Push one run_event frame into every registered mirror listener. */
-function emit(conversationId: number, event: Record<string, unknown>) {
+function emit(
+  conversationId: number,
+  event: Record<string, unknown>,
+  frameExtra?: { tape_seq?: number },
+) {
   for (const l of [...listeners]) {
-    l({ type: 'run_event', conversation_id: conversationId, event })
+    // #1182 review round 12: the tape sequence rides the FRAME (the
+    // backend stamps it beside the event in the fan-out payload), not
+    // inside the event object.
+    l({ type: 'run_event', conversation_id: conversationId, event, ...frameExtra })
   }
 }
 
@@ -597,25 +611,33 @@ describe('RunHubMirror (#1182)', () => {
     })
     expect(tapeCalls).toEqual([0])
     // A live frame lands after the first drain (the socket delivered
-    // it; the backend's sequence moved to 3, which the next RESPONSE
-    // will report).
-    emit(42, { type: 'thinking', text: 'live between reconnects' })
+    // it; the backend's sequence moved to 3). The frame CARRIES its
+    // tape sequence (the backend stamps it at fan-out - #1182 review
+    // round 12): the cursor advances to 3, past the live event.
+    emit(42, { type: 'thinking', text: 'live between reconnects' }, { tape_seq: 3 })
     await new Promise((r) => setTimeout(r, 20))
-    // The second reconnect: the tape answers with nothing new (the
-    // live event was already delivered over the socket) and reports
-    // the sequence PAST it.
-    tapeEvents = []
+    // The second reconnect: the retained window is the backend's own
+    // shape - it INCLUDES the live event (the buffer is the append-only
+    // ledger; the event the socket delivered is in it), and the
+    // response reports the sequence PAST it.
+    tapeEvents = [
+      { type: 'thinking', text: 'first drain event' },
+      { type: 'thinking', text: 'second drain event' },
+      { type: 'thinking', text: 'live between reconnects' },
+    ]
     tapeOffset = 3
     reconcileCalls[0]()
     await new Promise((r) => setTimeout(r, 50))
-    // The second pull resumed from the cursor the first RESPONSE
-    // reported (2) - not 1, not 0. A cursor that lagged the response's
-    // offset would re-fetch the second drain event and double it.
-    expect(tapeCalls).toEqual([0, 2])
+    // The second pull resumed from the cursor the live frame moved it
+    // to (3) - not the first RESPONSE's 2. A cursor that lagged would
+    // re-fetch the second drain event AND the live event and double
+    // them (appendTape concatenates without dedup).
+    expect(tapeCalls).toEqual([0, 3])
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     // The live event appears exactly once - the drain never re-delivered it.
     expect(tape.split('live between reconnects').length - 1).toBe(1)
     expect(tape.split('first drain event').length - 1).toBe(1)
+    expect(tape.split('second drain event').length - 1).toBe(1)
   })
 
   it('a new run in the same conversation restarts the tape catch-up (no starvation)', async () => {
@@ -654,23 +676,27 @@ describe('RunHubMirror (#1182)', () => {
     // the cursor is the offset the tape RESPONSE reports. The backend
     // keeps the sequence cumulative across runs (scheduler.py), so the
     // new run's events index AFTER the old run's three.
-    emit(42, { type: 'thinking', text: 'new run opens' })
+    // The frame carries its tape sequence (the backend stamps it at
+    // fan-out - #1182 review round 12): the cursor advances to 4, past
+    // the live event, without waiting for a RESPONSE.
+    emit(42, { type: 'thinking', text: 'new run opens' }, { tape_seq: 4 })
     await new Promise((r) => setTimeout(r, 20))
     // The second run's tape, in the backend's cumulative shape
     // (#1182 review round 11, CodeRabbit): the retained window holds
-    // the events the first drain already wrote PLUS the new run's, and
-    // the sequence is past all of them. A chunk the mirror received
-    // LIVE before the reconnect ('new run opens', emitted above) is
-    // part of that window: the mock's cumulative clamp serves the
-    // window [0, 5) for after=3, exactly like scheduler.py.
+    // the events the first drain already wrote PLUS the new run's -
+    // INCLUDING the live event the socket delivered ('new run opens',
+    // sequence 4; the buffer is the append-only ledger). The mock's
+    // cumulative clamp serves the window [4, 6) for after=4, exactly
+    // like scheduler.py.
     tapeEvents = [
       { type: 'thinking', text: 'old run event' },
       { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
       { type: 'thinking', text: 'old run three' },
+      { type: 'thinking', text: 'new run opens' },
       { type: 'thinking', text: 'new run one' },
       { type: 'tool_start', name: 'bash', call_id: 't2', args: { command: 'pwd' } },
     ]
-    tapeOffset = 5
+    tapeOffset = 6
     reconcileCalls[0]()
     await waitFor(() => {
       const tape = useAgent.getState().tapeByConv['42'] ?? ''
@@ -678,11 +704,12 @@ describe('RunHubMirror (#1182)', () => {
         throw new Error('the new run events were starved by the stale offset')
       }
     })
-    // The reconnect resumed from the cursor the first drain's RESPONSE
-    // reported (3), not from a reset 0 - and the response's offset (5,
-    // past the new run's events) re-seeded the cursor for every later
-    // drain.
-    expect(tapeCalls).toEqual([0, 3])
+    // The reconnect resumed from the cursor the live frame moved it to
+    // (4) - not from a reset 0, and not from the first drain's stale 3
+    // (which would re-fetch the live event and double it). The
+    // response's offset (6, past the new run's events) re-seeded the
+    // cursor for every later drain.
+    expect(tapeCalls).toEqual([0, 4])
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     expect(tape).toContain('new run one')
     expect(tape).toContain('bash pwd')
@@ -1052,6 +1079,34 @@ describe('RunHubMirror (#1182)', () => {
       }
       if (useAgent.getState().errorByConv['42'] !== null) {
         throw new Error('the stale error survived the new run first frame')
+      }
+    })
+  })
+
+  it('a first-event frame that is NOT model_call also clears the stale error', async () => {
+    // #1182 review round 12 (CodeRabbit, "the first-event case"): the
+    // hub is a live tail - a subscriber can MISS the run's model_call
+    // and receive text or tool_start FIRST. The first-live-event
+    // branch must clear the previous run's error strip too (the
+    // model_call branch's clear never runs), before any row settles.
+    const useAgent = await mount()
+    useAgent.setState({ errorByConv: { '42': 'stale error from run one' } })
+    emit(42, { type: 'text', text: 'first frame of the new run' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (msgs.length === 0) throw new Error('no row opened by the first text frame')
+      if (useAgent.getState().errorByConv['42'] !== null) {
+        throw new Error('the stale error survived a non-model_call first frame')
+      }
+    })
+    // The error was cleared BEFORE done: settle the run and re-check.
+    emit(42, { type: 'done' })
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('not idle yet')
+      }
+      if (useAgent.getState().errorByConv['42'] !== null) {
+        throw new Error('the stale error came back at done')
       }
     })
   })
