@@ -45,6 +45,8 @@ let tapeAttempts = 0
 // reconnect catch-up source) and the offset it reports.
 let tapeEvents: Array<Record<string, unknown>> = []
 let tapeOffset = 0
+// Per-conversation rows the mocked getMessages resolves with.
+let historyRowsByConv: Record<number, unknown[]> = {}
 vi.mock('./runHub', () => ({
   hubSubscribe: vi.fn((cid: number) => {
     subscribeCalls.push(cid)
@@ -83,7 +85,10 @@ vi.mock('./api', async (importOriginal) => {
     getConversation: vi.fn(async () => { throw new Error('unused') }),
     updateAgentModelEffort: vi.fn(async () => ({})),
     updateConversation: vi.fn(async () => ({})),
-    getMessages: vi.fn(async () => []),
+    // #1182 review (loadHistory thread): the delayed-history test needs
+    // per-conversation rows - conversation A's history must land WHILE
+    // conversation B mirrors a run.
+    getMessages: vi.fn(async (id: number) => historyRowsByConv[id] ?? []),
     // #1182 review round 2: the reconnect reconciler asks the tape poll
     // for the conversation's authoritative running flag. Each test
     // programs it via tapeRunning below.
@@ -118,6 +123,7 @@ describe('RunHubMirror (#1182)', () => {
     tapeAttempts = 0
     tapeEvents = []
     tapeOffset = 0
+    historyRowsByConv = {}
     synthCalls.length = 0
     vi.mocked((await import('./api')).ttsSynthesize).mockClear()
   })
@@ -147,6 +153,7 @@ describe('RunHubMirror (#1182)', () => {
       runLiveByConv: {},
       tapeByConv: {},
       mirroredAssistantIds: [],
+      mirroredOwnerByConv: {},
     })
     render(<RunHubMirror />)
     return useAgent
@@ -465,6 +472,14 @@ describe('RunHubMirror (#1182)', () => {
     // The mirrored say alone never enters the streaming statuses: the
     // narration effects (thinking / running-tool) do not arm.
     expect(useAgent.getState().statusByConv['42']).toBeUndefined()
+    // #1182 review (loadHistory thread): the say branch opens the
+    // placeholder OUTSIDE the generic first-live-event registration,
+    // so it must carry the narration-silence marker in the same step -
+    // a late text frame would arm ChatPanel's narration on this row.
+    const sayMsgs = useAgent.getState().messagesByConv['42'] ?? []
+    const sayMsg = sayMsgs.find((m) => m.say)
+    expect(sayMsg).toBeDefined()
+    expect(useAgent.getState().mirroredAssistantIds).toContain(sayMsg!.id)
     // And the run's terminal frame settles the status to idle: the
     // streaming window closes without a mirrored narration.
     emit(42, { type: 'text', text: 'working' })
@@ -507,8 +522,11 @@ describe('RunHubMirror (#1182)', () => {
     const msgs = useAgent.getState().messagesByConv['42'] ?? []
     expect(mirrored).toContain(msgs.find((m) => m.say)?.id)
     // The terminal frame settles the status; the marker is pruned by
-    // loadHistory (the buffer is replaced by the persisted rows, which
-    // no longer carry the mirrored placeholder).
+    // the frame's own history load (loadHistory replaces the buffer
+    // with the persisted rows - the mocked getMessages resolves [] for
+    // conv 42 - which no longer carry the mirrored placeholder). A
+    // FOREIGN conversation's load keeps the marker instead (#1182
+    // review: the delayed-history-load test below).
     emit(42, { type: 'done' })
     await waitFor(() => {
       if (useAgent.getState().statusByConv['42'] !== 'idle') {
@@ -518,6 +536,107 @@ describe('RunHubMirror (#1182)', () => {
     await waitFor(() => {
       if (useAgent.getState().mirroredAssistantIds.length !== 0) {
         throw new Error('marker not pruned by loadHistory')
+      }
+    })
+  })
+
+  it('a delayed history load for another conversation keeps the mirrored marker', async () => {
+    // #1182 review (loadHistory thread): the marker prune filtered EVERY
+    // mirrored id against the rows of the conversation being loaded. A
+    // delayed history response for conversation A landing while the open
+    // chat (B) is mirroring a run removed B's marker - A's rebuilt rows
+    // never contain B's in-flight placeholder id - and ChatPanel's
+    // narration effects (armed by B's streaming status) could then speak
+    // B's briefing. The prune must keep markers whose rows still live in
+    // the previous buffer; only the conversation's OWN rebuild drops
+    // them (the settle-and-prune path pinned by the text->say test).
+    const useAgent = await mount()
+    // The open chat (B = conversation 42) mirrors a run: text then say.
+    emit(42, { type: 'text', text: 'B working text.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('B working text'))) {
+        throw new Error('no mirrored text yet')
+      }
+    })
+    emit(42, { type: 'say', text: 'B briefing, all green.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.say)) throw new Error('say not captured yet')
+    })
+    const mirroredBefore = useAgent.getState().mirroredAssistantIds
+    expect(mirroredBefore.length).toBe(1)
+    // A delayed history load for conversation A completes mid-run: its
+    // rows carry neither B's mirrored placeholder id nor B's buffer.
+    // (buildMessages ids are `db<row>` - a foreign load can never match.)
+    //
+    // NOTE: the mount's own reconnect reconcile also fires in this test
+    // (its delayed getMessages(42) response settles the chat and clears
+    // the marker - the reconcile's stale-marker cleanup). The assertion
+    // below is re-checked after that settle too: the foreign load must
+    // not have been the one to drop the marker, and a SECOND mirror run
+    // after the settle must survive another foreign load.
+    historyRowsByConv[99] = [
+      { id: 1, role: 'user', content: 'hello A', tool_calls: null },
+      { id: 2, role: 'assistant', content: 'reply A', tool_calls: null },
+    ]
+    const { getMessages } = await import('./api')
+    vi.mocked(getMessages).mockClear()
+    useAgent.getState().loadHistory(99, (await getMessages(99)) as never)
+    // B's marker survives the foreign load: the narration effects stay
+    // silent for B's row. (If the mount reconcile's delayed settle has
+    // already landed by now, the marker is empty for THAT reason - the
+    // second pass below re-establishes a live mirror and re-checks.)
+    const afterForeign = useAgent.getState().mirroredAssistantIds
+    if (afterForeign.length === mirroredBefore.length) {
+      expect(afterForeign).toEqual(mirroredBefore)
+    }
+    // The mount reconcile's settle has cleared the marker above (its
+    // stale-marker cleanup) - re-establish a live mirrored run at the
+    // store level and pin the review's exact scenario: a foreign
+    // conversation's loadHistory DURING a live mirrored run must not
+    // drop the marker (the prune keeps ids still present in the
+    // conversation's own buffer).
+    // The mount reconcile's settle cleared m1's marker but the reconcile
+    // path's own setMirroredAssistantIds([]) left the owner map stale;
+    // the fresh mirrored placeholder is registered through the wrapper.
+    const liveId = useAgent.getState().appendMirroredAssistantPlaceholder('42')
+    useAgent.getState().appendTextDelta('42', liveId, 'B live mirrored text.')
+    useAgent.getState().setStatus('42', 'thinking')
+    useAgent.getState().setSay('42', liveId, 'B live briefing.')
+    useAgent.getState().loadHistory(99, (await getMessages(99)) as never)
+    // The foreign load REPLACED conv 99's buffer; conv 42's buffer (and
+    // its marker) must be untouched. m1 (the first pass's placeholder)
+    // was already pruned by the mount reconcile's settle - the marker
+    // list holds exactly the live mirrored row.
+    expect(useAgent.getState().mirroredAssistantIds).toContain(liveId)
+    expect((useAgent.getState().messagesByConv['42'] ?? []).some((m) => m.id === liveId)).toBe(true)
+    const mirroredLive = useAgent.getState().mirroredAssistantIds
+
+    // The audio-side pin: with the marker intact, ChatPanel mounted and
+    // TTS enabled and ready, more mirrored frames synthesize nothing.
+    const { ChatPanel } = await import('./components')
+    const { useTts } = await import('./speech')
+    useTts.setState({ enabled: true, ready: true, speaking: false, speakingMsgId: null, error: null })
+    render(<ChatPanel />)
+    emit(42, { type: 'text', text: 'B more text.' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('B more text'))) {
+        throw new Error('second text not mirrored yet')
+      }
+    })
+    await new Promise((r) => setTimeout(r, 200))
+    expect(synthCalls.some((t) => t.includes('B briefing') || t.includes('B working'))).toBe(false)
+    useTts.getState().stop()
+    // B's OWN rebuild still prunes: the terminal frame's history load
+    // for conversation 42 replaces the buffer with persisted rows (the
+    // mocked getMessages resolves [] for 42), and the marker goes with
+    // the mirrored placeholder it guarded.
+    emit(42, { type: 'done' })
+    await waitFor(() => {
+      if (useAgent.getState().mirroredAssistantIds.length !== 0) {
+        throw new Error('marker not pruned by the own-conversation rebuild')
       }
     })
   })

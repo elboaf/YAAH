@@ -6000,8 +6000,9 @@ export function RunHubMirror() {
         // OWNED so ChatPanel's narration effects stay silent for this
         // run - the initiating client owns the voice (#1182 review:
         // a text->say sequence must not narrate on the mirror).
-        curId = st.appendAssistantPlaceholder(key)
-        st.setMirroredAssistantIds([...useAgent.getState().mirroredAssistantIds, curId])
+        // One step: the placeholder AND its narration-silence marker
+        // (and the owner map the scoped prune in loadHistory reads).
+        curId = st.appendMirroredAssistantPlaceholder(key)
       }
       // NOTE: the mirror never sets runLiveByConv - that flag means
       // "THIS client owns the initiating NDJSON stream", and setting
@@ -6068,7 +6069,11 @@ export function RunHubMirror() {
         // a body before terminal reconciliation - WITHOUT starting any
         // audio (the initiating client owns the voice; a mirrored
         // briefing is captured silently, like the store's setSay).
-        if (curId === null) curId = st.appendAssistantPlaceholder(key)
+        // The placeholder must carry the narration-silence marker in
+        // the same step: a say-only mirror leaves no streaming status,
+        // but a LATE text frame would arm ChatPanel's narration on this
+        // row - the wrapper registers the marker atomically.
+        if (curId === null) curId = st.appendMirroredAssistantPlaceholder(key)
         st.setSay(key, curId, ev.text ?? '')
       } else if (ev.type === 'approval_request') {
         st.setStatus(key, 'running-tool')

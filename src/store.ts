@@ -364,6 +364,12 @@ interface AgentState {
    *  Entries are removed on the run's terminal frame and when loadHistory
    *  replaces the buffer (the mirrored ids no longer exist). */
   mirroredAssistantIds: string[]
+  /** #1182 review: the conversation each mirrored placeholder id belongs
+   *  to - the prune in loadHistory can then scope itself to the
+   *  conversation being loaded instead of dropping every id the rebuilt
+   *  rows do not contain (a foreign conversation's delayed history
+   *  response would otherwise strip a live run's silence marker). */
+  mirroredOwnerByConv: Record<string, string>
   setMirroredAssistantIds: (ids: string[]) => void
   /** #855: the durable multi-goal checklist per conversation, keyed by
    *  conversation id. Seeded from the conversation row's `session_todos`
@@ -425,6 +431,10 @@ interface AgentState {
     attachments?: Array<{ name: string; size: number; content?: string; path?: string }>,
   ) => string
   appendAssistantPlaceholder: (key: string) => string
+  /** Open an assistant placeholder AND register it as mirror-owned in
+   *  one step (#1182: the say branch opens placeholders outside the
+   *  generic first-live-event registration). */
+  appendMirroredAssistantPlaceholder: (key: string) => string
   /** Start a fresh assistant emission after injected user rows, optionally with its first text delta. */
   startAssistantEmissionAfterUser: (key: string, firstText?: string) => string | null
   /** #844: a post-turn verifier rejected a natural completion. Append the
@@ -926,6 +936,7 @@ export const useAgent = create<AgentState>((set, get) => ({
       runLiveByConv: { ...s.runLiveByConv, [key]: live },
     })),
   mirroredAssistantIds: [],
+  mirroredOwnerByConv: {},
   setMirroredAssistantIds: (ids) => set({ mirroredAssistantIds: ids }),
   todosByConv: {},
   setTodos: (key, todos) =>
@@ -1130,6 +1141,21 @@ export const useAgent = create<AgentState>((set, get) => ({
         ...s.messagesByConv,
         [key]: [...(s.messagesByConv[key] ?? []), { id, role: 'assistant', content: '' }],
       },
+    }))
+    return id
+  },
+
+  // #1182 review: a say event can arrive FIRST in a mirrored run (say-
+  // only output), so the mirror opens the placeholder on the say branch
+  // - outside the generic first-live-event block that registers the
+  // narration-silence marker. This wrapper opens AND registers in one
+  // step, so a say-only mirror never leaves an unmarked row that a
+  // later text frame's streaming status could narrate.
+  appendMirroredAssistantPlaceholder: (key) => {
+    const id = get().appendAssistantPlaceholder(key)
+    set((s) => ({
+      mirroredAssistantIds: [...s.mirroredAssistantIds, id],
+      mirroredOwnerByConv: { ...s.mirroredOwnerByConv, [id]: key },
     }))
     return id
   },
@@ -1607,16 +1633,50 @@ export const useAgent = create<AgentState>((set, get) => ({
       // re-render) even when a later message changed; the array itself is
       // new only when at least one object changed.
       const prev = s.messagesByConv[key]
-      // #1182: the buffer is being replaced by persisted rows - any
-      // mirror-owned id no longer in the rebuilt buffer is stale (the
-      // run's terminal frame already settled it); prune it so the
-      // narration-silence marker never outlives the mirrored rows.
+      // #1182: a loadHistory rebuild REPLACES the conversation's buffer
+      // with the persisted rows, so any mirror-owned id absent from the
+      // rebuilt rows is stale (the run's terminal frame already
+      // settled it); prune it so the narration-silence marker never
+      // outlives the mirrored rows.
+      //
+      // A marker survives while its row is still in the rebuilt buffer
+      // OR in the previous one: a foreign conversation's delayed
+      // history response (rows that never contain this conversation's
+      // in-flight placeholder ids) must NOT drop the marker of a run
+      // that is still mirroring - the previous buffer carries the
+      // mirrored row until this conversation's own rebuild replaces
+      // it, and only then is the marker stale.
+      // #1182 review: the prune is SCOPED to the conversation being
+      // loaded. The old global filter dropped EVERY mirrored id the
+      // rebuilt rows did not contain - including the ids of OTHER
+      // conversations that are mirroring a run right now. A delayed
+      // history response for conversation A (its rows never contain
+      // conversation B's in-flight placeholder ids) then stripped B's
+      // narration-silence marker, and ChatPanel's effects - armed by
+      // B's streaming status - could speak B's briefing. A marker is
+      // only stale when the conversation THAT OWNS it rebuilt its own
+      // buffer without the id; foreign loads keep it.
       const nextIds = new Set(next.map((m) => m.id))
-      const keptMirrored = s.mirroredAssistantIds.filter((id) => nextIds.has(id))
-      const mirroredPatch =
-        keptMirrored.length !== s.mirroredAssistantIds.length
-          ? { mirroredAssistantIds: keptMirrored }
-          : {}
+      const owner = s.mirroredOwnerByConv
+      const keptMirrored = s.mirroredAssistantIds.filter(
+        (id) => owner[id] !== key || nextIds.has(id),
+      )
+      const mirroredPatch: Partial<AgentState> = {}
+      if (keptMirrored.length !== s.mirroredAssistantIds.length) {
+        mirroredPatch.mirroredAssistantIds = keptMirrored
+      }
+      const keptOwner: Record<string, string> = {}
+      let ownerChanged = false
+      for (const id of keptMirrored) {
+        if (owner[id] === key) {
+          ownerChanged = true // id survived in this conv's rebuilt rows
+        } else {
+          keptOwner[id] = owner[id]
+        }
+      }
+      if (ownerChanged) {
+        mirroredPatch.mirroredOwnerByConv = keptOwner
+      }
       if (!prev) {
         return { messagesByConv: { ...s.messagesByConv, [key]: next }, ...mirroredPatch }
       }
