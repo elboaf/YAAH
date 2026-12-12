@@ -92,13 +92,18 @@ vi.mock('./api', async (importOriginal) => {
     // #1182 review round 2: the reconnect reconciler asks the tape poll
     // for the conversation's authoritative running flag. Each test
     // programs it via tapeRunning below.
-    getAgentTape: vi.fn(async () => {
+    getAgentTape: vi.fn(async (_cid: number, after = 0) => {
       tapeAttempts += 1
       if (tapeFail) throw new Error('tape down')
       return {
         running: tapeRunning,
         offset: tapeOffset,
-        events: tapeEvents,
+        // #1182 review round 8: honor the resume offset - the backend
+        // returns only events appended after `after`. A mock that
+        // always returned the full array could never pin the offset
+        // contract (a reconnect re-pulling from 0 would look identical
+        // to a correct resume).
+        events: tapeEvents.slice(Math.max(0, after)),
       }
     }),
   }
@@ -449,6 +454,47 @@ describe('RunHubMirror (#1182)', () => {
     })
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     expect(tape).toContain('bash ls')
+  })
+
+  it('a reconnect does not re-append tape events already drained (offset persists)', async () => {
+    // #1182 review round 8 (loop.py thread): the tape resume offset
+    // used to be declared INSIDE the reconnect callback, so every
+    // reconnect re-pulled the tape from offset 0 and drainTapeEvents
+    // re-appended the thinking/tool events the first pull (or the live
+    // mirror path) had already written - appendTape concatenates
+    // without dedup, doubling the tape. The offset now lives in the
+    // effect scope and advances across reconnects: the second pull
+    // resumes where the first ended and re-appends nothing.
+    const useAgent = await mount()
+    tapeRunning = true
+    tapeEvents = [
+      { type: 'thinking', text: 'event one' },
+      { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } },
+      { type: 'thinking', text: 'event three' },
+    ]
+    tapeOffset = 3
+    // First reconnect: pulls from offset 0, drains all three events.
+    reconcileCalls[0]()
+    await waitFor(() => {
+      const tape = useAgent.getState().tapeByConv['42'] ?? ''
+      if (!tape.includes('event one')) {
+        throw new Error('first pull did not drain')
+      }
+    })
+    const afterFirst = useAgent.getState().tapeByConv['42'] ?? ''
+    // Each event appears exactly once after the first pull.
+    expect(afterFirst.split('event one').length - 1).toBe(1)
+    expect(afterFirst.split('bash ls').length - 1).toBe(1)
+    expect(afterFirst.split('event three').length - 1).toBe(1)
+    // Second reconnect (the socket dropped again): the offset persisted
+    // at 3, so the tape returns nothing new and NOTHING is re-appended.
+    reconcileCalls[0]()
+    await new Promise((r) => setTimeout(r, 100))
+    const afterSecond = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(afterSecond).toBe(afterFirst)
+    expect(afterSecond.split('event one').length - 1).toBe(1)
+    expect(afterSecond.split('bash ls').length - 1).toBe(1)
+    expect(afterSecond.split('event three').length - 1).toBe(1)
   })
 
   it('a mirrored say event does not put the chat into a narrated state', async () => {

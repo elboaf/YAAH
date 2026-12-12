@@ -6100,6 +6100,17 @@ export function RunHubMirror() {
     // ended while the socket was down would leave a stale thinking
     // status and a half-rendered placeholder. Re-pull the persisted
     // state once per dropped-then-reopened socket (#1182 review).
+    //
+    // #1182 review round 8: the tape resume offset lives in the EFFECT
+    // scope, not inside the reconnect callback. Declaring it inside the
+    // callback reset it to 0 on EVERY reconnect: the reconcile then
+    // re-pulled the tape from the start and drainTapeEvents re-appended
+    // the thinking/tool events the mirror (or the live poll) had
+    // already written - appendTape concatenates without dedup, so the
+    // tape doubled. Hoisting it makes the offset advance across
+    // reconnects: each pull resumes where the last one ended, and only
+    // events missed SINCE the last pull flow.
+    let tapeOffset = 0
     let cancelRetry: () => void = () => {}
     const offReconnect = hubOnReconnect(() => {
       const s = useAgent.getState()
@@ -6184,10 +6195,9 @@ export function RunHubMirror() {
           })
       }
       let retryCount = 0
-      // The tape resume offset: 0 on the first pull of this reconnect,
-      // then the response's offset - only events missed since the last
-      // pull flow (#1182 review round 4).
-      let tapeOffset = 0
+      // The tape resume offset is declared in the EFFECT scope (above),
+      // so it advances across reconnects instead of resetting to 0 on
+      // every one (#1182 review round 8).
       reconcile()
       cancelRetry = () => {
         disposed = true
