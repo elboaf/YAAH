@@ -43,6 +43,9 @@ function emitAck(frame: { type: string; conversation_id: number; tape_cursor?: n
 // What the mocked getAgentTape reports as `running` (per-conversation,
 // covering interactive runs the agent rows never see).
 let tapeRunning = false
+// #1182 review round 14: the snapshot's pending ask_user registration
+// (the mid-run subscriber's hydration source) - programmed per test.
+let tapePendingQuestion: { call_id: string; args: Record<string, unknown> } | null = null
 // #1182 review round 3: when set, the mocked getAgentTape REJECTS -
 // a failed status check is unknown, not "finished".
 let tapeFail = false
@@ -125,6 +128,7 @@ vi.mock('./api', async (importOriginal) => {
       return {
         running: tapeRunning,
         offset: tapeOffset,
+        pending_question: tapePendingQuestion,
         // #1182 review round 8: honor the resume offset - the backend
         // returns only events appended after `after`. A mock that
         // always returned the full array could never pin the offset
@@ -179,6 +183,7 @@ describe('RunHubMirror (#1182)', () => {
     unsubscribeCalls = []
     reconcileCalls = []
     tapeRunning = false
+    tapePendingQuestion = null
     tapeFail = false
     tapeAttempts = 0
     tapeEvents = []
@@ -350,6 +355,36 @@ describe('RunHubMirror (#1182)', () => {
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     expect(tape).not.toContain('pondering the tape')
     expect(tape).not.toContain('bash ls')
+  })
+
+  it('restores a pending question and the running status for a mid-run subscriber', async () => {
+    // #1182 review round 14 (CodeRabbit, "Restore an unanswered question
+    // when a client subscribes mid-run"): the run was ALREADY waiting on
+    // ask_user when this client subscribed - its cursor seeds past the
+    // question's tool_start, the reducer never sees it, the server waits
+    // for an answer this client cannot give, and the status reads idle.
+    // The snapshot's pending_question hydrates the card (and the
+    // running status) on the reconcile.
+    const useAgent = await mount()
+    tapeRunning = true
+    tapePendingQuestion = {
+      call_id: 'q1',
+      args: { question: 'Deploy?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    }
+    // The question's tool_start predates the subscription: the client
+    // never saw it live. The reconcile is the only path that can know.
+    reconcileCalls[0]()
+    await waitFor(() => {
+      const q = useAgent.getState().pendingQuestions['42']
+      if (!q || q.callId !== 'q1') {
+        throw new Error('the pending question was not restored')
+      }
+    })
+    const q = useAgent.getState().pendingQuestions['42']
+    expect(q.question).toBe('Deploy?')
+    expect(q.options?.map((o) => o.label)).toEqual(['Yes', 'No'])
+    // The fresh viewer's status reads the run's state, not idle.
+    expect(useAgent.getState().statusByConv['42']).toBe('running-tool')
   })
 
   it('reconciles the open chat after a dropped-then-reopened socket (run finished)', async () => {

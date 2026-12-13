@@ -1169,6 +1169,43 @@ def test_ws_subscribe_ack_carries_the_tape_cursor():
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
+def test_tape_snapshot_carries_the_pending_question_for_mid_run_hydration():
+    """#1182 review round 14 (CodeRabbit, "Restore an unanswered question
+    when a client subscribes mid-run"): the snapshot ships the pending
+    ask_user registration (call_id + args) - a client whose cursor is
+    past the question's tool_start hydrates its card from here. The
+    registration is dropped the moment the wait ends, so a snapshot can
+    never replay a question that has a result."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 2, "running": True, "events": [], "owner": "interactive",
+    }
+    try:
+        # Nothing pending yet: the field is present and null.
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_question"] is None
+        # The run parks on a question: the registration rides the
+        # snapshot with its args (the card's render data).
+        agent_loop.note_pending_question(
+            CONV, "q1",
+            {"question": "Deploy?", "options": [{"label": "Yes"}]},
+        )
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_question"] == {
+            "call_id": "q1",
+            "args": {"question": "Deploy?", "options": [{"label": "Yes"}]},
+        }
+        # The wait ends (answered / cancelled): the record is gone and
+        # the next snapshot never replays the question.
+        agent_loop.clear_pending_question(CONV, "q1")
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"] is None
+    finally:
+        agent_loop.clear_pending_question(CONV)
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
 # ---- 11. review round 11: tape atomicity + the refused fire ----------
 
 def test_tape_snapshot_captures_events_and_cursor_as_one_step():

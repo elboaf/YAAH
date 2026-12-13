@@ -129,8 +129,16 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     interactive run would leave the flag stuck True and read as "still
     running" forever. The live claim set (agent_is_running) is the
     authoritative answer for interactive runs; a fire keeps the buffer
-    flag while its own task owns the conversation."""
-    from backend.agent.loop import agent_is_running
+    flag while its own task owns the conversation.
+
+    #1182 review round 14 (CodeRabbit, "Restore an unanswered question
+    when a client subscribes mid-run"): the snapshot also carries the
+    conversation's PENDING ask_user question (the run's current gate).
+    A client that subscribes mid-run seeds its catch-up cursor past the
+    question's tool_start, so the question reducer never sees it - the
+    snapshot is the hydration source. The payload is the question's
+    registration data (call_id, args), never the answer."""
+    from backend.agent.loop import agent_is_running, pending_question_snapshot
 
     # #1182 review round 11 (CodeRabbit): the events slice and the offset
     # are captured as ONE step under the tape lock - a writer on another
@@ -138,7 +146,9 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     # pull would then re-deliver the appended event and the client's
     # appendTape, which concatenates without dedup, would double it).
     with _tape_lock:
-        return _tape_snapshot_locked(conv_id, after)
+        snap = _tape_snapshot_locked(conv_id, after)
+    snap["pending_question"] = pending_question_snapshot(conv_id)
+    return snap
 
 
 def _tape_snapshot_locked(conv_id: int, after: int) -> dict:

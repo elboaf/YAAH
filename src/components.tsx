@@ -6447,6 +6447,35 @@ export function RunHubMirror() {
               st2.agents.some(
                 (a) => a.running && a.conversation_id === conversationId,
               )
+            // #1182 review round 14 (CodeRabbit, "Restore an unanswered
+            // question when a client subscribes mid-run"): a client that
+            // subscribed while the run was already waiting on ask_user
+            // seeded its cursor past the question's tool_start - the
+            // question reducer never saw it, the server waits for an
+            // answer this client cannot give, and the fresh viewer's
+            // status reads idle. The snapshot's pending_question is the
+            // hydration source: restore the card (and the running
+            // status) WITHOUT replaying a question that already has a
+            // result - the backend drops the registration the moment
+            // the wait ends, so a null here means answered or never
+            // asked.
+            const pq = tape?.pending_question
+            if (pq && typeof pq.call_id === 'string' && pq.call_id) {
+              const a = (pq.args ?? {}) as {
+                question?: string
+                options?: Array<{ label: string; description?: string }>
+              }
+              const existing = useAgent.getState().pendingQuestions[key]
+              if (!existing || existing.callId !== pq.call_id) {
+                st2.setPendingQuestion({
+                  callId: pq.call_id,
+                  question: a.question ?? '',
+                  options: normalizeAskOptions(a.options),
+                  convKey: key,
+                })
+              }
+              if (stillRunning) st2.setStatus(key, 'running-tool')
+            }
             if (stillRunning || st2.runLiveByConv[key]) {
               // The run continues (or this client owns it): the mirrored
               // rows stay in the buffer, so keep the narration-silence

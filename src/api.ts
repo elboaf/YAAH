@@ -962,6 +962,20 @@ export type AgentBody = Omit<
 export const listAgents = () => api<AgentsPayload>('/api/agents')
 
 /** One live UI-stream event of a scheduled agent run (see getAgentTape). */
+/** #1182 review round 14: the tape snapshot's pending ask_user
+ *  hydration payload - the registration data of the question the run is
+ *  currently waiting on (call_id + args), never the answer. A client
+ *  that subscribes mid-run seeds its cursor past the question's
+ *  tool_start; this is how its card gets restored. */
+export interface AgentTapePendingQuestion {
+  call_id: string
+  args: {
+    question?: string
+    options?: Array<{ label: string; description?: string }>
+    [k: string]: unknown
+  }
+}
+
 export interface AgentTapeEvent {
   type: string
   text?: string
@@ -992,7 +1006,15 @@ export const getAgentTape = (
   after: number,
   shownMode?: 'ask' | 'plan' | 'full',
 ) =>
-  api<{ running: boolean; offset: number; events: AgentTapeEvent[]; pendingMode?: 'ask' | 'plan' | 'full' }>(
+  api<{
+    running: boolean
+    offset: number
+    events: AgentTapeEvent[]
+    pendingMode?: 'ask' | 'plan' | 'full'
+    /** #1182 round 14: the run's pending ask_user registration, when one
+     *  is waiting - the mid-run subscriber's hydration source. */
+    pending_question?: AgentTapePendingQuestion | null
+  }>(
     `/api/agents/tape?conversation_id=${conversationId}&after=${after}` +
       (shownMode ? `&access_mode=${shownMode}` : ''),
   )

@@ -1266,6 +1266,53 @@ async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
 # user's answer text. Resolved by the /answer API endpoint.
 _pending_answers: dict[str, asyncio.Future] = {}
 
+# #1182 review round 14 (CodeRabbit, "Restore an unanswered question when
+# a client subscribes mid-run"): the pending question's REGISTRATION data
+# (call_id + args), keyed by conversation id. A future carries only the
+# answer; a mid-run subscriber hydrates its question card from this
+# (the tape snapshot ships it) - the question's tool_start can fall
+# below the client's catch-up cursor, so the live stream never shows it.
+# The answer itself never lives here: the entry is written at
+# registration and dropped when the wait ends (answered, cancelled, or
+# run over), so a snapshot can never replay a question that has a
+# result.
+_pending_question_args: dict = {}
+
+
+def _pending_question_key(conversation_id) -> object:
+    """The hydration record's key: conversation ids are numeric, but the
+    tape layer is keyed by whatever the caller holds (tests use strings)
+    - the record rides the caller's own key type."""
+    try:
+        return int(conversation_id)
+    except (TypeError, ValueError):
+        return conversation_id
+
+
+def note_pending_question(conversation_id, call_id: str, args: dict) -> None:
+    """Record a run's pending ask_user registration for mid-run hydration."""
+    _pending_question_args[_pending_question_key(conversation_id)] = {
+        "call_id": call_id, "args": args,
+    }
+
+
+def clear_pending_question(conversation_id, call_id: str | None = None) -> None:
+    """Drop a conversation's pending-question record (the wait ended)."""
+    key = _pending_question_key(conversation_id)
+    if call_id is None:
+        _pending_question_args.pop(key, None)
+        return
+    rec = _pending_question_args.get(key)
+    if rec is not None and rec.get("call_id") == call_id:
+        _pending_question_args.pop(key, None)
+
+
+def pending_question_snapshot(conversation_id) -> dict | None:
+    """The conversation's pending ask_user registration, or None. Read
+    by the tape snapshot for mid-run subscribers (round 14)."""
+    rec = _pending_question_args.get(_pending_question_key(conversation_id))
+    return dict(rec) if rec is not None else None
+
 # Owner-qualified ask_user waits: (owner_id, conversation_id) pairs currently
 # parked on a future awaiting the user's answer. Kept SEPARATE from
 # _pending_answers (keyed by the local numeric conversation_id:call_id) so the
@@ -1338,7 +1385,7 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
 
 async def _wait_answer(
     conversation_id: int, call_id: str, cancel_ev: asyncio.Event,
-    owner_id: str | None = None,
+    owner_id: str | None = None, args: dict | None = None,
 ) -> asyncio.Future:
     """Register a pending-answer future and block until the user resolves it
     (POST /answer) or the run is cancelled. The stream stays open and other
@@ -1353,6 +1400,12 @@ async def _wait_answer(
     key = f"{conversation_id}:{call_id}"
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _pending_answers[key] = fut
+    # #1182 round 14: the registration data for mid-run hydration (the
+    # tape snapshot ships it; the answer never lives here). Remote-owned
+    # waits register too - the desktop mirror hydrates from it the same
+    # way (the remote live-follow itself is deferred to #1183).
+    if args:
+        note_pending_question(conversation_id, call_id, args)
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
     if parked is not None:
         _remote_pending_answers.add(parked)
@@ -1373,6 +1426,10 @@ async def _wait_answer(
     finally:
         cancel_task.cancel()
         _pending_answers.pop(key, None)
+        # #1182 round 14: the wait ended (answered, cancelled, or run
+        # over) - the hydration record goes with it, so a snapshot can
+        # never replay a question that has a result.
+        clear_pending_question(conversation_id, call_id)
         if parked is not None:
             _remote_pending_answers.discard(parked)
         if not fut.done():
@@ -1398,7 +1455,7 @@ async def _ask_user(
     turn so backend_pending_running_convs can report it (issue #457)."""
     try:
         fut = await _wait_answer(
-            conversation_id, call_id, cancel_ev, owner_id=owner_id
+            conversation_id, call_id, cancel_ev, owner_id=owner_id, args=args
         )
     except asyncio.CancelledError as exc:
         # Stream teardown (cancel_ev not set) propagates; user stop
