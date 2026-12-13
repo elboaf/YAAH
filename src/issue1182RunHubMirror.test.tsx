@@ -1310,21 +1310,15 @@ describe('RunHubMirror (#1182)', () => {
       reconcileCalls[0]()
       await vi.advanceTimersByTimeAsync(0)
       expect(tapeAttempts).toBe(1)
-      // The first attempt's rejection settled: its retry timer
-      // (250 ms) is pending. Start the replacement attempt - its
-      // cancel clears the first attempt's pending timer.
+      // Both attempts start at 250 ms backoff. Separate their deadlines
+      // so a surviving obsolete timer cannot stand in for the replacement.
+      await vi.advanceTimersByTimeAsync(100)
       reconcileCalls[0]()
       await vi.advanceTimersByTimeAsync(0)
       expect(tapeAttempts).toBe(2)
-      // 100 ms in: nothing fires (both retries are ahead) - the
-      // count holds at the two attempts' own requests.
-      await vi.advanceTimersByTimeAsync(100)
+      await vi.advanceTimersByTimeAsync(150) // t=250: cancelled retry
       expect(tapeAttempts).toBe(2)
-      // 160 ms more (260 ms total) crosses the FIRST attempt's
-      // 250 ms deadline. Its timer was cleared, so the fire is a
-      // no-op; the replacement's own retry (500 ms) is still ahead.
-      // The one new pull is the replacement's retry - legitimate.
-      await vi.advanceTimersByTimeAsync(160)
+      await vi.advanceTimersByTimeAsync(100) // t=350: replacement retry
       expect(tapeAttempts).toBe(3)
       // The store never saw a write from a dead loop: the chat is
       // still unsettled (every attempt failed - unknown, never a
