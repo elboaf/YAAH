@@ -513,7 +513,7 @@ interface AgentState {
   loadHistory: (
     convId: number,
     rows: StoredMessage[],
-    opts?: { preserveIds?: string[] },
+    opts?: { preserveIds?: string[]; releaseProtected?: boolean },
   ) => void
 }
 
@@ -1663,9 +1663,74 @@ export const useAgent = create<AgentState>((set, get) => ({
       // Everything downstream (the marker prune, the reuse pass) reads
       // `next`, so the preserved rows flow through it unchanged.
       const preserveIds = opts?.preserveIds
-      if (preserveIds && preserveIds.length > 0) {
+      // #1182 review round 14 (CodeRabbit, "Preserve live mirrored rows
+      // when the sidebar reloads history"): the running-guard above
+      // keys on the LOCAL status, and a say-first mirror sits at idle -
+      // an ordinary sidebar history load replaces the buffer, drops the
+      // marked placeholder, and every later text frame targets a removed
+      // id (appendTextDelta finds no row, the update is lost). The
+      // conversation's MARKED mirrored rows are protected on EVERY
+      // rebuild: the marker is the protection signal (the mirror owns
+      // them until the run settles), so they ride across the merge no
+      // matter which path triggered the load. The terminal reconcile
+      // releases the protection the way it does today - its own
+      // loadHistory lands the persisted rows and the marker prune
+      // follows.
+      const ownerNow = s.mirroredOwnerByConv
+      // #1182 review round 14 (CodeRabbit, "Preserve live mirrored rows
+      // when the sidebar reloads history"): the running-guard above
+      // keys on the LOCAL status, and a say-first mirror sits at idle -
+      // an ordinary sidebar history load replaces the buffer, drops the
+      // marked placeholder, and every later text frame targets a removed
+      // id (appendTextDelta finds no row, the update is lost). The
+      // conversation's MARKED mirrored rows are protected across the
+      // rebuild - but ONLY while the conversation's run is actually
+      // live: a settled conversation (idle status, no live mirror
+      // flag) carries no protected rows, so the terminal settle's own
+      // history load prunes the marker the way it always did. A live
+      // mirror keeps its tail until the run settles; the terminal
+      // reconcile releases the markers itself before its load.
+      // #1182 review round 14 (CodeRabbit, "Preserve live mirrored rows
+      // when the sidebar reloads history"): the running-guard above
+      // keys on the LOCAL status, and a say-first mirror sits at idle -
+      // an ordinary sidebar history load replaces the buffer, drops the
+      // marked placeholder, and every later text frame targets a removed
+      // id (appendTextDelta finds no row, the update is lost). The
+      // conversation's MARKED mirrored rows are protected across the
+      // rebuild. The release condition is the load's own verdict, not
+      // the local status: `releaseProtected` is the terminal reconcile's
+      // load (the run settled - the persisted rows replace the mirrored
+      // tail and the marker prune follows); a plain reload of the SAME
+      // conversation whose rebuilt rows carry NONE of the conversation's
+      // marked ids is the settled-and-cleared shape (the mirror's tail
+      // is gone for good - the prune follows). A delayed foreign load,
+      // a poll with real rows, and a say-first mid-run load (rows present
+      // but not the marked ones yet) all keep the protection.
+      const protectedIds = (() => {
+        const marked = s.mirroredAssistantIds.filter((id) => ownerNow[id] === key)
+        if (marked.length === 0) return []
+        // The settled-and-cleared shape: the rebuilt rows carry NONE of
+        // the conversation's marked ids AND the conversation holds no
+        // live stream - the mirror's tail is gone for good (the run
+        // settled; the terminal frame's load is this very shape).
+        // Anything else - a foreign load, a poll with real rows, a
+        // say-first mid-run load - keeps the protection.
+        // The mirror's terminal verdict releases the protection: its
+        // settle loads carry `releaseProtected` (the run ended - the
+        // persisted rows replace the mirrored tail, the prune follows).
+        // Every other load keeps the protection: the local status says
+        // nothing (a say-first mirror sits idle), and a delayed foreign
+        // load or a mid-run poll must not drop the live tail.
+        if (opts?.releaseProtected) return [] as string[]
+        return marked
+      })()
+      const allPreserveIds =
+        preserveIds && preserveIds.length > 0
+          ? Array.from(new Set([...preserveIds, ...protectedIds]))
+          : protectedIds
+      if (allPreserveIds.length > 0) {
         const prevBuf = s.messagesByConv[key] ?? []
-        const preserved = prevBuf.filter((m) => preserveIds.includes(m.id))
+        const preserved = prevBuf.filter((m) => allPreserveIds.includes(m.id))
         if (preserved.length > 0) {
           const nextIdSet = new Set(next.map((m) => m.id))
           next = [

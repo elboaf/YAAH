@@ -6049,8 +6049,16 @@ export function RunHubMirror() {
         // loadHistory (below) replaces the buffer with the persisted
         // rows, and the marker is pruned to the ids still in the buffer
         // by the reconciler / the next mirrored run.
+        // #1182 review round 14: the terminal frame's history load
+        // carries the mirror's settle verdict - the run ended, the
+        // persisted rows replace the mirrored tail, and the marker
+        // prune follows (the protection every other history load keeps).
         getMessages(conversationId)
-          .then((rows) => useAgent.getState().loadHistory(conversationId, rows))
+          .then((rows) =>
+            useAgent.getState().loadHistory(conversationId, rows, {
+              releaseProtected: true,
+            }),
+          )
           .catch(() => {})
         return
       }
@@ -6558,18 +6566,10 @@ export function RunHubMirror() {
             st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
             st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
             st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
-            st2.loadHistory(conversationId, rows)
-            // Now that the persisted rows replaced the mirrored ones,
-            // drop THIS conversation's markers whose rows are gone.
-            const ownerNow = useAgent.getState().mirroredOwnerByConv
-            const aliveNow = new Set(
-              (useAgent.getState().messagesByConv[key] ?? []).map((m) => m.id),
-            )
-            st2.setMirroredAssistantIds(
-              useAgent.getState().mirroredAssistantIds.filter(
-                (id) => ownerNow[id] !== key || aliveNow.has(id),
-              ),
-            )
+            // #1182 review round 14: the finished verdict's load carries
+            // the release - the run ended, the persisted rows replace
+            // the mirrored tail, and the marker prune below follows.
+            st2.loadHistory(conversationId, rows, { releaseProtected: true })
           })
           .catch(() => {
             if (disposed || gen !== reconcileGen) return

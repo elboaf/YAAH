@@ -1315,6 +1315,54 @@ describe('RunHubMirror (#1182)', () => {
     })
   })
 
+  it('a sidebar history load never drops a say-first mirrored placeholder', async () => {
+    // #1182 review round 14 (CodeRabbit, "Preserve live mirrored rows
+    // when the sidebar reloads history"): the store's running-guard
+    // keys on the LOCAL status, and a say-first mirror sits at idle -
+    // an ORDINARY sidebar history load (the poll's, not the mirror's)
+    // replaced the buffer, dropped the marked placeholder, and every
+    // later text frame targeted a removed id. The marked rows are
+    // protected across every rebuild; the terminal settle releases
+    // them (the releaseProtected load + the marker prune).
+    const useAgent = await mount()
+    emit(42, { type: 'say', text: 'early briefing, run still live' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.say)) throw new Error('say not captured yet')
+    })
+    const rowId = (useAgent.getState().messagesByConv['42'] ?? [])
+      .find((m) => m.say)!
+      .id
+    expect(useAgent.getState().statusByConv['42']).toBeUndefined()
+    // The sidebar's ordinary history load for 42 lands mid-run: its
+    // rows carry the persisted user row but NOT the live placeholder.
+    historyRowsByConv[42] = [
+      { id: 7, role: 'user', content: 'the prompt that started the run', tool_calls: null },
+    ]
+    const { getMessages } = await import('./api')
+    useAgent.getState().loadHistory(42, (await getMessages(42)) as never)
+    // The placeholder survived the rebuild, marker and all.
+    expect((useAgent.getState().messagesByConv['42'] ?? []).some((m) => m.id === rowId)).toBe(true)
+    expect(useAgent.getState().mirroredAssistantIds).toContain(rowId)
+    // And the live stream still reaches it.
+    emit(42, { type: 'text', text: 'streamed after the sidebar load' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.id === rowId && m.content.includes('streamed after'))) {
+        throw new Error('the delta did not land on the protected row')
+      }
+    })
+    // The terminal settle releases the protection: the run's done frame
+    // settles the status and its releaseProtected load replaces the tail
+    // with the persisted rows; the marker goes with the removed row.
+    emit(42, { type: 'done' })
+    await waitFor(() => {
+      if (useAgent.getState().mirroredAssistantIds.length !== 0) {
+        throw new Error('marker not released by the terminal settle')
+      }
+    })
+  })
+
   it('the finished reconcile does not clear another conversation marker', async () => {
     // #1182 review round 11 (CodeRabbit, "Do not clear another
     // conversation narration markers"): conversation 42 finished
@@ -1357,9 +1405,19 @@ describe('RunHubMirror (#1182)', () => {
     ]
     const { getMessages } = await import('./api')
     const rows = (await getMessages(42)) as never
-    useAgent.getState().loadHistory(42, rows)
+    // #1182 review round 14: the reload that REPLACES a mirrored tail
+    // carries the mirror's settle verdict (releaseProtected) - the
+    // marker and its owner entry go together. A plain reload keeps the
+    // protection (a live mirror's tail survives every other load).
+    useAgent.getState().loadHistory(42, rows, { releaseProtected: true })
     expect(useAgent.getState().mirroredAssistantIds).not.toContain(mirroredId)
     expect(useAgent.getState().mirroredOwnerByConv[mirroredId]).toBeUndefined()
+    // The protection itself: a plain reload of the same conversation
+    // keeps a live mirror's marked tail across the rebuild.
+    const liveId = useAgent.getState().appendMirroredAssistantPlaceholder('42')
+    useAgent.getState().loadHistory(42, rows)
+    expect(useAgent.getState().mirroredAssistantIds).toContain(liveId)
+    expect((useAgent.getState().messagesByConv['42'] ?? []).some((m) => m.id === liveId)).toBe(true)
   })
 
   it('a mirrored model_call does not narrate the previous run row', async () => {
