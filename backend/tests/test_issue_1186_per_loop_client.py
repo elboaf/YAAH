@@ -1,0 +1,149 @@
+"""Issue #1186: the shared httpx client is per EVENT LOOP, not per process.
+
+A process-lifetime singleton (the #1087 shape) lets httpcore hand a pooled
+keep-alive connection to a request running on a DIFFERENT event loop - the
+LAN listener's thread loop versus the primary loop. anyio's asyncio backend
+keeps a read_event bound to the loop that opened the connection, so the
+cross-loop reuse raises "bound to a different event loop" and the turn
+dies intermittently.
+
+The real bug needs two live loops sharing one pool; the contract tests here
+pin the invariant that makes it impossible: one client object per running
+loop, pooling preserved per loop, and the reset seam dropping all loops.
+"""
+
+import asyncio
+import threading
+
+import pytest
+
+from backend.agent import model_client as mc
+
+
+class _CountingClient:
+    """Stand-in for httpx.AsyncClient that counts constructions."""
+
+    instances: list["_CountingClient"] = []
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+        _CountingClient.instances.append(self)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_clients():
+    _CountingClient.instances = []
+    mc.reset_shared_client()
+    yield
+    mc.reset_shared_client()
+
+
+@pytest.fixture()
+def _pin_counting_client(monkeypatch):
+    monkeypatch.setattr(mc.httpx, "AsyncClient", _CountingClient)
+
+
+def test_same_loop_reuses_one_client(_pin_counting_client):
+    """Pooling contract (#1087): repeated calls on one loop get the SAME
+    client object, so httpx can reuse its pooled connections."""
+
+    async def _drive():
+        return [mc._new_client() for _ in range(5)]
+
+    clients = asyncio.run(_drive())
+    assert all(c is clients[0] for c in clients)
+    assert len(_CountingClient.instances) == 1
+
+
+def test_two_loops_get_distinct_clients(_pin_counting_client):
+    """#1186 core: a client built on loop A must never be handed to loop
+    B - each loop builds (and keeps) its own, so pooled connections never
+    cross loops.
+
+    The loops here are explicit (new_event_loop + run_until_complete) and
+    kept alive: id() of a freed object can be reused, so two sequential
+    asyncio.run() calls are NOT a reliable two-loop test - CPython
+    demonstrably recycles the address of a closed loop."""
+
+    async def _one():
+        return mc._new_client()
+
+    loop_a = asyncio.new_event_loop()
+    loop_b = asyncio.new_event_loop()
+    try:
+        client_a = loop_a.run_until_complete(_one())
+        client_b = loop_b.run_until_complete(_one())
+        # Loop-local pooling: a second call on the SAME loop reuses.
+        client_a2 = loop_a.run_until_complete(_one())
+    finally:
+        loop_a.close()
+        loop_b.close()
+
+    assert client_a is not client_b
+    assert client_a is client_a2
+    assert len(_CountingClient.instances) == 2
+
+
+def test_two_live_concurrent_loops_share_within_loop(_pin_counting_client):
+    """The two-loop shape of the bug, live: a primary loop and a second
+    thread loop (the LAN listener's shape) each drive concurrent model
+    calls; every client on one loop is that loop's single client, and the
+    two loops never see each other's."""
+    barrier = threading.Barrier(2)
+    seen: dict[str, list] = {"a": [], "b": []}
+
+    async def _drive(tag: str, n: int = 4):
+        # Sync with the other loop once, so both loops are demonstrably
+        # alive at the same time.
+        await asyncio.get_running_loop().run_in_executor(None, barrier.wait)
+        for _ in range(n):
+            seen[tag].append(mc._new_client())
+
+    def _thread_loop(tag: str):
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(_drive(tag))
+        finally:
+            loop.close()
+
+    t = threading.Thread(target=_thread_loop, args=("b",))
+    t.start()
+    asyncio.run(_drive("a"))
+    t.join(timeout=10)
+
+    assert len(seen["a"]) == 4 and len(seen["b"]) == 4
+    assert len(set(id(c) for c in seen["a"])) == 1, "loop A drifted clients"
+    assert len(set(id(c) for c in seen["b"])) == 1, "loop B drifted clients"
+    assert all(a is not b for a in seen["a"] for b in seen["b"]), \
+        "a client leaked across loops"
+    assert len(_CountingClient.instances) == 2
+
+
+def test_reset_drops_clients_for_all_loops(_pin_counting_client):
+    """The test seam contract: reset_shared_client() clears the map for
+    every loop, so the next call on any loop builds a fresh client.
+    Explicit loops, kept alive - id() reuse of a freed loop would make
+    sequential asyncio.run() calls an unreliable probe."""
+    loop_a = asyncio.new_event_loop()
+    loop_b = asyncio.new_event_loop()
+    try:
+        async def _one():
+            return mc._new_client()
+
+        first_a = loop_a.run_until_complete(_one())
+        first_b = loop_b.run_until_complete(_one())
+        assert len(_CountingClient.instances) == 2
+
+        mc.reset_shared_client()
+        assert mc._shared_clients == {}, "reset left stale loop entries"
+
+        second_a = loop_a.run_until_complete(_one())
+        second_b = loop_b.run_until_complete(_one())
+        assert second_a is not first_a
+        assert second_b is not first_b
+        assert len(_CountingClient.instances) == 4
+    finally:
+        loop_a.close()
+        loop_b.close()

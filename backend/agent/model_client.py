@@ -3,6 +3,7 @@
 Works with OpenAI, OpenRouter, Ollama, LM Studio, or any compatible endpoint.
 Supports both blocking and streaming responses.
 """
+import asyncio
 import json
 import logging
 import time
@@ -211,39 +212,56 @@ def _chat_timeout() -> httpx.Timeout:
     )
 
 
-# Issue #1087: one process-lifetime client with httpx's default keep-alive
-# pooling, shared by every chat() call (blocking and streaming) and the
-# aux calls around a turn (gate probes, title, verifier, extraction).
+# Issue #1087: one pooled client per event loop, shared by every chat()
+# call (blocking and streaming) and the aux calls around a turn (gate
+# probes, title, verifier, extraction).
 # Per-call AsyncClient construction paid a fresh TCP connect (plus TLS
 # handshake for remote providers) on EVERY call to the same api_base - and
 # httpx pools connections only WITHIN a client instance, so the pool only
 # helps if the SAME client is returned every time.
 #
-# The singleton is created lazily on first use. The factory indirection
-# exists so tests can pin a MockTransport while the pooling stays real:
-# they patch httpx.AsyncClient on this module's namespace and every
-# construction goes through _new_client(). Shutdown handling is not
-# needed: the client lives for the process.
-_shared_client: httpx.AsyncClient | None = None
+# Issue #1186: "the same client" must mean per EVENT LOOP, not per
+# process. The LAN listener runs a second uvicorn server on its own loop
+# in its own thread (lan_host._LanServer), and remote turns / plain API
+# routes execute model calls on whichever loop the request arrived on.
+# anyio's asyncio backend keeps a read_event (an asyncio.Event) per pooled
+# connection, bound to the loop that opened it - when a client built on
+# loop A later serves a request from loop B and httpcore hands it A's
+# pooled connection, read_event.wait() raises "bound to a different event
+# loop" and the turn dies. One client per loop pools and reuses only that
+# loop's connections; the cross-loop reuse that poisons anyio disappears.
+#
+# Each client is created lazily on first use within its loop. The factory
+# indirection exists so tests can pin a MockTransport while the pooling
+# stays real: they patch httpx.AsyncClient on this module's namespace and
+# every construction goes through _new_client(). Shutdown handling is not
+# needed: the clients live for the process, and the map is bounded by the
+# number of event loops (primary, LAN, and anything future).
+_shared_clients: dict[int, httpx.AsyncClient] = {}
 
 
 def _new_client() -> httpx.AsyncClient:
-    """The one shared, pooled client (#1087). Lazily created on first use;
+    """The shared, pooled client for the RUNNING event loop (#1087,
+    per-loop since #1186). Lazily created on first use within the loop;
     httpx pools connections WITHIN a client instance, so reuse requires
-    returning the SAME object every time - not a fresh one per call."""
-    global _shared_client
-    if _shared_client is None:
-        _shared_client = httpx.AsyncClient(timeout=_chat_timeout())
-    return _shared_client
+    returning the SAME object every time - not a fresh one per call -
+    but the object must be scoped to the loop that opened the pooled
+    connections, or anyio's read-events cross loops and explode."""
+    loop = asyncio.get_running_loop()
+    client = _shared_clients.get(id(loop))
+    if client is None:
+        client = httpx.AsyncClient(timeout=_chat_timeout())
+        _shared_clients[id(loop)] = client
+    return client
 
 
 def reset_shared_client() -> None:
-    """Drop the shared client so the next _new_client() builds a fresh one.
-    Test seam: a test that patched httpx.AsyncClient on this module (to pin
-    a MockTransport) must not inherit a singleton built before its patch,
-    and must not leak one built under the patch to later tests."""
-    global _shared_client
-    _shared_client = None
+    """Drop the shared clients for ALL loops so the next _new_client()
+    builds fresh ones. Test seam: a test that patched httpx.AsyncClient on
+    this module (to pin a MockTransport) must not inherit a client built
+    before its patch, and must not leak one built under the patch to later
+    tests."""
+    _shared_clients.clear()
 
 
 
