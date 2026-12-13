@@ -258,6 +258,31 @@ is set; masked to `"set"` in every response served off the machine.
 _Avoid_: LAN passphrase (unqualified); the pairing passphrase (that is
 the dedicated `lan_hosting.pair_passphrase` override)
 
+**Run stream**:
+One run's live UI-event sequence. Interactive turns and scheduled fires
+on this backend publish to the event hub. The initiating client keeps
+its NDJSON response (dual-path, #1182). Saved remote devices use a
+separate owner-scoped stream, outside the local hub (#1183).
+_Avoid_: event stream (unqualified); tape (that is the REST catch-up
+buffer, not the live stream)
+
+**Event hub**:
+The process-local WebSocket fan-out (#1182): one `/ws` endpoint on both
+listeners, per-conversation subscribe/unsubscribe, every run event
+mirrored to subscribed clients. Live-tail only - a client that missed
+events catches up from the tape buffer over REST; the hub never replays.
+_Avoid_: push channel (the socket is additive, the POST stream stays);
+SSE (the surface is WebSocket)
+
+**Live mirror**:
+A client that is NOT initiating a run but renders it anyway: transcript
+rows, telemetry tape, the ask_user card, and status from the hub's
+frames, read-only. Sending, steering, answering, and cancelling stay on
+the REST routes; rows reconcile with the persisted transcript through
+the existing history-load path.
+_Avoid_: shadow client; secondary view (the mirror is a first-class
+read-only view of the same run)
+
 ### Browser control
 
 **Interceptor**:

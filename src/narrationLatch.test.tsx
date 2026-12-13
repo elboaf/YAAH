@@ -90,6 +90,10 @@ describe('narration latch per emission, remount-surviving (#237)', () => {
     useAgent.setState({
       conversationId: 9,
       statusByConv: { '9': 'thinking' },
+      // #1182 round 11: the initiating path owns the stream - send()
+      // sets runLiveByConv before the status; the narration ownership
+      // guard keys on it.
+      runLiveByConv: { '9': true },
       messagesByConv: {
         '9': [
           { id: 'u1', role: 'user', content: 'go' },
@@ -144,6 +148,7 @@ describe('narration latch per emission, remount-surviving (#237)', () => {
     // the unchanged msg.say, and re-feeds the briefing; the fix must dedupe.
     useAgent.setState((s) => ({
       statusByConv: { ...s.statusByConv, '9': 'thinking' },
+      runLiveByConv: { ...s.runLiveByConv, '9': true },
       messagesByConv: {
         ...s.messagesByConv,
         '9': [

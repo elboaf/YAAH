@@ -962,14 +962,37 @@ export type AgentBody = Omit<
 export const listAgents = () => api<AgentsPayload>('/api/agents')
 
 /** One live UI-stream event of a scheduled agent run (see getAgentTape). */
+/** #1182 review round 14: the tape snapshot's pending ask_user
+ *  hydration payload - the registration data of the question the run is
+ *  currently waiting on (call_id + args), never the answer. A client
+ *  that subscribes mid-run seeds its cursor past the question's
+ *  tool_start; this is how its card gets restored. */
+export interface AgentTapePendingQuestion {
+  call_id: string
+  args: {
+    question?: string
+    options?: Array<{ label: string; description?: string }>
+    [k: string]: unknown
+  }
+}
+
 export interface AgentTapeEvent {
   type: string
+  call_id?: string
+  args?: unknown
   text?: string
   name?: string
   command?: string
   chunk?: string
   result?: string
   message?: string
+  /** #1182 round 14: the tape carries the sequence the backend assigned
+   *  to this event - the mirror's drain records it into the delivered-
+   *  sequence dedup state, so a late socket frame for the same event
+   *  cannot append it a second time. */
+  tape_seq?: number
+  /** #1182 round 14: tool_result's duration (the chip's elapsed readout). */
+  duration_ms?: number
 }
 
 /** Poll the in-backend event buffer of the agent run in this conversation:
@@ -980,12 +1003,35 @@ export interface AgentTapeEvent {
  * from another client), the tool gate waits until every connected client
  * has polled with the new mode - this poll is that acknowledgment. The
  * response's `pendingMode` names the in-flight change when one exists. */
+/** Keep the access-mode handshake independent of live event delivery. */
+export const syncAgentMode = (id: number, mode: 'ask' | 'plan' | 'full') =>
+  api<{ pendingMode?: 'ask' | 'plan' | 'full' }>(
+    `/api/agents/tape?conversation_id=${id}&mode_only=true&access_mode=${mode}`,
+  )
+
 export const getAgentTape = (
   conversationId: number,
   after: number,
   shownMode?: 'ask' | 'plan' | 'full',
 ) =>
-  api<{ running: boolean; offset: number; events: AgentTapeEvent[]; pendingMode?: 'ask' | 'plan' | 'full' }>(
+  api<{
+    running: boolean
+    offset: number
+    events: AgentTapeEvent[]
+    /** Latest terminal event of this run, independent of the resume cursor. */
+    outcome?: AgentTapeEvent | null
+    persisted_text?: { row_id: number; seq: number } | null
+    pendingMode?: 'ask' | 'plan' | 'full'
+    /** #1182 round 14: the run's pending ask_user registration, when one
+     *  is waiting - the mid-run subscriber's hydration source. */
+    pending_question?: AgentTapePendingQuestion | null
+    /** #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+     *  to a backend instance"): the backend instance's epoch. The tape
+     *  sequences are process-memory, so a restart starts them at 0 - a
+     *  client whose cursors came from a DIFFERENT epoch resets both
+     *  (the snapshot is the reset signal on the REST side). */
+    epoch?: string
+  }>(
     `/api/agents/tape?conversation_id=${conversationId}&after=${after}` +
       (shownMode ? `&access_mode=${shownMode}` : ''),
   )

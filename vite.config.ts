@@ -13,6 +13,14 @@ export default defineConfig({
         target: 'http://localhost:8765',
         changeOrigin: true,
       },
+      // #1182: the run event hub's WebSocket. Without this proxy a
+      // browser dev client (Vite origin :1420) cannot reach the backend
+      // /ws on :8765 and the live mirror stays dark in development.
+      '/ws': {
+        target: 'ws://localhost:8765',
+        ws: true,
+        changeOrigin: true,
+      },
     },
   },
   build: {

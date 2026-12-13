@@ -1,0 +1,242 @@
+// #1182: the run event hub's client side - one WebSocket to /ws, per-
+// conversation subscribe/unsubscribe, and a live mirror feed.
+//
+// The socket is a LIVE-TAIL channel only. A client that missed events
+// while the socket was down catches up from the existing tape buffer
+// over REST (AgentChatLiveFollow owns that path); the hub never replays.
+//
+// Single shared connection for the app's lifetime: open on first use,
+// re-subscribe the currently-open conversation on every (re)connect,
+// reconnect with backoff on drop. Sending, steering, answering and
+// cancelling stay on the existing REST routes - the mirror is read-only.
+
+import { BASE } from './api'
+import { IS_LAN_PAGE, getLanToken } from './lanSession'
+
+export interface RunHubFrame {
+  type: string
+  conversation_id: number
+  event: Record<string, unknown>
+  /** The tape sequence the backend assigned this event (#1182 review
+   *  round 12). Present when the run's tape recorded the event; the
+   *  client's catch-up cursor advances past it so a later drain never
+   *  re-fetches (and re-appends) what the socket already delivered.
+   *  Older backends can omit it. */
+  tape_seq?: number
+  /** #1182 review round 14: the backend instance's epoch, riding every
+   *  tape-stamped frame. A frame from a DIFFERENT epoch than the
+   *  client's cursors means the backend restarted - the cursors are
+   *  meaningless against the new instance's sequences. */
+  epoch?: string
+}
+
+/** The ack reports the server tip, not the client's resume cursor. */
+export interface RunHubAckFrame {
+  type: 'subscribed' | 'unsubscribed'
+  conversation_id: number
+  tape_cursor?: number
+  /** #1182 review round 14: the backend instance's epoch. The tape
+   *  sequences are process-memory, so a restart starts them at 0 - a
+   *  client whose cursors came from a DIFFERENT epoch must reset both
+   *  (the subscribe ack is the reset signal; see RunHubMirror). */
+  epoch?: string
+}
+
+export type RunHubAckListener = (frame: RunHubAckFrame) => void
+
+export type RunHubListener = (frame: RunHubFrame) => void
+
+let ws: WebSocket | null = null
+let connecting = false
+let closedByUs = false
+let reconnectDelay = 1000
+let reconnectTimer: number | null = null
+// Set when the socket dropped (not by us): the next successful open must
+// reconcile - a run may have ended while the socket was down, and the
+// hub never replays, so the store has to recover from REST (the mirror
+// subscribes this callback).
+let droppedSinceOpen = false
+
+// Subscriptions the client WANTS (the open conversation). The socket
+// re-sends these on every (re)connect; unsubscribe removes them.
+const wanted = new Set<number>()
+const subscribed = new Set<number>()
+export const hubIsSubscribed = (id: number) => subscribed.has(id)
+const listeners = new Set<RunHubListener>()
+// The acknowledgment starts catch-up from the client's own cursor.
+const ackListeners = new Set<RunHubAckListener>()
+
+export function hubOnAck(fn: RunHubAckListener): () => void {
+  ackListeners.add(fn)
+  return () => ackListeners.delete(fn)
+}
+
+function wsUrl(): string {
+  // Same-origin page (LAN-served or dev): relative URL works. The Tauri
+  // webview talks to the loopback sidecar by absolute origin (BASE).
+  const base = BASE || (typeof window !== 'undefined' ? window.location.origin : '')
+  const url = new URL('/ws', base.replace(/^http/, 'ws') + '/')
+  // The pairing token rides the query on the LAN listener (a browser
+  // WebSocket cannot set custom headers - the M11 <img> rule). The
+  // primary listener is loopback-trusted and never checks it.
+  if (IS_LAN_PAGE) {
+    const token = getLanToken()
+    if (token) url.searchParams.set('token', token)
+  }
+  return url.toString()
+}
+
+function sendFrame(obj: Record<string, unknown>) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj))
+  }
+}
+
+// Reconcile hook: the mirror registers a callback fired after a
+// (re)connect that followed a DROP - it re-pulls the open conversation's
+// state from REST so a run that ended while the socket was down does
+// not leave a stale thinking status or a half-rendered placeholder.
+const reconcileCallbacks = new Set<() => void>()
+
+export function hubOnReconnect(fn: () => void): () => void {
+  reconcileCallbacks.add(fn)
+  return () => reconcileCallbacks.delete(fn)
+}
+
+function fireReconcile() {
+  for (const fn of [...reconcileCallbacks]) {
+    try {
+      fn()
+    } catch {
+      // One bad reconciler must not block the others.
+    }
+  }
+}
+
+function connect() {
+  // Reuse a LIVE socket: a conversation change (or a re-subscribe) must
+  // never open a second connection while one is open or opening - the
+  // old socket would stay subscribed and every frame would be delivered
+  // twice (#1182 review).
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return
+  }
+  connecting = true
+  closedByUs = false
+  let socket: WebSocket
+  try {
+    socket = new WebSocket(wsUrl())
+  } catch {
+    connecting = false
+    scheduleReconnect()
+    return
+  }
+  ws = socket
+  socket.onopen = () => {
+    connecting = false
+    reconnectDelay = 1000
+    // Re-subscribe everything this client wants after a (re)connect.
+    for (const convId of wanted) {
+      sendFrame({ type: 'subscribe', conversation_id: convId })
+    }
+    // A reconnect after a drop: reconcile missed state (the hub is a
+    // live tail; it never replays what the socket missed).
+    if (droppedSinceOpen) {
+      droppedSinceOpen = false
+      fireReconcile()
+    }
+  }
+  socket.onmessage = (ev) => {
+    if (socket !== ws) return
+    let frame: RunHubFrame
+    try {
+      frame = JSON.parse(ev.data as string) as RunHubFrame
+    } catch {
+      return
+    }
+    if (!frame) return
+    if (frame.type === 'subscribed' || frame.type === 'unsubscribed') {
+      if (frame.type === 'subscribed' && wanted.has(frame.conversation_id)) subscribed.add(frame.conversation_id)
+      else subscribed.delete(frame.conversation_id)
+      for (const listener of [...ackListeners]) {
+        try {
+          listener(frame as unknown as RunHubAckFrame)
+        } catch {
+          // One bad ack listener must not kill the feed.
+        }
+      }
+      return
+    }
+    if (frame.type !== 'run_event') return
+    for (const listener of [...listeners]) {
+      try {
+        listener(frame)
+      } catch {
+        // One bad listener must not kill the feed.
+      }
+    }
+  }
+  socket.onclose = () => {
+    connecting = false
+    if (ws !== socket) return
+    subscribed.clear()
+    ws = null
+    if (!closedByUs) {
+      droppedSinceOpen = true
+      scheduleReconnect()
+    }
+  }
+  socket.onerror = () => {
+    // onclose follows; nothing to do here.
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer !== null) return
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null
+    connect()
+  }, reconnectDelay)
+  // Gentle backoff, capped: the backend restart (Tauri respawn) must
+  // not be hammered, but recovery must stay quick.
+  reconnectDelay = Math.min(reconnectDelay * 2, 15000)
+}
+
+/** Subscribe to a conversation's run events (idempotent). */
+export function hubSubscribe(conversationId: number) {
+  wanted.add(conversationId)
+  connect()
+  sendFrame({ type: 'subscribe', conversation_id: conversationId })
+}
+
+/** Unsubscribe from a conversation's run events (idempotent). */
+export function hubUnsubscribe(conversationId: number) {
+  subscribed.delete(conversationId)
+  wanted.delete(conversationId)
+  sendFrame({ type: 'unsubscribe', conversation_id: conversationId })
+}
+
+/** Register a live-frame listener; returns the unregister function. */
+export function hubOnEvent(listener: RunHubListener): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+/** Test seam: drop the socket and all subscription state. */
+export function hubResetForTests() {
+  closedByUs = true
+  if (reconnectTimer !== null) {
+    window.clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  reconnectDelay = 1000
+  droppedSinceOpen = false
+  ws?.close()
+  ws = null
+  connecting = false
+  subscribed.clear()
+  wanted.clear()
+  listeners.clear()
+  ackListeners.clear()
+  reconcileCallbacks.clear()
+}

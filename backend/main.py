@@ -14,7 +14,7 @@ import os
 import queue
 import re
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend._version import __version__
@@ -2062,8 +2062,223 @@ class AgentBody(BaseModel):
     enabled: bool = True
 
 
+# ---- #1182: the run event hub's WebSocket surface -------------------------
+# One endpoint on both listeners. The primary (8765) is loopback-trusted
+# like today's HTTP; the LAN listener (8766) demands the pairing token in
+# the handshake query, resolved through the SAME session resolver and
+# exact-origin gate as the M11 image `?token=` channel. The socket is a
+# LIVE-TAIL mirror only: a client that missed events while disconnected
+# catches up from the tape buffer over REST (never replayed here).
+#
+# Auth lives in the route, not the http middleware: a websocket scope is
+# not an http request, so BaseHTTPMiddleware never sees it. The handshake
+# rules are applied by hand, mirroring the middleware's LAN branch.
+
+@app.websocket("/ws")
+async def ws_run_events(websocket: WebSocket):
+    from fastapi import WebSocketDisconnect
+    from starlette.websockets import WebSocketState
+
+    from backend.agent import hub as hub_mod
+
+    scope = websocket.scope
+    # The token rides the query on BOTH listeners: a browser WebSocket
+    # cannot set custom headers, exactly like the M11 <img> channel.
+    # Read straight off the scope - a declared parameter would make
+    # FastAPI demand it as a REQUIRED query field on every handshake.
+    presented = (websocket.query_params.get("token") or "").strip()
+    on_lan = bool(scope.get("yaah.lan_listener"))
+
+    # Exact-origin gate FIRST, on BOTH listeners (#788 lesson, same order
+    # as the http middleware): resolving stamps last_seen, and presence
+    # must only move for handshakes that pass the origin gate. An Origin
+    # header means a BROWSER page - a WebSocket handshake is not subject
+    # to CORS, so without this check any page could open a socket to
+    # 127.0.0.1:8765 and tail the run events. No Origin is a non-browser
+    # caller (the desktop webview, tests): allowed, like the install
+    # route's long-standing rule. The ASGI scheme is ws/wss; browsers
+    # send http/https - convert before comparing (same host and port).
+    origin = (websocket.headers.get("origin") or "").strip()
+    if origin:
+        host = (websocket.headers.get("host") or "").strip().lower()
+        scheme = scope.get("scheme") or "ws"
+        if scheme == "wss":
+            scheme = "https"
+        elif scheme == "ws":
+            scheme = "http"
+        # The accepted set: the connection's OWN origin (a same-origin
+        # page - the LAN-served UI, the dev page, a test client) plus the
+        # known UI origins (#1182 review round 4: the Tauri webview
+        # connects to the loopback sidecar by absolute origin, so its
+        # Origin header is http(s)://tauri.localhost while the socket
+        # host is 127.0.0.1:8765 - a same-host comparison alone refused
+        # the real UI). _UI_ORIGINS is the exact-set posture of #788:
+        # no host pattern, no port drift.
+        own_origin = f"{scheme}://{host}"
+        if origin.lower() not in _UI_ORIGINS | {own_origin}:
+            await websocket.close(code=1008)
+            return
+
+    # Credential gate (#1182 review, Critical): the packaged sidecar can
+    # bind 0.0.0.0, so loopback-trust must be PROVEN per connection, not
+    # assumed from the port. On the LAN listener every handshake pairs
+    # through the same session resolver as the M11 image channel. On the
+    # primary listener a non-loopback client carries the host passphrase
+    # (the query form - a browser WebSocket cannot set headers) exactly
+    # like the http middleware's remote branch; a host with no passphrase
+    # set refuses remote sockets.
+    lan_session = None
+    if on_lan:
+        from backend.agent import lan_host
+
+        lan_session = lan_host.resolve_session(presented)
+        if lan_session is None:
+            await websocket.close(code=1008)
+            return
+    else:
+        from backend.agent.config import load_config
+
+        client_host = (websocket.client.host if websocket.client else "") or ""
+        if not _is_loopback_client(client_host):
+            expected = (
+                os.environ.get("YAAH_PASSPHRASE")
+                or (load_config().get("remote") or {}).get("passphrase")
+                or ""
+            )
+            if not expected or presented != expected:
+                await websocket.close(code=1008)
+                return
+
+    await websocket.accept()
+
+    # ONE session object per socket, shared by every conversation this
+    # client subscribes to: a send failure drops the whole socket's
+    # registrations at once (the client reconnects and re-subscribes),
+    # and the revocation check below revalidates through it.
+    async def _send(payload: str) -> None:
+        await websocket.send_text(payload)
+
+    # #1182 review round 2: the session carries a close callable so the
+    # hub can close a socket whose send failed or timed out - a
+    # registration-less but still-open socket would sit connected and
+    # receive nothing. websocket.close() is safe to call after a
+    # disconnect (it no-ops on an already-closed state).
+    async def _close() -> None:
+        await websocket.close()
+
+    session = {
+        "send": _send,
+        "close": _close,
+        "loop": asyncio.get_running_loop(),
+    }
+    # A LAN socket carries its pairing token so an already-open socket
+    # loses its feed the moment its session is revoked (#1182 review).
+    # A primary-listener socket has no session to revalidate.
+    token_for_auth = (lan_session or {}).get("token", "") if on_lan else ""
+    # Register the session against its token so a revocation cuts this
+    # open socket immediately - the hub trips the delivery gate and
+    # closes it, with no further frame from the client needed (#1182
+    # review). Unregistered when the socket dies (the finally below).
+    if on_lan and token_for_auth:
+        from backend.agent import lan_host as _lan_host_mod
+
+        _lan_host_mod.register_socket_sessions(token_for_auth, session)
+
+    def _session_still_valid() -> bool:
+        if not on_lan:
+            return True
+        from backend.agent import lan_host
+
+        # resolve_session REFRESHES last_seen; a revalidation must only
+        # move presence for a socket that stays open, so check the token
+        # against the live session map WITHOUT stamping.
+        with lan_host._lock:  # noqa: SLF001 - same module family
+            return token_for_auth in lan_host._sessions
+
+    # Conversations this socket is registered under (the route's own
+    # bookkeeping; the hub's drop_session is the socket-wide cleanup).
+    subbed: set[int] = set()
+
+    def _subscribe(conv_id: int) -> None:
+        if not _session_still_valid():
+            raise PermissionError("session revoked")
+        hub_mod.subscribe(conv_id, session)
+        subbed.add(conv_id)
+
+    def _unsubscribe(conv_id: int) -> None:
+        hub_mod.unsubscribe(conv_id, session)
+        subbed.discard(conv_id)
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                frame = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            kind = frame.get("type")
+            try:
+                conv_id = int(frame.get("conversation_id") or 0)
+            except (TypeError, ValueError):
+                conv_id = 0
+            if kind == "subscribe" and conv_id > 0:
+                # A revoked session must not gain new subscriptions, and
+                # an open socket of a revoked session is closed here -
+                # revocation cuts an already-open feed immediately
+                # (#1182 review; the http surface promises this cutoff).
+                if not _session_still_valid():
+                    await websocket.close(code=1008)
+                    break
+                _subscribe(conv_id)
+                # Ack so the client (and the test suite) has a definite
+                # signal the subscription landed - the socket is a fire-
+                # and-forget feed otherwise.
+                # #1182 review round 10 (CodeRabbit, gap 1): the ack
+                # carries the conversation's tape cursor - the last
+                # event the tape holds for it. A client that missed the
+                # live tail (socket down, page reloaded) seeds its
+                # catch-up offset from this instead of guessing 0, so
+                # its first reconnect drain resumes from exactly what
+                # the backend already recorded.
+                # #1182 review round 14 (CodeRabbit, "Keep tape sequence
+                # IDs scoped to a backend instance"): the ack also
+                # carries the backend epoch - a client whose watermark
+                # came from a DIFFERENT instance (a restart: sequences
+                # start at 0 again) resets both cursors here instead of
+                # discarding the new run's frames.
+                await websocket.send_text(json.dumps(
+                    {"type": "subscribed", "conversation_id": conv_id,
+                     "tape_cursor": hub_mod.tape_cursor(conv_id),
+                     "epoch": hub_mod.BACKEND_EPOCH}))
+            elif kind == "unsubscribe" and conv_id > 0:
+                _unsubscribe(conv_id)
+                await websocket.send_text(json.dumps(
+                    {"type": "unsubscribed", "conversation_id": conv_id}))
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001 - any transport failure ends the socket
+        if websocket.client_state is not WebSocketState.DISCONNECTED:
+            try:
+                await websocket.close()
+            except Exception:  # noqa: BLE001
+                pass
+    finally:
+        # Socket-level cleanup: the session is dropped from EVERY
+        # conversation registration it ever held (not just the ones this
+        # coroutine tracked - a send-failure race can leave registrations
+        # behind), so a dead socket never receives another frame.
+        hub_mod.drop_session(session)
+        if on_lan and token_for_auth:
+            from backend.agent import lan_host as _lan_host_mod
+
+            _lan_host_mod.unregister_socket_sessions(
+                token_for_auth, session)
+
+
 @app.get("/api/agents/tape")
-async def api_agents_tape(conversation_id: int, after: int = 0,
+async def api_agents_tape(conversation_id: int, after: int = 0, mode_only: bool = False,
                           access_mode: str | None = None):
     """Live UI-stream events of the agent run currently executing in this
     conversation, for the open chat's telemetry tape. `after` resumes a
@@ -2075,7 +2290,8 @@ async def api_agents_tape(conversation_id: int, after: int = 0,
     conversations with in-flight tool calls) has polled with the new
     mode. `pending_mode` in the response tells a client whose poll raced
     the save that a change is in flight and what to expect."""
-    result = scheduler_mod.tape_snapshot(conversation_id, after)
+    # An acknowledged live subscription needs the mode handshake only.
+    result = {} if mode_only else scheduler_mod.tape_snapshot(conversation_id, after)
     if access_mode:
         from backend.agent.loop import ack_access_mode
 

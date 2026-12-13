@@ -19,6 +19,7 @@ import {
   type ProviderModels,
   streamAgentTurn,
   type AgentEvent,
+  type AgentTapeEvent,
   cancelAgent,
   queueMessage,
   steerAgent,
@@ -43,6 +44,7 @@ import {
   deleteAgent,
   runAgentNow,
   getAgentTape,
+  syncAgentMode,
   setAgentRetry,
   addAgentInstruction,
   updateAgentInstruction,
@@ -108,6 +110,7 @@ import {
 } from './api'
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
+import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -858,7 +861,8 @@ function ModelCallWaiting() {
 
 /** Collapse a chunk of tool output to one flowing tape line: line endings
  *  become wide separators so the tape never wraps or stacks. */
-function oneLine(s: string): string {
+/** Exported for the #1182 tape-catch-up drain helper; internal otherwise. */
+export function oneLine(s: string): string {
   return s.replace(/[\r\n]+/g, '    ').replace(/\t/g, '  ')
 }
 
@@ -901,6 +905,48 @@ export function tapeChunkForEvent(ev: AgentEvent, elapsed?: string): string | nu
     return seg ? oneLine(seg) + '    ' : ''
   }
   return null
+}
+
+/** Drain one tape response into the telemetry tape store and the ask_user
+ *  card lane - the SAME writes AgentChatLiveFollow's poll and the live
+ *  mirror make, from the catch-up source instead of the live socket.
+ *
+ *  #1182 review round 4: thinking events are UI-only telemetry - the
+ *  transcript never stores them (loop.py: "Model reasoning stream:
+ *  UI-only"), so a mirror client whose socket dropped mid-run could NOT
+ *  recover missed thinking from the persisted rows; the reconnect
+ *  reconciliation re-pulls the rows and the TAPE only. This drain is
+ *  the catch-up half of the contract: the reconnect reconciler pulls
+ *  the tape with the same offset the poll uses and feeds every event
+ *  through here, so missed thinking/tool events land on the tape.
+ *
+ */
+export function drainTapeEvents(
+  convKey: string,
+  events: AgentTapeEvent[],
+  /** Return false for a sequence already delivered by another path. */
+  onSeq?: (seq: number) => boolean,
+  syncQuestions = true,
+): void {
+  const st = useAgent.getState()
+  for (const ev of events) {
+    if (typeof ev.tape_seq === 'number' && onSeq && !onSeq(ev.tape_seq)) {
+      continue
+    }
+    const chunk = tapeChunkForEvent(ev as AgentEvent)
+    if (chunk) st.appendTape(convKey, chunk)
+    if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+  }
+}
+
+function drainSharedTape(key: string, events: AgentTapeEvent[], after: number, syncQuestions = true) {
+  const st = useAgent.getState()
+  // The backend returns every retained event after the requested cursor.
+  // A later first sequence means the prefix expired (trim or new run),
+  // not a gap that another request with the same cursor can recover.
+  const first = events[0]?.tape_seq
+  if (first !== undefined && first > after + 1) st.advanceTapeFloor(key, first - 1)
+  drainTapeEvents(key, events, (seq) => st.claimTapeSeq(key, seq), syncQuestions)
 }
 
 /** Live, ephemeral stream of calls while the agent works. Newest chip appears
@@ -5893,16 +5939,719 @@ export function RemoteRunWatcher() {
   return null
 }
 
+type TapeResponse = Awaited<ReturnType<typeof getAgentTape>>
+type FallbackListener = (id: number, tape: TapeResponse) => void
+const fallbackListeners = new Set<FallbackListener>()
+function hubOnFallback(fn: FallbackListener) {
+  fallbackListeners.add(fn)
+  return () => fallbackListeners.delete(fn)
+}
+function deliverFallback(id: number, tape: TapeResponse) {
+  for (const listener of fallbackListeners) listener(id, tape)
+}
+
 /**
- * Live follow for agent chats: a scheduled run streams inside the backend —
- * nothing pushes its events to the frontend — so the open chat only updates
- * by reloading history. While the pinned agent of the on-screen chat is
- * mid-run, re-pull the transcript at a fast clip and drain the backend's
- * tape buffer into the live telemetry tape (getAgentTape resumes by offset,
- * so only new events flow). One final pull of each when the run ends, so
- * the closing summary isn't cut off by the interval boundary. loadHistory
- * skips the reload while a user-started run owns the buffer.
+ * #1182: the live mirror. The open chat subscribes to the run event hub
+ * over the shared /ws socket and renders every run event of its
+ * conversation that arrives from ANOTHER client (or a scheduled fire) -
+ * transcript rows, telemetry tape, the ask_user card, and status. The
+ * initiating client's own NDJSON stream is untouched (dual-path): events
+ * it already owns are skipped via runLiveByConv, so the two paths never
+ * double-render. Sending, steering, answering and cancelling stay on
+ * the existing REST routes - the mirror is read-only. Rows reconcile
+ * with the persisted transcript through the existing loadHistory path
+ * (the tape poll in AgentChatLiveFollow keeps doing the catch-up).
  */
+export function RunHubMirror() {
+  const conversationId = useAgent((s) => s.conversationId)
+  useEffect(() => {
+    if (conversationId === null) return
+    const key = String(conversationId)
+    // Subscribe the open chat (idempotent; re-subscribes on reconnect).
+    hubSubscribe(conversationId)
+    let curId: string | null = null
+    // #1182 review round 11 (CodeRabbit, "Reject a settled snapshot"):
+    // the live-activity epoch. Every live frame that establishes or
+    // feeds a run bumps it; a reconnect reconcile that requested its
+    // snapshot BEFORE the bump is stale and must not apply its status
+    // or history over the newer run (a `running:false` snapshot from a
+    // finished run A would settle run B, which another client started
+    // while the pull was in flight, and loadHistory would replace
+    // B's placeholder row).
+    let activityEpoch = 0
+    // The telemetry cursor is shared with the fallback poll. UI effects
+    // have their own dedup because a poll alone never renders a reply.
+    const liveFrames = new Set<number>()
+    const textLengths = new Map<number, number>()
+    // A socket chunk can beat the REST response that creates its tool row.
+    // Do not claim its sequence until the missing prefix has been applied.
+    const pendingTools = new Map<number, AgentEvent>()
+    // Calls whose result/decision already ran through applyEvent live:
+    // the flush path must not reopen a gate whose answer has arrived
+    // (the flush sees only the buffered request, never the decision).
+    const answeredCalls = new Set<string>()
+    let catchingUp = false
+    const isToolEvent = (event: AgentTapeEvent | AgentEvent) => event.call_id &&
+      ['tool_start', 'tool_progress', 'tool_result', 'approval_request', 'approval_decision'].includes(event.type)
+    let mirrorPromptPulled = false
+    const resetRow = () => {
+      curId = null
+      textLengths.clear()
+      pendingTools.clear()
+      answeredCalls.clear()
+      mirrorPromptPulled = false
+    }
+    let liveEpoch = useAgent.getState().tapeDeliveredSeqs[key]?.epoch
+    const noteEpoch = (epoch?: string) => {
+      if (epoch && epoch !== liveEpoch) {
+        if (liveEpoch) {
+          liveFrames.clear()
+          resetRow()
+        }
+        liveEpoch = epoch
+      }
+      return useAgent.getState().noteTapeEpoch(key, epoch)
+    }
+    // #1182 review round 14 (CodeRabbit, "The mirrored reply shows
+    // without its triggering prompt during the run"): a mirrored run's
+    // rows stream in from the hub, but the TURN's persisted rows (the
+    // triggering prompt and everything before it) live only on the REST
+    // side - a second client watching the run sees the reply without
+    // its prompt until the terminal reload. One mid-run history pull
+    // per mirrored run merges them: the pull rides the SAME loadHistory
+    // path as every other history load, so the conversation's protected
+    // mirrored tail rides across the merge (the round-11/14 protection)
+    // and the run's live rows stay the tail. The bot's correction is
+    // honored: the merge must not fight the store's running-guard - the
+    // pull is the guard's own escape hatch (protected ids), never a
+    // wholesale replace.
+    const pullMirroredPrompt = () => {
+      if (mirrorPromptPulled) return
+      mirrorPromptPulled = true
+      const promptRow = curId
+      getMessages(conversationId)
+        .then((rows) => {
+          const st = useAgent.getState()
+          if (st.runLiveByConv[key] || curId !== promptRow) return
+          // The run may have settled while the pull was in flight:
+          // the terminal path's own load already merged the persisted
+          // rows - this one is redundant, skip it.
+          const status = st.statusByConv[key]
+          if (status !== 'thinking' && status !== 'running-tool') return
+          // The merge rides the SAME protection every mid-run history
+          // load carries: the conversation's marked mirrored rows ride
+          // across the rebuild, so the pull ADDS the persisted rows
+          // (the triggering prompt) without dropping the live tail.
+          // (A bare loadHistory would trip the store's running-guard
+          // and skip entirely - the guard's skip is the wholesale-
+          // replace protection the merge must not fight.)
+          const marked = st.mirroredAssistantIds.filter(
+            (id) => st.mirroredOwnerByConv[id] === key
+          )
+          st.loadHistory(conversationId, rows, { preserveIds: marked })
+        })
+        .catch(() => {})
+    }
+    const applyEvent = (ev: AgentEvent, seq?: number, recovering = false, answered = false) => {
+      const st = useAgent.getState()
+      if (st.runLiveByConv[key]) return
+      if (seq !== undefined) {
+        if (liveFrames.has(seq)) return
+        liveFrames.add(seq)
+      }
+      const writeTape = !recovering && (seq === undefined || st.claimTapeSeq(key, seq))
+      if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+        activityEpoch += 1
+        // Turn over: settle status, close any card, and reconcile the
+        // rows with the persisted transcript (the mirror is a tail, not
+        // a durable store).
+        st.setStatus(key, ev.type === 'error' ? 'error' : 'idle')
+        // #1182 review round 11 (CodeRabbit, "Clear the previous run's
+        // error"): the mirror's terminal frame is the run-end signal -
+        // it settles the conversation's stored error on EVERY terminal
+        // frame, not only error frames. A previous run's error strip
+        // must not survive into the next run: the local-send path
+        // clears it on send, but a mirrored run never runs that path,
+        // so without this the strip from run A still shows while run B
+        // streams and settles to idle.
+        if (ev.type === 'error') {
+          st.setError(key, ev.message ?? 'Unknown agent error')
+        } else {
+          st.setError(key, null)
+        }
+        // (The reconcile's idle verdict clears the stored error too -
+        // round 14, "Clear stale errors when reconciling a later
+        // successful run" - a viewer who MISSED this terminal frame
+        // must not keep the strip through the next run.)
+        st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+        st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+        st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+        // Reset the run-local placeholder BEFORE the reload: loadHistory
+        // replaces the temporary row with the persisted ones, so a later
+        // run in the same conversation must open a NEW row - streaming
+        // into the removed id would be silently dropped (#1182 review).
+        resetRow()
+        // NOTE: the narration-silence marker is NOT cleared here. The
+        // run-end narration effect (ChatPanel) fires on this same
+        // terminal frame with the marker still set - clearing it here
+        // would let the fallback read speak the mirrored briefing.
+        // loadHistory (below) replaces the buffer with the persisted
+        // rows, and the marker is pruned to the ids still in the buffer
+        // by the reconciler / the next mirrored run.
+        // #1182 review round 14: the terminal frame's history load
+        // carries the mirror's settle verdict - the run ended, the
+        // persisted rows replace the mirrored tail, and the marker
+        // prune follows (the protection every other history load keeps).
+        getMessages(conversationId)
+          .then((rows) =>
+            useAgent.getState().loadHistory(conversationId, rows, {
+              releaseProtected: true,
+            }),
+          )
+          .catch(() => {})
+        return
+      }
+      if (ev.type === 'model_call') {
+        activityEpoch += 1
+        st.setStatus(key, 'thinking')
+        // #1182 review round 11 (CodeRabbit, "Clear the previous run's
+        // error" / "model_call before the first row"): a model_call is
+        // the FIRST event that establishes a run - it can arrive before
+        // any text/tool frame. Open the mirrored row HERE (the generic
+        // first-live-event block below never runs for this branch), so
+        // the placeholder exists, carries the narration-silence marker,
+        // and a stale error strip is cleared with the new run's first
+        // signal.
+        if (curId === null) {
+          st.setError(key, null)
+          curId = st.appendMirroredAssistantPlaceholder(key)
+          pullMirroredPrompt()
+        }
+        return
+      }
+      if (ev.type === 'title') {
+        if (ev.title) st.setTitle(conversationId, ev.title)
+        return
+      }
+      // #1182 review round 11: every live frame that feeds the run
+      // bumps the activity epoch - a reconnect snapshot requested
+      // before this frame is stale and must not settle the newer run.
+      activityEpoch += 1
+      // Mirror status while the run is live (a text/tool event without
+      // its own status write below would leave the dot stale).
+      if (curId === null) {
+        // First live event of a mirrored run: open the assistant
+        // placeholder the rows stream into, and register it as MIRROR-
+        // OWNED so ChatPanel's narration effects stay silent for this
+        // run - the initiating client owns the voice (#1182 review:
+        // a text->say sequence must not narrate on the mirror).
+        // One step: the placeholder AND its narration-silence marker
+        // (and the owner map the scoped prune in loadHistory reads).
+        //
+        // #1182 review round 12 (CodeRabbit, "first-event case"): the
+        // hub is a live tail - a subscriber can MISS the run's
+        // model_call and receive text or tool_start first, so the
+        // model_call branch's error clear never runs. This branch is
+        // the run's first signal on EVERY path: clear the stale error
+        // strip here too (the local-send clear never runs on a mirror).
+        st.setError(key, null)
+        curId = st.appendMirroredAssistantPlaceholder(key)
+        // Round 14: the run's first frame on this client - merge the
+        // turn's persisted rows (the triggering prompt) into the buffer
+        // so the mirrored reply does not show without its prompt.
+        if (!recovering) pullMirroredPrompt()
+      }
+      // NOTE: the mirror never sets runLiveByConv - that flag means
+      // "THIS client owns the initiating NDJSON stream", and setting
+      // it here would trip the dual-path guard above against the
+      // mirror's own subsequent frames.
+      if (ev.type === 'text' && ev.text) {
+        st.setStatus(key, 'thinking')
+        // A newer socket delta can beat the response containing the gap.
+        // Insert before that suffix instead of appending out of order.
+        let suffix = 0
+        if (seq !== undefined) {
+          if (recovering) {
+            for (const [n, length] of textLengths) if (n > seq) suffix += length
+          }
+          textLengths.set(seq, ev.text.length)
+        }
+        st.appendTextDelta(key, curId, ev.text, suffix)
+      } else if (ev.type === 'tool_start') {
+        st.setStatus(key, 'running-tool')
+        st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
+        if (writeTape) {
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
+        if (!answered && ev.name === 'ask_user') {
+          const a = (ev.args ?? {}) as {
+            question?: string
+            options?: Array<{ label: string; description?: string }>
+          }
+          st.setPendingQuestion({
+            callId: ev.call_id ?? '',
+            question: a.question ?? '',
+            options: normalizeAskOptions(a.options),
+            convKey: key,
+          })
+        }
+        if (!answered && ev.name === 'exit_plan') {
+          const a = (ev.args ?? {}) as { plan?: string }
+          st.setPendingPlanApproval({
+            callId: ev.call_id ?? '',
+            plan: a.plan ?? '',
+            convKey: key,
+          })
+        }
+      } else if (ev.type === 'tool_progress') {
+        if (ev.chunk) {
+          st.appendToolOutput(key, curId, ev.call_id ?? '', ev.chunk)
+          if (writeTape) {
+            const chunk = tapeChunkForEvent(ev)
+            if (chunk) st.appendTape(key, chunk)
+          }
+        }
+      } else if (ev.type === 'tool_result') {
+        if (ev.call_id) answeredCalls.add(ev.call_id)
+        st.finishToolCall(key, curId, ev.call_id ?? '', ev.result, ev.duration_ms)
+        if (writeTape) {
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
+        if (ev.name === 'ask_user') {
+          st.setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
+        }
+        if (ev.name === 'exit_plan') {
+          st.setPendingPlanApproval((p) => (p && p.callId === ev.call_id ? null : p))
+        }
+      } else if (ev.type === 'thinking') {
+        if (writeTape) {
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
+      } else if (ev.type === 'say') {
+        // #1182 review: a say event carries the run's spoken briefing;
+        // capture it on the mirrored placeholder so say-only output has
+        // a body before terminal reconciliation - WITHOUT starting any
+        // audio (the initiating client owns the voice; a mirrored
+        // briefing is captured silently, like the store's setSay).
+        // The placeholder must carry the narration-silence marker in
+        // the same step: a say-only mirror leaves no streaming status,
+        // but a LATE text frame would arm ChatPanel's narration on this
+        // row - the wrapper registers the marker atomically.
+        if (curId === null) curId = st.appendMirroredAssistantPlaceholder(key)
+        st.setSay(key, curId, ev.text ?? '')
+        if (writeTape) {
+          const chunk = tapeChunkForEvent(ev)
+          if (chunk) st.appendTape(key, chunk)
+        }
+      } else if (ev.type === 'approval_request' && !answered) {
+        st.setStatus(key, 'running-tool')
+        st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
+        st.setPendingApproval({
+          callId: ev.call_id ?? '',
+          tool: ev.name ?? 'tool',
+          args: (ev.args ?? {}) as Record<string, unknown>,
+          convKey: key,
+        })
+      } else if (ev.type === 'approval_decision') {
+        if (ev.call_id) answeredCalls.add(ev.call_id)
+        st.setPendingApproval((a) => (a && a.callId === ev.call_id ? null : a))
+      } else if (ev.type === 'note') {
+        st.appendRawMessage(key, {
+          id: `note-${Date.now()}`,
+          role: 'system',
+          content: JSON.stringify({ note: ev.text ?? '' }),
+        })
+      }
+    }
+    // Restore the row but never flash a gate whose answer already arrived:
+    // the call is "answered" once its result or decision is known - from
+    // the REST response, the socket-buffered tools, or a live frame that
+    // already ran through applyEvent.
+    const answeredCallIds = (events: AgentTapeEvent[]) => {
+      const answered = new Set<string>(answeredCalls)
+      for (const event of [...events, ...pendingTools.values()]) {
+        if (event.call_id && (event.type === 'tool_result' || event.type === 'approval_decision')) {
+          answered.add(event.call_id)
+        }
+      }
+      return answered
+    }
+    const flushTools = () => {
+      const answered = answeredCallIds([])
+      for (const seq of [...pendingTools.keys()].sort((a, b) => a - b)) {
+        if (seq > useAgent.getState().tapeContiguousSeq(key) + 1) break
+        const event = pendingTools.get(seq)!
+        pendingTools.delete(seq)
+        applyEvent(event, seq, false, answered.has(event.call_id ?? ''))
+      }
+    }
+    const restoreTail = (events: AgentTapeEvent[], committed: number, stale: boolean) => {
+      const answered = answeredCallIds(events)
+      for (const event of events) {
+        const seq = event.tape_seq
+        if (seq === undefined) continue
+        if (event.type === 'text' && seq <= committed) {
+          liveFrames.add(seq)
+        } else if (event.type === 'text' && event.text) {
+          applyEvent(event as AgentEvent, seq, true)
+        } else if (isToolEvent(event) || (!stale && event.type === 'say' && event.text)) {
+          // Prefer the untrimmed socket payload if the response overlaps it.
+          const payload = pendingTools.get(seq) ?? (event as AgentEvent)
+          applyEvent(payload, seq, true, answered.has(payload.call_id ?? ''))
+          pendingTools.delete(seq)
+        }
+      }
+    }
+    const offFallback = hubOnFallback((id, tape) => {
+      if (id !== conversationId || !tape.running || useAgent.getState().runLiveByConv[key]) return
+      noteEpoch(tape.epoch)
+      restoreTail(tape.events, tape.persisted_text?.seq ?? 0, false)
+    })
+    const off = hubOnEvent((frame) => {
+      if (frame.conversation_id !== conversationId || useAgent.getState().runLiveByConv[key]) return
+      noteEpoch(frame.epoch)
+      const event = frame.event as unknown as AgentEvent
+      const seq = frame.tape_seq
+      if (catchingUp && seq !== undefined && isToolEvent(event) &&
+          seq > useAgent.getState().tapeContiguousSeq(key) + 1) {
+        pendingTools.set(seq, event)
+        activityEpoch++
+        return
+      }
+      applyEvent(event, seq)
+      if (pendingTools.size) flushTools()
+    })
+    // A reconnect after a drop: the hub never replays, so a run that
+    // ended while the socket was down would leave a stale thinking
+    // status and a half-rendered placeholder. Re-pull the persisted
+    // state once per dropped-then-reopened socket (#1182 review).
+    //
+    // #1182 review round 11 (CodeRabbit, "Cancel the previous
+    // reconciliation"): the retry loop's state lives in a GENERATION
+    // object, not in per-reconnect locals. A second reconnect before
+    // the first attempt's retry succeeded used to replace the
+    // cancellation closure, leaving the FIRST loop uncancelled - it
+    // kept polling and could write to the old conversation. Every new
+    // attempt bumps the generation; a loop whose generation is stale
+    // cancels itself (its timer fires into a no-op).
+    let reconcileGen = 0
+    let cancelRetry: () => void = () => {}
+    // The active reconcile's cancel handle: the subscription path
+    // cancels a still-running attempt before starting its own.
+    let activeCancel: (() => void) | null = null
+    // #1182 review round 14 (CodeRabbit, "Start two attempts in the
+    // retry cancellation test"): the retry timers are OWNED by their
+    // attempt. The old single effect-scope handle was overwritten by
+    // every scheduling attempt, so a replacement attempt's cancel ran
+    // on a stale/null handle and the FIRST attempt's pending timer
+    // fired into the shared closure - an extra pull no live loop
+    // scheduled. Each attempt keeps its OWN timer set; cancelling an
+    // attempt clears every timer that attempt scheduled, and a disposed
+    // attempt's late catch never schedules one.
+    const startReconcile = () => {
+      reconcileGen += 1
+      const gen = reconcileGen
+      // Cancel any attempt a previous subscription/reconnect left
+      // running before this one starts.
+      if (activeCancel) activeCancel()
+      // Round 14: each attempt owns its OWN timer set - the shared set
+      // was cleared by a cancel that ran BEFORE the first attempt's
+      // timer was scheduled (the replacement's cancel fired while the
+      // first attempt's rejection was still in flight), and the first
+      // attempt's timer then fired into the shared closure.
+      const myTimers = new Set<ReturnType<typeof setTimeout>>()
+      let disposed = false
+      const cancel = () => {
+        disposed = true
+        for (const t of myTimers) clearTimeout(t)
+        myTimers.clear()
+      }
+      activeCancel = cancel
+      cancelRetry = () => {
+        cancel()
+        if (activeCancel === cancel) activeCancel = null
+      }
+      const s = useAgent.getState()
+      if (s.runLiveByConv[key]) {
+        catchingUp = false
+        pendingTools.clear()
+        return
+      }
+      // #1182 review round 2: the agent rows only carry SCHEDULED-agent
+      // conversations - an interactive run another client started has no
+      // row, so the row scan below could settle a still-running
+      // interactive chat as idle and drop its live placeholder (later
+      // deltas would target a removed id and be lost). The tape poll's
+      // `running` covers every run in the conversation (interactive and
+      // scheduled), so it is the authoritative completion check.
+      // A FAILED tape request is UNKNOWN, not "finished": falling back
+      // to the scheduled-agent rows could settle an active interactive
+      // run as idle and drop its live placeholder (#1182 review round
+      // 3). While the status stays unknown, leave the live state alone
+      // rather than guess.
+      // #1182 review round 4: the retries run with BACKOFF and do not
+      // give up. A bounded retry window (~500 ms) could expire while a
+      // run finished during a longer tape outage: the missed `done`
+      // never re-triggers reconciliation (the hub never replays and the
+      // socket stays open), leaving the chat stuck in `thinking`. So
+      // the retry loop continues until the tape answers - every failure
+      // is unknown, never a verdict - and the loop is cancelled when
+      // the mirror unmounts or the chat switches away.
+      const reconcile = (epochAtRequest: number, scheduledGen: number = gen) => {
+        // Round 14: the generation check guards BOTH entry points. The
+        // retry timer's fire passes the generation it was scheduled in;
+        // a replacement attempt bumped reconcileGen while the timer was
+        // pending, so the fire is stale - a fire already queued when
+        // the clearTimeout ran would otherwise slip through and issue
+        // a pull no live loop scheduled (the extra pull the
+        // retry-cancellation test pins).
+        if (disposed || scheduledGen !== reconcileGen) return
+        // `after` is the last consumed sequence, not the next one.
+        catchingUp = true
+        const after = useAgent.getState().tapeContiguousSeq(key)
+        const pull = getAgentTape(conversationId, after)
+
+        Promise.all([
+          getMessages(conversationId),
+          pull,
+        ])
+          .then(([rows, tape]) => {
+            if (disposed || gen !== reconcileGen) return
+            const st2 = useAgent.getState()
+            if (st2.runLiveByConv[key]) {
+              catchingUp = false
+              pendingTools.clear()
+              return
+            }
+            const stale = epochAtRequest !== activityEpoch
+            const currentEpoch = st2.tapeDeliveredSeqs[key]?.epoch
+            // Never roll back to an older instance on a late response.
+            if (stale && currentEpoch && currentEpoch !== tape?.epoch) {
+              reconcile(activityEpoch)
+              return
+            }
+            if (noteEpoch(tape?.epoch) && after > 0) {
+              reconcile(activityEpoch)
+              return
+            }
+            const stillRunning = tape?.running ?? st2.agents.some(
+              (a) => a.running && a.conversation_id === conversationId,
+            )
+            const events = tape?.events ?? []
+            // restoreTail and pending_question own card state here. A telemetry
+            // drain must not open a question before seeing its later answer.
+            drainSharedTape(key, events, after, false)
+            // Only restore the unpersisted live tail. A finished turn's
+            // transcript comes from history, never a replay of old cards.
+            if (stillRunning) {
+              const saved = tape?.persisted_text
+              const committed = saved && rows.some((row) => row.id === saved.row_id) ? saved.seq : 0
+              if (committed && curId && !stale) {
+                let prefix = 0
+                for (const [seq, length] of textLengths) {
+                  if (seq <= committed) {
+                    prefix += length
+                    textLengths.delete(seq)
+                  }
+                }
+                if (prefix) st2.trimMirroredPrefix(key, curId, prefix)
+              }
+              restoreTail(events, stale ? 0 : committed, stale)
+              flushTools()
+            }
+            if (stale) {
+              reconcile(activityEpoch)
+              return
+            }
+            catchingUp = false
+            // #1182 review round 14 (CodeRabbit, "Restore an unanswered
+            // question when a client subscribes mid-run"): a client that
+            // subscribed while the run was already waiting on ask_user
+            // seeded its cursor past the question's tool_start - the
+            // question reducer never saw it, the server waits for an
+            // answer this client cannot give, and the fresh viewer's
+            // status reads idle. The snapshot's pending_question is the
+            // hydration source: restore the card (and the running
+            // status) WITHOUT replaying a question that already has a
+            // result - the backend drops the registration the moment
+            // the wait ends, so a null here means answered or never
+            // asked.
+            const pq = tape?.pending_question
+            if (pq === null) {
+              st2.setPendingQuestion((q) => q?.convKey === key ? null : q)
+            }
+            if (pq && typeof pq.call_id === 'string' && pq.call_id) {
+              const a = (pq.args ?? {}) as {
+                question?: string
+                options?: Array<{ label: string; description?: string }>
+              }
+              const existing = useAgent.getState().pendingQuestions[key]
+              if (!existing || existing.callId !== pq.call_id) {
+                st2.setPendingQuestion({
+                  callId: pq.call_id,
+                  question: a.question ?? '',
+                  options: normalizeAskOptions(a.options),
+                  convKey: key,
+                })
+              }
+            }
+            if (stillRunning) {
+              // The run continues (or this client owns it): the mirrored
+              // rows stay in the buffer, so keep the narration-silence
+              // marker aligned with the ids still present.
+              const alive = new Set(
+                (useAgent.getState().messagesByConv[key] ?? []).map((m) => m.id),
+              )
+              // #1182 review round 13 (CodeRabbit, "Do not clear another
+              // conversation's narration markers" - the live branch):
+              // the prune is scoped to THIS conversation's markers -
+              // the global list holds markers for every conversation
+              // this client mirrors, and filtering it against only the
+              // current buffer's ids dropped the OTHER conversations'
+              // markers (their rows stay in the buffer, unmarked, and
+              // ChatPanel could narrate them). A marker survives while
+              // its own row is still present.
+              const ownerNowLive = useAgent.getState().mirroredOwnerByConv
+              const kept = useAgent.getState().mirroredAssistantIds.filter(
+                (id) => ownerNowLive[id] !== key || alive.has(id),
+              )
+              if (kept.length !== useAgent.getState().mirroredAssistantIds.length) {
+                st2.setMirroredAssistantIds(kept)
+              }
+              // #1182 review round 11 (CodeRabbit, "Preserve the current
+              // placeholder when tape reports a live run"): a mirror that
+              // received `say` before any status-setting frame holds a
+              // marked placeholder while the status is still idle, and
+              // the store's running-guard keys on the LOCAL status - a
+              // `running:true` snapshot would wholesale-replace the
+              // buffer, drop the placeholder, and leave curId pointing
+              // at a removed row (every later text/tool update lost).
+              // Carry the live mirrored rows across the merge instead.
+              st2.loadHistory(conversationId, rows, {
+                preserveIds: kept,
+              })
+              // Merge history before setting a fresh viewer active: the
+              // running guard would otherwise reject its initial rows.
+              if (pq?.call_id || useAgent.getState().pendingApprovals[key]) st2.setStatus(key, 'running-tool')
+              else if (useAgent.getState().statusByConv[key] !== 'running-tool') st2.setStatus(key, 'thinking')
+              return
+            }
+            // A finished run: settle the stale status and drop the
+            // placeholder BEFORE the reload - loadHistory replaces the
+            // temporary row with the persisted ones, and a later run in
+            // this conversation must open a NEW row (streaming into the
+            // removed id would be silently dropped).
+            // #1182 review round 11 (CodeRabbit, "Do not clear another
+            // conversation's narration markers"): the clear is SCOPED to
+            // this conversation's markers - another conversation still
+            // mirroring a run keeps its silence marker (the global
+            // clear used to drop it, and ChatPanel could then narrate
+            // that conversation's row).
+            resetRow()
+            // #1182 review round 13 (CodeRabbit, "Do not clear another
+            // conversation's narration markers" - the finished branch):
+            // the marker is RETAINED through the streaming-to-idle
+            // transition - the narration-silence learning requires the
+            // mirror to stay silent across it (the run-end narration
+            // effect fires on the same terminal frame with the marker
+            // still set; clearing it here let the fallback read speak
+            // the mirrored briefing). The clear happens AFTER
+            // loadHistory replaced the rows, scoped to markers whose
+            // own row is gone - another conversation's marker is never
+            // touched (the round-11 scoping stays).
+            st2.setStatus(key, 'idle')
+            // Idle does not imply success. Older servers may only supply
+            // the event slice, with a handoff after the terminal event.
+            const outcome = tape?.outcome ?? [...(tape?.events ?? [])].reverse().find(
+              (ev) => ev.type === 'done' || ev.type === 'error' || ev.type === 'stopped',
+            )
+            if (outcome?.type === 'done') st2.setError(key, null)
+            else if (outcome?.type === 'error' && outcome.message) st2.setError(key, outcome.message)
+            // #1182 review round 11 (CodeRabbit, "Clear pending
+            // approvals when reconnect finds a finished run"): the run
+            // is over - the conversation's approval cards go with it
+            // (the same conversation-scoped cleanup the live terminal
+            // handler runs). A mirror that missed the decision AND the
+            // terminal frame must not keep showing a gate for a
+            // finished run.
+            st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+            st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+            st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+            // #1182 review round 14: the finished verdict's load carries
+            // the release - the run ended, the persisted rows replace
+            // the mirrored tail, and the marker prune below follows.
+            st2.loadHistory(conversationId, rows, { releaseProtected: true })
+          })
+          .catch(() => {
+            if (disposed || gen !== reconcileGen) return
+            // Bounded backoff, unbounded horizon: 250 ms doubling to a
+            // 8 s cap, retrying for as long as the tape stays down.
+            const attempt = retryCount++
+            const delay = Math.min(250 * 2 ** attempt, 8000)
+            // Round 14: a disposed attempt never schedules - the guard
+            // above only saw the REJECTION's moment; the catch runs a
+            // tick later, and a replacement attempt's cancel in between
+            // left the dead loop's timer live (the extra pull the
+            // retry-cancellation test pins).
+            if (disposed) return
+            // Round 14: the timer is registered with the attempt's own
+            // set - cancelling the attempt clears it (the cancel above).
+            const timer = setTimeout(() => {
+              myTimers.delete(timer)
+              // The fire carries the generation it was scheduled in: a
+              // replacement attempt bumped reconcileGen while this
+              // timer was pending, so its fire is stale even though
+              // the clearTimeout ran - the fire can already be queued.
+              reconcile(activityEpoch, gen)
+            }, delay)
+            myTimers.add(timer)
+          })
+      }
+      let retryCount = 0
+      reconcile(activityEpoch)
+    }
+    // #1182 review round 11 (CodeRabbit, "Reconcile when a conversation
+    // is re-subscribed"): a run that finished while this client was
+    // UNSUBSCRIBED leaves a stale thinking status and a half-rendered
+    // placeholder, and the socket never dropped - the reconnect hook
+    // alone never fires. The subscribe ACK (the subscription becoming
+    // active, sent on every (re)connect and on a fresh subscribe) is
+    // the signal: reconcile then, not only after a drop. The mount
+    // itself does NOT reconcile - the mirror is a tail, and a fresh
+    // subscribe's ack arrives through the socket moments later.
+    const offReconnect = hubOnReconnect(() => startReconcile())
+    const offAck = hubOnAck((frame) => {
+      if (frame.type === 'subscribed' && frame.conversation_id === conversationId) {
+        // #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+        // to a backend instance"): the ack's epoch is the primary reset
+        // signal - a subscribe answered by a DIFFERENT backend instance
+        // (a restart) means this client's cursors are meaningless against
+        // the new instance's sequences; reset both before the reconcile
+        // so its first drain pulls the retained tape from the start.
+        noteEpoch(frame.epoch)
+        startReconcile()
+      }
+    })
+    return () => {
+      curId = null
+      off()
+      offFallback()
+      offReconnect()
+      offAck()
+      cancelRetry()
+      // The subscription follows the open chat: leaving the conversation
+      // unsubscribes it (the socket itself stays for the next chat).
+      hubUnsubscribe(conversationId)
+    }
+  }, [conversationId])
+  return null
+}
+
+/** Scheduled-run fallback while the subscription is unavailable. Once
+ * acknowledged, the socket owns live updates; only mode sync continues. */
 export function AgentChatLiveFollow() {
   const conversationId = useAgent((s) => s.conversationId)
   const agents = useAgent((s) => s.agents)
@@ -5912,43 +6661,30 @@ export function AgentChatLiveFollow() {
   useEffect(() => {
     if (!running || conversationId === null) return
     let alive = true
-    // Fresh fire: drop the previous run's tape before the new events land.
-    useAgent.getState().resetTape(String(conversationId))
-    let offset = 0
+    const key = String(conversationId)
+    const applyMode = (mode?: 'ask' | 'plan' | 'full') => {
+      if (!mode || !alive) return
+      useAgent.getState().setAccessMode(mode)
+      window.dispatchEvent(new CustomEvent('yaah-access-mode-changed', { detail: { mode } }))
+    }
     const drainTape = async (final = false) => {
-      // #1101 round 2: the poll carries the mode this client's chip shows
-      // - the backend's acknowledgment channel for a pending mode change
-      // (a save from a paired phone holds the tool gate until every
-      // connected client acked, so no tool runs while an indicator still
-      // shows the old mode). A pendingMode in the response is applied to
-      // the chip immediately: the fast path across machines.
-      const res = await getAgentTape(
-        conversationId,
-        offset,
-        useAgent.getState().accessMode,
-      )
-      // `final` still lands after cleanup flipped `alive` — the closing
-      // tool_result events must reach the tape too.
+      if (!final && hubIsSubscribed(conversationId)) {
+        const mode = await syncAgentMode(conversationId, useAgent.getState().accessMode)
+        applyMode(mode.pendingMode)
+        return
+      }
+      let after = useAgent.getState().tapeContiguousSeq(key)
+      let res = await getAgentTape(conversationId, after, useAgent.getState().accessMode)
       if (!alive && !final) return
-      offset = res.offset
-      if (res.pendingMode) {
-        useAgent.getState().setAccessMode(res.pendingMode)
-        window.dispatchEvent(
-          new CustomEvent('yaah-access-mode-changed', {
-            detail: { mode: res.pendingMode },
-          }),
-        )
+      if (useAgent.getState().noteTapeEpoch(key, res.epoch) && after > 0) {
+        after = 0
+        res = await getAgentTape(conversationId, after, useAgent.getState().accessMode)
+        if (!alive && !final) return
       }
-      const appendTape = useAgent.getState().appendTape
-      const syncTapeQuestion = useAgent.getState().syncTapeQuestion
-      for (const ev of res.events) {
-        const chunk = tapeChunkForEvent(ev as AgentEvent)
-        if (chunk) appendTape(String(conversationId), chunk)
-        // #93: a taped ask_user opens the live question card (and its
-        // tool_result / turn-terminal events close it) — same store the
-        // interactive stream writes, so the answer path is identical.
-        syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, String(conversationId)))
-      }
+      applyMode(res.pendingMode)
+      if (useAgent.getState().runLiveByConv[key]) return
+      deliverFallback(conversationId, res)
+      drainSharedTape(key, res.events, after)
       // Run over: the final pull must still have cleared any card the run
       // left behind (the tape's closing events do this; belt-and-braces).
       if (!res.running) {
@@ -5957,23 +6693,26 @@ export function AgentChatLiveFollow() {
         )
       }
     }
-    const pull = () =>
+    const pull = (final = false) =>
       getMessages(conversationId)
         .then((rows) => {
-          if (alive) useAgent.getState().loadHistory(conversationId, rows)
+          const st = useAgent.getState()
+          if ((!alive && !final) || st.runLiveByConv[key]) return
+          const preserveIds = st.mirroredAssistantIds.filter((id) => st.mirroredOwnerByConv[id] === key)
+          st.loadHistory(conversationId, rows, { preserveIds })
         })
         .catch(() => {})
     void pull()
     void drainTape().catch(() => {})
-    const t = window.setInterval(pull, 2500)
+    const t = window.setInterval(() => {
+      if (!hubIsSubscribed(conversationId)) void pull()
+    }, 2500)
     const tapeTimer = window.setInterval(() => void drainTape().catch(() => {}), 500)
     return () => {
       alive = false
       window.clearInterval(t)
       window.clearInterval(tapeTimer)
-      getMessages(conversationId)
-        .then((rows) => useAgent.getState().loadHistory(conversationId, rows))
-        .catch(() => {})
+      void pull(true)
       void drainTape(true).catch(() => {})
     }
   }, [running, conversationId])
@@ -7428,6 +8167,18 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
   // window on any chat click). selectMessages returns a stable reference.
   const messages = useAgent(selectMessages)
   const status = useStatus()
+  // #1182: ids the live mirror opened for runs it does not own - the
+  // narration effects below stay silent for these rows.
+  const mirroredAssistantIds = useAgent((s) => s.mirroredAssistantIds)
+  // #1182 review round 11 (CodeRabbit, "Require initiating ownership
+  // before starting run narration"): a mirrored `model_call` sets the
+  // streaming status BEFORE any mirrored row exists, so the narration
+  // effect can still see the PREVIOUS run's assistant row - not marked
+  // (that run settled), so the id-only guard let it arm narration on a
+  // row that belongs to a finished run while the new mirrored run is
+  // still waiting for the model. The ownership guard below checks WHO
+  // owns the live run, not just the last row's id.
+  const runLiveByConv = useAgent((s) => s.runLiveByConv)
   // #844 (follow-up): the on-screen conversation's durable objective, as a
   // stable string selector (re-renders only when the objective changes). The
   // iteration count derives from the already-reactive `messages` below, so the
@@ -7673,6 +8424,20 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     if (!streaming) return
     wasStreamingRef.current = true
     if (!ttsEnabled || !ttsReady || !lastAssistantId || !lastAssistantContent) return
+    // #1182: a mirrored run is silent. The live mirror (RunHubMirror)
+    // registers the ids of the rows IT opened for a run it does not own;
+    // the initiating client owns the voice, so the narration effects
+    // never arm on those rows (the text->say sequence included).
+    if (mirroredAssistantIds.includes(lastAssistantId)) return
+    // #1182 review round 11: ownership, not just row identity - while a
+    // mirrored run is live (streaming status set by a mirrored frame,
+    // no local stream), NO row of this conversation narrates: the
+    // initiating client owns the voice for the whole run, including the
+    // window before the mirror's first row exists. runLiveByConv is
+    // only ever true for this client's own sends and a mirrored run
+    // never sets it, so a streaming status without local ownership IS
+    // the mirrored-run case.
+    if (streaming && !runLiveByConv[String(conversationId)]) return
     const msgSay = messages.find((m) => m.id === lastAssistantId)?.say
     let n = narrationRef.current
     if (!n || n.msgId !== lastAssistantId) {
@@ -7761,7 +8526,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     // (said path above), or handed over whole at the swap / run-end flush.
     // `spoken` therefore stays 0 until a flush runs, which is exactly what
     // makes those flushes append everything.
-  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, beginNarration])
+  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, beginNarration, mirroredAssistantIds, runLiveByConv, conversationId])
   // Run finished → close the live narration; fall back to the classic
   // end-of-run read ONLY when nothing was narrated live (e.g. TTS was
   // enabled mid-run). Fires on the streaming→idle transition only (a
@@ -7775,6 +8540,10 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     }
     if (!wasStreamingRef.current) return // idle at mount / history load: stay silent
     wasStreamingRef.current = false
+    // #1182: a mirrored run's rows are silent as well - the run-end
+    // fallback read must not speak a briefing the initiating client
+    // already voiced.
+    if (lastAssistantId && mirroredAssistantIds.includes(lastAssistantId)) return
     const n = narrationRef.current
     if (n) {
       const msgSay = messages.find((m) => m.id === n.msgId)?.say
@@ -7802,7 +8571,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       lastAssistantContent,
       messages.find((m) => m.id === lastAssistantId)?.say,
     )
-  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage])
+  }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage, mirroredAssistantIds, runLiveByConv, conversationId])
   // ask_user appears → speak the question (options stay visual).
   const spokenQuestionRef = useRef<string | null>(null)
   useEffect(() => {
@@ -9516,6 +10285,14 @@ export function Composer({
     setSendError(null)
     setTurnError(bufKey, null)
     setError(bufKey, null)
+    // #1182 review round 12 (CodeRabbit, "resumeTurn ownership"): a
+    // resumed turn is this client's OWN local stream - send() sets
+    // runLiveByConv before the status and clears it in its finally.
+    // Without it the narration ownership guard suppressed the resumed
+    // turn's briefing entirely (streaming without local ownership IS
+    // the mirrored-run case), and the mirror's dual-path guards stayed
+    // open on a conversation this client was streaming.
+    useAgent.getState().setRunLive(bufKey, true)
     const asstId = appendAssistantPlaceholder(bufKey)
     const ac = new AbortController()
     setAbortController(bufKey, ac)
@@ -9550,6 +10327,8 @@ export function Composer({
     } finally {
       setSending(false)
       setAbortController(bufKey, null)
+      // The run is over - lift the ownership flag like send() does.
+      useAgent.getState().setRunLive(bufKey, false)
       setSendingKey((k) => (k === bufKey ? null : k))
     }
   }

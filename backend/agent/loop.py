@@ -1197,7 +1197,6 @@ def _marshal_run(fn, args) -> None:
 # two streams into one chat, so it is rejected.
 _running_convs: set[int] = set()
 
-
 def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
 
@@ -1237,6 +1236,77 @@ async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
 # Pending ask_user calls: "conversation_id:call_id" -> Future carrying the
 # user's answer text. Resolved by the /answer API endpoint.
 _pending_answers: dict[str, asyncio.Future] = {}
+
+# #1182 review round 14 (CodeRabbit, "Restore an unanswered question when
+# a client subscribes mid-run"): the pending question's REGISTRATION data
+# (call_id + args), keyed by conversation id. A future carries only the
+# answer; a mid-run subscriber hydrates its question card from this
+# (the tape snapshot ships it) - the question's tool_start can fall
+# below the client's catch-up cursor, so the live stream never shows it.
+# The answer itself never lives here: the entry is written at
+# registration and dropped when the wait ends (answered, cancelled, or
+# run over), so a snapshot can never replay a question that has a
+# result.
+#
+# #1182 review round 14 (independent verification, "Isolate the
+# registrations"): the key carries the OWNER. A remote-owned turn asks its
+# question through the same _wait_answer with the remote conversation's
+# numeric id and an owner_id - keyed by the id alone it collided with the
+# LOCAL conversation of the same number, so a remote question overwrote (or
+# was served as) the local one in the local tape snapshot. Local turns key
+# on None; the snapshot reads ONLY the local key, because the tape is a
+# local-conversation surface (remote live-follow is #1183).
+_pending_question_args: dict = {}
+_LOCAL_OWNER = None
+
+
+def _pending_question_key(conversation_id, owner_id) -> tuple:
+    """The hydration record's key: (owner, conversation). Conversation ids
+    are numeric, but the tape layer is keyed by whatever the caller holds
+    (tests use strings) - the record rides the caller's own key type."""
+    try:
+        conv = int(conversation_id)
+    except (TypeError, ValueError):
+        conv = conversation_id
+    return (_LOCAL_OWNER if owner_id is None else owner_id, conv)
+
+
+def note_pending_question(
+    conversation_id, call_id: str, args: dict, owner_id: str | None = None,
+) -> None:
+    """Record a run's pending ask_user registration for mid-run hydration."""
+    _pending_question_args[_pending_question_key(conversation_id, owner_id)] = {
+        "call_id": call_id, "args": args,
+    }
+
+
+def clear_pending_question(
+    conversation_id, call_id: str | None = None, owner_id: str | None = None,
+) -> None:
+    """Drop a conversation's pending-question record (the wait ended)."""
+    key = _pending_question_key(conversation_id, owner_id)
+    if call_id is None:
+        # No call_id given: the LOCAL record always goes, and so does every
+        # remote-owner record for this conversation (a cleanup seam - an
+        # owner-qualified key is not derivable from the id alone, and a
+        # leaked remote record must not outlive a test or a teardown).
+        for k in [k for k in _pending_question_args if k[1] == key[1]]:
+            _pending_question_args.pop(k, None)
+        return
+    rec = _pending_question_args.get(key)
+    if rec is not None and rec.get("call_id") == call_id:
+        _pending_question_args.pop(key, None)
+
+
+def pending_question_snapshot(conversation_id) -> dict | None:
+    """The LOCAL conversation's pending ask_user registration, or None.
+    Read by the tape snapshot for mid-run subscribers (round 14). A
+    remote-owned turn's registration is never returned: it belongs to
+    another owner's conversation with the same number."""
+    rec = _pending_question_args.get(
+        _pending_question_key(conversation_id, _LOCAL_OWNER)
+    )
+    return dict(rec) if rec is not None else None
 
 # Owner-qualified ask_user waits: (owner_id, conversation_id) pairs currently
 # parked on a future awaiting the user's answer. Kept SEPARATE from
@@ -1310,7 +1380,7 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
 
 async def _wait_answer(
     conversation_id: int, call_id: str, cancel_ev: asyncio.Event,
-    owner_id: str | None = None,
+    owner_id: str | None = None, args: dict | None = None,
 ) -> asyncio.Future:
     """Register a pending-answer future and block until the user resolves it
     (POST /answer) or the run is cancelled. The stream stays open and other
@@ -1325,6 +1395,14 @@ async def _wait_answer(
     key = f"{conversation_id}:{call_id}"
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _pending_answers[key] = fut
+    # #1182 round 14: the registration data for mid-run hydration (the
+    # tape snapshot ships it; the answer never lives here). Remote-owned
+    # waits register under their OWNER-qualified key (#1182 independent
+    # verification): the local tape snapshot reads only the local key, so
+    # a remote question never surfaces as the local conversation's (the
+    # remote live-follow itself is deferred to #1183).
+    if args:
+        note_pending_question(conversation_id, call_id, args, owner_id)
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
     if parked is not None:
         _remote_pending_answers.add(parked)
@@ -1345,6 +1423,11 @@ async def _wait_answer(
     finally:
         cancel_task.cancel()
         _pending_answers.pop(key, None)
+        # #1182 round 14: the wait ended (answered, cancelled, or run
+        # over) - the hydration record goes with it, so a snapshot can
+        # never replay a question that has a result. Same owner-qualified
+        # key it was registered under.
+        clear_pending_question(conversation_id, call_id, owner_id)
         if parked is not None:
             _remote_pending_answers.discard(parked)
         if not fut.done():
@@ -1370,7 +1453,7 @@ async def _ask_user(
     turn so backend_pending_running_convs can report it (issue #457)."""
     try:
         fut = await _wait_answer(
-            conversation_id, call_id, cancel_ev, owner_id=owner_id
+            conversation_id, call_id, cancel_ev, owner_id=owner_id, args=args
         )
     except asyncio.CancelledError as exc:
         # Stream teardown (cancel_ev not set) propagates; user stop
@@ -2672,6 +2755,10 @@ async def run_agent(
     # Same posture for the wake bridge (#688): a wake-fired turn is a
     # continuation, not a superseding user run -- no generation stamp.
     is_wake: bool = False,
+    # #1182 review round 14 (independent verification): True when a
+    # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
+    # Scheduled runs keep the tape buffer reserved by the scheduler.
+    scheduled: bool = False,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -2720,6 +2807,14 @@ async def run_agent(
     # generation, B's exit no longer matches and is claimed-and-dropped).
     from backend.agent import detached as detached_mod
 
+    # One writer after a successful claim, for both scheduled and interactive turns.
+    from backend.agent import scheduler as scheduler_mod
+    from backend.agent import hub as hub_mod
+
+    _own_tape = scheduler_mod.rearm_interactive_tape(
+        conversation_id, scheduled=scheduled,
+    )
+
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
     # would drop sibling detached spawns' completions just the same.
@@ -2746,8 +2841,23 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
         ):
+            # Record before publishing so socket and catch-up share the same
+            # sequence. Never modify the initiating client's NDJSON line.
+            try:
+                payload = json.loads(event)
+            except (ValueError, TypeError):
+                payload = None
+            if isinstance(payload, dict) and scheduler_mod._tape_append(
+                conversation_id, payload, expected=_own_tape
+            ):
+                hub_mod.fanout_line(conversation_id, {**payload, "tape_seq": _own_tape["seq"]})
+            else:
+                hub_mod.fanout_line(conversation_id, event)
             yield event
     finally:
+        # The scheduler settles its own reservation; only interactive
+        # buffers are retired here.
+        scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
         _steer_flags.pop(conversation_id, None)
@@ -3873,7 +3983,7 @@ async def _run_agent_claimed(
             # briefing rides on the row (say column) so reloads and export
             # can render what the voice said; load_history never replays it
             # into model context.
-            await add_message(
+            assistant_row_id = await add_message(
                 conversation_id,
                 "assistant",
                 assistant_content,
@@ -3881,6 +3991,10 @@ async def _run_agent_claimed(
                 say=_say_raw,
                 say_is_fallback=_say_fallback,
             )
+
+            # Recovery must not append deltas already present in history.
+            from backend.agent.scheduler import mark_persisted_text
+            mark_persisted_text(conversation_id, assistant_row_id)
 
             # Briefing-first, per emission (#66): EVERY completed model
             # emission with content speaks — mid-run emissions included — so

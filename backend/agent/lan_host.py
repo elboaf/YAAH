@@ -97,6 +97,13 @@ def pairing_passphrase(cfg: dict | None = None) -> str:
 
 _sessions: dict[str, dict] = {}
 _lock = threading.Lock()
+
+# token -> the hub sessions of open sockets paired with it (#1182
+# review: a revocation must cut the device's ALREADY-OPEN socket feed
+# immediately, not wait for its next frame). Hub sessions are dicts, so
+# they live in a list; a socket that drops removes itself.
+_socket_sessions: dict[str, list] = {}
+_socket_lock = threading.Lock()
 # Sessions live in THEIR OWN file (round-2 review, id 4796198584): the
 # previous design mirrored them into config.json, which made every
 # config.json writer on the process (last_workspace stamps, agent
@@ -285,14 +292,58 @@ def resolve_session(token: str) -> dict | None:
 _pending_revocations: set[str] = set()
 
 
+def register_socket_sessions(token: str, session) -> None:
+    """Track an open socket's hub session so a revocation can cut it.
+
+    The /ws route registers its hub session here after accept, and
+    unregisters when the socket dies (#1182 review: revocation must
+    cut the feed of an already-open socket immediately)."""
+    with _socket_lock:
+        _socket_sessions.setdefault(token, []).append(session)
+
+
+def unregister_socket_sessions(token: str, session) -> None:
+    with _socket_lock:
+        subs = _socket_sessions.get(token)
+        if subs is None:
+            return
+        try:
+            subs.remove(session)
+        except ValueError:
+            pass
+        if not subs:
+            _socket_sessions.pop(token, None)
+
+
+def _cut_socket_sessions(token: str) -> None:
+    """Cut every open hub session paired with `token` (revocation path).
+
+    Called with the module _lock held; the hub's own state lock is taken
+    inside hub.revoke_session (no lock cycles: hub never touches this
+    module)."""
+    from backend.agent import hub
+
+    with _socket_lock:
+        sessions = list(_socket_sessions.pop(token, ()))
+    for session in sessions:
+        hub.revoke_session(session)
+
+
 def revoke_session(session_id: str) -> bool:
     _load_sessions()
     removed = False
+    cut_tokens: list[str] = []
     with _lock:
         for token, row in list(_sessions.items()):
             if row.get("id") == session_id:
                 del _sessions[token]
                 removed = True
+                cut_tokens.append(token)
+        for token in cut_tokens:
+            # Cut the device's already-open socket feeds NOW (#1182
+            # review): a client that sends no further frame must not
+            # keep receiving events for its existing subscriptions.
+            _cut_socket_sessions(token)
     pending = session_id in _pending_revocations
     if not removed and not pending:
         return False
@@ -441,15 +492,19 @@ class LanDispatchApp:
         self.inner = inner_app
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.inner(scope, receive, send)
+            return
+        # Mark the scope so the middleware (and the #1182 /ws route)
+        # knows this connection arrived on the LAN listener: THERE, the
+        # pairing rules apply to everyone - a same-PC browser on the LAN
+        # port pairs exactly like a phone (#988: no special cases).
+        # Loopback trust belongs to the desktop's own 8765 listener,
+        # never to this one.
+        scope = {**scope, "yaah.lan_listener": True}
         if scope["type"] != "http":
             await self.inner(scope, receive, send)
             return
-        # Mark the scope so the middleware knows this request arrived on
-        # the LAN listener: THERE, the pairing rules apply to everyone -
-        # a same-PC browser on the LAN port pairs exactly like a phone
-        # (#988: no special cases). Loopback trust belongs to the
-        # desktop's own 8765 listener, never to this one.
-        scope = {**scope, "yaah.lan_listener": True}
         path = scope.get("path", "")
         if path == "/healthz" or path == "/api" or path.startswith("/api/"):
             await self.inner(scope, receive, send)
