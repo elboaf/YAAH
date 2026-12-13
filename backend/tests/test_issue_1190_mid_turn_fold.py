@@ -17,6 +17,7 @@ import pytest
 from backend.agent import compaction as _policy
 from backend.agent import compaction_engine as _engine
 from backend.agent import loop as agent_loop
+from backend.agent import model_client as mc
 from backend.agent.config import load_config
 from backend.agent.config import save_config
 from backend.db.database import (
@@ -67,11 +68,20 @@ class StepClient:
     Entries starting with ("tool", ...) make a tool call; ("text", ...)
     finishes with content. A ("usage", n) entry stamps the reported
     prompt_tokens of the call. Records every prompt it receives.
+
+    #1207 review: ``usage_fn`` may take the submitted prompt as its
+    second argument (a caller that derives usage from the ACTUAL prompt
+    instead of the call index), and ``reject_above`` turns the fake into
+    a provider with a hard limit: a call whose reported usage sits above
+    it is rejected with the same ModelContextExceeded shape the real
+    provider raises (#1191), so a regression that keeps sending
+    oversized prompts fails the test instead of passing silently.
     """
 
-    def __init__(self, steps, usage_fn=None):
+    def __init__(self, steps, usage_fn=None, reject_above=None):
         self.steps = list(steps)
         self.usage_fn = usage_fn
+        self.reject_above = reject_above
         self.calls: list[list] = []
         self.summary_calls = 0
 
@@ -89,7 +99,18 @@ class StepClient:
         step = self.steps.pop(0)
         events = [{"type": "model_call", "provider": "fake", "model": "m"}]
         if self.usage_fn:
-            events.append({"type": "usage", "usage": {"prompt_tokens": self.usage_fn(len(self.calls))}})
+            try:
+                reported = self.usage_fn(len(self.calls), messages)
+            except TypeError:
+                reported = self.usage_fn(len(self.calls))
+            if self.reject_above is not None and reported > self.reject_above:
+                raise mc.ModelContextExceeded(
+                    f"fake provider: request ({reported} tokens) exceeds "
+                    f"the hard limit ({self.reject_above} tokens)",
+                    request_tokens=reported,
+                    limit=self.reject_above,
+                )
+            events.append({"type": "usage", "usage": {"prompt_tokens": reported}})
         kind = step[0]
         if kind == "tool":
             _, name, args, call_id = step
@@ -148,22 +169,31 @@ async def test_mid_turn_fold_fires_and_every_prompt_stays_under_trigger(monkeypa
         )
     await set_conversation_usage(cid, trigger - 500, "m")
 
-    # The fake provider reports the true measured size: the stored base
-    # plus the rows this turn adds (~200 real tokens a step at the
-    # conservative rate). The trigger is crossed a few steps in.
+    # #1207 review: the fake provider reports the size of the prompt it
+    # ACTUALLY received and REJECTS any call above the hard limit - a
+    # regression that keeps sending oversized prompts for the rest of
+    # the turn fails here instead of passing on the two adjacent prompts.
+    # The reported size is anchored on the first prompt's size (the
+    # stored base + head + tails + history, just under the trigger) and
+    # grows with the chars added per step: the trigger is crossed a few
+    # steps in, at the test's ~400-token-per-step pace.
     base = trigger - 500
+    _anchor: dict = {}
 
-    def usage_fn(n_call):
-        return base + (n_call - 1) * 400
+    def usage_fn(n_call, messages):
+        if not _anchor:
+            _anchor["chars"] = _prompt_chars(messages)
+        return base + int((_prompt_chars(messages) - _anchor["chars"]) * 2.5)
 
-    # 60 tool steps, then the final answer: the trigger is crossed around
-    # call 2, leaving 55+ steps after the fold - the turn must
-    # demonstrably continue with the next model call.
+    # 60 tool steps, then the final answer: the trigger is crossed a few
+    # steps in, leaving 55+ steps after the fold - the turn must
+    # demonstrably continue with the next model call. The hard limit
+    # sits just above the trigger: every accepted call must be under it.
     steps = []
     for i in range(60):
         steps.append(("tool", "read_file", {"path": f"f{i}"}, f"c{i}"))
     steps.append(("text", "done"))
-    client = StepClient(steps, usage_fn=usage_fn)
+    client = StepClient(steps, usage_fn=usage_fn, reject_above=trigger + 1)
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
 
     out = []
@@ -364,8 +394,14 @@ async def test_rebuild_keeps_head_summary_tail_and_pairs(monkeypatch):
     prompt is [system head, summary message, kept rounds..., tails]. No
     tool result without its tool call; the objective tail and the todo
     tail survive; a steered message injected before the fold is still in
-    the prompt (in the kept part or the summary)."""
+    the prompt (in the kept part or the summary).
+
+    #1207 review: the seed sits BELOW the trigger - the turn-start pass
+    must stay quiet, so the summary in the checked prompt can only come
+    from a MID-TURN fold. The assertion runs on the first prompt after
+    the mid_turn event, not on the last prompt of the turn."""
     _small_window(monkeypatch)
+    trigger = _policy.compaction_trigger(_policy.effective_context_window(128_000))
     # The objective/todo tails ride only when the verifier is on (#844
     # gate) - this test needs the tails, so put the verifier back on with
     # a stubbed passing verdict (the test is about the fold rebuild).
@@ -382,7 +418,9 @@ async def test_rebuild_keeps_head_summary_tail_and_pairs(monkeypatch):
     monkeypatch.setattr(agent_loop, "load_config", lambda: dict(_cfg2))
     cid = await create_conversation("1190-rebuild", ".")
     await add_message(cid, "user", "GOAL")
-    # Seed a long history so the fold has older rounds to summarize.
+    # Seed a long history so the fold has older rounds to summarize -
+    # but the stored measurement stays UNDER the trigger: the turn-start
+    # pass cannot fold before the first model call.
     for i in range(6):
         await add_message(
             cid, "assistant", "",
@@ -393,18 +431,40 @@ async def test_rebuild_keeps_head_summary_tail_and_pairs(monkeypatch):
             tool_calls=[{"id": f"oc{i}", "name": "read_file"}],
             tool_call_id=f"oc{i}",
         )
-    await set_conversation_usage(cid, 120_000, "m")
+    await set_conversation_usage(cid, trigger - 500, "m")
 
     # A durable objective so the objective tail rides the prompt. The
     # turn's user_text RESETS the stored goal (the #844 root rule), so the
     # marker must be in the user text itself.
     await update_conversation(cid, session_goal="GOAL_MARKER FINISH THE THING")
 
+    # The fake reports the ACTUAL prompt size (anchored on the first
+    # call, at the stored base) and jumps well over the trigger at the
+    # second call: the mid-turn check must fire between them (the jump
+    # is far above the trigger so the fold's own accounting - fixed cost,
+    # summary allowance, keep budget - cannot push the measured size
+    # back under it).
+    _anchor: dict = {}
+
+    def usage_fn(n_call, messages):
+        if not _anchor:
+            _anchor["chars"] = _prompt_chars(messages)
+        return (
+            trigger - 500
+            + int((_prompt_chars(messages) - _anchor["chars"]) * 2.5)
+            + (50_000 if n_call >= 2 else 0)
+        )
+
+    # A THIRD step so the jump is observed MID-TURN: the check runs
+    # BEFORE every call and measures the PREVIOUS call's report, so a
+    # jump that only exists in the LAST call's report is never seen -
+    # the turn would end with the oversized prompt un-folded.
     steps = [
         ("tool", "read_file", {"path": "new0"}, "nc0"),
+        ("tool", "read_file", {"path": "new1"}, "nc1"),
         ("text", "done"),
     ]
-    client = StepClient(steps, usage_fn=lambda n: 120_000)
+    client = StepClient(steps, usage_fn=usage_fn)
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
     out = [
         json.loads(l)
@@ -415,9 +475,16 @@ async def test_rebuild_keeps_head_summary_tail_and_pairs(monkeypatch):
     assert any(e["type"] == "done" for e in out)
     folds = [e for e in out if e.get("type") == "compaction"]
     assert folds, "the seeded history should have fired a fold"
-    assert len(client.calls) >= 2, "the post-fold call never happened"
-
-    post = client.calls[-1]
+    assert any(f.get("phase") == "mid_turn" for f in folds), (
+        f"no mid_turn fold - the test would pass without one: {folds}"
+    )
+    # The first prompt AFTER the mid_turn event is the rebuilt one.
+    fold_idx = next(
+        i for i, e in enumerate(out) if e.get("type") == "compaction"
+    )
+    post_call = sum(1 for e in out[:fold_idx] if e.get("type") == "model_call")
+    assert post_call < len(client.calls), "the post-fold call never happened"
+    post = client.calls[post_call]
     # (a) the system head stays first
     assert post[0]["role"] == "system"
     # (b) the summary message is the next conversation message
@@ -482,16 +549,35 @@ async def test_queued_message_survives_the_fold(monkeypatch):
             tool_calls=[{"id": f"oc{i}", "name": "read_file"}],
             tool_call_id=f"oc{i}",
         )
-    await set_conversation_usage(cid, 120_000, "m")
+    # #1207 review: seed BELOW the trigger - the turn-start pass stays
+    # quiet, so the only fold this test can see is the MID-TURN one the
+    # oversized report forces (a 120k seed let the turn-start fold insert
+    # the summary before the first model call: the test passed with no
+    # mid-turn fold at all).
+    trigger = _policy.compaction_trigger(_policy.effective_context_window(128_000))
+    await set_conversation_usage(cid, trigger - 500, "m")
 
     # Queue a message while the turn runs: the first tool step's result
     # boundary drains it (persisted as a user row).
+    # #1207 review: the fake reports the ACTUAL prompt size (anchored on
+    # the first call) and jumps over the trigger on the second call, so
+    # the mid-turn check fires after the steered row is already in the
+    # transcript.
+    _anchor: dict = {}
+
+    def usage_fn(n_call, messages):
+        if not _anchor:
+            _anchor["chars"] = _prompt_chars(messages)
+        return trigger - 500 + int(
+            (_prompt_chars(messages) - _anchor["chars"]) * 2.5
+        ) + (50_000 if n_call >= 2 else 0)
+
     steps = [
         ("tool", "read_file", {"path": "a"}, "c0"),
         ("tool", "read_file", {"path": "b"}, "c1"),
         ("text", "done"),
     ]
-    client = StepClient(steps, usage_fn=lambda n: 120_000)
+    client = StepClient(steps, usage_fn=usage_fn)
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
 
     async def run():
@@ -514,11 +600,28 @@ async def test_queued_message_survives_the_fold(monkeypatch):
     assert any(e["type"] == "done" for e in out)
     folds = [e for e in out if e.get("type") == "compaction"]
     assert folds
+    assert any(f.get("phase") == "mid_turn" for f in folds), (
+        f"no mid_turn fold - the test would pass without one: {folds}"
+    )
     # The steered row is persisted (the transcript owns it) and the fold
     # either kept it or summarized it - either way it must not VANISH from
-    # the DB. The prompt check: the last call's prompt or the summary.
+    # the DB.
     rows = await get_messages(cid)
     assert any("special-steer" in str(r.get("content") or "") for r in rows)
+    # #1207 review: the PROMPT check - the first call after the mid-turn
+    # fold must still carry the steered message (in the kept part or the
+    # summary), not just the DB.
+    fold_idx = next(
+        i for i, e in enumerate(out) if e.get("type") == "compaction"
+    )
+    post_call = sum(1 for e in out[:fold_idx] if e.get("type") == "model_call")
+    assert post_call < len(client.calls), "the post-fold call never happened"
+    post = client.calls[post_call]
+    assert any(
+        "special-steer" in str(m.get("content") or "")
+        or "special-steer" in json.dumps(m.get("tool_calls") or [])
+        for m in post
+    ), "the steered message vanished from the post-fold prompt"
 
 @pytest.mark.asyncio
 async def test_rebuild_carries_registered_live_messages_without_duplication(monkeypatch):

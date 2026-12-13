@@ -366,39 +366,64 @@ async def test_dead_conversation_shape_folds_and_watermarks():
 @pytest.mark.asyncio
 async def test_fold_frees_real_tokens_on_dead_shape_legacy_budget():
     """Same production shape, legacy keep_fraction budget: after the
-    calibrated cut the CALIBRATED estimate of the kept rows must fit the
-    real-token keep budget (0.6 x (trigger - measured fixed cost)).
-    Pre-fix the kept rows' raw estimate was compared with the budget in
-    mixed units and stayed above - the silent no-op."""
+    calibrated cut the kept rows must fit the REAL-token keep budget -
+    trigger minus the fixed prompt cost minus the summary allowance.
+    Pre-fix the kept rows' raw estimate was compared with the trigger-
+    fraction budget in mixed units and stayed above - the silent no-op.
+
+    #1207 review: the stamp records the INTENDED history ratio
+    (raw_est / int_est, the engine's own units) instead of the full
+    measured prompt - a stamp that absorbed the 80k fixed cost into the
+    ratio would hide the history's true size from the cut - and the
+    final assertion checks the kept rows against the keep budget, not
+    against the full measured prompt."""
     cid = await create_conversation("1188-frees")
     # The production shape at a scale that fits a 128k window.
     rows = _dead_conversation_shape(n_assistant=80, n_tool=80, json_len=900)
     _engine.reset_ratio_state()
     raw_est = _policy.estimate_messages(rows)
+    # The engine's estimate of the SAME span (it estimates the rows it is
+    # handed; here that is the whole history - the fixed prompt cost is
+    # measured, not estimated).
+    int_est = _policy.estimate_messages(rows)
+    assert int_est == raw_est
     # Calibrate at the owner's measured 1.43x, with a fixed prompt cost of
     # 80k: the engine MEASURES the fixed cost (measured minus the
-    # calibrated history estimate) and subtracts it from the budget.
+    # calibrated history estimate) and subtracted it from the budget.
     measured = 80_000 + int(1.43 * raw_est)
     eff = _policy.effective_context_window(128_000)
     trigger = _policy.compaction_trigger(eff)
     assert measured > trigger, "test must sit above the trigger"
     await set_conversation_usage(cid, measured, "m")
-    _policy.record_ratio(str(cid), measured, raw_est, "m")
+    # Stamp the INTENDED history ratio: the engine measures fixed cost as
+    # measured - ratio x history_estimate, so the history must be
+    # recovered at 1.43x for the fixed cost to come out at 80k.
+    _policy.record_ratio(str(cid), int(1.43 * int_est), int_est, "m")
     policy = _policy.CompactionPolicy(keep_fraction=0.6)
     summary, watermark = await _run(cid, rows, policy)
     assert watermark is not None, (
         "the calibrated cut did not fire on a 1.43x-underestimated "
         "history - the unit mismatch is back"
     )
-    # The fold freed real space: the rows it kept (everything after the
-    # watermark) calibrate to well below the measured prompt, and the
-    # kept set is a strict subset of the history.
+    # The fold freed real space: the kept set is a strict subset of the
+    # history, and the kept rows' calibrated size fits the keep budget -
+    # trigger minus the measured fixed cost minus the summary allowance.
     kept = [r for r in rows if r.get("id") is not None and r["id"] > int(watermark)]
     assert len(kept) < len(rows), "the fold kept everything - a no-op"
-    kept_calibrated = _engine.calibration_ratio(str(cid)) * _policy.estimate_messages(kept)
-    assert kept_calibrated < measured, (
-        f"kept rows calibrate to {kept_calibrated} real tokens - not "
-        f"below the {measured}-token measured prompt"
+    ratio = _engine.calibration_ratio(str(cid))
+    assert ratio == pytest.approx(1.43, rel=0.01), (
+        f"the stamped ratio {ratio} drifted from the intended 1.43"
+    )
+    fixed_prompt_cost = max(0, measured - int(ratio * raw_est))
+    keep_budget = _policy.history_keep_budget(
+        trigger,
+        fixed_prompt_cost=fixed_prompt_cost,
+        keep_fraction=policy.keep_fraction,
+    )
+    kept_calibrated = ratio * _policy.estimate_messages(kept)
+    assert kept_calibrated <= keep_budget + 1, (
+        f"kept rows calibrate to {kept_calibrated} real tokens - above "
+        f"the {keep_budget}-token keep budget"
     )
     _engine.reset_ratio_state()
 
