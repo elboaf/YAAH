@@ -6275,17 +6275,32 @@ export function RunHubMirror() {
     // The active reconcile's cancel handle: the subscription path
     // cancels a still-running attempt before starting its own.
     let activeCancel: (() => void) | null = null
+    // #1182 review round 14 (CodeRabbit, "Start two attempts in the
+    // retry cancellation test"): the retry timers are OWNED by their
+    // attempt. The old single effect-scope handle was overwritten by
+    // every scheduling attempt, so a replacement attempt's cancel ran
+    // on a stale/null handle and the FIRST attempt's pending timer
+    // fired into the shared closure - an extra pull no live loop
+    // scheduled. Each attempt keeps its OWN timer set; cancelling an
+    // attempt clears every timer that attempt scheduled, and a disposed
+    // attempt's late catch never schedules one.
     const startReconcile = () => {
       reconcileGen += 1
       const gen = reconcileGen
       // Cancel any attempt a previous subscription/reconnect left
       // running before this one starts.
       if (activeCancel) activeCancel()
-      let retryTimer: ReturnType<typeof setTimeout> | null = null
+      // Round 14: each attempt owns its OWN timer set - the shared set
+      // was cleared by a cancel that ran BEFORE the first attempt's
+      // timer was scheduled (the replacement's cancel fired while the
+      // first attempt's rejection was still in flight), and the first
+      // attempt's timer then fired into the shared closure.
+      const myTimers = new Set<ReturnType<typeof setTimeout>>()
       let disposed = false
       const cancel = () => {
         disposed = true
-        if (retryTimer !== null) clearTimeout(retryTimer)
+        for (const t of myTimers) clearTimeout(t)
+        myTimers.clear()
       }
       activeCancel = cancel
       cancelRetry = () => {
@@ -6314,8 +6329,15 @@ export function RunHubMirror() {
       // the retry loop continues until the tape answers - every failure
       // is unknown, never a verdict - and the loop is cancelled when
       // the mirror unmounts or the chat switches away.
-      const reconcile = (epochAtRequest: number) => {
-        if (disposed) return
+      const reconcile = (epochAtRequest: number, scheduledGen: number = gen) => {
+        // Round 14: the generation check guards BOTH entry points. The
+        // retry timer's fire passes the generation it was scheduled in;
+        // a replacement attempt bumped reconcileGen while the timer was
+        // pending, so the fire is stale - a fire already queued when
+        // the clearTimeout ran would otherwise slip through and issue
+        // a pull no live loop scheduled (the extra pull the
+        // retry-cancellation test pins).
+        if (disposed || scheduledGen !== reconcileGen) return
         // #1182 review round 10: every drain - first or later - polls
         // with the cursor the last TAPE RESPONSE reported (0 before
         // the first answer). The round-9 reset-on-first-drain is gone
@@ -6577,10 +6599,23 @@ export function RunHubMirror() {
             // 8 s cap, retrying for as long as the tape stays down.
             const attempt = retryCount++
             const delay = Math.min(250 * 2 ** attempt, 8000)
-            retryTimer = setTimeout(
-              () => reconcile(activityEpoch),
-              delay,
-            )
+            // Round 14: a disposed attempt never schedules - the guard
+            // above only saw the REJECTION's moment; the catch runs a
+            // tick later, and a replacement attempt's cancel in between
+            // left the dead loop's timer live (the extra pull the
+            // retry-cancellation test pins).
+            if (disposed) return
+            // Round 14: the timer is registered with the attempt's own
+            // set - cancelling the attempt clears it (the cancel above).
+            const timer = setTimeout(() => {
+              myTimers.delete(timer)
+              // The fire carries the generation it was scheduled in: a
+              // replacement attempt bumped reconcileGen while this
+              // timer was pending, so its fire is stale even though
+              // the clearTimeout ran - the fire can already be queued.
+              reconcile(activityEpoch, gen)
+            }, delay)
+            myTimers.add(timer)
           })
       }
       let retryCount = 0

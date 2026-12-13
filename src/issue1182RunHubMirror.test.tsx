@@ -1263,21 +1263,53 @@ describe('RunHubMirror (#1182)', () => {
     // #1182 review round 11 (CodeRabbit, "Cancel the previous
     // reconciliation"): the first reconnect schedules a retry (the
     // tape is down); a second reconcile starts before the retry
-    // succeeds. The first loop must be cancelled - its pending timer
-    // fires into a no-op and never writes to the store.
-    const useAgent = await mount()
-    tapeFail = true
-    // The mount initial reconcile failed -> a retry timer is pending.
-    await new Promise((r) => setTimeout(r, 30))
-    // A second reconcile starts (the replacement attempt).
-    reconcileCalls[0]()
-    tapeFail = false
-    tapeRunning = true
-    // Wait past the first attempt retry delay (250 ms backoff).
-    await new Promise((r) => setTimeout(r, 400))
-    // The dead loop timer fired into a no-op: no extra pull from it.
-    // The store settles cleanly through the live attempt only.
-    expect(useAgent.getState().statusByConv['42']).toBeUndefined()
+    // succeeds. The first loop must be cancelled - its pending
+    // timer fires into a no-op and never writes to the store.
+    // #1182 review round 14 (CodeRabbit, "Start two attempts in the
+    // retry cancellation test"): the old shape never started the
+    // FIRST attempt as a failing reconcile - mount() does not
+    // reconcile, and the single reconcileCalls[0]() call was the
+    // first attempt, not its replacement. The test now starts the
+    // failing attempt, confirms it issued a request, starts its
+    // replacement, and pins the exact request count across the
+    // first timer's deadline.
+    //
+    // PURE fake timers: the wall-clock shape let real time leak into
+    // the measurement window (waitFor polling burns ms), and the
+    // replacement's own retry became indistinguishable from the
+    // cancelled timer's fire. With the clock driven explicitly, every
+    // pull is attributable to a named attempt.
+    vi.useFakeTimers()
+    try {
+      const useAgent = await mount()
+      tapeFail = true
+      // Attempt 1: fails, schedules its retry (250 ms backoff).
+      reconcileCalls[0]()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(tapeAttempts).toBe(1)
+      // The first attempt's rejection settled: its retry timer
+      // (250 ms) is pending. Start the replacement attempt - its
+      // cancel clears the first attempt's pending timer.
+      reconcileCalls[0]()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(tapeAttempts).toBe(2)
+      // 100 ms in: nothing fires (both retries are ahead) - the
+      // count holds at the two attempts' own requests.
+      await vi.advanceTimersByTimeAsync(100)
+      expect(tapeAttempts).toBe(2)
+      // 160 ms more (260 ms total) crosses the FIRST attempt's
+      // 250 ms deadline. Its timer was cleared, so the fire is a
+      // no-op; the replacement's own retry (500 ms) is still ahead.
+      // The one new pull is the replacement's retry - legitimate.
+      await vi.advanceTimersByTimeAsync(160)
+      expect(tapeAttempts).toBe(3)
+      // The store never saw a write from a dead loop: the chat is
+      // still unsettled (every attempt failed - unknown, never a
+      // verdict).
+      expect(useAgent.getState().statusByConv['42']).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('a live run keeps its mirrored placeholder across a reconcile merge', async () => {
