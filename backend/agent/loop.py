@@ -1197,28 +1197,8 @@ def _marshal_run(fn, args) -> None:
 # two streams into one chat, so it is rejected.
 _running_convs: set[int] = set()
 
-# #1182 review round 14 (CodeRabbit, "a successful scheduled fire records
-# every event twice"): the claim SET alone cannot tell rearm_interactive_tape
-# whose claim it is looking at - the fire holds the claim while run_agent
-# rearms, so the round-13 "claimed => foreign" rule retired the fire's OWN
-# scheduled buffer and both writers appended every event. The claim
-# GENERATION discriminates: a unique token per claimed run, recorded with
-# the claim and read back at rearm time. A rearm whose generation matches
-# the buffer's stamp is the stamping run's own body; a mismatch is the
-# round-13 race (a foreign run claimed in between).
-_run_generations: dict[int, int] = {}
-_run_gen_counter = itertools.count(1)
-
-
 def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
-
-
-def current_run_generation(conversation_id: int) -> int | None:
-    """The generation token of the run holding the conversation's claim,
-    or None when no run is claimed. Tape ownership reads this to tell a
-    run's own rearm from a foreign claim (#1182 round 14)."""
-    return _run_generations.get(conversation_id)
 
 
 def try_begin_run(conversation_id: int) -> bool:
@@ -1226,10 +1206,6 @@ def try_begin_run(conversation_id: int) -> bool:
     if conversation_id in _running_convs:
         return False
     _running_convs.add(conversation_id)
-    # #1182 round 14: the claim's generation token - tape ownership
-    # reads it at rearm time to tell this run's own body from a
-    # foreign claim (see _run_generations).
-    _run_generations[conversation_id] = next(_run_gen_counter)
     return True
 
 
@@ -1244,17 +1220,12 @@ async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
             await db.rollback()
             return False
         _running_convs.add(conversation_id)
-        # #1182 round 14: the claim's generation token (see
-        # _run_generations) - recorded with the claim, same as
-        # try_begin_run.
-        _run_generations[conversation_id] = next(_run_gen_counter)
         claimed = True
         await db.commit()
         return True
     except Exception:
         if claimed:
             _running_convs.discard(conversation_id)
-            _run_generations.pop(conversation_id, None)
         if db.in_transaction:
             await db.rollback()
         raise
@@ -1276,31 +1247,51 @@ _pending_answers: dict[str, asyncio.Future] = {}
 # registration and dropped when the wait ends (answered, cancelled, or
 # run over), so a snapshot can never replay a question that has a
 # result.
+#
+# #1182 review round 14 (independent verification, "Isolate the
+# registrations"): the key carries the OWNER. A remote-owned turn asks its
+# question through the same _wait_answer with the remote conversation's
+# numeric id and an owner_id - keyed by the id alone it collided with the
+# LOCAL conversation of the same number, so a remote question overwrote (or
+# was served as) the local one in the local tape snapshot. Local turns key
+# on None; the snapshot reads ONLY the local key, because the tape is a
+# local-conversation surface (remote live-follow is #1183).
 _pending_question_args: dict = {}
+_LOCAL_OWNER = None
 
 
-def _pending_question_key(conversation_id) -> object:
-    """The hydration record's key: conversation ids are numeric, but the
-    tape layer is keyed by whatever the caller holds (tests use strings)
-    - the record rides the caller's own key type."""
+def _pending_question_key(conversation_id, owner_id) -> tuple:
+    """The hydration record's key: (owner, conversation). Conversation ids
+    are numeric, but the tape layer is keyed by whatever the caller holds
+    (tests use strings) - the record rides the caller's own key type."""
     try:
-        return int(conversation_id)
+        conv = int(conversation_id)
     except (TypeError, ValueError):
-        return conversation_id
+        conv = conversation_id
+    return (_LOCAL_OWNER if owner_id is None else owner_id, conv)
 
 
-def note_pending_question(conversation_id, call_id: str, args: dict) -> None:
+def note_pending_question(
+    conversation_id, call_id: str, args: dict, owner_id: str | None = None,
+) -> None:
     """Record a run's pending ask_user registration for mid-run hydration."""
-    _pending_question_args[_pending_question_key(conversation_id)] = {
+    _pending_question_args[_pending_question_key(conversation_id, owner_id)] = {
         "call_id": call_id, "args": args,
     }
 
 
-def clear_pending_question(conversation_id, call_id: str | None = None) -> None:
+def clear_pending_question(
+    conversation_id, call_id: str | None = None, owner_id: str | None = None,
+) -> None:
     """Drop a conversation's pending-question record (the wait ended)."""
-    key = _pending_question_key(conversation_id)
+    key = _pending_question_key(conversation_id, owner_id)
     if call_id is None:
-        _pending_question_args.pop(key, None)
+        # No call_id given: the LOCAL record always goes, and so does every
+        # remote-owner record for this conversation (a cleanup seam - an
+        # owner-qualified key is not derivable from the id alone, and a
+        # leaked remote record must not outlive a test or a teardown).
+        for k in [k for k in _pending_question_args if k[1] == key[1]]:
+            _pending_question_args.pop(k, None)
         return
     rec = _pending_question_args.get(key)
     if rec is not None and rec.get("call_id") == call_id:
@@ -1308,9 +1299,13 @@ def clear_pending_question(conversation_id, call_id: str | None = None) -> None:
 
 
 def pending_question_snapshot(conversation_id) -> dict | None:
-    """The conversation's pending ask_user registration, or None. Read
-    by the tape snapshot for mid-run subscribers (round 14)."""
-    rec = _pending_question_args.get(_pending_question_key(conversation_id))
+    """The LOCAL conversation's pending ask_user registration, or None.
+    Read by the tape snapshot for mid-run subscribers (round 14). A
+    remote-owned turn's registration is never returned: it belongs to
+    another owner's conversation with the same number."""
+    rec = _pending_question_args.get(
+        _pending_question_key(conversation_id, _LOCAL_OWNER)
+    )
     return dict(rec) if rec is not None else None
 
 # Owner-qualified ask_user waits: (owner_id, conversation_id) pairs currently
@@ -1402,10 +1397,12 @@ async def _wait_answer(
     _pending_answers[key] = fut
     # #1182 round 14: the registration data for mid-run hydration (the
     # tape snapshot ships it; the answer never lives here). Remote-owned
-    # waits register too - the desktop mirror hydrates from it the same
-    # way (the remote live-follow itself is deferred to #1183).
+    # waits register under their OWNER-qualified key (#1182 independent
+    # verification): the local tape snapshot reads only the local key, so
+    # a remote question never surfaces as the local conversation's (the
+    # remote live-follow itself is deferred to #1183).
     if args:
-        note_pending_question(conversation_id, call_id, args)
+        note_pending_question(conversation_id, call_id, args, owner_id)
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
     if parked is not None:
         _remote_pending_answers.add(parked)
@@ -1428,8 +1425,9 @@ async def _wait_answer(
         _pending_answers.pop(key, None)
         # #1182 round 14: the wait ended (answered, cancelled, or run
         # over) - the hydration record goes with it, so a snapshot can
-        # never replay a question that has a result.
-        clear_pending_question(conversation_id, call_id)
+        # never replay a question that has a result. Same owner-qualified
+        # key it was registered under.
+        clear_pending_question(conversation_id, call_id, owner_id)
         if parked is not None:
             _remote_pending_answers.discard(parked)
         if not fut.done():
@@ -2757,6 +2755,12 @@ async def run_agent(
     # Same posture for the wake bridge (#688): a wake-fired turn is a
     # continuation, not a superseding user run -- no generation stamp.
     is_wake: bool = False,
+    # #1182 review round 14 (independent verification): True when a
+    # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
+    # The caller states its tape role - the fire stamped the buffer right
+    # before entering here and its relay is the single writer, so rearm
+    # keeps that buffer and this generator's tap does NOT write.
+    scheduled: bool = False,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -2822,7 +2826,9 @@ async def run_agent(
     # later run appended nothing (#1182 review round 4).
     from backend.agent import scheduler as scheduler_mod
 
-    scheduler_mod.rearm_interactive_tape(conversation_id)
+    _own_tape = scheduler_mod.rearm_interactive_tape(
+        conversation_id, scheduled=scheduled,
+    )
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
@@ -2872,9 +2878,16 @@ async def run_agent(
             # tap must not append the same event a second time.
             _tape_seq = None
             if isinstance(_ev, dict):
-                _buf = scheduler_mod._tape_buffers.get(conversation_id)
-                if _buf is not None and _buf.get("owner") == "interactive":
-                    scheduler_mod._tape_append(conversation_id, _ev)
+                # The buffer object THIS run owns (handed back by rearm). A
+                # scheduled fire's run owns none here: `_own_tape` is its
+                # live scheduled buffer, and writing would double every
+                # event - the fire's relay is that run's single writer.
+                # `expected=` makes the ownership check and the append ONE
+                # locked step (a buffer replaced under us rejects the write).
+                _buf = _own_tape
+                if (_buf is not None and _buf.get("owner") == "interactive"
+                        and scheduler_mod._tape_append(
+                            conversation_id, _ev, expected=_buf)):
                     _tape_seq = _buf["seq"]
                     # #1182 review round 10 (CodeRabbit, gap 1): live
                     # frames and the reconnect catch-up must never
@@ -2957,9 +2970,6 @@ async def run_agent(
             # (it wraps the whole claimed-body iteration), so it is the
             # single guaranteed release point for the run.
             _running_convs.discard(conversation_id)
-            # #1182 round 14: the claim's generation token leaves with
-            # the claim - a later rearm must never read a stale match.
-            _run_generations.pop(conversation_id, None)
             # #1133 review: the notices held at the run-end drain (a
             # natural completion splits them off in _handoff_end_items)
             # fire NOW -- the claim above is released, so the continuation

@@ -833,18 +833,26 @@ async def test_interactive_run_after_a_scheduled_fire_records_its_events(monkeyp
 
 
 def test_rearm_leaves_a_live_fire_buffer_untouched(monkeypatch):
-    # The single-writer rule's other half: while a scheduled fire's
-    # buffer is LIVE (running), an interactive run's rearm must not
-    # replace it - the fire's relay is that run's one writer, and a
-    # re-stamp here would double every event (round 3's shape).
+    """The single-writer rule, scheduled side: a scheduled fire's run_agent
+    calls rearm with scheduled=True while its own buffer is LIVE - the
+    buffer is kept (same object), because the fire's relay is that run's
+    one writer and a re-stamp here would double every event (round 3).
+
+    #1182 review round 14 (independent verification): the caller STATES
+    its role. The previous cut inferred "the fire's own" from a claim
+    generation stamped into the buffer - but the stamp runs before the
+    fire's claim exists, so that token was always None at rearm time and
+    every successful fire's buffer was retired right here."""
     from backend.agent import scheduler as scheduler_mod
 
     live = {"seq": 0, "running": True, "events": [], "owner": "scheduled"}
     scheduler_mod._tape_buffers[CONV] = live
     try:
-        scheduler_mod.rearm_interactive_tape(CONV)
+        armed = scheduler_mod.rearm_interactive_tape(CONV, scheduled=True)
         assert scheduler_mod._tape_buffers[CONV] is live
         assert scheduler_mod._tape_buffers[CONV]["owner"] == "scheduled"
+        # The writer gets its own buffer back to pass as `expected=`.
+        assert armed is live
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
 
@@ -1211,6 +1219,130 @@ def test_tape_snapshot_carries_the_pending_question_for_mid_run_hydration():
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
+def test_remote_pending_question_never_surfaces_as_the_local_conversation():
+    """#1182 review round 14 (CodeRabbit re-check, security: "Isolate the
+    registrations"): a remote-owned turn asks its question through the
+    same _wait_answer as a local run, with the REMOTE conversation's
+    numeric id. The hydration registry used to key on that id alone, so
+    remote conversation N overwrote - or was served as - LOCAL
+    conversation N in the local tape snapshot: a question the desktop
+    user never asked, rendered on the desktop's own chat.
+
+    The registry is keyed by (owner, conversation); the snapshot reads
+    ONLY the local key. Matching ids for a local and a remote turn must
+    never merge, and neither wait's teardown may clear the other's
+    record."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 0, "running": True, "events": [], "owner": "interactive",
+    }
+    try:
+        # A REMOTE turn (owner "phone-a") parks on a question for the
+        # SAME numeric conversation id, first.
+        agent_loop.note_pending_question(
+            CONV, "remote-q", {"question": "Deploy on the phone?"}, "phone-a",
+        )
+        # The local tape snapshot knows nothing about it.
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"] is None
+
+        # The LOCAL run parks too - same id, a different question.
+        agent_loop.note_pending_question(
+            CONV, "local-q", {"question": "Rename the branch?"},
+        )
+        snap = scheduler_mod.tape_snapshot(CONV)["pending_question"]
+        assert snap == {
+            "call_id": "local-q",
+            "args": {"question": "Rename the branch?"},
+        }
+
+        # The remote wait ends: the LOCAL record survives untouched.
+        agent_loop.clear_pending_question(CONV, "remote-q", "phone-a")
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"] == {
+            "call_id": "local-q",
+            "args": {"question": "Rename the branch?"},
+        }
+
+        # A second remote owner on the same id is kept apart as well.
+        agent_loop.note_pending_question(
+            CONV, "tablet-q", {"question": "Reboot?"}, "tablet-b",
+        )
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"]["call_id"] == "local-q"
+
+        # The local wait ends: the snapshot is empty again, although the
+        # tablet's remote record still exists (the phone's was cleared
+        # above) - remote registrations are not this surface's to serve.
+        agent_loop.clear_pending_question(CONV, "local-q")
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"] is None
+        assert list(agent_loop._pending_question_args) == [("tablet-b", CONV)]
+    finally:
+        agent_loop.clear_pending_question(CONV)
+        assert agent_loop._pending_question_args == {}
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+@pytest.mark.asyncio
+async def test_wait_answer_registers_a_remote_question_under_its_owner():
+    """The same guarantee through the real registration site: _wait_answer
+    with an owner_id (a remote-owned turn) must not become the local
+    conversation's pending question, and its teardown must not remove a
+    local run's registration."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 0, "running": True, "events": [], "owner": "interactive",
+    }
+    remote_started = asyncio.Event()
+
+    finished = asyncio.Event()
+
+    async def remote_wait():
+        cancel_ev = asyncio.Event()
+        remote_started.set()
+        try:
+            await agent_loop._wait_answer(
+                CONV, "r-call", cancel_ev, owner_id="phone-a",
+                args={"question": "From the phone"},
+            )
+        except asyncio.CancelledError:
+            # A torn-down remote stream: _wait_answer's own finally has
+            # already run its cleanup before the error propagates here.
+            pass
+        finally:
+            finished.set()
+
+    task = asyncio.create_task(remote_wait())
+    try:
+        await remote_started.wait()
+        await asyncio.sleep(0)   # let _wait_answer register
+        # Only a remote question is pending: the local snapshot is clean.
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"] is None
+
+        agent_loop.note_pending_question(
+            CONV, "l-call", {"question": "From the desktop"},
+        )
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"]["call_id"] == "l-call"
+
+        # The remote wait is torn down (run over / stream death): its
+        # registration goes, the LOCAL run's stays.
+        task.cancel()
+        await asyncio.wait_for(finished.wait(), timeout=2)
+        assert task.done()
+        assert ("phone-a", CONV) not in agent_loop._pending_question_args
+        assert ("phone-a", str(CONV)) not in agent_loop._remote_pending_answers
+        assert scheduler_mod.tape_snapshot(CONV)["pending_question"]["call_id"] == "l-call"
+    finally:
+        if not task.done():
+            task.cancel()
+        agent_loop.clear_pending_question(CONV)
+        agent_loop._pending_answers.pop(f"{CONV}:r-call", None)
+        agent_loop._pending_answers.pop(f"{CONV}:l-call", None)
+        agent_loop._remote_pending_answers.discard(("phone-a", str(CONV)))
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
 # ---- 11. review round 11: tape atomicity + the refused fire ----------
 
 def test_tape_snapshot_captures_events_and_cursor_as_one_step():
@@ -1375,25 +1507,24 @@ async def test_rearm_retires_a_scheduled_buffer_when_the_conversation_is_claimed
     place. Ownership follows the successful claim: the claimed
     conversation's live scheduled buffer is retired (settled - events
     stay readable) and the rearm arms a fresh interactive buffer, so
-    the winner records its events and the fire's relay (whose finally
-    settles only what it stamped, and whose append refuses a foreign
-    buffer's owner) never writes into the winner's tape."""
+    the winner records its events and the fire's relay (whose append
+    takes its own buffer object as `expected` and is refused once that
+    object is no longer current) never writes into the winner's tape."""
     from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
     # THE RACE STATE: the fire stamped a live scheduled buffer; the
     # interactive run has claimed the conversation (agent_is_running)
-    # but has not rearmed yet. #1182 round 14: the claim carries a
-    # generation token, and the fire's stamp predates it - the
-    # mismatch is what marks the claim as FOREIGN (the fire's own
-    # successful claim would match its stamp's generation).
+    # but has not rearmed yet. #1182 review round 14 (independent
+    # verification): the interactive run's rearm carries no `scheduled`
+    # role, which is what marks the live scheduled buffer as a loser's -
+    # a real fire that won its claim would call rearm(scheduled=True).
     scheduler_mod._tape_buffers[CONV] = {
         "seq": 7, "running": True, "events": [
             {"type": "thinking", "text": "fire early event"},
-        ], "owner": "scheduled", "gen": None,
+        ], "owner": "scheduled",
     }
     agent_loop._running_convs.add(CONV)
-    agent_loop._run_generations[CONV] = next(agent_loop._run_gen_counter)
     try:
         # The interactive run's rearm (the real call site: inside
         # run_agent's successful-claim body).
@@ -1418,73 +1549,176 @@ async def test_rearm_retires_a_scheduled_buffer_when_the_conversation_is_claimed
         assert snap["offset"] == 8
     finally:
         agent_loop._running_convs.discard(CONV)
-        agent_loop._run_generations.pop(CONV, None)
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
 @pytest.mark.asyncio
-async def test_rearm_keeps_a_scheduled_buffer_whose_own_run_rearmed(monkeypatch):
-    """#1182 review round 14 (CodeRabbit, "a successful scheduled fire
-    records every event twice"): the fire stamped its scheduled buffer
-    AND holds the claim when run_agent rearms - the round-13 rule
-    ("claimed => foreign") retired the fire's OWN stamp, and both the
-    interactive tap and the fire's relay appended every event. The
-    claim's generation token discriminates: the rearm inside the
-    stamping run's own body (generation match) keeps the buffer, so
-    the fire's relay stays the single writer."""
+async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(monkeypatch):
+    """#1182 review round 14 (CodeRabbit re-check, "a successful scheduled
+    fire records every event twice" / "test a successful fire through the
+    real claim path"): a NORMAL successful fire - _run_and_settle stamps,
+    run_agent claims (the claim is taken AFTER the stamp), rearm runs
+    inside the claim body - must keep the buffer it stamped and record
+    each event exactly once, by its own relay.
+
+    The test this replaces built a matching claim generation by hand, a
+    state the real code could never produce (the stamp predates the
+    claim), so it passed while every real fire had its buffer retired at
+    rearm. Nothing is pre-built here: the real _run_and_settle drives it,
+    and only run_agent's inner body is replaced (it cannot run without a
+    model). The fake reproduces run_agent's real order and its real tap
+    rule: claim, rearm with the role the caller passed, write only into
+    the buffer rearm handed back and only when it is interactive."""
     from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
-    # THE FIRE'S OWN STATE: it stamped the buffer, then claimed the
-    # conversation - the generation token recorded with the claim is
-    # the one stamped into the buffer.
-    gen = next(agent_loop._run_gen_counter)
+    seen = {}
+
+    async def fake_run_agent(conversation_id, user_text, workspace,
+                             scheduled=False, **kwargs):
+        # run_agent's successful-claim body: the claim FIRST ...
+        assert agent_loop.try_begin_run(conversation_id)
+        # ... then rearm, stating the role the caller passed in.
+        own = scheduler_mod.rearm_interactive_tape(
+            conversation_id, scheduled=scheduled)
+        seen["scheduled_flag"] = scheduled
+        seen["returned_is_current"] = (
+            own is scheduler_mod._tape_buffers.get(conversation_id))
+        try:
+            for ev in ({"type": "thinking", "text": "fire works"},
+                       {"type": "done"}):
+                # run_agent's tap: interactive buffers only, identity-safe.
+                if own is not None and own.get("owner") == "interactive":
+                    scheduler_mod._tape_append(
+                        conversation_id, ev, expected=own)
+                yield agent_loop._ndjson(ev)
+        finally:
+            scheduler_mod.settle_interactive_tape(conversation_id)
+            agent_loop._running_convs.discard(conversation_id)
+
+    # _run_and_settle imports run_agent from backend.agent.loop INSIDE its
+    # body - patch the module attribute it reads. run_agent is forwarded
+    # with its NEW keyword, so this also pins that the scheduler passes it.
+    monkeypatch.setattr("backend.agent.loop.run_agent", fake_run_agent)
+
+    # A finished predecessor buffer, so "seq continues" is observable.
     scheduler_mod._tape_buffers[CONV] = {
-        "seq": 4, "running": True, "events": [
-            {"type": "thinking", "text": "fire first event"},
-        ], "owner": "scheduled", "gen": gen,
+        "seq": 5, "running": False, "events": [], "owner": "scheduled",
+        "settled": True,
     }
-    agent_loop._running_convs.add(CONV)
-    agent_loop._run_generations[CONV] = gen
+    agent_loop._running_convs.discard(CONV)
     try:
-        # run_agent's successful-claim body calls rearm - inside the
-        # STAMPING run, the generation matches.
-        scheduler_mod.rearm_interactive_tape(CONV)
+        await scheduler_mod._run_and_settle(
+            "own-buffer-fire", CONV, "do the thing", "", "default",
+            "medium", one_shot=True,
+        )
         buf = scheduler_mod._tape_buffers.get(CONV)
         assert buf is not None
-        # The fire's buffer SURVIVES its own rearm: owner, events and
-        # sequence untouched - no interactive replacement was armed.
+        # The fire was identified to run_agent as scheduled.
+        assert seen["scheduled_flag"] is True
+        # rearm handed back the buffer that is still current - no
+        # replacement was armed over the fire's stamp.
+        assert seen["returned_is_current"] is True
+        # Still the scheduled fire's buffer, continuing the sequence.
         assert buf["owner"] == "scheduled"
-        assert buf["running"] is True
-        assert [ev["type"] for ev in buf["events"]] == ["thinking"]
-        assert buf["seq"] == 4
-        # The relay's identity check (owner + generation) passes for
-        # this fire: its append lands in its own buffer.
-        scheduler_mod._tape_append(CONV, {"type": "done"})
+        assert buf["seq"] == 7
+        # Each event exactly ONCE (the relay wrote; the tap stayed out).
         assert [ev["type"] for ev in buf["events"]] == ["thinking", "done"]
-        assert buf["seq"] == 5
+        assert [ev["tape_seq"] for ev in buf["events"]] == [6, 7]
+        # ... and the fire's own finally settled exactly this buffer.
+        assert buf["running"] is False and buf["settled"] is True
     finally:
         agent_loop._running_convs.discard(CONV)
-        agent_loop._run_generations.pop(CONV, None)
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
-def test_rearm_keeps_an_unclaimed_live_fire_buffer_untouched():
-    """The round-11 shape stays intact: NO claim on the conversation
-    means the live scheduled buffer is the fire's own - one writer per
-    run - and the rearm leaves it untouched."""
+def test_fire_that_lost_the_claim_race_cannot_write_into_the_winners_tape():
+    """The round-13 race under the new ownership rule: the fire stamped a
+    live buffer, then an INTERACTIVE run won the claim. The winner's rearm
+    retires that buffer; the losing fire's relay still holds the old
+    object and its append must be REFUSED (ownership is object identity,
+    checked atomically in _tape_append) - so the fire can neither write
+    into the winner's tape nor settle it."""
+    from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
-    scheduler_mod._tape_buffers[CONV] = {
-        "seq": 3, "running": True, "events": [], "owner": "scheduled",
-    }
+    fire_buf = {"seq": 4, "running": True, "events": [], "owner": "scheduled"}
+    scheduler_mod._tape_buffers[CONV] = fire_buf
+    agent_loop._running_convs.discard(CONV)
     try:
-        scheduler_mod.rearm_interactive_tape(CONV)
+        assert agent_loop.try_begin_run(CONV)           # the interactive run
+        winner = scheduler_mod.rearm_interactive_tape(CONV)   # not scheduled
+        assert winner is not fire_buf and winner["owner"] == "interactive"
+        assert fire_buf["running"] is False and fire_buf["settled"] is True
+        # The losing fire's relay tries to record an event.
+        assert scheduler_mod._tape_append(
+            CONV, {"type": "text", "text": "loser"}, expected=fire_buf) is False
+        assert winner["events"] == [] and winner["seq"] == 4
+        # The winner's own write lands, and with its sequence.
+        assert scheduler_mod._tape_append(
+            CONV, {"type": "text", "text": "winner"}, expected=winner) is True
+        assert winner["seq"] == 5
+    finally:
+        agent_loop._running_convs.discard(CONV)
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_tape_ownership_check_and_append_are_one_atomic_step():
+    """#1182 review round 14 (CodeRabbit re-check): "keep the ownership
+    check and append atomic". The writer passes its buffer object and
+    _tape_append tests identity under the SAME lock acquisition as the
+    append - a rearm that replaces the buffer between a writer's decision
+    and its write cannot make that write land in the replacement."""
+    from backend.agent import scheduler as scheduler_mod
+
+    mine = {"seq": 2, "running": True, "events": [], "owner": "interactive"}
+    scheduler_mod._tape_buffers[CONV] = mine
+    try:
+        replacement = {"seq": 2, "running": True, "events": [],
+                       "owner": "interactive"}
+        with scheduler_mod._tape_lock:
+            scheduler_mod._tape_buffers[CONV] = replacement   # swapped underneath
+        assert scheduler_mod._tape_append(
+            CONV, {"type": "text", "text": "late"}, expected=mine) is False
+        assert replacement["events"] == [] and replacement["seq"] == 2
+        # A pre-existing caller (no `expected`) keeps the unconditional append.
+        assert scheduler_mod._tape_append(
+            CONV, {"type": "text", "text": "ok"}) is True
+        assert replacement["seq"] == 3
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_rearm_an_interactive_run_replaces_a_live_fire_buffer():
+    """The interactive side of the rule: a run that claims the conversation
+    and does NOT declare itself scheduled owns an INTERACTIVE buffer. The
+    still-live scheduled buffer it finds can only be a fire that lost the
+    claim race, so it is retired (events stay readable) and the winner's
+    buffer continues the cumulative sequence.
+
+    #1182 review round 14 (independent verification): the old test here
+    expected rearm to KEEP the fire's buffer for an unidentified caller
+    because the conversation was "unclaimed" - but rearm only ever runs
+    inside a successful claim body, so "unclaimed" was a state production
+    never reaches; the role is the only reliable signal."""
+    from backend.agent import scheduler as scheduler_mod
+
+    fire = {"seq": 3, "running": True, "events": [
+        {"type": "thinking", "text": "fire early event", "tape_seq": 3},
+    ], "owner": "scheduled"}
+    scheduler_mod._tape_buffers[CONV] = fire
+    try:
+        armed = scheduler_mod.rearm_interactive_tape(CONV)
         buf = scheduler_mod._tape_buffers.get(CONV)
         assert buf is not None
-        assert buf["owner"] == "scheduled"
+        assert buf is armed
+        assert buf is not fire
+        assert buf["owner"] == "interactive"
         assert buf["running"] is True
-        assert "settled" not in buf
+        # The cumulative sequence continues; the retired events stay
+        # readable for catch-up on the old object.
+        assert buf["seq"] == 3 and buf["events"] == []
+        assert fire["running"] is False and fire["settled"] is True
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
 
