@@ -2667,6 +2667,78 @@ def _replay_rows(
     return out
 
 
+# #1190: the skills loaded into the system head mid-turn (non-static mode
+# only), per live prompt list - the rebuild helper re-stamps them after it
+# replaces the head. Keyed by id(messages); popped on consumption.
+_midturn_fold_loaded_skills: dict[int, list[str]] = {}
+
+
+async def rebuild_after_mid_turn_fold(
+    messages: list,
+    conversation_id: int,
+    tail_msgs: list,
+    cancel_ev,
+) -> list | None:
+    """Rebuild the in-memory prompt after a mid-turn fold (#1190).
+
+    The prompt is [head ... conversation ... tails]: everything from the
+    FIRST system message through the end of the replayed conversation is
+    replaced by a fresh replay (the stored fold summary - the user message
+    load_history injects - plus the kept rounds, read from the database at
+    this moment), and the live tail messages (the objective tail, the todo
+    tail, the host connection tail, the invoked-skill block: live state
+    that is never folded, stories 6-7) are re-appended below it. The tails
+    are matched by IDENTITY (the caller captured the objects at build
+    time): the loop appends conversation rows after the tails while the
+    turn runs, so a positional slice would grab the wrong messages. A
+    load_skill tail insert (skill-tail marker) that is not among the
+    captured objects is appended too. Tool-call pairs stay together by
+    construction: the cut is a round boundary and the round rule keeps the
+    newest round whole. Persist-before-rebuild is the caller's order, so a
+    crash mid-rebuild leaves a valid state: the next turn replays from the
+    database.
+
+    A read failure returns None - the caller keeps the current prompt and
+    the turn proceeds (the next step re-checks; the watermark floor keeps
+    the engine from re-folding covered rows).
+    """
+    head = [m for m in messages if m.get("role") == "system"][:1]
+    tail_ids = {id(m) for m in (tail_msgs or [])}
+    tails = [m for m in (tail_msgs or [])]
+    # A load_skill insert lands at the skill-tail slot with the marker;
+    # pick up any such message that is not already captured.
+    for m in messages:
+        if (
+            isinstance(m, dict)
+            and id(m) not in tail_ids
+            and m.get("role") == "user"
+            and str(m.get("content") or "").startswith(
+                skill_registry.SKILL_TAIL_MARKER
+            )
+        ):
+            tails.append(m)
+            tail_ids.add(id(m))
+    try:
+        replayed = await load_history(conversation_id)
+    except Exception:  # noqa: BLE001 - the rebuild must never break the turn
+        log.warning("mid_turn_fold_rebuild_failed")
+        return None
+    # #1190 story 7: a skill loaded mid-turn in NON-static mode merges its
+    # body into the system head (load_skill_into_messages, tail=False); the
+    # head is replaced by the fresh replay, so re-stamp the bodies the turn
+    # loaded this turn back onto it. Static mode keeps bodies in tail
+    # messages, which the caller re-appends - nothing to do there.
+    if head and _midturn_fold_loaded_skills:
+        names = [n for n in _midturn_fold_loaded_skills.pop(id(messages), [])]
+        if names:
+            block = skill_registry.bodies_for_prompt(names)
+            if block:
+                model_client.merge_note_into_first_system(
+                    head, invoked_skills_wrapper(block)
+                )
+    return head + replayed + tails
+
+
 async def load_history(conversation_id: int) -> list:
     """Load the full conversation transcript for replay.
 
@@ -3414,6 +3486,10 @@ async def _run_agent_claimed(
     # so the prefix cache stays byte-stable; a per-turn objective only costs a
     # tail re-prefill, like growing history.
     messages.extend(history)
+    # #1190: the index where the replayed conversation ends and the TAIL
+    # messages begin (objective, todo, host connection, skill block) - the
+    # mid-turn rebuild keeps the head and re-appends everything from here.
+    _fold_tails_from = len(messages)
     # Only when the verifier is on AND history is replayed: the objective
     # tail is part of the #844 loop, so an off verifier (or a memory-off,
     # fresh-context run) must leave the prompt byte-identical to before.
@@ -3462,6 +3538,14 @@ async def _run_agent_claimed(
         messages.append(
             {"role": "user", "content": invoked_skill_block}
         )
+    # #1190: the TAIL messages (objective, todo, host connection,
+    # invoked-skill block) - live state the mid-turn fold never folds.
+    # Captured as message OBJECTS: the loop appends conversation rows
+    # (assistant/tool/steer) AFTER the tails while the turn runs, so the
+    # tail block is no longer at the end of the list by rebuild time -
+    # the rebuild re-appends exactly these objects (a load_skill tail
+    # insert is picked up by its marker, below).
+    _fold_tail_msgs = messages[_fold_tails_from:]
     # Static mode, freeze turn: persist the head exactly as this turn's
     # model call sends it, alongside the workspace it was built under, awaited
     # inline so a race with the NEXT turn's read is impossible (a detached
@@ -3611,6 +3695,14 @@ async def _run_agent_claimed(
                 _vcfg["api_base"], _vcfg["model"], _n_stripped,
             )
 
+    # #1190: the live measurement (the exact prompt_tokens of this turn's
+    # most recent provider call) drives the mid-turn check; None = no
+    # provider call has reported usage yet this turn. The row count at the
+    # stamp is the incremental slice's base: the measured prompt covered
+    # every row persisted before the call that reported it.
+    _last_measured: int | None = None
+    _measured_row_count = 0
+
     state: dict = {}
     try:
         for _step in range(max_steps) if max_steps > 0 else itertools.count():
@@ -3624,6 +3716,112 @@ async def _run_agent_claimed(
                     pass
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
+
+            # #1190: the context check runs at the TOP of EVERY model-step
+            # iteration - the first iteration is the turn-start check (the
+            # pre-call pass above already ran it for the replayed history),
+            # later iterations are the mid-turn check. Measurement: the exact
+            # prompt_tokens of this turn's most recent provider call plus the
+            # calibrated estimate of the rows added since that call (the
+            # YCode rule). The DB row is the fallback before the first
+            # provider call of the turn. A mid-turn fold persists the
+            # summary + watermark first, then rebuilds the in-memory prompt
+            # (the system head and the live tail messages are kept; only the
+            # conversation part is replaced) - a crash between the two writes
+            # leaves a valid state (the next turn replays from the database).
+            if include_history:
+                try:
+                    _fold_rows_now = await get_messages(conversation_id)
+                    _measured = _last_measured
+                    if _measured is None:
+                        # Before the first provider call of this turn: the
+                        # stored size of the previous turn's last call. It
+                        # measured the previous turn's replay, so only rows
+                        # added since the prompt build are incremental
+                        # (none on iteration 1 - the replay covers them).
+                        _row_meta = await get_conversation_meta(conversation_id) or {}
+                        _measured = _row_meta.get("context_tokens")
+                        _inc_from = len(_fold_rows_now)
+                    else:
+                        # The measured size covered every row persisted
+                        # before the call that reported it; the rows added
+                        # since are the incremental part.
+                        _inc_from = _measured_row_count
+                    if _measured is not None:
+                        _measured = int(_measured) + int(
+                            _compaction_mod.estimate_messages(
+                                _fold_rows_now[_inc_from:]
+                            )
+                            * _compaction_engine.calibration_ratio(conversation_id)
+                        )
+                    if _measured is not None:
+                        _fold_events: list[str] = []
+                        _fold_summary, _fold_wm = (
+                            await _compaction_engine.run_compaction(
+                                conversation_id,
+                                model_client,
+                                dict(load_config()),
+                                _compaction_model,
+                                rows=_fold_rows_now,
+                                policy=_compaction_mod.CompactionPolicy.defaults(),
+                                circuit_breaker=_compaction_breaker_for(
+                                    conversation_id
+                                ),
+                                last_compacted_tokens=(
+                                    _compaction_last_fold_tokens.get(conversation_id)
+                                ),
+                                cancel_ev=cancel_ev,
+                                emit_status=lambda event: _fold_events.append(
+                                    _ndjson(event)
+                                ),
+                                measured_tokens=_measured,
+                                phase="mid_turn",
+                            )
+                        )
+                        if _fold_summary is not None and _fold_wm is not None:
+                            # Persisted first (run_compaction applied the
+                            # summary + watermark); rebuild second.
+                            _rebuilt = await rebuild_after_mid_turn_fold(
+                                messages,
+                                conversation_id,
+                                _fold_tail_msgs,
+                                cancel_ev,
+                            )
+                            if _rebuilt is not None:
+                                messages[:] = _rebuilt
+                            _engine_measured = _compaction_engine.last_gated_tokens(
+                                conversation_id
+                            )
+                            if _engine_measured is not None:
+                                _compaction_last_fold_tokens[conversation_id] = (
+                                    _engine_measured
+                                )
+                            # The next call measures the POST-fold prompt;
+                            # the provider re-stamps the exact size. Until
+                            # then the check has NO measurement: the stored
+                            # column was reset to 0 by the fold, and the
+                            # pre-fold size is gone - measuring from it
+                            # would re-fire the fold on every step.
+                            _last_measured = None
+                            _measured_row_count = len(_fold_rows_now)
+                        for _fe in _fold_events:
+                            yield _fe
+                except model_client.ModelCancelled:
+                    # Stop during a mid-turn summary: settle the turn as
+                    # stopped, no fold applied (the engine never reached its
+                    # apply on cancel - story 10).
+                    _mark_hard_stop()
+                    async for _fev in _finalize_file_changes():
+                        yield _fev
+                    try:
+                        await touch_updated_at(conversation_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
+                    return
+                except Exception as e:  # noqa: BLE001 - the check must not break the turn
+                    log.warning("mid_turn_fold_check_failed: %s", e)
+
 
             # The retry must wrap the whole stream consumption, not just the
             # chat() call: with stream=True the HTTP request only fires when
@@ -3924,6 +4122,17 @@ async def _run_agent_claimed(
                     )
                 except Exception:  # noqa: BLE001 - calibration is best-effort
                     pass
+                # #1190: the fold checkpoint measures with the exact size
+                # this call reported - keep it in memory so the next step's
+                # check does not race the fire-and-forget DB write below.
+                # The row count at the stamp is the check's incremental
+                # base: the measured prompt covered every row persisted
+                # before this call.
+                _last_measured = int(usage["prompt_tokens"])
+                _measured_row_count = len(await get_messages(conversation_id))
+                _compaction_engine.record_measured_size(
+                    conversation_id, _last_measured
+                )
                 _usage_task = asyncio.create_task(
                     set_conversation_usage(
                         conversation_id, int(usage["prompt_tokens"]), _model_id

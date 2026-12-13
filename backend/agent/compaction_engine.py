@@ -35,6 +35,7 @@ from backend.agent.model_client import ModelCancelled, ModelError
 from backend.db.database import (
     get_conversation,
     get_messages,
+    get_conversation_meta,
     set_conversation_usage,
     update_conversation,
 )
@@ -105,6 +106,27 @@ def last_gated_tokens(conversation_id: int) -> int | None:
     return _last_gated.get(conversation_id)
 
 
+# #1190: the prompt size the next fold check must measure with. The loop's
+# usage-stamp path calls record_measured_size after every provider call that
+# reports usage; a mid-turn check reads this instead of the conversation
+# row (the row is written by a fire-and-forget task and can lag the check by
+# one call). A fold resets it to 0; the first provider call after a fold
+# re-stamps the real size.
+_measured_sizes: dict[int, int] = {}
+
+
+def record_measured_size(conversation_id, prompt_tokens: int) -> None:
+    """The exact prompt size the conversation's latest provider call reported
+    (#1190, the mid-turn check's measurement source)."""
+    _measured_sizes[conversation_id] = int(prompt_tokens)
+
+
+def current_measured_size(conversation_id) -> int | None:
+    """The most recent measured prompt size for a conversation, or None when
+    nothing has been measured (the caller falls back to the stored column)."""
+    return _measured_sizes.get(conversation_id)
+
+
 # #1188: the reportable "the fold fired but cut nothing" state, per
 # conversation. A fold that cannot be a silent no-op: when the trigger
 # fired and the cut found nothing to fold, the outcome is recorded and
@@ -139,9 +161,11 @@ def last_no_fold_outcome(conversation_id: int) -> dict | None:
 
 
 def reset_ratio_state() -> None:
-    """Drop every stored calibration ratio and no-fold record (test seam)."""
+    """Drop every stored calibration ratio, no-fold record, and measured
+    size (test seam)."""
     _policy.reset_calibrations()
     _no_fold.clear()
+    _measured_sizes.clear()
 
 
 def _estimate_tokens(text: str) -> int:
@@ -535,17 +559,25 @@ async def run_compaction(
     last_compacted_tokens: int | None,
     cancel_ev,
     emit_status,
+    measured_tokens: int | None = None,
+    phase: str = "pre_request",
 ) -> tuple[str | None, int | None]:
     """Run the pre-call compaction pass for one turn.
 
     Returns ``(summary, watermark)`` actually applied to the conversation (both
-    None when nothing was compacted). Reads the DB-stored measured prompt size,
-    resolves the model window, decides via the policy, and (only when it fires)
-    summarizes + applies the watermark. Never raises: a broken summarizer is
+    None when nothing was compacted). Reads the measured prompt size
+    (``measured_tokens`` when the caller has one - the loop's mid-turn check
+    passes the size its own provider call reported, #1190 - otherwise the
+    DB-stored column), resolves the model window, decides via the policy, and
+    (only when it fires) summarizes + applies the watermark. ``phase`` is
+    carried on the status event: ``pre_request`` (the first call of a turn) or
+    ``mid_turn`` (a later call, #1190). Never raises: a broken summarizer is
     recorded on the circuit breaker and the turn proceeds with the full history.
     """
     conv = await get_conversation(conversation_id) or {}
-    prompt_tokens = conv.get("context_tokens")
+    if measured_tokens is None:
+        measured_tokens = conv.get("context_tokens")
+    prompt_tokens = measured_tokens
     if prompt_tokens is None:
         return None, None  # nothing measured yet -> nothing to fold
     # #1043: record what THIS run gated on, for the loop's stamp.
@@ -634,6 +666,7 @@ async def run_compaction(
             "fixed_prompt_cost": fixed_prompt_cost,
             "history_estimate": history_estimate,
             "ratio": ratio,
+            "phase": phase,
         }
         log.warning(
             "compaction: conv %s trigger fired (%d > %d) but the cut found "
@@ -690,6 +723,10 @@ async def run_compaction(
     # injecting any summary. Reject it before applying the fold.
     if summary is None or not summary.strip():
         circuit_breaker.record_failure()
+        # #1190: no fold applied - stamp the measured size on the gate so the
+        # next check does not re-run on the same state (story 12). The
+        # conversation keeps the full context; the breaker opens after 3.
+        _measured_sizes[conversation_id] = int(prompt_tokens)
         log.warning(
             "compaction: summary call failed (failure %d) - conv %s",
             circuit_breaker.consecutive_failures,
@@ -712,6 +749,10 @@ async def run_compaction(
     except Exception as e:  # noqa: BLE001 - compaction must not break the turn
         log.warning("compaction_apply_failed: %s", e)
         return None, None
+    # #1190: the fold consumed the measured size the gate keyed on - drop it
+    # so the next check measures the POST-fold prompt (the next provider call
+    # re-stamps the real size).
+    _measured_sizes.pop(conversation_id, None)
 
     if emit_status:
         emit_status(
@@ -722,6 +763,7 @@ async def run_compaction(
                 "prompt_tokens": int(prompt_tokens),
                 "keep_budget": keep,
                 "watermark": int(watermark),
+                "phase": phase,
             }
         )
     log.info(
