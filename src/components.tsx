@@ -6603,23 +6603,24 @@ export function AgentChatLiveFollow() {
         )
       }
     }
-    const pull = () =>
+    const pull = (final = false) =>
       getMessages(conversationId)
         .then((rows) => {
-          if (alive) useAgent.getState().loadHistory(conversationId, rows)
+          const st = useAgent.getState()
+          if ((!alive && !final) || st.runLiveByConv[key]) return
+          const preserveIds = st.mirroredAssistantIds.filter((id) => st.mirroredOwnerByConv[id] === key)
+          st.loadHistory(conversationId, rows, { preserveIds })
         })
         .catch(() => {})
     void pull()
     void drainTape().catch(() => {})
-    const t = window.setInterval(pull, 2500)
+    const t = window.setInterval(() => void pull(), 2500)
     const tapeTimer = window.setInterval(() => void drainTape().catch(() => {}), 500)
     return () => {
       alive = false
       window.clearInterval(t)
       window.clearInterval(tapeTimer)
-      getMessages(conversationId)
-        .then((rows) => useAgent.getState().loadHistory(conversationId, rows))
-        .catch(() => {})
+      void pull(true)
       void drainTape(true).catch(() => {})
     }
   }, [running, conversationId])

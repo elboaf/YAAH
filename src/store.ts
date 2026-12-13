@@ -1700,10 +1700,10 @@ export const useAgent = create<AgentState>((set, get) => ({
       // triggering prompt - merge in beside it). A bare load with no
       // preserve ids and no protected rows still skips: the guard's
       // original protection stays for every wholesale-reload caller.
-      const hasProtectedMerge = (
-        opts?.preserveIds !== undefined && opts.preserveIds.length > 0
-      )
-      if ((st === 'thinking' || st === 'running-tool') && !hasProtectedMerge) {
+      // A scheduled viewer may be active before any placeholder exists.
+      // An explicit empty list allows that merge, never a local takeover.
+      if (s.runLiveByConv[key] && opts?.preserveIds !== undefined) return {}
+      if ((st === 'thinking' || st === 'running-tool') && opts?.preserveIds === undefined) {
         return {}
       }
       let next = buildMessages(rows)

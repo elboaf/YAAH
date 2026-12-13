@@ -1798,6 +1798,25 @@ describe('RunHubMirror (#1182)', () => {
     expect(useAgent.getState().tapeContiguousSeq('42')).toBe(3)
   })
 
+  it('scheduled history merges beside a live mirror but never replaces local rows', async () => {
+    const useAgent = await mount()
+    const { AgentChatLiveFollow } = await import('./components')
+    useAgent.setState({ agents: [{ running: true, conversation_id: 42 }] as never })
+    emit(42, { type: 'model_call' })
+    await new Promise((resolve) => setTimeout(resolve, 0)) // first prompt pull finished
+    const mirrored = useAgent.getState().mirroredAssistantIds[0]
+    historyRowsByConv[42] = [{ id: 9, role: 'user', content: 'new scheduled history' }]
+    const poll = render(<AgentChatLiveFollow />)
+    const messages = () => useAgent.getState().messagesByConv['42']
+    await waitFor(() => expect(messages().some((m) => m.content === 'new scheduled history')).toBe(true))
+    expect(messages().some((m) => m.id === mirrored)).toBe(true)
+    const local = useAgent.getState().appendAssistantPlaceholder('42')
+    useAgent.setState({ runLiveByConv: { '42': true } })
+    poll.unmount()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(messages().some((m) => m.id === local)).toBe(true)
+  })
+
   it.each(['poll', 'mirror'])('renders the scheduled final drain once when %s finishes first', async (first) => {
     const useAgent = await mount()
     const { AgentChatLiveFollow } = await import('./components')
