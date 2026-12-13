@@ -135,6 +135,23 @@ def current_measured_size(conversation_id) -> int | None:
     return _measured_sizes.get(conversation_id)
 
 
+# #1207 review: the measured size of the last FAILED proactive fold, per
+# conversation. The loop's proactive gate reads `last_compacted_tokens`,
+# which only updates on a REPORTED fold - so a summary failure alone let
+# the next check re-summarize the identical rows at the identical size
+# and burn the circuit breaker before the first model request. This dict
+# is the failed-attempt half of the gate: same size -> skip, changed size
+# -> allowed. Reactive recovery is exempt (the rejection is its trigger).
+_last_failed_tokens: dict[int, int] = {}
+
+
+def last_failed_tokens(conversation_id) -> int | None:
+    """The measured size of the last FAILED proactive fold for a
+    conversation (None when none failed). The loop's reactive no-progress
+    escalation rule reads it (#1207 review)."""
+    return _last_failed_tokens.get(conversation_id)
+
+
 # #1188: the reportable "the fold fired but cut nothing" state, per
 # conversation. A fold that cannot be a silent no-op: when the trigger
 # fired and the cut found nothing to fold, the outcome is recorded and
@@ -174,6 +191,8 @@ def reset_ratio_state() -> None:
     _policy.reset_calibrations()
     _no_fold.clear()
     _measured_sizes.clear()
+    _last_failed_tokens.clear()
+    _last_gated.clear()
 
 
 def _estimate_tokens(text: str) -> int:
@@ -605,7 +624,16 @@ async def run_compaction(
         measured_tokens = conv.get("context_tokens")
     prompt_tokens = measured_tokens
     if prompt_tokens is None:
-        return None, None  # nothing measured yet -> nothing to fold
+        if phase != "reactive":
+            return None, None  # nothing measured yet -> nothing to fold
+        # #1207 review: the reactive path's trigger IS the provider's
+        # context_length_exceeded rejection - it already establishes that
+        # the request was too large, with or without a token count. A
+        # typed overflow response can carry neither count, so the
+        # measurement becomes optional here: the round-based cut below
+        # needs no token arithmetic. The proactive checks keep the
+        # measurement requirement unchanged.
+        prompt_tokens = 0
     # #1043: record what THIS run gated on, for the loop's stamp.
     _last_gated[conversation_id] = int(prompt_tokens)
 
@@ -642,7 +670,18 @@ async def run_compaction(
     bare, api_base, api_key = _cw.split_model_route(model, cfg)
     window = await _cw.get_context_window(bare, cfg, api_base=api_base, api_key=api_key)
     if not window:
-        return None, None
+        if phase != "reactive":
+            return None, None
+        # #1207 review: an unresolvable window blocks the reactive fold even
+        # though the provider's rejection already established the trigger
+        # (a custom-model chat with no override, probe or table entry
+        # overflows with a typed error and no limit). Proceed with the
+        # round-based cut: the default cut (#1189) keeps rounds and spends
+        # no budget, so the keep budget stays 0; only the legacy
+        # keep_fraction opt-in and the status event see it. The watermark
+        # floor and the circuit breaker still bound the fold.
+        trigger = 0
+        window = 0
 
     eff = _policy.effective_context_window(
         window, policy.output_reserve_tokens, policy.output_safety_margin_tokens
@@ -660,6 +699,21 @@ async def run_compaction(
         log.info(
             "compaction: circuit open (consecutive failures) - skip fold for conv %s",
             conversation_id,
+        )
+        return None, None
+    # #1207 review: a fold that FAILED at the same measured size must not
+    # be retried on the same state - the loop's proactive gate only sees
+    # reported folds (`last_compacted_tokens`), so a summary failure alone
+    # let the next step re-summarize the identical rows and burn the
+    # breaker a second time before the first model request. Stamp the
+    # failed size on the same gate the proactive caller reads; a changed
+    # measured size allows another attempt. Reactive recovery is separate
+    # (the monotonic gate above exempts it - the rejection IS the trigger).
+    if phase != "reactive" and _last_failed_tokens.get(conversation_id) == int(prompt_tokens):
+        log.info(
+            "compaction: conv %s - a fold already failed at %d tokens; not "
+            "retrying the same size",
+            conversation_id, int(prompt_tokens),
         )
         return None, None
 
@@ -786,6 +840,12 @@ async def run_compaction(
         # next check does not re-run on the same state (story 12). The
         # conversation keeps the full context; the breaker opens after 3.
         _measured_sizes[conversation_id] = int(prompt_tokens)
+        # #1207 review: the proactive gate half - a failed attempt at this
+        # size is not retried at the same size (see _last_failed_tokens).
+        # Reactive passes stamp it too: the loop's no-progress escalation
+        # rule keys on it, and the engine-side gate exemption above keeps
+        # the reactive path from ever reading it as a blocker.
+        _last_failed_tokens[conversation_id] = int(prompt_tokens)
         log.warning(
             "compaction: summary call failed (failure %d) - conv %s",
             circuit_breaker.consecutive_failures,
@@ -812,6 +872,9 @@ async def run_compaction(
     # so the next check measures the POST-fold prompt (the next provider call
     # re-stamps the real size).
     _measured_sizes.pop(conversation_id, None)
+    # #1207 review: the fold applied - a previous failed attempt at this
+    # size no longer describes the state; clear the failed-size gate.
+    _last_failed_tokens.pop(conversation_id, None)
 
     if emit_status:
         emit_status(

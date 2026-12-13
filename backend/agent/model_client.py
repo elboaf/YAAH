@@ -149,8 +149,22 @@ def classify_context_overflow(status: int, body: str) -> dict | None:
             if got["limit"] is None:
                 got.update(_numbers_from_text(str(data.get("message") or "")))
             return got
-    # Message text second.
-    if not any(marker in low for marker in _CONTEXT_OVERFLOW_TEXT_MARKERS):
+    # Message text second. #1207 review: an error CODE embedded in the
+    # message text ("not_context_length_exceeded", a tool name carrying
+    # the marker) must not classify an unrelated error as overflow. The
+    # code markers are matched as delimited tokens (word boundaries /
+    # quotes), the phrase markers as plain substrings - one set, two
+    # rules, so a phrase inside a longer word still counts.
+    code_hits = any(
+        re.search(rf"(?<![a-z0-9_]){re.escape(code)}(?![a-z0-9_])", low)
+        for code in _OVERFLOW_ERROR_CODES
+    )
+    phrase_hits = any(
+        marker in low
+        for marker in _CONTEXT_OVERFLOW_TEXT_MARKERS
+        if marker not in _OVERFLOW_ERROR_CODES
+    )
+    if not (code_hits or phrase_hits):
         return None
     return _numbers_from_text(body)
 

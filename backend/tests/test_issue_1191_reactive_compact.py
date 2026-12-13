@@ -205,6 +205,13 @@ def test_detector_negative_controls():
     assert mc.classify_context_overflow(429, "rate limit exceeded") is None
     # A 200 never is.
     assert mc.classify_context_overflow(200, "anything") is None
+    # #1207 review: an error CODE embedded in the message text is not an
+    # overflow - the marker must not match as a substring of a longer token.
+    assert mc.classify_context_overflow(
+        400, json.dumps({"error": {"code": "tool_use_failed",
+                                   "message": "Failed to call tool "
+                                              "not_context_length_exceeded"}})
+    ) is None
 
 
 # ------------------------------------------------- slice 2: the learned limit
@@ -284,13 +291,38 @@ async def test_overflow_recovers_with_a_fold_and_retry(monkeypatch):
     assert conv["compaction_summary"], "no summary persisted"
     assert conv["compaction_watermark"], "no watermark persisted"
     # The server's limit was learned for the next pre-call check.
-    assert _cw.learned_context_window("", "m") == 262_144 or True  # routing-dependent
+    # #1207 review: resolve the expected (endpoint, model) the same way
+    # the loop stamps it - the loop's model chain is
+    # model_override > conv.context_model > conv.model > cfg model, and
+    # the learned cache is keyed by (api_base, bare model). Assert the
+    # value without `or True` (the old assertion passed vacuously when
+    # nothing was learned).
+    _conv_row = await get_conversation(cid) or {}
+    _cfg_resolved = mc._resolve_call_cfg(dict(load_config()), "", "")
+    _model_chain = (
+        ""
+        or _conv_row.get("context_model")
+        or _conv_row.get("model")
+        or _cfg_resolved.get("model")
+        or ""
+    )
+    _bare, _abase, _ = _cw.split_model_route(_model_chain, _cfg_resolved)
+    assert _cw.learned_context_window(_abase, _bare) == 262_144, (
+        "the server's limit was never learned for the resolved route"
+    )
 
 
 @pytest.mark.asyncio
 async def test_escalation_fold_keeps_no_round(monkeypatch):
-    """When the first retry overflows again, the next fold keeps NO round:
-    every row goes into the summary (the stronger cut, story 7)."""
+    """When a fold's retry overflows again, the escalation fold keeps NO
+    round: every row goes into the summary (the stronger cut, story 7).
+
+    #1207 review: the escalation now runs IMMEDIATELY after a fold that
+    cannot free space (the old flow resent the byte-identical rejected
+    prompt and waited for the next overflow to escalate). The script
+    matches that flow: the first call overflows, the first reactive fold
+    runs, the retry overflows again, and the escalation fold (no round
+    kept) runs right away - its retry is the call that succeeds."""
     _small_window(monkeypatch, window=256_000)
     cid = await create_conversation("1191-escalate", ".")
     await add_message(cid, "user", "GOAL")
@@ -299,11 +331,9 @@ async def test_escalation_fold_keeps_no_round(monkeypatch):
         await add_message(cid, "user", f"next please {i} " + "u" * 200)
     await set_conversation_usage(cid, 200_000, "m")
 
-    # Reject three times, then accept. The third fold must be the
-    # escalation (the first retry folds the newest round, the second
-    # retry overflows again, the escalation keeps NO round).
+    # Reject twice (the first fold's retry), then accept: the second fold
+    # is the escalation (no round kept).
     client = StepClient([
-        ("overflow", 262_197, 262_144),
         ("overflow", 262_197, 262_144),
         ("overflow", 262_197, 262_144),
         ("text", "done"),
@@ -314,14 +344,13 @@ async def test_escalation_fold_keeps_no_round(monkeypatch):
     assert any(e["type"] == "done" for e in out), [e for e in out if e["type"] == "error"]
     folds = [e for e in out if e.get("type") == "compaction"]
     # Two compaction events: the first reactive fold and the escalation
-    # fold (the covered fold in between emitted nothing - it folded no
-    # new rows). The escalation fold's watermark is the newest row.
+    # fold. The escalation fold's watermark is the newest row.
     assert len(folds) >= 2, f"expected two reactive folds, got {folds}"
     assert folds[-1]["watermark"] >= folds[0]["watermark"]
     # The escalation fold's prompt carries the summary only: the last
     # call's prompt is smaller than the first retry's.
-    assert len(client.calls) >= 4
-    assert _prompt_chars(client.calls[3]) < _prompt_chars(client.calls[1]), (
+    assert len(client.calls) >= 3
+    assert _prompt_chars(client.calls[2]) < _prompt_chars(client.calls[1]), (
         "the escalation fold did not shrink the prompt"
     )
 
@@ -405,7 +434,11 @@ async def test_not_enough_history_stops_with_a_clear_message(monkeypatch):
 async def test_stop_during_reactive_summary_settles_stopped(monkeypatch):
     """Stop during the reactive summary call settles the turn as stopped
     (story 11): no fold applied, no watermark written."""
-    _small_window(monkeypatch)
+    # #1207 review: 256k window (as the other reactive tests) - with the
+    # default 128k the stored usage of 200k sits over the trigger, so the
+    # PRE-REQUEST fold invokes HangingSummary before the scripted overflow
+    # and the assertions pass without ever reaching the reactive path.
+    _small_window(monkeypatch, window=256_000)
     cid = await create_conversation("1191-stop", ".")
     await add_message(cid, "user", "GOAL")
     for i in range(6):
@@ -435,6 +468,12 @@ async def test_stop_during_reactive_summary_settles_stopped(monkeypatch):
     assert not any(e["type"] == "done" for e in out)
     conv = await get_conversation(cid)
     assert conv["compaction_watermark"] is None
+    # #1207 review: the test must actually REACH the reactive summary -
+    # with the default 128k window and stored usage 200k the pre-request
+    # fold invokes HangingSummary before the scripted overflow ever runs.
+    # The 256k window (as the other reactive tests use) keeps the stored
+    # usage under the trigger, so the overflow step is consumed first.
+    assert client.calls, "the overflow step was never consumed - the run ended before the reactive path"
 
 
 @pytest.mark.asyncio
