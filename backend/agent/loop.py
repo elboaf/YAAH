@@ -1791,11 +1791,15 @@ def invoked_skills_wrapper(block: str) -> str:
 async def _apply_injected_skills(
     item: dict, conversation_id: int, loaded_skills: list[str],
     messages: list, static_mode: bool = False, workspace: str = "",
+    live_msgs: list | None = None,
 ) -> list[dict]:
     """Add explicitly selected queued-message skills to the active run.
     Returns skill_not_found event dicts the caller must yield (#193: the
     queued/steer path surfaces unknown skill names to the user exactly like
     the turn path).
+
+    ``live_msgs`` (#1207 review) is the turn's live-only registry: a
+    skill insert the mid-turn rebuild must carry lands here by identity.
 
     In static mode, merges the skill block onto the persisted_skill_tail and
     persists it to the conversation row (same as _load_skill). This keeps
@@ -1844,14 +1848,26 @@ async def _apply_injected_skills(
                 messages[tail_slot]["content"] = merged
             else:
                 tail_slot = 1
+                _skill_msg = {"role": "user", "content": merged}
                 messages.insert(
                     tail_slot,
-                    {"role": "user", "content": merged},
+                    _skill_msg,
                 )
+                # #1207 review: live-only entry - the merged content
+                # carries the marker, but register it too so a mid-turn
+                # rebuild carries the EXACT object (the marker sweep is
+                # a backstop for inserts this function cannot see).
+                if live_msgs is not None:
+                    live_msgs.append(_skill_msg)
         except Exception as e:  # noqa: BLE001 - cache best-effort
             log.warning("persisted_skill_tail_write_failed: %s", e)
             # Fallback: this-turn-only insert at slot 1
-            messages.insert(1, {"role": "user", "content": invoked_skills_wrapper(block)})
+            _fb_msg = {"role": "user", "content": invoked_skills_wrapper(block)}
+            messages.insert(1, _fb_msg)
+            # #1207 review: live-only entry - a mid-turn rebuild carries
+            # it from the registry (by identity).
+            if live_msgs is not None:
+                live_msgs.append(_fb_msg)
     else:
         # Non-static mode: append to system prompt (existing behavior)
         if messages and messages[0].get("role") == "system":
@@ -2703,6 +2719,7 @@ async def rebuild_after_mid_turn_fold(
     conversation_id: int,
     tail_msgs: list,
     cancel_ev,
+    live_msgs: list | None = None,
 ) -> list | None:
     """Rebuild the in-memory prompt after a mid-turn fold (#1190).
 
@@ -2726,7 +2743,23 @@ async def rebuild_after_mid_turn_fold(
     A read failure returns None - the caller keeps the current prompt and
     the turn proceeds (the next step re-checks; the watermark floor keeps
     the engine from re-folding covered rows).
+
+    #1207 review: the rebuild also carries the LIVE-ONLY messages - prompt
+    entries that are not transcript rows and not in the captured tail
+    block (the verifier's nudge pair and its persisted goal row, a
+    queued-skill fallback insert, anything else the loop appended live).
+    The caller registers those entries in ``live_msgs`` as it appends
+    them; the rebuild re-includes each registered object that is still
+    in ``messages``, in prompt order, between the head and the replay.
+    An explicit registry, not an exclusion sweep: a previous rebuild
+    rewrites ``messages`` with FRESH replay dict objects, and a sweep
+    cannot tell a fresh replay row from a live entry - it would
+    duplicate the history under the new replay (the escalation-rebuild
+    growth #1207 caught).
     """
+    # Capture the registry identity set FIRST (the caller may prune it
+    # while the replay read runs below).
+    _live_ids = {id(m) for m in (live_msgs or [])}
     head = [m for m in messages if m.get("role") == "system"][:1]
     tail_ids = {id(m) for m in (tail_msgs or [])}
     tails = [m for m in (tail_msgs or [])]
@@ -2743,6 +2776,10 @@ async def rebuild_after_mid_turn_fold(
         ):
             tails.append(m)
             tail_ids.add(id(m))
+    # #1207 review: carry the registered live-only messages that are
+    # still in the prompt (the caller drops a registration when the step
+    # replaces or removes its message), in prompt order.
+    live_only = [m for m in messages if id(m) in _live_ids]
     try:
         replayed = await load_history(conversation_id)
     except Exception:  # noqa: BLE001 - the rebuild must never break the turn
@@ -2761,7 +2798,7 @@ async def rebuild_after_mid_turn_fold(
                 model_client.merge_note_into_first_system(
                     head, invoked_skills_wrapper(block)
                 )
-    return head + replayed + tails
+    return head + live_only + replayed + tails
 
 
 async def load_history(conversation_id: int) -> list:
@@ -3571,6 +3608,12 @@ async def _run_agent_claimed(
     # the rebuild re-appends exactly these objects (a load_skill tail
     # insert is picked up by its marker, below).
     _fold_tail_msgs = messages[_fold_tails_from:]
+    # #1207 review: the LIVE-ONLY prompt entries appended DURING this
+    # turn - the verifier's goal row + its nudge pair, a queued-skill
+    # fallback insert. They are not transcript rows the replay rebuild
+    # picks up by itself, so rebuild_after_mid_turn_fold carries them
+    # from this registry (by identity) instead of the fresh replay.
+    _live_msgs: list[dict] = []
     # Static mode, freeze turn: persist the head exactly as this turn's
     # model call sends it, alongside the workspace it was built under, awaited
     # inline so a race with the NEXT turn's read is impossible (a detached
@@ -3764,46 +3807,35 @@ async def _run_agent_claimed(
                 try:
                     _fold_rows_now = await get_messages(conversation_id)
                     _measured = _last_measured
-                    _prompt_hist_est = _compaction_mod.estimate_messages(
-                        [m for m in messages if id(m) not in _hist_ids]
-                    )
                     if _measured is None:
                         # Before the first provider call of this turn: the
                         # stored size of the previous turn's last call. It
-                        # measured the previous turn's replay, so only rows
-                        # added since the prompt build are incremental
-                        # (none on iteration 1 - the replay covers them).
-                        # #1207 review: that measurement spanned the
-                        # previous turn's FULL prompt (head + history +
-                        # tails), so the incremental part starts at 0 -
-                        # the non-history parts are already inside the
-                        # stored size and must not be counted twice.
+                        # measured the previous turn's FULL prompt (head +
+                        # history + tails), and this turn's prompt covers
+                        # the same rows plus anything added since the build
+                        # (none on iteration 1) - so the incremental part
+                        # is empty here and the non-history parts must NOT
+                        # be added again.
                         _row_meta = await get_conversation_meta(conversation_id) or {}
                         _measured = _row_meta.get("context_tokens")
-                        _inc_from = 0
+                        _inc_from = len(_fold_rows_now)
                     else:
                         # The measured size covered every row persisted
                         # before the call that reported it; the rows added
-                        # since are the incremental part.
+                        # since are the incremental part. The measurement
+                        # is the FULL prompt (head + history + tails), so
+                        # only the ADDED rows ride on top - the head and
+                        # tails are already inside it.
                         _inc_from = _measured_row_count
                     if _measured is not None:
-                        # #1207 review: the non-history parts (system head,
-                        # live tails) are still in the prompt, so the
-                        # incremental total carries them too - the stamp
-                        # recorded them inside _last_measured, and the DB
-                        # fallback measured the previous turn's full prompt.
-                        # The incremental history slice is the RAW rows added
-                        # since the measurement (the stamp's row boundary),
-                        # NOT the watermark-excluded replay subset - a
-                        # post-fold replay would otherwise hide the added
-                        # rows from the next check.
-                        _hist_ids = {id(m) for m in history}
-                        _prompt_hist_est = _compaction_mod.estimate_messages(
-                            [m for m in messages if id(m) not in _hist_ids]
-                        )
+                        # #1207 review: the incremental history slice is
+                        # the RAW rows added since the measurement (the
+                        # stamp's row boundary), NOT the watermark-excluded
+                        # replay subset - a post-fold replay would
+                        # otherwise hide the added rows from the next
+                        # check.
                         _measured = int(_measured) + int(
-                            _prompt_hist_est
-                            + _compaction_mod.estimate_messages(
+                            _compaction_mod.estimate_messages(
                                 _fold_rows_now[_inc_from:]
                             )
                             * _compaction_engine.calibration_ratio(
@@ -3854,6 +3886,7 @@ async def _run_agent_claimed(
                                 conversation_id,
                                 _fold_tail_msgs,
                                 cancel_ev,
+                                live_msgs=_live_msgs,
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
@@ -4395,6 +4428,7 @@ async def _run_agent_claimed(
                                 conversation_id,
                                 _fold_tail_msgs,
                                 cancel_ev,
+                                live_msgs=_live_msgs,
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
@@ -4466,6 +4500,7 @@ async def _run_agent_claimed(
                             conversation_id,
                             _fold_tail_msgs,
                             cancel_ev,
+                            live_msgs=_live_msgs,
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
@@ -4604,6 +4639,7 @@ async def _run_agent_claimed(
                             conversation_id,
                             _fold_tail_msgs,
                             cancel_ev,
+                            live_msgs=_live_msgs,
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
@@ -4964,6 +5000,12 @@ async def _run_agent_claimed(
                             "system",
                             json.dumps({"goal": goal_row}),
                         )
+                        # #1207 review: the goal row is a transcript row -
+                        # the replay carries it back. The nudge pair below
+                        # is live-only and rides the registry; the goal row
+                        # stays OUT of the rebuilt prompt (the fresh replay
+                        # re-includes it, keeping it in place would
+                        # duplicate).
                         yield _ndjson(
                             {
                                 "type": "goal",
@@ -4975,18 +5017,20 @@ async def _run_agent_claimed(
                         # the tool-less path). Ride it plus the steering nudge as
                         # user messages — the strict template allows only one
                         # system row — so the frozen prefix stays byte-stable.
-                        messages.append(
-                            {"role": "assistant", "content": assistant_content}
-                        )
-                        messages.append(
+                        _nudge_pair = [
+                            {"role": "assistant", "content": assistant_content},
                             {
                                 "role": "user",
                                 "content": (
                                     "Continue working toward the active session "
                                     f"goal. {_verdict.get('nextAction', '')}"
                                 ),
-                            }
-                        )
+                            },
+                        ]
+                        messages.extend(_nudge_pair)
+                        # #1207 review: live-only entries - a mid-turn
+                        # rebuild carries them from the registry.
+                        _live_msgs.extend(_nudge_pair)
                         continue
 
                 # Replace the mechanical first-message title after a successful
@@ -5094,7 +5138,8 @@ async def _run_agent_claimed(
                     {"type": "user_injected", "text": inj["text"], "id": inj["id"], "images": inj.get("images", []), "attachments": inj.get("attachments", []), "skills": inj.get("skills", []), **({"steered": True} if _steered_no_tool else {})}
                 )
                 for ev in await _apply_injected_skills(
-                    inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace
+                    inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace,
+                    live_msgs=_live_msgs,
                 ):
                     yield _ndjson(ev)
                 messages.append({"role": "user", "content": _parts_with_images(steer_framing(_reinline(inj)) if _steered_no_tool else _reinline(inj), inj.get("images", []))})
@@ -5649,7 +5694,8 @@ async def _run_agent_claimed(
                         }
                     )
                     for ev in await _apply_injected_skills(
-                        inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace
+                        inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace,
+                        live_msgs=_live_msgs,
                     ):
                         yield _ndjson(ev)
                     messages.append(

@@ -314,6 +314,11 @@ def _round_text(round_rows: list[dict]) -> str:
                 elif ptype == "image_url":
                     n_images += 1
             body = "\n".join(t for t in text_parts if t.strip())
+            # #1207 review: the persisted ``images`` column holds the SAME
+            # images the parts list carries - never add a second marker.
+            _col_images = r.get("images")
+            if isinstance(_col_images, list) and _col_images and not n_images:
+                n_images = len(_col_images)
             if n_images:
                 marker = (f"[{n_images} image{'s' if n_images > 1 else ''} "
                           "in history]")
@@ -340,6 +345,21 @@ def _round_text(round_rows: list[dict]) -> str:
                 content = steer_framing(str(content or ""))
             if content:
                 parts.append(str(content).strip())
+            # #1207 review: a PERSISTED row stores its images in a separate
+            # column (the loop's tool-result and injection persists), not in
+            # the content - the parts-list branch above never sees them, so
+            # an image-bearing row cost the same as a text-only one. Count
+            # the column's images with the same marker the replay shape gets
+            # (no base64 payload is loaded: only the count).
+            _col_images = r.get("images")
+            if isinstance(_col_images, list) and _col_images:
+                # A parts-list row already counted its image parts above -
+                # the persisted column is the SAME images, not extra ones.
+                if not (isinstance(content, list) and content):
+                    _n = len(_col_images)
+                    parts.append(
+                        f"[{_n} image{'s' if _n > 1 else ''} in history]"
+                    )
     return "\n\n".join(p for p in parts if p)
 
 

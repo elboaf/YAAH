@@ -519,3 +519,82 @@ async def test_queued_message_survives_the_fold(monkeypatch):
     # the DB. The prompt check: the last call's prompt or the summary.
     rows = await get_messages(cid)
     assert any("special-steer" in str(r.get("content") or "") for r in rows)
+
+@pytest.mark.asyncio
+async def test_rebuild_carries_registered_live_messages_without_duplication(monkeypatch):
+    """#1207 review: the rebuild carries the registered live-only
+    messages (the verifier nudge pair) exactly once, in prompt order,
+    and a SECOND rebuild never duplicates them - a previous rebuild
+    rewrites the prompt with FRESH replay dict objects, so a
+    position/exclusion sweep would re-carry the fresh replay rows as
+    "live" and grow the history (the escalation-rebuild growth)."""
+    cid = await create_conversation("1190-livecarry", ".")
+    await add_message(cid, "user", "GOAL")
+    for i in range(2):
+        await add_message(
+            cid, "assistant", f"round {i}",
+            tool_calls=[_tool_call("read_file", {"path": f"p{i}"}, f"c{i}")],
+        )
+        await add_message(
+            cid, "tool", f"result {i}",
+            tool_calls=[{"id": f"c{i}", "name": "read_file"}],
+            tool_call_id=f"c{i}",
+        )
+    # The turn's live prompt shape: head, replay rows, the live-only
+    # nudge pair, then the captured tail block. The REAL load_history
+    # always serves (the rebuild reads the same rows); the second
+    # rebuild's read hands back FRESH dict copies - the shape the
+    # escalation scenario produces once a first rebuild rewrote the
+    # prompt with new replay objects.
+    head = {"role": "system", "content": "HEAD"}
+    replay_rows = await agent_loop.load_history(cid)
+    nudge = {"role": "user", "content": "Continue working toward the active session goal. FIX IT"}
+    tail = {"role": "user", "content": "objective tail"}
+    messages = [head, *replay_rows, nudge, tail]
+    live_msgs = [nudge]
+
+    _orig_load_history = agent_loop.load_history
+    _fresh = {"on": False}
+
+    async def _counting_load(*a, **kw):
+        rows = await _orig_load_history(cid)
+        if _fresh["on"]:
+            return [dict(r) for r in rows]
+        return rows
+
+    monkeypatch.setattr(agent_loop, "load_history", _counting_load)
+
+    rebuilt = await agent_loop.rebuild_after_mid_turn_fold(
+        messages, cid, [tail], None, live_msgs=live_msgs
+    )
+    assert rebuilt is not None
+    # First rebuild: the nudge is carried once, the replay intact.
+    assert sum(1 for m in rebuilt if m is nudge) == 1
+
+    # The caller replaces the prompt; the next rebuild reads FRESH rows.
+    messages[:] = rebuilt
+    _fresh["on"] = True
+
+    rebuilt = await agent_loop.rebuild_after_mid_turn_fold(
+        messages, cid, [tail], None, live_msgs=live_msgs
+    )
+    assert rebuilt is not None
+    # (a) the nudge survives exactly once, above the fresh replay
+    nudges = [m for m in rebuilt if m is nudge]
+    assert len(nudges) == 1, "the registered live nudge vanished or duplicated"
+    assert rebuilt.index(nudge) < len(rebuilt) - 1 - rebuilt[::-1].index(tail), \
+        "the live nudge must sit between the head and the replay/tails"
+    # (b) the fresh replay carries each history row exactly once - the
+    # duplication the exclusion sweep caused grew the history under the
+    # new replay on every escalation rebuild.
+    from collections import Counter
+    contents = Counter(
+        str(m.get("content") or "") for m in rebuilt if m.get("role") != "system"
+    )
+    for row in replay_rows:
+        c = str(row.get("content") or "")
+        assert c, "test fixture: replay rows must carry content"
+        assert contents[c] == 1, f"history row duplicated in the rebuilt prompt: {c!r}"
+    # (c) the tail is last and the head first
+    assert rebuilt[0] is head
+    assert rebuilt[-1] is tail
