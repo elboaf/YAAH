@@ -970,6 +970,13 @@ export interface AgentTapeEvent {
   chunk?: string
   result?: string
   message?: string
+  /** #1182 round 14: the tape carries the sequence the backend assigned
+   *  to this event - the mirror's drain records it into the delivered-
+   *  sequence dedup state, so a late socket frame for the same event
+   *  cannot append it a second time. */
+  tape_seq?: number
+  /** #1182 round 14: tool_result's duration (the chip's elapsed readout). */
+  duration_ms?: number
 }
 
 /** Poll the in-backend event buffer of the agent run in this conversation:

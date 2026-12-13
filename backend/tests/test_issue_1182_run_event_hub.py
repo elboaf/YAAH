@@ -972,10 +972,16 @@ async def test_second_run_in_a_conversation_is_not_starved_by_a_stale_offset(mon
         )
         second = scheduler_mod.tape_snapshot(CONV)
         assert second["offset"] == 4
-        assert second["events"][-2:] == [
+        # #1182 round 14: every served event rides its cumulative tape
+        # sequence (the client's drain dedups on it).
+        assert [
+            {k: v for k, v in ev.items() if k != "tape_seq"}
+            for ev in second["events"][-2:]
+        ] == [
             {"type": "text", "text": "pondering"},
             {"type": "done"},
         ]
+        assert [ev["tape_seq"] for ev in second["events"][-2:]] == [3, 4]
 
         # 3. THE BUG SHAPE: a reconnect reconciler holding the FIRST
         #    run's offset (2) polls the second run. The old buffer
@@ -1363,7 +1369,10 @@ async def test_rearm_retires_a_scheduled_buffer_when_the_conversation_is_claimed
         # The snapshot serves the interactive run's events, not the
         # retired scheduled buffer's.
         snap = scheduler_mod.tape_snapshot(CONV, after=7)
-        assert snap["events"] == [{"type": "thinking", "text": "interactive works"}]
+        # #1182 round 14: the served event rides its cumulative sequence.
+        assert snap["events"] == [
+            {"type": "thinking", "text": "interactive works", "tape_seq": 8}
+        ]
         assert snap["offset"] == 8
     finally:
         agent_loop._running_convs.discard(CONV)

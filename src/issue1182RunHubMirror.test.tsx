@@ -111,6 +111,17 @@ vi.mock('./api', async (importOriginal) => {
       tapeAttempts += 1
       tapeCalls.push(after)
       if (tapeFail) throw new Error('tape down')
+      // #1182 review round 14: every served event rides its tape
+      // sequence (scheduler._tape_append stamps tape_seq into the
+      // stored event) - the client's drain records it into the
+      // delivered-sequence dedup state. Fixtures that predate the
+      // stamp get their sequence derived from the window's position,
+      // exactly like the backend's clamp below.
+      const windowStart = Math.max(
+        0,
+        Math.min(after, tapeOffset) - Math.max(0, tapeOffset - tapeEvents.length),
+      )
+      const served = tapeEvents.slice(windowStart)
       return {
         running: tapeRunning,
         offset: tapeOffset,
@@ -132,11 +143,14 @@ vi.mock('./api', async (importOriginal) => {
         // clamp. A fixture whose events stop before the sequence still
         // serves the events it retains (the backend serves its window
         // [seq - len, seq); the mock's fixtures keep the tail shape).
-        events: tapeEvents.slice(
-          Math.max(
-            0,
-            Math.min(after, tapeOffset) - Math.max(0, tapeOffset - tapeEvents.length),
-          ),
+        events: served.map((ev, i) =>
+          typeof (ev as { tape_seq?: unknown }).tape_seq === 'number'
+            ? (ev as { tape_seq: number })
+            : // #1182 review round 14: the sequence is CUMULATIVE (the
+              // backend's counter never resets with the window) - a
+              // fixture whose window starts mid-sequence must stamp
+              // from the window's position, not from 1.
+              { ...ev, tape_seq: tapeOffset - served.length + i + 1 },
         ),
       }
     }),
@@ -555,17 +569,22 @@ describe('RunHubMirror (#1182)', () => {
     const useAgent = await mount()
     // The live mirror already wrote these chunks from socket frames
     // (no scheduled-fire row: the mirror's own tape writes are active).
-    emit(42, { type: 'thinking', text: 'mirror-written chunk' })
-    emit(42, { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } })
+    // #1182 round 14: the frames carry their tape sequences (the
+    // backend stamps every fanned-out event) - the delivered
+    // watermark follows them, which is what the drain's dedup reads.
+    emit(42, { type: 'thinking', text: 'mirror-written chunk' }, { tape_seq: 1 })
+    emit(42, { type: 'tool_start', name: 'bash', call_id: 't1', args: { command: 'ls' } }, { tape_seq: 2 })
     const afterLive = useAgent.getState().tapeByConv['42'] ?? ''
     expect(afterLive).toContain('mirror-written chunk')
     expect(afterLive).toContain('bash ls')
     // The tape holds NOTHING the client has not seen (the backend
     // cursor equals what the socket delivered): the first drain pulls
-    // with an empty answer.
+    // with an empty answer. #1182 round 14: the backend's sequence is
+    // 2 (the two events it recorded) - the empty response advances the
+    // contiguous cursor only through the delivered run.
     tapeRunning = true
     tapeEvents = []
-    tapeOffset = 0
+    tapeOffset = 2
     reconcileCalls[0]()
     await new Promise((r) => setTimeout(r, 50))
     const afterReconnect = useAgent.getState().tapeByConv['42'] ?? ''
@@ -576,10 +595,13 @@ describe('RunHubMirror (#1182)', () => {
     expect(afterReconnect.split('mirror-written chunk').length - 1).toBe(1)
     expect(afterReconnect.split('bash ls').length - 1).toBe(1)
     // A second reconnect is resume-mode off the cursor the drain set:
-    // nothing new, nothing appended, nothing lost.
+    // nothing new, nothing appended, nothing lost. #1182 round 14: the
+    // cursor is the CONTIGUOUS consumed offset - the empty response's
+    // offset (2) advances it through the delivered run, so the second
+    // pull resumes from 3.
     reconcileCalls[0]()
     await new Promise((r) => setTimeout(r, 50))
-    expect(tapeCalls).toEqual([0, 0])
+    expect(tapeCalls).toEqual([0, 3])
     expect(useAgent.getState().tapeByConv['42']).toBe(afterReconnect)
   })
 
@@ -613,7 +635,9 @@ describe('RunHubMirror (#1182)', () => {
     // A live frame lands after the first drain (the socket delivered
     // it; the backend's sequence moved to 3). The frame CARRIES its
     // tape sequence (the backend stamps it at fan-out - #1182 review
-    // round 12): the cursor advances to 3, past the live event.
+    // round 12). #1182 round 14: the frame does NOT move the catch-up
+    // cursor on its own - the cursor is the contiguous consumed offset,
+    // and the second pull resumes from the first RESPONSE's offset.
     emit(42, { type: 'thinking', text: 'live between reconnects' }, { tape_seq: 3 })
     await new Promise((r) => setTimeout(r, 20))
     // The second reconnect: the retained window is the backend's own
@@ -628,10 +652,12 @@ describe('RunHubMirror (#1182)', () => {
     tapeOffset = 3
     reconcileCalls[0]()
     await new Promise((r) => setTimeout(r, 50))
-    // The second pull resumed from the cursor the live frame moved it
-    // to (3) - not the first RESPONSE's 2. A cursor that lagged would
-    // re-fetch the second drain event AND the live event and double
-    // them (appendTape concatenates without dedup).
+    // #1182 round 14: the second pull resumes from the cursor the
+    // CONTIGUOUS rule set - the live frame's sequence (3) is the next
+    // after the first drain's offset (2), so it extends the run and
+    // the pull resumes from 4. The live event appears once regardless:
+    // it was written from the socket, and any drain re-serving its
+    // sequence would be dropped by the per-event dedup.
     expect(tapeCalls).toEqual([0, 3])
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     // The live event appears exactly once - the drain never re-delivered it.
@@ -677,8 +703,11 @@ describe('RunHubMirror (#1182)', () => {
     // keeps the sequence cumulative across runs (scheduler.py), so the
     // new run's events index AFTER the old run's three.
     // The frame carries its tape sequence (the backend stamps it at
-    // fan-out - #1182 review round 12): the cursor advances to 4, past
-    // the live event, without waiting for a RESPONSE.
+    // fan-out - #1182 review round 12). #1182 round 14: the frame
+    // raises the DELIVERED watermark to 4 and the CONTIGUOUS cursor
+    // follows it (4 is the sequence right after the first drain's
+    // offset 3 - no gap), so the next pull resumes from 5 and the
+    // window serves the new run's later events.
     emit(42, { type: 'thinking', text: 'new run opens' }, { tape_seq: 4 })
     await new Promise((r) => setTimeout(r, 20))
     // The second run's tape, in the backend's cumulative shape
@@ -702,6 +731,11 @@ describe('RunHubMirror (#1182)', () => {
       { type: 'tool_start', name: 'bash', call_id: 't2', args: { command: 'pwd' } },
     ]
     tapeOffset = 6
+    // #1182 round 14: the second run is LIVE again - the first run's
+    // terminal frame settled the mirror, and a drain against a
+    // running:false snapshot would take the FINISHED branch and drop
+    // the new run's placeholder before its events drain.
+    tapeRunning = true
     reconcileCalls[0]()
     await waitFor(() => {
       const tape = useAgent.getState().tapeByConv['42'] ?? ''
@@ -709,11 +743,10 @@ describe('RunHubMirror (#1182)', () => {
         throw new Error('the new run events were starved by the stale offset')
       }
     })
-    // The reconnect resumed from the cursor the live frame moved it to
-    // (4) - not from a reset 0, and not from the first drain's stale 3
-    // (which would re-fetch the live event and double it). The
-    // response's offset (6, past the new run's events) re-seeded the
-    // cursor for every later drain.
+    // #1182 round 14: the reconnect resumed from the CONTIGUOUS cursor
+    // (4 - the live frame's sequence extended the run with no gap).
+    // The window serves sequences 5-6; the response's offset (6, past
+    // the new run's events) re-seeds the cursor for every later drain.
     expect(tapeCalls).toEqual([0, 4])
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
     expect(tape).toContain('new run one')
@@ -1010,33 +1043,35 @@ describe('RunHubMirror (#1182)', () => {
   // ---- #1182 review round 11 (CodeRabbit) -------------------------------
 
 
-  it('the subscribe ack seeds the catch-up cursor so a live frame is never re-delivered', async () => {
-    // #1182 review round 11 (CodeRabbit, analysis-chain follow-up):
-    // the subscribe ack's tape_cursor seeds the client's catch-up
-    // offset when it has none yet. A live frame delivered before the
-    // first drain is past the ack's cursor (the backend's sequence
-    // moved when it recorded the event), so the first drain resumes
-    // from the seed and never re-fetches the live chunk - the
-    // in-flight ordering the erasure test could not reach.
+  it('the subscribe ack tip never seeds the catch-up cursor - a fresh client drains from 0 and dedup holds', async () => {
+    // #1182 review round 14 (CodeRabbit, "Do not use the tape tip as a
+    // new client's resume offset"): the ack's tape_cursor reports what
+    // the SERVER recorded, not what this client received - seeding the
+    // cursor from it skipped every event recorded before the
+    // subscription. The ack is informational now: the first drain
+    // pulls from 0, and the delivered-sequence dedup (the drained
+    // events' tape_seq records join the live frames' watermark) keeps
+    // the live-written chunk from being appended twice.
     const useAgent = await mount()
-    // The live frame lands first: the mirror writes it from the
-    // socket, the backend records it (sequence 1).
-    emit(42, { type: 'thinking', text: 'live before first drain' })
-    await new Promise((r) => setTimeout(r, 10))
-    // The subscribe ack arrives with the cursor past the live event.
+    // The backend already recorded the event BEFORE the subscription
+    // (sequence 1): the mirror never saw it live - this is the
+    // pre-subscription event the old tip-seed would have skipped.
+    tapeRunning = true
+    tapeEvents = [{ type: 'thinking', text: 'live before first drain' }]
+    tapeOffset = 1
+    // The subscribe ack arrives with the tip past the event - it must
+    // NOT move the cursor.
     emitAck({ type: 'subscribed', conversation_id: 42, tape_cursor: 1 })
-    await new Promise((r) => setTimeout(r, 10))
-    // The first drain pulls with the SEEDED cursor (1), not 0: the
-    // backend's window [1, seq) holds nothing new, and the offset
-    // re-seeds the cursor.
+    // The ack triggers the reconcile: the drain pulls from 0 (the
+    // contiguous cursor's start), recovers the event, and renders it.
     await waitFor(() => {
-      if (!tapeCalls.includes(1)) {
-        throw new Error(`the drain did not resume from the seeded cursor; calls: ${JSON.stringify(tapeCalls)}`)
+      const tape = useAgent.getState().tapeByConv['42'] ?? ''
+      if (!tape.includes('live before first drain')) {
+        throw new Error(`the pre-subscription event was skipped; tape: "${tape}"`)
       }
     })
+    expect(tapeCalls).toContain(0)
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
-    // The live chunk appears exactly once - the socket wrote it, the
-    // drain never re-delivered it.
     expect(tape.split('live before first drain').length - 1).toBe(1)
   })
 

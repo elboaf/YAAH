@@ -109,6 +109,11 @@ _TAPE_FIELDS = (
     # #93: ask_user's payload — without args the open chat cannot render the
     # question card, without call_id the answer cannot be routed back.
     "args", "call_id",
+    # #1182 review round 14: tool_result's duration feeds the chip's
+    # elapsed readout, and the mirror's catch-up drain renders tape
+    # events through tapeChunkForEvent - without the field the drained
+    # chip loses its duration the live path shows.
+    "duration_ms",
 )
 _TAPE_VALUE_CAP = 2000
 
@@ -313,6 +318,12 @@ def _tape_append(conv_id: int, event: dict):
         buf = _tape_buffers.setdefault(
             conv_id, {"seq": 0, "running": False, "events": []}
         )
+        # #1182 review round 14: the event carries its sequence on the
+        # wire - the client's catch-up drain records each drained
+        # event's sequence into its delivered-sequence dedup state, so
+        # a socket frame that lands AFTER the drain cannot append the
+        # same event a second time.
+        trimmed["tape_seq"] = buf["seq"] + 1
         buf["events"].append(trimmed)
         buf["seq"] += 1
         if len(buf["events"]) > TAPE_EVENT_CAP:
