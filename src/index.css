@@ -1107,3 +1107,217 @@ select optgroup { background: #1e1e1e; color: #a1a1aa; }
   max-width: none;
   height: auto;
 }
+
+/* ---- Phone pass (V2 + V3/V4 picks, 2026-12-13) --------------------------------
+   Two reactive changes below the 768px gate; the desktop layout (>=768px) is
+   untouched. Same contract as the #988/#1009 passes: width-gated, and every
+   desktop rule above still wins.
+
+   ① Composer pill (V2): the card becomes a single-line pill — the in-card
+      scope rail re-flows BELOW the card as the chip strip (mode dot, scope
+      chips, attach/mic glyph controls; the selects stay mounted, so the
+      a11y + test contracts hold), the placeholder clamps to one short line,
+      and the send button docks at the card's right edge, vertically centered
+      on the pill only.
+
+   ② Goal band (V3/V4): under the gate the goal surface is the collapsible
+      ledger band (.goals-band) mounted in-flow under the chat header —
+      collapsed it reports the tally + a 2px meter line, expanded it shows
+      the objective + checklist over the transcript. The floating overlay
+      stays the desktop surface. */
+@media (max-width: 767.5px) {
+  /* --- ① composer pill ----------------------------------------------- */
+  .imp-composer-zone { padding: 8px; }
+
+  /* The card becomes the pill: fully rounded, single-line editor, right pad
+     reserved for the docked send button. */
+  .imp-composer-zone .imp-composer {
+    position: relative;
+    border-radius: 22px;
+    padding: 0 48px 0 10px;
+    min-height: 48px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Placeholder: one clamped line, quiet ink (≥4.5:1 on the card floor).
+     The span wrapper is the hook — the editor content starts hidden by the
+     clamp only while empty; typing replaces the node so the clamp lifts. */
+  .imp-composer-zone .imp-ph {
+    min-height: 46px !important;
+    max-height: 46px !important;
+    overflow: hidden !important;
+    padding: 0.7rem 0.25rem !important;
+  }
+  .imp-composer-zone .composer-placeholder {
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    font-size: 0.875rem;
+    line-height: 1.45;
+    color: #8a8a8a;
+    pointer-events: none;
+  }
+
+  /* Chip strip: the rail row leaves the pill and re-enters as a single
+     non-wrapping strip below it. The mode dot leads; the pickers box goes
+     transparent; the glyph controls ride the 44px tap floor. */
+  .imp-composer-zone .imp-rail-row {
+    order: 2;
+    align-items: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 4px 4px 2px 10px;
+    border-top: 0;
+    flex-wrap: nowrap;
+  }
+  .imp-composer-zone .imp-rail-row > .relative:first-child {
+    flex: 0 0 auto;
+  }
+  /* Scope chips: each picker reads as a bordered chip; the dot separators
+     drop out (the chip borders are the separators). */
+  .imp-composer-zone .imp-rail-row > div:nth-child(2) {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    background: transparent !important;
+    padding: 0 !important;
+  }
+  .imp-composer-zone .imp-dotsep { display: none; }
+  /* The strip fits 390px: the row never wraps, the three chips share the
+     space left of the glyph buttons, and a long pick ellipses inside its
+     chip instead of pushing the strip wider (the open select still shows
+     the full value; the marquee mirror carries the overflow scroll). */
+  .imp-composer-zone [data-picker-row] {
+    flex-wrap: nowrap;
+    row-gap: 0;
+    gap: 5px;
+    width: 100%;
+    min-width: 0;
+  }
+  .imp-composer-zone .imp-picker {
+    border: 1px solid #3f3f46;
+    border-radius: 10px;
+    background: rgba(27, 27, 27, 0.6);
+    flex: 0 1 auto;
+  }
+  /* Chip sizing: the model chip leads with a floor so it never collapses
+     below a readable label; effort and sub-agent shrink first when the
+     strip is tight. Every select caps and ellipses inside its chip. */
+  .imp-composer-zone .imp-picker--grow { flex: 1 1 auto; min-width: 5.5rem; }
+  .imp-composer-zone .imp-picker:not(.imp-picker--grow) { flex: 0 1 auto; min-width: 0; }
+  .imp-composer-zone .imp-picker select {
+    width: auto;
+    max-width: 7.5rem;
+    background: transparent;
+    border: 0;
+    padding: 3px 8px;
+    font-size: 10px;
+    text-overflow: ellipsis;
+  }
+  .imp-composer-zone .imp-picker--grow select { max-width: 10rem; }
+  .imp-composer-zone .imp-marquee {
+    font-size: 10px;
+    padding-left: 8px; /* matches the select's chip padding */
+    text-overflow: ellipsis;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .imp-composer-zone .imp-marquee-wrap { border-radius: 9px; }
+  .imp-composer-zone .imp-rail-row .imp-rail-actions {
+    flex: 0 0 auto;
+    margin-left: auto;
+  }
+  .imp-composer-zone .imp-rail-row .imp-rail-actions button {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* Send: out of the rail, docked at the pill's right edge. The rail row is
+     a child of the card, so centering on the card would drop the button
+     over the chip strip; the dock instead pins to the editor's band — the
+     card's first 46px — by top offset, not transform. */
+  .imp-composer-zone .imp-send,
+  .imp-composer-zone .imp-stop-square {
+    position: absolute;
+    right: 4px;
+    top: 4px;
+    width: 44px;
+    height: 44px;
+    margin: 0;
+    border: 0;
+    border-radius: 50%;
+  }
+  .imp-composer-zone .imp-send {
+    color: #3b82f6;
+    background: rgba(37, 99, 235, 0.12);
+  }
+  .imp-composer-zone .imp-send:disabled {
+    color: #555555;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid #3f3f46;
+  }
+  .imp-composer-zone .imp-send:not(:disabled) { animation: none; }
+  .imp-composer-zone .imp-send:not(:disabled):active { transform: scale(0.94); }
+  .imp-composer-zone .imp-stop-square { color: #d4d4d4; }
+
+  /* --- ② goal band ---------------------------------------------------- */
+  .goals-band {
+    position: relative;
+    background: rgba(27, 27, 27, 0.425);
+    border: 0;
+    border-top: 1px solid #333333;
+    border-bottom: 1px solid #333333;
+    border-radius: 0;
+  }
+  .goals-band-head {
+    width: 100%;
+    background: none;
+    border: 0;
+    cursor: pointer;
+    text-align: left;
+    min-height: 34px;
+    padding: 6px 12px;
+  }
+  .goals-band-head:hover .goals-title { color: #d4d4d4; }
+  .goals-chev {
+    margin-left: 6px;
+    color: #555555;
+    letter-spacing: 0;
+  }
+  .goals-band-sheet {
+    display: none;
+    padding: 2px 12px 10px;
+    max-height: 40dvh;
+    overflow-y: auto;
+  }
+  .goals-band--open .goals-band-sheet { display: block; }
+  /* The meter lives in the band as the 2px bottom line. */
+  .goals-band .goals-band-meter {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    margin: 0;
+    height: 2px;
+    background: #333333;
+  }
+  .goals-band-obj {
+    font-family: "JetBrains Mono", Consolas, monospace;
+    font-size: 12px; /* phone type bump */
+    line-height: 1.5;
+    color: #b8b8b8;
+    padding: 6px 0 8px;
+    overflow-wrap: break-word;
+    white-space: pre-wrap;
+  }
+  .goals-band-list { list-style: none; padding: 0; }
+  .goals-band-list .goals-row {
+    padding: 5px 0;
+    font-size: 12px; /* phone type bump */
+  }
+  .goals-band-list .goals-row + .goals-row {
+    border-top: 1px solid rgba(51, 51, 51, 0.5);
+  }
+}

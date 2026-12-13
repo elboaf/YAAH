@@ -38,3 +38,20 @@ if (typeof globalThis.Range !== 'undefined' && typeof globalThis.Range.prototype
     return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 } as DOMRect
   }
 }
+
+// jsdom does not implement window.matchMedia. Components that gate layout
+// on viewport width (the phone pass, #988 follow-ups) read it at mount;
+// absent, they throw TypeError and fail unrelated tests. Provide the
+// minimal MediaQueryList contract: always-unmatched, no listeners.
+if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
+  window.matchMedia = ((query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addListener: () => {}, // deprecated but still called by some libs
+    removeListener: () => {}, // deprecated but still called by some libs
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  })) as unknown as typeof window.matchMedia
+}

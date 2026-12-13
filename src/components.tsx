@@ -1541,6 +1541,8 @@ export function GoalOverlay({
   iteration,
   todos,
   onClose,
+  onToggle,
+  open = false,
   variant = 'overlay',
 }: {
   objective: string
@@ -1553,22 +1555,55 @@ export function GoalOverlay({
   /** Dismiss is an overlay affordance; the inline card (remote transcript)
    *  has no close. Omitting it drops the × button. */
   onClose?: () => void
+  /** Band variant (phone pass): the header toggle flips the sheet open /
+   *  collapsed. The overlay/inline shells ignore it. */
+  onToggle?: () => void
+  /** Band sheet visibility (phone pass only). */
+  open?: boolean
   /** `overlay` = floating card top-right (local chat); `inline` = in-flow
-   *  card at the top of the transcript (remote twin). One shell, two mounts
-   *  (design sign-off 2026-12-02). */
-  variant?: 'overlay' | 'inline'
+   *  card at the top of the transcript (remote twin); `band` = phone pass
+   *  (V3/V4 pick, 2026-12-13): a collapsible ledger band under the chat
+   *  header — collapsed it reports the tally + a 2px meter, expanded it
+   *  shows the objective and checklist over the transcript. Same shell,
+   *  same state colors, one extra mount. */
+  variant?: 'overlay' | 'inline' | 'band'
 }) {
   const completedCount = todos.filter((t) => t.status === 'completed').length
+  const doneShare = todos.length ? (completedCount / todos.length) * 100 : 0
   return (
     <div
       className={`goals-card ${
         variant === 'inline'
           ? 'mb-2'
-          : 'fixed right-5 top-5 z-[60] w-[min(340px,90vw)] flex flex-col max-h-[min(calc(100vh-7rem),calc(100dvh-7rem))]'
+          : variant === 'band'
+            ? 'goals-band' + (open ? ' goals-band--open' : '')
+            : 'fixed right-5 top-5 z-[60] w-[min(340px,90vw)] flex flex-col max-h-[min(calc(100vh-7rem),calc(100dvh-7rem))]'
       }`}
       role="status"
       aria-label="Goal checklist"
     >
+      {/* Phone band (V3/V4): the header IS the toggle. The caret flips with
+          the state; the count and the meter line report progress while the
+          sheet below stays collapsed to zero. */}
+      {variant === 'band' ? (
+        <button
+          type="button"
+          className="goals-head goals-band-head"
+          aria-expanded={open}
+          aria-label={open ? 'Collapse goal checklist' : 'Expand goal checklist'}
+          onClick={() => onToggle?.()}
+        >
+          <span aria-hidden="true" className="goals-caret">◆</span>
+          <span className="goals-title">goal</span>
+          {iteration > 1 && (
+            <span className="goals-sub goals-sub--sky">iteration {iteration}</span>
+          )}
+          {todos.length > 0 && (
+            <span className="goals-count">{completedCount}/{todos.length} done</span>
+          )}
+          <span aria-hidden="true" className="goals-chev">{open ? '▴' : '▾'}</span>
+        </button>
+      ) : (
       <div className="goals-head">
         <span aria-hidden="true" className="goals-caret">◆</span>
         <span className="goals-title">goal</span>
@@ -1589,6 +1624,40 @@ export function GoalOverlay({
           </button>
         )}
       </div>
+      )}
+      {/* Band variants carry the objective + checklist in a collapsible
+          sheet; the meter stays in the band head as the 2px bottom line.
+          The overlay/inline shell keeps the original meter markup. */}
+      {variant === 'band' ? (
+        <div className="goals-band-sheet">
+          <div className="goals-band-obj">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
+          <ul className="goals-band-list">
+            {todos.map((t, i) => (
+              <li key={i} className="goals-row">
+                <span aria-hidden="true" className={`goals-box goals-box--${t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'work' : 'pend'}`} />
+                <span
+                  className={`min-w-0 break-words ${
+                    t.status === 'completed'
+                      ? 'goals-text--done'
+                      : t.status === 'in_progress'
+                        ? 'goals-text--work'
+                        : 'goals-text--pend'
+                  }`}
+                >
+                  {t.content}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="goals-meter goals-band-meter" aria-hidden="true">
+            <div className="goals-meter-fill" style={{ width: `${doneShare}%` }} />
+            {completedCount < todos.length && (
+              <div className="goals-meter-tip" style={{ left: `calc(${doneShare}% - 2px)` }} />
+            )}
+          </div>
+        </div>
+      ) : (
+      <>
       {/* Design sign-off 2026-12-02 ("Instrument"): the 2px meter reports the
           same tally the header counts — fill = done share in the done-state
           emerald, tip = work in progress in working amber. Hueless when the
@@ -1634,6 +1703,8 @@ export function GoalOverlay({
           </li>
         ))}
       </ul>
+      </>
+      )}
     </div>
   )
 }
@@ -8199,6 +8270,22 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
   // Floating goal-checklist overlay is dismissable; it only shows once a
   // checklist exists (#892: it is now the only goal surface in the local chat).
   const [showGoalOverlay, setShowGoalOverlay] = useState(false)
+  // Phone pass (V3/V4 pick, 2026-12-13): below the small-screen gate the
+  // goal surface is a collapsible ledger band under the header instead of
+  // the floating card. The band starts collapsed; the meta-row "goal · n/m"
+  // chip toggles it. On phones the band's toggle replaces dismissal, so the
+  // auto-open effect below stays dormant there (a fresh checklist surfaces
+  // by expanding the band, not by covering the transcript).
+  const [isPhone, setIsPhone] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(max-width: 767.5px)').matches,
+  )
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767.5px)')
+    const onChange = (e: MediaQueryListEvent) => setIsPhone(e.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  const [goalBandOpen, setGoalBandOpen] = useState(false)
   const error = useError()
   const pendingQuestion = useAgent((s) => {
     const key = s.bufferKey()
@@ -8606,15 +8693,16 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       // checklist is already present.
       openedForConvRef.current = key
       dismissedRef.current = false
-      if (hasChecklist) setShowGoalOverlay(true)
+      if (hasChecklist && !isPhone) setShowGoalOverlay(true)
       return
     }
     // Same conversation as when we opened. Reopen on a checklist replacement
     // only if the user has not dismissed it; otherwise leave it dismissed.
-    if (hasChecklist && !dismissedRef.current) {
+    // Phones: the band is the surface — never force it open (V3/V4 pick).
+    if (hasChecklist && !dismissedRef.current && !isPhone) {
       setShowGoalOverlay(true)
     }
-  }, [todos, conversationId])
+  }, [todos, conversationId, isPhone])
   // Persist the toggle; the backend merges it into voice.tts_enabled.
   const toggleTts = () => {
     const next = !ttsEnabled
@@ -8742,10 +8830,21 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
           </div>
         )}
       </div>
-      {/* #855: floating multi-goal checklist overlay — the single goal surface
-          in the local chat (#892). Renders once a checklist exists; dismissable;
-          the live store keeps it in sync. */}
-      {showGoalOverlay && todos && todos.length > 0 && (
+      {/* #855/#892: the single goal surface in the local chat. Phones get
+          the collapsible ledger band (V3/V4 pick); wider screens keep the
+          floating overlay. The band mounts in-flow under the header — the
+          transcript scrolls beneath it. */}
+      {isPhone && todos && todos.length > 0 ? (
+        <GoalOverlay
+          objective={objectiveText}
+          summary={objectiveSummary}
+          iteration={goalIterationCount(messages)}
+          todos={todos}
+          variant="band"
+          open={goalBandOpen}
+          onToggle={() => setGoalBandOpen((o) => !o)}
+        />
+      ) : (!isPhone && showGoalOverlay && todos && todos.length > 0 && (
         <GoalOverlay
           objective={objectiveText}
           summary={objectiveSummary}
@@ -8753,7 +8852,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
           todos={todos}
           onClose={() => setShowGoalOverlay(false)}
         />
-      )}
+      ))}
       {error && (
         <div className="status-strip status-strip--error">{error}</div>
       )}
@@ -8825,11 +8924,11 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
         goalButton={
           todos && todos.length > 0 && (
             <button
-              onClick={() => setShowGoalOverlay((o) => !o)}
+              onClick={() => (isPhone ? setGoalBandOpen((o) => !o) : setShowGoalOverlay((o) => !o))}
               title="Show goal checklist"
               aria-label="Show goal checklist"
               className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-mono ${
-                showGoalOverlay ? 'bg-zinc-800 text-zinc-200' : 'text-zinc-500 hover:text-zinc-300'
+                (isPhone ? goalBandOpen : showGoalOverlay) ? 'bg-zinc-800 text-zinc-200' : 'text-zinc-500 hover:text-zinc-300'
               }`}
             >
               goal · {todos.filter((t) => t.status === 'completed').length}/{todos.length}
@@ -10534,7 +10633,7 @@ export function Composer({
 
   return (
     <div
-      className="flex justify-center p-3"
+      className="imp-composer-zone flex justify-center p-3"
       onDragOver={(e) => {
         e.preventDefault()
         setDragOver(true)
@@ -10839,9 +10938,16 @@ export function Composer({
 
                   ? 'This is an agent chat — messages become standing instructions (they never start a run)'
 
-                  : 'Describe a task... (drop/paste/attach images or text files; type / to load a skill)'
+                  : 'Describe a task… (drop/paste/attach images or text files; type / to load a skill)'
 
           }
+          /* Phone pass (V2 pick): the pill's single-line editor clips the
+             long placeholder; a short hint is set under the small-screen
+             gate in index.css (.imp-composer-zone .composer-placeholder).
+             The full hint stays the desktop + a11y text. The hook class
+             rides the styled wrapper (className), which carries the inline
+             size contract the gate overrides. */
+          className="imp-ph"
 
           onKeyDown={(e) => {
 
@@ -10991,13 +11097,20 @@ export function Composer({
 
         />
 
-        <div className="imp-scope-rail">
+        {/* #988 phone pass (V2 pick, 2026-12-13): the scope rail doubles as
+            the pill's chip strip below the small-screen gate — the rail row
+            renders under the card (index.css order), showing the mode dot,
+            the three scope labels, and the attach/mic glyph controls. The
+            in-card rail (pickers + send) collapses to zero height there;
+            the selects stay mounted, so the a11y + test contracts hold and
+            the rail's open-gesture hooks keep working. Desktop untouched. */}
+        <div className="imp-scope-rail imp-rail-row" data-scope-rail>
 
           <AccessModeControl />
 
           <ChatScopePickers />
 
-          <div className="ml-auto flex items-center gap-1">
+          <div className="imp-rail-actions ml-auto flex items-center gap-1">
 
             {!streaming && input.trim().length > 0 && (
 
