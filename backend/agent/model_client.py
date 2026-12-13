@@ -241,13 +241,20 @@ _shared_clients: dict[int, httpx.AsyncClient] = {}
 
 
 def retire_loop_client(loop: asyncio.AbstractEventLoop) -> None:
-    """Close and drop that loop's shared client. Call from the loop's own
-    thread just before the loop closes (the LAN listener's _serve teardown
-    is the only loop with a finite lifetime today). Without this, a
-    disable/re-enable of LAN hosting leaves the dead loop's client in the
-    map forever: its keep-alive sockets are never closed, and a re-enable
-    builds a second client on the replacement loop. A live loop's client
-    is never touched - reuse continues for as long as the loop runs."""
+    """Close and drop that loop's shared client ON THAT LOOP, before the
+    loop closes. Call from the serving loop's own thread while the loop
+    can still run tasks (the LAN listener's _serve teardown is the only
+    loop with a finite lifetime today). Without this, a disable/re-enable
+    of LAN hosting leaves the dead loop's client in the map forever: its
+    keep-alive sockets are never closed, and a re-enable builds a second
+    client on the replacement loop. A live loop's client is never
+    touched - reuse continues for as long as the loop runs.
+
+    The close MUST run on the serving loop: a helper loop in the same
+    thread cannot run while the serving loop is running, and the serving
+    loop is already closed by the time a thread-level teardown could
+    observe it - the serving loop itself is the only place the client's
+    bound resources can be released cleanly."""
     client = _shared_clients.pop(id(loop), None)
     if client is None:
         return
@@ -255,17 +262,11 @@ def retire_loop_client(loop: asyncio.AbstractEventLoop) -> None:
     if aclose is None:
         return
     try:
-        # The serving thread owns this loop; spin a private loop to run
-        # aclose() to completion before the serving loop closes. A
-        # transport-finalization hiccup must never break the teardown
-        # path: the map entry is already dropped, so worst case is an
-        # unclosed socket on a loop that is going away anyway.
-        helper = asyncio.new_event_loop()
-        try:
-            helper.run_until_complete(aclose())
-        finally:
-            helper.close()
+        loop.run_until_complete(aclose())
     except Exception as e:  # noqa: BLE001 - teardown must not raise
+        # The map entry is already dropped; a transport-finalization
+        # hiccup leaves an unclosed socket on a loop that is going away
+        # anyway, but must never break the teardown path.
         log.warning("retiring loop client failed: %s", e)
 
 

@@ -236,3 +236,137 @@ def test_retire_survives_close_failure(_pin_close_tracking, monkeypatch):
     finally:
         loop.close()
     assert mc._shared_clients == {}
+
+
+# ---- #1187 review round 2: lifecycle THROUGH _LanServer._serve ----------
+#
+# The round-1 tests called retire_loop_client() directly. The reviewer's
+# counter was right that this does not exercise the serving loop itself:
+# uvicorn 0.32's server.run() wraps serve() in asyncio.run(), which
+# creates and closes ITS OWN loop - retiring the thread's loop would
+# target the wrong one. _serve now drives serve() on the loop it created,
+# and these tests pin that contract through the real _serve path.
+
+
+class _ServeTrackingServer:
+    """Stands in for uvicorn.Server: records which loop serve() ran on,
+    then exits like a stopped listener."""
+
+    def __init__(self, config=None):
+        self.config = config
+        self.should_exit = False
+        self.force_exit = False
+        self.started = True
+        self.served_on = None
+        self.factory_saw = None
+
+    async def serve(self, loop_factory=None):
+        self.served_on = asyncio.get_running_loop()
+        self.factory_saw = loop_factory
+
+    def run(self):  # pragma: no cover - _serve must NOT call run() anymore
+        raise AssertionError("server.run() must not be used: it hides the loop")
+
+
+def test_serve_retires_the_client_on_the_serving_loop(_pin_close_tracking):
+    """Through the real _serve: a model call pools a client onto the
+    serving loop, the listener stops, and the client is closed AND the
+    map entry removed before the loop goes away."""
+    from backend.agent import lan_host
+
+    server = _ServeTrackingServer()
+    mgr = lan_host._LanServer()
+
+    original_serve = _ServeTrackingServer.serve
+
+    async def _serve_and_call(self, loop_factory=None):
+        self.served_on = asyncio.get_running_loop()
+        self.factory_saw = loop_factory
+        # A model call on the serving loop pools its client.
+        mc._new_client()
+
+    _ServeTrackingServer.serve = _serve_and_call
+    try:
+        mgr._serve(server)
+    finally:
+        _ServeTrackingServer.serve = original_serve
+
+    assert server.served_on is not None, "serve() never ran"
+    assert not server.served_on.is_closed(), "_serve closed the loop itself"
+    assert mc._shared_clients == {}, (
+        "the serving loop's client survived _serve teardown - the "
+        "retire targeted the wrong loop or never ran"
+    )
+    closed = [c for c in _CloseTrackingClient.instances if c.closed]
+    assert len(closed) == 1, "the serving loop's client was not closed"
+
+
+def test_lan_restart_leaves_no_stale_client(_pin_close_tracking):
+    """The disable/re-enable shape: first listener serves and is retired,
+    the replacement listener serves on a NEW loop. After the restart the
+    map holds exactly one client - the replacement loop's - and the dead
+    loop's was closed."""
+    from backend.agent import lan_host
+
+    first = _ServeTrackingServer()
+    second = _ServeTrackingServer()
+    servers = [first, second]
+
+    original_serve = _ServeTrackingServer.serve
+
+    async def _serve_and_call(self, loop_factory=None):
+        self.served_on = asyncio.get_running_loop()
+        self.factory_saw = loop_factory
+        mc._new_client()
+
+    _ServeTrackingServer.serve = _serve_and_call
+    try:
+        mgr = lan_host._LanServer()
+        mgr._serve(first)   # listener #1 serves, stops, retires
+        mgr._serve(second)  # listener #2 (the re-enable) serves, retires
+    finally:
+        _ServeTrackingServer.serve = original_serve
+
+    assert first.served_on is not second.served_on, (
+        "the replacement listener must serve on a new loop"
+    )
+    # Both retired: the map is empty after both teardowns, and every
+    # client that was built got closed.
+    assert mc._shared_clients == {}
+    assert all(c.closed for c in _CloseTrackingClient.instances), (
+        "a retired loop's client was never closed"
+    )
+    assert len(_CloseTrackingClient.instances) == 2
+
+
+def test_retire_closes_on_the_serving_loop_not_a_helper(_pin_close_tracking):
+    """retire_loop_client runs the close ON the passed loop (run_until_
+    complete), not on a private helper loop - a helper cannot run while
+    the serving loop is running in the same thread, and by thread-level
+    teardown the serving loop is already closed."""
+    loops_that_ran = []
+
+    loop = asyncio.new_event_loop()
+    real_ruc = loop.run_until_complete
+
+    def _spy(coro):
+        loops_that_ran.append(asyncio.get_event_loop())
+        return real_ruc(coro)
+
+    try:
+        async def _use():
+            return mc._new_client()
+
+        client = loop.run_until_complete(_use())
+        loops_that_ran.clear()
+        loop.run_until_complete = _spy
+        mc.retire_loop_client(loop)
+    finally:
+        loop.run_until_complete = real_ruc
+        loop.close()
+
+    assert client.closed
+    assert mc._shared_clients == {}
+    # The spy proves retire drove the close through the serving loop's
+    # own run_until_complete (no helper loop was involved).
+    assert len(loops_that_ran) == 1

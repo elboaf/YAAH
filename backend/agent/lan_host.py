@@ -694,7 +694,22 @@ class _LanServer:
             self._start_error = f"{exc_type.__name__}: {exc}"
 
         try:
-            server.run()
+            # Drive serve() on OUR loop, not server.run(): uvicorn 0.32's
+            # run() wraps serve() in asyncio.run(), which creates and
+            # CLOSES its own loop - model calls would then pool onto a
+            # loop we never see, and the retire below would target the
+            # wrong one (PR #1187 review). loop_factory pins the factory
+            # to this exact loop on every installed uvicorn (0.32's
+            # serve() raises TypeError on the kwarg and we fall back to
+            # the plain call, whose asyncio.run() lands on this loop
+            # because it is already set current on this thread), so the
+            # serving loop is the one created here - on every version.
+            # lifespan="off" (set in start()) keeps uvicorn from closing
+            # the loop from under us.
+            try:
+                loop.run_until_complete(server.serve(loop_factory=lambda: loop))
+            except TypeError:
+                loop.run_until_complete(server.serve())
         except SystemExit as e:
             # uvicorn exits non-zero on a failed bind (address in use...)
             if int(e.code or 0) != 0:
@@ -708,7 +723,8 @@ class _LanServer:
                 _capture(type(e), e, None)
         finally:
             # #1187 review: this thread loop is finite - retire its shared
-            # model client (close + drop) before the loop goes away, so a
+            # model client (close + drop, ON this loop, while it can still
+            # run the close) before the loop goes away, so a
             # disable/re-enable of LAN hosting neither leaks the dead
             # loop's keep-alive sockets nor leaves a stale entry behind.
             from backend.agent import model_client as _mc
