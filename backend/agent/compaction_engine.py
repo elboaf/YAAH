@@ -231,11 +231,9 @@ def _round_text(round_rows: list[dict]) -> str:
     for r in round_rows:
         role = r.get("role")
         content = r.get("content")
-        if role == "assistant" and content:
-            parts.append(content.strip())
         if role == "assistant":
-            # (continues below - the tool-call serializer is NOT exclusive
-            # to the empty-content case anymore; #1199 review)
+            if content:
+                parts.append(content.strip())
             # #1199 review: an assistant emission can carry BOTH text and
             # tool calls; the old exclusive branches counted only one. The
             # next provider prompt still contains the full call arguments,
