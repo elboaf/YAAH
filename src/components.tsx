@@ -5992,6 +5992,72 @@ export function RunHubMirror() {
     const advanceContiguous = (upto: number) => {
       while (contiguousSeq + 1 <= upto) contiguousSeq += 1
     }
+    // #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+    // to a backend instance"): the tape sequences and the hub cursor are
+    // process-memory, so a backend restart starts sequences at 0 while
+    // this client's watermarks survive in the page - the next run's
+    // frames at or below the old watermark would be discarded and the
+    // run would render dead until a page reload. The backend stamps its
+    // instance epoch on every tape-carrying frame and on the subscribe
+    // ack; a frame or ack from a DIFFERENT epoch means the sequences
+    // this client holds are meaningless - reset both cursors (the tape
+    // retains the events, so the next catch-up pulls from 0 and the
+    // run renders live without a reload). The first epoch seen is
+    // adopted silently (a fresh page has no watermarks to invalidate).
+    let backendEpoch: string | null = null
+    const noteEpoch = (epoch: unknown): boolean => {
+      if (typeof epoch !== 'string' || epoch === '') return false
+      if (backendEpoch === null) {
+        backendEpoch = epoch
+        return false
+      }
+      if (epoch === backendEpoch) return false
+      // Epoch changed: the backend restarted. Both cursors and the
+      // watermark go - the retained tape is the catch-up source.
+      backendEpoch = epoch
+      deliveredSeq = -1
+      contiguousSeq = -1
+      return true
+    }
+    // #1182 review round 14 (CodeRabbit, "The mirrored reply shows
+    // without its triggering prompt during the run"): a mirrored run's
+    // rows stream in from the hub, but the TURN's persisted rows (the
+    // triggering prompt and everything before it) live only on the REST
+    // side - a second client watching the run sees the reply without
+    // its prompt until the terminal reload. One mid-run history pull
+    // per mirrored run merges them: the pull rides the SAME loadHistory
+    // path as every other history load, so the conversation's protected
+    // mirrored tail rides across the merge (the round-11/14 protection)
+    // and the run's live rows stay the tail. The bot's correction is
+    // honored: the merge must not fight the store's running-guard - the
+    // pull is the guard's own escape hatch (protected ids), never a
+    // wholesale replace.
+    let mirrorPromptPulled = false
+    const pullMirroredPrompt = () => {
+      if (mirrorPromptPulled) return
+      mirrorPromptPulled = true
+      getMessages(conversationId)
+        .then((rows) => {
+          const st = useAgent.getState()
+          // The run may have settled while the pull was in flight:
+          // the terminal path's own load already merged the persisted
+          // rows - this one is redundant, skip it.
+          const status = st.statusByConv[key]
+          if (status !== 'thinking' && status !== 'running-tool') return
+          // The merge rides the SAME protection every mid-run history
+          // load carries: the conversation's marked mirrored rows ride
+          // across the rebuild, so the pull ADDS the persisted rows
+          // (the triggering prompt) without dropping the live tail.
+          // (A bare loadHistory would trip the store's running-guard
+          // and skip entirely - the guard's skip is the wholesale-
+          // replace protection the merge must not fight.)
+          const marked = st.mirroredAssistantIds.filter(
+            (id) => st.mirroredOwnerByConv[id] === key
+          )
+          st.loadHistory(conversationId, rows, { preserveIds: marked })
+        })
+        .catch(() => {})
+    }
     // #1182 review round 10 (CodeRabbit, gap 1): the cursor is the
     // OFFSET THE TAPE RESPONSE reports - the backend's own cumulative
     // sequence. #1182 review round 12 (CodeRabbit, "tapeOffset does
@@ -6042,6 +6108,9 @@ export function RunHubMirror() {
         // run in the same conversation must open a NEW row - streaming
         // into the removed id would be silently dropped (#1182 review).
         curId = null
+        // Round 14: the next mirrored run gets its own mid-run prompt
+        // pull (the flag is per-run; the terminal load merged this one).
+        mirrorPromptPulled = false
         // NOTE: the narration-silence marker is NOT cleared here. The
         // run-end narration effect (ChatPanel) fires on this same
         // terminal frame with the marker still set - clearing it here
@@ -6111,6 +6180,10 @@ export function RunHubMirror() {
       // deliveredSeq (updated at the frame's end below) so a frame the
       // tape never recorded (no tape_seq) always renders.
       {
+        // Round 14: the epoch check runs FIRST - a frame from a new
+        // backend instance resets the watermarks, so its (small)
+        // sequence is never compared against the old instance's.
+        noteEpoch((frame as { epoch?: unknown }).epoch)
         const frameSeq = (frame as { tape_seq?: number }).tape_seq
         if (typeof frameSeq === 'number' && frameSeq <= deliveredSeq) return
       }
@@ -6137,6 +6210,10 @@ export function RunHubMirror() {
         // strip here too (the local-send clear never runs on a mirror).
         st.setError(key, null)
         curId = st.appendMirroredAssistantPlaceholder(key)
+        // Round 14: the run's first frame on this client - merge the
+        // turn's persisted rows (the triggering prompt) into the buffer
+        // so the mirrored reply does not show without its prompt.
+        pullMirroredPrompt()
       }
       // NOTE: the mirror never sets runLiveByConv - that flag means
       // "THIS client owns the initiating NDJSON stream", and setting
@@ -6347,7 +6424,7 @@ export function RunHubMirror() {
         // offset - a fresh client polls from 0 (the ack's tip is no
         // longer a seed), and the gap re-pull below recovers any
         // missed range against the delivered watermark.
-        const after0 = contiguousSeq + 1
+        let after0 = contiguousSeq + 1
         const pull = getAgentTape(
           conversationId,
           after0,
@@ -6404,6 +6481,16 @@ export function RunHubMirror() {
             // still reads run status and reconciles history; only the
             // telemetry append is skipped. (The live mirror handler
             // carries the same guard - this is its reconnect twin.)
+            // #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+            // to a backend instance"): the snapshot's epoch is the REST-side
+            // reset signal - a response from a DIFFERENT backend instance
+            // (a restart: the sequences start at 0 again) invalidates both
+            // cursors, so this response's events are drained from scratch
+            // (the retained tape is the catch-up source) instead of being
+            // compared against the old instance's watermarks.
+            if (noteEpoch(tape?.epoch) && typeof tape?.offset === 'number') {
+              after0 = tape.offset
+            }
             const scheduledOwnsTape = useAgent.getState().agents.some(
               (a) => a.running && a.conversation_id === conversationId,
             )
@@ -6636,6 +6723,13 @@ export function RunHubMirror() {
     const offReconnect = hubOnReconnect(() => startReconcile())
     const offAck = hubOnAck((frame) => {
       if (frame.type === 'subscribed' && frame.conversation_id === conversationId) {
+        // #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+        // to a backend instance"): the ack's epoch is the primary reset
+        // signal - a subscribe answered by a DIFFERENT backend instance
+        // (a restart) means this client's cursors are meaningless against
+        // the new instance's sequences; reset both before the reconcile
+        // so its first drain pulls the retained tape from the start.
+        noteEpoch(frame.epoch)
         // #1182 review round 14 (CodeRabbit, "Do not use the tape tip
         // as a new client's resume offset"): the ack's tape_cursor is
         // INFORMATIONAL only - it reports what the SERVER recorded,

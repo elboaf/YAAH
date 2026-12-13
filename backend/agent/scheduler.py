@@ -137,8 +137,15 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     A client that subscribes mid-run seeds its catch-up cursor past the
     question's tool_start, so the question reducer never sees it - the
     snapshot is the hydration source. The payload is the question's
-    registration data (call_id, args), never the answer."""
+    registration data (call_id, args), never the answer.
+
+    #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped to
+    a backend instance"): the snapshot also carries the backend epoch.
+    A client whose cursors came from a DIFFERENT instance (a restart:
+    the sequences start at 0 again) resets both cursors on this signal
+    instead of discarding the new run's frames."""
     from backend.agent.loop import agent_is_running, pending_question_snapshot
+    from backend.agent.hub import BACKEND_EPOCH
 
     # #1182 review round 11 (CodeRabbit): the events slice and the offset
     # are captured as ONE step under the tape lock - a writer on another
@@ -148,6 +155,7 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     with _tape_lock:
         snap = _tape_snapshot_locked(conv_id, after)
     snap["pending_question"] = pending_question_snapshot(conv_id)
+    snap["epoch"] = BACKEND_EPOCH
     return snap
 
 

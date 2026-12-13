@@ -37,7 +37,7 @@ let reconcileCalls: Array<() => void> = []
 // #1182 review round 11: the subscribe-ack feed (hubOnAck). Each test
 // programs it; `emitAck` pushes an ack frame into every listener.
 let ackListeners: Array<(f: { type: string; conversation_id: number; tape_cursor?: number }) => void> = []
-function emitAck(frame: { type: string; conversation_id: number; tape_cursor?: number }) {
+function emitAck(frame: { type: string; conversation_id: number; tape_cursor?: number; epoch?: string }) {
   for (const l of [...ackListeners]) l(frame)
 }
 // What the mocked getAgentTape reports as `running` (per-conversation,
@@ -165,7 +165,7 @@ vi.mock('./api', async (importOriginal) => {
 function emit(
   conversationId: number,
   event: Record<string, unknown>,
-  frameExtra?: { tape_seq?: number },
+  frameExtra?: { tape_seq?: number; epoch?: string },
 ) {
   for (const l of [...listeners]) {
     // #1182 review round 12: the tape sequence rides the FRAME (the
@@ -1513,5 +1513,98 @@ describe('RunHubMirror (#1182)', () => {
     await new Promise((r) => setTimeout(r, 300))
     expect(synthCalls.some((t) => t.includes('Previous briefing'))).toBe(false)
     useTts.getState().stop()
+  })
+
+  // #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+  // to a backend instance"): the tape sequences are process-memory, so
+  // a backend restart starts them at 0. A client whose watermarks came
+  // from the OLD instance must reset both cursors on the epoch change
+  // (frame or ack) - otherwise the new run's frames at or below the old
+  // watermark are discarded and the run renders dead until a reload.
+  it('a frame from a new backend epoch resets the stale watermarks', async () => {
+    const useAgent = await mount()
+    // The old instance's run delivered sequence 5 (the client's
+    // watermark) under epoch A.
+    emit(42, { type: 'text', text: 'old run text' }, { tape_seq: 5, epoch: 'A' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('old run text'))) {
+        throw new Error('old frame not mirrored')
+      }
+    })
+    // The backend restarted: epoch B, sequences start at 0 again. A
+    // frame at sequence 2 must RENDER (the old watermark of 5 would
+    // have discarded it) - the epoch reset runs before the dedup.
+    emit(42, { type: 'text', text: 'new run text' }, { tape_seq: 2, epoch: 'B' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('new run text'))) {
+        throw new Error('the new epoch frame was discarded')
+      }
+    })
+    // The reset is one-time per epoch: the SAME epoch's later frames
+    // still ride the dedup normally (a re-delivered sequence is
+    // skipped, not appended twice).
+    const before = (useAgent.getState().messagesByConv['42'] ?? [])
+      .map((m) => m.content).join('')
+    emit(42, { type: 'text', text: 'dup' }, { tape_seq: 2, epoch: 'B' })
+    await new Promise((r) => setTimeout(r, 50))
+    const after = (useAgent.getState().messagesByConv['42'] ?? [])
+      .map((m) => m.content).join('')
+    expect(after.split('dup').length - 1).toBe(before.split('dup').length - 1)
+  })
+
+  it('a subscribe ack from a new backend epoch resets before the reconcile', async () => {
+    const useAgent = await mount()
+    // Old instance: sequence 7 delivered under epoch A.
+    emit(42, { type: 'text', text: 'old run text' }, { tape_seq: 7, epoch: 'A' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('old run text'))) {
+        throw new Error('old frame not mirrored')
+      }
+    })
+    // The socket re-subscribed and the backend answered from a NEW
+    // instance (epoch B). The ack's epoch resets the cursors BEFORE
+    // the reconcile's first drain, so the retained tape (sequence 1
+    // onward) is pulled from the start instead of skipped past.
+    tapeEvents = [{ type: 'thinking', text: 'retained event' }]
+    tapeOffset = 1
+    emitAck({ type: 'subscribed', conversation_id: 42, tape_cursor: 1, epoch: 'B' })
+    await waitFor(() => {
+      if (tapeCalls.join() !== '0') {
+        throw new Error('the reconcile did not pull from 0: ' + tapeCalls.join())
+      }
+    })
+  })
+
+  // #1182 review round 14 (CodeRabbit, "The mirrored reply shows
+  // without its triggering prompt during the run"): a mirrored run's
+  // rows stream from the hub, but the turn's persisted rows (the
+  // triggering prompt) live only on REST. The mirror pulls them once
+  // per run so a second client never sees the reply without its prompt.
+  it('a mirrored run merges its triggering prompt from history', async () => {
+    historyRowsByConv[42] = [
+      { id: 1, role: 'user', content: 'the triggering prompt' },
+    ]
+    const useAgent = await mount()
+    emit(42, { type: 'text', text: 'mirrored reply text' })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.content.includes('mirrored reply text'))) {
+        throw new Error('reply not mirrored yet')
+      }
+    })
+    // The mid-run prompt pull lands: the triggering prompt is in the
+    // buffer NEXT TO the mirrored reply (not replacing it).
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      if (!msgs.some((m) => m.role === 'user' && m.content.includes('the triggering prompt'))) {
+        throw new Error('the triggering prompt never merged')
+      }
+      if (!msgs.some((m) => m.content.includes('mirrored reply text'))) {
+        throw new Error('the merge dropped the mirrored reply')
+      }
+    })
   })
 })

@@ -24,6 +24,11 @@ export interface RunHubFrame {
    *  Absent for events the tape never records (model_call, done) and
    *  for a pre-round-12 backend. */
   tape_seq?: number
+  /** #1182 review round 14: the backend instance's epoch, riding every
+   *  tape-stamped frame. A frame from a DIFFERENT epoch than the
+   *  client's cursors means the backend restarted - the cursors are
+   *  meaningless against the new instance's sequences. */
+  epoch?: string
 }
 
 /** The subscribe ack the backend answers every `subscribe` with. `tape_cursor`
@@ -34,6 +39,11 @@ export interface RunHubAckFrame {
   type: 'subscribed' | 'unsubscribed'
   conversation_id: number
   tape_cursor?: number
+  /** #1182 review round 14: the backend instance's epoch. The tape
+   *  sequences are process-memory, so a restart starts them at 0 - a
+   *  client whose cursors came from a DIFFERENT epoch must reset both
+   *  (the subscribe ack is the reset signal; see RunHubMirror). */
+  epoch?: string
 }
 
 export type RunHubAckListener = (frame: RunHubAckFrame) => void

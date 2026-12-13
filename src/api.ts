@@ -1014,6 +1014,12 @@ export const getAgentTape = (
     /** #1182 round 14: the run's pending ask_user registration, when one
      *  is waiting - the mid-run subscriber's hydration source. */
     pending_question?: AgentTapePendingQuestion | null
+    /** #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+     *  to a backend instance"): the backend instance's epoch. The tape
+     *  sequences are process-memory, so a restart starts them at 0 - a
+     *  client whose cursors came from a DIFFERENT epoch resets both
+     *  (the snapshot is the reset signal on the REST side). */
+    epoch?: string
   }>(
     `/api/agents/tape?conversation_id=${conversationId}&after=${after}` +
       (shownMode ? `&access_mode=${shownMode}` : ''),

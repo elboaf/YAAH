@@ -16,11 +16,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 import logging
+import uuid
 
 log = logging.getLogger(__name__)
+
+# #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped to
+# a backend instance"): the tape sequences are process-memory, so a
+# backend restart starts them at 0 while a client's delivered-sequence
+# watermark survives in the page - the next run's frames at or below
+# the old watermark would be discarded and the run would render dead
+# until a page reload. The epoch names THIS process instance: every
+# tape-carrying frame and every subscribe ack carries it, and a client
+# resets both cursors when it changes (catching up from the retained
+# tape). YAAH_BACKEND_EPOCH overrides for a test seam; otherwise a
+# per-process UUID (stable for the process lifetime, unique across
+# restarts).
+BACKEND_EPOCH = os.environ.get("YAAH_BACKEND_EPOCH") or str(uuid.uuid4())
 
 # conversation id -> open client sessions subscribed to it (a list: a
 # session is a dict with a "send" coroutine callable, its owning event
@@ -238,6 +253,9 @@ def _fanout_line(conversation_id: int, line: str) -> None:
              "event": ev}
     if isinstance(ev.get("tape_seq"), int):
         frame["tape_seq"] = ev.pop("tape_seq")
+        # The epoch rides every stamped frame: the client's cursors are
+        # only meaningful within one backend instance (see BACKEND_EPOCH).
+        frame["epoch"] = BACKEND_EPOCH
     payload = json.dumps(frame, ensure_ascii=False)
     try:
         _running = asyncio.get_running_loop()

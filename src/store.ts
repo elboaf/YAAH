@@ -1647,7 +1647,23 @@ export const useAgent = create<AgentState>((set, get) => ({
       // message isn't persisted yet, so a wholesale reload would drop it and
       // orphan every later delta. Skip — the live buffer is the truth.
       const st = s.statusByConv[key]
-      if (st === 'thinking' || st === 'running-tool') return {}
+      // #1182 review round 14 (CodeRabbit, "The mirrored reply shows
+      // without its triggering prompt during the run"): the running-guard
+      // protects the LIVE buffer from a wholesale reload - but a load
+      // that CARRIES preserve ids is a MERGE, not a replace: the
+      // preserved rows ride across the rebuild, so the live buffer
+      // cannot be dropped and every later delta keeps its row. The
+      // mirror's mid-run prompt pull is exactly this shape (its first
+      // frame opens the placeholder, then the persisted rows - the
+      // triggering prompt - merge in beside it). A bare load with no
+      // preserve ids and no protected rows still skips: the guard's
+      // original protection stays for every wholesale-reload caller.
+      const hasProtectedMerge = (
+        opts?.preserveIds !== undefined && opts.preserveIds.length > 0
+      )
+      if ((st === 'thinking' || st === 'running-tool') && !hasProtectedMerge) {
+        return {}
+      }
       let next = buildMessages(rows)
       // #1182 review round 11 (CodeRabbit, "Preserve the current
       // placeholder when tape reports a live run"): the reconnect

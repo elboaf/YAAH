@@ -185,7 +185,7 @@ def test_ws_primary_listener_subscription_lifecycle():
             # #1182 review round 10: the ack carries the conversation's
             # tape cursor (0 here - nothing was recorded for CONV).
             assert ack == {"type": "subscribed", "conversation_id": CONV,
-                           "tape_cursor": hub.tape_cursor(CONV)}
+                           "tape_cursor": hub.tape_cursor(CONV), "epoch": hub.BACKEND_EPOCH}
             assert hub.subscriber_count(CONV) == 1
             # A garbage frame is ignored, the socket stays open.
             ws.send_text("not json")
@@ -205,7 +205,7 @@ def test_ws_disconnect_drops_every_subscription():
                 # Synchronize on the route's ack for each subscription.
                 ack = json.loads(ws.receive_text())
                 assert ack == {"type": "subscribed", "conversation_id": cid,
-                               "tape_cursor": hub.tape_cursor(cid)}
+                               "tape_cursor": hub.tape_cursor(cid), "epoch": hub.BACKEND_EPOCH}
             assert hub.subscriber_count(CONV) == 1
             assert hub.subscriber_count(CONV + 1) == 1
         # The context exit closes the socket; the finally drops both.
@@ -247,7 +247,7 @@ def test_ws_lan_listener_accepts_a_paired_token(_lan):
                                          "conversation_id": CONV}))
                 ack = json.loads(ws.receive_text())
                 assert ack == {"type": "subscribed", "conversation_id": CONV,
-                               "tape_cursor": hub.tape_cursor(CONV)}
+                               "tape_cursor": hub.tape_cursor(CONV), "epoch": hub.BACKEND_EPOCH}
                 assert hub.subscriber_count(CONV) == 1
                 frames.append({"subscribed": True})
 
@@ -453,7 +453,7 @@ def test_ws_primary_listener_refuses_a_non_loopback_client_without_a_passphrase(
                                          "conversation_id": CONV}))
                 ack = json.loads(ws.receive_text())
                 assert ack == {"type": "subscribed", "conversation_id": CONV,
-                               "tape_cursor": hub.tape_cursor(CONV)}
+                               "tape_cursor": hub.tape_cursor(CONV), "epoch": hub.BACKEND_EPOCH}
     finally:
         save_config(saved)
 
@@ -492,7 +492,7 @@ def test_ws_origin_gate_applies_on_the_primary_listener():
                     ack = json.loads(ws.receive_text())
                     assert ack == {"type": "subscribed",
                                    "conversation_id": CONV,
-                                   "tape_cursor": hub.tape_cursor(CONV)}
+                                   "tape_cursor": hub.tape_cursor(CONV), "epoch": hub.BACKEND_EPOCH}
 
         # A foreign page is refused - and the refusal is a CLOSE, not a
         # silent accept: the handshake must never reach the subscribe
@@ -522,7 +522,7 @@ def test_ws_lan_listener_closes_a_revoked_session_socket(_lan):
                                      "conversation_id": CONV}))
             ack = json.loads(ws.receive_text())
             assert ack == {"type": "subscribed", "conversation_id": CONV,
-                               "tape_cursor": hub.tape_cursor(CONV)}
+                               "tape_cursor": hub.tape_cursor(CONV), "epoch": hub.BACKEND_EPOCH}
             assert hub.subscriber_count(CONV) == 1
             # Revoke the session the socket was paired with.
             sessions = lan_host.list_sessions()
@@ -562,7 +562,7 @@ def test_revocation_cuts_delivery_without_another_frame(_lan):
                                      "conversation_id": CONV}))
             ack = json.loads(ws.receive_text())
             assert ack == {"type": "subscribed", "conversation_id": CONV,
-                               "tape_cursor": hub.tape_cursor(CONV)}
+                               "tape_cursor": hub.tape_cursor(CONV), "epoch": hub.BACKEND_EPOCH}
             # A second, valid paired client stays subscribed.
             with client.websocket_connect(
                     f"/ws?token={token2}") as ws2:
@@ -685,7 +685,7 @@ def test_ws_lan_listener_accepts_a_paired_token_with_matching_origin(_lan):
                                          "conversation_id": CONV}))
                 ack = json.loads(ws.receive_text())
                 assert ack == {"type": "subscribed", "conversation_id": CONV,
-                               "tape_cursor": hub.tape_cursor(CONV)}
+                               "tape_cursor": hub.tape_cursor(CONV), "epoch": hub.BACKEND_EPOCH}
 
     run()
 
@@ -1201,6 +1201,11 @@ def test_tape_snapshot_carries_the_pending_question_for_mid_run_hydration():
         # the next snapshot never replays the question.
         agent_loop.clear_pending_question(CONV, "q1")
         assert scheduler_mod.tape_snapshot(CONV)["pending_question"] is None
+        # #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs
+        # scoped to a backend instance"): the snapshot carries the
+        # backend epoch - a client whose cursors came from a different
+        # instance (a restart) resets both on this signal.
+        assert scheduler_mod.tape_snapshot(CONV)["epoch"] == hub.BACKEND_EPOCH
     finally:
         agent_loop.clear_pending_question(CONV)
         scheduler_mod._tape_buffers.pop(CONV, None)
@@ -1567,6 +1572,9 @@ async def test_fanned_out_wire_frame_carries_tape_seq_beside_the_event():
     assert frame["type"] == "run_event"
     assert frame["conversation_id"] == CONV
     assert frame["tape_seq"] == 7
+    # #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
+    # to a backend instance"): the epoch rides every stamped frame.
+    assert frame["epoch"] == hub.BACKEND_EPOCH
     assert "tape_seq" not in frame["event"]
     assert frame["event"] == {"type": "thinking", "text": "stamped"}
 

@@ -2242,9 +2242,16 @@ async def ws_run_events(websocket: WebSocket):
                 # catch-up offset from this instead of guessing 0, so
                 # its first reconnect drain resumes from exactly what
                 # the backend already recorded.
+                # #1182 review round 14 (CodeRabbit, "Keep tape sequence
+                # IDs scoped to a backend instance"): the ack also
+                # carries the backend epoch - a client whose watermark
+                # came from a DIFFERENT instance (a restart: sequences
+                # start at 0 again) resets both cursors here instead of
+                # discarding the new run's frames.
                 await websocket.send_text(json.dumps(
                     {"type": "subscribed", "conversation_id": conv_id,
-                     "tape_cursor": hub_mod.tape_cursor(conv_id)}))
+                     "tape_cursor": hub_mod.tape_cursor(conv_id),
+                     "epoch": hub_mod.BACKEND_EPOCH}))
             elif kind == "unsubscribe" and conv_id > 0:
                 _unsubscribe(conv_id)
                 await websocket.send_text(json.dumps(
