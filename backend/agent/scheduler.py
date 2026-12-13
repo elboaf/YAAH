@@ -218,10 +218,28 @@ def rearm_interactive_tape(conv_id: int) -> None:
     with _tape_lock:
         buf = _tape_buffers.get(conv_id)
         if buf is not None and buf.get("running") and not buf.get("settled"):
-            if not _conversation_claimed(conv_id):
+            # #1182 review round 14 (CodeRabbit, "a successful scheduled
+            # fire records every event twice"): the claim SET alone
+            # cannot tell the round-13 race from the fire's OWN
+            # successful claim - the fire holds the claim while
+            # run_agent rearms, so retiring "a claimed live scheduled
+            # buffer" retired the fire's own stamp and BOTH the
+            # interactive tap and the fire's relay appended every
+            # event. The claim GENERATION discriminates: the fire
+            # stamps the claim's generation token with the buffer
+            # before calling run_agent; a rearm whose generation
+            # matches is the stamping run's own body (keep the
+            # buffer), and no match (or no claim at all) is the race
+            # case (retire and re-arm interactive).
+            from backend.agent.loop import current_run_generation
+
+            if not _conversation_claimed(conv_id) or (
+                buf.get("owner") == "scheduled"
+                and current_run_generation(conv_id) == buf.get("gen")
+            ):
                 # A live fire owns the tape: one writer per run.
                 return
-            # Claimed by someone else: the fire's stamp survived its
+            # Claimed by a FOREIGN run: the fire's stamp survived its
             # own claim loss (round 13 race). Retire the scheduled
             # buffer (settled - its events stay readable for catch-up)
             # and fall through to the fresh interactive stamp below,
@@ -612,11 +630,22 @@ async def _run_and_settle(
     # interactive rearm refused to take over - the run's events
     # recorded nowhere and the relay wrote into a buffer nobody owned.)
     stamped = False
+    stamped_gen = None
     with _tape_lock:
-        from backend.agent.loop import agent_is_running
+        from backend.agent.loop import agent_is_running, current_run_generation
 
         _prev = _tape_buffers.get(conv_id)
-        if not (agent_is_running(conv_id)
+        # #1182 review round 14: the stamp records the claim's
+        # generation token so rearm_interactive_tape can tell this
+        # fire's OWN successful claim (generation match - keep the
+        # buffer) from a foreign claim that raced in after the stamp
+        # (generation mismatch - retire and re-arm interactive). The
+        # token is read BEFORE the claim check below: a fire that
+        # claims between the two reads must still stamp its own
+        # generation (the round-11 re-check covers the refusal side).
+        _running = agent_is_running(conv_id)
+        _gen = current_run_generation(conv_id) if _running else None
+        if not (_running
                 or (_prev is not None and _prev.get("running")
                     and _prev.get("owner") != "scheduled")):
             # Unclaimed, no live foreign buffer, a settled one, or this
@@ -625,8 +654,10 @@ async def _run_and_settle(
             _tape_buffers[conv_id] = {
                 "seq": _prev["seq"] if _prev is not None else 0,
                 "running": True, "events": [], "owner": "scheduled",
+                "gen": _gen,
             }
             stamped = True
+            stamped_gen = _gen
     try:
         async for line in run_agent(
             conv_id,
@@ -660,7 +691,21 @@ async def _run_and_settle(
                 # Only the fire that STAMPED the buffer is its writer -
                 # a refused fire's stream (busy / claim refusal) appends
                 # nothing (round 11).
-                _tape_append(conv_id, event)
+                # #1182 review round 14: "stamped" is a bool, not a
+                # buffer identity - if the buffer was REPLACED after
+                # the stamp (an interactive run rearmed over it), the
+                # relay would append into the replacement. Check the
+                # stamp is still the current buffer (owner + generation)
+                # under the tape lock before every append.
+                with _tape_lock:
+                    _cur = _tape_buffers.get(conv_id)
+                    owns = (
+                        _cur is not None
+                        and _cur.get("owner") == "scheduled"
+                        and _cur.get("gen") == stamped_gen
+                    )
+                if owns:
+                    _tape_append(conv_id, event)
             if event.get("type") == "error" and event.get("fatal", True):
                 ok, error_text = False, str(event.get("message", "run failed"))
     except asyncio.CancelledError:
@@ -674,7 +719,11 @@ async def _run_and_settle(
         if stamped:
             with _tape_lock:
                 buf = _tape_buffers.get(conv_id)
-                if buf is not None and buf.get("owner") == "scheduled":
+                # Round 14: settle only the buffer THIS fire stamped
+                # (owner + generation) - a buffer replaced after the
+                # stamp belongs to a later run and must not settle.
+                if (buf is not None and buf.get("owner") == "scheduled"
+                        and buf.get("gen") == stamped_gen):
                     buf["running"] = False
                     # Retire the fire's buffer like a settled
                     # interactive one: the events stay readable for

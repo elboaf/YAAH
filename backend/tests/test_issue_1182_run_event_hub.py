@@ -1335,13 +1335,17 @@ async def test_rearm_retires_a_scheduled_buffer_when_the_conversation_is_claimed
 
     # THE RACE STATE: the fire stamped a live scheduled buffer; the
     # interactive run has claimed the conversation (agent_is_running)
-    # but has not rearmed yet.
+    # but has not rearmed yet. #1182 round 14: the claim carries a
+    # generation token, and the fire's stamp predates it - the
+    # mismatch is what marks the claim as FOREIGN (the fire's own
+    # successful claim would match its stamp's generation).
     scheduler_mod._tape_buffers[CONV] = {
         "seq": 7, "running": True, "events": [
             {"type": "thinking", "text": "fire early event"},
-        ], "owner": "scheduled",
+        ], "owner": "scheduled", "gen": None,
     }
     agent_loop._running_convs.add(CONV)
+    agent_loop._run_generations[CONV] = next(agent_loop._run_gen_counter)
     try:
         # The interactive run's rearm (the real call site: inside
         # run_agent's successful-claim body).
@@ -1363,6 +1367,54 @@ async def test_rearm_retires_a_scheduled_buffer_when_the_conversation_is_claimed
         assert snap["offset"] == 8
     finally:
         agent_loop._running_convs.discard(CONV)
+        agent_loop._run_generations.pop(CONV, None)
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+@pytest.mark.asyncio
+async def test_rearm_keeps_a_scheduled_buffer_whose_own_run_rearmed(monkeypatch):
+    """#1182 review round 14 (CodeRabbit, "a successful scheduled fire
+    records every event twice"): the fire stamped its scheduled buffer
+    AND holds the claim when run_agent rearms - the round-13 rule
+    ("claimed => foreign") retired the fire's OWN stamp, and both the
+    interactive tap and the fire's relay appended every event. The
+    claim's generation token discriminates: the rearm inside the
+    stamping run's own body (generation match) keeps the buffer, so
+    the fire's relay stays the single writer."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    # THE FIRE'S OWN STATE: it stamped the buffer, then claimed the
+    # conversation - the generation token recorded with the claim is
+    # the one stamped into the buffer.
+    gen = next(agent_loop._run_gen_counter)
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 4, "running": True, "events": [
+            {"type": "thinking", "text": "fire first event"},
+        ], "owner": "scheduled", "gen": gen,
+    }
+    agent_loop._running_convs.add(CONV)
+    agent_loop._run_generations[CONV] = gen
+    try:
+        # run_agent's successful-claim body calls rearm - inside the
+        # STAMPING run, the generation matches.
+        scheduler_mod.rearm_interactive_tape(CONV)
+        buf = scheduler_mod._tape_buffers.get(CONV)
+        assert buf is not None
+        # The fire's buffer SURVIVES its own rearm: owner, events and
+        # sequence untouched - no interactive replacement was armed.
+        assert buf["owner"] == "scheduled"
+        assert buf["running"] is True
+        assert [ev["type"] for ev in buf["events"]] == ["thinking"]
+        assert buf["seq"] == 4
+        # The relay's identity check (owner + generation) passes for
+        # this fire: its append lands in its own buffer.
+        scheduler_mod._tape_append(CONV, {"type": "done"})
+        assert [ev["type"] for ev in buf["events"]] == ["thinking", "done"]
+        assert buf["seq"] == 5
+    finally:
+        agent_loop._running_convs.discard(CONV)
+        agent_loop._run_generations.pop(CONV, None)
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 

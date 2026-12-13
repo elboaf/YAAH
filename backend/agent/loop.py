@@ -1197,9 +1197,28 @@ def _marshal_run(fn, args) -> None:
 # two streams into one chat, so it is rejected.
 _running_convs: set[int] = set()
 
+# #1182 review round 14 (CodeRabbit, "a successful scheduled fire records
+# every event twice"): the claim SET alone cannot tell rearm_interactive_tape
+# whose claim it is looking at - the fire holds the claim while run_agent
+# rearms, so the round-13 "claimed => foreign" rule retired the fire's OWN
+# scheduled buffer and both writers appended every event. The claim
+# GENERATION discriminates: a unique token per claimed run, recorded with
+# the claim and read back at rearm time. A rearm whose generation matches
+# the buffer's stamp is the stamping run's own body; a mismatch is the
+# round-13 race (a foreign run claimed in between).
+_run_generations: dict[int, int] = {}
+_run_gen_counter = itertools.count(1)
+
 
 def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
+
+
+def current_run_generation(conversation_id: int) -> int | None:
+    """The generation token of the run holding the conversation's claim,
+    or None when no run is claimed. Tape ownership reads this to tell a
+    run's own rearm from a foreign claim (#1182 round 14)."""
+    return _run_generations.get(conversation_id)
 
 
 def try_begin_run(conversation_id: int) -> bool:
@@ -1207,6 +1226,10 @@ def try_begin_run(conversation_id: int) -> bool:
     if conversation_id in _running_convs:
         return False
     _running_convs.add(conversation_id)
+    # #1182 round 14: the claim's generation token - tape ownership
+    # reads it at rearm time to tell this run's own body from a
+    # foreign claim (see _run_generations).
+    _run_generations[conversation_id] = next(_run_gen_counter)
     return True
 
 
@@ -1221,12 +1244,17 @@ async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
             await db.rollback()
             return False
         _running_convs.add(conversation_id)
+        # #1182 round 14: the claim's generation token (see
+        # _run_generations) - recorded with the claim, same as
+        # try_begin_run.
+        _run_generations[conversation_id] = next(_run_gen_counter)
         claimed = True
         await db.commit()
         return True
     except Exception:
         if claimed:
             _running_convs.discard(conversation_id)
+            _run_generations.pop(conversation_id, None)
         if db.in_transaction:
             await db.rollback()
         raise
@@ -2872,6 +2900,9 @@ async def run_agent(
             # (it wraps the whole claimed-body iteration), so it is the
             # single guaranteed release point for the run.
             _running_convs.discard(conversation_id)
+            # #1182 round 14: the claim's generation token leaves with
+            # the claim - a later rearm must never read a stale match.
+            _run_generations.pop(conversation_id, None)
             # #1133 review: the notices held at the run-end drain (a
             # natural completion splits them off in _handoff_end_items)
             # fire NOW -- the claim above is released, so the continuation
