@@ -3764,26 +3764,51 @@ async def _run_agent_claimed(
                 try:
                     _fold_rows_now = await get_messages(conversation_id)
                     _measured = _last_measured
+                    _prompt_hist_est = _compaction_mod.estimate_messages(
+                        [m for m in messages if id(m) not in _hist_ids]
+                    )
                     if _measured is None:
                         # Before the first provider call of this turn: the
                         # stored size of the previous turn's last call. It
                         # measured the previous turn's replay, so only rows
                         # added since the prompt build are incremental
                         # (none on iteration 1 - the replay covers them).
+                        # #1207 review: that measurement spanned the
+                        # previous turn's FULL prompt (head + history +
+                        # tails), so the incremental part starts at 0 -
+                        # the non-history parts are already inside the
+                        # stored size and must not be counted twice.
                         _row_meta = await get_conversation_meta(conversation_id) or {}
                         _measured = _row_meta.get("context_tokens")
-                        _inc_from = len(_fold_rows_now)
+                        _inc_from = 0
                     else:
                         # The measured size covered every row persisted
                         # before the call that reported it; the rows added
                         # since are the incremental part.
                         _inc_from = _measured_row_count
                     if _measured is not None:
+                        # #1207 review: the non-history parts (system head,
+                        # live tails) are still in the prompt, so the
+                        # incremental total carries them too - the stamp
+                        # recorded them inside _last_measured, and the DB
+                        # fallback measured the previous turn's full prompt.
+                        # The incremental history slice is the RAW rows added
+                        # since the measurement (the stamp's row boundary),
+                        # NOT the watermark-excluded replay subset - a
+                        # post-fold replay would otherwise hide the added
+                        # rows from the next check.
+                        _hist_ids = {id(m) for m in history}
+                        _prompt_hist_est = _compaction_mod.estimate_messages(
+                            [m for m in messages if id(m) not in _hist_ids]
+                        )
                         _measured = int(_measured) + int(
-                            _compaction_mod.estimate_messages(
+                            _prompt_hist_est
+                            + _compaction_mod.estimate_messages(
                                 _fold_rows_now[_inc_from:]
                             )
-                            * _compaction_engine.calibration_ratio(conversation_id)
+                            * _compaction_engine.calibration_ratio(
+                                conversation_id, _compaction_model
+                            )
                         )
                     if _measured is not None:
                         _fold_events: list[str] = []
@@ -3807,6 +3832,18 @@ async def _run_agent_claimed(
                                 ),
                                 measured_tokens=_measured,
                                 phase="mid_turn",
+                                # #1207 review: the engine's fixed-cost
+                                # subtraction compares the measured
+                                # (full-prompt) size against an estimate of
+                                # the SAME span's history - pass the exact
+                                # rows the prompt was built from, not a
+                                # re-read that may miss watermark-excluded
+                                # rows.
+                                history_estimate=(
+                                    _compaction_mod.estimate_messages(history)
+                                    if history
+                                    else None
+                                ),
                             )
                         )
                         if _fold_summary is not None and _fold_wm is not None:
@@ -4245,6 +4282,16 @@ async def _run_agent_claimed(
                                 force_keep_rounds=(
                                     0 if _reactive_escalated else None
                                 ),
+                                # #1207 review: the measured size is the
+                                # full rejected prompt; estimate the same
+                                # span's history (the rows the prompt was
+                                # built from) so the fixed-cost subtraction
+                                # stays unit-consistent.
+                                history_estimate=(
+                                    _compaction_mod.estimate_messages(history)
+                                    if history
+                                    else None
+                                ),
                             )
                         )
                     except model_client.ModelCancelled:
@@ -4318,6 +4365,12 @@ async def _run_agent_claimed(
                                     ),
                                     phase="reactive",
                                     force_keep_rounds=0,
+                                    # #1207 review: see the first reactive caller.
+                                    history_estimate=(
+                                        _compaction_mod.estimate_messages(history)
+                                        if history
+                                        else None
+                                    ),
                                 )
                             )
                         except model_client.ModelCancelled:
@@ -4521,6 +4574,12 @@ async def _run_agent_claimed(
                                 ),
                                 phase="reactive",
                                 force_keep_rounds=0,
+                                # #1207 review: see the first reactive caller.
+                                history_estimate=(
+                                    _compaction_mod.estimate_messages(history)
+                                    if history
+                                    else None
+                                ),
                             )
                         )
                     except model_client.ModelCancelled:
@@ -4648,16 +4707,23 @@ async def _run_agent_claimed(
                 # budget instead of a chars/4 guess. Best-effort: a
                 # broken estimate must never break the usage stamp.
                 try:
-                    _hist_rows = await load_history(conversation_id)
+                    # #1207 review: measure the SAME span the call sent -
+                    # the history rows (not the replay's watermark-excluded
+                    # subset, which the stamp's ratio denominator must not
+                    # miss: a deflated denominator inflates the ratio and
+                    # hides prompt growth from the fold) PLUS the local
+                    # estimate of the prompt's non-history parts (the
+                    # system head, live tails, anything else appended).
+                    _hist_rows = await get_messages(conversation_id)
+                    _hist_ids = {id(m) for m in history}
+                    _other_rows = [
+                        m for m in messages if id(m) not in _hist_ids
+                    ]
                     _compaction_engine.record_usage(
                         conversation_id,
                         int(usage["prompt_tokens"]),
-                        # #1207 review: `_policy` is not bound in this module
-                        # (ruff F821) - the old name raised NameError inside
-                        # the try, so the stamp NEVER ran and calibration
-                        # silently stayed on the fallback. The estimator
-                        # lives on the imported compaction module.
-                        _compaction_mod.estimate_messages(_hist_rows),
+                        _compaction_mod.estimate_messages(_hist_rows)
+                        + _compaction_mod.estimate_messages(_other_rows),
                         _model_id,
                     )
                 except Exception:  # noqa: BLE001 - calibration is best-effort

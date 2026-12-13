@@ -160,22 +160,40 @@ def last_failed_tokens(conversation_id) -> int | None:
 _no_fold: dict[int, dict] = {}
 
 
-def record_usage(conversation_id, measured_prompt_tokens: int, estimate_tokens: int, model) -> None:
+def record_usage(
+    conversation_id,
+    measured_prompt_tokens: int,
+    estimate_tokens: int,
+    model,
+) -> None:
     """Stamp the conversation's calibration ratio from a provider call that
     reported usage: real prompt_tokens / local estimate of the same prompt
     (#1188). Called from the loop's usage-stamp path, next to
     set_conversation_usage. The ratio lives in memory only (the issue's
     spec: no schema change); a restart re-establishes it from the next
-    measured call and the conservative default applies until then."""
+    measured call and the conservative default applies until then.
+
+    #1207 review: ``estimate_tokens`` must estimate the SAME prompt span
+    the measured prompt_tokens covered - history rows, instructions and
+    live tails included (see the loop's usage-stamp path). A denominator
+    that misses part of the sent prompt inflates the ratio and hides
+    prompt growth from the fold."""
     _policy.record_ratio(conversation_id, measured_prompt_tokens, estimate_tokens, model)
 
 
-def calibration_ratio(conversation_id) -> float:
+def calibration_ratio(conversation_id, model=None) -> float:
     """The calibrated estimate multiplier for a conversation: REAL tokens
     per local-estimate character unit. Unmeasured (or stamped for another
     model) conversations get the conservative default, which over-estimates
-    so the fold fires early and never late."""
-    ratio, _measured = _policy.get_ratio(conversation_id)
+    so the fold fires early and never late.
+
+    #1207 review: ``model`` is the effective route the stamp would be
+    compared against (the loop's per-turn override or the chat's
+    context_model). A ratio stamped for a different tokenizer must not
+    drive this route's cut - the fallback applies until the new route
+    reports usage. ``None`` keeps the old unscoped behavior (tests of
+    the raw stamp)."""
+    ratio, _measured = _policy.get_ratio(conversation_id, model=model)
     return ratio
 
 
@@ -602,6 +620,7 @@ async def run_compaction(
     measured_tokens: int | None = None,
     phase: str = "pre_request",
     force_keep_rounds: int | None = None,
+    history_estimate: int | None = None,
 ) -> tuple[str | None, int | None]:
     """Run the pre-call compaction pass for one turn.
 
@@ -724,8 +743,16 @@ async def run_compaction(
     # schemas, tail messages) is part of every measured prompt, so the
     # history may use only what is left: measured minus the calibrated
     # estimate of the replayed history, clamped at zero or more.
-    ratio = calibration_ratio(conversation_id)
-    history_estimate = _policy.estimate_messages(rows)
+    ratio = calibration_ratio(conversation_id, model_override)
+    # #1207 review: the caller may pass its own estimate of the MEASURED
+    # prompt's history span (it has the exact rows the prompt was built
+    # from). Default: estimate the rows handed to the engine - for callers
+    # that have nothing wider, the two are the same span.
+    history_estimate = (
+        int(history_estimate)
+        if history_estimate is not None
+        else _policy.estimate_messages(rows)
+    )
     fixed_prompt_cost = max(0, int(prompt_tokens) - int(ratio * history_estimate))
     keep = _policy.history_keep_budget(
         trigger,

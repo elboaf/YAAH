@@ -112,6 +112,20 @@ def test_ratio_discarded_on_model_change():
     assert _engine.calibration_ratio("conv-mc") == pytest.approx(4.0)
 
 
+def test_engine_ratio_scoped_to_effective_route():
+    """#1207 review: the ENGINE-level ratio is scoped to the effective
+    route - a stamp recorded for model A must not drive model B's cut
+    (the per-turn override or the chat's context_model), and the fallback
+    applies until model B reports usage."""
+    _engine.record_usage("conv-route", 2000, 1000, "model-a")
+    assert _engine.calibration_ratio("conv-route", "model-a") == pytest.approx(2.0)
+    # Model B now runs the conversation: the model-a stamp is stale for
+    # this route, the conservative default applies.
+    assert _engine.calibration_ratio("conv-route", "model-b") == _policy.DEFAULT_RATIO
+    # An unscoped read keeps the old behavior (tests of the raw stamp).
+    assert _engine.calibration_ratio("conv-route") == pytest.approx(2.0)
+
+
 def test_ratio_reset_between_conversations():
     """The ratio is per conversation, like the fold gate."""
     _policy.record_ratio("conv-a", 4000, 2000, "m")
