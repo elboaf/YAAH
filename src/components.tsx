@@ -5986,6 +5986,10 @@ export function RunHubMirror() {
     // A socket chunk can beat the REST response that creates its tool row.
     // Do not claim its sequence until the missing prefix has been applied.
     const pendingTools = new Map<number, AgentEvent>()
+    // Calls whose result/decision already ran through applyEvent live:
+    // the flush path must not reopen a gate whose answer has arrived
+    // (the flush sees only the buffered request, never the decision).
+    const answeredCalls = new Set<string>()
     let catchingUp = false
     const isToolEvent = (event: AgentTapeEvent | AgentEvent) => event.call_id &&
       ['tool_start', 'tool_progress', 'tool_result', 'approval_request', 'approval_decision'].includes(event.type)
@@ -5994,6 +5998,7 @@ export function RunHubMirror() {
       curId = null
       textLengths.clear()
       pendingTools.clear()
+      answeredCalls.clear()
       mirrorPromptPulled = false
     }
     let liveEpoch = useAgent.getState().tapeDeliveredSeqs[key]?.epoch
@@ -6208,6 +6213,7 @@ export function RunHubMirror() {
           }
         }
       } else if (ev.type === 'tool_result') {
+        if (ev.call_id) answeredCalls.add(ev.call_id)
         st.finishToolCall(key, curId, ev.call_id ?? '', ev.result, ev.duration_ms)
         if (writeTape) {
           const chunk = tapeChunkForEvent(ev)
@@ -6250,6 +6256,7 @@ export function RunHubMirror() {
           convKey: key,
         })
       } else if (ev.type === 'approval_decision') {
+        if (ev.call_id) answeredCalls.add(ev.call_id)
         st.setPendingApproval((a) => (a && a.callId === ev.call_id ? null : a))
       } else if (ev.type === 'note') {
         st.appendRawMessage(key, {
@@ -6259,22 +6266,30 @@ export function RunHubMirror() {
         })
       }
     }
-    const flushTools = () => {
-      for (const seq of [...pendingTools.keys()].sort((a, b) => a - b)) {
-        if (seq > useAgent.getState().tapeContiguousSeq(key) + 1) break
-        const event = pendingTools.get(seq)!
-        pendingTools.delete(seq)
-        applyEvent(event, seq)
-      }
-    }
-    const restoreTail = (events: AgentTapeEvent[], committed: number, stale: boolean) => {
-      // Restore the row but never flash a gate whose answer already arrived.
-      const answered = new Set<string>()
+    // Restore the row but never flash a gate whose answer already arrived:
+    // the call is "answered" once its result or decision is known - from
+    // the REST response, the socket-buffered tools, or a live frame that
+    // already ran through applyEvent.
+    const answeredCallIds = (events: AgentTapeEvent[]) => {
+      const answered = new Set<string>(answeredCalls)
       for (const event of [...events, ...pendingTools.values()]) {
         if (event.call_id && (event.type === 'tool_result' || event.type === 'approval_decision')) {
           answered.add(event.call_id)
         }
       }
+      return answered
+    }
+    const flushTools = () => {
+      const answered = answeredCallIds([])
+      for (const seq of [...pendingTools.keys()].sort((a, b) => a - b)) {
+        if (seq > useAgent.getState().tapeContiguousSeq(key) + 1) break
+        const event = pendingTools.get(seq)!
+        pendingTools.delete(seq)
+        applyEvent(event, seq, false, answered.has(event.call_id ?? ''))
+      }
+    }
+    const restoreTail = (events: AgentTapeEvent[], committed: number, stale: boolean) => {
+      const answered = answeredCallIds(events)
       for (const event of events) {
         const seq = event.tape_seq
         if (seq === undefined) continue

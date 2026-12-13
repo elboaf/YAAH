@@ -1859,6 +1859,33 @@ describe('RunHubMirror (#1182)', () => {
     expect(flashed).not.toHaveBeenCalled()
   })
 
+  it('a buffered approval request whose decision already arrived never flashes a pending card', async () => {
+    // The mirrored REST-first ordering (the request recovered from REST
+    // after the decision arrived live) passes - only the socket-BUFFERED
+    // ordering failed: the catch-up held a missed tool_start, the socket
+    // delivered the request and its decision during catch-up, and the
+    // flush replayed the request WITHOUT the "already answered" set
+    // restoreTail carries - store subscribers observed a transient pending
+    // card whose decision was already in hand.
+    const useAgent = await mount()
+    const flashed = vi.fn()
+    const unsubscribe = useAgent.subscribe((state) => {
+      if (state.pendingApprovals['42']) flashed()
+    })
+    tapeRunning = true
+    tapeOffset = 1
+    tapeEvents = [{ call_id: '42', name: 'bash', type: 'tool_start' }]
+    reconcileCalls[0]()
+    emit(42, { type: 'approval_request', call_id: '42', name: 'bash' }, { tape_seq: 2 })
+    emit(42, { type: 'approval_decision', call_id: '42' }, { tape_seq: 3 })
+    await waitFor(() => {
+      expect(useAgent.getState().tapeContiguousSeq('42')).toBe(3)
+    })
+    unsubscribe()
+    expect(flashed).not.toHaveBeenCalled()
+    expect(useAgent.getState().pendingApprovals['42']).toBeFalsy()
+  })
+
   it('a live frame that jumps a gap never makes the drain drop the missed event', async () => {
     // Thread 4901184275 (re-check) + 4901184266 ("consume 4, miss 5,
     // receive live 6"): a single high-water mark became 6 when the live
