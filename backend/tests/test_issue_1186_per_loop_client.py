@@ -147,3 +147,92 @@ def test_reset_drops_clients_for_all_loops(_pin_counting_client):
     finally:
         loop_a.close()
         loop_b.close()
+
+
+# ---- #1187 review round: finite-loop lifecycle (LAN disable/re-enable) ----
+
+
+class _CloseTrackingClient:
+    """Stands in for httpx.AsyncClient; records aclose() calls."""
+
+    instances: list["_CloseTrackingClient"] = []
+
+    def __init__(self, *args, **kwargs):
+        self.closed = False
+        _CloseTrackingClient.instances.append(self)
+
+    async def aclose(self):
+        self.closed = True
+
+
+@pytest.fixture()
+def _pin_close_tracking(monkeypatch):
+    _CloseTrackingClient.instances = []
+    monkeypatch.setattr(mc.httpx, "AsyncClient", _CloseTrackingClient)
+
+
+def test_retire_closes_and_drops_the_loop_client(_pin_close_tracking):
+    """A finite loop (the LAN listener's shape) retires its client on the
+    way out: the entry leaves the map and aclose() runs. A later call on
+    a replacement loop builds a fresh client - the dead one is never
+    resurrected or reused."""
+    loop = asyncio.new_event_loop()
+    try:
+        async def _use():
+            return mc._new_client()
+
+        client = loop.run_until_complete(_use())
+        assert not client.closed
+        # Retire from the loop's own thread, before the loop closes.
+        loop.run_until_complete(asyncio.sleep(0))  # loop is live
+        mc.retire_loop_client(loop)
+    finally:
+        loop.close()
+
+    assert client.closed, "retire did not close the loop's client"
+    assert mc._shared_clients == {}, "retire left the map entry behind"
+
+    # Replacement loop builds its own client; reuse on a LIVE loop is
+    # untouched (the second run below reuses within that loop).
+    loop2 = asyncio.new_event_loop()
+    try:
+        async def _twice():
+            return mc._new_client(), mc._new_client()
+
+        c2a, c2b = loop2.run_until_complete(_twice())
+    finally:
+        loop2.close()
+    assert c2a is c2b
+    assert c2a is not client
+    assert len(_CloseTrackingClient.instances) == 2
+
+
+def test_retire_without_client_is_noop():
+    """Retiring a loop that never made a model call changes nothing."""
+    loop = asyncio.new_event_loop()
+    try:
+        mc.retire_loop_client(loop)
+        mc.retire_loop_client(loop)  # idempotent, no KeyError
+    finally:
+        loop.close()
+    assert mc._shared_clients == {}
+
+
+def test_retire_survives_close_failure(_pin_close_tracking, monkeypatch):
+    """A transport hiccup during aclose() must not break the teardown
+    path: the entry is already dropped, and retire() does not raise."""
+    loop = asyncio.new_event_loop()
+    try:
+        async def _use():
+            return mc._new_client()
+
+        client = loop.run_until_complete(_use())
+
+        async def _boom():
+            raise RuntimeError("transport gone")
+
+        monkeypatch.setattr(client, "aclose", _boom)
+        mc.retire_loop_client(loop)  # must not raise
+    finally:
+        loop.close()
+    assert mc._shared_clients == {}

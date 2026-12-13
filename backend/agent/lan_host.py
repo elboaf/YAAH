@@ -687,7 +687,8 @@ class _LanServer:
         )
 
     def _serve(self, server) -> None:
-        asyncio.set_event_loop(asyncio.new_event_loop())
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
 
         def _capture(exc_type, exc, tb) -> None:
             self._start_error = f"{exc_type.__name__}: {exc}"
@@ -705,6 +706,14 @@ class _LanServer:
             log.error("lan listener on port %s failed: %s", self._port, e)
             if not getattr(server, "started", False):
                 _capture(type(e), e, None)
+        finally:
+            # #1187 review: this thread loop is finite - retire its shared
+            # model client (close + drop) before the loop goes away, so a
+            # disable/re-enable of LAN hosting neither leaks the dead
+            # loop's keep-alive sockets nor leaves a stale entry behind.
+            from backend.agent import model_client as _mc
+
+            _mc.retire_loop_client(loop)
 
     def stop(self) -> dict:
         with self._lock:
