@@ -261,6 +261,12 @@ async def test_several_queued_user_messages_all_stay_with_the_kept_round():
     for i in range(5):
         rows.append({"id": 0, "role": "assistant", "content": f"ANSWER_{i} " + "z" * 200})
         rows.append({"id": 0, "role": "user", "content": f"FOLLOWUP_{i} and also this"})
+    # CodeRabbit nitpick (PR #1192): the queued rows must be CONSECUTIVE.
+    # With an assistant row between them the boundary round holds a single
+    # user row and a bug that keeps only one trailing user still passes.
+    # Two user rows back-to-back above the watermark exercise the
+    # multi-user suffix handling in _split_rounds (compaction_engine).
+    rows.append({"id": 0, "role": "user", "content": "FOLLOWUP_5b and one more thing"})
     rows.append({"id": 0, "role": "assistant", "content": "FINAL_ANSWER " + "z" * 200})
     await _seed(cid, rows)
     await set_conversation_usage(cid, MEASURED, "m")
@@ -268,9 +274,12 @@ async def test_several_queued_user_messages_all_stay_with_the_kept_round():
     summary, watermark = await _run(cid, mc, None)
     assert watermark is not None
     kept = [r["content"] for r in await get_messages(cid) if r["id"] > watermark]
-    assert [k.split()[0] for k in kept] == ["FOLLOWUP_4", "FINAL_ANSWER"], kept
+    assert [k.split()[0] for k in kept] == [
+        "FOLLOWUP_4", "FOLLOWUP_5b", "FINAL_ANSWER"
+    ], kept
     sent = mc.prompt[-1]["content"]
-    assert "FOLLOWUP_4" not in sent and "FINAL_ANSWER" not in sent
+    assert "FOLLOWUP_4" not in sent and "FOLLOWUP_5b" not in sent
+    assert "FINAL_ANSWER" not in sent
 
 
 @pytest.mark.asyncio
