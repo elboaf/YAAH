@@ -150,8 +150,11 @@ describe('reduced-motion tier colors (#1027)', () => {
     // The cascade proof above assumes the rules MATCH the DOM. Pin the
     // shape: the effort picker renders inside `.imp-scope-rail` as
     // `.imp-picker > select`, and the component marks tiers with exactly
-    // the classes the rules key on.
-    expect(component).toContain('<div className="imp-scope-rail">')
+    // the classes the rules key on. (Phone pass 2026-12-13: the rail row
+    // carries an extra `imp-rail-row` class + `data-scope-rail` hook — the
+    // V2 pill re-flows it below the card under the small-screen gate — so
+    // the pin matches the rail's opening tag by its stable class list.)
+    expect(component).toMatch(/<div className="imp-scope-rail[^"]*"/)
     expect(component).toContain('<span className="imp-picker" data-picker-wrap="effort">')
     expect(component).toContain("'text-green-400'")
     expect(component).toContain("'imp-marquee--known'")
