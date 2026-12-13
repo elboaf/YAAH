@@ -2667,6 +2667,31 @@ def _replay_rows(
     return out
 
 
+async def _settle_overflow_stop(conversation_id: int, db_note: str,
+                                user_message: str) -> str:
+    """#1191: settle a turn that cannot recover from a context overflow.
+
+    The clear message is persisted (the transcript records why the turn
+    stopped) and the turn is marked hard-stopped; the caller yields the
+    wire error event and finalizes the file changes. One shape, every
+    non-recoverable overflow path - the message stays consistent.
+    """
+    await add_message(conversation_id, "system", db_note)
+    # Same mark every stopped exit uses (the closure _mark_hard_stop in
+    # _run_agent_claimed): record THIS run's generation as hard-stopped
+    # so the finalization-window rescue keeps any queued notice held.
+    from backend.agent import detached as _detached_mod
+
+    note_run_stopped(
+        conversation_id, _detached_mod._generation_of(conversation_id)
+    )
+    try:
+        await touch_updated_at(conversation_id)
+    except Exception:  # noqa: BLE001
+        pass
+    return user_message
+
+
 # #1190: the skills loaded into the system head mid-turn (non-static mode
 # only), per live prompt list - the rebuild helper re-stamps them after it
 # replaces the head. Keyed by id(messages); popped on consumption.
@@ -3980,6 +4005,13 @@ async def _run_agent_claimed(
             # Issue #428: one text-only retry after a provider image-input
             # rejection - never a second one.
             _image_retry_spent = [False]
+            # #1191: the reactive-compact bounds - at most 2 reactive folds
+            # per model step, at most 3 per turn. After the bound the turn
+            # stops with the clear message. The escalation fold (no round
+            # kept) is the last fold before the stop.
+            _reactive_folds_this_step = 0
+            _reactive_folds_this_turn = 0
+            _reactive_escalated = False
             while True:
                 attempt += 1
                 try:
@@ -4058,6 +4090,254 @@ async def _run_agent_claimed(
                         )
                     except Exception:  # noqa: BLE001
                         pass
+                    continue
+                except model_client.ModelContextExceeded as e:
+                    # #1191: the server rejected the request for SIZE. The
+                    # byte-identical infra retry is NEVER used for this
+                    # error (the same prompt overflows again): the reactive
+                    # fold runs instead - same engine entry, same keep rule,
+                    # same summary call, same watermark write; only the
+                    # trigger differs. Sequence: (1) learn the server's
+                    # limit, (2) fold with the reactive trigger, (3) rebuild
+                    # the in-memory prompt, (4) retry. No partial output of
+                    # the failed call is kept (the next _model_step resets
+                    # state). Bounded: 2 folds per step, 3 per turn; the
+                    # escalation fold (no round kept) is the last fold.
+                    if cancel_ev.is_set():
+                        raise
+                    if (
+                        _reactive_folds_this_step >= 2
+                        or _reactive_folds_this_turn >= 3
+                    ):
+                        _overflow_msg = await _settle_overflow_stop(
+                            conversation_id,
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the reactive folds could not "
+                            "free enough space (retry bound reached).",
+                            "The request exceeds the model's context window "
+                            "and the automatic folds could not free enough "
+                            "space. The turn was stopped. Try a smaller "
+                            "request or a model with a larger context window.",
+                        )
+                        yield _ndjson({"type": "error", "message": _overflow_msg})
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        return
+                    if not include_history:
+                        # Memory-off (fresh context): nothing to fold, and
+                        # the #1040 rule forbids the watermark write in that
+                        # mode. One step was too large for the window.
+                        _overflow_msg = await _settle_overflow_stop(
+                            conversation_id,
+                            "turn stopped: the request exceeds the model's "
+                            "context window and this run has no history to "
+                            "fold (memory off).",
+                            "The request exceeds the model's context window. "
+                            "This run has no history to fold (memory off), so "
+                            "one step was too large for the window and the "
+                            "turn was stopped.",
+                        )
+                        yield _ndjson({"type": "error", "message": _overflow_msg})
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        return
+                    # (1) Learn the server's limit: the next pre-call check
+                    # uses it in place of a probe that returned nothing. An
+                    # explicit Settings override still wins (the resolution
+                    # order in context_window.get_context_window). No schema
+                    # change: in memory, same lifetime as the probe caches.
+                    if e.limit:
+                        try:
+                            from backend.agent import context_window as _cw_mod
+
+                            _rcfg2 = model_client._resolve_call_cfg(
+                                dict(load_config()),
+                                model_override or "",
+                                effort_override,
+                            )
+                            _bare2, _abase2, _ = _cw_mod.split_model_route(
+                                model_override or _rcfg2.get("model") or "",
+                                _rcfg2,
+                            )
+                            _cw_mod.learn_context_window(
+                                _abase2, _bare2, int(e.limit)
+                            )
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
+                    # (2) The reactive fold: same engine entry, phase
+                    # "reactive". The escalation (force_keep_rounds=0, no
+                    # round kept) runs when a previous fold could not free
+                    # space. The summary call is raced against cancel_ev
+                    # inside the engine (#884), so Stop settles the turn.
+                    _reactive_events: list[str] = []
+                    _rows_now = await get_messages(conversation_id)
+                    _n_rounds = len(
+                        _compaction_engine.group_into_rounds(_rows_now)
+                    )
+                    if _n_rounds < 2:
+                        # Not enough history: nothing to fold (the YCode
+                        # hasEnoughMessagesToCompact rule).
+                        _overflow_msg = await _settle_overflow_stop(
+                            conversation_id,
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the conversation has fewer "
+                            "than two rounds - there is nothing to fold.",
+                            "The request exceeds the model's context window, "
+                            "and the conversation has too little history to "
+                            "fold. The turn was stopped.",
+                        )
+                        yield _ndjson({"type": "error", "message": _overflow_msg})
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        return
+                    _conv_before_fold = (
+                        await get_conversation(conversation_id) or {}
+                    )
+                    _wm_before_fold = int(
+                        _conv_before_fold.get("compaction_watermark") or 0
+                    )
+                    try:
+                        _reactive_folds_this_step += 1
+                        _reactive_folds_this_turn += 1
+                        _r_summary, _r_wm = (
+                            await _compaction_engine.run_compaction(
+                                conversation_id,
+                                model_client,
+                                dict(load_config()),
+                                _compaction_model,
+                                rows=_rows_now,
+                                policy=_compaction_mod.CompactionPolicy.defaults(),
+                                circuit_breaker=_compaction_breaker_for(
+                                    conversation_id
+                                ),
+                                last_compacted_tokens=(
+                                    _compaction_last_fold_tokens.get(
+                                        conversation_id
+                                    )
+                                ),
+                                cancel_ev=cancel_ev,
+                                emit_status=lambda event: _reactive_events.append(
+                                    _ndjson(event)
+                                ),
+                                measured_tokens=(
+                                    int(e.request_tokens)
+                                    if e.request_tokens
+                                    else None
+                                ),
+                                phase="reactive",
+                                force_keep_rounds=(
+                                    0 if _reactive_escalated else None
+                                ),
+                            )
+                        )
+                    except model_client.ModelCancelled:
+                        # Stop during the reactive summary: settle as
+                        # stopped, no fold applied.
+                        _mark_hard_stop()
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        try:
+                            await touch_updated_at(conversation_id)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        yield _ndjson({
+                            "type": "stopped",
+                            "reason": "cancelled by user",
+                        })
+                        return
+                    for _fe in _reactive_events:
+                        yield _fe
+                    # A fold that "succeeded" but re-applied the PRIOR
+                    # watermark folded nothing new (every row was already
+                    # covered - the watermark floor answered it). That is
+                    # not a recovery: the NEXT fold escalates (no round
+                    # kept) instead of waiting for another overflow.
+                    _covered = (
+                        _r_summary is not None
+                        and _r_wm is not None
+                        and _r_wm <= _wm_before_fold
+                    )
+                    if _covered:
+                        # A covered fold folded NOTHING new - it did not
+                        # consume a fold slot. Give the count back so the
+                        # escalation fold (the next overflow) still fits
+                        # under the per-step bound.
+                        _reactive_folds_this_step -= 1
+                        _reactive_folds_this_turn -= 1
+                    if (
+                        _r_summary is not None
+                        and _r_wm is not None
+                        and not _covered
+                    ):
+                        # Stamp the gate with what was folded.
+                        _engine_measured = _compaction_engine.last_gated_tokens(
+                            conversation_id
+                        )
+                        if _engine_measured is not None:
+                            _compaction_last_fold_tokens[conversation_id] = (
+                                _engine_measured
+                            )
+                        # (3) Rebuild the in-memory prompt: persist happened
+                        # first (run_compaction applied summary + watermark);
+                        # the rebuild reads the database at this moment.
+                        _rebuilt = await rebuild_after_mid_turn_fold(
+                            messages,
+                            conversation_id,
+                            _fold_tail_msgs,
+                            cancel_ev,
+                        )
+                        if _rebuilt is not None:
+                            messages[:] = _rebuilt
+                        # The next call measures the POST-fold prompt; the
+                        # provider re-stamps the exact size. Until then the
+                        # mid-turn check has NO measurement (the same rule
+                        # as the mid-turn fold path).
+                        _last_measured = None
+                        _measured_row_count = len(_rows_now)
+                        _compaction_engine.record_measured_size(
+                            conversation_id, None
+                        )
+                        yield _ndjson({
+                            "type": "note",
+                            "text": (
+                                "The request was over the model's context "
+                                "limit - the history was folded and the "
+                                "request retried."
+                            ),
+                        })
+                        log.info(
+                            "reactive compact: conv %s overflow (%s) - folded "
+                            "at watermark %s (escalated=%s), retrying",
+                            conversation_id, e, _r_wm, _reactive_escalated,
+                        )
+                        # (4) Retry: continue the while loop. The next
+                        # _model_step resets state - no partial output of
+                        # the failed call is kept. The infra attempt
+                        # counter resets too: the retry sends a DIFFERENT
+                        # (folded) prompt, so the byte-identical retry
+                        # bound does not apply to it.
+                        attempt = 0
+                        continue
+                    # The fold could not free space (breaker open, summary
+                    # failed, covered rows, or the cut found nothing). The
+                    # NEXT overflow escalates to the no-round-kept fold; if
+                    # the escalation already ran and still failed, stop
+                    # with the clear message.
+                    if _reactive_escalated:
+                        _overflow_msg = await _settle_overflow_stop(
+                            conversation_id,
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the escalation fold could "
+                            "not free enough space.",
+                            "The request exceeds the model's context window "
+                            "and the automatic folds could not free enough "
+                            "space. The turn was stopped.",
+                        )
+                        yield _ndjson({"type": "error", "message": _overflow_msg})
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        return
+                    _reactive_escalated = True
                     continue
                 except model_client.ModelError:
                     if attempt >= 2 or cancel_ev.is_set():

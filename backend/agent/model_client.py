@@ -5,6 +5,7 @@ Supports both blocking and streaming responses.
 """
 import asyncio
 import json
+import re
 import logging
 import time
 from typing import AsyncIterator
@@ -46,6 +47,156 @@ class ModelImageRejected(ModelError):
     that would let it wire generate_image. Distinguished so the caller can
     strip the image parts (the text parts - with the #406 store-rel
     annotations - survive) and retry text-only."""
+
+
+class ModelContextExceeded(ModelError):
+    """The provider rejected the request for SIZE (issue #1191): the
+    prompt is larger than the model's context window. The turn's pre-call
+    check cannot cover every case by construction (a wrong estimate for
+    one step, an unknown window, one tool result larger than the free
+    space), so this error is the recovery trigger: the caller folds the
+    history with the reactive trigger and retries the request.
+    ``request_tokens`` and ``limit`` carry the numbers the provider
+    reported (either None when it did not) - the limit is learned from
+    them and feeds the next pre-call check."""
+
+    def __init__(self, message: str, request_tokens: int | None = None,
+                 limit: int | None = None):
+        super().__init__(message)
+        self.request_tokens = request_tokens
+        self.limit = limit
+
+
+# Context-overflow detection (issue #1191). One detector covers the known
+# provider shapes so no provider adapter re-implements it (story 19): the
+# structured body is read first, the message text second.
+_CONTEXT_OVERFLOW_TEXT_MARKERS = (
+    # llama.cpp: {"code":400,"message":"request (262197 tokens) exceeds
+    #  the available context size (262144 tokens)...",
+    #  "type":"exceed_context_size_error","n_prompt_tokens":...,"n_ctx":...}
+    "exceed_context_size_error",
+    "exceeds the available context size",
+    "exceed context size",
+    # OpenAI-compatible gateways
+    "context_length_exceeded",
+    "maximum context length",
+    # Anthropic
+    "prompt is too long",
+)
+
+# "N tokens" with optional comma separators (the owner's llama.cpp shape and
+# the generic "maximum context length is 8192 tokens" shape both match).
+_TOKENS_NUMBER_RE = re.compile(r"(\d[\d,]*)\s*tokens", re.I)
+# "maximum context length is 8192 tokens" - the limit-only shape.
+_MAX_CONTEXT_RE = re.compile(r"maximum context length\s*(?:is|of)?\s*(\d[\d,]*)", re.I)
+# The OpenAI/llama.cpp body shape error codes that mean overflow.
+_OVERFLOW_ERROR_CODES = ("context_length_exceeded", "exceed_context_size_error")
+# Anthropic: "prompt is too long: 250000 tokens > 200000 maximum".
+_PROMPT_TOO_LONG_RE = re.compile(
+    r"prompt is too long:?\s*(\d[\d,]*)\s*tokens\s*>\s*(\d[\d,]*)", re.I)
+
+
+def _parse_int_maybe(text) -> int | None:
+    try:
+        return int(str(text).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_context_overflow(status: int, body: str) -> dict | None:
+    """Detect a context-overflow rejection in an error response.
+
+    Returns ``{"request_tokens": int | None, "limit": int | None}`` when
+    the response is a context-overflow rejection, else None. Reads the
+    structured body first (llama.cpp's ``n_prompt_tokens``/``n_ctx``, the
+    OpenAI ``error.code`` shape), then the message text (the Anthropic
+    "prompt is too long" shape, the generic "maximum context length is N
+    tokens" shape). Negative controls stay negative: a 400 for a bad tool
+    call, a 500 server error, an image rejection, and a rate limit carry
+    none of these markers and return None.
+    """
+    if status == 200:
+        return None
+    body = body or ""
+    low = body.lower()
+    # Structured body first.
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        # llama.cpp: the numbers are top-level.
+        n_prompt = _parse_int_maybe(data.get("n_prompt_tokens"))
+        n_ctx = _parse_int_maybe(data.get("n_ctx"))
+        if n_prompt is not None and n_ctx is not None:
+            return {"request_tokens": n_prompt, "limit": n_ctx}
+        err = data.get("error")
+        if isinstance(err, dict):
+            code = str(err.get("code") or err.get("type") or "").lower()
+            if code in _OVERFLOW_ERROR_CODES:
+                got = {
+                    "request_tokens": _parse_int_maybe(err.get("n_prompt_tokens")),
+                    "limit": _parse_int_maybe(err.get("n_ctx")),
+                }
+                if got["limit"] is None:
+                    got.update(_numbers_from_text(str(err.get("message") or "")))
+                return got
+        if str(data.get("type") or "").lower() in _OVERFLOW_ERROR_CODES:
+            got = {
+                "request_tokens": _parse_int_maybe(data.get("n_prompt_tokens")),
+                "limit": _parse_int_maybe(data.get("n_ctx")),
+            }
+            if got["limit"] is None:
+                got.update(_numbers_from_text(str(data.get("message") or "")))
+            return got
+    # Message text second.
+    if not any(marker in low for marker in _CONTEXT_OVERFLOW_TEXT_MARKERS):
+        return None
+    return _numbers_from_text(body)
+
+
+def _numbers_from_text(text: str) -> dict:
+    """The (request_tokens, limit) pair from an overflow message text.
+
+    llama.cpp shape: "request (262197 tokens) exceeds the available
+    context size (262144 tokens)" - the first number is the request, the
+    second the limit. OpenAI shape: "maximum context length is 8192
+    tokens". Anthropic shape: "prompt is too long: 250000 tokens >
+    200000 maximum". Numbers may carry comma separators (story: the
+    number-parsing tests)."""
+    low = (text or "").lower()
+    numbers = _TOKENS_NUMBER_RE.findall(text or "")
+    if "exceeds the available context size" in low and len(numbers) >= 2:
+        return {"request_tokens": _parse_int_maybe(numbers[0]),
+                "limit": _parse_int_maybe(numbers[1])}
+    m = _MAX_CONTEXT_RE.search(text or "")
+    if m:
+        return {"request_tokens": None, "limit": _parse_int_maybe(m.group(1))}
+    m = _PROMPT_TOO_LONG_RE.search(text or "")
+    if m:
+        return {"request_tokens": _parse_int_maybe(m.group(1)),
+                "limit": _parse_int_maybe(m.group(2))}
+    return {"request_tokens": None, "limit": None}
+
+
+def _raise_or_plain_model_error(status: int, body: str) -> None:
+    """Classify a non-200 response and raise the matching typed error.
+
+    Issue #428 (image rejection) and issue #1191 (context overflow) are
+    checked in order: an image rejection is a request-shape problem the
+    text-only retry answers, never a size problem. Anything else raises a
+    plain ModelError - an overflow error must never be mistaken for a real
+    bad request (story 10)."""
+    if _looks_like_image_rejection(status, body):
+        raise ModelImageRejected(f"Model API error {status}: {body}")
+    overflow = classify_context_overflow(status, body)
+    if overflow is not None:
+        raise ModelContextExceeded(
+            f"Model API error {status}: {body}",
+            request_tokens=overflow["request_tokens"],
+            limit=overflow["limit"],
+        )
+    raise ModelError(f"Model API error {status}: {body}")
 
 
 # Image-input rejection markers (issue #428). Matched against the raw error
@@ -474,13 +625,10 @@ async def chat(
             ) from e
         if r.status_code != 200:
             body = r.text[:500]
-            if _looks_like_image_rejection(r.status_code, body):
-                # Issue #428: the provider refuses image input (request-level
-                # validation, before any prefill). Classified so the caller
-                # can retry text-only instead of burning the byte-identical
-                # retry on the same rejection.
-                raise ModelImageRejected(f"Model API error {r.status_code}: {body}")
-            raise ModelError(f"Model API error {r.status_code}: {body}")
+            # Issue #428 (image rejection) and #1191 (context overflow):
+            # classified so the caller can run the matching recovery
+            # instead of burning the byte-identical infra retry.
+            _raise_or_plain_model_error(r.status_code, body)
         data = r.json()
         log.info("model reply: finish=%s tool_calls=%d",
                  (data.get("choices") or [{}])[0].get("finish_reason"),
@@ -574,11 +722,9 @@ async def _stream_gen(
         ) as r:
             if r.status_code != 200:
                 body = (await r.aread()).decode("utf-8", errors="replace")
-                if _looks_like_image_rejection(r.status_code, body):
-                    raise ModelImageRejected(
-                        f"Model API error {r.status_code}: {body[:500]}"
-                    )
-                raise ModelError(f"Model API error {r.status_code}: {body[:500]}")
+                # Issue #428 / #1191: same classification as the
+                # non-streaming path - one detector, both call paths.
+                _raise_or_plain_model_error(r.status_code, body[:500])
 
             async for line in r.aiter_lines():
                 if not line.startswith("data: "):
