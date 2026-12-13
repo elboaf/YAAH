@@ -148,5 +148,9 @@ class TestCircuitBreaker:
         assert p.output_reserve_tokens == 4_096
         assert p.output_safety_margin_tokens == 512
         assert p.buffer_tokens == 4_096
-        assert p.keep_fraction == 0.6
+        # #1189: the default fold keeps only the most recent round (the
+        # YCode rule). keep_fraction=0.0 means "use keep_rounds"; a positive
+        # keep_fraction is the legacy token-budget opt-in.
+        assert p.keep_fraction == 0.0
+        assert p.keep_rounds == 1
         assert p.threshold_percent == 0.90
