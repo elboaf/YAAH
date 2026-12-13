@@ -88,8 +88,12 @@ describe('runHub socket lifecycle (#1182)', () => {
     sock.accept()
     // A clean open does NOT reconcile.
     expect(reconciled).toEqual([])
+    expect(hub.hubIsSubscribed(1)).toBe(false)
+    sock.onmessage?.({ data: JSON.stringify({ type: 'subscribed', conversation_id: 1 }) })
+    expect(hub.hubIsSubscribed(1)).toBe(true)
     // The socket drops; the reconnect timer is scheduled.
     sock.drop()
+    expect(hub.hubIsSubscribed(1)).toBe(false)
     expect(reconciled).toEqual([])
     vi.advanceTimersByTime(1000)
     expect(FakeWebSocket.instances.length).toBe(2)

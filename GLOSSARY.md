@@ -259,10 +259,10 @@ _Avoid_: LAN passphrase (unqualified); the pairing passphrase (that is
 the dedicated `lan_hosting.pair_passphrase` override)
 
 **Run stream**:
-One agent run's live UI-event sequence (interactive turn, scheduled
-fire, or remote turn). Every run path funnels its events through the
-event hub; the initiating client also receives them on its own NDJSON
-response stream (the two paths are independent - dual-path, #1182).
+One run's live UI-event sequence. Interactive turns and scheduled fires
+on this backend publish to the event hub. The initiating client keeps
+its NDJSON response (dual-path, #1182). Saved remote devices use a
+separate owner-scoped stream, outside the local hub (#1183).
 _Avoid_: event stream (unqualified); tape (that is the REST catch-up
 buffer, not the live stream)
 

@@ -2757,9 +2757,7 @@ async def run_agent(
     is_wake: bool = False,
     # #1182 review round 14 (independent verification): True when a
     # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
-    # The caller states its tape role - the fire stamped the buffer right
-    # before entering here and its relay is the single writer, so rearm
-    # keeps that buffer and this generator's tap does NOT write.
+    # Scheduled runs keep the tape buffer reserved by the scheduler.
     scheduled: bool = False,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
@@ -2809,22 +2807,9 @@ async def run_agent(
     # generation, B's exit no longer matches and is claimed-and-dropped).
     from backend.agent import detached as detached_mod
 
-    # #1182 review (Major): the tape is the reconnect catch-up source
-    # (ADR-0035) and it used to exist only for scheduled fires - a
-    # mirror client whose socket dropped mid-run could not recover the
-    # missing events. Start the buffer HERE, inside the successful-claim
-    # body. A scheduled fire ALREADY re-stamped the buffer as "scheduled"
-    # BEFORE calling run_agent (#1139 fire shape: _run_and_settle stamps,
-    # then iterates this generator) - that stamp must survive untouched
-    # so the fire's own relay stays the single writer (round 3 double-
-    # appended every event: this stamp overwrote the fire's buffer, then
-    # BOTH this tap and the fire's relay appended; round 4's first cut
-    # had the same collision one layer up). rearm_interactive_tape keeps
-    # a LIVE buffer untouched - the fire path owns it in that case - and
-    # a settled buffer (a finished run) is re-armed as this run's own:
-    # reusing a settled buffer left the dead owner tag in place and the
-    # later run appended nothing (#1182 review round 4).
+    # One writer after a successful claim, for both scheduled and interactive turns.
     from backend.agent import scheduler as scheduler_mod
+    from backend.agent import hub as hub_mod
 
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled,
@@ -2856,88 +2841,22 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
         ):
-            from backend.agent import scheduler as scheduler_mod
-
-            # #1182 review round 12 (CodeRabbit, "tapeOffset does not
-            # advance"): the TAPE WRITE comes first, so the frame's
-            # payload can carry the sequence the backend assigned. The
-            # client mirror advances its catch-up cursor past every
-            # frame whose event the tape recorded - an event the socket
-            # delivered between two pulls is never re-fetched (and
-            # re-appended) by a later drain.
-            from backend.agent import hub as hub_mod
-
+            # Record before publishing so socket and catch-up share the same
+            # sequence. Never modify the initiating client's NDJSON line.
             try:
-                _ev = json.loads(event)
+                payload = json.loads(event)
             except (ValueError, TypeError):
-                _ev = None
-            # Single-writer rule (#1182 review round 4): the tape has
-            # ONE owner per run. run_agent's tap writes only for its own
-            # interactive buffer; a scheduled fire re-stamps the buffer
-            # with owner="scheduled" and its relay is the writer - the
-            # tap must not append the same event a second time.
-            _tape_seq = None
-            if isinstance(_ev, dict):
-                # The buffer object THIS run owns (handed back by rearm). A
-                # scheduled fire's run owns none here: `_own_tape` is its
-                # live scheduled buffer, and writing would double every
-                # event - the fire's relay is that run's single writer.
-                # `expected=` makes the ownership check and the append ONE
-                # locked step (a buffer replaced under us rejects the write).
-                _buf = _own_tape
-                if (_buf is not None and _buf.get("owner") == "interactive"
-                        and scheduler_mod._tape_append(
-                            conversation_id, _ev, expected=_buf)):
-                    _tape_seq = _buf["seq"]
-                    # #1182 review round 10 (CodeRabbit, gap 1): live
-                    # frames and the reconnect catch-up must never
-                    # overlap. Every event the tape takes also advances
-                    # the hub's tape cursor (the sequence the buffer
-                    # assigned), so a reconnect drain polls from
-                    # exactly the events the socket already delivered
-                    # - a cursor from an earlier connection can no
-                    # longer make the drain re-fetch them.
-                    hub_mod.note_tape_seq(conversation_id, _tape_seq)
-            if _tape_seq is not None and isinstance(_ev, dict):
-                # Stamp the frame with its tape sequence. The stamp rides
-                # the FANNED-OUT payload only - the initiating client's
-                # NDJSON line is yielded verbatim (dual-path: its
-                # handleStreamEvent must see the exact event shape).
-                _fanout_payload = json.dumps({**_ev, "tape_seq": _tape_seq})
-            # #1182: the ONE fan-out tap. Every event of an interactive
-            # turn flows here on its way to the initiating client's
-            # NDJSON response; the hub mirrors each one to the clients
-            # subscribed to this conversation (the live mirror). The
-            # initiating stream is untouched (dual-path) and the hub
-            # never blocks or replays - fire-and-forget.
-            hub_mod.fanout_line(
-                conversation_id, _fanout_payload if _tape_seq is not None else event
-            )
-            # #1182 review (Major): the tape is the reconnect catch-up
-            # source, and it used to exist only for scheduled fires -
-            # an interactive run's events vanished for a client whose
-            # socket dropped mid-run (the hub never replays). Record
-            # every event into the per-conversation buffer the tape poll
-            # reads (started above, inside the successful-claim body).
-            # A scheduled fire re-stamps its own buffer before this
-            # generator starts and relays through its own append after
-            # it - one owner per fire, no double entries.
+                payload = None
+            if isinstance(payload, dict) and scheduler_mod._tape_append(
+                conversation_id, payload, expected=_own_tape
+            ):
+                hub_mod.fanout_line(conversation_id, {**payload, "tape_seq": _own_tape["seq"]})
+            else:
+                hub_mod.fanout_line(conversation_id, event)
             yield event
     finally:
-        # #1182 review round 2: the interactive run owns the tape buffer
-        # it stamped above - clear ITS running flag here, so the tape
-        # poll's `running` (and the mirror's reconnect reconciliation
-        # that reads it) never sees a finished interactive run as still
-        # running. A scheduled fire re-stamps its own buffer before
-        # relaying, so this only settles the buffer run_agent started.
-        from backend.agent import scheduler as scheduler_mod
-
-        # Round 4: settle THIS run's buffer and retire it. A finished
-        # interactive buffer left behind used to be treated as a live
-        # owner by the NEXT interactive run in the same conversation -
-        # the later run saw a live buffer, kept the dead owner tag, and
-        # appended nothing. A scheduled fire re-stamps its own buffer at
-        # its start, so a fire that owns the conversation is untouched.
+        # The scheduler settles its own reservation; only interactive
+        # buffers are retired here.
         scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
@@ -4064,7 +3983,7 @@ async def _run_agent_claimed(
             # briefing rides on the row (say column) so reloads and export
             # can render what the voice said; load_history never replays it
             # into model context.
-            await add_message(
+            assistant_row_id = await add_message(
                 conversation_id,
                 "assistant",
                 assistant_content,
@@ -4072,6 +3991,10 @@ async def _run_agent_claimed(
                 say=_say_raw,
                 say_is_fallback=_say_fallback,
             )
+
+            # Recovery must not append deltas already present in history.
+            from backend.agent.scheduler import mark_persisted_text
+            mark_persisted_text(conversation_id, assistant_row_id)
 
             # Briefing-first, per emission (#66): EVERY completed model
             # emission with content speaks — mid-run emissions included — so

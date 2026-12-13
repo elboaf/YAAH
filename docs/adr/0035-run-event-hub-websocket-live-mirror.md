@@ -1,4 +1,4 @@
-# Run event hub: a WebSocket live mirror for every run's event stream
+# Run event hub: a WebSocket live mirror for interactive and scheduled runs
 
 **Status:** Accepted (2026-12-12, owner-confirmed design via grill round;
 implements #1182)
@@ -25,12 +25,10 @@ initiating client's stream untouched.
   `LanDispatchApp` marks `websocket` scopes with `yaah.lan_listener`
   exactly like http scopes, so the route's LAN branch is the real
   dispatcher's mark, not a test artifact.
-- **One fan-out point.** A tap inside `run_agent`'s event loop (the
-  single generator all three run paths funnel through - interactive,
-  scheduled fire, remote turn) publishes every event to the hub. The
-  initiating client's NDJSON response is untouched: the hub is additive
-  (dual-path). Single-path unification is deferred to a follow-up
-  (#1184).
+- **One local fan-out point.** `run_agent` records each interactive or
+  scheduled event once, then publishes it with the same tape sequence.
+  The initiating client's NDJSON response is untouched. Single-path
+  unification is deferred to #1184.
 - **Subscribe to the open chat.** A client subscribes to the conversation
   it has open (subscribe frame on open / chat switch, unsubscribe on
   close); the hub tails only subscribed conversations. The route acks
@@ -45,10 +43,13 @@ initiating client's stream untouched.
   through the existing history-load path. The mirror never sets
   `runLiveByConv` - that flag means "this client owns the initiating
   stream", and the mirror's dual-path guard reads it.
-- **Tape poll demoted to catch-up.** Scheduled fires keep their tape
-  buffer; the 500 ms tape poll remains as the reconnect/catch-up
-  source, not as the live mechanism. One live mechanism (socket) plus
-  one catch-up mechanism (tape).
+- **Tape for recovery.** A subscription acknowledgment triggers a REST
+  catch-up. While a scheduled chat lacks an acknowledged subscription,
+  the 500 ms fallback drains retained events. Once subscribed, the timer
+  only synchronizes the access-mode indicator. Cleanup makes a final pull.
+  Recovery inserts missed text in sequence order. The last persisted
+  assistant row ID and sequence distinguish saved text from the live tail.
+  The buffer is bounded; persisted history is authoritative at completion.
 
 ## Consequences
 
@@ -56,9 +57,10 @@ initiating client's stream untouched.
   runs live in this process, so their events fan out from this process.
   A fan-out is fire-and-forget per client with a bounded send timeout;
   a dead or slow client is dropped, never allowed to stall a run.
-- Remote-turn events tap the same shape but carry owner-qualified
-  (non-numeric) conversation ids, which the hub drops quietly - remote
-  devices get their own live-follow in a deferred follow-up (#1183).
+- Saved remote devices use `run_remote_turn`, not `run_agent`. They do
+  not publish to this hub. Their owner-local conversation numbers can
+  overlap local IDs. Owner-qualified subscriptions and remote transcript
+  live-follow belong to #1183.
 - The frontend keeps one shared socket for the app's lifetime with
   backoff reconnect; the LAN page rides the pairing token in the
   handshake query (a browser WebSocket cannot set custom headers).

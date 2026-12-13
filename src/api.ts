@@ -978,6 +978,8 @@ export interface AgentTapePendingQuestion {
 
 export interface AgentTapeEvent {
   type: string
+  call_id?: string
+  args?: unknown
   text?: string
   name?: string
   command?: string
@@ -1001,6 +1003,12 @@ export interface AgentTapeEvent {
  * from another client), the tool gate waits until every connected client
  * has polled with the new mode - this poll is that acknowledgment. The
  * response's `pendingMode` names the in-flight change when one exists. */
+/** Keep the access-mode handshake independent of live event delivery. */
+export const syncAgentMode = (id: number, mode: 'ask' | 'plan' | 'full') =>
+  api<{ pendingMode?: 'ask' | 'plan' | 'full' }>(
+    `/api/agents/tape?conversation_id=${id}&mode_only=true&access_mode=${mode}`,
+  )
+
 export const getAgentTape = (
   conversationId: number,
   after: number,
@@ -1012,6 +1020,7 @@ export const getAgentTape = (
     events: AgentTapeEvent[]
     /** Latest terminal event of this run, independent of the resume cursor. */
     outcome?: AgentTapeEvent | null
+    persisted_text?: { row_id: number; seq: number } | null
     pendingMode?: 'ask' | 'plan' | 'full'
     /** #1182 round 14: the run's pending ask_user registration, when one
      *  is waiting - the mid-run subscriber's hydration source. */

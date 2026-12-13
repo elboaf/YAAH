@@ -60,6 +60,7 @@ let tapeCalls: number[] = []
 // Per-conversation rows the mocked getMessages resolves with.
 let historyRowsByConv: Record<number, unknown[]> = {}
 vi.mock('./runHub', () => ({
+  hubIsSubscribed: vi.fn(() => false),
   hubSubscribe: vi.fn((cid: number) => {
     subscribeCalls.push(cid)
   }),
@@ -110,6 +111,7 @@ vi.mock('./api', async (importOriginal) => {
     // #1182 review round 2: the reconnect reconciler asks the tape poll
     // for the conversation's authoritative running flag. Each test
     // programs it via tapeRunning below.
+    syncAgentMode: vi.fn(async () => ({})),
     getAgentTape: vi.fn(async (_cid: number, after = 0) => {
       tapeAttempts += 1
       tapeCalls.push(after)
@@ -177,6 +179,7 @@ function emit(
 
 describe('RunHubMirror (#1182)', () => {
   beforeEach(async () => {
+    vi.mocked((await import('./runHub')).hubIsSubscribed).mockReturnValue(false)
     feed = []
     listeners = []
     subscribeCalls = []
@@ -339,25 +342,84 @@ describe('RunHubMirror (#1182)', () => {
     })
   })
 
-  it('a mirrored running scheduled fire does not double-append tape', async () => {
+  it.each([true, false])('recovers interrupted text exactly once (later frame first: %s)', async (laterFirst) => {
     const useAgent = await mount()
-    // The agent row is RUNNING: AgentChatLiveFollow's tape poll owns the
-    // telemetry, so the hub mirror must not append the same chunk (#1182
-    // review - appendTape concatenates without dedup).
-    useAgent.setState({
-      agents: [{ running: true, conversation_id: 42 }] as never,
+    emit(42, { type: 'text', text: 'one ' }, { tape_seq: 1 })
+    tapeRunning = true
+    tapeOffset = 2
+    tapeEvents = [{ type: 'text', text: 'one ' }, { type: 'text', text: 'two ' }]
+    const third = () => emit(42, { type: 'text', text: 'three' }, { tape_seq: 3 })
+    if (laterFirst) third()
+    reconcileCalls[0]()
+    await waitFor(() => expect(useAgent.getState().tapeContiguousSeq('42')).toBe(laterFirst ? 3 : 2))
+    if (!laterFirst) third()
+    const reply = () => useAgent.getState().messagesByConv['42'].map((m) => m.content).join('')
+    expect(reply()).toBe('one two three')
+    emit(42, { type: 'text', text: 'two ' }, { tape_seq: 2 })
+    expect(reply()).toBe('one two three')
+  })
+
+  it('recovers a live tool and approval before the next socket event', async () => {
+    const useAgent = await mount()
+    tapeRunning = true
+    tapeEvents = [
+      { type: 'tool_start', name: 'read_file', call_id: 't' },
+      { type: 'approval_request', name: 'read_file', call_id: 't', args: { path: 'x' } },
+    ]
+    tapeOffset = 2
+    reconcileCalls[0]()
+    await waitFor(() => expect(useAgent.getState().pendingApprovals['42']?.callId).toBe('t'))
+    expect(useAgent.getState().messagesByConv['42'][0].toolCalls).toHaveLength(1)
+  })
+
+  it('renders a scheduled fire from the socket without waiting for a poll', async () => {
+    const useAgent = await mount()
+    useAgent.setState({ agents: [{ running: true, conversation_id: 42 }] as never })
+    emit(42, { type: 'thinking', text: 'socket-first' }, { tape_seq: 1 })
+    expect(useAgent.getState().tapeByConv['42']).toContain('socket-first')
+    expect(tapeCalls).toEqual([])
+  })
+
+  it('uses mode-only sync while subscribed and recovers text after a fallback poll', async () => {
+    const useAgent = await mount()
+    const { AgentChatLiveFollow } = await import('./components')
+    const { hubIsSubscribed } = await import('./runHub')
+    const { syncAgentMode } = await import('./api')
+    useAgent.setState({ agents: [{ running: true, conversation_id: 42 }] as never })
+    vi.mocked(hubIsSubscribed).mockReturnValue(true)
+    tapeRunning = true
+    tapeOffset = 1
+    tapeEvents = [{ type: 'text', text: 'during outage' }]
+    vi.useFakeTimers()
+    try {
+      render(<AgentChatLiveFollow />)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(syncAgentMode).toHaveBeenCalled()
+      expect(tapeCalls).toEqual([])
+      vi.mocked(hubIsSubscribed).mockReturnValue(false)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(tapeCalls).toEqual([0])
+      vi.mocked(hubIsSubscribed).mockReturnValue(true)
+      reconcileCalls[0]()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(useAgent.getState().messagesByConv['42'].map((m) => m.content).join('')).toBe('during outage')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([false, true])('does not replay text already committed to history (live first: %s)', async (live) => {
+    const useAgent = await mount()
+    if (live) emit(42, { type: 'text', text: 'persisted' }, { tape_seq: 1 })
+    historyRowsByConv[42] = [{ id: 11, role: 'assistant', content: 'persisted' }]
+    const { getAgentTape } = await import('./api')
+    vi.mocked(getAgentTape).mockResolvedValueOnce({
+      running: true, offset: 2, persisted_text: { row_id: 11, seq: 1 },
+      events: [{ type: 'text', text: 'persisted', tape_seq: 1 }, { type: 'text', text: 'tail', tape_seq: 2 }],
     })
-    emit(42, { type: 'thinking', text: 'pondering the tape' })
-    emit(42, {
-      type: 'tool_start',
-      name: 'bash',
-      call_id: 't1',
-      args: { command: 'ls' },
-    })
-    await new Promise((r) => setTimeout(r, 50))
-    const tape = useAgent.getState().tapeByConv['42'] ?? ''
-    expect(tape).not.toContain('pondering the tape')
-    expect(tape).not.toContain('bash ls')
+    reconcileCalls[0]()
+    await waitFor(() => expect(useAgent.getState().tapeContiguousSeq('42')).toBe(2))
+    expect(useAgent.getState().messagesByConv['42'].map((m) => m.content).join('')).toBe('persistedtail')
   })
 
   it('restores a pending question and the running status for a mid-run subscriber', async () => {
@@ -1841,10 +1903,10 @@ describe('RunHubMirror (#1182)', () => {
     tapeRunning = true
     const poll = render(<AgentChatLiveFollow />)
     await waitFor(() => expect(tapeAttempts).toBe(1))
-    emit(42, { type: 'thinking', text: 'poll-only' }, { tape_seq: 1 })
-    expect(useAgent.getState().tapeByConv['42'] ?? '').not.toContain('poll-only')
+    emit(42, { type: 'thinking', text: 'socket-first' }, { tape_seq: 1 })
+    expect(useAgent.getState().tapeByConv['42']).toContain('socket-first')
     tapeEvents = [
-      { type: 'thinking', text: 'poll-only' },
+      { type: 'thinking', text: 'socket-first' },
       { type: 'tool_result', name: 'bash', result: 'last-result' },
     ]
     tapeOffset = 2
@@ -1866,7 +1928,7 @@ describe('RunHubMirror (#1182)', () => {
     releases[1 - i]()
     await new Promise((resolve) => setTimeout(resolve, 0))
     const tape = useAgent.getState().tapeByConv['42'] ?? ''
-    expect(tape.split('poll-only')).toHaveLength(2)
+    expect(tape.split('socket-first')).toHaveLength(2)
     expect(tape.split('last-result')).toHaveLength(2)
   })
 })

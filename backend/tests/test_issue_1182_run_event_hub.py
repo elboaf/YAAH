@@ -739,9 +739,7 @@ def test_scheduled_fire_records_each_event_once(monkeypatch):
     # #1182 review round 4 (Major): a scheduled fire used to append
     # every event TWICE - run_agent's fan-out tap wrote it into the
     # buffer AND the fire's own relay appended the same event again.
-    # The buffer now carries an owner tag: the tap writes only for an
-    # interactive-owned buffer, the fire (owner="scheduled") relays
-    # through its own single append.
+    # Only the generator writes now, before socket fan-out.
     from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
@@ -835,8 +833,7 @@ async def test_interactive_run_after_a_scheduled_fire_records_its_events(monkeyp
 def test_rearm_leaves_a_live_fire_buffer_untouched(monkeypatch):
     """The single-writer rule, scheduled side: a scheduled fire's run_agent
     calls rearm with scheduled=True while its own buffer is LIVE - the
-    buffer is kept (same object), because the fire's relay is that run's
-    one writer and a re-stamp here would double every event (round 3).
+    generator keeps the same buffer so the scheduler can settle it.
 
     #1182 review round 14 (independent verification): the caller STATES
     its role. The previous cut inferred "the fire's own" from a claim
@@ -1578,14 +1575,17 @@ async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(mo
     real claim path"): a NORMAL successful fire - _run_and_settle stamps,
     run_agent claims (the claim is taken AFTER the stamp), rearm runs
     inside the claim body - must keep the buffer it stamped and record
-    each event exactly once, by its own relay.
+    each event exactly once, with the same sequence on the socket.
 
     Stub only the model body. The real run_agent must acquire the claim,
-    rearm the scheduled buffer and leave appends to the scheduler.
+    keep the scheduled buffer and publish after recording.
     """
     from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
+    frames = []
+    monkeypatch.setattr(hub, "fanout_line", lambda cid, line: frames.append(
+        json.loads(line) if isinstance(line, str) else line))
     claimed_buffers = []
 
     async def fake_claimed(conversation_id, *args, **kwargs):
@@ -1614,9 +1614,10 @@ async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(mo
         # Still the scheduled fire's buffer, continuing the sequence.
         assert buf["owner"] == "scheduled"
         assert buf["seq"] == 7
-        # Each event exactly ONCE (the relay wrote; the tap stayed out).
+        # One recording per frame, no second append by the scheduler.
         assert [ev["type"] for ev in buf["events"]] == ["thinking", "done"]
         assert [ev["tape_seq"] for ev in buf["events"]] == [6, 7]
+        assert frames == buf["events"]
         # ... and the fire's own finally settled exactly this buffer.
         assert buf["running"] is False and buf["settled"] is True
     finally:

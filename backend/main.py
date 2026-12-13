@@ -2278,7 +2278,7 @@ async def ws_run_events(websocket: WebSocket):
 
 
 @app.get("/api/agents/tape")
-async def api_agents_tape(conversation_id: int, after: int = 0,
+async def api_agents_tape(conversation_id: int, after: int = 0, mode_only: bool = False,
                           access_mode: str | None = None):
     """Live UI-stream events of the agent run currently executing in this
     conversation, for the open chat's telemetry tape. `after` resumes a
@@ -2290,7 +2290,8 @@ async def api_agents_tape(conversation_id: int, after: int = 0,
     conversations with in-flight tool calls) has polled with the new
     mode. `pending_mode` in the response tells a client whose poll raced
     the save that a change is in flight and what to expect."""
-    result = scheduler_mod.tape_snapshot(conversation_id, after)
+    # An acknowledged live subscription needs the mode handshake only.
+    result = {} if mode_only else scheduler_mod.tape_snapshot(conversation_id, after)
     if access_mode:
         from backend.agent.loop import ack_access_mode
 

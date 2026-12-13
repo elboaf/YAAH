@@ -465,7 +465,8 @@ interface AgentState {
   /** UI-generated rows outside the streaming protocol (git command trace
    *  rows). Persisted by the backend; live list only. */
   appendRawMessage: (key: string, msg: ChatMessage) => void
-  appendTextDelta: (key: string, msgId: string, text: string) => void
+  trimMirroredPrefix: (key: string, msgId: string, length: number) => void
+  appendTextDelta: (key: string, msgId: string, text: string, beforeSuffix?: number) => void
   /** Remove one optimistic message (failed-send rollback). */
   removeMessage: (key: string, msgId: string) => void
   startToolCall: (key: string, msgId: string, callId: string, name: string, args: unknown) => void
@@ -1319,13 +1320,33 @@ export const useAgent = create<AgentState>((set, get) => ({
     }))
   },
 
-  appendTextDelta: (key, msgId, text) => {
+  trimMirroredPrefix: (key, msgId, length) =>
     set((s) => ({
       messagesByConv: {
         ...s.messagesByConv,
-        [key]: (s.messagesByConv[key] ?? []).map((m) =>
-          m.id === msgId ? { ...m, content: m.content + text } : m,
-        ),
+        [key]: (s.messagesByConv[key] ?? []).map((m) => m.id !== msgId ? m : {
+          ...m, content: m.content.slice(length),
+          toolCalls: m.toolCalls?.map((tool) => ({ ...tool,
+            contentOffset: Math.max(0, (tool.contentOffset ?? 0) - length),
+          })),
+        }),
+      },
+    })),
+  appendTextDelta: (key, msgId, text, beforeSuffix = 0) => {
+    set((s) => ({
+      messagesByConv: {
+        ...s.messagesByConv,
+        [key]: (s.messagesByConv[key] ?? []).map((m) => {
+          if (m.id !== msgId) return m
+          if (!beforeSuffix) return { ...m, content: m.content + text }
+          const at = m.content.length - beforeSuffix
+          return {
+            ...m,
+            content: m.content.slice(0, at) + text + m.content.slice(at),
+            toolCalls: m.toolCalls?.map((tool) => tool.contentOffset !== undefined && tool.contentOffset > at
+              ? { ...tool, contentOffset: tool.contentOffset + text.length } : tool),
+          }
+        }),
       },
     }))
   },

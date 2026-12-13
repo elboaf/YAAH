@@ -21,8 +21,7 @@ export interface RunHubFrame {
    *  round 12). Present when the run's tape recorded the event; the
    *  client's catch-up cursor advances past it so a later drain never
    *  re-fetches (and re-appends) what the socket already delivered.
-   *  Absent for events the tape never records (model_call, done) and
-   *  for a pre-round-12 backend. */
+   *  Older backends can omit it. */
   tape_seq?: number
   /** #1182 review round 14: the backend instance's epoch, riding every
    *  tape-stamped frame. A frame from a DIFFERENT epoch than the
@@ -31,10 +30,7 @@ export interface RunHubFrame {
   epoch?: string
 }
 
-/** The subscribe ack the backend answers every `subscribe` with. `tape_cursor`
- *  is the conversation's last-delivered tape sequence: a client that
- *  missed the live tail (socket down, page reloaded) seeds its catch-up
- *  offset from it instead of guessing 0 (#1182 review round 10). */
+/** The ack reports the server tip, not the client's resume cursor. */
 export interface RunHubAckFrame {
   type: 'subscribed' | 'unsubscribed'
   conversation_id: number
@@ -64,9 +60,10 @@ let droppedSinceOpen = false
 // Subscriptions the client WANTS (the open conversation). The socket
 // re-sends these on every (re)connect; unsubscribe removes them.
 const wanted = new Set<number>()
+const subscribed = new Set<number>()
+export const hubIsSubscribed = (id: number) => subscribed.has(id)
 const listeners = new Set<RunHubListener>()
-// Ack listeners: the mirror seeds its tape catch-up cursor from the
-// subscribe ack (#1182 review round 11).
+// The acknowledgment starts catch-up from the client's own cursor.
 const ackListeners = new Set<RunHubAckListener>()
 
 export function hubOnAck(fn: RunHubAckListener): () => void {
@@ -150,6 +147,7 @@ function connect() {
     }
   }
   socket.onmessage = (ev) => {
+    if (socket !== ws) return
     let frame: RunHubFrame
     try {
       frame = JSON.parse(ev.data as string) as RunHubFrame
@@ -158,6 +156,8 @@ function connect() {
     }
     if (!frame) return
     if (frame.type === 'subscribed' || frame.type === 'unsubscribed') {
+      if (frame.type === 'subscribed' && wanted.has(frame.conversation_id)) subscribed.add(frame.conversation_id)
+      else subscribed.delete(frame.conversation_id)
       for (const listener of [...ackListeners]) {
         try {
           listener(frame as unknown as RunHubAckFrame)
@@ -178,7 +178,9 @@ function connect() {
   }
   socket.onclose = () => {
     connecting = false
-    if (ws === socket) ws = null
+    if (ws !== socket) return
+    subscribed.clear()
+    ws = null
     if (!closedByUs) {
       droppedSinceOpen = true
       scheduleReconnect()
@@ -209,6 +211,7 @@ export function hubSubscribe(conversationId: number) {
 
 /** Unsubscribe from a conversation's run events (idempotent). */
 export function hubUnsubscribe(conversationId: number) {
+  subscribed.delete(conversationId)
   wanted.delete(conversationId)
   sendFrame({ type: 'unsubscribe', conversation_id: conversationId })
 }
@@ -231,6 +234,7 @@ export function hubResetForTests() {
   ws?.close()
   ws = null
   connecting = false
+  subscribed.clear()
   wanted.clear()
   listeners.clear()
   ackListeners.clear()
