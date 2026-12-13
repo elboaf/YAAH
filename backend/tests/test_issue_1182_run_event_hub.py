@@ -1561,45 +1561,21 @@ async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(mo
     inside the claim body - must keep the buffer it stamped and record
     each event exactly once, by its own relay.
 
-    The test this replaces built a matching claim generation by hand, a
-    state the real code could never produce (the stamp predates the
-    claim), so it passed while every real fire had its buffer retired at
-    rearm. Nothing is pre-built here: the real _run_and_settle drives it,
-    and only run_agent's inner body is replaced (it cannot run without a
-    model). The fake reproduces run_agent's real order and its real tap
-    rule: claim, rearm with the role the caller passed, write only into
-    the buffer rearm handed back and only when it is interactive."""
+    Stub only the model body. The real run_agent must acquire the claim,
+    rearm the scheduled buffer and leave appends to the scheduler.
+    """
     from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
-    seen = {}
+    claimed_buffers = []
 
-    async def fake_run_agent(conversation_id, user_text, workspace,
-                             scheduled=False, **kwargs):
-        # run_agent's successful-claim body: the claim FIRST ...
-        assert agent_loop.try_begin_run(conversation_id)
-        # ... then rearm, stating the role the caller passed in.
-        own = scheduler_mod.rearm_interactive_tape(
-            conversation_id, scheduled=scheduled)
-        seen["scheduled_flag"] = scheduled
-        seen["returned_is_current"] = (
-            own is scheduler_mod._tape_buffers.get(conversation_id))
-        try:
-            for ev in ({"type": "thinking", "text": "fire works"},
-                       {"type": "done"}):
-                # run_agent's tap: interactive buffers only, identity-safe.
-                if own is not None and own.get("owner") == "interactive":
-                    scheduler_mod._tape_append(
-                        conversation_id, ev, expected=own)
-                yield agent_loop._ndjson(ev)
-        finally:
-            scheduler_mod.settle_interactive_tape(conversation_id)
-            agent_loop._running_convs.discard(conversation_id)
+    async def fake_claimed(conversation_id, *args, **kwargs):
+        assert agent_loop.agent_is_running(conversation_id)
+        claimed_buffers.append(scheduler_mod._tape_buffers[conversation_id])
+        yield agent_loop._ndjson({"type": "thinking", "text": "fire works"})
+        yield agent_loop._ndjson({"type": "done"})
 
-    # _run_and_settle imports run_agent from backend.agent.loop INSIDE its
-    # body - patch the module attribute it reads. run_agent is forwarded
-    # with its NEW keyword, so this also pins that the scheduler passes it.
-    monkeypatch.setattr("backend.agent.loop.run_agent", fake_run_agent)
+    monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
 
     # A finished predecessor buffer, so "seq continues" is observable.
     scheduler_mod._tape_buffers[CONV] = {
@@ -1614,11 +1590,8 @@ async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(mo
         )
         buf = scheduler_mod._tape_buffers.get(CONV)
         assert buf is not None
-        # The fire was identified to run_agent as scheduled.
-        assert seen["scheduled_flag"] is True
-        # rearm handed back the buffer that is still current - no
-        # replacement was armed over the fire's stamp.
-        assert seen["returned_is_current"] is True
+        assert len(claimed_buffers) == 1 and claimed_buffers[0] is buf
+        assert not agent_loop.agent_is_running(CONV)
         # Still the scheduled fire's buffer, continuing the sequence.
         assert buf["owner"] == "scheduled"
         assert buf["seq"] == 7
