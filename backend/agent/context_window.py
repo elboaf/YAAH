@@ -90,6 +90,43 @@ _router_cache: dict[str, int | None] = {}
 _router_cached_at: dict[str, float] = {}
 
 
+# #1191: the context window the SERVER taught us. When a request is
+# rejected for size, the error carries the true limit (llama.cpp n_ctx,
+# OpenAI's maximum, Anthropic's limit); a provider that reports no window
+# through any probe never answers the pre-call check, so the first overflow
+# error becomes the window. In memory only, same lifetime as the probe
+# caches below - a backend restart refreshes it by probing again. An
+# explicit Settings override always wins (get_context_window checks it
+# first); the learned value never replaces it.
+_learned_cache: dict[str, int] = {}
+
+
+def learn_context_window(api_base: str, model: str, window: int) -> None:
+    """Record the context window a provider rejection taught us (#1191).
+
+    Keyed by (endpoint, model) - the same identity rule as the probe
+    caches - so two providers exposing the same bare model id with
+    different windows never share an entry. Best-effort by contract: a
+    wrong value only moves the fold trigger, and the next overflow error
+    re-teaches the true limit.
+    """
+    if not model or not window or window <= 0:
+        return
+    _learned_cache[_cache_key(api_base, model)] = int(window)
+
+
+def learned_context_window(api_base: str, model: str) -> int | None:
+    """The window a previous rejection taught for (endpoint, model), or None."""
+    if not model:
+        return None
+    return _learned_cache.get(_cache_key(api_base, model))
+
+
+def reset_learned_windows() -> None:
+    """Drop every learned window (test seam)."""
+    _learned_cache.clear()
+
+
 def _from_table(model: str | None) -> int | None:
     if not model:
         return None
@@ -354,6 +391,12 @@ async def get_context_window(
     reported = await _from_llamacpp_router(base, api_key, model)
     if reported:
         return reported
+    # #1191: the window the server taught us through a rejection - the
+    # fallback for providers that report nothing through any probe. Last
+    # in the resolution order: an explicit override and both probes win.
+    learned = learned_context_window(base, model)
+    if learned:
+        return learned
     return _from_table(model)
 
 

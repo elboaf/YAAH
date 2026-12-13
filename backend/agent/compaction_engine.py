@@ -115,9 +115,17 @@ def last_gated_tokens(conversation_id: int) -> int | None:
 _measured_sizes: dict[int, int] = {}
 
 
-def record_measured_size(conversation_id, prompt_tokens: int) -> None:
+def record_measured_size(conversation_id, prompt_tokens: int | None) -> None:
     """The exact prompt size the conversation's latest provider call reported
-    (#1190, the mid-turn check's measurement source)."""
+    (#1190, the mid-turn check's measurement source).
+
+    None DROPS the entry: the post-fold state, where the next provider call
+    re-stamps the real size (#1191's reactive path folds mid-step and the
+    pre-fold size is gone - #1190's comment already says 'a fold resets
+    it')."""
+    if prompt_tokens is None:
+        _measured_sizes.pop(conversation_id, None)
+        return
     _measured_sizes[conversation_id] = int(prompt_tokens)
 
 
@@ -561,6 +569,7 @@ async def run_compaction(
     emit_status,
     measured_tokens: int | None = None,
     phase: str = "pre_request",
+    force_keep_rounds: int | None = None,
 ) -> tuple[str | None, int | None]:
     """Run the pre-call compaction pass for one turn.
 
@@ -570,8 +579,12 @@ async def run_compaction(
     passes the size its own provider call reported, #1190 - otherwise the
     DB-stored column), resolves the model window, decides via the policy, and
     (only when it fires) summarizes + applies the watermark. ``phase`` is
-    carried on the status event: ``pre_request`` (the first call of a turn) or
-    ``mid_turn`` (a later call, #1190). Never raises: a broken summarizer is
+    carried on the status event: ``pre_request`` (the first call of a turn),
+    ``mid_turn`` (a later call, #1190), or ``reactive`` (a server
+    context-overflow rejection, #1191). ``force_keep_rounds`` is the reactive
+    escalation (#1191): when the first retry overflowed again, the next fold
+    keeps NO round - every row goes into the summary, and the prompt is the
+    fixed prompt cost plus the summary. Never raises: a broken summarizer is
     recorded on the circuit breaker and the turn proceeds with the full history.
     """
     conv = await get_conversation(conversation_id) or {}
@@ -584,8 +597,12 @@ async def run_compaction(
     _last_gated[conversation_id] = int(prompt_tokens)
 
     # Monotonic per-conversation gate: never compact twice on the same
-    # context size (a second pass would re-fold the same rows).
-    if last_compacted_tokens == prompt_tokens:
+    # context size (a second pass would re-fold the same rows). The
+    # reactive path (#1191) is exempt: its trigger IS this exact size -
+    # the server just rejected the request that measured it - and the
+    # watermark floor below is the real guard against re-folding covered
+    # rows.
+    if last_compacted_tokens == prompt_tokens and phase != "reactive":
         return None, None
 
     # #950: resolve the window against context_model (the model the prompt
@@ -620,7 +637,11 @@ async def run_compaction(
     trigger = _policy.compaction_trigger(
         eff, policy.buffer_tokens, policy.threshold_percent
     )
-    if not _policy.should_compact(int(prompt_tokens), trigger):
+    # The reactive path (#1191) skips the trigger: its trigger IS the
+    # server's rejection - the measured size may be under the local trigger
+    # when the local window guess was too generous, and the fold must run
+    # anyway. The circuit breaker still gates it below.
+    if phase != "reactive" and not _policy.should_compact(int(prompt_tokens), trigger):
         return None, None
     if circuit_breaker.is_open:
         log.info(
@@ -645,13 +666,38 @@ async def run_compaction(
         keep_fraction=policy.keep_fraction,
     )
     rounds = group_into_rounds(rows)
-    kept_rows, watermark = select_fold_rows(
-        rows,
-        rounds,
-        keep,
-        _policy.rounds_to_keep(policy, len(rounds)),
-        calibrate=ratio,
-    )
+    # #1037: floor the fold at the PRIOR watermark (defined here because the
+    # escalation cut below needs it; the normal cut re-reads it below).
+    prior_watermark_f = conv.get("compaction_watermark")
+    floor_f = int(prior_watermark_f) if prior_watermark_f is not None else 0
+    # #1191 escalation: force_keep_rounds=0 keeps NO round - every row goes
+    # into the summary and the prompt is the fixed prompt cost plus the
+    # summary. select_fold_rows treats keep_rounds <= 0 as "keep everything"
+    # (its default-cut no-op guard), so the escalation cut is explicit here.
+    if force_keep_rounds is not None and force_keep_rounds <= 0:
+        if len(rounds) < 2:
+            return None, None  # not enough history: nothing to fold
+        # Fold every row above the floor: the watermark is the newest row
+        # id, nothing kept. A row without an id (never persisted) cannot be
+        # watermarked - replay drops rows at or below the watermark, so
+        # folding to the newest ID'd row is the strongest cut this table
+        # allows.
+        ided = [
+            r["id"] for rnd in rounds for r in rnd
+            if r.get("id") is not None and int(r["id"]) > floor_f
+        ]
+        kept_rows = []
+        watermark = max(ided, default=None)
+    else:
+        kept_rows, watermark = select_fold_rows(
+            rows,
+            rounds,
+            keep,
+            force_keep_rounds
+            if force_keep_rounds is not None
+            else _policy.rounds_to_keep(policy, len(rounds)),
+            calibrate=ratio,
+        )
     if watermark is None:
         # #1188: a fold with nothing to fold is a REPORTABLE state, never a
         # silent success. The trigger fired; record and log the outcome so
