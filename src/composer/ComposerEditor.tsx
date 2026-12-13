@@ -417,7 +417,12 @@ export const ComposerEditor = forwardRef<ComposerHandle, ComposerEditorProps>(
       <LexicalComposer
         initialConfig={{
           namespace: 'YAAHComposer',
-          theme: composerTheme,
+          // Phone pass (V2 pick, 2026-12-13): the empty-state hint ships as a
+          // span so it is styleable — the small-screen gate clips it to one
+          // line (.imp-ph .composer-placeholder) and the desktop renders it
+          // identically to the bare string Lexical used before (inheriting
+          // the wrapper's font, color, and line box).
+          theme: { ...composerTheme, placeholder: (editable: boolean) => <span className="composer-placeholder">{placeholder}</span> },
           nodes: [SkillChipNode],
           editable: true,
           onError: (error) => {
