@@ -2007,6 +2007,39 @@ async def get_messages(conversation_id: int):
         return rows
 
 
+async def get_message_rows_lazy(conversation_id: int):
+    """#1207 review: the transcript rows WITHOUT the UI-only payloads.
+
+    Same rows, same order as ``get_messages`` - but ``sub_agent_transcript``
+    is left as the raw column string (never json-decoded). The sub-agent
+    transcript is a UI snapshot that replay never reads, and on a long
+    turn it is the biggest column in the table; decoding it on every
+    per-step transcript read made the scan cost grow with the transcript
+    size. The engine's row consumers (round grouping, the fold renderer,
+    the security scan) never read it; a consumer that needs it decodes
+    the column itself.
+
+    Every other column is decoded exactly as ``get_messages`` decodes it -
+    the estimation-relevant ones (tool_calls, images, attachments) and
+    ``meta`` (the fold renderer mirrors the steer frame from it).
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id",
+            (conversation_id,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        for r in rows:
+            if r["tool_calls"]:
+                r["tool_calls"] = json.loads(r["tool_calls"])
+            r["images"] = json.loads(r["images"]) if r.get("images") else []
+            r["attachments"] = (
+                json.loads(r["attachments"]) if r.get("attachments") else None
+            )
+            r["meta"] = json.loads(r["meta"]) if r.get("meta") else None
+        return rows
+
+
 # #1115: how many rows of rejection headroom one candidate window carries
 # (see search_all_workspaces). A named constant so the bound is legible
 # at every use site.

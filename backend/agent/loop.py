@@ -77,6 +77,7 @@ from backend.db.database import (
     get_conversation_meta,
     get_db,
     get_last_user_message,
+    get_message_rows_lazy,
     get_messages,
     set_conversation_usage,
     touch_updated_at,
@@ -2780,10 +2781,22 @@ async def rebuild_after_mid_turn_fold(
     # still in the prompt (the caller drops a registration when the step
     # replaces or removes its message), in prompt order.
     live_only = [m for m in messages if id(m) in _live_ids]
-    try:
-        replayed = await load_history(conversation_id)
-    except Exception:  # noqa: BLE001 - the rebuild must never break the turn
-        log.warning("mid_turn_fold_rebuild_failed")
+    # #1207 review: a BOUNDED retry on the replay read. The fold is
+    # already committed (summary + watermark) when the rebuild runs -
+    # giving up on one transient read failure would leave the caller
+    # with a committed fold and no rebuilt prompt, and (reactive path)
+    # a byte-identical retry or an inaccurate stop. Two attempts, then
+    # None: the caller's own handling decides.
+    replayed = None
+    for _attempt in range(2):
+        try:
+            replayed = await load_history(conversation_id)
+            break
+        except Exception:  # noqa: BLE001 - the rebuild must never break the turn
+            log.warning(
+                "mid_turn_fold_rebuild_failed (attempt %d/2)", _attempt + 1
+            )
+    if replayed is None:
         return None
     # #1190 story 7: a skill loaded mid-turn in NON-static mode merges its
     # body into the system head (load_skill_into_messages, tail=False); the
@@ -3805,7 +3818,12 @@ async def _run_agent_claimed(
             # leaves a valid state (the next turn replays from the database).
             if include_history:
                 try:
-                    _fold_rows_now = await get_messages(conversation_id)
+                    # #1207 review: the lazy reader - the per-step check
+                    # never reads the sub-agent transcript column (a UI
+                    # snapshot replay does not use, and the biggest column
+                    # on a long turn), so the per-step scan stops decoding
+                    # payloads that grow with the transcript.
+                    _fold_rows_now = await get_message_rows_lazy(conversation_id)
                     _measured = _last_measured
                     if _measured is None:
                         # Before the first provider call of this turn: the
@@ -3898,6 +3916,21 @@ async def _run_agent_claimed(
                                     messages, _ = model_client.strip_image_parts(
                                         messages
                                     )
+                            else:
+                                # #1207 review: the fold COMMITTED (summary +
+                                # watermark persisted) but the prompt could
+                                # not be rebuilt. The in-memory prompt still
+                                # holds the pre-fold rows; a reload replays
+                                # from the database (folded). Do NOT clear
+                                # the measurement - the next check re-runs
+                                # on the still-live prompt and retries the
+                                # rebuild (the engine's watermark floor
+                                # keeps a re-fire from re-summarizing).
+                                log.warning(
+                                    "mid_turn_fold: committed but rebuild "
+                                    "failed - measurement kept, prompt not "
+                                    "replaced"
+                                )
                             _engine_measured = _compaction_engine.last_gated_tokens(
                                 conversation_id
                             )
@@ -4257,7 +4290,9 @@ async def _run_agent_claimed(
                     # space. The summary call is raced against cancel_ev
                     # inside the engine (#884), so Stop settles the turn.
                     _reactive_events: list[str] = []
-                    _rows_now = await get_messages(conversation_id)
+                    # #1207 review: lazy reads - the fold input never
+                    # reads the sub-agent transcript column.
+                    _rows_now = await get_message_rows_lazy(conversation_id)
                     _n_rounds = len(
                         _compaction_engine.group_into_rounds(_rows_now)
                     )
@@ -4367,7 +4402,9 @@ async def _run_agent_claimed(
                         # rejected prompt. Escalate NOW: run the no-round-
                         # kept fold immediately and retry, instead of
                         # waiting for another overflow at the same size.
-                        _rows_esc = await get_messages(conversation_id)
+                        _rows_esc = await get_message_rows_lazy(
+                            conversation_id
+                        )
                         _reactive_folds_this_step += 1
                         _reactive_folds_this_turn += 1
                         try:
@@ -4440,11 +4477,35 @@ async def _run_agent_claimed(
                                     messages, _ = model_client.strip_image_parts(
                                         messages
                                     )
-                            _last_measured = None
-                            _measured_row_count = len(_rows_esc)
-                            _compaction_engine.record_measured_size(
-                                conversation_id, None
-                            )
+                                _last_measured = None
+                                _measured_row_count = len(_rows_esc)
+                                _compaction_engine.record_measured_size(
+                                    conversation_id, None
+                                )
+                            else:
+                                # #1207 review: the escalation fold COMMITTED
+                                # but the prompt could not be rebuilt -
+                                # NEVER resend the rejected prompt (it is
+                                # byte-identical) and never claim a folded
+                                # retry. Stop with the accurate state.
+                                _overflow_msg = await _settle_overflow_stop(
+                                    conversation_id,
+                                    "turn stopped: the request exceeds the "
+                                    "model's context window; the escalation "
+                                    "fold committed but the rebuilt prompt "
+                                    "could not be read back.",
+                                    "The request exceeds the model's context "
+                                    "window and the folded history could not "
+                                    "be reloaded into this session. The turn "
+                                    "was stopped - a new message retries "
+                                    "with the folded history.",
+                                )
+                                yield _ndjson(
+                                    {"type": "error", "message": _overflow_msg}
+                                )
+                                async for _fev in _finalize_file_changes():
+                                    yield _fev
+                                return
                             for _fe in _reactive_events:
                                 yield _fe
                             yield _ndjson({
@@ -4515,15 +4576,41 @@ async def _run_agent_claimed(
                                 messages, _ = model_client.strip_image_parts(
                                     messages
                                 )
-                        # The next call measures the POST-fold prompt; the
-                        # provider re-stamps the exact size. Until then the
-                        # mid-turn check has NO measurement (the same rule
-                        # as the mid-turn fold path).
-                        _last_measured = None
-                        _measured_row_count = len(_rows_now)
-                        _compaction_engine.record_measured_size(
-                            conversation_id, None
-                        )
+                            # The next call measures the POST-fold prompt; the
+                            # provider re-stamps the exact size. Until then the
+                            # mid-turn check has NO measurement (the same rule
+                            # as the mid-turn fold path).
+                            _last_measured = None
+                            _measured_row_count = len(_rows_now)
+                            _compaction_engine.record_measured_size(
+                                conversation_id, None
+                            )
+                        else:
+                            # #1207 review: the fold COMMITTED (summary +
+                            # watermark persisted) but the prompt could not
+                            # be rebuilt. Resending now would re-send the
+                            # byte-identical rejected prompt while the note
+                            # claims a folded retry. Stop with the accurate
+                            # state; a new message replays from the database
+                            # (folded).
+                            _overflow_msg = await _settle_overflow_stop(
+                                conversation_id,
+                                "turn stopped: the request exceeds the "
+                                "model's context window; the fold committed "
+                                "but the rebuilt prompt could not be read "
+                                "back.",
+                                "The request exceeds the model's context "
+                                "window and the folded history could not be "
+                                "reloaded into this session. The turn was "
+                                "stopped - a new message retries with the "
+                                "folded history.",
+                            )
+                            yield _ndjson(
+                                {"type": "error", "message": _overflow_msg}
+                            )
+                            async for _fev in _finalize_file_changes():
+                                yield _fev
+                            return
                         yield _ndjson({
                             "type": "note",
                             "text": (
@@ -4580,7 +4667,7 @@ async def _run_agent_claimed(
                     # away instead of waiting for another overflow at the
                     # same size. When even the escalation made no progress,
                     # stop with the clear message instead of resending.
-                    _rows_esc = await get_messages(conversation_id)
+                    _rows_esc = await get_message_rows_lazy(conversation_id)
                     try:
                         _esc_summary, _esc_wm = (
                             await _compaction_engine.run_compaction(
@@ -4651,11 +4738,34 @@ async def _run_agent_claimed(
                                 messages, _ = model_client.strip_image_parts(
                                     messages
                                 )
-                        _last_measured = None
-                        _measured_row_count = len(_rows_esc)
-                        _compaction_engine.record_measured_size(
-                            conversation_id, None
-                        )
+                            _last_measured = None
+                            _measured_row_count = len(_rows_esc)
+                            _compaction_engine.record_measured_size(
+                                conversation_id, None
+                            )
+                        else:
+                            # #1207 review: the escalation fold COMMITTED but
+                            # the prompt could not be rebuilt - never resend
+                            # the rejected prompt, never claim a folded
+                            # retry. Stop with the accurate state.
+                            _overflow_msg = await _settle_overflow_stop(
+                                conversation_id,
+                                "turn stopped: the request exceeds the "
+                                "model's context window; the escalation "
+                                "fold committed but the rebuilt prompt "
+                                "could not be read back.",
+                                "The request exceeds the model's context "
+                                "window and the folded history could not be "
+                                "reloaded into this session. The turn was "
+                                "stopped - a new message retries with the "
+                                "folded history.",
+                            )
+                            yield _ndjson(
+                                {"type": "error", "message": _overflow_msg}
+                            )
+                            async for _fev in _finalize_file_changes():
+                                yield _fev
+                            return
                         for _fe in _reactive_events:
                             yield _fe
                         yield _ndjson({
@@ -4743,6 +4853,8 @@ async def _run_agent_claimed(
                 # budget instead of a chars/4 guess. Best-effort: a
                 # broken estimate must never break the usage stamp.
                 try:
+                    # #1207 review: the lazy reader (the estimate never
+                    # reads the sub-agent transcript column).
                     # #1207 review: measure the SAME span the call sent -
                     # the history rows (not the replay's watermark-excluded
                     # subset, which the stamp's ratio denominator must not
@@ -4750,7 +4862,7 @@ async def _run_agent_claimed(
                     # hides prompt growth from the fold) PLUS the local
                     # estimate of the prompt's non-history parts (the
                     # system head, live tails, anything else appended).
-                    _hist_rows = await get_messages(conversation_id)
+                    _hist_rows = await get_message_rows_lazy(conversation_id)
                     _hist_ids = {id(m) for m in history}
                     _other_rows = [
                         m for m in messages if id(m) not in _hist_ids
@@ -4778,7 +4890,11 @@ async def _run_agent_claimed(
                 # and the row boundary together and continue.
                 _last_measured = int(usage["prompt_tokens"])
                 try:
-                    _measured_row_count = len(await get_messages(conversation_id))
+                    # #1207 review: a COUNT - the lazy reader skips the
+                    # transcript decode the full reader pays for.
+                    _measured_row_count = len(
+                        await get_message_rows_lazy(conversation_id)
+                    )
                     _compaction_engine.record_measured_size(
                         conversation_id, _last_measured
                     )

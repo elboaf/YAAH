@@ -598,3 +598,37 @@ async def test_rebuild_carries_registered_live_messages_without_duplication(monk
     # (c) the tail is last and the head first
     assert rebuilt[0] is head
     assert rebuilt[-1] is tail
+
+
+@pytest.mark.asyncio
+async def test_lazy_rows_match_full_rows_for_estimation():
+    """#1207 review: the per-step check reads the transcript through the
+    lazy reader - same rows, same estimation-relevant columns, but the
+    UI-only sub_agent_transcript column stays a raw string (never
+    decoded). The fold estimate must not change."""
+    from backend.db.database import get_message_rows_lazy
+
+    cid = await create_conversation("1190-lazyrows", ".")
+    await add_message(cid, "user", "GOAL")
+    await add_message(
+        cid, "assistant", "working",
+        tool_calls=[_tool_call("read_file", {"path": "p"}, "c0")],
+    )
+    await add_message(
+        cid, "tool", "result",
+        tool_calls=[{"id": "c0", "name": "read_file"}],
+        tool_call_id="c0",
+        sub_agent_transcript={"steps": [{"note": "x" * 50}]},
+    )
+    full = await get_messages(cid)
+    lazy = await get_message_rows_lazy(cid)
+    assert len(full) == len(lazy)
+    assert [r["id"] for r in full] == [r["id"] for r in lazy]
+    for f, l in zip(full, lazy):
+        for key in ("role", "content", "tool_calls", "images", "attachments", "meta"):
+            assert f.get(key) == l.get(key), f"column {key} diverged"
+        # The UI-only snapshot is NOT decoded in the lazy rows.
+        if f.get("sub_agent_transcript") is not None:
+            assert isinstance(l.get("sub_agent_transcript"), str)
+    # The estimation is identical on both shapes.
+    assert _policy.estimate_messages(full) == _policy.estimate_messages(lazy)

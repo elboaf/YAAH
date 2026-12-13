@@ -537,3 +537,52 @@ async def test_gate_updates_after_the_reactive_fold(monkeypatch):
     assert agent_loop._compaction_last_fold_tokens.get(cid) == gated
     # The measured size was dropped (the next call re-stamps).
     assert _engine.current_measured_size(cid) is None
+
+
+@pytest.mark.asyncio
+async def test_rebuild_failure_stops_instead_of_resending(monkeypatch):
+    """#1207 review: a fold that COMMITTED (summary + watermark) whose
+    replay read then fails must never resend the byte-identical rejected
+    prompt and claim a folded retry. The bounded rebuild retry (two
+    attempts) fails here, and the turn stops with the accurate state."""
+    _small_window(monkeypatch, window=256_000)
+    cid = await create_conversation("1191-rebuildfail", ".")
+    await add_message(cid, "user", "GOAL")
+    for i in range(6):
+        await add_message(cid, "assistant", f"worked on part {i} " + "w" * 800)
+        await add_message(cid, "user", f"next please {i} " + "u" * 200)
+    await set_conversation_usage(cid, 200_000, "m")
+
+    client = StepClient([
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+
+    _orig_load = agent_loop.load_history
+    _calls = {"n": 0}
+
+    async def _flaky_load(*a, **kw):
+        # Fail only the REBUILD's read (the turn-start build happens
+        # before the overflow; the rebuild happens after it).
+        if len(client.calls) >= 1:
+            _calls["n"] += 1
+            raise RuntimeError("db read gone")
+        return await _orig_load(*a, **kw)
+
+    monkeypatch.setattr(agent_loop, "load_history", _flaky_load)
+    out = [json.loads(l) async for l in agent_loop.run_agent(cid, "GOAL", ".")]
+
+    # The bounded retry ran (two attempts), then the turn STOPPED.
+    assert _calls["n"] == 2, f"expected 2 bounded rebuild attempts, got {_calls['n']}"
+    errors = [e for e in out if e["type"] == "error"]
+    assert errors, "the turn did not stop with an error"
+    assert "folded history" in errors[0].get("message", "").lower(), errors
+    # The rejected prompt was NOT resent: only the first call happened.
+    assert len(client.calls) == 1, "the rejected prompt was resent"
+    # No note claims a folded retry.
+    assert not [e for e in out if e.get("type") == "note"], "an inaccurate retry note was emitted"
+    # The fold DID commit: the summary + watermark are on the row.
+    conv = await get_conversation(cid)
+    assert conv["compaction_summary"], "the fold did not commit"
+    assert conv["compaction_watermark"], "the watermark did not commit"
