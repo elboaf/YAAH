@@ -1792,6 +1792,73 @@ describe('RunHubMirror (#1182)', () => {
     expect(useAgent.getState().statusByConv['42']).toBe('thinking')
   })
 
+  it('recovers tool output when live progress arrives before the missed tool_start', async () => {
+    const useAgent = await mount()
+    const { getAgentTape } = await import('./api')
+    const start = { type: 'tool_start', call_id: 'a', name: 'bash', args: { command: 'echo hello' }, tape_seq: 1 }
+    const progress = { type: 'tool_progress', call_id: 'a', name: 'bash', chunk: 'hello' }
+    let release!: () => void
+    vi.mocked(getAgentTape).mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return { running: true, offset: 1, events: [start] }
+    })
+
+    // The first snapshot contains only the start. Any retry sees both events.
+    tapeRunning = true
+    tapeOffset = 2
+    tapeEvents = [start, { ...progress, tape_seq: 2 }]
+    reconcileCalls[0]()
+    emit(42, progress, { tape_seq: 2 })
+    release()
+
+    await waitFor(() => {
+      const rows = useAgent.getState().messagesByConv['42']
+      const calls = rows.flatMap((row) => row.toolCalls ?? []).filter((call) => call.id === 'a')
+      expect(calls.map((call) => call.output)).toEqual(['hello'])
+    })
+  })
+
+  it('orders missed and live tool chunks before the result without replaying duplicates', async () => {
+    const useAgent = await mount()
+    const tool = { call_id: 'a', name: 'bash' }
+    tapeRunning = true
+    tapeOffset = 2
+    tapeEvents = [
+      { ...tool, type: 'tool_start' },
+      { ...tool, type: 'tool_progress', chunk: 'one ' },
+    ]
+    reconcileCalls[0]()
+    const progress = { ...tool, type: 'tool_progress', chunk: 'two' }
+    emit(42, progress, { tape_seq: 3 })
+    emit(42, progress, { tape_seq: 3 })
+    emit(42, { ...tool, type: 'tool_result', result: 'done' }, { tape_seq: 4 })
+    await waitFor(() => {
+      const calls = useAgent.getState().messagesByConv['42'].flatMap((row) => row.toolCalls ?? [])
+      expect(calls).toMatchObject([{ id: 'a', output: 'one two', result: 'done' }])
+    })
+  })
+
+  it('a live answer closes the recovered ask_user call without leaving a pending card', async () => {
+    const useAgent = await mount()
+    const flashed = vi.fn()
+    const unsubscribe = useAgent.subscribe((state) => {
+      if (state.pendingQuestions['42']) flashed()
+    })
+    const tool = { call_id: 'question', name: 'ask_user' }
+    tapeRunning = true
+    tapeOffset = 1
+    tapeEvents = [{ ...tool, type: 'tool_start', args: { question: 'Ready?' } }]
+    reconcileCalls[0]()
+    emit(42, { ...tool, type: 'tool_result', result: 'yes' }, { tape_seq: 2 })
+    await waitFor(() => {
+      const state = useAgent.getState()
+      expect(state.messagesByConv['42'][0]?.toolCalls?.[0]?.result).toBe('yes')
+      expect(state.pendingQuestions['42']).toBeFalsy()
+    })
+    unsubscribe()
+    expect(flashed).not.toHaveBeenCalled()
+  })
+
   it('a live frame that jumps a gap never makes the drain drop the missed event', async () => {
     // Thread 4901184275 (re-check) + 4901184266 ("consume 4, miss 5,
     // receive live 6"): a single high-water mark became 6 when the live

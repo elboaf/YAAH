@@ -5983,10 +5983,17 @@ export function RunHubMirror() {
     // have their own dedup because a poll alone never renders a reply.
     const liveFrames = new Set<number>()
     const textLengths = new Map<number, number>()
+    // A socket chunk can beat the REST response that creates its tool row.
+    // Do not claim its sequence until the missing prefix has been applied.
+    const pendingTools = new Map<number, AgentEvent>()
+    let catchingUp = false
+    const isToolEvent = (event: AgentTapeEvent | AgentEvent) => event.call_id &&
+      ['tool_start', 'tool_progress', 'tool_result', 'approval_request', 'approval_decision'].includes(event.type)
     let mirrorPromptPulled = false
     const resetRow = () => {
       curId = null
       textLengths.clear()
+      pendingTools.clear()
       mirrorPromptPulled = false
     }
     let liveEpoch = useAgent.getState().tapeDeliveredSeqs[key]?.epoch
@@ -6040,7 +6047,7 @@ export function RunHubMirror() {
         })
         .catch(() => {})
     }
-    const applyEvent = (ev: AgentEvent, seq?: number, recovering = false) => {
+    const applyEvent = (ev: AgentEvent, seq?: number, recovering = false, answered = false) => {
       const st = useAgent.getState()
       if (st.runLiveByConv[key]) return
       if (seq !== undefined) {
@@ -6172,7 +6179,7 @@ export function RunHubMirror() {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
-        if (ev.name === 'ask_user') {
+        if (!answered && ev.name === 'ask_user') {
           const a = (ev.args ?? {}) as {
             question?: string
             options?: Array<{ label: string; description?: string }>
@@ -6184,7 +6191,7 @@ export function RunHubMirror() {
             convKey: key,
           })
         }
-        if (ev.name === 'exit_plan') {
+        if (!answered && ev.name === 'exit_plan') {
           const a = (ev.args ?? {}) as { plan?: string }
           st.setPendingPlanApproval({
             callId: ev.call_id ?? '',
@@ -6233,7 +6240,7 @@ export function RunHubMirror() {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
-      } else if (ev.type === 'approval_request') {
+      } else if (ev.type === 'approval_request' && !answered) {
         st.setStatus(key, 'running-tool')
         st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
         st.setPendingApproval({
@@ -6252,7 +6259,22 @@ export function RunHubMirror() {
         })
       }
     }
+    const flushTools = () => {
+      for (const seq of [...pendingTools.keys()].sort((a, b) => a - b)) {
+        if (seq > useAgent.getState().tapeContiguousSeq(key) + 1) break
+        const event = pendingTools.get(seq)!
+        pendingTools.delete(seq)
+        applyEvent(event, seq)
+      }
+    }
     const restoreTail = (events: AgentTapeEvent[], committed: number, stale: boolean) => {
+      // Restore the row but never flash a gate whose answer already arrived.
+      const answered = new Set<string>()
+      for (const event of [...events, ...pendingTools.values()]) {
+        if (event.call_id && (event.type === 'tool_result' || event.type === 'approval_decision')) {
+          answered.add(event.call_id)
+        }
+      }
       for (const event of events) {
         const seq = event.tape_seq
         if (seq === undefined) continue
@@ -6260,12 +6282,11 @@ export function RunHubMirror() {
           liveFrames.add(seq)
         } else if (event.type === 'text' && event.text) {
           applyEvent(event as AgentEvent, seq, true)
-        } else if (!stale && (
-          (event.type === 'say' && event.text) ||
-          (event.call_id && ['tool_start', 'tool_progress', 'tool_result',
-            'approval_request', 'approval_decision'].includes(event.type))
-        )) {
-          applyEvent(event as AgentEvent, seq, true)
+        } else if (isToolEvent(event) || (!stale && event.type === 'say' && event.text)) {
+          // Prefer the untrimmed socket payload if the response overlaps it.
+          const payload = pendingTools.get(seq) ?? (event as AgentEvent)
+          applyEvent(payload, seq, true, answered.has(payload.call_id ?? ''))
+          pendingTools.delete(seq)
         }
       }
     }
@@ -6277,7 +6298,16 @@ export function RunHubMirror() {
     const off = hubOnEvent((frame) => {
       if (frame.conversation_id !== conversationId || useAgent.getState().runLiveByConv[key]) return
       noteEpoch(frame.epoch)
-      applyEvent(frame.event as unknown as AgentEvent, frame.tape_seq)
+      const event = frame.event as unknown as AgentEvent
+      const seq = frame.tape_seq
+      if (catchingUp && seq !== undefined && isToolEvent(event) &&
+          seq > useAgent.getState().tapeContiguousSeq(key) + 1) {
+        pendingTools.set(seq, event)
+        activityEpoch++
+        return
+      }
+      applyEvent(event, seq)
+      if (pendingTools.size) flushTools()
     })
     // A reconnect after a drop: the hub never replays, so a run that
     // ended while the socket was down would leave a stale thinking
@@ -6330,7 +6360,11 @@ export function RunHubMirror() {
         if (activeCancel === cancel) activeCancel = null
       }
       const s = useAgent.getState()
-      if (s.runLiveByConv[key]) return  // this client owns the live stream
+      if (s.runLiveByConv[key]) {
+        catchingUp = false
+        pendingTools.clear()
+        return
+      }
       // #1182 review round 2: the agent rows only carry SCHEDULED-agent
       // conversations - an interactive run another client started has no
       // row, so the row scan below could settle a still-running
@@ -6361,6 +6395,7 @@ export function RunHubMirror() {
         // retry-cancellation test pins).
         if (disposed || scheduledGen !== reconcileGen) return
         // `after` is the last consumed sequence, not the next one.
+        catchingUp = true
         const after = useAgent.getState().tapeContiguousSeq(key)
         const pull = getAgentTape(conversationId, after)
 
@@ -6371,7 +6406,11 @@ export function RunHubMirror() {
           .then(([rows, tape]) => {
             if (disposed || gen !== reconcileGen) return
             const st2 = useAgent.getState()
-            if (st2.runLiveByConv[key]) return
+            if (st2.runLiveByConv[key]) {
+              catchingUp = false
+              pendingTools.clear()
+              return
+            }
             const stale = epochAtRequest !== activityEpoch
             const currentEpoch = st2.tapeDeliveredSeqs[key]?.epoch
             // Never roll back to an older instance on a late response.
@@ -6387,7 +6426,9 @@ export function RunHubMirror() {
               (a) => a.running && a.conversation_id === conversationId,
             )
             const events = tape?.events ?? []
-            drainSharedTape(key, events, after, !stale)
+            // restoreTail and pending_question own card state here. A telemetry
+            // drain must not open a question before seeing its later answer.
+            drainSharedTape(key, events, after, false)
             // Only restore the unpersisted live tail. A finished turn's
             // transcript comes from history, never a replay of old cards.
             if (stillRunning) {
@@ -6404,11 +6445,13 @@ export function RunHubMirror() {
                 if (prefix) st2.trimMirroredPrefix(key, curId, prefix)
               }
               restoreTail(events, stale ? 0 : committed, stale)
+              flushTools()
             }
             if (stale) {
               reconcile(activityEpoch)
               return
             }
+            catchingUp = false
             // #1182 review round 14 (CodeRabbit, "Restore an unanswered
             // question when a client subscribes mid-run"): a client that
             // subscribed while the run was already waiting on ask_user
