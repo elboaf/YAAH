@@ -395,6 +395,12 @@ interface AgentState {
   tapeByConv: Record<string, string>
   appendTape: (key: string, chunk: string) => void
   resetTape: (key: string) => void
+  // Both the socket and scheduled poll deliver into the same tape.
+  tapeDeliveredSeqs: Record<string, { epoch?: string; cursor: number; ahead: Set<number> }>
+  claimTapeSeq: (key: string, seq: number) => boolean
+  tapeContiguousSeq: (key: string) => number
+  noteTapeEpoch: (key: string, epoch?: string) => boolean
+  advanceTapeFloor: (key: string, floor: number) => void
 
   // ---- scheduled agents (issue #41) ----
   /** All agents, refreshed from /api/agents by the watcher + CRUD callers. */
@@ -698,6 +704,13 @@ export function persistConversationId(id: number | null): void {
  *  PR #905: TodoWrite / row re-seeds re-set the same objective). */
 const objectiveSummaryInflight = new Map<string, Promise<void>>()
 
+// The cursor covers the consumed prefix. Only out-of-order arrivals need
+// individual entries until the missing events arrive or leave retention.
+function advanceTape(cursor: number, ahead: Set<number>) {
+  while (ahead.delete(cursor + 1)) cursor++
+  return { cursor, ahead }
+}
+
 export const useAgent = create<AgentState>((set, get) => ({
   conversationId: null,
   messagesByConv: { draft: [] },
@@ -988,11 +1001,40 @@ export const useAgent = create<AgentState>((set, get) => ({
     }),
   resetTape: (key) =>
     set((s) => {
-      if (!(key in s.tapeByConv)) return s
-      const next = { ...s.tapeByConv }
-      delete next[key]
-      return { tapeByConv: next }
+      if (!(key in s.tapeByConv) && !(key in s.tapeDeliveredSeqs)) return s
+      const tapeByConv = { ...s.tapeByConv }
+      const tapeDeliveredSeqs = { ...s.tapeDeliveredSeqs }
+      delete tapeByConv[key]
+      delete tapeDeliveredSeqs[key]
+      return { tapeByConv, tapeDeliveredSeqs }
     }),
+  tapeDeliveredSeqs: {},
+  tapeContiguousSeq: (key) => get().tapeDeliveredSeqs[key]?.cursor ?? 0,
+  noteTapeEpoch: (key, epoch) => {
+    const all = get().tapeDeliveredSeqs
+    const prev = all[key]
+    if (!epoch || prev?.epoch === epoch) return false
+    const changed = !!prev?.epoch
+    const state = changed || !prev ? { cursor: 0, ahead: new Set<number>() } : prev
+    set({ tapeDeliveredSeqs: { ...all, [key]: { ...state, epoch } } })
+    return changed
+  },
+  advanceTapeFloor: (key, floor) => {
+    const all = get().tapeDeliveredSeqs
+    const prev = all[key]
+    if (floor <= (prev?.cursor ?? 0)) return
+    const ahead = new Set([...(prev?.ahead ?? [])].filter((n) => n > floor))
+    set({ tapeDeliveredSeqs: { ...all, [key]: { ...prev, ...advanceTape(floor, ahead) } } })
+  },
+  claimTapeSeq: (key, seq) => {
+    const all = get().tapeDeliveredSeqs
+    const prev = all[key]
+    const cursor = prev?.cursor ?? 0
+    if (!Number.isSafeInteger(seq) || seq <= cursor || prev?.ahead.has(seq)) return false
+    const next = advanceTape(cursor, new Set(prev?.ahead).add(seq))
+    set({ tapeDeliveredSeqs: { ...all, [key]: { ...prev, ...next } } })
+    return true
+  },
 
   // ---- scheduled agents (issue #41) ----
   agents: [],

@@ -221,6 +221,9 @@ describe('RunHubMirror (#1182)', () => {
       tapeByConv: {},
       mirroredAssistantIds: [],
       mirroredOwnerByConv: {},
+      // #1182 review round 15: the shared delivered-sequence set - a
+      // sequence claimed in one test must not refuse frames in the next.
+      tapeDeliveredSeqs: {},
     })
     render(<RunHubMirror />)
     return useAgent
@@ -629,14 +632,17 @@ describe('RunHubMirror (#1182)', () => {
     expect(afterReconnect).toContain('bash ls')
     expect(afterReconnect.split('mirror-written chunk').length - 1).toBe(1)
     expect(afterReconnect.split('bash ls').length - 1).toBe(1)
-    // A second reconnect is resume-mode off the cursor the drain set:
-    // nothing new, nothing appended, nothing lost. #1182 round 14: the
-    // cursor is the CONTIGUOUS consumed offset - the empty response's
-    // offset (2) advances it through the delivered run, so the second
-    // pull resumes from 3.
+    // A second reconnect is resume-mode off the cursor: nothing new,
+    // nothing appended, nothing lost. #1182 review round 15: the cursor is
+    // the contiguous sequence this client DELIVERED - sequences 1 and 2
+    // arrived on the socket BEFORE the first drain, so BOTH pulls ask for
+    // after=2 ("last sequence consumed", sent as-is - never +1). This used
+    // to pin [0, 3]: the first pull ignored what the socket had already
+    // delivered, and the second asked for cursor+1, which told the backend
+    // to skip sequence 3.
     reconcileCalls[0]()
     await new Promise((r) => setTimeout(r, 50))
-    expect(tapeCalls).toEqual([0, 3])
+    expect(tapeCalls).toEqual([2, 2])
     expect(useAgent.getState().tapeByConv['42']).toBe(afterReconnect)
   })
 
@@ -1606,5 +1612,157 @@ describe('RunHubMirror (#1182)', () => {
         throw new Error('the merge dropped the mirrored reply')
       }
     })
+  })
+
+  // ---- #1182 review round 15: the cursor protocol (shared delivery state) ----
+
+  it('the catch-up cursor is sent AS-IS: consuming 4 never makes the backend skip 5', async () => {
+    // Thread 4901184266 (re-check, the off-by-one): the backend's `after`
+    // means "LAST sequence consumed". The mirror used to send cursor+1, so
+    // after delivering 1..4 it asked for after=5 - and the backend, which
+    // serves everything AFTER `after`, skipped sequence 5.
+    const useAgent = await mount()
+    tapeRunning = true
+    // The drain delivers sequences 1..4.
+    tapeEvents = [1, 2, 3, 4].map((i) => ({ type: 'thinking', text: `ev-${i}` }))
+    tapeOffset = 4
+    emitAck({ type: 'subscribed', conversation_id: 42, tape_cursor: 4 })
+    await waitFor(() => {
+      if (!(useAgent.getState().tapeByConv['42'] ?? '').includes('ev-4')) throw new Error('not drained')
+    })
+    expect(useAgent.getState().tapeContiguousSeq('42')).toBe(4)
+    tapeCalls.length = 0
+    // The next pull: sequence 5 now exists. It MUST be fetched.
+    tapeEvents = [3, 4, 5].map((i) => ({ type: 'thinking', text: `ev-${i}` }))
+    tapeOffset = 5
+    reconcileCalls[0]()
+    await waitFor(() => {
+      if (!(useAgent.getState().tapeByConv['42'] ?? '').includes('ev-5')) throw new Error('ev-5 was skipped')
+    })
+    // Sent as-is (4), NOT 5 - and 5 and only 5 was newly delivered.
+    expect(tapeCalls).toEqual([4])
+    expect(useAgent.getState().tapeByConv['42']?.split('ev-5').length - 1).toBe(1)
+    expect(useAgent.getState().tapeContiguousSeq('42')).toBe(5)
+  })
+
+  it('a live frame that jumps a gap never makes the drain drop the missed event', async () => {
+    // Thread 4901184275 (re-check) + 4901184266 ("consume 4, miss 5,
+    // receive live 6"): a single high-water mark became 6 when the live
+    // frame landed, and the drain then refused the still-unseen 5. The
+    // shared SET keeps the cursor at 4 and still accepts 5.
+    const useAgent = await mount()
+    tapeRunning = true
+    tapeEvents = [1, 2, 3, 4].map((i) => ({ type: 'thinking', text: `ev-${i}` }))
+    tapeOffset = 4
+    emitAck({ type: 'subscribed', conversation_id: 42, tape_cursor: 4 })
+    await waitFor(() => {
+      if (!(useAgent.getState().tapeByConv['42'] ?? '').includes('ev-4')) throw new Error('not drained')
+    })
+    // Sequence 5 is recorded on the backend, but this client was offline
+    // for it; sequence 6 arrives live as soon as the socket is back.
+    tapeOffset = 6
+    emit(42, { type: 'thinking', text: 'ev-6' }, { tape_seq: 6 })
+    await waitFor(() => {
+      if (!(useAgent.getState().tapeByConv['42'] ?? '').includes('ev-6')) throw new Error('ev-6 not rendered')
+    })
+    // The cursor is STILL 4 - 5 has not been delivered.
+    expect(useAgent.getState().tapeContiguousSeq('42')).toBe(4)
+    // Catch-up: the window holds 5 and 6 (the mock serves after the cursor).
+    tapeCalls.length = 0
+    tapeEvents = [4, 5, 6].map((i) => ({ type: 'thinking', text: `ev-${i}` }))
+    reconcileCalls[0]()
+    await waitFor(() => {
+      if (!(useAgent.getState().tapeByConv['42'] ?? '').includes('ev-5')) throw new Error('ev-5 was dropped')
+    })
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(tape.split('ev-5').length - 1).toBe(1)   // the missed event recovered
+    expect(tape.split('ev-6').length - 1).toBe(1)   // and NOT appended twice
+    expect(tapeCalls).toEqual([4])
+    emit(42, { type: 'thinking', text: 'ev-5' }, { tape_seq: 5 })
+    expect(useAgent.getState().tapeByConv['42']).toBe(tape)
+    expect(tape.split('ev-4').length - 1).toBe(1)   // nor anything before the gap
+    expect(useAgent.getState().tapeContiguousSeq('42')).toBe(6)
+  })
+
+  it('a tape response from a new epoch that was requested with the OLD cursor re-fetches from 0', async () => {
+    // Thread 4901184262 (re-check at 02:24): frame and ack paths reset the
+    // cursors, but a SNAPSHOT from the new instance - requested with the
+    // previous instance's cursor - was applied as-is: an empty slice, and
+    // the retained events were never fetched. Reproduced on b4904794: 1
+    // request, cursor 6, 0 of 3 events rendered.
+    const useAgent = await mount()
+    // ---- Epoch A: the client is caught up through 5 via a REST drain ----
+    tapeEvents = [1, 2, 3, 4, 5].map((i) => ({ type: 'thinking', text: `A-${i}` }))
+    tapeOffset = 5
+    tapeRunning = false
+    emitAck({ type: 'subscribed', conversation_id: 42, tape_cursor: 5, epoch: 'epoch-A' })
+    await waitFor(() => {
+      if (!(useAgent.getState().tapeByConv['42'] ?? '').includes('A-5')) throw new Error('epoch A not drained')
+    })
+    expect(useAgent.getState().tapeContiguousSeq('42')).toBe(5)
+    // ---- The backend restarts: epoch B's tape holds seq 1..3 ----
+    tapeCalls.length = 0
+    tapeEvents = [1, 2, 3].map((i) => ({ type: 'thinking', text: `B-${i}` }))
+    tapeOffset = 3
+    tapeRunning = true
+    const api = await import('./api')
+    const baseTape = vi.mocked(api.getAgentTape).getMockImplementation()!
+    vi.mocked(api.getAgentTape).mockImplementation(async (cid: number, after = 0) => {
+      const r = await baseTape(cid, after)
+      return { ...r, epoch: 'epoch-B' } as never
+    })
+    // The socket reconnects BEFORE epoch B's ack: the request carries epoch
+    // A's cursor (5) -> the new backend's short tape serves nothing.
+    reconcileCalls[0]()
+    await waitFor(() => {
+      const tape = useAgent.getState().tapeByConv['42'] ?? ''
+      for (const m of ['B-1', 'B-2', 'B-3']) if (!tape.includes(m)) throw new Error('epoch B events not rendered: ' + m)
+    })
+    // The stale-cursor request went out, AND a re-fetch from 0 followed.
+    expect(tapeCalls[0]).toBe(5)
+    expect(tapeCalls).toContain(0)
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    for (const m of ['B-1', 'B-2', 'B-3']) expect(tape.split(m).length - 1).toBe(1)
+    // The delivered set was rebuilt for the new instance.
+    expect(useAgent.getState().tapeContiguousSeq('42')).toBe(3)
+  })
+
+  it.each(['poll', 'mirror'])('renders the scheduled final drain once when %s finishes first', async (first) => {
+    const useAgent = await mount()
+    const { AgentChatLiveFollow } = await import('./components')
+    const api = await import('./api')
+    const getTape = vi.mocked(api.getAgentTape)
+    const base = getTape.getMockImplementation()!
+    useAgent.setState({ agents: [{ running: true, conversation_id: 42 }] as never })
+    tapeRunning = true
+    const poll = render(<AgentChatLiveFollow />)
+    await waitFor(() => expect(tapeAttempts).toBe(1))
+    emit(42, { type: 'thinking', text: 'poll-only' }, { tape_seq: 1 })
+    expect(useAgent.getState().tapeByConv['42'] ?? '').not.toContain('poll-only')
+    tapeEvents = [
+      { type: 'thinking', text: 'poll-only' },
+      { type: 'tool_result', name: 'bash', result: 'last-result' },
+    ]
+    tapeOffset = 2
+    tapeRunning = false
+    const releases: Array<() => void> = []
+    const hold: typeof api.getAgentTape = async (...args) => {
+      const response = base(...args)
+      await new Promise<void>((resolve) => releases.push(resolve))
+      return response
+    }
+    getTape.mockImplementationOnce(hold).mockImplementationOnce(hold)
+    poll.unmount() // cleanup issues the final poll
+    useAgent.setState({ agents: [] })
+    reconcileCalls[0]()
+    expect(releases).toHaveLength(2)
+    const i = first === 'poll' ? 0 : 1
+    releases[i]()
+    await waitFor(() => expect(useAgent.getState().tapeByConv['42']).toContain('last-result'))
+    releases[1 - i]()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const tape = useAgent.getState().tapeByConv['42'] ?? ''
+    expect(tape.split('poll-only')).toHaveLength(2)
+    expect(tape.split('last-result')).toHaveLength(2)
   })
 })

@@ -923,11 +923,7 @@ export function tapeChunkForEvent(ev: AgentEvent, elapsed?: string): string | nu
 export function drainTapeEvents(
   convKey: string,
   events: AgentTapeEvent[],
-  /** #1182 review round 14: called with each event's tape sequence.
-   *  Return false to SKIP the event (its sequence is at or below the
-   *  client's delivered watermark - the socket already wrote it, or an
-   *  earlier drain did); the skip still records the sequence so the
-   *  cursor can advance past it. */
+  /** Return false for a sequence already delivered by another path. */
   onSeq?: (seq: number) => boolean,
 ): void {
   const st = useAgent.getState()
@@ -939,6 +935,16 @@ export function drainTapeEvents(
     if (chunk) st.appendTape(convKey, chunk)
     st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
   }
+}
+
+function drainSharedTape(key: string, events: AgentTapeEvent[], after: number) {
+  const st = useAgent.getState()
+  // The backend returns every retained event after the requested cursor.
+  // A later first sequence means the prefix expired (trim or new run),
+  // not a gap that another request with the same cursor can recover.
+  const first = events[0]?.tape_seq
+  if (first !== undefined && first > after + 1) st.advanceTapeFloor(key, first - 1)
+  drainTapeEvents(key, events, (seq) => st.claimTapeSeq(key, seq))
 }
 
 /** Live, ephemeral stream of calls while the agent works. Newest chip appears
@@ -5960,65 +5966,8 @@ export function RunHubMirror() {
     // while the pull was in flight, and loadHistory would replace
     // B's placeholder row).
     let activityEpoch = 0
-    // #1182 review round 14: the catch-up cursor is `contiguousSeq`
-    // (below) - the contiguous consumed offset. The old effect-scope
-    // tapeOffset lived here; it is gone because a live frame used to
-    // move it past unconsumed events (the gap-skip finding), and the
-    // ack's tip seed used to skip events recorded before the
-    // subscription (the resume-offset finding). Both now resolve
-    // through the contiguous rule + the gap re-pull.
-    // #1182 review round 13 (CodeRabbit, "Two overlap cases remain"):
-    // the highest tape sequence this client has DELIVERED (rendered) -
-    // the socket-side twin of tapeOffset. A frame whose tape_seq is
-    // <= deliveredSeq was already written (REST drain or an earlier
-    // frame), so the handler must not append it again; and a catch-up
-    // response whose window starts ABOVE the last delivered sequence
-    // means events were missed (a disconnect gap) and must be re-pulled
-    // from the gap's start, never skipped over.
-    let deliveredSeq = -1
-    // #1182 review round 14 (CodeRabbit, "Do not advance catch-up past
-    // a missing sequence"): the contiguous consumed offset. It advances
-    // ONLY through sequences this client has actually consumed, and a
-    // live frame NEVER moves the catch-up cursor on its own: the events
-    // in a gap stay catch-up-able, and the round-13 gap re-pull (which
-    // compares the response window against deliveredSeq) recovers them.
-    // The round-12 rule (a live frame advances the cursor) is what let
-    // a newer frame invalidate the response and skip the missed event
-    // for good. The cursor moves only when a drain APPLIES: the
-    // response's reported offset (which covers everything the backend
-    // holds, gap included) or, when the response is empty, the
-    // contiguous run of delivered sequences.
-    let contiguousSeq = -1
-    const advanceContiguous = (upto: number) => {
-      while (contiguousSeq + 1 <= upto) contiguousSeq += 1
-    }
-    // #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
-    // to a backend instance"): the tape sequences and the hub cursor are
-    // process-memory, so a backend restart starts sequences at 0 while
-    // this client's watermarks survive in the page - the next run's
-    // frames at or below the old watermark would be discarded and the
-    // run would render dead until a page reload. The backend stamps its
-    // instance epoch on every tape-carrying frame and on the subscribe
-    // ack; a frame or ack from a DIFFERENT epoch means the sequences
-    // this client holds are meaningless - reset both cursors (the tape
-    // retains the events, so the next catch-up pulls from 0 and the
-    // run renders live without a reload). The first epoch seen is
-    // adopted silently (a fresh page has no watermarks to invalidate).
-    let backendEpoch: string | null = null
-    const noteEpoch = (epoch: unknown): boolean => {
-      if (typeof epoch !== 'string' || epoch === '') return false
-      if (backendEpoch === null) {
-        backendEpoch = epoch
-        return false
-      }
-      if (epoch === backendEpoch) return false
-      // Epoch changed: the backend restarted. Both cursors and the
-      // watermark go - the retained tape is the catch-up source.
-      backendEpoch = epoch
-      deliveredSeq = -1
-      contiguousSeq = -1
-      return true
-    }
+    // Epoch and delivery state must survive a chat switch together.
+    const noteEpoch = (epoch?: string) => useAgent.getState().noteTapeEpoch(key, epoch)
     // #1182 review round 14 (CodeRabbit, "The mirrored reply shows
     // without its triggering prompt during the run"): a mirrored run's
     // rows stream in from the hub, but the TURN's persisted rows (the
@@ -6058,17 +6007,13 @@ export function RunHubMirror() {
         })
         .catch(() => {})
     }
-    // #1182 review round 10 (CodeRabbit, gap 1): the cursor is the
-    // OFFSET THE TAPE RESPONSE reports - the backend's own cumulative
-    // sequence. #1182 review round 12 (CodeRabbit, "tapeOffset does
-    // not advance"): the cursor must not lag behind delivered events -
-    // a pull's RESPONSE offset still wins whenever it lands.
     const off = hubOnEvent((frame) => {
       if (frame.conversation_id !== conversationId) return
       // Dual-path guard: while THIS client owns a live stream for the
       // conversation (its own send), the NDJSON response is the source
       // of truth and the mirror stays silent.
       if (useAgent.getState().runLiveByConv[key]) return
+      noteEpoch(frame.epoch)
       const ev = frame.event as unknown as AgentEvent
       const st = useAgent.getState()
       if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
@@ -6076,9 +6021,7 @@ export function RunHubMirror() {
         // A terminal frame's own sequence (when stamped) is delivered
         // with the frame - advance past it like every other frame.
         const termSeq = (frame as { tape_seq?: number }).tape_seq
-        if (typeof termSeq === 'number' && termSeq > deliveredSeq) {
-          deliveredSeq = termSeq
-        }
+        if (typeof termSeq === 'number') useAgent.getState().claimTapeSeq(key, termSeq)
         // Turn over: settle status, close any card, and reconcile the
         // rows with the persisted transcript (the mirror is a tail, not
         // a durable store).
@@ -6160,33 +6103,10 @@ export function RunHubMirror() {
         if (ev.title) st.setTitle(conversationId, ev.title)
         return
       }
-      // #1182 review round 10 (CodeRabbit, gap 1): the round-9 client-
-      // side reset (curId === null -> tapeOffset = 0) is GONE. It fired
-      // on the FIRST live frame of any run - including the very first
-      // event of the first run, before any drain had ever answered -
-      // and clobbered the cursor with 0, so the first catch-up re-
-      // fetched events the live paths had already written (the
-      // duplicate the backend cursor now prevents). The cursor is the
-      // offset the tape RESPONSE reports: it is the backend's own
-      // cumulative sequence, which every live event advances on the
-      // server, so a NEW run's events index AFTER the old run's and the
-      // next response's offset is past them - no client-side reset is
-      // needed to avoid a stale cursor, and none is safe to make.
-      // #1182 review round 13 (CodeRabbit, "Two overlap cases remain"):
-      // the delivered-sequence check runs BEFORE any telemetry write.
-      // A frame whose tape_seq the client already delivered (a REST
-      // drain wrote it first, or a redelivered frame) must not append
-      // again - appendTape concatenates without dedup. The check reads
-      // deliveredSeq (updated at the frame's end below) so a frame the
-      // tape never recorded (no tape_seq) always renders.
-      {
-        // Round 14: the epoch check runs FIRST - a frame from a new
-        // backend instance resets the watermarks, so its (small)
-        // sequence is never compared against the old instance's.
-        noteEpoch((frame as { epoch?: unknown }).epoch)
-        const frameSeq = (frame as { tape_seq?: number }).tape_seq
-        if (typeof frameSeq === 'number' && frameSeq <= deliveredSeq) return
-      }
+      // During a scheduled fire the poll owns telemetry. Claiming its
+      // sequence here would suppress the only writer of that chunk.
+      if (!agentRunning && typeof frame.tape_seq === 'number' &&
+          !st.claimTapeSeq(key, frame.tape_seq)) return
       // #1182 review round 11: every live frame that feeds the run
       // bumps the activity epoch - a reconnect snapshot requested
       // before this frame is stale and must not settle the newer run.
@@ -6286,14 +6206,6 @@ export function RunHubMirror() {
         // row - the wrapper registers the marker atomically.
         if (curId === null) curId = st.appendMirroredAssistantPlaceholder(key)
         st.setSay(key, curId, ev.text ?? '')
-        // #1182 review round 14 (CodeRabbit, "Do not mark say telemetry
-        // delivered when only the transcript was updated"): the frame's
-        // sequence advances the delivered watermark at the handler's
-        // end, which excludes the event from every later catch-up - so
-        // the tape chunk must be appended HERE too when the mirror owns
-        // telemetry (the same guard the thinking/tool branches carry).
-        // Without it the briefing never reaches the tape on the live
-        // path, while the REST drain would have rendered it.
         if (!agentRunning) {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
@@ -6318,27 +6230,14 @@ export function RunHubMirror() {
       }
       // A mirrored ask_user card can be answered on ANY client; the
       // answer rides REST and the tool_result above closes the card.
-      // The cursor advanced past this frame's event when the backend
-      // stamped its tape sequence (absent for events the tape never
-      // records - model_call, done - and for a pre-round-12 backend).
-      const seq = (frame as { tape_seq?: number }).tape_seq
-      if (typeof seq === 'number' && seq > deliveredSeq) deliveredSeq = seq
+      // (The frame's sequence was claimed at the top of the handler -
+      // before any write. Nothing to record here.)
     })
     // A reconnect after a drop: the hub never replays, so a run that
     // ended while the socket was down would leave a stale thinking
     // status and a half-rendered placeholder. Re-pull the persisted
     // state once per dropped-then-reopened socket (#1182 review).
     //
-    // #1182 review round 8: the tape resume offset lives in the EFFECT
-    // scope, not inside the reconnect callback. Declaring it inside the
-    // callback reset it to 0 on EVERY reconnect: the reconcile then
-    // re-pulled the tape from the start and drainTapeEvents re-appended
-    // the thinking/tool events the mirror (or the live poll) had
-    // already written - appendTape concatenates without dedup, so the
-    // tape doubled. Hoisting it makes the offset advance across
-    // reconnects: each pull resumes where the last one ended, and only
-    // events missed SINCE the last pull flow.
-
     // #1182 review round 11 (CodeRabbit, "Cancel the previous
     // reconciliation"): the retry loop's state lives in a GENERATION
     // object, not in per-reconnect locals. A second reconnect before
@@ -6415,27 +6314,16 @@ export function RunHubMirror() {
         // a pull no live loop scheduled (the extra pull the
         // retry-cancellation test pins).
         if (disposed || scheduledGen !== reconcileGen) return
-        // #1182 review round 10: every drain - first or later - polls
-        // with the cursor the last TAPE RESPONSE reported (0 before
-        // the first answer). The round-9 reset-on-first-drain is gone
-        // (it erased live-written chunks - gap 2); the cursor makes the
-        // first drain resume-mode like every later one.
-        // #1182 review round 14: the cursor is the CONTIGUOUS consumed
-        // offset - a fresh client polls from 0 (the ack's tip is no
-        // longer a seed), and the gap re-pull below recovers any
-        // missed range against the delivered watermark.
-        let after0 = contiguousSeq + 1
-        const pull = getAgentTape(
-          conversationId,
-          after0,
-        )
+        // `after` is the last consumed sequence, not the next one.
+        const after = useAgent.getState().tapeContiguousSeq(key)
+        const pull = getAgentTape(conversationId, after)
 
         Promise.all([
           getMessages(conversationId),
           pull,
         ])
           .then(([rows, tape]) => {
-            if (disposed) return
+            if (disposed || gen !== reconcileGen) return
             // #1182 review round 11 (CodeRabbit, "Reject a settled
             // snapshot"): a live frame that landed AFTER this snapshot
             // was requested means a NEWER run activity started while
@@ -6451,114 +6339,16 @@ export function RunHubMirror() {
               return
             }
             const st2 = useAgent.getState()
-            // #1182 review round 4: the tape is the ONLY catch-up source
-            // for events the transcript never stores - a thinking event
-            // is UI-only telemetry (loop.py), so a reload of the rows
-            // alone cannot recover the thinking the mirror missed while
-            // the socket was down. Drain the pulled events through the
-            // same writes the live poll makes (tape chunks + the
-            // ask_user card lane), then advance the offset so a later
-            // pull never re-delivers them.
-            // #1182 review round 10 (CodeRabbit, gap 2): the first
-            // catch-up no longer RESETS the buffer. The round-9 fix
-            // reset on the first drain, but the reset fired when the
-            // response APPLIED - after the pull was already in flight -
-            // so a live frame that landed in that window (the mirror
-            // wrote it straight from the socket) was ERASED: the run
-            // had emitted the event and the client had shown it. No
-            // reset at all: the buffer is the live paths' append-only
-            // ledger and every pull is resume-mode off the cursor the
-            // RESPONSE reports (the backend's own sequence - gap 1),
-            // so a chunk written after the pull was requested is never
-            // re-fetched and nothing is ever dropped.
-            // #1182 review round 11 (CodeRabbit, "Keep the scheduled
-            // poll as the sole scheduled-telemetry writer"): while a
-            // scheduled agent row for this conversation is RUNNING,
-            // AgentChatLiveFollow's poll owns the telemetry - it drains
-            // the same events from REST with its own cursor, and a
-            // second drain here would append the same events again
-            // (appendTape concatenates without dedup). The mirror
-            // still reads run status and reconciles history; only the
-            // telemetry append is skipped. (The live mirror handler
-            // carries the same guard - this is its reconnect twin.)
-            // #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
-            // to a backend instance"): the snapshot's epoch is the REST-side
-            // reset signal - a response from a DIFFERENT backend instance
-            // (a restart: the sequences start at 0 again) invalidates both
-            // cursors, so this response's events are drained from scratch
-            // (the retained tape is the catch-up source) instead of being
-            // compared against the old instance's watermarks.
-            if (noteEpoch(tape?.epoch) && typeof tape?.offset === 'number') {
-              after0 = tape.offset
+            // A request using the old instance's cursor may return an
+            // empty slice. Fetch again before applying its run state.
+            if (noteEpoch(tape?.epoch) && after > 0) {
+              reconcile(epochAtRequest, gen)
+              return
             }
-            const scheduledOwnsTape = useAgent.getState().agents.some(
+            const scheduledOwnsTape = st2.agents.some(
               (a) => a.running && a.conversation_id === conversationId,
             )
-            // #1182 review round 14 (CodeRabbit, "Keep scheduled
-            // telemetry single-writer through the final drain"): the
-            // row-based guard protects the RUNNING phase only - at the
-            // handoff (the row flips non-running, the poll's final
-            // drain lands) BOTH drains could append the same
-            // tool_result. The per-event sequence dedup below (the
-            // delivered watermark, shared with the live handler) makes
-            // the overlap collapse regardless of which drain lands
-            // first; the row guard stays as the cheap first line.
-            let gapRepull = false
-            if (!scheduledOwnsTape) {
-              const events = tape?.events ?? []
-              // #1182 review round 13 (CodeRabbit, "Two overlap cases
-              // remain" - the missed-range case): the response serves
-              // the window [offset - len, offset) clamped to `after`.
-              // If the window's first served index is ABOVE the last
-              // sequence this client delivered, events in between were
-              // missed (a disconnect gap the live frames never covered)
-              // - re-pull from the gap's start instead of letting the
-              // cursor skip over them. The response offset still wins
-              // for the NEXT pull once the gap is closed.
-              const respOffset = tape?.offset
-              if (typeof respOffset === 'number' && events.length > 0) {
-                const servedStart =
-                  Math.max(0, Math.min(after0, respOffset) - Math.max(0, respOffset - events.length))
-                // servedStart is an index into the cumulative sequence;
-                // the next expected delivered sequence is deliveredSeq+1.
-                // #1182 review round 14: the comparison rides the
-                // CONTIGUOUS cursor, not the live watermark - the
-                // watermark can run AHEAD of what the drain consumed
-                // (a live frame delivered between the pull and the
-                // apply), and a gap check against it would flag a
-                // phantom gap and re-pull the served range for nothing.
-                if (contiguousSeq >= 0 && servedStart > contiguousSeq + 1) {
-                  gapRepull = true
-                }
-              }
-              // #1182 review round 14 (CodeRabbit, "Record
-              // REST-delivered events in the live deduplication
-              // state"): every drained event's sequence joins the
-              // delivered watermark - a socket frame that lands AFTER
-              // the drain (the backend appends before it schedules
-              // delivery) is then dropped by the live handler's
-              // <= deliveredSeq check instead of appending the same
-              // event a second time. The check runs BOTH ways: an
-              // event at or below the watermark was already written
-              // (the live path or an earlier drain) and is skipped.
-              drainTapeEvents(key, events, (seq) => {
-                if (seq <= deliveredSeq) return false
-                deliveredSeq = seq
-                return true
-              })
-            }
-            // The response's offset wins for the NEXT pull, unless the
-            // gap check above flagged a missed range (the gap re-pull's
-            // own response re-advances it). An EMPTY response advances
-            // the cursor only through the contiguous delivered run -
-            // never past an unconsumed gap.
-            if (!gapRepull) {
-              if (typeof tape?.offset === 'number') {
-                advanceContiguous(tape.offset)
-              } else {
-                advanceContiguous(deliveredSeq)
-              }
-            }
+            if (!scheduledOwnsTape) drainSharedTape(key, tape?.events ?? [], after)
             const stillRunning =
               tape?.running ??
               st2.agents.some(
@@ -6706,9 +6496,6 @@ export function RunHubMirror() {
           })
       }
       let retryCount = 0
-      // The tape resume offset is declared in the EFFECT scope (above),
-      // so it advances across reconnects instead of resetting to 0 on
-      // every one (#1182 review round 8).
       reconcile(activityEpoch)
     }
     // #1182 review round 11 (CodeRabbit, "Reconcile when a conversation
@@ -6730,14 +6517,6 @@ export function RunHubMirror() {
         // the new instance's sequences; reset both before the reconcile
         // so its first drain pulls the retained tape from the start.
         noteEpoch(frame.epoch)
-        // #1182 review round 14 (CodeRabbit, "Do not use the tape tip
-        // as a new client's resume offset"): the ack's tape_cursor is
-        // INFORMATIONAL only - it reports what the SERVER recorded,
-        // not what this client received, so seeding the catch-up
-        // cursor from it skipped every event recorded before the
-        // subscription. A fresh client starts from 0; the first drain
-        // pulls the retained window and the gap re-pull recovers any
-        // missed range.
         startReconcile()
       }
     })
@@ -6773,9 +6552,9 @@ export function AgentChatLiveFollow() {
   useEffect(() => {
     if (!running || conversationId === null) return
     let alive = true
-    // Fresh fire: drop the previous run's tape before the new events land.
-    useAgent.getState().resetTape(String(conversationId))
-    let offset = 0
+    const key = String(conversationId)
+    useAgent.getState().resetTape(key)
+    // Rebuild the cleared display from the retained window on remount.
     const drainTape = async (final = false) => {
       // #1101 round 2: the poll carries the mode this client's chip shows
       // - the backend's acknowledgment channel for a pending mode change
@@ -6783,15 +6562,14 @@ export function AgentChatLiveFollow() {
       // connected client acked, so no tool runs while an indicator still
       // shows the old mode). A pendingMode in the response is applied to
       // the chip immediately: the fast path across machines.
-      const res = await getAgentTape(
-        conversationId,
-        offset,
-        useAgent.getState().accessMode,
-      )
-      // `final` still lands after cleanup flipped `alive` — the closing
-      // tool_result events must reach the tape too.
+      let after = useAgent.getState().tapeContiguousSeq(key)
+      let res = await getAgentTape(conversationId, after, useAgent.getState().accessMode)
       if (!alive && !final) return
-      offset = res.offset
+      if (useAgent.getState().noteTapeEpoch(key, res.epoch) && after > 0) {
+        after = 0
+        res = await getAgentTape(conversationId, after, useAgent.getState().accessMode)
+        if (!alive && !final) return
+      }
       if (res.pendingMode) {
         useAgent.getState().setAccessMode(res.pendingMode)
         window.dispatchEvent(
@@ -6800,16 +6578,7 @@ export function AgentChatLiveFollow() {
           }),
         )
       }
-      const appendTape = useAgent.getState().appendTape
-      const syncTapeQuestion = useAgent.getState().syncTapeQuestion
-      for (const ev of res.events) {
-        const chunk = tapeChunkForEvent(ev as AgentEvent)
-        if (chunk) appendTape(String(conversationId), chunk)
-        // #93: a taped ask_user opens the live question card (and its
-        // tool_result / turn-terminal events close it) — same store the
-        // interactive stream writes, so the answer path is identical.
-        syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, String(conversationId)))
-      }
+      drainSharedTape(key, res.events, after)
       // Run over: the final pull must still have cleared any card the run
       // left behind (the tape's closing events do this; belt-and-braces).
       if (!res.running) {
