@@ -1681,6 +1681,41 @@ describe('RunHubMirror (#1182)', () => {
     expect(useAgent.getState().tapeContiguousSeq('42')).toBe(5)
   })
 
+  it('a REST-first drain does not consume live text or approvals', async () => {
+    const useAgent = await mount()
+    tapeRunning = true
+    tapeEvents = [{ type: 'text' }, { type: 'approval_request' }]
+    tapeOffset = 2
+    reconcileCalls[0]()
+    await waitFor(() => expect(useAgent.getState().tapeContiguousSeq('42')).toBe(2))
+    for (let i = 0; i < 2; i++) {
+      emit(42, { type: 'text', text: 'live-delta' }, { tape_seq: 1 })
+      emit(42, { type: 'approval_request', call_id: 'a', name: 'read_file' }, { tape_seq: 2 })
+    }
+    expect(useAgent.getState().pendingApprovals['42']?.callId).toBe('a')
+    expect(useAgent.getState().messagesByConv['42'].map((m) => m.content).join('')).toBe('live-delta')
+  })
+
+  it('a live frame during catch-up does not discard the last retained copy of a gap', async () => {
+    const useAgent = await mount()
+    for (let seq = 1; seq <= 4; seq++) useAgent.getState().claimTapeSeq('42', seq)
+    const { getAgentTape } = await import('./api')
+    let release!: () => void
+    vi.mocked(getAgentTape).mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return { running: false, offset: 5, events: [{ type: 'thinking', text: 'missed-five', tape_seq: 5 }] }
+    })
+    reconcileCalls[0]()
+    emit(42, { type: 'text', text: 'six' }, { tape_seq: 6 })
+    tapeRunning = true
+    tapeOffset = 6
+    release()
+    await waitFor(() => expect(tapeCalls.length).toBe(1))
+    expect(tapeCalls).toEqual([6])
+    expect(useAgent.getState().tapeByConv['42']).toContain('missed-five')
+    expect(useAgent.getState().statusByConv['42']).toBe('thinking')
+  })
+
   it('a live frame that jumps a gap never makes the drain drop the missed event', async () => {
     // Thread 4901184275 (re-check) + 4901184266 ("consume 4, miss 5,
     // receive live 6"): a single high-water mark became 6 when the live

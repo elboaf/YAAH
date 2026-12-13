@@ -925,6 +925,7 @@ export function drainTapeEvents(
   events: AgentTapeEvent[],
   /** Return false for a sequence already delivered by another path. */
   onSeq?: (seq: number) => boolean,
+  syncQuestions = true,
 ): void {
   const st = useAgent.getState()
   for (const ev of events) {
@@ -933,18 +934,18 @@ export function drainTapeEvents(
     }
     const chunk = tapeChunkForEvent(ev as AgentEvent)
     if (chunk) st.appendTape(convKey, chunk)
-    st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+    if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
   }
 }
 
-function drainSharedTape(key: string, events: AgentTapeEvent[], after: number) {
+function drainSharedTape(key: string, events: AgentTapeEvent[], after: number, syncQuestions = true) {
   const st = useAgent.getState()
   // The backend returns every retained event after the requested cursor.
   // A later first sequence means the prefix expired (trim or new run),
   // not a gap that another request with the same cursor can recover.
   const first = events[0]?.tape_seq
   if (first !== undefined && first > after + 1) st.advanceTapeFloor(key, first - 1)
-  drainTapeEvents(key, events, (seq) => st.claimTapeSeq(key, seq))
+  drainTapeEvents(key, events, (seq) => st.claimTapeSeq(key, seq), syncQuestions)
 }
 
 /** Live, ephemeral stream of calls while the agent works. Newest chip appears
@@ -5967,7 +5968,17 @@ export function RunHubMirror() {
     // B's placeholder row).
     let activityEpoch = 0
     // Epoch and delivery state must survive a chat switch together.
-    const noteEpoch = (epoch?: string) => useAgent.getState().noteTapeEpoch(key, epoch)
+    // A REST drain renders telemetry, not live transcript or approval
+    // effects. Only another socket frame can duplicate those effects.
+    const liveFrames = new Set<number>()
+    let liveEpoch = useAgent.getState().tapeDeliveredSeqs[key]?.epoch
+    const noteEpoch = (epoch?: string) => {
+      if (epoch && epoch !== liveEpoch) {
+        if (liveEpoch) liveFrames.clear()
+        liveEpoch = epoch
+      }
+      return useAgent.getState().noteTapeEpoch(key, epoch)
+    }
     // #1182 review round 14 (CodeRabbit, "The mirrored reply shows
     // without its triggering prompt during the run"): a mirrored run's
     // rows stream in from the hub, but the TURN's persisted rows (the
@@ -6016,6 +6027,10 @@ export function RunHubMirror() {
       // of truth and the mirror stays silent.
       if (useAgent.getState().runLiveByConv[key]) return
       noteEpoch(frame.epoch)
+      if (typeof frame.tape_seq === 'number') {
+        if (liveFrames.has(frame.tape_seq)) return
+        liveFrames.add(frame.tape_seq)
+      }
       const ev = frame.event as unknown as AgentEvent
       const st = useAgent.getState()
       if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
@@ -6108,8 +6123,8 @@ export function RunHubMirror() {
       }
       // During a scheduled fire the poll owns telemetry. Claiming its
       // sequence here would suppress the only writer of that chunk.
-      if (!agentRunning && typeof frame.tape_seq === 'number' &&
-          !st.claimTapeSeq(key, frame.tape_seq)) return
+      const writeTape = !agentRunning && (typeof frame.tape_seq !== 'number' ||
+        st.claimTapeSeq(key, frame.tape_seq))
       // #1182 review round 11: every live frame that feeds the run
       // bumps the activity epoch - a reconnect snapshot requested
       // before this frame is stale and must not settle the newer run.
@@ -6148,7 +6163,7 @@ export function RunHubMirror() {
       } else if (ev.type === 'tool_start') {
         st.setStatus(key, 'running-tool')
         st.startToolCall(key, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
-        if (!agentRunning) {
+        if (writeTape) {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
@@ -6175,14 +6190,14 @@ export function RunHubMirror() {
       } else if (ev.type === 'tool_progress') {
         if (ev.chunk) {
           st.appendToolOutput(key, curId, ev.call_id ?? '', ev.chunk)
-          if (!agentRunning) {
+          if (writeTape) {
             const chunk = tapeChunkForEvent(ev)
             if (chunk) st.appendTape(key, chunk)
           }
         }
       } else if (ev.type === 'tool_result') {
         st.finishToolCall(key, curId, ev.call_id ?? '', ev.result, ev.duration_ms)
-        if (!agentRunning) {
+        if (writeTape) {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
@@ -6193,7 +6208,7 @@ export function RunHubMirror() {
           st.setPendingPlanApproval((p) => (p && p.callId === ev.call_id ? null : p))
         }
       } else if (ev.type === 'thinking') {
-        if (!agentRunning) {
+        if (writeTape) {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
@@ -6209,7 +6224,7 @@ export function RunHubMirror() {
         // row - the wrapper registers the marker atomically.
         if (curId === null) curId = st.appendMirroredAssistantPlaceholder(key)
         st.setSay(key, curId, ev.text ?? '')
-        if (!agentRunning) {
+        if (writeTape) {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
@@ -6327,32 +6342,29 @@ export function RunHubMirror() {
         ])
           .then(([rows, tape]) => {
             if (disposed || gen !== reconcileGen) return
-            // #1182 review round 11 (CodeRabbit, "Reject a settled
-            // snapshot"): a live frame that landed AFTER this snapshot
-            // was requested means a NEWER run activity started while
-            // the pull was in flight. The snapshot's `running` verdict
-            // (and its rows) are stale: applying them would settle the
-            // newer run as idle and let loadHistory replace its
-            // placeholder. Reconcile again instead of settling - the
-            // re-reconcile requests the CURRENT epoch, so the loop only
-            // continues while newer frames keep landing (correct: keep
-            // catching up until the stream quiets).
-            if (epochAtRequest !== activityEpoch) {
+            const st2 = useAgent.getState()
+            if (st2.runLiveByConv[key]) return
+            const stale = epochAtRequest !== activityEpoch
+            const currentEpoch = st2.tapeDeliveredSeqs[key]?.epoch
+            // Never roll back to an older instance on a late response.
+            if (stale && currentEpoch && currentEpoch !== tape?.epoch) {
               reconcile(activityEpoch)
               return
             }
-            const st2 = useAgent.getState()
-            if (st2.runLiveByConv[key]) return
-            // A request using the old instance's cursor may return an
-            // empty slice. Fetch again before applying its run state.
             if (noteEpoch(tape?.epoch) && after > 0) {
-              reconcile(epochAtRequest, gen)
+              reconcile(activityEpoch)
               return
             }
             const scheduledOwnsTape = st2.agents.some(
               (a) => a.running && a.conversation_id === conversationId,
             )
-            if (!scheduledOwnsTape) drainSharedTape(key, tape?.events ?? [], after)
+            // A newer frame invalidates status, cards and history, but
+            // the bounded tape may never serve these missing chunks again.
+            if (!scheduledOwnsTape) drainSharedTape(key, tape?.events ?? [], after, !stale)
+            if (stale) {
+              reconcile(activityEpoch)
+              return
+            }
             const stillRunning =
               tape?.running ??
               st2.agents.some(
