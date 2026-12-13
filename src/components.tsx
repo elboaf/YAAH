@@ -6452,17 +6452,12 @@ export function RunHubMirror() {
             // own row is gone - another conversation's marker is never
             // touched (the round-11 scoping stays).
             st2.setStatus(key, 'idle')
-            // #1182 review round 14 (CodeRabbit, "Clear stale errors
-            // when reconciling a later successful run"): a viewer who
-            // MISSED run A's terminal frame keeps its error strip -
-            // the live handler's clear never ran for them. The
-            // reconcile's idle verdict IS the run-end signal for this
-            // client: clear the stored error so a reconciled
-            // successful run does not leave the previous run's strip
-            // up. (A still-running verdict never reaches here; the
-            // live branch above returns first - a current failure is
-            // never cleared while its run is in flight.)
-            st2.setError(key, null)
+            // Idle is not evidence of success. Only a new terminal event
+            // can replace the failure the viewer already saw.
+            const events = tape?.events ?? []
+            const last = events[events.length - 1]
+            if (last?.type === 'done') st2.setError(key, null)
+            else if (last?.type === 'error' && last.message) st2.setError(key, last.message)
             // #1182 review round 11 (CodeRabbit, "Clear pending
             // approvals when reconnect finds a finished run"): the run
             // is over - the conversation's approval cards go with it

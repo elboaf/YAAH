@@ -1116,6 +1116,23 @@ describe('RunHubMirror (#1182)', () => {
     expect(tape.split('live before first drain').length - 1).toBe(1)
   })
 
+  it.each([
+    ['unknown', 'original failure'],
+    ['stopped', 'original failure'],
+    ['error', 'latest failure'],
+    ['done', null],
+  ])('reconciles the error strip from outcome: %s', async (outcome, expected) => {
+    const useAgent = await mount()
+    emit(42, { type: 'error', message: 'original failure' })
+    if (outcome !== 'unknown') {
+      tapeEvents = [{ type: outcome, message: 'latest failure' }]
+      tapeOffset = 1
+    }
+    reconcileCalls[0]()
+    await waitFor(() => expect(useAgent.getState().statusByConv['42']).toBe('idle'))
+    expect(useAgent.getState().errorByConv['42']).toBe(expected)
+  })
+
   it('a mirrored error strip is cleared by the next run terminal frame', async () => {
     // #1182 review round 11 (CodeRabbit, "Clear the previous run's
     // error"): a mirrored error stores a message; the next run streams
