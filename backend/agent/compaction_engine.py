@@ -105,6 +105,45 @@ def last_gated_tokens(conversation_id: int) -> int | None:
     return _last_gated.get(conversation_id)
 
 
+# #1188: the reportable "the fold fired but cut nothing" state, per
+# conversation. A fold that cannot be a silent no-op: when the trigger
+# fired and the cut found nothing to fold, the outcome is recorded and
+# logged so the loop can hand over to the mid-turn guard (#1190) and the
+# reactive path (#1191) instead of treating the pass as "all was well".
+_no_fold: dict[int, dict] = {}
+
+
+def record_usage(conversation_id, measured_prompt_tokens: int, estimate_tokens: int, model) -> None:
+    """Stamp the conversation's calibration ratio from a provider call that
+    reported usage: real prompt_tokens / local estimate of the same prompt
+    (#1188). Called from the loop's usage-stamp path, next to
+    set_conversation_usage. The ratio lives in memory only (the issue's
+    spec: no schema change); a restart re-establishes it from the next
+    measured call and the conservative default applies until then."""
+    _policy.record_ratio(conversation_id, measured_prompt_tokens, estimate_tokens, model)
+
+
+def calibration_ratio(conversation_id) -> float:
+    """The calibrated estimate multiplier for a conversation: REAL tokens
+    per local-estimate character unit. Unmeasured (or stamped for another
+    model) conversations get the conservative default, which over-estimates
+    so the fold fires early and never late."""
+    ratio, _measured = _policy.get_ratio(conversation_id)
+    return ratio
+
+
+def last_no_fold_outcome(conversation_id: int) -> dict | None:
+    """The most recent 'trigger fired but nothing was folded' outcome for a
+    conversation (None when the last pass folded or did not run)."""
+    return _no_fold.get(conversation_id)
+
+
+def reset_ratio_state() -> None:
+    """Drop every stored calibration ratio and no-fold record (test seam)."""
+    _policy.reset_calibrations()
+    _no_fold.clear()
+
+
 def _estimate_tokens(text: str) -> int:
     """Rough token count: ~4 characters per token (open-ended, cheap)."""
     return max(0, len(text) // 4)
@@ -237,6 +276,7 @@ def select_fold_rows(
     rounds: list[list[dict]],
     keep_budget: int,
     keep_rounds: int | None = None,
+    calibrate: float | None = None,
 ) -> tuple[list[dict], int | None]:
     """Split rows into (kept, folded).
 
@@ -295,6 +335,13 @@ def select_fold_rows(
 
     if keep_budget <= 0 or not rounds:
         return rows, None
+    # #1188: the legacy budget cut compares CALIBRATED estimates with the
+    # REAL-token keep budget. The raw chars/4 estimate was spent against a
+    # trigger-fraction budget in mixed units - the owner's dead
+    # conversation estimated 1.43x low, so the cut kept ~97% of the rows
+    # and the fold was a silent no-op. ``calibrate`` is the conversation's
+    # ratio (real tokens per local estimate unit); None keeps the raw
+    # behavior for callers that have no calibration (tests of the raw cut).
     kept: list[dict] = []
     folded_ids: list[int] = []
     kept_tokens = 0
@@ -304,6 +351,8 @@ def select_fold_rows(
         # rough; use the newest row's id to mark the watermark and the round's
         # text for the fold).
         round_tokens = _estimate_tokens(_round_text(round_rows))
+        if calibrate is not None:
+            round_tokens = int(round_tokens * calibrate)
         if kept_tokens + round_tokens > keep_budget and kept_tokens > 0:
             # This round does not fit; fold it and everything older.
             for r in round_rows:
@@ -548,16 +597,53 @@ async def run_compaction(
         )
         return None, None
 
-    # #1189: the default fold keeps only the most recent round(s). The
-    # token keep budget is computed for the status event and for the
-    # legacy keep_fraction opt-in; the cut itself no longer depends on it.
-    keep = _policy.keep_budget(trigger, policy.keep_fraction, eff)
+    # #1189: the default fold keeps only the most recent round(s); the cut
+    # no longer depends on the token budget. The budget is still computed
+    # for the status event and for the legacy keep_fraction opt-in - and
+    # #1188: in REAL tokens now. The fixed prompt cost (system prompt, tool
+    # schemas, tail messages) is part of every measured prompt, so the
+    # history may use only what is left: measured minus the calibrated
+    # estimate of the replayed history, clamped at zero or more.
+    ratio = calibration_ratio(conversation_id)
+    history_estimate = _policy.estimate_messages(rows)
+    fixed_prompt_cost = max(0, int(prompt_tokens) - int(ratio * history_estimate))
+    keep = _policy.history_keep_budget(
+        trigger,
+        fixed_prompt_cost=fixed_prompt_cost,
+        keep_fraction=policy.keep_fraction,
+    )
     rounds = group_into_rounds(rows)
     kept_rows, watermark = select_fold_rows(
-        rows, rounds, keep, _policy.rounds_to_keep(policy, len(rounds))
+        rows,
+        rounds,
+        keep,
+        _policy.rounds_to_keep(policy, len(rounds)),
+        calibrate=ratio,
     )
     if watermark is None:
-        return None, None  # nothing older than the kept rounds: nothing to fold
+        # #1188: a fold with nothing to fold is a REPORTABLE state, never a
+        # silent success. The trigger fired; record and log the outcome so
+        # the loop can hand over to the mid-turn guard (#1190) and the
+        # reactive path (#1191) instead of treating the pass as "all was
+        # well" while the next call overflows.
+        _no_fold[conversation_id] = {
+            "reason": "nothing_to_fold",
+            "prompt_tokens": int(prompt_tokens),
+            "trigger": trigger,
+            "keep_budget": keep,
+            "fixed_prompt_cost": fixed_prompt_cost,
+            "history_estimate": history_estimate,
+            "ratio": ratio,
+        }
+        log.warning(
+            "compaction: conv %s trigger fired (%d > %d) but the cut found "
+            "nothing to fold (keep budget %d real tokens, fixed cost %d, "
+            "history estimate %d x %.2f) - the fold did not help",
+            conversation_id, int(prompt_tokens), trigger, keep,
+            fixed_prompt_cost, history_estimate, ratio,
+        )
+        return None, None
+    _no_fold.pop(conversation_id, None)
 
     # Carry any previously stored fold summary forward: rows already compacted
     # (at or before the prior watermark) are summarized in conv["compaction_summary"],

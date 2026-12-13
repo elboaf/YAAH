@@ -89,6 +89,10 @@ _Avoid_: turn (a user message plus its rounds is a turn); message
 The id of the newest folded row. Replay injects the prompt summary and skips rows at or before the watermark; transcript review, export, and search still read every original row.
 _Avoid_: cut point, boundary
 
+**Calibrated estimate**:
+A local token estimate of a prompt scaled by a per-conversation ratio measured from real provider usage (`usage.prompt_tokens` divided by the same prompt's local estimate). The fold's trigger fires on measured real tokens, so its cut must spend calibrated estimates, never raw character-based guesses. Unmeasured conversations use a conservative default ratio that over-estimates, so a fold fires early and never late; the ratio is discarded when the conversation's model changes.
+_Avoid_: raw estimate, chars-per-token count
+
 ### Retrieval
 
 **Conversation search**:

@@ -3908,6 +3908,22 @@ async def _run_agent_claimed(
                     or load_config().get("model")
                     or None
                 )
+                # #1188: feed the fold its calibration. The ratio is
+                # real prompt_tokens / the local estimate of the same
+                # prompt; the engine stamps it (in memory, next to the
+                # fold gate) so the fold's cut can spend a REAL-token
+                # budget instead of a chars/4 guess. Best-effort: a
+                # broken estimate must never break the usage stamp.
+                try:
+                    _hist_rows = await load_history(conversation_id)
+                    _compaction_engine.record_usage(
+                        conversation_id,
+                        int(usage["prompt_tokens"]),
+                        _policy.estimate_messages(_hist_rows),
+                        _model_id,
+                    )
+                except Exception:  # noqa: BLE001 - calibration is best-effort
+                    pass
                 _usage_task = asyncio.create_task(
                     set_conversation_usage(
                         conversation_id, int(usage["prompt_tokens"]), _model_id
