@@ -179,6 +179,8 @@ def _tape_snapshot_locked(conv_id: int, after: int) -> dict:
         "running": (buf["running"] and not buf.get("settled"))
         or agent_is_running(conv_id),
         "offset": buf["seq"],
+        # The resume slice may contain only a handoff, or be empty.
+        "outcome": buf.get("outcome"),
         # #1182 review round 8: `after` is a resume cursor from an earlier
         # poll. Clamp it into the buffer's live window so an offset from a
         # pre-reset buffer (or a cursor above seq) can never index before
@@ -331,6 +333,10 @@ def _tape_append(conv_id: int, event: dict, expected: dict | None = None) -> boo
         # a socket frame that lands AFTER the drain cannot append the
         # same event a second time.
         trimmed["tape_seq"] = buf["seq"] + 1
+        if trimmed.get("type") in ("done", "error", "stopped"):
+            # Keep the latest terminal event for this buffer only. Rearm
+            # starts a fresh buffer even though sequence numbers continue.
+            buf["outcome"] = trimmed
         buf["events"].append(trimmed)
         buf["seq"] += 1
         if len(buf["events"]) > TAPE_EVENT_CAP:

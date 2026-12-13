@@ -1133,6 +1133,20 @@ describe('RunHubMirror (#1182)', () => {
     expect(useAgent.getState().errorByConv['42']).toBe(expected)
   })
 
+  it('restores the latest failure even when only queued_autosend remains in the slice', async () => {
+    const useAgent = await mount()
+    const { getAgentTape } = await import('./api')
+    vi.mocked(getAgentTape).mockResolvedValueOnce({
+      running: false, offset: 2,
+      outcome: { type: 'error', message: 'failure before handoff', tape_seq: 1 },
+      events: [{ type: 'queued_autosend', tape_seq: 2 }],
+    })
+    useAgent.getState().claimTapeSeq('42', 1)
+    useAgent.getState().setError('42', 'old failure')
+    reconcileCalls[0]()
+    await waitFor(() => expect(useAgent.getState().errorByConv['42']).toBe('failure before handoff'))
+  })
+
   it('a mirrored error strip is cleared by the next run terminal frame', async () => {
     // #1182 review round 11 (CodeRabbit, "Clear the previous run's
     // error"): a mirrored error stores a message; the next run streams

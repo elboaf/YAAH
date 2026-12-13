@@ -1010,6 +1010,8 @@ export const getAgentTape = (
     running: boolean
     offset: number
     events: AgentTapeEvent[]
+    /** Latest terminal event of this run, independent of the resume cursor. */
+    outcome?: AgentTapeEvent | null
     pendingMode?: 'ask' | 'plan' | 'full'
     /** #1182 round 14: the run's pending ask_user registration, when one
      *  is waiting - the mid-run subscriber's hydration source. */

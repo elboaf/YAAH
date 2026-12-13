@@ -6464,12 +6464,13 @@ export function RunHubMirror() {
             // own row is gone - another conversation's marker is never
             // touched (the round-11 scoping stays).
             st2.setStatus(key, 'idle')
-            // Idle is not evidence of success. Only a new terminal event
-            // can replace the failure the viewer already saw.
-            const events = tape?.events ?? []
-            const last = events[events.length - 1]
-            if (last?.type === 'done') st2.setError(key, null)
-            else if (last?.type === 'error' && last.message) st2.setError(key, last.message)
+            // Idle does not imply success. Older servers may only supply
+            // the event slice, with a handoff after the terminal event.
+            const outcome = tape?.outcome ?? [...(tape?.events ?? [])].reverse().find(
+              (ev) => ev.type === 'done' || ev.type === 'error' || ev.type === 'stopped',
+            )
+            if (outcome?.type === 'done') st2.setError(key, null)
+            else if (outcome?.type === 'error' && outcome.message) st2.setError(key, outcome.message)
             // #1182 review round 11 (CodeRabbit, "Clear pending
             // approvals when reconnect finds a finished run"): the run
             // is over - the conversation's approval cards go with it

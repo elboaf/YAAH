@@ -1345,6 +1345,25 @@ async def test_wait_answer_registers_a_remote_question_under_its_owner():
 
 # ---- 11. review round 11: tape atomicity + the refused fire ----------
 
+def test_run_outcome_survives_handoff_and_empty_resume_slice():
+    from backend.agent import scheduler as scheduler_mod
+
+    try:
+        scheduler_mod.rearm_interactive_tape(CONV)
+        scheduler_mod._tape_append(CONV, {"type": "error", "message": "latest failure"})
+        scheduler_mod._tape_append(CONV, {"type": "queued_autosend"})
+        scheduler_mod.settle_interactive_tape(CONV)
+        full = scheduler_mod.tape_snapshot(CONV)
+        assert full["events"][-1]["type"] == "queued_autosend"
+        resumed = scheduler_mod.tape_snapshot(CONV, after=full["offset"])
+        assert resumed["events"] == []
+        assert resumed["outcome"]["message"] == "latest failure"
+        scheduler_mod.rearm_interactive_tape(CONV)
+        assert scheduler_mod.tape_snapshot(CONV).get("outcome") is None
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+
+
 def test_tape_snapshot_captures_events_and_cursor_as_one_step():
     """#1182 review round 11 (CodeRabbit): the snapshot's events slice
     and its offset are captured under the tape lock - a concurrent
