@@ -258,11 +258,9 @@ class _ServeTrackingServer:
         self.force_exit = False
         self.started = True
         self.served_on = None
-        self.factory_saw = None
 
-    async def serve(self, loop_factory=None):
+    async def serve(self):
         self.served_on = asyncio.get_running_loop()
-        self.factory_saw = loop_factory
 
     def run(self):  # pragma: no cover - _serve must NOT call run() anymore
         raise AssertionError("server.run() must not be used: it hides the loop")
@@ -279,9 +277,8 @@ def test_serve_retires_the_client_on_the_serving_loop(_pin_close_tracking):
 
     original_serve = _ServeTrackingServer.serve
 
-    async def _serve_and_call(self, loop_factory=None):
+    async def _serve_and_call(self):
         self.served_on = asyncio.get_running_loop()
-        self.factory_saw = loop_factory
         # A model call on the serving loop pools its client.
         mc._new_client()
 
@@ -292,7 +289,9 @@ def test_serve_retires_the_client_on_the_serving_loop(_pin_close_tracking):
         _ServeTrackingServer.serve = original_serve
 
     assert server.served_on is not None, "serve() never ran"
-    assert not server.served_on.is_closed(), "_serve closed the loop itself"
+    assert server.served_on.is_closed(), (
+        "_serve must close its loop after retiring the client"
+    )
     assert mc._shared_clients == {}, (
         "the serving loop's client survived _serve teardown - the "
         "retire targeted the wrong loop or never ran"
@@ -314,9 +313,8 @@ def test_lan_restart_leaves_no_stale_client(_pin_close_tracking):
 
     original_serve = _ServeTrackingServer.serve
 
-    async def _serve_and_call(self, loop_factory=None):
+    async def _serve_and_call(self):
         self.served_on = asyncio.get_running_loop()
-        self.factory_saw = loop_factory
         mc._new_client()
 
     _ServeTrackingServer.serve = _serve_and_call
@@ -329,6 +327,9 @@ def test_lan_restart_leaves_no_stale_client(_pin_close_tracking):
 
     assert first.served_on is not second.served_on, (
         "the replacement listener must serve on a new loop"
+    )
+    assert first.served_on.is_closed() and second.served_on.is_closed(), (
+        "each _serve teardown must close its own loop"
     )
     # Both retired: the map is empty after both teardowns, and every
     # client that was built got closed.
