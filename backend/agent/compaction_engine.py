@@ -233,9 +233,14 @@ def _round_text(round_rows: list[dict]) -> str:
         content = r.get("content")
         if role == "assistant" and content:
             parts.append(content.strip())
-        elif role == "assistant":
-            # Empty-content assistant turn still carried tool calls; serialize
-            # their names + arguments as text so the fold keeps the operation.
+        if role == "assistant":
+            # (continues below - the tool-call serializer is NOT exclusive
+            # to the empty-content case anymore; #1199 review)
+            # #1199 review: an assistant emission can carry BOTH text and
+            # tool calls; the old exclusive branches counted only one. The
+            # next provider prompt still contains the full call arguments,
+            # so the estimate must too - otherwise the incremental guard
+            # defers the fold precisely when a large tool call grows it.
             tcs = r.get("tool_calls")
             if isinstance(tcs, list):
                 for tc in tcs:
@@ -374,9 +379,19 @@ def select_fold_rows(
         # Count each round's estimated tokens once (a round's own estimate is
         # rough; use the newest row's id to mark the watermark and the round's
         # text for the fold).
-        round_tokens = _estimate_tokens(_round_text(round_rows))
+        # #1199 review: the calibrated branch must measure with the SAME
+        # estimator the calibration ratio was recorded against
+        # (estimate_messages: chars/2 + per-message overhead), not the raw
+        # chars/4 guess - a ratio applied across estimator units is a
+        # mixed-unit comparison (the exact defect #1188 fixed for the
+        # trigger). The raw branch keeps the chars/4 behavior for callers
+        # with no calibration.
         if calibrate is not None:
-            round_tokens = int(round_tokens * calibrate)
+            round_tokens = int(
+                _policy.estimate_messages(round_rows) * calibrate
+            )
+        else:
+            round_tokens = _estimate_tokens(_round_text(round_rows))
         if kept_tokens + round_tokens > keep_budget and kept_tokens > 0:
             # This round does not fit; fold it and everything older.
             for r in round_rows:

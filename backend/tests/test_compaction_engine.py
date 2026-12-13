@@ -518,3 +518,69 @@ def test_image_only_parts_row_still_carries_the_marker():
     ]
     text = _engine._round_text([{"id": 4, "role": "user", "content": parts}])
     assert "2 images" in text
+
+
+# ------------------------------------------------- #1199 review-round fixes
+
+
+def test_calibrated_cut_measures_with_estimate_messages():
+    """#1199 review: the calibrated branch of the legacy budget cut must
+    measure each round with the SAME estimator the calibration ratio was
+    recorded against (estimate_messages: chars/2 + per-message overhead).
+    The old code applied the ratio to the raw chars/4 guess - a mixed-unit
+    comparison, the exact defect class #1188 fixed for the trigger."""
+    old_round = [_row(1, "user", "x " * 4000)]
+    new_round = [_row(2, "assistant", "done")]
+    rounds = [old_round, new_round]
+    est = _policy.estimate_messages(old_round)
+    raw = _engine._estimate_tokens(_engine._round_text(old_round))
+    # Sanity: the two estimators differ (that is the point of the fix).
+    assert est != raw
+    # A budget of exactly the calibrated estimate fits the old round
+    # (estimate_messages measures it), so nothing folds - the calibrated
+    # branch measures with estimate_messages, not the raw guess.
+    # keep_rounds=None selects the legacy budget walk (the branch under
+    # fix). The walk folds when a round does not fit AND something was
+    # already kept, so the budget must first cover the newest round.
+    kept, wm = _engine.select_fold_rows(
+        rounds, rounds,
+        keep_budget=est + _policy.estimate_messages(new_round),
+        keep_rounds=None, calibrate=1.0,
+    )
+    assert wm is None and len(kept) == 2
+    # Same budget against a 2x ratio: the old round's calibrated
+    # measurement doubles and no longer fits, so it folds.
+    kept2, wm2 = _engine.select_fold_rows(
+        rounds, rounds,
+        keep_budget=est + _policy.estimate_messages(new_round),
+        keep_rounds=None, calibrate=2.0,
+    )
+    assert wm2 == 1 and kept2 == [_row(2, "assistant", "done")]
+
+
+def test_round_text_counts_tool_call_args_with_text():
+    """#1199 review: an assistant emission with BOTH text and tool calls
+    must contribute both to the estimate. The old exclusive branches
+    counted only the text, deferring the fold precisely when a large tool
+    call grows the prompt."""
+    rows = [{
+        "id": 1, "role": "assistant", "content": "Updating the file.",
+        "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "write_file", "arguments": "Y" * 8000},
+        }],
+    }]
+    text = _engine._round_text(rows)
+    assert "Updating the file." in text
+    assert "write_file" in text
+    assert "Y" * 100 in text
+    # The estimate reflects the full contribution, not just the sentence.
+    assert _policy.estimate_messages(rows) > 3000
+    # The empty-content case keeps its old behavior (tool calls only).
+    rows2 = [{
+        "id": 2, "role": "assistant", "content": "",
+        "tool_calls": rows[0]["tool_calls"],
+    }]
+    text2 = _engine._round_text(rows2)
+    assert "Updating the file." not in text2
+    assert "write_file" in text2
