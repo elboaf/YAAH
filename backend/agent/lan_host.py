@@ -687,13 +687,25 @@ class _LanServer:
         )
 
     def _serve(self, server) -> None:
-        asyncio.set_event_loop(asyncio.new_event_loop())
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
 
         def _capture(exc_type, exc, tb) -> None:
             self._start_error = f"{exc_type.__name__}: {exc}"
 
         try:
-            server.run()
+            # Drive serve() on OUR loop via run_until_complete, not
+            # server.run(): uvicorn 0.32's run() wraps serve() in
+            # asyncio.run(), which creates and CLOSES its own loop -
+            # model calls would then pool onto a loop we never see, and
+            # the retire below would target the wrong one (PR #1187
+            # review). asyncio.run() would create a fresh loop even with
+            # another loop set current, so the serving loop must be
+            # driven explicitly - run_until_complete below runs serve()
+            # on the loop created here, on every uvicorn version.
+            # lifespan="off" (set in start()) keeps uvicorn from closing
+            # the loop from under us.
+            loop.run_until_complete(server.serve())
         except SystemExit as e:
             # uvicorn exits non-zero on a failed bind (address in use...)
             if int(e.code or 0) != 0:
@@ -705,6 +717,17 @@ class _LanServer:
             log.error("lan listener on port %s failed: %s", self._port, e)
             if not getattr(server, "started", False):
                 _capture(type(e), e, None)
+        finally:
+            # #1187 review: this thread loop is finite - retire its shared
+            # model client (close + drop, ON this loop, while it can still
+            # run the close), then close the loop itself, so a
+            # disable/re-enable of LAN hosting neither leaks the dead
+            # loop's keep-alive sockets nor leaves a stale entry or an
+            # unclosed loop behind.
+            from backend.agent import model_client as _mc
+
+            _mc.retire_loop_client(loop)
+            loop.close()
 
     def stop(self) -> dict:
         with self._lock:
