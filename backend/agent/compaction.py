@@ -50,6 +50,15 @@ DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS = 512
 DEFAULT_BUFFER_TOKENS = 4_096
 DEFAULT_MIN_FAILURES_TO_OPEN = 3
 DEFAULT_KEEP_FRACTION = 0.6
+# #1189: an automatic fold keeps only the MOST RECENT round and summarizes
+# every older round (the YCode keep rule). The old rule kept whole rounds
+# until a token budget of 60% of the trigger was full, and the budget was
+# spent in ESTIMATE units while the trigger is in REAL provider tokens -
+# so the fold kept ~97% of the rows, freed ~5% of the window, and left the
+# prompt still above its own trigger (owner's conversation: 232,980 real
+# tokens after the fold against a 231,782 trigger, 29,164 tokens of room).
+# One round leaves ~36,550 and frees 225,594.
+DEFAULT_KEEP_ROUNDS = 1
 # #950: the fold fires at a fraction of the effective window (a progressive
 # drip) instead of only at the ceiling. 0.90 gives a real margin before the
 # reply budget is exhausted on large windows; 1.0 reproduces the old
@@ -78,7 +87,12 @@ class CompactionPolicy:
     output_safety_margin_tokens: int = DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS
     buffer_tokens: int = DEFAULT_BUFFER_TOKENS
     min_failures_to_open: int = DEFAULT_MIN_FAILURES_TO_OPEN
-    keep_fraction: float = DEFAULT_KEEP_FRACTION
+    # #1189: keep_fraction=0.0 (the default) means "keep the most recent
+    # `keep_rounds` rounds" - the YCode rule. A positive keep_fraction is
+    # the legacy opt-in: keep whole rounds until that fraction of the
+    # trigger is full (a token budget). One knob or the other, never both.
+    keep_fraction: float = 0.0
+    keep_rounds: int = DEFAULT_KEEP_ROUNDS
     threshold_percent: float = DEFAULT_THRESHOLD_PERCENT
 
     @classmethod
@@ -134,6 +148,24 @@ def should_compact(prompt_tokens: int, trigger: int) -> bool:
     return prompt_tokens > trigger
 
 
+def rounds_to_keep(policy: "CompactionPolicy", n_rounds: int) -> int | None:
+    """#1189: how many of the most recent rounds stay word-for-word, or
+    None when the caller must use the legacy token budget instead.
+
+    The default policy keeps exactly ONE round (the newest) however long
+    the conversation is - that is what makes a fold free real room. The
+    count is clamped so a fold can never be a no-op (keeping every round)
+    and never keeps less than one: with N rounds the fold keeps at most
+    N-1, so at least one older round is always summarized.
+    """
+    if policy.keep_fraction and 0.0 < policy.keep_fraction <= 1.0:
+        return None  # legacy opt-in: keep up to a token budget
+    if n_rounds <= 1:
+        return max(1, n_rounds)  # nothing older to fold; the caller reports it
+    k = int(policy.keep_rounds or DEFAULT_KEEP_ROUNDS)
+    return max(1, min(k, n_rounds - 1))
+
+
 def keep_budget(
     trigger: int,
     keep_fraction: float = DEFAULT_KEEP_FRACTION,
@@ -148,6 +180,9 @@ def keep_budget(
     allow, clamp the keep so it never exceeds the trigger -- otherwise the
     "preserve verbatim" window would be larger than the whole prompt the
     compaction is meant to shrink.
+
+    #1189: only used when the owner opts in with a positive keep_fraction.
+    The default fold uses ``rounds_to_keep`` instead.
     """
     if trigger <= 0:
         return 0

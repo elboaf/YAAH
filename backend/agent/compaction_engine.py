@@ -233,16 +233,66 @@ def _round_text(round_rows: list[dict]) -> str:
 
 
 def select_fold_rows(
-    rows: list[dict], rounds: list[list[dict]], keep_budget: int
+    rows: list[dict],
+    rounds: list[list[dict]],
+    keep_budget: int,
+    keep_rounds: int | None = None,
 ) -> tuple[list[dict], int | None]:
     """Split rows into (kept, folded).
 
-    Keep the most recent rounds verbatim until the cumulative estimated token
-    count reaches ``keep_budget``; fold the older rounds. Returns the kept rows
-    and the watermark (the id of the newest folded row, or None when nothing
-    is folded). The cut is always at a round boundary, so the prompt handed to
-    the model never straddles a user/tool pair.
+    ``keep_rounds`` set (#1189, the default): keep exactly that many of the
+    most recent ROUNDS verbatim and fold every older round - no token
+    arithmetic, so the fold always frees (n - keep_rounds) / n of the
+    history however the provider tokenizes it. This is the YCode rule and
+    it is what makes a fold leave real room: the legacy budget below was
+    spent in ESTIMATE units against a trigger in REAL tokens, so it kept
+    ~97% of the rows of the owner's dead conversation.
+
+    ``keep_rounds`` None (legacy opt-in, ``keep_fraction``): keep the most
+    recent rounds until the cumulative estimated token count reaches
+    ``keep_budget``.
+
+    Returns the kept rows and the watermark (the id of the newest folded
+    row, or None when nothing is folded). The cut is always at a round
+    boundary, so the prompt handed to the model never straddles a
+    user/tool pair.
     """
+    if keep_rounds is not None:
+        if keep_rounds <= 0 or not rounds:
+            return rows, None
+        if keep_rounds >= len(rounds):
+            return rows, None  # every round kept: nothing older to fold
+        cut = len(rounds) - keep_rounds
+        # A round is ASSISTANT-started (see group_into_rounds), so a user
+        # message that stands between two assistant messages belongs to the
+        # END of the earlier round. That was harmless when the cut sat far
+        # back, but with "keep the newest round" it would send the kept
+        # round's own QUESTION to the summary and leave the model with an
+        # answer that has no request before it. The user rows at the tail of
+        # the last folded round are therefore kept with the rounds they
+        # ask for. They are never summarized.
+        boundary = rounds[cut - 1]
+        n_lead_user = 0
+        for r in reversed(boundary):
+            if r.get("role") != "user":
+                break
+            n_lead_user += 1
+        kept = [r for r in boundary[len(boundary) - n_lead_user:]] if n_lead_user else []
+        kept += [r for rnd in rounds[cut:] for r in rnd]
+        folded_ids = [
+            r["id"] for r in boundary[: len(boundary) - n_lead_user]
+            if r.get("id") is not None
+        ]
+        folded_ids += [
+            r["id"] for rnd in rounds[: cut - 1] for r in rnd if r.get("id") is not None
+        ]
+        if not folded_ids:
+            # The whole boundary round is user rows: nothing older is left
+            # to fold, so keeping them costs nothing and the cut cannot
+            # move. Fold what sits before them only if that exists.
+            return rows, None
+        return kept, max(folded_ids)
+
     if keep_budget <= 0 or not rounds:
         return rows, None
     kept: list[dict] = []
@@ -498,11 +548,16 @@ async def run_compaction(
         )
         return None, None
 
+    # #1189: the default fold keeps only the most recent round(s). The
+    # token keep budget is computed for the status event and for the
+    # legacy keep_fraction opt-in; the cut itself no longer depends on it.
     keep = _policy.keep_budget(trigger, policy.keep_fraction, eff)
     rounds = group_into_rounds(rows)
-    kept_rows, watermark = select_fold_rows(rows, rounds, keep)
+    kept_rows, watermark = select_fold_rows(
+        rows, rounds, keep, _policy.rounds_to_keep(policy, len(rounds))
+    )
     if watermark is None:
-        return None, None  # keep budget covers everything; nothing to fold
+        return None, None  # nothing older than the kept rounds: nothing to fold
 
     # Carry any previously stored fold summary forward: rows already compacted
     # (at or before the prior watermark) are summarized in conv["compaction_summary"],
