@@ -1589,11 +1589,36 @@ describe('RunHubMirror (#1182)', () => {
   // rows stream from the hub, but the turn's persisted rows (the
   // triggering prompt) live only on REST. The mirror pulls them once
   // per run so a second client never sees the reply without its prompt.
-  it('a mirrored run merges its triggering prompt from history', async () => {
+  it('a fresh viewer sees an active run without a pending question', async () => {
+    const useAgent = await mount()
+    tapeRunning = true
+    reconcileCalls[0]()
+    await waitFor(() => expect(useAgent.getState().statusByConv['42']).toBe('thinking'))
+    expect(useAgent.getState().pendingQuestions['42']).toBeFalsy()
+  })
+
+  it('a delayed prompt cannot replace a locally owned row', async () => {
+    const useAgent = await mount()
+    const { getMessages } = await import('./api')
+    let release!: () => void
+    vi.mocked(getMessages).mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return []
+    })
+    emit(42, { type: 'text', text: 'mirror' })
+    const local = useAgent.getState().appendAssistantPlaceholder('42')
+    useAgent.setState({ runLiveByConv: { '42': true } })
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(useAgent.getState().messagesByConv['42'].some((m) => m.id === local)).toBe(true)
+  })
+
+  it.each(['model_call', 'text'])('a mirrored run merges its triggering prompt after %s', async (first) => {
     historyRowsByConv[42] = [
       { id: 1, role: 'user', content: 'the triggering prompt' },
     ]
     const useAgent = await mount()
+    if (first === 'model_call') emit(42, { type: 'model_call' })
     emit(42, { type: 'text', text: 'mirrored reply text' })
     await waitFor(() => {
       const msgs = useAgent.getState().messagesByConv['42'] ?? []

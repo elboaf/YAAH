@@ -5985,9 +5985,11 @@ export function RunHubMirror() {
     const pullMirroredPrompt = () => {
       if (mirrorPromptPulled) return
       mirrorPromptPulled = true
+      const promptRow = curId
       getMessages(conversationId)
         .then((rows) => {
           const st = useAgent.getState()
+          if (st.runLiveByConv[key] || curId !== promptRow) return
           // The run may have settled while the pull was in flight:
           // the terminal path's own load already merged the persisted
           // rows - this one is redundant, skip it.
@@ -6096,6 +6098,7 @@ export function RunHubMirror() {
         if (curId === null) {
           st.setError(key, null)
           curId = st.appendMirroredAssistantPlaceholder(key)
+          pullMirroredPrompt()
         }
         return
       }
@@ -6339,6 +6342,7 @@ export function RunHubMirror() {
               return
             }
             const st2 = useAgent.getState()
+            if (st2.runLiveByConv[key]) return
             // A request using the old instance's cursor may return an
             // empty slice. Fetch again before applying its run state.
             if (noteEpoch(tape?.epoch) && after > 0) {
@@ -6381,9 +6385,8 @@ export function RunHubMirror() {
                   convKey: key,
                 })
               }
-              if (stillRunning) st2.setStatus(key, 'running-tool')
             }
-            if (stillRunning || st2.runLiveByConv[key]) {
+            if (stillRunning) {
               // The run continues (or this client owns it): the mirrored
               // rows stay in the buffer, so keep the narration-silence
               // marker aligned with the ids still present.
@@ -6418,6 +6421,10 @@ export function RunHubMirror() {
               st2.loadHistory(conversationId, rows, {
                 preserveIds: kept,
               })
+              // Merge history before setting a fresh viewer active: the
+              // running guard would otherwise reject its initial rows.
+              if (pq?.call_id) st2.setStatus(key, 'running-tool')
+              else if (st2.statusByConv[key] !== 'running-tool') st2.setStatus(key, 'thinking')
               return
             }
             // A finished run: settle the stale status and drop the
@@ -6432,6 +6439,7 @@ export function RunHubMirror() {
             // clear used to drop it, and ChatPanel could then narrate
             // that conversation's row).
             curId = null
+            mirrorPromptPulled = false
             // #1182 review round 13 (CodeRabbit, "Do not clear another
             // conversation's narration markers" - the finished branch):
             // the marker is RETAINED through the streaming-to-idle
@@ -6521,6 +6529,7 @@ export function RunHubMirror() {
       }
     })
     return () => {
+      curId = null
       off()
       offReconnect()
       offAck()
