@@ -96,6 +96,26 @@ class StepClient:
                 ]
             }
         self.calls.append([dict(m) for m in messages])
+        # #1208 review: check the rejection limit BEFORE consuming a
+        # scripted response - a rejected request must leave its response
+        # available for the retry (the old pop-first made the retry run
+        # the NEXT step's response, and a rejected final step drained
+        # the list into an IndexError).
+        if self.reject_above is not None:
+            if self.usage_fn:
+                try:
+                    reported = self.usage_fn(len(self.calls), messages)
+                except TypeError:
+                    reported = self.usage_fn(len(self.calls))
+            else:
+                reported = None
+            if reported is not None and reported > self.reject_above:
+                raise mc.ModelContextExceeded(
+                    f"fake provider: request ({reported} tokens) exceeds "
+                    f"the hard limit ({self.reject_above} tokens)",
+                    request_tokens=reported,
+                    limit=self.reject_above,
+                )
         step = self.steps.pop(0)
         events = [{"type": "model_call", "provider": "fake", "model": "m"}]
         if self.usage_fn:
@@ -103,13 +123,6 @@ class StepClient:
                 reported = self.usage_fn(len(self.calls), messages)
             except TypeError:
                 reported = self.usage_fn(len(self.calls))
-            if self.reject_above is not None and reported > self.reject_above:
-                raise mc.ModelContextExceeded(
-                    f"fake provider: request ({reported} tokens) exceeds "
-                    f"the hard limit ({self.reject_above} tokens)",
-                    request_tokens=reported,
-                    limit=self.reject_above,
-                )
             events.append({"type": "usage", "usage": {"prompt_tokens": reported}})
         kind = step[0]
         if kind == "tool":
@@ -386,6 +399,24 @@ async def test_fold_does_not_run_twice_on_the_same_size(monkeypatch):
     folds = [e for e in out if e.get("type") == "compaction"]
     assert len(folds) == 1, f"the fold ran {len(folds)} times on one size"
     assert any(e["type"] == "done" for e in out)
+    # #1208 review: pin the ROW SHAPE a fold leaves behind, so the test
+    # stays meaningful even if the loop stopped passing
+    # last_compacted_tokens to the engine: with the fold committed at
+    # watermark W, a later same-size check must not have re-folded, and
+    # the transcript's newer rows must sit ABOVE the watermark (the gate
+    # protected them from a second cut).
+    from backend.db.database import (
+        get_conversation as _get_conv,
+        get_messages as _get_msgs,
+    )
+
+    _conv = await _get_conv(cid)
+    _wm = _conv.get("compaction_watermark")
+    assert _wm, "the fold left no committed watermark"
+    _rows = await _get_msgs(cid)
+    assert any(
+        (r.get("id") or 0) > _wm for r in _rows
+    ), "no rows above the watermark - the fold over-cut"
 
 
 @pytest.mark.asyncio
@@ -437,6 +468,24 @@ async def test_rebuild_keeps_head_summary_tail_and_pairs(monkeypatch):
     # turn's user_text RESETS the stored goal (the #844 root rule), so the
     # marker must be in the user text itself.
     await update_conversation(cid, session_goal="GOAL_MARKER FINISH THE THING")
+    # #1208 review: seed a NON-EMPTY todo list so the todo tail rides too -
+    # the orphan check below passes even if the rebuild drops the newest
+    # tool pair AND the todo tail (the DB still holds the old rows), so
+    # the prompt assertions must pin the tails explicitly.
+    import json as _json
+
+    await update_conversation(
+        cid,
+        session_todos=_json.dumps(
+            [
+                {
+                    "content": "1190 TODO MARKER - verify the rebuild",
+                    "status": "pending",
+                    "priority": "medium",
+                },
+            ]
+        ),
+    )
 
     # The fake reports the ACTUAL prompt size (anchored on the first
     # call, at the stored base) and jumps well over the trigger at the
@@ -506,6 +555,19 @@ async def test_rebuild_keeps_head_summary_tail_and_pairs(monkeypatch):
     assert any(
         "untrusted_objective" in str(m.get("content") or "") for m in post
     ), "the objective tail vanished from the rebuilt prompt"
+    # (f) #1208 review: the seeded todo tail survives the rebuild
+    assert any(
+        "1190 TODO MARKER" in str(m.get("content") or "") for m in post
+    ), "the todo tail vanished from the rebuilt prompt"
+    # (g) #1208 review: the NEWEST tool pair (both halves) survives - the
+    # orphan check alone passes even if the rebuild dropped the newest
+    # call and its result together (the old rows still sit in the DB).
+    assert any(
+        "nc1" in json.dumps(m.get("tool_calls") or []) for m in post
+    ), "the newest tool call vanished from the rebuilt prompt"
+    assert any(
+        m.get("tool_call_id") == "nc1" for m in post
+    ), "the newest tool result vanished from the rebuilt prompt"
     # The transcript is immutable: the message rows are all still there.
     rows = await get_messages(cid)
     assert any(r["role"] == "tool" for r in rows)
@@ -730,8 +792,12 @@ async def test_lazy_rows_match_full_rows_for_estimation():
     for f, l in zip(full, lazy):
         for key in ("role", "content", "tool_calls", "images", "attachments", "meta"):
             assert f.get(key) == l.get(key), f"column {key} diverged"
-        # The UI-only snapshot is NOT decoded in the lazy rows.
-        if f.get("sub_agent_transcript") is not None:
-            assert isinstance(l.get("sub_agent_transcript"), str)
+        # #1208 review: the UI-only snapshot is excluded from the SELECT
+        # itself - SELECT * still FETCHED and materialized the snapshot
+        # bytes on every per-step read (quadratic growth over a turn of
+        # delegations). The lazy rows simply do not carry the key.
+        assert "sub_agent_transcript" not in l, (
+            "the lazy reader must not fetch sub_agent_transcript"
+        )
     # The estimation is identical on both shapes.
     assert _policy.estimate_messages(full) == _policy.estimate_messages(lazy)

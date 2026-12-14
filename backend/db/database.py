@@ -2022,10 +2022,18 @@ async def get_message_rows_lazy(conversation_id: int):
     Every other column is decoded exactly as ``get_messages`` decodes it -
     the estimation-relevant ones (tool_calls, images, attachments) and
     ``meta`` (the fold renderer mirrors the steer frame from it).
+
+    #1208 review: the column is now excluded from the SELECT itself, not
+    just left undecoded - ``SELECT *`` still FETCHED and materialized the
+    snapshot bytes on every per-step read, and with one snapshot added
+    per delegation the cumulative fetch grew quadratically over a turn.
     """
     async with open_db() as db:
         cur = await db.execute(
-            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id",
+            "SELECT id, conversation_id, role, content, tool_calls,"
+            " tool_call_id, images, attachments, say, say_is_fallback,"
+            " meta, duration_ms, created_at"
+            " FROM messages WHERE conversation_id = ? ORDER BY id",
             (conversation_id,),
         )
         rows = [dict(r) for r in await cur.fetchall()]
