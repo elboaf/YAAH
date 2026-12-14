@@ -78,7 +78,14 @@ DEFAULT_THRESHOLD_PERCENT = 0.90
 # applies: 2 characters per token OVER-estimates the size, so an
 # unmeasured conversation folds early and never late.
 DEFAULT_CHARS_PER_TOKEN = 2.0
-DEFAULT_RATIO = 1.0 / DEFAULT_CHARS_PER_TOKEN  # 0.5 real tokens per char
+# #1208 review: the unmeasured fallback multiplier for estimate_messages.
+# estimate_messages ALREADY divides characters by DEFAULT_CHARS_PER_TOKEN;
+# the old 1/2.0 here applied the conversion a SECOND time (a 4000-char row
+# estimated at ~1004 tokens instead of ~2008), so calibrated cuts retained
+# history past their budget and incremental checks under-counted growth
+# after a restart or model change. A ratio remains model-scoped: the
+# unmeasured default is the identity (the local estimate in its own unit).
+DEFAULT_RATIO = 1.0
 RATIO_MIN = 0.25
 RATIO_MAX = 8.0
 # Per-message template overhead: the provider spends tokens on every

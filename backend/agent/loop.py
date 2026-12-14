@@ -2696,6 +2696,7 @@ async def rebuild_after_mid_turn_fold(
     tail_msgs: list,
     cancel_ev,
     live_msgs: list | None = None,
+    strip_replayed: bool = False,
 ) -> list | None:
     """Rebuild the in-memory prompt after a mid-turn fold (#1190).
 
@@ -2739,9 +2740,28 @@ async def rebuild_after_mid_turn_fold(
     head = [m for m in messages if m.get("role") == "system"][:1]
     tail_ids = {id(m) for m in (tail_msgs or [])}
     tails = [m for m in (tail_msgs or [])]
-    # A load_skill insert lands at the skill-tail slot with the marker;
-    # pick up any such message that is not already captured.
-    for m in messages:
+    # #1208 review: the persisted skill-tail object. The turn build puts it
+    # at slot 1, right after the head (before history; skill_tail_index
+    # searches messages[:3] only, so the rebuilt order must keep it there
+    # or the next load_skill inserts a SECOND tail). Captured separately
+    # from the objective/todo tails: it goes back to its original slot.
+    _skill_tail_obj = None
+    for m in messages[1:3]:
+        if (
+            isinstance(m, dict)
+            and id(m) not in tail_ids
+            and m.get("role") == "user"
+            and str(m.get("content") or "").startswith(
+                skill_registry.SKILL_TAIL_MARKER
+            )
+        ):
+            _skill_tail_obj = m
+            tail_ids.add(id(m))
+            break
+    # A load_skill insert LATER in the prompt (a mid-turn queued-skill
+    # insert beyond slot 1) carries the marker too; pick up any such
+    # message that is not already captured.
+    for m in messages[3:]:
         if (
             isinstance(m, dict)
             and id(m) not in tail_ids
@@ -2752,27 +2772,22 @@ async def rebuild_after_mid_turn_fold(
         ):
             tails.append(m)
             tail_ids.add(id(m))
-    # #1207 review: carry the registered live-only messages that are
-    # still in the prompt (the caller drops a registration when the step
-    # replaces or removes its message), in prompt order.
-    live_only = [m for m in messages if id(m) in _live_ids]
-    # #1207 review: a BOUNDED retry on the replay read. The fold is
-    # already committed (summary + watermark) when the rebuild runs -
-    # giving up on one transient read failure would leave the caller
-    # with a committed fold and no rebuilt prompt, and (reactive path)
-    # a byte-identical retry or an inaccurate stop. Two attempts, then
-    # None: the caller's own handling decides.
-    replayed = None
-    for _attempt in range(2):
-        try:
-            replayed = await load_history(conversation_id)
-            break
-        except Exception:  # noqa: BLE001 - the rebuild must never break the turn
-            log.warning(
-                "mid_turn_fold_rebuild_failed (attempt %d/2)", _attempt + 1
-            )
-    if replayed is None:
-        return None
+    # #1208 review: carry the registered live-only messages that are still
+    # in the prompt (the caller drops a registration when the step
+    # replaces or removes its message), in prompt order - and keep them
+    # OUT of the other groups. The live set includes a registered
+    # queued-skill insert whose content starts with the skill-tail marker;
+    # membership is decided by identity exactly once (the old capture let
+    # that message land in BOTH tails and live_only, sending it twice).
+    live_only = []
+    _seen_group_ids = set(tail_ids)
+    for m in messages:
+        _mid = id(m)
+        if _mid in _seen_group_ids:
+            continue
+        if _mid in _live_ids:
+            live_only.append(m)
+            _seen_group_ids.add(_mid)
     # #1190 story 7: a skill loaded mid-turn in NON-static mode merges its
     # body into the system head (load_skill_into_messages, tail=False); the
     # head is replaced by the fresh replay, so re-stamp the bodies the turn
@@ -2786,16 +2801,61 @@ async def rebuild_after_mid_turn_fold(
                 model_client.merge_note_into_first_system(
                     head, invoked_skills_wrapper(block)
                 )
-    return head + live_only + replayed + tails
+    # #1208 review: identity-preserving pruning. The old plain-strip pass
+    # (in the callers) copied even UNCHANGED text-only dicts, so a
+    # registered live-only message's replacement no longer matched the
+    # registry by identity and the NEXT rebuild dropped its content
+    # (queued-skill instructions lost). strip_image_parts_live keeps
+    # image-free dicts as the SAME objects; only messages that actually
+    # lose parts get new dicts.
+    head, live_only, tails = model_client.strip_image_parts_live(
+        head, live_only, tails
+    )
+    # #1208 review: a BOUNDED retry on the replay read, in STRICT mode -
+    # the fold is already committed (summary + watermark) when the rebuild
+    # runs; accepting an unfiltered transcript here would resend the old
+    # oversized history under a "folded" note. Two attempts, then None:
+    # the caller's own handling decides.
+    replayed = None
+    for _attempt in range(2):
+        try:
+            replayed = await load_history(conversation_id, strict_fold=True)
+            break
+        except Exception:  # noqa: BLE001 - the rebuild must never break the turn
+            log.warning(
+                "mid_turn_fold_rebuild_failed (attempt %d/2)", _attempt + 1
+            )
+    if replayed is None:
+        return None
+    # #1208 review: apply the active image-strip policy to the FRESH replay
+    # only (it re-inlined images from storage). Stripping the assembled
+    # prompt instead would copy even the identity-preserved live/tail
+    # dicts and undo the registry preservation this rebuild just did.
+    if strip_replayed:
+        replayed, _ = model_client.strip_image_parts(replayed)
+    return (
+        head
+        + ([_skill_tail_obj] if _skill_tail_obj is not None else [])
+        + live_only
+        + replayed
+        + tails
+    )
 
 
-async def load_history(conversation_id: int) -> list:
+async def load_history(conversation_id: int, strict_fold: bool = False) -> list:
     """Load the full conversation transcript for replay.
 
     Applies #852 fold: rows at or before the conversation's compaction
     watermark are dropped from replay and replaced by the stored fold summary
     (injected as the oldest message). The message rows themselves are never
     edited — review/export/search still read the originals.
+
+    #1208 review: ``strict_fold=True`` (the mid-turn rebuild) REQUIRES the
+    committed fold metadata: a metadata-read failure raises instead of
+    returning unfiltered history - a rebuild that silently accepted the
+    un-folded transcript would let the caller announce a folded retry while
+    resending the old oversized history. Ordinary loads keep the tolerant
+    fallback (compaction replay must never break a normal turn).
     """
     rows = await get_messages(conversation_id)
     watermark = None
@@ -2804,7 +2864,9 @@ async def load_history(conversation_id: int) -> list:
         conv = await get_conversation(conversation_id) or {}
         watermark = conv.get("compaction_watermark")
         summary = conv.get("compaction_summary")
-    except Exception:  # noqa: BLE001 - compaction replay must not break replay
+    except Exception as e:  # noqa: BLE001 - compaction replay must not break replay
+        if strict_fold:
+            raise
         log.warning("compaction_replay_read_failed")
     if watermark:
         # Drop the folded rows (id <= watermark) before replaying, so the
@@ -3412,14 +3474,37 @@ async def _run_agent_claimed(
     # on the per-conversation circuit breaker and the turn proceeds with the
     # full history, never raising.
     _compaction_cfg = dict(load_config())
+    # #1208 review: resolve the turn's ONE live model identity - the route
+    # dispatch actually runs. The old reads preferred the stale
+    # context_model stamp (the usage column keeps the LAST call's model):
+    # after the user changed the global default from A to B on a Default
+    # chat (blank override), calibration was stamped under A's name and
+    # the pre-call check resolved A's window while dispatch ran B. The
+    # dispatch route resolves FIRST; the pinned override still wins, and
+    # context_model remains only the last-resort fallback (e.g. harness
+    # callers with no config model). #1103's column guard is untouched:
+    # the column is written via set_conversation_usage with this same
+    # resolved identity.
+    try:
+        _route_cfg = model_client._resolve_call_cfg(
+            dict(load_config()), model_override or "", effort_override
+        )
+        _live_model = (
+            str(_route_cfg.get("model") or "")
+            or (conv or {}).get("context_model")
+            or ""
+        )
+    except Exception:  # noqa: BLE001 - best-effort
+        _live_model = (
+            model_override or (conv or {}).get("context_model") or ""
+        )
     # #950: resolve the compaction model from context_model (the model the
     # prompt size was measured on) first, matching the engine's fallback chain.
     # The old chain read the pinned conv["model"], which diverges from the
     # running model after the global default moves -- so the window resolved
     # against the wrong model's entry.
     _compaction_model = (
-        model_override
-        or (conv or {}).get("context_model")
+        _live_model
         or (conv or {}).get("model")
         or _compaction_cfg.get("model")
         or ""
@@ -3758,6 +3843,13 @@ async def _run_agent_claimed(
     # every row persisted before the call that reported it.
     _last_measured: int | None = None
     _measured_row_count = 0
+    # #1208 review: a committed fold whose prompt rebuild failed - the
+    # check retries the rebuild at the top of every step until it
+    # succeeds (re-running the engine is pointless: its monotonic gate
+    # and watermark floor return (None, None) on the already-committed
+    # state, so without this retry the pre-fold prompt would ride until
+    # turn end while the note claims a folded retry).
+    _pending_fold_rebuild = False
     # #1191: the reactive-compact bounds - at most 2 reactive folds per
     # model step, at most 3 per TURN. The turn counter lives OUTSIDE the
     # step loop (#1207 review: inside it, every tool step got a fresh
@@ -3793,6 +3885,35 @@ async def _run_agent_claimed(
             # leaves a valid state (the next turn replays from the database).
             if include_history:
                 try:
+                    # #1208 review: a committed fold still waiting for its
+                    # prompt rebuild - retry the rebuild FIRST, before any
+                    # measurement logic or engine call. The committed
+                    # summary + watermark are already in the database; the
+                    # only missing piece is the in-memory prompt.
+                    if _pending_fold_rebuild:
+                        _pending_fold_rebuild = False
+                        _retried = await rebuild_after_mid_turn_fold(
+                            messages,
+                            conversation_id,
+                            _fold_tail_msgs,
+                            cancel_ev,
+                            live_msgs=_live_msgs,
+                            strip_replayed=(_image_strip_note is not None),
+                        )
+                        if _retried is not None:
+                            messages[:] = _retried
+                            _last_measured = None
+                            _measured_row_count = 0
+                            log.info(
+                                "mid_turn_fold: pending rebuild succeeded - "
+                                "prompt replaced"
+                            )
+                        else:
+                            _pending_fold_rebuild = True
+                            log.warning(
+                                "mid_turn_fold: pending rebuild still "
+                                "failing - keeping the pre-fold prompt"
+                            )
                     # #1207 review: the lazy reader - the per-step check
                     # never reads the sub-agent transcript column (a UI
                     # snapshot replay does not use, and the biggest column
@@ -3800,37 +3921,55 @@ async def _run_agent_claimed(
                     # payloads that grow with the transcript.
                     _fold_rows_now = await get_message_rows_lazy(conversation_id)
                     _measured = _last_measured
+                    # #1208 review: the row boundary the measurement
+                    # covers. A live provider measurement stamps it per
+                    # call; a stored DB measurement covered the rows
+                    # persisted up to the PREVIOUS turn's last call -
+                    # tracked so this turn's newly persisted user message
+                    # (persisted BEFORE the prompt was built) counts as
+                    # growth instead of riding uncounted into the check.
+                    _measured_rows_boundary = (
+                        _measured_row_count if _measured is not None else None
+                    )
                     if _measured is None:
                         # Before the first provider call of this turn: the
                         # stored size of the previous turn's last call. It
                         # measured the previous turn's FULL prompt (head +
-                        # history + tails), and this turn's prompt covers
-                        # the same rows plus anything added since the build
-                        # (none on iteration 1) - so the incremental part
-                        # is empty here and the non-history parts must NOT
-                        # be added again.
+                        # history + tails). The boundary is the rows that
+                        # call saw: this turn's rows minus the one user
+                        # row persisted after it (floored at zero).
                         _row_meta = await get_conversation_meta(conversation_id) or {}
                         _measured = _row_meta.get("context_tokens")
-                        _inc_from = len(_fold_rows_now)
-                    else:
-                        # The measured size covered every row persisted
-                        # before the call that reported it; the rows added
-                        # since are the incremental part. The measurement
-                        # is the FULL prompt (head + history + tails), so
-                        # only the ADDED rows ride on top - the head and
-                        # tails are already inside it.
-                        _inc_from = _measured_row_count
+                        _measured_rows_boundary = max(
+                            0, len(_fold_rows_now) - 1
+                        )
+                        if _measured is None:
+                            # No usable measurement anywhere (fresh
+                            # conversation, no provider call yet): do not
+                            # skip the check - estimate the assembled
+                            # prompt, so an oversized start still folds
+                            # before the first oversized request.
+                            _measured = _compaction_mod.estimate_messages(
+                                messages
+                            )
+                            _measured_rows_boundary = None
                     if _measured is not None:
                         # #1207 review: the incremental history slice is
                         # the RAW rows added since the measurement (the
                         # stamp's row boundary), NOT the watermark-excluded
                         # replay subset - a post-fold replay would
                         # otherwise hide the added rows from the next
-                        # check.
+                        # check. #1208 review: with no boundary (unknown
+                        # measurement span) add NO transcript rows to the
+                        # base - the estimate fallback above already
+                        # covered the whole prompt.
+                        _inc_rows = (
+                            _fold_rows_now[_measured_rows_boundary:]
+                            if _measured_rows_boundary is not None
+                            else []
+                        )
                         _measured = int(_measured) + int(
-                            _compaction_mod.estimate_messages(
-                                _fold_rows_now[_inc_from:]
-                            )
+                            _compaction_mod.estimate_messages(_inc_rows)
                             * _compaction_engine.calibration_ratio(
                                 conversation_id, _compaction_model
                             )
@@ -3880,31 +4019,26 @@ async def _run_agent_claimed(
                                 _fold_tail_msgs,
                                 cancel_ev,
                                 live_msgs=_live_msgs,
+                                strip_replayed=(_image_strip_note is not None),
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
-                                # #1207 review: reapply the active image-strip
-                                # policy after the rebuild (see the mid-turn
-                                # fold caller) - load_history re-inlines
-                                # images from storage.
-                                if _image_strip_note is not None:
-                                    messages, _ = model_client.strip_image_parts(
-                                        messages
-                                    )
                             else:
-                                # #1207 review: the fold COMMITTED (summary +
+                                # #1208 review: the fold COMMITTED (summary +
                                 # watermark persisted) but the prompt could
                                 # not be rebuilt. The in-memory prompt still
-                                # holds the pre-fold rows; a reload replays
-                                # from the database (folded). Do NOT clear
-                                # the measurement - the next check re-runs
-                                # on the still-live prompt and retries the
-                                # rebuild (the engine's watermark floor
-                                # keeps a re-fire from re-summarizing).
+                                # holds the pre-fold rows. Do NOT just wait
+                                # for the engine to re-fire (its monotonic
+                                # gate returns (None, None) on the committed
+                                # state - no new fold, no rebuild): flag a
+                                # PENDING rebuild; the next step's check
+                                # retries the rebuild directly, and the
+                                # pending state clears only after the
+                                # rebuilt prompt is installed.
+                                _pending_fold_rebuild = True
                                 log.warning(
                                     "mid_turn_fold: committed but rebuild "
-                                    "failed - measurement kept, prompt not "
-                                    "replaced"
+                                    "failed - pending retry next step"
                                 )
                             _engine_measured = _compaction_engine.last_gated_tokens(
                                 conversation_id
@@ -4527,17 +4661,10 @@ async def _run_agent_claimed(
                                 _fold_tail_msgs,
                                 cancel_ev,
                                 live_msgs=_live_msgs,
+                                strip_replayed=(_image_strip_note is not None),
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
-                                # #1207 review: reapply the active image-strip
-                                # policy after the rebuild (see the mid-turn
-                                # fold caller) - load_history re-inlines
-                                # images from storage.
-                                if _image_strip_note is not None:
-                                    messages, _ = model_client.strip_image_parts(
-                                        messages
-                                    )
                                 _last_measured = None
                                 _measured_row_count = len(_rows_esc)
                                 _compaction_engine.record_measured_size(
@@ -4615,20 +4742,10 @@ async def _run_agent_claimed(
                             _fold_tail_msgs,
                             cancel_ev,
                             live_msgs=_live_msgs,
+                            strip_replayed=(_image_strip_note is not None),
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
-                            # #1207 review: load_history re-inlines images
-                            # from storage, so a fold after an image
-                            # rejection would re-send the image with the
-                            # #428 strip already spent. Reapply the active
-                            # stripping policy. The head was rebuilt from
-                            # the live snapshot, so the strip note rides
-                            # along with it - never merge a second one.
-                            if _image_strip_note is not None:
-                                messages, _ = model_client.strip_image_parts(
-                                    messages
-                                )
                             # The next call measures the POST-fold prompt; the
                             # provider re-stamps the exact size. Until then the
                             # mid-turn check has NO measurement (the same rule
@@ -4658,7 +4775,6 @@ async def _run_agent_claimed(
                                 "folded history.",
                             ):
                                 yield _ev
-                            return
                             return
                         yield _ndjson({
                             "type": "note",
@@ -4796,14 +4912,6 @@ async def _run_agent_claimed(
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
-                            # #1207 review: reapply the active image-strip
-                            # policy after the rebuild (see the mid-turn
-                            # fold caller) - load_history re-inlines
-                            # images from storage.
-                            if _image_strip_note is not None:
-                                messages, _ = model_client.strip_image_parts(
-                                    messages
-                                )
                             _last_measured = None
                             _measured_row_count = len(_rows_esc)
                             _compaction_engine.record_measured_size(
@@ -4897,13 +5005,14 @@ async def _run_agent_claimed(
                 # entry (#1103: 63k-entry chat silently under a 125k
                 # entry after the default moved; the turn 400ed).
                 # #1116: context_model is a meta column - narrow read.
-                _row_now = await get_conversation_meta(conversation_id) or {}
-                _model_id = (
-                    model_override
-                    or _row_now.get("context_model")
-                    or load_config().get("model")
-                    or None
-                )
+                # #1208 review: ONE identity for both calibration
+                # operations - the resolved live route model (same
+                # resolution _compaction_model uses at the top of the
+                # turn), not the stale context_model column. A Default
+                # chat whose default moved from A to B dispatches on B;
+                # stamping B's measurement under A let the pre-call
+                # check measure B's prompt against A's window.
+                _model_id = _live_model or None
                 # #1188: feed the fold its calibration. The ratio is
                 # real prompt_tokens / the local estimate of the same
                 # prompt; the engine stamps it (in memory, next to the
@@ -4913,14 +5022,16 @@ async def _run_agent_claimed(
                 try:
                     # #1207 review: the lazy reader (the estimate never
                     # reads the sub-agent transcript column).
-                    # #1207 review: measure the SAME span the call sent -
-                    # the history rows (not the replay's watermark-excluded
-                    # subset, which the stamp's ratio denominator must not
-                    # miss: a deflated denominator inflates the ratio and
-                    # hides prompt growth from the fold) PLUS the local
-                    # estimate of the prompt's non-history parts (the
-                    # system head, live tails, anything else appended).
-                    _hist_rows = await get_message_rows_lazy(conversation_id)
+                    # #1208 review: estimate the prompt the call actually
+                    # sent, exactly once. The old estimate was the FULL
+                    # transcript (rows below a post-fold watermark are
+                    # omitted from the real prompt) plus the turn-start
+                    # `history` (a rebuilt replay is NOT in it) - after a
+                    # mid-turn fold that counted omitted rows and counted
+                    # the sent replay twice, deflating the ratio and
+                    # hiding prompt growth. The estimate of the
+                    # prompt's non-history parts (system head, live
+                    # tails, anything appended) rides on top once.
                     _hist_ids = {id(m) for m in history}
                     _other_rows = [
                         m for m in messages if id(m) not in _hist_ids
@@ -4928,7 +5039,7 @@ async def _run_agent_claimed(
                     _compaction_engine.record_usage(
                         conversation_id,
                         int(usage["prompt_tokens"]),
-                        _compaction_mod.estimate_messages(_hist_rows)
+                        _compaction_mod.estimate_messages(history)
                         + _compaction_mod.estimate_messages(_other_rows),
                         _model_id,
                     )
@@ -4944,9 +5055,14 @@ async def _run_agent_claimed(
                 # transient failure must NOT kill a completed model response
                 # before usage processing and assistant persistence (the
                 # user would see streamed text, then a turn error, and lose
-                # the text on reload). On failure, invalidate the measurement
-                # and the row boundary together and continue.
-                _last_measured = int(usage["prompt_tokens"])
+                # the text on reload). #1208 review: on failure, invalidate
+                # BOTH halves together - a token count without its row
+                # boundary would make the next check add every transcript
+                # row on top of a measurement that never covered them and
+                # fold on a phantom size. The fallback that does not add
+                # rows: fold-invalidated (None), so the next provider call
+                # re-stamps a fresh measurement + boundary.
+                _last_measured = None
                 try:
                     # #1207 review: a COUNT - the lazy reader skips the
                     # transcript decode the full reader pays for.
@@ -4954,8 +5070,9 @@ async def _run_agent_claimed(
                         await get_message_rows_lazy(conversation_id)
                     )
                     _compaction_engine.record_measured_size(
-                        conversation_id, _last_measured
+                        conversation_id, int(usage["prompt_tokens"])
                     )
+                    _last_measured = int(usage["prompt_tokens"])
                 except Exception:  # noqa: BLE001 - checkpoint is best-effort
                     log.warning(
                         "compaction_checkpoint_failed: conv %s - measurement "
@@ -5202,9 +5319,18 @@ async def _run_agent_claimed(
                             },
                         ]
                         messages.extend(_nudge_pair)
-                        # #1207 review: live-only entries - a mid-turn
-                        # rebuild carries them from the registry.
-                        _live_msgs.extend(_nudge_pair)
+                        # #1208 review: ONLY the nudge rides a mid-turn
+                        # rebuild. The answer row is PERSISTED - the fresh
+                        # replay already carries it, so registering the
+                        # answer dict as live-only made a fold send the
+                        # same answer twice (registry copy up front,
+                        # replayed copy after the summary). The nudge is a
+                        # NEW instruction (no transcript row): it joins
+                        # the TAIL group so a rebuild places it AFTER the
+                        # replayed answer (its corresponding point) - or
+                        # right after the summary when a fold dropped the
+                        # answer row itself.
+                        _fold_tail_msgs.append(_nudge_pair[1])
                         continue
 
                 # Replace the mechanical first-message title after a successful

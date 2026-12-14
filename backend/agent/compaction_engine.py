@@ -911,10 +911,20 @@ async def run_compaction(
             compaction_summary=summary,
             compaction_watermark=int(watermark),
         )
-        await set_conversation_usage(conversation_id, 0, model or None)
     except Exception as e:  # noqa: BLE001 - compaction must not break the turn
         log.warning("compaction_apply_failed: %s", e)
         return None, None
+    # #1208 review: the fold is COMMITTED at this point - the summary and
+    # watermark are the authoritative state. The usage reset is ancillary
+    # bookkeeping: a failure there must not mask the committed fold (the
+    # old return (None, None) made the mid-turn caller keep the un-folded
+    # prompt while the reactive caller could treat a committed fold as
+    # failed and advance the watermark again). Log and continue; the next
+    # provider call re-measures the post-fold prompt.
+    try:
+        await set_conversation_usage(conversation_id, 0, model or None)
+    except Exception as e:  # noqa: BLE001 - reset is best-effort
+        log.warning("compaction_usage_reset_failed: %s", e)
     # #1190: the fold consumed the measured size the gate keyed on - drop it
     # so the next check measures the POST-fold prompt (the next provider call
     # re-stamps the real size).
@@ -973,8 +983,19 @@ async def _summarize_with_degradation(
             # summarizer failure or persist a cancelled result.
             raise
         except ModelError as e:
-            msg = str(e) or ""
-            ceiling = _parse_token_gap(msg)
+            # #1208 review: the typed limit is authoritative when the
+            # error IS a classified overflow - read it before the text
+            # parser (a llama.cpp "exceeds the available context size"
+            # body carries no "maximum context length" sentence, which
+            # returned failure without trimming and let the escalation
+            # submit an even larger request). Legacy ModelError
+            # responses keep the text fallback.
+            _typed_limit = getattr(e, "limit", None)
+            ceiling = (
+                int(_typed_limit)
+                if _typed_limit
+                else _parse_token_gap(str(e) or "")
+            )
             if not ceiling:
                 return None  # non-token failure: let the breaker handle it
             # #884: the ceiling is the model's maximum, not the amount to trim.

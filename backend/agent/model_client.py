@@ -346,6 +346,35 @@ def strip_image_parts(messages: list) -> tuple[list, int]:
     return out, stripped
 
 
+def strip_image_parts_live(*groups: list) -> tuple[list, ...]:
+    """#1208 review: strip each group in place, PRESERVING dict identity.
+
+    ``strip_image_parts`` copies EVERY dict with list content - even a
+    text-only one whose content it re-serializes. For the mid-turn
+    rebuild that identity break is a bug: the loop's live-only registry
+    and tail captures match messages by ``id()``, so a copied dict no
+    longer matches and the next rebuild drops the message's content
+    (queued-skill instructions lost). Here a dict is copied ONLY when it
+    actually loses image parts; unchanged dicts are passed through as
+    the same objects. Pure function; returns the groups in order.
+    """
+    out_groups: list[list] = []
+    for group in groups:
+        new_group: list = []
+        for m in group:
+            content = m.get("content") if isinstance(m, dict) else None
+            if isinstance(content, list) and any(
+                isinstance(p, dict) and p.get("type") == "image_url"
+                for p in content
+            ):
+                stripped_m, _ = strip_image_parts([m])
+                new_group.append(stripped_m[0])
+            else:
+                new_group.append(m)
+        out_groups.append(new_group)
+    return tuple(out_groups)
+
+
 # llama.cpp (and friends) send zero response bytes until prompt prefill
 # finishes, so the httpx READ timeout must cover the whole prefill, not the
 # inter-chunk gap: at ~40 tok/s a 128k-token cold prefill runs ~55 minutes.
