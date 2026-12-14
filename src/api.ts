@@ -175,6 +175,12 @@ export interface ConversationRow {
    *  by TodoWrite and re-injected into every turn's context. NULL/empty = no
    *  active checklist. Surfaced as the goal card's checklist. */
   session_todos?: string | null
+  /** #1217: the conversation's durable fold metadata. NULL = no fold has
+   *  committed. The chat-open paths carry these into loadHistory so the
+   *  persistent fold marker (a UI-only row, never persisted) is
+   *  reconstructed from the fold's durable record after a reload. */
+  compaction_watermark?: number | null
+  compaction_summary?: string | null
 }
 
 export interface ContextInfo {

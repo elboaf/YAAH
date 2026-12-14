@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useEffect, useState } from 'react'
-import { BASE, IS_TAURI, getConfig, getMessages } from './api'
+import { BASE, IS_TAURI, getConfig, getConversation, getMessages } from './api'
 import { IS_LAN_PAGE, LanConnectedBadge, LanPairGate, assertPaired } from './lanPairGate'
 import { quantizeUiScale } from './jitter'
 import { AgentChatLiveFollow, AgentRunWatcher, ChatPanel, ImageLightbox, PreviewModal, RemoteRunWatcher, RunHubMirror, Sidebar, ToastStack, useModelList } from './components'
@@ -310,7 +310,15 @@ function RestoreSession() {
     getMessages(id)
       .then((rows) => {
         useAgent.getState().setConversationId(id)
-        useAgent.getState().loadHistory(id, rows)
+        // #1217: best-effort fold metadata for the marker rebuild - a
+        // failure degrades to today's no-marker behavior, never blocks.
+        getConversation(id)
+          .then((conv) =>
+            useAgent.getState().loadHistory(id, rows, {
+              compaction: { watermark: conv.compaction_watermark, summary: conv.compaction_summary },
+            }),
+          )
+          .catch(() => useAgent.getState().loadHistory(id, rows))
       })
       .catch(() => persistConversationId(null))
   }, [])

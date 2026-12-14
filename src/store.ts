@@ -520,7 +520,15 @@ interface AgentState {
   loadHistory: (
     convId: number,
     rows: StoredMessage[],
-    opts?: { preserveIds?: string[]; releaseProtected?: boolean },
+    opts?: {
+      preserveIds?: string[]
+      releaseProtected?: boolean
+      /** #1217: the conversation's durable fold metadata (compaction_watermark
+       *  / compaction_summary), when the caller has the row. loadHistory
+       *  reconstructs the fold marker row from it so the marker survives a
+       *  conversation reload. Absent = no reconstruction (never guessed). */
+      compaction?: { watermark?: number | null; summary?: string | null } | null
+    },
   ) => void
 }
 
@@ -1728,6 +1736,49 @@ export const useAgent = create<AgentState>((set, get) => ({
         return {}
       }
       let next = buildMessages(rows)
+      // #1217: the persistent fold marker is a local buffer row only - the
+      // engine persists the fold as conversation metadata (summary +
+      // watermark), never as a message row, so a reload rebuilt the buffer
+      // from message rows and the marker vanished. Reconstruct it from the
+      // durable metadata when the caller carries it: one marker at the HEAD
+      // of the buffer (the fold covers everything at/below the watermark,
+      // the rows before it), the SAME id shape the live compaction event
+      // appends (`compaction-<watermark>`), and no marker at all when the
+      // buffer already carries one (the live row wins - never a duplicate).
+      const compMeta = opts?.compaction
+      const compWatermark =
+        typeof compMeta?.watermark === 'number' && compMeta.watermark > 0
+          ? compMeta.watermark
+          : null
+      if (compWatermark !== null) {
+        const markerId = `compaction-${compWatermark}`
+        const rebuiltHasMarker = next.some((m) => m.id === markerId)
+        // A marker already in the LIVE buffer (this session's compaction
+        // event, or a previous reconstruct) carries the phase and the
+        // measured size - it wins over the bare reconstruction and rides
+        // across the rebuild at the head, never duplicated.
+        const liveMarker = rebuiltHasMarker
+          ? null
+          : (s.messagesByConv[key] ?? []).find((m) => m.id === markerId) ?? null
+        if (liveMarker) {
+          next = [liveMarker, ...next.filter((m) => m.id !== markerId)]
+        } else if (!rebuiltHasMarker) {
+          next = [
+            {
+              id: markerId,
+              role: 'system' as const,
+              content: JSON.stringify({
+                compaction: {
+                  phase: '',
+                  prompt_tokens: null,
+                  watermark: compWatermark,
+                },
+              }),
+            },
+            ...next,
+          ]
+        }
+      }
       // #1182 review round 11 (CodeRabbit, "Preserve the current
       // placeholder when tape reports a live run"): the reconnect
       // reconcile's live branch carries the conversation's mirrored

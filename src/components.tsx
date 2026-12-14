@@ -1775,7 +1775,11 @@ const MessageView = memo(function MessageView({ msg, live }: { msg: ChatMessage;
         const c = (parsed as { compaction: { phase?: string; prompt_tokens?: number; rounds_folding?: number } }).compaction
         const bits: string[] = []
         if (c.rounds_folding) bits.push(`${c.rounds_folding} round${c.rounds_folding === 1 ? '' : 's'} folded`)
-        if (c.prompt_tokens) bits.push(`${(c.prompt_tokens / 1000).toFixed(0)}k tokens folded`)
+        // #1217: the engine stamps the MEASURED REQUEST size - the whole
+        // pre-fold prompt, including the context the fold KEEPS (the keep
+        // budget). Saying "tokens folded" overstated the fold; the honest
+        // wording is the size the fold acted on.
+        if (c.prompt_tokens) bits.push(`${(c.prompt_tokens / 1000).toFixed(0)}k tokens before fold`)
         if (c.phase) bits.push(c.phase)
         return (
           <div className="pl-3">
@@ -3839,8 +3843,21 @@ export function ConversationList({
   const openConversation = (c: { id: number; workspace: string | null }) => {
     setConversationId(c.id)
     setWorkspace(c.workspace ?? '')
-    getMessages(c.id)
-      .then((rows) => loadHistory(c.id, rows))
+    // #1217: carry the conversation row's durable fold metadata into the
+    // history load so the persistent fold marker survives the reload (the
+    // marker row itself is never persisted). The row read is best-effort -
+    // a failure degrades to today's no-marker behavior, never blocks open.
+    // The two reads run in parallel; the history load waits on both.
+    Promise.all([getMessages(c.id), getConversation(c.id).catch(() => null)])
+      .then(([rows, conv]) =>
+        loadHistory(
+          c.id,
+          rows,
+          conv
+            ? { compaction: { watermark: conv.compaction_watermark, summary: conv.compaction_summary } }
+            : undefined,
+        ),
+      )
       .catch(() => {})
   }
 
@@ -4890,13 +4907,17 @@ export function Sidebar() {
   // The search result doesn't carry workspace info — resolve it from the
   // conversation row and switch workspaces if needed (search is global).
   const openSearchResult = (convId: number) => {
+    let foldMeta: { watermark?: number | null; summary?: string | null } | undefined
     getConversation(convId)
       .then((conv) => {
         setWorkspace(conv.workspace ?? '')
         setConversationId(convId)
+        // #1217: carry the durable fold metadata for the marker rebuild
+        // (same shape as openConversation; absent when the row is old).
+        foldMeta = { watermark: conv.compaction_watermark, summary: conv.compaction_summary }
         return getMessages(convId)
       })
-      .then((rows) => loadHistory(convId, rows))
+      .then((rows) => loadHistory(convId, rows, foldMeta ? { compaction: foldMeta } : undefined))
       .catch((e) =>
         setNotice({
           title: 'Failed to open conversation',
@@ -9782,14 +9803,19 @@ export function Composer({
       // this event is the persistent record - a system note that survives
       // the turn, plus a context-endpoint refresh so the pill drops to
       // the post-fold number without waiting for the next model call.
+      // #1217: the id is derived from the watermark, not the clock - the
+      // history-reload reconstruction (#1217, store.ts) keys on the same
+      // id, so a live marker and the reconstructed one can never both
+      // survive into the same buffer as duplicates.
+      const compWatermark = (ev as { watermark?: number }).watermark ?? null
       appendRawMessage(bufKey, {
-        id: `compaction-${Date.now()}`,
+        id: `compaction-${compWatermark ?? Date.now()}`,
         role: 'system',
         content: JSON.stringify({
           compaction: {
             phase: (ev as { phase?: string }).phase ?? '',
             prompt_tokens: ev.prompt_tokens ?? null,
-            watermark: (ev as { watermark?: number }).watermark ?? null,
+            watermark: compWatermark,
           },
         }),
       })
