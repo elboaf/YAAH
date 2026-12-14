@@ -65,6 +65,122 @@ DEFAULT_KEEP_ROUNDS = 1
 # buffer-only trigger.
 DEFAULT_THRESHOLD_PERCENT = 0.90
 
+# #1188: ONE unit for every comparison - real provider tokens. The
+# trigger fires on the measured usage.prompt_tokens (REAL), so the cut
+# must spend a calibrated estimate, never a raw chars/4 guess: the
+# owner's dead conversation measured 1.43x low at the raw rate (tool-call
+# JSON is denser than prose and per-message template overhead is
+# uncounted), and the fold kept ~97% of the rows while "succeeding".
+#
+# The calibration ratio is real prompt_tokens / the local estimate of the
+# same prompt, taken from the most recent provider call that reported
+# usage (the loop stamps it). Until one exists, the conservative default
+# applies: 2 characters per token OVER-estimates the size, so an
+# unmeasured conversation folds early and never late.
+DEFAULT_CHARS_PER_TOKEN = 2.0
+# #1208 review: the unmeasured fallback multiplier for estimate_messages.
+# estimate_messages ALREADY divides characters by DEFAULT_CHARS_PER_TOKEN;
+# the old 1/2.0 here applied the conversion a SECOND time (a 4000-char row
+# estimated at ~1004 tokens instead of ~2008), so calibrated cuts retained
+# history past their budget and incremental checks under-counted growth
+# after a restart or model change. A ratio remains model-scoped: the
+# unmeasured default is the identity (the local estimate in its own unit).
+DEFAULT_RATIO = 1.0
+RATIO_MIN = 0.25
+RATIO_MAX = 8.0
+# Per-message template overhead: the provider spends tokens on every
+# message's role/framing template that the raw text does not show (the
+# owner's server measured 6.9 tokens for a 1-character message).
+PER_MESSAGE_OVERHEAD_TOKENS = 8
+# Allowance for the injected summary message when the keep budget
+# subtracts the fixed prompt cost.
+DEFAULT_SUMMARY_ALLOWANCE_TOKENS = 1_024
+# In-memory calibration registry, keyed by str(conversation_id) - the
+# same lifetime as the engine's per-conversation fold gate. No schema
+# change (the issue's spec): a restart re-establishes the ratio from the
+# next provider call that reports usage; until then the conservative
+# default applies.
+_calibrations: dict[str, tuple[float, str]] = {}
+
+
+def reset_calibrations() -> None:
+    """Drop every stored calibration ratio (test seam; restarts start
+    clean anyway)."""
+    _calibrations.clear()
+
+
+def record_ratio(conv_key, measured_prompt_tokens: int, estimate_tokens: int, model) -> None:
+    """Store real/estimate for a conversation, clamped to a safe range.
+
+    A ratio below RATIO_MIN would let the cut believe the history is far
+    smaller than it is (fold disabled); a ratio above RATIO_MAX would
+    make every fold cut maximally. One strange provider response must
+    never do either.
+    """
+    if estimate_tokens <= 0 or measured_prompt_tokens <= 0:
+        return
+    ratio = max(RATIO_MIN, min(RATIO_MAX, measured_prompt_tokens / estimate_tokens))
+    _calibrations[str(conv_key)] = (ratio, model or "")
+
+
+def get_ratio(conv_key, model=None) -> tuple[float, bool]:
+    """The stored calibration ratio for a conversation.
+
+    Returns ``(ratio, measured)``. A stamp recorded for a DIFFERENT model
+    is discarded (the tokenizer changed): the conservative default is
+    returned instead, so a ratio from another model can never mislead the
+    cut (#1188 story 16).
+    """
+    entry = _calibrations.get(str(conv_key))
+    if not entry:
+        return DEFAULT_RATIO, False
+    ratio, stamped_model = entry
+    if model is not None and stamped_model and stamped_model != model:
+        return DEFAULT_RATIO, False
+    return ratio, True
+
+
+def estimate_messages(rows) -> int:
+    """The LOCAL estimate of what ``rows`` contribute to the prompt.
+
+    One module owns the size measurement (#1188 story 19): the character
+    basis is the engine's single round renderer (``_round_text``, #966 -
+    tool-call names/arguments serialized, attachment and image markers
+    included), divided by the conservative default rate, plus the
+    per-message template overhead. Callers multiply by the conversation's
+    calibration ratio to get REAL tokens.
+    """
+    from backend.agent import compaction_engine as _engine
+
+    chars = sum(len(_engine._round_text([r])) for r in rows)
+    raw = chars / DEFAULT_CHARS_PER_TOKEN
+    return int(raw) + PER_MESSAGE_OVERHEAD_TOKENS * len(rows)
+
+
+def history_keep_budget(
+    trigger: int,
+    fixed_prompt_cost: int = 0,
+    summary_allowance: int = DEFAULT_SUMMARY_ALLOWANCE_TOKENS,
+    keep_fraction: float = 0.0,
+) -> int:
+    """The REAL-token budget the kept history may use (#1188).
+
+    ``trigger - fixed_prompt_cost - summary_allowance``, optionally spent
+    at ``keep_fraction`` (the legacy opt-in knob keeps its meaning; only
+    the UNIT of the comparison changed). The fixed prompt cost (system
+    prompt, tool schemas, tail messages) is part of every measured prompt,
+    so the history may use only what is left. Never negative, never above
+    the trigger (the #588 invariant still holds).
+    """
+    if trigger <= 0:
+        return 0
+    budget = trigger - max(0, fixed_prompt_cost) - max(0, summary_allowance)
+    if budget <= 0:
+        return 0
+    if keep_fraction and 0.0 < keep_fraction <= 1.0:
+        budget = int(budget * keep_fraction)
+    return min(budget, trigger)
+
 
 def _clamp_threshold_percent(pct: float) -> float:
     """Validate a threshold_percent knob into (0, 1]; out-of-range falls back

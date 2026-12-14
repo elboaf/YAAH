@@ -35,6 +35,7 @@ from backend.agent.model_client import ModelCancelled, ModelError
 from backend.db.database import (
     get_conversation,
     get_messages,
+    get_conversation_meta,
     set_conversation_usage,
     update_conversation,
 )
@@ -105,6 +106,113 @@ def last_gated_tokens(conversation_id: int) -> int | None:
     return _last_gated.get(conversation_id)
 
 
+# #1190: the prompt size the next fold check must measure with. The loop's
+# usage-stamp path calls record_measured_size after every provider call that
+# reports usage; a mid-turn check reads this instead of the conversation
+# row (the row is written by a fire-and-forget task and can lag the check by
+# one call). A fold resets it to 0; the first provider call after a fold
+# re-stamps the real size.
+_measured_sizes: dict[int, int] = {}
+
+
+def record_measured_size(conversation_id, prompt_tokens: int | None) -> None:
+    """The exact prompt size the conversation's latest provider call reported
+    (#1190, the mid-turn check's measurement source).
+
+    None DROPS the entry: the post-fold state, where the next provider call
+    re-stamps the real size (#1191's reactive path folds mid-step and the
+    pre-fold size is gone - #1190's comment already says 'a fold resets
+    it')."""
+    if prompt_tokens is None:
+        _measured_sizes.pop(conversation_id, None)
+        return
+    _measured_sizes[conversation_id] = int(prompt_tokens)
+
+
+def current_measured_size(conversation_id) -> int | None:
+    """The most recent measured prompt size for a conversation, or None when
+    nothing has been measured (the caller falls back to the stored column)."""
+    return _measured_sizes.get(conversation_id)
+
+
+# #1207 review: the measured size of the last FAILED proactive fold, per
+# conversation. The loop's proactive gate reads `last_compacted_tokens`,
+# which only updates on a REPORTED fold - so a summary failure alone let
+# the next check re-summarize the identical rows at the identical size
+# and burn the circuit breaker before the first model request. This dict
+# is the failed-attempt half of the gate: same size -> skip, changed size
+# -> allowed. Reactive recovery is exempt (the rejection is its trigger).
+_last_failed_tokens: dict[int, int] = {}
+
+
+def last_failed_tokens(conversation_id) -> int | None:
+    """The measured size of the last FAILED proactive fold for a
+    conversation (None when none failed). The loop's reactive no-progress
+    escalation rule reads it (#1207 review)."""
+    return _last_failed_tokens.get(conversation_id)
+
+
+# #1188: the reportable "the fold fired but cut nothing" state, per
+# conversation. A fold that cannot be a silent no-op: when the trigger
+# fired and the cut found nothing to fold, the outcome is recorded and
+# logged so the loop can hand over to the mid-turn guard (#1190) and the
+# reactive path (#1191) instead of treating the pass as "all was well".
+_no_fold: dict[int, dict] = {}
+
+
+def record_usage(
+    conversation_id,
+    measured_prompt_tokens: int,
+    estimate_tokens: int,
+    model,
+) -> None:
+    """Stamp the conversation's calibration ratio from a provider call that
+    reported usage: real prompt_tokens / local estimate of the same prompt
+    (#1188). Called from the loop's usage-stamp path, next to
+    set_conversation_usage. The ratio lives in memory only (the issue's
+    spec: no schema change); a restart re-establishes it from the next
+    measured call and the conservative default applies until then.
+
+    #1207 review: ``estimate_tokens`` must estimate the SAME prompt span
+    the measured prompt_tokens covered - history rows, instructions and
+    live tails included (see the loop's usage-stamp path). A denominator
+    that misses part of the sent prompt inflates the ratio and hides
+    prompt growth from the fold."""
+    _policy.record_ratio(conversation_id, measured_prompt_tokens, estimate_tokens, model)
+
+
+def calibration_ratio(conversation_id, model=None) -> float:
+    """The calibrated estimate multiplier for a conversation: REAL tokens
+    per local-estimate character unit. Unmeasured (or stamped for another
+    model) conversations get the conservative default, which over-estimates
+    so the fold fires early and never late.
+
+    #1207 review: ``model`` is the effective route the stamp would be
+    compared against (the loop's per-turn override or the chat's
+    context_model). A ratio stamped for a different tokenizer must not
+    drive this route's cut - the fallback applies until the new route
+    reports usage. ``None`` keeps the old unscoped behavior (tests of
+    the raw stamp)."""
+    ratio, _measured = _policy.get_ratio(conversation_id, model=model)
+    return ratio
+
+
+def last_no_fold_outcome(conversation_id: int) -> dict | None:
+    """The most recent 'trigger fired but nothing was folded' outcome for a
+    conversation (None when the last pass folded or did not run)."""
+    return _no_fold.get(conversation_id)
+
+
+def reset_ratio_state() -> None:
+    """Drop every stored calibration ratio, no-fold record, and measured
+    size (test seam)."""
+    _policy.reset_calibrations()
+    _no_fold.clear()
+    _measured_sizes.clear()
+    _last_failed_tokens.clear()
+    _last_gated.clear()
+
+
 def _estimate_tokens(text: str) -> int:
     """Rough token count: ~4 characters per token (open-ended, cheap)."""
     return max(0, len(text) // 4)
@@ -168,11 +276,14 @@ def _round_text(round_rows: list[dict]) -> str:
     for r in round_rows:
         role = r.get("role")
         content = r.get("content")
-        if role == "assistant" and content:
-            parts.append(content.strip())
-        elif role == "assistant":
-            # Empty-content assistant turn still carried tool calls; serialize
-            # their names + arguments as text so the fold keeps the operation.
+        if role == "assistant":
+            if content:
+                parts.append(content.strip())
+            # #1199 review: an assistant emission can carry BOTH text and
+            # tool calls; the old exclusive branches counted only one. The
+            # next provider prompt still contains the full call arguments,
+            # so the estimate must too - otherwise the incremental guard
+            # defers the fold precisely when a large tool call grows it.
             tcs = r.get("tool_calls")
             if isinstance(tcs, list):
                 for tc in tcs:
@@ -203,6 +314,11 @@ def _round_text(round_rows: list[dict]) -> str:
                 elif ptype == "image_url":
                     n_images += 1
             body = "\n".join(t for t in text_parts if t.strip())
+            # #1207 review: the persisted ``images`` column holds the SAME
+            # images the parts list carries - never add a second marker.
+            _col_images = r.get("images")
+            if isinstance(_col_images, list) and _col_images and not n_images:
+                n_images = len(_col_images)
             if n_images:
                 marker = (f"[{n_images} image{'s' if n_images > 1 else ''} "
                           "in history]")
@@ -229,6 +345,21 @@ def _round_text(round_rows: list[dict]) -> str:
                 content = steer_framing(str(content or ""))
             if content:
                 parts.append(str(content).strip())
+            # #1207 review: a PERSISTED row stores its images in a separate
+            # column (the loop's tool-result and injection persists), not in
+            # the content - the parts-list branch above never sees them, so
+            # an image-bearing row cost the same as a text-only one. Count
+            # the column's images with the same marker the replay shape gets
+            # (no base64 payload is loaded: only the count).
+            _col_images = r.get("images")
+            if isinstance(_col_images, list) and _col_images:
+                # A parts-list row already counted its image parts above -
+                # the persisted column is the SAME images, not extra ones.
+                if not (isinstance(content, list) and content):
+                    _n = len(_col_images)
+                    parts.append(
+                        f"[{_n} image{'s' if _n > 1 else ''} in history]"
+                    )
     return "\n\n".join(p for p in parts if p)
 
 
@@ -237,6 +368,7 @@ def select_fold_rows(
     rounds: list[list[dict]],
     keep_budget: int,
     keep_rounds: int | None = None,
+    calibrate: float | None = None,
 ) -> tuple[list[dict], int | None]:
     """Split rows into (kept, folded).
 
@@ -295,6 +427,13 @@ def select_fold_rows(
 
     if keep_budget <= 0 or not rounds:
         return rows, None
+    # #1188: the legacy budget cut compares CALIBRATED estimates with the
+    # REAL-token keep budget. The raw chars/4 estimate was spent against a
+    # trigger-fraction budget in mixed units - the owner's dead
+    # conversation estimated 1.43x low, so the cut kept ~97% of the rows
+    # and the fold was a silent no-op. ``calibrate`` is the conversation's
+    # ratio (real tokens per local estimate unit); None keeps the raw
+    # behavior for callers that have no calibration (tests of the raw cut).
     kept: list[dict] = []
     folded_ids: list[int] = []
     kept_tokens = 0
@@ -303,7 +442,19 @@ def select_fold_rows(
         # Count each round's estimated tokens once (a round's own estimate is
         # rough; use the newest row's id to mark the watermark and the round's
         # text for the fold).
-        round_tokens = _estimate_tokens(_round_text(round_rows))
+        # #1199 review: the calibrated branch must measure with the SAME
+        # estimator the calibration ratio was recorded against
+        # (estimate_messages: chars/2 + per-message overhead), not the raw
+        # chars/4 guess - a ratio applied across estimator units is a
+        # mixed-unit comparison (the exact defect #1188 fixed for the
+        # trigger). The raw branch keeps the chars/4 behavior for callers
+        # with no calibration.
+        if calibrate is not None:
+            round_tokens = int(
+                _policy.estimate_messages(round_rows) * calibrate
+            )
+        else:
+            round_tokens = _estimate_tokens(_round_text(round_rows))
         if kept_tokens + round_tokens > keep_budget and kept_tokens > 0:
             # This round does not fit; fold it and everything older.
             for r in round_rows:
@@ -486,25 +637,52 @@ async def run_compaction(
     last_compacted_tokens: int | None,
     cancel_ev,
     emit_status,
+    measured_tokens: int | None = None,
+    phase: str = "pre_request",
+    force_keep_rounds: int | None = None,
+    history_estimate: int | None = None,
 ) -> tuple[str | None, int | None]:
     """Run the pre-call compaction pass for one turn.
 
     Returns ``(summary, watermark)`` actually applied to the conversation (both
-    None when nothing was compacted). Reads the DB-stored measured prompt size,
-    resolves the model window, decides via the policy, and (only when it fires)
-    summarizes + applies the watermark. Never raises: a broken summarizer is
+    None when nothing was compacted). Reads the measured prompt size
+    (``measured_tokens`` when the caller has one - the loop's mid-turn check
+    passes the size its own provider call reported, #1190 - otherwise the
+    DB-stored column), resolves the model window, decides via the policy, and
+    (only when it fires) summarizes + applies the watermark. ``phase`` is
+    carried on the status event: ``pre_request`` (the first call of a turn),
+    ``mid_turn`` (a later call, #1190), or ``reactive`` (a server
+    context-overflow rejection, #1191). ``force_keep_rounds`` is the reactive
+    escalation (#1191): when the first retry overflowed again, the next fold
+    keeps NO round - every row goes into the summary, and the prompt is the
+    fixed prompt cost plus the summary. Never raises: a broken summarizer is
     recorded on the circuit breaker and the turn proceeds with the full history.
     """
     conv = await get_conversation(conversation_id) or {}
-    prompt_tokens = conv.get("context_tokens")
+    if measured_tokens is None:
+        measured_tokens = conv.get("context_tokens")
+    prompt_tokens = measured_tokens
     if prompt_tokens is None:
-        return None, None  # nothing measured yet -> nothing to fold
+        if phase != "reactive":
+            return None, None  # nothing measured yet -> nothing to fold
+        # #1207 review: the reactive path's trigger IS the provider's
+        # context_length_exceeded rejection - it already establishes that
+        # the request was too large, with or without a token count. A
+        # typed overflow response can carry neither count, so the
+        # measurement becomes optional here: the round-based cut below
+        # needs no token arithmetic. The proactive checks keep the
+        # measurement requirement unchanged.
+        prompt_tokens = 0
     # #1043: record what THIS run gated on, for the loop's stamp.
     _last_gated[conversation_id] = int(prompt_tokens)
 
     # Monotonic per-conversation gate: never compact twice on the same
-    # context size (a second pass would re-fold the same rows).
-    if last_compacted_tokens == prompt_tokens:
+    # context size (a second pass would re-fold the same rows). The
+    # reactive path (#1191) is exempt: its trigger IS this exact size -
+    # the server just rejected the request that measured it - and the
+    # watermark floor below is the real guard against re-folding covered
+    # rows.
+    if last_compacted_tokens == prompt_tokens and phase != "reactive":
         return None, None
 
     # #950: resolve the window against context_model (the model the prompt
@@ -531,7 +709,18 @@ async def run_compaction(
     bare, api_base, api_key = _cw.split_model_route(model, cfg)
     window = await _cw.get_context_window(bare, cfg, api_base=api_base, api_key=api_key)
     if not window:
-        return None, None
+        if phase != "reactive":
+            return None, None
+        # #1207 review: an unresolvable window blocks the reactive fold even
+        # though the provider's rejection already established the trigger
+        # (a custom-model chat with no override, probe or table entry
+        # overflows with a typed error and no limit). Proceed with the
+        # round-based cut: the default cut (#1189) keeps rounds and spends
+        # no budget, so the keep budget stays 0; only the legacy
+        # keep_fraction opt-in and the status event see it. The watermark
+        # floor and the circuit breaker still bound the fold.
+        trigger = 0
+        window = 0
 
     eff = _policy.effective_context_window(
         window, policy.output_reserve_tokens, policy.output_safety_margin_tokens
@@ -539,7 +728,11 @@ async def run_compaction(
     trigger = _policy.compaction_trigger(
         eff, policy.buffer_tokens, policy.threshold_percent
     )
-    if not _policy.should_compact(int(prompt_tokens), trigger):
+    # The reactive path (#1191) skips the trigger: its trigger IS the
+    # server's rejection - the measured size may be under the local trigger
+    # when the local window guess was too generous, and the fold must run
+    # anyway. The circuit breaker still gates it below.
+    if phase != "reactive" and not _policy.should_compact(int(prompt_tokens), trigger):
         return None, None
     if circuit_breaker.is_open:
         log.info(
@@ -547,17 +740,103 @@ async def run_compaction(
             conversation_id,
         )
         return None, None
+    # #1207 review: a fold that FAILED at the same measured size must not
+    # be retried on the same state - the loop's proactive gate only sees
+    # reported folds (`last_compacted_tokens`), so a summary failure alone
+    # let the next step re-summarize the identical rows and burn the
+    # breaker a second time before the first model request. Stamp the
+    # failed size on the same gate the proactive caller reads; a changed
+    # measured size allows another attempt. Reactive recovery is separate
+    # (the monotonic gate above exempts it - the rejection IS the trigger).
+    if phase != "reactive" and _last_failed_tokens.get(conversation_id) == int(prompt_tokens):
+        log.info(
+            "compaction: conv %s - a fold already failed at %d tokens; not "
+            "retrying the same size",
+            conversation_id, int(prompt_tokens),
+        )
+        return None, None
 
-    # #1189: the default fold keeps only the most recent round(s). The
-    # token keep budget is computed for the status event and for the
-    # legacy keep_fraction opt-in; the cut itself no longer depends on it.
-    keep = _policy.keep_budget(trigger, policy.keep_fraction, eff)
-    rounds = group_into_rounds(rows)
-    kept_rows, watermark = select_fold_rows(
-        rows, rounds, keep, _policy.rounds_to_keep(policy, len(rounds))
+    # #1189: the default fold keeps only the most recent round(s); the cut
+    # no longer depends on the token budget. The budget is still computed
+    # for the status event and for the legacy keep_fraction opt-in - and
+    # #1188: in REAL tokens now. The fixed prompt cost (system prompt, tool
+    # schemas, tail messages) is part of every measured prompt, so the
+    # history may use only what is left: measured minus the calibrated
+    # estimate of the replayed history, clamped at zero or more.
+    ratio = calibration_ratio(conversation_id, model_override)
+    # #1207 review: the caller may pass its own estimate of the MEASURED
+    # prompt's history span (it has the exact rows the prompt was built
+    # from). Default: estimate the rows handed to the engine - for callers
+    # that have nothing wider, the two are the same span.
+    history_estimate = (
+        int(history_estimate)
+        if history_estimate is not None
+        else _policy.estimate_messages(rows)
     )
+    fixed_prompt_cost = max(0, int(prompt_tokens) - int(ratio * history_estimate))
+    keep = _policy.history_keep_budget(
+        trigger,
+        fixed_prompt_cost=fixed_prompt_cost,
+        keep_fraction=policy.keep_fraction,
+    )
+    rounds = group_into_rounds(rows)
+    # #1037: floor the fold at the PRIOR watermark (defined here because the
+    # escalation cut below needs it; the normal cut re-reads it below).
+    prior_watermark_f = conv.get("compaction_watermark")
+    floor_f = int(prior_watermark_f) if prior_watermark_f is not None else 0
+    # #1191 escalation: force_keep_rounds=0 keeps NO round - every row goes
+    # into the summary and the prompt is the fixed prompt cost plus the
+    # summary. select_fold_rows treats keep_rounds <= 0 as "keep everything"
+    # (its default-cut no-op guard), so the escalation cut is explicit here.
+    if force_keep_rounds is not None and force_keep_rounds <= 0:
+        if len(rounds) < 2:
+            return None, None  # not enough history: nothing to fold
+        # Fold every row above the floor: the watermark is the newest row
+        # id, nothing kept. A row without an id (never persisted) cannot be
+        # watermarked - replay drops rows at or below the watermark, so
+        # folding to the newest ID'd row is the strongest cut this table
+        # allows.
+        ided = [
+            r["id"] for rnd in rounds for r in rnd
+            if r.get("id") is not None and int(r["id"]) > floor_f
+        ]
+        kept_rows = []
+        watermark = max(ided, default=None)
+    else:
+        kept_rows, watermark = select_fold_rows(
+            rows,
+            rounds,
+            keep,
+            force_keep_rounds
+            if force_keep_rounds is not None
+            else _policy.rounds_to_keep(policy, len(rounds)),
+            calibrate=ratio,
+        )
     if watermark is None:
-        return None, None  # nothing older than the kept rounds: nothing to fold
+        # #1188: a fold with nothing to fold is a REPORTABLE state, never a
+        # silent success. The trigger fired; record and log the outcome so
+        # the loop can hand over to the mid-turn guard (#1190) and the
+        # reactive path (#1191) instead of treating the pass as "all was
+        # well" while the next call overflows.
+        _no_fold[conversation_id] = {
+            "reason": "nothing_to_fold",
+            "prompt_tokens": int(prompt_tokens),
+            "trigger": trigger,
+            "keep_budget": keep,
+            "fixed_prompt_cost": fixed_prompt_cost,
+            "history_estimate": history_estimate,
+            "ratio": ratio,
+            "phase": phase,
+        }
+        log.warning(
+            "compaction: conv %s trigger fired (%d > %d) but the cut found "
+            "nothing to fold (keep budget %d real tokens, fixed cost %d, "
+            "history estimate %d x %.2f) - the fold did not help",
+            conversation_id, int(prompt_tokens), trigger, keep,
+            fixed_prompt_cost, history_estimate, ratio,
+        )
+        return None, None
+    _no_fold.pop(conversation_id, None)
 
     # Carry any previously stored fold summary forward: rows already compacted
     # (at or before the prior watermark) are summarized in conv["compaction_summary"],
@@ -604,6 +883,16 @@ async def run_compaction(
     # injecting any summary. Reject it before applying the fold.
     if summary is None or not summary.strip():
         circuit_breaker.record_failure()
+        # #1190: no fold applied - stamp the measured size on the gate so the
+        # next check does not re-run on the same state (story 12). The
+        # conversation keeps the full context; the breaker opens after 3.
+        _measured_sizes[conversation_id] = int(prompt_tokens)
+        # #1207 review: the proactive gate half - a failed attempt at this
+        # size is not retried at the same size (see _last_failed_tokens).
+        # Reactive passes stamp it too: the loop's no-progress escalation
+        # rule keys on it, and the engine-side gate exemption above keeps
+        # the reactive path from ever reading it as a blocker.
+        _last_failed_tokens[conversation_id] = int(prompt_tokens)
         log.warning(
             "compaction: summary call failed (failure %d) - conv %s",
             circuit_breaker.consecutive_failures,
@@ -622,10 +911,27 @@ async def run_compaction(
             compaction_summary=summary,
             compaction_watermark=int(watermark),
         )
-        await set_conversation_usage(conversation_id, 0, model or None)
     except Exception as e:  # noqa: BLE001 - compaction must not break the turn
         log.warning("compaction_apply_failed: %s", e)
         return None, None
+    # #1208 review: the fold is COMMITTED at this point - the summary and
+    # watermark are the authoritative state. The usage reset is ancillary
+    # bookkeeping: a failure there must not mask the committed fold (the
+    # old return (None, None) made the mid-turn caller keep the un-folded
+    # prompt while the reactive caller could treat a committed fold as
+    # failed and advance the watermark again). Log and continue; the next
+    # provider call re-measures the post-fold prompt.
+    try:
+        await set_conversation_usage(conversation_id, 0, model or None)
+    except Exception as e:  # noqa: BLE001 - reset is best-effort
+        log.warning("compaction_usage_reset_failed: %s", e)
+    # #1190: the fold consumed the measured size the gate keyed on - drop it
+    # so the next check measures the POST-fold prompt (the next provider call
+    # re-stamps the real size).
+    _measured_sizes.pop(conversation_id, None)
+    # #1207 review: the fold applied - a previous failed attempt at this
+    # size no longer describes the state; clear the failed-size gate.
+    _last_failed_tokens.pop(conversation_id, None)
 
     if emit_status:
         emit_status(
@@ -636,6 +942,7 @@ async def run_compaction(
                 "prompt_tokens": int(prompt_tokens),
                 "keep_budget": keep,
                 "watermark": int(watermark),
+                "phase": phase,
             }
         )
     log.info(
@@ -676,8 +983,19 @@ async def _summarize_with_degradation(
             # summarizer failure or persist a cancelled result.
             raise
         except ModelError as e:
-            msg = str(e) or ""
-            ceiling = _parse_token_gap(msg)
+            # #1208 review: the typed limit is authoritative when the
+            # error IS a classified overflow - read it before the text
+            # parser (a llama.cpp "exceeds the available context size"
+            # body carries no "maximum context length" sentence, which
+            # returned failure without trimming and let the escalation
+            # submit an even larger request). Legacy ModelError
+            # responses keep the text fallback.
+            _typed_limit = getattr(e, "limit", None)
+            ceiling = (
+                int(_typed_limit)
+                if _typed_limit
+                else _parse_token_gap(str(e) or "")
+            )
             if not ceiling:
                 return None  # non-token failure: let the breaker handle it
             # #884: the ceiling is the model's maximum, not the amount to trim.
