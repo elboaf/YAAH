@@ -290,6 +290,42 @@ def test_idle_counts_from_last_assistant_row_not_the_anchor():
     )
 
 
+def test_idle_decision_uses_last_assistant_row_end_to_end():
+    """The pre-merge 'Linked Issues' check for #1216: the DECISION path -
+    last_activity -> is_idle -> the pass trigger - follows the issue's
+    clock. A transcript whose last assistant row is over 60 minutes old
+    triggers the idle pass with NO anchor at all; a recent assistant
+    completion suppresses it even when an ANCIENT microcompact anchor
+    exists (the anchor alone would have said 'idle')."""
+    now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+    old_rows = [
+        {"role": "user", "content": "x" * 4000, "created_at": "2026-01-01 10:00:00"},
+        {"role": "assistant", "content": "doing", "created_at": "2026-01-01 10:30:00"},
+        {"role": "tool", "content": "r" * 4000, "created_at": "2026-01-01 10:30:10",
+         "tool_calls": [{"id": "t", "name": "bash"}]},
+    ] * 7  # 7 tool-result groups: keep-5 leaves 2 clearable
+    # No anchor, last assistant row 90 minutes old -> the idle path fires.
+    assert mc.is_idle(None, now=now, rows=old_rows)
+    out, payload = mc.maybe_microcompact_rows(
+        [dict(r) for r in old_rows],
+        idle=mc.is_idle(None, now=now, rows=old_rows),
+        estimated_tokens=10,
+    )
+    assert payload is not None and payload["trigger"] == "time_based"
+    # Ancient anchor + recent assistant completion -> NOT idle; the same
+    # pass call applies nothing.
+    recent_rows = [dict(r) for r in old_rows]
+    recent_rows[-1]["role"] = "assistant"
+    recent_rows[-1]["created_at"] = "2026-01-01 11:45:00"
+    assert not mc.is_idle("2026-01-01 09:00:00", now=now, rows=recent_rows)
+    out2, payload2 = mc.maybe_microcompact_rows(
+        recent_rows,
+        idle=mc.is_idle("2026-01-01 09:00:00", now=now, rows=recent_rows),
+        estimated_tokens=10,
+    )
+    assert payload2 is None
+
+
 def test_disabled_config_applies_nothing():
     rows = _big_transcript()
     out, payload = mc.maybe_microcompact_rows(
