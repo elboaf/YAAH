@@ -2397,6 +2397,78 @@ def ack_access_mode(conversation_id: int, mode: str) -> bool:
     return False
 
 
+async def _run_compaction_live(conversation_id: int, model_client, cfg, model,
+                               *, rows, policy, circuit_breaker,
+                               last_compacted_tokens, cancel_ev,
+                               measured_tokens=None, phase="pre_request",
+                               force_keep_rounds=None, history_estimate=None,
+                               box: dict):
+    """Run one compaction pass, yielding its lifecycle events AS THEY HAPPEN.
+
+    #1212: the fold is a multi-second process (a summary model call plus up
+    to _MAX_TRIM_RETRIES overflow trims), and the five call sites used to
+    collect its events into a list and yield them only after it returned -
+    the UI saw nothing while the summary ran. This wraps ``run_compaction``
+    in a task and drains its emit_status queue live, the same
+    task+queue shape ``_execute_with_progress`` uses for shell tools.
+
+    The ``(summary, watermark)`` result lands in ``box`` (an async generator
+    cannot return a value alongside its yields - the same convention
+    ``_execute_with_progress`` uses for the tool result). The task's
+    exception (including ModelCancelled from a Stop mid-summary) re-raises
+    AFTER the drain, so the caller's existing cancel/failure handling sees
+    the same exceptions it saw when the call was awaited inline.
+    Cancellation semantics are unchanged: the engine races cancel_ev inside
+    the summary call itself.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+    _SENTINEL = object()
+
+    def _emit(event: dict) -> None:
+        queue.put_nowait(_ndjson(event))
+
+    task = asyncio.create_task(
+        _compaction_engine.run_compaction(
+            conversation_id,
+            model_client,
+            cfg,
+            model,
+            rows=rows,
+            policy=policy,
+            circuit_breaker=circuit_breaker,
+            last_compacted_tokens=last_compacted_tokens,
+            cancel_ev=cancel_ev,
+            emit_status=_emit,
+            measured_tokens=measured_tokens,
+            phase=phase,
+            force_keep_rounds=force_keep_rounds,
+            history_estimate=history_estimate,
+        )
+    )
+    finisher = asyncio.create_task(_compaction_finisher(task, queue, _SENTINEL))
+    try:
+        while True:
+            item = await queue.get()
+            if item is _SENTINEL:
+                break
+            yield item
+        await finisher
+        box["result"] = task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, finisher, return_exceptions=True)
+
+
+async def _compaction_finisher(task, queue: asyncio.Queue, sentinel) -> None:
+    """Signal the drain loop when the compaction task settles, then let the
+    drain finish reading whatever the task emitted before it ended."""
+    try:
+        await task
+    finally:
+        queue.put_nowait(sentinel)
+
+
 async def _execute_with_progress(
     name: str,
     args: dict,
@@ -3536,7 +3608,6 @@ async def _run_agent_claimed(
     # post-fold stamp records what was actually folded (the engine resets the
     # column to 0 on success, so it cannot be re-read afterwards).
     _measured_at_pass = (conv or {}).get("context_tokens")
-    _compaction_events: list[str] = []
     # #1040: the compaction pass runs ONLY when the replay will consume the
     # fold state. In fresh-context (memory-OFF) mode load_history never
     # runs, so a stamped watermark + summary have no consumer there - and
@@ -3554,21 +3625,25 @@ async def _run_agent_claimed(
         _compaction_fold_watermark = None
     else:
         try:
-            _compaction_fold_summary, _compaction_fold_watermark = (
-                await _compaction_engine.run_compaction(
-                    conversation_id,
-                    model_client,
-                    _compaction_cfg,
-                    _compaction_model,
-                    rows=_compaction_raw_rows,
-                    policy=_compaction_mod.CompactionPolicy.defaults(),
-                    circuit_breaker=_compaction_breaker_for(conversation_id),
-                    last_compacted_tokens=_compaction_last_tokens,
-                    cancel_ev=cancel_ev,
-                    emit_status=lambda event: _compaction_events.append(
-                        _ndjson(event)
-                    ),
-                )
+            # #1212: the lifecycle events stream live through the drain
+            # helper (the old shape collected them and yielded after the
+            # fold returned - the UI saw nothing while the summary ran).
+            _fold_box: dict = {}
+            async for _ce in _run_compaction_live(
+                conversation_id,
+                model_client,
+                _compaction_cfg,
+                _compaction_model,
+                rows=_compaction_raw_rows,
+                policy=_compaction_mod.CompactionPolicy.defaults(),
+                circuit_breaker=_compaction_breaker_for(conversation_id),
+                last_compacted_tokens=_compaction_last_tokens,
+                cancel_ev=cancel_ev,
+                box=_fold_box,
+            ):
+                yield _ce
+            _compaction_fold_summary, _compaction_fold_watermark = _fold_box.get(
+                "result", (None, None)
             )
             # #884: a fold happened — record the size that was folded so the next
             # turn's gate has the right baseline. Post-#966: stamp the measurement
@@ -3589,8 +3664,6 @@ async def _run_agent_claimed(
                     _engine_measured if _engine_measured is not None
                     else _measured_at_pass
                 )
-            for _ce in _compaction_events:
-                yield _ce
         except Exception as e:  # noqa: BLE001 - compaction must not break the turn
             log.warning("compaction_pass_failed: %s", e)
 
@@ -3984,41 +4057,41 @@ async def _run_agent_claimed(
                             )
                         )
                     if _measured is not None:
-                        _fold_events: list[str] = []
-                        _fold_summary, _fold_wm = (
-                            await _compaction_engine.run_compaction(
-                                conversation_id,
-                                model_client,
-                                dict(load_config()),
-                                _compaction_model,
-                                rows=_fold_rows_now,
-                                policy=_compaction_mod.CompactionPolicy.defaults(),
-                                circuit_breaker=_compaction_breaker_for(
-                                    conversation_id
-                                ),
-                                last_compacted_tokens=(
-                                    _compaction_last_fold_tokens.get(conversation_id)
-                                ),
-                                cancel_ev=cancel_ev,
-                                emit_status=lambda event: _fold_events.append(
-                                    _ndjson(event)
-                                ),
-                                measured_tokens=_measured,
-                                phase="mid_turn",
-                                # #1207 review: the engine's fixed-cost
-                                # subtraction compares the measured
-                                # (full-prompt) size against an estimate of
-                                # the SAME span's history - pass the exact
-                                # rows the prompt was built from, not a
-                                # re-read that may miss watermark-excluded
-                                # rows.
-                                history_estimate=(
-                                    _compaction_mod.estimate_messages(history)
-                                    if history
-                                    else None
-                                ),
-                            )
-                        )
+                        # #1212: lifecycle events stream live (the drain
+                        # helper yields them as the engine emits them).
+                        _fold_box: dict = {}
+                        async for _fe in _run_compaction_live(
+                            conversation_id,
+                            model_client,
+                            dict(load_config()),
+                            _compaction_model,
+                            rows=_fold_rows_now,
+                            policy=_compaction_mod.CompactionPolicy.defaults(),
+                            circuit_breaker=_compaction_breaker_for(
+                                conversation_id
+                            ),
+                            last_compacted_tokens=(
+                                _compaction_last_fold_tokens.get(conversation_id)
+                            ),
+                            cancel_ev=cancel_ev,
+                            measured_tokens=_measured,
+                            phase="mid_turn",
+                            # #1207 review: the engine's fixed-cost
+                            # subtraction compares the measured
+                            # (full-prompt) size against an estimate of
+                            # the SAME span's history - pass the exact
+                            # rows the prompt was built from, not a
+                            # re-read that may miss watermark-excluded
+                            # rows.
+                            history_estimate=(
+                                _compaction_mod.estimate_messages(history)
+                                if history
+                                else None
+                            ),
+                            box=_fold_box,
+                        ):
+                            yield _fe
+                        _fold_summary, _fold_wm = _fold_box.get("result", (None, None))
                         if _fold_summary is not None and _fold_wm is not None:
                             # Persisted first (run_compaction applied the
                             # summary + watermark); rebuild second.
@@ -4065,8 +4138,6 @@ async def _run_agent_claimed(
                             # would re-fire the fold on every step.
                             _last_measured = None
                             _measured_row_count = len(_fold_rows_now)
-                        for _fe in _fold_events:
-                            yield _fe
                 except model_client.ModelCancelled:
                     # Stop during a mid-turn summary: settle the turn as
                     # stopped, no fold applied (the engine never reached its
@@ -4496,7 +4567,6 @@ async def _run_agent_claimed(
                     # round kept) runs when a previous fold could not free
                     # space. The summary call is raced against cancel_ev
                     # inside the engine (#884), so Stop settles the turn.
-                    _reactive_events: list[str] = []
                     # #1207 review: lazy reads - the fold input never
                     # reads the sub-agent transcript column.
                     _rows_now = await get_message_rows_lazy(conversation_id)
@@ -4525,47 +4595,49 @@ async def _run_agent_claimed(
                     try:
                         _reactive_folds_this_step += 1
                         _reactive_folds_this_turn += 1
-                        _r_summary, _r_wm = (
-                            await _compaction_engine.run_compaction(
-                                conversation_id,
-                                model_client,
-                                dict(load_config()),
-                                _compaction_model,
-                                rows=_rows_now,
-                                policy=_compaction_mod.CompactionPolicy.defaults(),
-                                circuit_breaker=_compaction_breaker_for(
+                        # #1212: lifecycle events stream live - the rescue
+                        # is no longer a silent window between the overflow
+                        # error and the retried request.
+                        _reactive_box: dict = {}
+                        async for _fe in _run_compaction_live(
+                            conversation_id,
+                            model_client,
+                            dict(load_config()),
+                            _compaction_model,
+                            rows=_rows_now,
+                            policy=_compaction_mod.CompactionPolicy.defaults(),
+                            circuit_breaker=_compaction_breaker_for(
+                                conversation_id
+                            ),
+                            last_compacted_tokens=(
+                                _compaction_last_fold_tokens.get(
                                     conversation_id
-                                ),
-                                last_compacted_tokens=(
-                                    _compaction_last_fold_tokens.get(
-                                        conversation_id
-                                    )
-                                ),
-                                cancel_ev=cancel_ev,
-                                emit_status=lambda event: _reactive_events.append(
-                                    _ndjson(event)
-                                ),
-                                measured_tokens=(
-                                    int(e.request_tokens)
-                                    if e.request_tokens
-                                    else None
-                                ),
-                                phase="reactive",
-                                force_keep_rounds=(
-                                    0 if _reactive_escalated else None
-                                ),
-                                # #1207 review: the measured size is the
-                                # full rejected prompt; estimate the same
-                                # span's history (the rows the prompt was
-                                # built from) so the fixed-cost subtraction
-                                # stays unit-consistent.
-                                history_estimate=(
-                                    _compaction_mod.estimate_messages(history)
-                                    if history
-                                    else None
-                                ),
-                            )
-                        )
+                                )
+                            ),
+                            cancel_ev=cancel_ev,
+                            measured_tokens=(
+                                int(e.request_tokens)
+                                if e.request_tokens
+                                else None
+                            ),
+                            phase="reactive",
+                            force_keep_rounds=(
+                                0 if _reactive_escalated else None
+                            ),
+                            # #1207 review: the measured size is the
+                            # full rejected prompt; estimate the same
+                            # span's history (the rows the prompt was
+                            # built from) so the fixed-cost subtraction
+                            # stays unit-consistent.
+                            history_estimate=(
+                                _compaction_mod.estimate_messages(history)
+                                if history
+                                else None
+                            ),
+                            box=_reactive_box,
+                        ):
+                            yield _fe
+                        _r_summary, _r_wm = _reactive_box.get("result", (None, None))
                     except model_client.ModelCancelled:
                         # Stop during the reactive summary: settle as
                         # stopped, no fold applied.
@@ -4581,8 +4653,6 @@ async def _run_agent_claimed(
                             "reason": "cancelled by user",
                         })
                         return
-                    for _fe in _reactive_events:
-                        yield _fe
                     # A fold that "succeeded" but re-applied the PRIOR
                     # watermark folded nothing new (every row was already
                     # covered - the watermark floor answered it). That is
@@ -4632,41 +4702,43 @@ async def _run_agent_claimed(
                         _reactive_folds_this_step += 1
                         _reactive_folds_this_turn += 1
                         try:
-                            _esc_summary, _esc_wm = (
-                                await _compaction_engine.run_compaction(
-                                    conversation_id,
-                                    model_client,
-                                    dict(load_config()),
-                                    _compaction_model,
-                                    rows=_rows_esc,
-                                    policy=_compaction_mod.CompactionPolicy.defaults(),
-                                    circuit_breaker=_compaction_breaker_for(
+                            # #1212: lifecycle events stream live through the
+                            # drain helper (the old shape collected them and
+                            # yielded after the fold returned).
+                            _esc_box: dict = {}
+                            async for _fev in _run_compaction_live(
+                                conversation_id,
+                                model_client,
+                                dict(load_config()),
+                                _compaction_model,
+                                rows=_rows_esc,
+                                policy=_compaction_mod.CompactionPolicy.defaults(),
+                                circuit_breaker=_compaction_breaker_for(
+                                    conversation_id
+                                ),
+                                last_compacted_tokens=(
+                                    _compaction_last_fold_tokens.get(
                                         conversation_id
-                                    ),
-                                    last_compacted_tokens=(
-                                        _compaction_last_fold_tokens.get(
-                                            conversation_id
-                                        )
-                                    ),
-                                    cancel_ev=cancel_ev,
-                                    emit_status=lambda event: _reactive_events.append(
-                                        _ndjson(event)
-                                    ),
-                                    measured_tokens=(
-                                        int(e.request_tokens)
-                                        if e.request_tokens
-                                        else None
-                                    ),
-                                    phase="reactive",
-                                    force_keep_rounds=0,
-                                    # #1207 review: see the first reactive caller.
-                                    history_estimate=(
-                                        _compaction_mod.estimate_messages(history)
-                                        if history
-                                        else None
-                                    ),
-                                )
-                            )
+                                    )
+                                ),
+                                cancel_ev=cancel_ev,
+                                measured_tokens=(
+                                    int(e.request_tokens)
+                                    if e.request_tokens
+                                    else None
+                                ),
+                                phase="reactive",
+                                force_keep_rounds=0,
+                                # #1207 review: see the first reactive caller.
+                                history_estimate=(
+                                    _compaction_mod.estimate_messages(history)
+                                    if history
+                                    else None
+                                ),
+                                box=_esc_box,
+                            ):
+                                yield _fev
+                            _esc_summary, _esc_wm = _esc_box.get("result", (None, None))
                         except model_client.ModelCancelled:
                             # Stop during the escalation summary: settle as
                             # stopped, no fold applied.
@@ -4719,8 +4791,6 @@ async def _run_agent_claimed(
                                 ):
                                     yield _ev
                                 return
-                            for _fe in _reactive_events:
-                                yield _fe
                             yield _ndjson({
                                 "type": "note",
                                 "text": (
@@ -4882,41 +4952,43 @@ async def _run_agent_claimed(
                     _reactive_folds_this_step += 1
                     _reactive_folds_this_turn += 1
                     try:
-                        _esc_summary, _esc_wm = (
-                            await _compaction_engine.run_compaction(
-                                conversation_id,
-                                model_client,
-                                dict(load_config()),
-                                _compaction_model,
-                                rows=_rows_esc,
-                                policy=_compaction_mod.CompactionPolicy.defaults(),
-                                circuit_breaker=_compaction_breaker_for(
+                        # #1212: lifecycle events stream live through the
+                        # drain helper (the old shape collected them and
+                        # yielded after the fold returned).
+                        _esc_box: dict = {}
+                        async for _fev in _run_compaction_live(
+                            conversation_id,
+                            model_client,
+                            dict(load_config()),
+                            _compaction_model,
+                            rows=_rows_esc,
+                            policy=_compaction_mod.CompactionPolicy.defaults(),
+                            circuit_breaker=_compaction_breaker_for(
+                                conversation_id
+                            ),
+                            last_compacted_tokens=(
+                                _compaction_last_fold_tokens.get(
                                     conversation_id
-                                ),
-                                last_compacted_tokens=(
-                                    _compaction_last_fold_tokens.get(
-                                        conversation_id
-                                    )
-                                ),
-                                cancel_ev=cancel_ev,
-                                emit_status=lambda event: _reactive_events.append(
-                                    _ndjson(event)
-                                ),
-                                measured_tokens=(
-                                    int(e.request_tokens)
-                                    if e.request_tokens
-                                    else None
-                                ),
-                                phase="reactive",
-                                force_keep_rounds=0,
-                                # #1207 review: see the first reactive caller.
-                                history_estimate=(
-                                    _compaction_mod.estimate_messages(history)
-                                    if history
-                                    else None
-                                ),
-                            )
-                        )
+                                )
+                            ),
+                            cancel_ev=cancel_ev,
+                            measured_tokens=(
+                                int(e.request_tokens)
+                                if e.request_tokens
+                                else None
+                            ),
+                            phase="reactive",
+                            force_keep_rounds=0,
+                            # #1207 review: see the first reactive caller.
+                            history_estimate=(
+                                _compaction_mod.estimate_messages(history)
+                                if history
+                                else None
+                            ),
+                            box=_esc_box,
+                        ):
+                            yield _fev
+                        _esc_summary, _esc_wm = _esc_box.get("result", (None, None))
                     except model_client.ModelCancelled:
                         # Stop during the escalation summary: settle as
                         # stopped, no fold applied.
@@ -4968,8 +5040,6 @@ async def _run_agent_claimed(
                             ):
                                 yield _ev
                             return
-                        for _fe in _reactive_events:
-                            yield _fe
                         yield _ndjson({
                             "type": "note",
                             "text": (

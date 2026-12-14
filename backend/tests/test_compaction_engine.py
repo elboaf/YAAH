@@ -15,6 +15,7 @@ import pytest
 from backend.agent import compaction as _policy
 from backend.agent import compaction_engine as _engine
 from backend.agent import loop as loop_mod
+from backend.agent import model_client as mc
 from backend.db.database import (
     create_conversation,
     get_messages,
@@ -584,3 +585,198 @@ def test_round_text_counts_tool_call_args_with_text():
     text2 = _engine._round_text(rows2)
     assert "Updating the file." not in text2
     assert "write_file" in text2
+# ------------------------------------------------- lifecycle events (#1213)
+
+
+@pytest.mark.asyncio
+async def test_fold_lifecycle_events_are_emitted_and_streamed_live():
+    """#1213: the fold's lifecycle goes on the wire as tool-style events
+    (name ``compact_history``) so the chat can SHOW the fold instead of
+    going silent while the summary runs.
+
+    The ordering is the point: tool_start + the first tool_progress land
+    BEFORE the summary call returns (the old shape collected every event
+    and yielded it after the fold returned - the UI saw nothing through
+    the multi-second summary call). The tool_result with the folded
+    headline lands after the fold commits.
+    """
+    cid = await create_conversation("fold-lifecycle")
+    long_content = "x " * 1000
+    for role, content in [
+        ("user", "task one"),
+        ("assistant", long_content),
+        ("tool", "tool result one"),
+        ("assistant", long_content),
+        ("user", "task two"),
+        ("assistant", long_content),
+    ]:
+        await loop_mod.add_message(cid, role, content)
+    await set_conversation_usage(cid, 120_000, "m")
+    cfg = {"model_context": {"m": {"context_window": 10000}}}
+
+    class _SlowSummaryMC:
+        """A summary client that yields to the event loop before answering."""
+
+        async def chat(self, messages, **kwargs):
+            await asyncio.sleep(0.05)
+            return {
+                "choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]
+            }
+
+    emitted: list = []
+
+    # Spy the summary call to record the wire state at its start: with the
+    # old collect-then-yield shape nothing would be on the wire yet.
+    _orig_summary_call = _engine._summary_call
+    seen_at_summary_start: list = []
+
+    async def _spying_summary_call(*args, **kwargs):
+        seen_at_summary_start.append(list(emitted))
+        return await _orig_summary_call(*args, **kwargs)
+
+    _engine._summary_call = _spying_summary_call
+    try:
+        summary, watermark = await _engine.run_compaction(
+            cid,
+            _SlowSummaryMC(),
+            cfg,
+            "m",
+            rows=await get_messages(cid),
+            policy=_policy.CompactionPolicy.defaults(),
+            circuit_breaker=_policy.CircuitBreaker(),
+            last_compacted_tokens=None,
+            cancel_ev=None,
+            emit_status=emitted.append,
+        )
+    finally:
+        _engine._summary_call = _orig_summary_call
+
+    assert summary is not None and watermark is not None
+    # The lifecycle chip pair: start -> result, both named compact_history.
+    starts = [e for e in emitted if e.get("type") == "tool_start"
+              and e.get("name") == "compact_history"]
+    results = [e for e in emitted if e.get("type") == "tool_result"
+               and e.get("name") == "compact_history"]
+    assert len(starts) == 1, emitted
+    assert len(results) == 1, emitted
+    assert starts[0]["call_id"] == results[0]["call_id"]
+    # The result carries the human headline in `output` (the UI renders it
+    # verbatim) and the machine fields.
+    res = results[0]["result"]
+    assert "folded" in res.get("output", "")
+    assert "watermark" in res.get("output", "")
+    assert res.get("rounds_folding", 0) >= 1
+    # The first progress chunk ("summarizing N rounds...") was on the wire
+    # BEFORE the summary call started - that is the live-streaming proof.
+    pre_summary = seen_at_summary_start[0]
+    pre_types = [e.get("type") for e in pre_summary]
+    assert "tool_start" in pre_types, pre_summary
+    assert any(e.get("type") == "tool_progress" for e in pre_summary), pre_summary
+    # No result yet while the summary runs.
+    assert not any(e.get("type") == "tool_result" for e in pre_summary)
+
+
+@pytest.mark.asyncio
+async def test_trim_retry_reports_progress_before_each_attempt():
+    """#1213: the trim-retry loop inside the summarizer reports through
+    on_progress - the chip shows WHY the summary is taking rounds instead
+    of going silent through them. A provider that rejects the first
+    summary call with a typed overflow produces one progress report (the
+    retry) before the next attempt succeeds."""
+    cid = await create_conversation("fold-trim-retry")
+    for role, content in [
+        ("user", "task one"),
+        ("assistant", "x " * 1000),
+        ("user", "task two"),
+        ("assistant", "x " * 1000),
+    ]:
+        await loop_mod.add_message(cid, role, content)
+    await set_conversation_usage(cid, 120_000, "m")
+    cfg = {"model_context": {"m": {"context_window": 10000}}}
+
+    class _RejectingOnceMC:
+        def __init__(self):
+            self.calls = 0
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise mc.ModelContextExceeded(
+                    "request (120000 tokens) exceeds the available context "
+                    "size (10000 tokens)",
+                    request_tokens=120_000,
+                    limit=10_000,
+                )
+            return {
+                "choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]
+            }
+
+    progress_chunks: list = []
+
+    def _emit(e):
+        if e.get("type") == "tool_progress":
+            progress_chunks.append(e)
+
+    summary, watermark = await _engine.run_compaction(
+        cid,
+        _RejectingOnceMC(),
+        cfg,
+        "m",
+        rows=await get_messages(cid),
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=_policy.CircuitBreaker(),
+        last_compacted_tokens=None,
+        cancel_ev=None,
+        emit_status=_emit,
+    )
+    assert summary is not None, "the retry should have succeeded"
+    # The retry was reported: a trim chunk naming the overflow numbers.
+    assert progress_chunks, "no trim-retry progress was reported"
+    chunk = progress_chunks[-1].get("chunk", "")
+    assert "retry" in chunk and "120000" in chunk, chunk
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_emits_an_error_result_chip():
+    """#1213: a failed fold is no longer silent - the chip opens and
+    closes as a failed call with an honest headline (result.output),
+    while the turn continues with the full history."""
+    cid = await create_conversation("fold-fail-chip")
+    for role, content in [
+        ("user", "task one"),
+        ("assistant", "x " * 1000),
+        ("user", "task two"),
+        ("assistant", "x " * 1000),
+    ]:
+        await loop_mod.add_message(cid, role, content)
+    await set_conversation_usage(cid, 120_000, "m")
+    cfg = {"model_context": {"m": {"context_window": 10000}}}
+
+    class _BrokenMC:
+        async def chat(self, messages, **kwargs):
+            # A non-token failure: the breaker handles it, no fold applies.
+            raise mc.ModelError("the summary provider returned garbage")
+
+    emitted: list = []
+    summary, watermark = await _engine.run_compaction(
+        cid,
+        _BrokenMC(),
+        cfg,
+        "m",
+        rows=await get_messages(cid),
+        policy=_policy.CompactionPolicy.defaults(),
+        circuit_breaker=_policy.CircuitBreaker(),
+        last_compacted_tokens=None,
+        cancel_ev=None,
+        emit_status=emitted.append,
+    )
+    assert summary is None and watermark is None
+    starts = [e for e in emitted if e.get("type") == "tool_start"
+              and e.get("name") == "compact_history"]
+    results = [e for e in emitted if e.get("type") == "tool_result"
+               and e.get("name") == "compact_history"]
+    assert len(starts) == 1 and len(results) == 1, emitted
+    res = results[0]["result"]
+    assert res.get("error"), res
+    # The chip's headline: `output` is present and honest about the failure.
+    assert "fold not applied" in res.get("output", ""), res

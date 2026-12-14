@@ -1547,6 +1547,7 @@ export interface AgentEvent {
     | 'skill_not_found'
     | 'note'
     | 'goal'
+    | 'compaction'
   text?: string
   name?: string
   args?: unknown
@@ -1608,6 +1609,15 @@ export interface AgentEvent {
   deleted?: number
   model?: string
   error?: string
+  /** Context window the fold's prompt_tokens are measured against
+   *  (compaction event, #1213). */
+  context_window?: number | null
+  /** Measured prompt size at the fold (compaction event, #1213). */
+  prompt_tokens?: number
+  /** Compaction phase: pre_request / mid_turn / reactive (#1213). The
+   *  wire field is `phase` (shared with the goal event's union member);
+   *  the compaction branch reads `(ev as { phase?: string }).phase`. */
+  fold_phase?: string
 }
 
 export type AgentEventHandler = (ev: AgentEvent) => void

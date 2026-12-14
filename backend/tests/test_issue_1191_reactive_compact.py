@@ -586,3 +586,87 @@ async def test_rebuild_failure_stops_instead_of_resending(monkeypatch):
     conv = await get_conversation(cid)
     assert conv["compaction_summary"], "the fold did not commit"
     assert conv["compaction_watermark"], "the watermark did not commit"
+
+
+@pytest.mark.asyncio
+async def test_fold_lifecycle_events_reach_the_wire_during_the_summary(monkeypatch):
+    """#1213: the reactive fold's lifecycle events (the compact_history
+    chip pair) stream LIVE through the run's event stream - the summary
+    call is multi-second in production and the UI must see the fold
+    happening, not a silent window.
+
+    The proof is the ordering: while the fake's summary call is in flight
+    (it yields to the loop), the compact_history tool_start must already
+    be in the collected output. With the old collect-then-yield shape the
+    events only appeared after run_compaction returned.
+    """
+    _small_window(monkeypatch, window=256_000)
+    cid = await create_conversation("1213-live-events", ".")
+    await add_message(cid, "user", "GOAL: do the thing")
+    for i in range(6):
+        await add_message(cid, "assistant", f"worked on part {i} " + "w" * 800)
+        await add_message(cid, "user", f"next please {i} " + "u" * 200)
+    await set_conversation_usage(cid, 200_000, "m")
+
+    class _SlowSummaryStepClient(StepClient):
+        """StepClient whose summary call yields to the event loop first."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.events_seen_during_summary: list = []
+
+        async def chat(self, messages, tools=None, stream=False, model="",
+                       effort="", **kwargs):
+            if not stream:
+                self.summary_calls += 1
+                # Snapshot the wire state while the summary is in flight -
+                # populated by the test via the collected output list.
+                self.events_seen_during_summary.append(
+                    list(_collected_out)
+                )
+                return {
+                    "choices": [
+                        {"message": {"content": "<summary>HANDOFF_MARKER</summary>"}}
+                    ]
+                }
+            return await super().chat(
+                messages, tools=tools, stream=stream, model=model,
+                effort=effort, **kwargs,
+            )
+
+    client = _SlowSummaryStepClient([
+        ("overflow", 262_197, 262_144),
+        ("text", "done"),
+    ])
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+
+    _collected_out: list = []
+    async for line in agent_loop.run_agent(cid, "GOAL: do the thing", "."):
+        _collected_out.append(json.loads(line))
+
+    # The turn completed with the fold applied.
+    assert not any(e["type"] == "error" for e in _collected_out), [
+        e for e in _collected_out if e["type"] == "error"
+    ]
+    assert any(e["type"] == "done" for e in _collected_out)
+    # The chip pair is on the wire.
+    starts = [e for e in _collected_out
+              if e.get("type") == "tool_start"
+              and e.get("name") == "compact_history"]
+    results = [e for e in _collected_out
+               if e.get("type") == "tool_result"
+               and e.get("name") == "compact_history"]
+    assert len(starts) == 1, _collected_out
+    assert len(results) == 1, _collected_out
+    assert starts[0]["call_id"] == results[0]["call_id"]
+    # THE ordering proof: while the summary call was in flight, the
+    # tool_start was ALREADY on the wire.
+    during = client.events_seen_during_summary[0]
+    assert any(e.get("type") == "tool_start"
+               and e.get("name") == "compact_history" for e in during), (
+        "the fold's tool_start was not on the wire while the summary ran "
+        "(collect-then-yield regression)"
+    )
+    # And the result had NOT landed yet at that point.
+    assert not any(e.get("type") == "tool_result"
+                   and e.get("name") == "compact_history" for e in during)
