@@ -816,3 +816,78 @@ async def test_lazy_rows_match_full_rows_for_estimation():
         )
     # The estimation is identical on both shapes.
     assert _policy.estimate_messages(full) == _policy.estimate_messages(lazy)
+
+
+@pytest.mark.asyncio
+async def test_microcompact_relief_prevents_the_summary_call(monkeypatch):
+    """#1215 CodeRabbit follow-up: the fold check must measure the
+    CLEARED prompt, not the provider's stale pre-clearing measurement.
+
+    Shape: a transcript whose old tool results carry enough content that
+    microcompact clears them under the pressure trigger, a measured size
+    just over the fold trigger, and savings that drop the corrected
+    measurement under it. The turn completes with NO summary call - the
+    local pass relieved the pressure (issue #1215 acceptance: the fold's
+    summary fires 0 times when microcompact freed the space). The
+    negative control (calibration stubbed to zero, no relief) fires the
+    fold on the stale number - the correction is what keeps it silent.
+    """
+    _small_window(monkeypatch)
+    trigger = _policy.compaction_trigger(
+        _policy.effective_context_window(128_000)
+    )
+    cid = await create_conversation("1215-relief", ".")
+    # 30 assistant+tool rounds: every tool result is a compactable bash
+    # result with 8000 chars (~4000 estimate units each, chars/2). The
+    # transcript estimate (~120k) sits over the pass's pressure threshold
+    # (0.9 * trigger ~ 99946), so the pressure trigger fires on every
+    # check - the pass keeps applying as rows grow.
+    await add_message(cid, "user", "GOAL: run the long batch")
+    for i in range(30):
+        await add_message(
+            cid, "assistant", f"round {i}: running",
+            tool_calls=[{
+                "id": f"c{i}",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{}"},
+            }],
+        )
+        await add_message(
+            cid, "tool", "x" * 8000,
+            tool_calls=[{"id": f"c{i}", "name": "bash"}],
+            tool_call_id=f"c{i}",
+        )
+    # The stored measurement sits just UNDER the trigger: no fold at turn
+    # start. The provider then reports a size just OVER it - the stale
+    # number the mid-turn check would gate on without the correction.
+    measured = trigger - 2000
+    await set_conversation_usage(cid, measured, "m")
+    steps = [("tool", "read_file", {"path": "a"}, "c0"), ("text", "done")]
+    client = StepClient(steps, usage_fn=lambda n: trigger + 500)
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    out = [json.loads(l) async for l in agent_loop.run_agent(cid, "GOAL", ".")]
+    assert any(e["type"] == "done" for e in out)
+    assert client.summary_calls == 0, (
+        "the summary call fired even though microcompact relieved the "
+        "pressure - the fold check measured the stale prompt"
+    )
+    assert not any(e.get("type") == "compaction" for e in out), (
+        "a fold event fired even though the local pass relieved the "
+        "pressure"
+    )
+    # The pass actually ran and the provider saw the cleared rows.
+    conv = await get_conversation(cid)
+    assert conv.get("microcompact_anchor_at"), (
+        "the microcompact pass never applied"
+    )
+    from backend.agent import microcompact as _mc
+
+    cleared_seen = any(
+        any(
+            m.get("role") == "tool"
+            and m.get("content") == _mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+            for m in call
+        )
+        for call in client.calls
+    )
+    assert cleared_seen, "the provider never saw the cleared tool results"

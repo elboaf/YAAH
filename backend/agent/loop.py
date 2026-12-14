@@ -2929,7 +2929,10 @@ async def rebuild_after_mid_turn_fold(
     )
 
 
-async def _apply_microcompact(conversation_id: int, rows: list, conv: dict) -> list:
+async def _apply_microcompact(
+    conversation_id: int, rows: list, conv: dict,
+    out: dict | None = None,
+) -> list:
     """#1215: the local microcompact pass over the PERSISTED rows, at replay
     time (YCode runs its equivalent before every auto-compact check; YAAH
     applies it at READ time because the transcript is immutable - ADR-0004).
@@ -2941,6 +2944,15 @@ async def _apply_microcompact(conversation_id: int, rows: list, conv: dict) -> l
     the engine uses (context_model > model > config model). A pass that
     applies stamps the conversation's anchor; a failure NEVER breaks replay
     (the rows pass through un-microcompacted).
+
+    ``out`` is an optional caller-owned dict: when the pass APPLIES, the
+    measured savings in estimate units (``tokensSaved``, same estimator as
+    ``compaction.estimate_messages`` - the pre/post pair from
+    ``maybe_microcompact_rows``) lands under the ``mc_saved`` key. The
+    fold-check call sites use it to recalibrate their pressure measurement
+    (CodeRabbit #1216: the provider measurement describes the prompt BEFORE
+    the clearing, so a fold gated on the stale number can fire a summary
+    the microcompact pass already relieved).
     """
     try:
         from backend.agent import microcompact as _mc
@@ -3006,6 +3018,12 @@ async def _apply_microcompact(conversation_id: int, rows: list, conv: dict) -> l
             payload["preTokens"], payload["postTokens"],
             payload["tokensSaved"], payload["trigger"],
         )
+        if out is not None:
+            # Estimate units - the same estimator as estimate_messages
+            # (chars / DEFAULT_CHARS_PER_TOKEN, pre/post on the same rows),
+            # so callers multiply by the conversation's calibration ratio
+            # before comparing against a real-token measurement.
+            out["mc_saved"] = int(payload["tokensSaved"])
         return new_rows
     except Exception as e:  # noqa: BLE001 - microcompact must never break replay
         log.warning("microcompact_pass_failed: %s", e)
@@ -3734,8 +3752,14 @@ async def _run_agent_claimed(
             # content cleared, zero model calls); the fold below only runs
             # when the pressure remains. The pass is applied at replay time
             # (load_history) because the transcript is immutable; this call
-            # stamps the idle anchor and logs the clearing.
-            await _apply_microcompact(conversation_id, _compaction_raw_rows, conv or {})
+            # stamps the idle anchor and logs the clearing. YCode's
+            # microcompact REPLACES its message history (replaceMessages),
+            # so the fold sees the CLEARED rows: the returned rows are kept
+            # here, not discarded.
+            _mc_out: dict = {}
+            _compaction_raw_rows = await _apply_microcompact(
+                conversation_id, _compaction_raw_rows, conv or {}, out=_mc_out
+            )
             # #1212: the lifecycle events stream live through the drain
             # helper (the old shape collected them and yielded after the
             # fold returned - the UI saw nothing while the summary ran).
@@ -4171,10 +4195,68 @@ async def _run_agent_claimed(
                         # #1215: microcompact before EVERY fold check
                         # (YCode's turn-loop order) - the cheap local pass
                         # first, the summary fold only if the pressure
-                        # remains.
-                        await _apply_microcompact(
-                            conversation_id, _fold_rows_now, conv or {}
+                        # remains. YCode's pass REPLACES its message
+                        # history, so the fold gets the CLEARED rows; the
+                        # provider measurement describes the prompt from
+                        # BEFORE the clearing, so the measured size drops
+                        # by the pass's savings (calibrated) before the
+                        # gate sees it - otherwise the fold can fire a
+                        # summary the microcompact already relieved.
+                        _mc_out: dict = {}
+                        _fold_rows_now = await _apply_microcompact(
+                            conversation_id, _fold_rows_now, conv or {},
+                            out=_mc_out,
                         )
+                        if _mc_out.get("mc_saved"):
+                            # #1215 review (CodeRabbit #1216): the provider
+                            # measurement describes the prompt from BEFORE
+                            # the clearing. Subtract the pass's savings in
+                            # the SAME real-token units the measurement is
+                            # in: the pass measures content chars on its own
+                            # estimator, the measurement was calibrated
+                            # against estimate_messages - so convert through
+                            # the conversation's calibration ratio. A stale
+                            # (over-sized) measurement can fire a fold the
+                            # microcompact already relieved; the engine
+                            # gates directly on this number.
+                            _mc_saved_tokens = int(
+                                _mc_out["mc_saved"]
+                                * _compaction_engine.calibration_ratio(
+                                    conversation_id, _compaction_model
+                                )
+                            )
+                            _measured = (
+                                max(0, int(_measured) - _mc_saved_tokens)
+                                if _measured is not None
+                                else None
+                            )
+                            if history:
+                                # #1215 review (CodeRabbit #1216): the
+                                # fixed-cost subtraction compares the
+                                # measured prompt against an estimate of
+                                # the SAME span's history - both sides
+                                # must see the SAME rows. The ``history``
+                                # estimate below is built from the
+                                # pre-clearing replay; rebuild the
+                                # ESTIMATE from the cleared rows (the
+                                # replay shape decides which rows carry
+                                # tool-call text) so the subtraction stays
+                                # unit-consistent. A local estimate only -
+                                # ``history`` itself is the prompt-span
+                                # reference other code reads.
+                                try:
+                                    _mc_out["mc_hist_est"] = (
+                                        _compaction_mod.estimate_messages(
+                                            _replay_rows(_fold_rows_now)
+                                        )
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    # Keep the pre-clearing estimate: it
+                                    # over-counts the history, so the
+                                    # fixed cost under-counts - the safe
+                                    # direction (the keep budget stays
+                                    # small, never inflated).
+                                    pass
                         # #1212: lifecycle events stream live (the drain
                         # helper yields them as the engine emits them).
                         _fold_box: dict = {}
@@ -4200,11 +4282,18 @@ async def _run_agent_claimed(
                             # the SAME span's history - pass the exact
                             # rows the prompt was built from, not a
                             # re-read that may miss watermark-excluded
-                            # rows.
+                            # rows. #1215 review: when the microcompact
+                            # pass cleared rows above, the estimate comes
+                            # from the CLEARED rows - both sides of the
+                            # subtraction must describe the same prompt.
                             history_estimate=(
-                                _compaction_mod.estimate_messages(history)
-                                if history
-                                else None
+                                _mc_out["mc_hist_est"]
+                                if _mc_out.get("mc_hist_est") is not None
+                                else (
+                                    _compaction_mod.estimate_messages(history)
+                                    if history
+                                    else None
+                                )
                             ),
                             box=_fold_box,
                         ):
@@ -4716,8 +4805,16 @@ async def _run_agent_claimed(
                         # #1215: microcompact before the reactive fold too
                         # (YCode's order: the local pass precedes every
                         # auto-compact check, and the reactive path IS a
-                        # fold check).
-                        await _apply_microcompact(
+                        # fold check). YCode's pass replaces the active
+                        # history, so the fold engine gets the CLEARED rows.
+                        # No measurement correction here: the reactive
+                        # trigger IS the provider's rejection of the
+                        # prompt as it was built (the pass cannot undo
+                        # that), and the engine exempts the reactive path
+                        # from the size gates - the measured size feeds
+                        # only the keep-budget arithmetic, where
+                        # over-counting the fixed cost errs safe.
+                        _rows_now = await _apply_microcompact(
                             conversation_id, _rows_now, _conv_before_fold
                         )
                         # #1212: lifecycle events stream live - the rescue
@@ -5079,8 +5176,13 @@ async def _run_agent_claimed(
                     try:
                         # #1215: microcompact before the escalation fold
                         # too (YCode's order: the local pass precedes every
-                        # fold check).
-                        await _apply_microcompact(
+                        # fold check). YCode's pass replaces the active
+                        # history, so the fold engine gets the CLEARED rows.
+                        # No measurement correction: the escalation's
+                        # measured size is the provider's rejection of the
+                        # rejected prompt (reactive phase - the size gates
+                        # are exempt), and the cut keeps NO round anyway.
+                        _rows_esc = await _apply_microcompact(
                             conversation_id, _rows_esc, conv or {}
                         )
                         # #1212: lifecycle events stream live through the

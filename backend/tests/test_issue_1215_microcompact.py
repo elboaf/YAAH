@@ -359,3 +359,70 @@ async def test_load_history_without_microcompact_is_byte_identical(monkeypatch):
         m.get("content") != mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
         for m in plain
     )
+
+# ------------------------------------------- CodeRabbit #1216: the out channel
+
+
+@pytest.mark.asyncio
+async def test_apply_microcompact_out_channel_reports_savings(monkeypatch):
+    """The fold-check call sites need the pass's measured savings (the
+    provider measurement describes the prompt from BEFORE the clearing).
+    ``out['mc_saved']`` carries them in estimate units when the pass
+    applies, and stays absent when it does not."""
+    from backend.agent import loop as loop_mod
+    from backend.db.database import (
+        add_message,
+        create_conversation,
+        get_messages,
+    )
+
+    cid = await create_conversation("mc-out", ".")
+    await add_message(cid, "user", "start the long task")
+    for i in range(8):
+        await add_message(
+            cid, "assistant", f"round {i}: running the command",
+            tool_calls=[{"id": f"c{i}", "function": {"name": "bash", "arguments": "{}"}}],
+        )
+        await add_message(
+            cid, "tool", "x" * 4000,
+            tool_calls=[{"id": f"c{i}", "name": "bash"}],
+            tool_call_id=f"c{i}",
+        )
+    # A small window makes the pressure trigger fire (same chain the
+    # replay test pins).
+    from backend.agent import compaction as policy_mod
+
+    async def _fake_window(*a, **k):
+        return 12_000
+    monkeypatch.setattr(
+        loop_mod._compaction_engine._cw, "get_context_window", _fake_window
+    )
+    rows = await get_messages(cid)
+    out: dict = {}
+    new_rows = await loop_mod._apply_microcompact(cid, rows, {}, out=out)
+    assert out.get("mc_saved", 0) > 0, "the applied pass must report savings"
+    # The savings are the module estimator's own pre/post delta on the
+    # cleared rows' content (estimate units - the same estimator
+    # compaction.estimate_messages divides by DEFAULT_CHARS_PER_TOKEN).
+    from backend.agent.compaction import DEFAULT_CHARS_PER_TOKEN
+
+    expected = sum(
+        max(0, int(len(str(r.get("content") or "")) / DEFAULT_CHARS_PER_TOKEN))
+        for r in rows
+    ) - sum(
+        max(0, int(len(str(r.get("content") or "")) / DEFAULT_CHARS_PER_TOKEN))
+        for r in new_rows
+    )
+    assert out["mc_saved"] == expected
+    # A pass with nothing left to clear (every candidate already cleared)
+    # leaves the out dict untouched - the fold sites only correct their
+    # measurement when a pass actually applied.
+    cleared_rows = [
+        {**r, "content": mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE}
+        if r.get("role") == "tool" else r
+        for r in rows
+    ]
+    out2: dict = {}
+    again = await loop_mod._apply_microcompact(cid, cleared_rows, {}, out=out2)
+    assert "mc_saved" not in out2
+    assert again == cleared_rows
