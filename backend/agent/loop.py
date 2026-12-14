@@ -2809,7 +2809,7 @@ async def rebuild_after_mid_turn_fold(
     # (queued-skill instructions lost). strip_image_parts_live keeps
     # image-free dicts as the SAME objects; only messages that actually
     # lose parts get new dicts.
-    head, live_only, tails = model_client.strip_image_parts_live(
+    (head, live_only, tails), _ = model_client.strip_image_parts_live(
         head, live_only, tails
     )
     # #1208 review: a BOUNDED retry on the replay read, in STRICT mode -
@@ -2833,7 +2833,7 @@ async def rebuild_after_mid_turn_fold(
     # prompt instead would copy even the identity-preserved live/tail
     # dicts and undo the registry preservation this rebuild just did.
     if strip_replayed:
-        replayed, _ = model_client.strip_image_parts(replayed)
+        (replayed,), _ = model_client.strip_image_parts_live(replayed)
     # #1208 review: hand the LIVE replay back to the caller - the
     # slotcache save must fingerprint the replay the turn actually ran
     # with after the fold, not the turn-start one (a stale fingerprint
@@ -3826,7 +3826,14 @@ async def _run_agent_claimed(
             _vcfg["api_base"], _vcfg["model"]
         )
         if _verdict is False:
-            messages, _n_stripped = model_client.strip_image_parts(messages)
+            # #1208 followup: identity-preserving strip - unchanged
+            # dicts keep their objects (the live registry and tail
+            # captures match by id(); a copied text-only dict would
+            # break the next rebuild's registry match).
+            _groups, _n_stripped = model_client.strip_image_parts_live(
+                messages
+            )
+            messages = _groups[0]
             model_client.merge_note_into_first_system(
                 messages, model_client.IMAGE_NOVISION_NOTE
             )
@@ -3931,36 +3938,30 @@ async def _run_agent_claimed(
                     _measured = _last_measured
                     # #1208 review: the row boundary the measurement
                     # covers. A live provider measurement stamps it per
-                    # call; a stored DB measurement covered the rows
-                    # persisted up to the PREVIOUS turn's last call -
-                    # tracked so this turn's newly persisted user message
-                    # (persisted BEFORE the prompt was built) counts as
-                    # growth instead of riding uncounted into the check.
+                    # call; anything else has NO known boundary.
                     _measured_rows_boundary = (
                         _measured_row_count if _measured is not None else None
                     )
                     if _measured is None:
-                        # Before the first provider call of this turn: the
-                        # stored size of the previous turn's last call. It
-                        # measured the previous turn's FULL prompt (head +
-                        # history + tails). The boundary is the rows that
-                        # call saw: this turn's rows minus the one user
-                        # row persisted after it (floored at zero).
-                        _row_meta = await get_conversation_meta(conversation_id) or {}
-                        _measured = _row_meta.get("context_tokens")
-                        _measured_rows_boundary = max(
-                            0, len(_fold_rows_now) - 1
-                        )
-                        if _measured is None:
-                            # No usable measurement anywhere (fresh
-                            # conversation, no provider call yet): do not
-                            # skip the check - estimate the assembled
-                            # prompt, so an oversized start still folds
-                            # before the first oversized request.
-                            _measured = _compaction_mod.estimate_messages(
-                                messages
+                        # No live measurement this turn (before the first
+                        # provider call, after a fold reset the stored
+                        # column, or after a failed checkpoint read): the
+                        # stored context_tokens boundary is UNKNOWABLE -
+                        # any number of rows (final assistant row,
+                        # verifier rows, steer/user rows) may have landed
+                        # since that call measured its prompt, so adding
+                        # row arithmetic to it under-counts growth (the
+                        # #1208 followup phantom-small estimates).
+                        # Estimate the assembled prompt once instead, in
+                        # real-token units via the calibration ratio, and
+                        # add NO transcript rows.
+                        _measured = int(
+                            _compaction_mod.estimate_messages(messages)
+                            * _compaction_engine.calibration_ratio(
+                                conversation_id, _compaction_model
                             )
-                            _measured_rows_boundary = None
+                        )
+                        _measured_rows_boundary = None
                     if _measured is not None:
                         # #1207 review: the incremental history slice is
                         # the RAW rows added since the measurement (the
@@ -4330,7 +4331,13 @@ async def _run_agent_claimed(
                     if _image_retry_spent[0] or cancel_ev.is_set():
                         raise
                     _image_retry_spent[0] = True
-                    messages, n_stripped = model_client.strip_image_parts(messages)
+                    # #1208 followup: identity-preserving strip (see the
+                    # pre-call probe site) - the live registry and tail
+                    # captures match by id().
+                    _groups, n_stripped = model_client.strip_image_parts_live(
+                        messages
+                    )
+                    messages = _groups[0]
                     # Tell the model what happened through the shared helper
                     # (#430): merges into the FIRST system message - never a
                     # second system row (strict chat templates reject that) -
@@ -4383,6 +4390,11 @@ async def _run_agent_claimed(
                     # state). Bounded: 2 folds per step, 3 per turn; the
                     # escalation fold (no round kept) is the last fold.
                     if cancel_ev.is_set():
+                        # #1208 followup: a Stop racing this overflow
+                        # takes the queue hold BEFORE anything re-raises
+                        # - sync mark (no await to cancel through),
+                        # generation-keyed, never blocks a newer run.
+                        _mark_hard_stop()
                         raise
                     if (
                         _reactive_folds_this_step >= 2
@@ -4403,6 +4415,14 @@ async def _run_agent_claimed(
                         # Memory-off (fresh context): nothing to fold, and
                         # the #1040 rule forbids the watermark write in that
                         # mode. One step was too large for the window.
+                        # #1208 followup: entry guard - a Stop that raced
+                        # the overflow takes the hold FIRST (sync mark),
+                        # then still settles as an error below (the
+                        # settlement's cancel_ev guard skips the
+                        # queued_autosend handoff; the hold is what the
+                        # rescue must see).
+                        if cancel_ev.is_set():
+                            _mark_hard_stop()
                         # #1208 review: this is an automatic give-up, not a
                         # user Stop (a concurrent Stop raises
                         # ModelCancelled) - settle through the ordinary
@@ -5033,27 +5053,19 @@ async def _run_agent_claimed(
                 # budget instead of a chars/4 guess. Best-effort: a
                 # broken estimate must never break the usage stamp.
                 try:
-                    # #1207 review: the lazy reader (the estimate never
-                    # reads the sub-agent transcript column).
                     # #1208 review: estimate the prompt the call actually
-                    # sent, exactly once. The old estimate was the FULL
-                    # transcript (rows below a post-fold watermark are
-                    # omitted from the real prompt) plus the turn-start
-                    # `history` (a rebuilt replay is NOT in it) - after a
-                    # mid-turn fold that counted omitted rows and counted
-                    # the sent replay twice, deflating the ratio and
-                    # hiding prompt growth. The estimate of the
-                    # prompt's non-history parts (system head, live
-                    # tails, anything appended) rides on top once.
-                    _hist_ids = {id(m) for m in history}
-                    _other_rows = [
-                        m for m in messages if id(m) not in _hist_ids
-                    ]
+                    # sent, exactly ONCE - `messages` IS the sent prompt
+                    # (the active replay, head, tails, live-only entries;
+                    # every element appears once even when aliased across
+                    # history/tail/registry lists). The previous
+                    # estimate-from-`history` shape went stale the moment
+                    # a rebuild replaced the prompt (#1208 followup:
+                    # turn-start replay estimated against a post-fold
+                    # measurement deflates the ratio).
                     _compaction_engine.record_usage(
                         conversation_id,
                         int(usage["prompt_tokens"]),
-                        _compaction_mod.estimate_messages(history)
-                        + _compaction_mod.estimate_messages(_other_rows),
+                        _compaction_mod.estimate_messages(messages),
                         _model_id,
                     )
                 except Exception:  # noqa: BLE001 - calibration is best-effort
@@ -6325,10 +6337,27 @@ async def _run_agent_claimed(
         except Exception:  # noqa: BLE001
             pass
         yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
+    except asyncio.CancelledError:
+        # #1208 followup: a hard abort (Stop button, client disconnect)
+        # can cancel the run at ANY await - the in-body marks only cover
+        # the cooperative exits. Record the queue hold here too, before
+        # the finally releases the claim, then let the cancellation
+        # propagate (BaseException is never swallowed; the API layer
+        # settles the stream).
+        _mark_hard_stop()
+        raise
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the
         # failure the transcript would read as if the turn never happened.
         log.exception("turn failed with model error", exc_info=e)
+        # #1208 followup: a Stop racing this error (the overflow
+        # re-raise path lands here too - ModelContextExceeded is a
+        # ModelError) must record the queue hold: cancel_agent only
+        # sets the event, and without the mark a detached notice
+        # waiting in the queue could restart the conversation after
+        # the claim releases.
+        if cancel_ev.is_set():
+            _mark_hard_stop()
         await add_message(conversation_id, "system", f"turn failed: {e}")
         async for _fev in _finalize_file_changes():
             yield _fev

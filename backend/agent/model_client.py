@@ -346,7 +346,7 @@ def strip_image_parts(messages: list) -> tuple[list, int]:
     return out, stripped
 
 
-def strip_image_parts_live(*groups: list) -> tuple[list, ...]:
+def strip_image_parts_live(*groups: list) -> tuple[tuple[list, ...], int]:
     """#1208 review: strip each group in place, PRESERVING dict identity.
 
     ``strip_image_parts`` copies EVERY dict with list content - even a
@@ -356,9 +356,12 @@ def strip_image_parts_live(*groups: list) -> tuple[list, ...]:
     longer matches and the next rebuild drops the message's content
     (queued-skill instructions lost). Here a dict is copied ONLY when it
     actually loses image parts; unchanged dicts are passed through as
-    the same objects. Pure function; returns the groups in order.
+    the same objects. Pure function. Returns ``((stripped_groups...),
+    total_images_stripped)`` so a caller stripping one list gets the
+    stripped list and the count in one call.
     """
     out_groups: list[list] = []
+    stripped_total = 0
     for group in groups:
         new_group: list = []
         for m in group:
@@ -367,12 +370,13 @@ def strip_image_parts_live(*groups: list) -> tuple[list, ...]:
                 isinstance(p, dict) and p.get("type") == "image_url"
                 for p in content
             ):
-                stripped_m, _ = strip_image_parts([m])
+                stripped_m, n = strip_image_parts([m])
+                stripped_total += n
                 new_group.append(stripped_m[0])
             else:
                 new_group.append(m)
         out_groups.append(new_group)
-    return tuple(out_groups)
+    return tuple(out_groups), stripped_total
 
 
 # llama.cpp (and friends) send zero response bytes until prompt prefill
