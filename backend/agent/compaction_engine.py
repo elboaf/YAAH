@@ -855,6 +855,27 @@ async def run_compaction(
             conversation_id, int(prompt_tokens), trigger, keep,
             fixed_prompt_cost, history_estimate, ratio,
         )
+        # #1212: the trigger fired and the user should see it tried - the
+        # chip opens and closes as a failed call (no summary was made).
+        if emit_status:
+            _call_id = f"compact-{conversation_id}-{phase}"
+            emit_status({
+                "type": "tool_start",
+                "name": "compact_history",
+                "call_id": _call_id,
+                "args": {"phase": phase, "prompt_tokens": int(prompt_tokens)},
+            })
+            emit_status({
+                "type": "tool_result",
+                "name": "compact_history",
+                "call_id": _call_id,
+                "result": {
+                    "error": "the cut found nothing to fold - the "
+                             "turn continues with the full history",
+                    "output": "fold not applied - the cut found nothing to "
+                              "fold, the turn continues with the full history",
+                },
+            })
         return None, None
     _no_fold.pop(conversation_id, None)
 
@@ -895,13 +916,67 @@ async def run_compaction(
     # security header and the prior summary are structurally undroppable.
     plan = FoldPlan.build(fold_rows).with_prior_summary(prior_summary)
 
+    # #1212: the fold's lifecycle goes on the wire as tool-style events
+    # (name "compact_history", UI-only - never persisted, never replayed).
+    # The chip renders while the summary call runs; the trim retries inside
+    # _summarize_with_degradation report through on_progress.
+    _lifecycle_call_id = f"compact-{conversation_id}-{phase}"
+    _folded_rounds = len(plan.rounds)
+    if emit_status:
+        emit_status({
+            "type": "tool_start",
+            "name": "compact_history",
+            "call_id": _lifecycle_call_id,
+            "args": {
+                "phase": phase,
+                "prompt_tokens": int(prompt_tokens),
+                "rounds_folding": _folded_rounds,
+                "watermark": int(watermark),
+            },
+        })
+        emit_status({
+            "type": "tool_progress",
+            "name": "compact_history",
+            "call_id": _lifecycle_call_id,
+            "chunk": f"summarizing {_folded_rounds} round"
+                     f"{'' if _folded_rounds == 1 else 's'}…",
+        })
+    _fold_started = asyncio.get_running_loop().time()
+
+    def _on_progress(chunk: str) -> None:
+        if emit_status:
+            emit_status({
+                "type": "tool_progress",
+                "name": "compact_history",
+                "call_id": _lifecycle_call_id,
+                "chunk": chunk,
+            })
+
     summary = await _summarize_with_degradation(
-        model_client, plan, model_override, cancel_ev
+        model_client, plan, model_override, cancel_ev,
+        on_progress=_on_progress,
     )
     # #884: an empty or whitespace-only summary is a summarizer failure —
     # persisting it would let load_history drop the folded rows without
     # injecting any summary. Reject it before applying the fold.
     if summary is None or not summary.strip():
+        if emit_status:
+            emit_status({
+                "type": "tool_result",
+                "name": "compact_history",
+                "call_id": _lifecycle_call_id,
+                # `output` carries the headline for the UI's error chip:
+                # it renders result.output verbatim when present.
+                "result": {
+                    "error": "the summary call failed - the turn "
+                             "continues with the full history",
+                    "output": "fold not applied - the summary call failed, "
+                              "the turn continues with the full history",
+                },
+                "duration_ms": int(
+                    (asyncio.get_running_loop().time() - _fold_started) * 1000
+                ),
+            })
         circuit_breaker.record_failure()
         # #1190: no fold applied - stamp the measured size on the gate so the
         # next check does not re-run on the same state (story 12). The
@@ -932,6 +1007,20 @@ async def run_compaction(
             compaction_watermark=int(watermark),
         )
     except Exception as e:  # noqa: BLE001 - compaction must not break the turn
+        if emit_status:
+            emit_status({
+                "type": "tool_result",
+                "name": "compact_history",
+                "call_id": _lifecycle_call_id,
+                "result": {
+                    "error": f"the fold could not be saved: {e}",
+                    "output": f"fold not applied - the fold could not be "
+                              f"saved: {e}",
+                },
+                "duration_ms": int(
+                    (asyncio.get_running_loop().time() - _fold_started) * 1000
+                ),
+            })
         log.warning("compaction_apply_failed: %s", e)
         return None, None
     # #1208 review: the fold is COMMITTED at this point - the summary and
@@ -954,6 +1043,29 @@ async def run_compaction(
     _last_failed_tokens.pop(conversation_id, None)
 
     if emit_status:
+        emit_status(
+            {
+                "type": "tool_result",
+                "name": "compact_history",
+                "call_id": _lifecycle_call_id,
+                "result": {
+                    # `output` is the chip's headline line: the UI renders
+                    # it verbatim (ToolCallRow) and the tape renders it as
+                    # the segment's result text.
+                    "output": (
+                        f"folded {_folded_rounds} round"
+                        f"{'' if _folded_rounds == 1 else 's'} into the "
+                        f"summary - watermark {int(watermark)}"
+                    ),
+                    "watermark": int(watermark),
+                    "rounds_folding": _folded_rounds,
+                    "prompt_tokens": int(prompt_tokens),
+                },
+                "duration_ms": int(
+                    (asyncio.get_running_loop().time() - _fold_started) * 1000
+                ),
+            }
+        )
         emit_status(
             {
                 "type": "compaction",
@@ -980,6 +1092,7 @@ async def _summarize_with_degradation(
     plan: FoldPlan,
     model_override: str | None,
     cancel_ev,
+    on_progress=None,
 ) -> str | None:
     """Summarize with progressive trimming if the request is too large.
 
@@ -991,9 +1104,13 @@ async def _summarize_with_degradation(
     circuit breaker). A user Stop during the summary cancels the request and
     propagates ModelCancelled (not a summarizer failure), so the turn can end
     cleanly.
+
+    #1212: ``on_progress`` (a sync ``str -> None`` callback or None) reports
+    every trim retry, so the UI's compaction chip can show the retry loop
+    instead of going silent through it.
     """
     base = plan
-    for _ in range(_MAX_TRIM_RETRIES):
+    for _attempt in range(_MAX_TRIM_RETRIES):
         try:
             return await _summary_call(
                 model_client, base.render(), model_override, cancel_ev
@@ -1033,7 +1150,25 @@ async def _summarize_with_degradation(
                 excess = max(1, int(_typed_request) - ceiling)
             else:
                 excess = _excess_tokens(base.render(), ceiling)
-            base = _plan_trimmed_by(base, excess)
+            # #1212: report the trim before applying it - the retry loop is
+            # the moment the UI chip would otherwise go silent. The trimmed
+            # plan is computed ONCE (the old shape called
+            # _plan_trimmed_by twice per retry to learn the drop count).
+            _rounds_before = base.transcript_rounds
+            _next = _plan_trimmed_by(base, excess)
+            if on_progress:
+                _dropped = (
+                    _rounds_before - _next.transcript_rounds
+                    if _next is not None
+                    else _rounds_before
+                )
+                on_progress(
+                    f"summary too large ({_typed_request or '?'} > "
+                    f"{ceiling}) - dropped {_dropped} round"
+                    f"{'' if _dropped == 1 else 's'}, "
+                    f"retry {_attempt + 1}/{_MAX_TRIM_RETRIES}…"
+                )
+            base = _next
             if base is None:
                 return None  # could not shrink further
     return None

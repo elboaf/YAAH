@@ -668,6 +668,7 @@ function toolGlyph(name: string): string {
   if (name === 'web_fetch') return '☰'
   if (name === 'view_image') return '▣'
   if (name.startsWith('memory_')) return '⌘'
+  if (name === 'compact_history') return '⇥'
   return '⚙'
 }
 
@@ -683,6 +684,7 @@ function toolGlyphColor(name: string): string {
   if (name === 'view_image') return 'text-pink-400'
   if (name === 'edit_file' || name === 'write_file') return 'text-amber-400'
   if (name.startsWith('memory_')) return 'text-lime-400'
+  if (name === 'compact_history') return 'text-violet-400'
   return 'text-zinc-400'
 }
 
@@ -884,6 +886,12 @@ export function tapeChunkForEvent(ev: AgentEvent, elapsed?: string): string | nu
   }
   if (ev.type === 'tool_start') {
     const a = (ev.args ?? {}) as Record<string, unknown>
+    // #1213: the fold's lifecycle chip - name it "context fold" on the
+    // tape so the line reads as what it is, not as a model tool call.
+    if (ev.name === 'compact_history') {
+      const phase = typeof a.phase === 'string' ? ` (${a.phase})` : ''
+      return oneLine(`\n▸ context fold${phase}`) + '    '
+    }
     const head =
       typeof a.command === 'string'
         ? `${ev.name} ${a.command}`
@@ -1751,6 +1759,29 @@ const MessageView = memo(function MessageView({ msg, live }: { msg: ChatMessage;
         return (
           <div className="pl-3">
             <div className="font-mono text-[11px] text-sky-300/90">◆ {note}</div>
+          </div>
+        )
+      }
+    } catch {
+      // not JSON - fall through
+    }
+    // #1213: a context fold - the persistent marker of what the model can
+    // still see after the history was compacted into a summary. The chip
+    // pair (compact_history) shows the fold AS it happens; this row keeps
+    // the record after the turn ends.
+    try {
+      const parsed: unknown = JSON.parse(msg.content)
+      if (parsed && typeof parsed === 'object' && 'compaction' in (parsed as object)) {
+        const c = (parsed as { compaction: { phase?: string; prompt_tokens?: number; rounds_folding?: number } }).compaction
+        const bits: string[] = []
+        if (c.rounds_folding) bits.push(`${c.rounds_folding} round${c.rounds_folding === 1 ? '' : 's'} folded`)
+        if (c.prompt_tokens) bits.push(`${(c.prompt_tokens / 1000).toFixed(0)}k tokens folded`)
+        if (c.phase) bits.push(c.phase)
+        return (
+          <div className="pl-3">
+            <div className="font-mono text-[11px] text-violet-300/90">
+              ◆ context folded{bits.length ? `: ${bits.join(' · ')}` : ''}
+            </div>
           </div>
         )
       }
@@ -9745,6 +9776,25 @@ export function Composer({
         role: 'system',
         content: JSON.stringify({ note: ev.text ?? '' }),
       })
+    } else if (ev.type === 'compaction') {
+      // #1213: a context fold committed. The chip pair (compact_history
+      // tool_start/tool_result) already showed the fold AS it happened;
+      // this event is the persistent record - a system note that survives
+      // the turn, plus a context-endpoint refresh so the pill drops to
+      // the post-fold number without waiting for the next model call.
+      appendRawMessage(bufKey, {
+        id: `compaction-${Date.now()}`,
+        role: 'system',
+        content: JSON.stringify({
+          compaction: {
+            phase: (ev as { phase?: string }).phase ?? '',
+            prompt_tokens: ev.prompt_tokens ?? null,
+            watermark: (ev as { watermark?: number }).watermark ?? null,
+          },
+        }),
+      })
+      const compConvId = Number(bufKey)
+      if (Number.isInteger(compConvId) && compConvId > 0) refreshContext(compConvId)
     } else if (ev.type === 'goal') {
       // #844: the post-turn completion verifier rejected a natural
       // completion. Flush iteration 1's text, surface the verifier's verdict
