@@ -104,7 +104,9 @@ async def test_cancel_propagates_never_falls_back():
 async def test_empty_stream_falls_back_to_non_stream():
     # A stream that committed nothing (empty content) takes the fallback -
     # YCode's "nothing committed" gate.
-    def _empty():
+    def _empty(_texts):
+        # Accept the factory argument _FakeMC.chat passes (the test's point
+        # is a clean EOF with nothing committed, not a TypeError).
         async def gen():
             yield {"type": "finish", "reason": "stop"}
         return gen()
