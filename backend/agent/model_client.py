@@ -202,15 +202,15 @@ def _raise_or_plain_model_error(status: int, body: str) -> None:
     plain ModelError - an overflow error must never be mistaken for a real
     bad request (story 10)."""
     if _looks_like_image_rejection(status, body):
-        raise ModelImageRejected(f"Model API error {status}: {body}")
+        raise ModelImageRejected(f"Model API error {status}: {body[:500]}")
     overflow = classify_context_overflow(status, body)
     if overflow is not None:
         raise ModelContextExceeded(
-            f"Model API error {status}: {body}",
+            f"Model API error {status}: {body[:500]}",
             request_tokens=overflow["request_tokens"],
             limit=overflow["limit"],
         )
-    raise ModelError(f"Model API error {status}: {body}")
+    raise ModelError(f"Model API error {status}: {body[:500]}")
 
 
 # Image-input rejection markers (issue #428). Matched against the raw error
@@ -667,11 +667,14 @@ async def chat(
                 started,
             ) from e
         if r.status_code != 200:
-            body = r.text[:500]
-            # Issue #428 (image rejection) and #1191 (context overflow):
-            # classified so the caller can run the matching recovery
-            # instead of burning the byte-identical infra retry.
-            _raise_or_plain_model_error(r.status_code, body)
+            # #1208 review: classify the FULL body - the 500-char cut
+            # belongs to the DISPLAYED message only. A provider error
+            # with a long diagnostic field before the overflow code /
+            # phrase produced an invalid JSON cut and a marker-less
+            # text check, so an overflow raised as plain ModelError and
+            # the loop burned a byte-identical retry on the same
+            # oversized prompt.
+            _raise_or_plain_model_error(r.status_code, r.text)
         data = r.json()
         log.info("model reply: finish=%s tool_calls=%d",
                  (data.get("choices") or [{}])[0].get("finish_reason"),
@@ -767,7 +770,9 @@ async def _stream_gen(
                 body = (await r.aread()).decode("utf-8", errors="replace")
                 # Issue #428 / #1191: same classification as the
                 # non-streaming path - one detector, both call paths.
-                _raise_or_plain_model_error(r.status_code, body[:500])
+                # #1208 review: full body for classification (see the
+                # non-streaming site); the cut is display-only.
+                _raise_or_plain_model_error(r.status_code, body)
 
             async for line in r.aiter_lines():
                 if not line.startswith("data: "):

@@ -2697,6 +2697,7 @@ async def rebuild_after_mid_turn_fold(
     cancel_ev,
     live_msgs: list | None = None,
     strip_replayed: bool = False,
+    replay_out: list | None = None,
 ) -> list | None:
     """Rebuild the in-memory prompt after a mid-turn fold (#1190).
 
@@ -2833,6 +2834,13 @@ async def rebuild_after_mid_turn_fold(
     # dicts and undo the registry preservation this rebuild just did.
     if strip_replayed:
         replayed, _ = model_client.strip_image_parts(replayed)
+    # #1208 review: hand the LIVE replay back to the caller - the
+    # slotcache save must fingerprint the replay the turn actually ran
+    # with after the fold, not the turn-start one (a stale fingerprint
+    # made the next turn's chain check reject the bin and fall back to
+    # the base).
+    if replay_out is not None:
+        replay_out[:] = replayed
     return (
         head
         + ([_skill_tail_obj] if _skill_tail_obj is not None else [])
@@ -3843,13 +3851,12 @@ async def _run_agent_claimed(
     # every row persisted before the call that reported it.
     _last_measured: int | None = None
     _measured_row_count = 0
-    # #1208 review: a committed fold whose prompt rebuild failed - the
-    # check retries the rebuild at the top of every step until it
-    # succeeds (re-running the engine is pointless: its monotonic gate
-    # and watermark floor return (None, None) on the already-committed
-    # state, so without this retry the pre-fold prompt would ride until
-    # turn end while the note claims a folded retry).
     _pending_fold_rebuild = False
+    # #1208 review: the replay the turn's prompt currently represents -
+    # the turn-start replay until a fold's rebuild replaces it. The
+    # slotcache save fingerprints THIS (a stale fingerprint made the
+    # next turn's chain check reject the saved bin).
+    _active_replay_box: list = []
     # #1191: the reactive-compact bounds - at most 2 reactive folds per
     # model step, at most 3 per TURN. The turn counter lives OUTSIDE the
     # step loop (#1207 review: inside it, every tool step got a fresh
@@ -3899,6 +3906,7 @@ async def _run_agent_claimed(
                             cancel_ev,
                             live_msgs=_live_msgs,
                             strip_replayed=(_image_strip_note is not None),
+                            replay_out=_active_replay_box,
                         )
                         if _retried is not None:
                             messages[:] = _retried
@@ -4020,6 +4028,7 @@ async def _run_agent_claimed(
                                 cancel_ev,
                                 live_msgs=_live_msgs,
                                 strip_replayed=(_image_strip_note is not None),
+                                replay_out=_active_replay_box,
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
@@ -4662,6 +4671,7 @@ async def _run_agent_claimed(
                                 cancel_ev,
                                 live_msgs=_live_msgs,
                                 strip_replayed=(_image_strip_note is not None),
+                                replay_out=_active_replay_box,
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
@@ -4743,6 +4753,7 @@ async def _run_agent_claimed(
                             cancel_ev,
                             live_msgs=_live_msgs,
                             strip_replayed=(_image_strip_note is not None),
+                            replay_out=_active_replay_box,
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
@@ -4909,6 +4920,8 @@ async def _run_agent_claimed(
                             _fold_tail_msgs,
                             cancel_ev,
                             live_msgs=_live_msgs,
+                            strip_replayed=(_image_strip_note is not None),
+                            replay_out=_active_replay_box,
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
@@ -5229,7 +5242,17 @@ async def _run_agent_claimed(
                                 # conversation the turn ran with, so the
                                 # next gate can content-verify the bin on
                                 # load.
-                                history=history,
+                                # #1208 review: the ACTIVE replay - a
+                                # mid-turn fold's rebuild replaces the
+                                # turn-start replay, and fingerprinting the
+                                # stale one made the next turn's chain
+                                # check reject the saved bin and fall back
+                                # to the base for that turn.
+                                history=(
+                                    _active_replay_box[0]
+                                    if _active_replay_box
+                                    else history
+                                ),
                             )
                         ),
                         cancel_ev,
