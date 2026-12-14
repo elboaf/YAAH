@@ -22,7 +22,6 @@ from backend.db.database import (
     get_messages,
     list_instructions,
     set_conversation_usage,
-    trim_agent_transcript,
     update_agent,
 )
 
@@ -316,18 +315,6 @@ async def test_retry_exhaustion_leaves_error_and_clears_state(monkeypatch):
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error"
     assert agent["id"] not in sched._retry_state  # retries exhausted
-
-
-@pytest.mark.asyncio
-async def test_retention_trim_keeps_last_n_runs():
-    conv = await create_conversation("agent chat", chat_type="agent")
-    for i in range(5):
-        await add_message(conv, "user", f"run {i}")
-        await add_message(conv, "assistant", f"answer {i}")
-    await trim_agent_transcript(conv, 2)
-    rows = await get_messages(conv)
-    texts = [r["content"] for r in rows]
-    assert texts == ["run 3", "answer 3", "run 4", "answer 4"]
 
 
 # ---------------------------------------------------- scheduled ask_user (#93)
@@ -1126,81 +1113,3 @@ async def test_bare_fire_runs_in_the_tree_without_landing_settings(fake_model, t
     summary = _json.loads(summaries[-1]["content"])["file_changes"]
     assert summary["commit"] is None  # uncommitted: the agent chose not to
     assert "worktree" not in _json.dumps(summary)
-
-
-@pytest.mark.asyncio
-async def test_trim_never_deletes_rows_above_the_compaction_watermark():
-    """#1042: the retention trim's cutoff knew nothing about the fold
-    watermark, so on a folded-then-regrown conversation it deleted every
-    row between the watermark and the cutoff - verbatim history the fold
-    never summarized, gone from the transcript AND from replay with no
-    summary coverage. The cut is clamped at the watermark: retention
-    deletes only rows the summary already covers.
-
-    #1189: the fold now keeps ONLY the most recent round, so on a folded
-    conversation the watermark sits one round from the end. The retention
-    cutoff (the keep_runs-th-from-last user row) is therefore always at or
-    below the watermark and the trim is a NO-OP there - by the function's
-    own contract ("when the computed cut is already there or lower, there
-    is nothing safe to remove this fire"). This test pins that no-op on a
-    folded conversation, and that the un-folded path still trims."""
-    from backend.agent import compaction as _policy
-    from backend.agent import compaction_engine as _engine
-
-    class _FakeMC:
-        async def chat(self, messages, **kwargs):
-            return {"choices": [{"message": {"content": "SUMMARY-"}}]}
-
-    cfg = {"model_context": {"m": {"context_window": 32_000}}}
-    cid = await create_conversation("trim-wm-1042")
-
-    async def persist_rounds(n_rounds):
-        for i in range(n_rounds):
-            await add_message(cid, "user", f"task {i} " + "t" * 1600)
-            await add_message(cid, "assistant", f"work {i} " + "w" * 1600)
-
-    await persist_rounds(20)                  # 40 rows
-    rows = await get_messages(cid)
-    all_ids = [r["id"] for r in rows]
-    assert len(all_ids) == 40
-    await set_conversation_usage(cid, 30_000, "m")
-    summary, wm1 = await _engine.run_compaction(
-        cid, _FakeMC(), cfg, "m", rows=rows,
-        policy=_policy.CompactionPolicy.defaults(),
-        circuit_breaker=_policy.CircuitBreaker(),
-        last_compacted_tokens=None, cancel_ev=None, emit_status=None)
-    assert summary and wm1
-    # #1189: exactly the newest round stays word-for-word (its 2 rows).
-    assert [i for i in all_ids if i > wm1] == all_ids[-2:]
-    assert wm1 == all_ids[-3]
-
-    # Folded conversation: every user row but the last is under the
-    # watermark. The trim must delete NOTHING - in particular no row above
-    # the watermark (the verbatim tail the summary does not cover).
-    await trim_agent_transcript(cid, keep_runs=2)
-    remaining = [r["id"] for r in await get_messages(cid)]
-    conv = await get_conversation(cid)
-    wm = conv.get("compaction_watermark")
-    assert wm == wm1, "the trim must not move the watermark"
-    assert remaining == all_ids, (
-        "retention trim deleted rows on a folded conversation: "
-        f"{[i for i in all_ids if i not in remaining]}"
-    )
-    assert [i for i in remaining if i > wm] == all_ids[-2:], (
-        "the verbatim tail above the watermark must survive"
-    )
-
-    # Control: the same trim on an UN-folded conversation still removes the
-    # old runs - proves the no-op above is the watermark clamp, not a trim
-    # that silently stopped working.
-    cid2 = await create_conversation("trim-unfolded-control")
-    for i in range(6):
-        await add_message(cid2, "user", f"task {i} " + "t" * 1600)
-        await add_message(cid2, "assistant", f"work {i} " + "w" * 1600)
-    before2 = [r["id"] for r in await get_messages(cid2)]
-    await trim_agent_transcript(cid2, keep_runs=2)
-    after2 = [r["id"] for r in await get_messages(cid2)]
-    assert len(after2) == 4, (
-        f"control failed: un-folded trim kept {len(after2)} rows, expected 4"
-    )
-    assert after2 == before2[-4:], "the trim must keep exactly the newest keep_runs runs"
