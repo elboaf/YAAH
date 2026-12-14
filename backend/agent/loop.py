@@ -2713,18 +2713,6 @@ def _replay_rows(
                 # tool_call_id") — skip it instead of poisoning every turn.
                 continue
             answered_call_ids.add(tc_id)
-            # #1215: the tool NAME rides on the replayed message (the
-            # persisted tool_calls column carries [{"id", "name"}]) so the
-            # microcompact pass can apply YCode's compactable-tool set to
-            # the replayed shape. OpenAI ignores unknown message fields, so
-            # this is inert for every provider that does not know it.
-            tool_name = ""
-            _meta = r.get("tool_calls")
-            if isinstance(_meta, list):
-                for _tc in _meta:
-                    if isinstance(_tc, dict) and _tc.get("name"):
-                        tool_name = str(_tc["name"])
-                        break
             content = r["content"] or ""
             if r.get("images") and images_from_rel:
                 # tool-attached image (view_image): replay as parts so a
@@ -2744,12 +2732,18 @@ def _replay_rows(
                     if not isinstance(text, str):
                         text = json.dumps(text.get("note", "[image]"))
                     content = _parts_with_images(text, r["images"])
+            # #1215 review: tool_name rides on the PERSISTED row (what
+            # microcompact's collector reads) - it must NOT ride on the
+            # replayed message. The prefix-stability tests pin the exact
+            # wire shape (a changed tool-message dict invalidates the
+            # provider's prompt cache just as surely as changed text), and
+            # no provider needs the field: the tool call's name lives on
+            # the preceding assistant message's tool_calls.
             out.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc_id or "",
                     "content": content,
-                    **({"tool_name": tool_name} if tool_name else {}),
                 }
             )
         # system rows skipped; we inject our own system prompt fresh each turn
