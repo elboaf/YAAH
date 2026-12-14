@@ -378,6 +378,17 @@ async def test_stop_during_mid_turn_summary_settles_stopped(monkeypatch):
     assert not any(e["type"] == "done" for e in out)
     conv = await get_conversation(cid)
     assert conv["compaction_watermark"] is None
+    # #1215 review: the fold chip must be SETTLED, not left pulsing. The
+    # cancelled summary emits a terminal tool_result for the started
+    # lifecycle before ModelCancelled propagates - the frontend settles
+    # only subagent chips on "stopped", so without this the fold chip's
+    # elapsed indicator would run forever.
+    results = [
+        e for e in out
+        if e.get("type") == "tool_result" and e.get("name") == "compact_history"
+    ]
+    assert results, f"no terminal chip result on cancel: {out[-5:]}"
+    assert results[-1].get("result", {}).get("cancelled") is True
 
 
 @pytest.mark.asyncio

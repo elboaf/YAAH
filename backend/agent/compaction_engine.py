@@ -94,6 +94,11 @@ _SECURITY_HINTS = (
 # moment the rendered plan fits.
 _MAX_TRIM_RETRIES = 8
 
+# #1215 review: per-attempt lifecycle id sequence (the fold chip's call_id
+# must be unique per attempt - a failed reactive fold and its escalation
+# share conversation + phase, and the frontend dedupes by call_id).
+_lifecycle_seq = 0
+
 # #1043: the measurement the engine ACTUALLY gated on, per conversation.
 # The loop's gate stamp must record THIS value, not its own pre-engine
 # snapshot: the column is written after every model call by a
@@ -1007,7 +1012,20 @@ async def run_compaction(
     # (name "compact_history", UI-only - never persisted, never replayed).
     # The chip renders while the summary call runs; the trim retries inside
     # _summarize_with_degradation report through on_progress.
-    _lifecycle_call_id = f"compact-{conversation_id}-{phase}"
+    #
+    # #1215 review: the id must be UNIQUE PER ATTEMPT. A failed reactive
+    # fold and the escalation that follows share the conversation AND the
+    # phase, so the old f"compact-{cid}-{phase}" gave both attempts the
+    # same call_id: the frontend keeps the same assistant message and
+    # rejects the second tool_start as a duplicate (src/store.ts), leaving
+    # only the FAILED chip visible while the successful fold ran silently.
+    # A process-lifetime counter (not id(plan) - CPython may reuse a
+    # recycled object's address) keeps every attempt's chip distinct.
+    global _lifecycle_seq
+    _lifecycle_seq += 1
+    _lifecycle_call_id = (
+        f"compact-{conversation_id}-{phase}-{_lifecycle_seq}"
+    )
     _folded_rounds = len(plan.rounds)
     if emit_status:
         emit_status({
@@ -1039,10 +1057,34 @@ async def run_compaction(
                 "chunk": chunk,
             })
 
-    summary = await _summarize_with_degradation(
-        model_client, plan, model_override, cancel_ev,
-        on_progress=_on_progress,
-    )
+    # #1215 review: settle the lifecycle chip before a cancellation
+    # propagates. If Stop interrupts the summary await, ModelCancelled
+    # bypasses every tool_result emission below - the loop emits "stopped",
+    # but the frontend settles only subagent chips, not this generic one
+    # (src/store.ts), so its elapsed indicator and pulse would stay active
+    # forever. Emit a cancelled terminal result first; the fold is NOT
+    # applied and NO summarizer failure is recorded on this path.
+    try:
+        summary = await _summarize_with_degradation(
+            model_client, plan, model_override, cancel_ev,
+            on_progress=_on_progress,
+        )
+    except ModelCancelled:
+        if emit_status:
+            emit_status({
+                "type": "tool_result",
+                "name": "compact_history",
+                "call_id": _lifecycle_call_id,
+                "result": {
+                    "cancelled": True,
+                    "output": "fold cancelled - the turn continues with "
+                              "the full history",
+                },
+                "duration_ms": int(
+                    (asyncio.get_running_loop().time() - _fold_started) * 1000
+                ),
+            })
+        raise
     # #884: an empty or whitespace-only summary is a summarizer failure —
     # persisting it would let load_history drop the folded rows without
     # injecting any summary. Reject it before applying the fold.

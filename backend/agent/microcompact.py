@@ -143,7 +143,25 @@ def _row_is_error(rows_row: dict) -> bool:
         parsed = json.loads(content)
     except (json.JSONDecodeError, TypeError, ValueError):
         return False
-    return isinstance(parsed, dict) and "error" in parsed
+    if not isinstance(parsed, dict):
+        return False
+    if "error" in parsed:
+        return True
+    # #1215 review: YAAH's shell tools (bash/powershell) report failure as
+    # {"exit_code": -1|nonzero, "output": ..., "timed_out": ...} - there is
+    # no top-level "error" key, so the JSON check alone let FAILED command
+    # results through the filter and cleared their diagnostics. A nonzero
+    # exit code or a timed-out run is a failure (YCode keeps error results);
+    # a successful run (exit_code 0, not timed out) stays eligible.
+    if "exit_code" in parsed:
+        try:
+            if int(parsed.get("exit_code") or 0) != 0:
+                return True
+        except (TypeError, ValueError):
+            return True
+        if parsed.get("timed_out") is True:
+            return True
+    return False
 
 
 def _tool_name(rows_row: dict) -> str:
@@ -218,15 +236,19 @@ def maybe_microcompact_rows(
     if not conf["enabled"]:
         return rows, None
 
-    if trigger_tokens is not None and conf["threshold_tokens"] is not None:
+    # #1215 review: an EXPLICIT thresholdTokens config is honored even when
+    # the context window is unresolved (trigger_tokens None) - the pressure
+    # trigger must still run against the configured value. The default
+    # threshold needs trigger_tokens to derive from; without it there is
+    # nothing to pressure against (the idle trigger still applies).
+    threshold = None
+    if conf["threshold_tokens"] is not None:
         try:
             threshold = int(conf["threshold_tokens"])
         except (TypeError, ValueError):
-            threshold = build_default_microcompact_threshold(int(trigger_tokens))
-    elif trigger_tokens is not None:
+            threshold = None
+    if threshold is None and trigger_tokens is not None:
         threshold = build_default_microcompact_threshold(int(trigger_tokens))
-    else:
-        threshold = None
 
     triggered = False
     if idle:
@@ -317,4 +339,4 @@ def anchor_now() -> str:
     timestamps use."""
     return datetime.datetime.now(
         datetime.timezone.utc
-    ).strftime("%Y-%m-%d %H:%M:%S")
+    ).strftime("%Y-%m-%d %H:%M:%S")

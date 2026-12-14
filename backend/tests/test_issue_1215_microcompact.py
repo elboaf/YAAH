@@ -161,6 +161,50 @@ def test_error_results_are_never_cleared():
     assert 3 not in cleared_ids
 
 
+def test_failed_shell_results_are_never_cleared():
+    """#1215 review: YAAH's shell tools report failure as a nonzero
+    exit_code (or timed_out), never an "error" key - a failed command's
+    diagnostics must survive the clearing like any other error result."""
+    rows = _big_transcript(n_groups=8)
+    for r in rows:
+        if r["id"] == 3:
+            r["content"] = '{"exit_code": 1, "output": "command failed", "timed_out": false}'
+        if r["id"] == 6:
+            r["content"] = '{"exit_code": 0, "output": "timed out run", "timed_out": true}'
+        if r["id"] == 9:
+            # A SUCCESSFUL shell result stays eligible for clearing.
+            r["content"] = '{"exit_code": 0, "output": "ok", "timed_out": false}'
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=100, estimated_tokens=50_000,
+        cfg={"microcompact": {"keepRecentToolResults": 1}},
+    )
+    assert payload is not None
+    cleared_ids = {r["id"] for r in out
+                   if r["content"] == mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE}
+    assert 3 not in cleared_ids
+    assert 6 not in cleared_ids
+    assert 9 in cleared_ids
+
+
+def test_explicit_threshold_works_without_context_window():
+    """#1215 review: an explicit thresholdTokens config must fire the
+    pressure trigger even when the caller could not resolve a context
+    window (trigger_tokens None) - the configured value is authoritative;
+    only the DEFAULT threshold needs trigger_tokens to derive from."""
+    rows = _big_transcript(n_groups=8)
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=None, estimated_tokens=50_000,
+        cfg={"microcompact": {"thresholdTokens": 1000}},
+    )
+    assert payload is not None, "the explicit threshold was ignored"
+    # Below the explicit threshold with no window: no trigger.
+    out2, payload2 = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=None, estimated_tokens=500,
+        cfg={"microcompact": {"thresholdTokens": 1000}},
+    )
+    assert payload2 is None
+
+
 def test_media_results_are_never_cleared():
     rows = _big_transcript(n_groups=8)
     for r in rows:

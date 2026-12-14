@@ -203,6 +203,63 @@ async def test_run_compaction_nothing_measured_returns_none():
 
 
 @pytest.mark.asyncio
+async def test_lifecycle_call_id_unique_per_attempt():
+    """#1215 review: a failed reactive fold and the escalation that follows
+    share conversation AND phase. The old f"compact-{cid}-{phase}" gave
+    both attempts the same call_id, and the frontend rejects the second
+    tool_start as a duplicate - the successful fold's chip never rendered.
+    Every attempt must get a distinct lifecycle id.
+
+    Two attempts on TWO fresh conversations (a second attempt on the same
+    conversation would hit the prior-watermark floor and fold nothing -
+    the point of the test is the call_id, not the fold window)."""
+    ids: list[str] = []
+
+    class _FakeMC:
+        async def chat(self, messages, **kwargs):
+            return {
+                "choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]
+            }
+
+    def _emit(e):
+        if e.get("type") == "tool_start" and e.get("name") == "compact_history":
+            ids.append(e.get("call_id"))
+
+    cfg = {"model_context": {"m": {"context_window": 10000}}}
+    for attempt in range(2):
+        cid = await create_conversation(f"fold-ids-{attempt}")
+        long_content = "x " * 1000
+        for mid, role, content in [
+            (1, "user", "task one"),
+            (2, "assistant", long_content),
+            (3, "tool", "tool result one"),
+            (4, "assistant", long_content),
+            (5, "user", "task two"),
+            (6, "assistant", long_content),
+        ]:
+            await loop_mod.add_message(cid, role, content)
+        await set_conversation_usage(cid, 120_000, "m")
+        summary, watermark = await _engine.run_compaction(
+            cid,
+            _FakeMC(),
+            cfg,
+            "m",
+            rows=await get_messages(cid),
+            policy=_policy.CompactionPolicy.defaults(),
+            circuit_breaker=_policy.CircuitBreaker(),
+            last_compacted_tokens=None,
+            cancel_ev=None,
+            emit_status=_emit,
+            # phase="reactive" is the one phase exempt from the monotonic
+            # same-size gate (a reactive trigger IS this exact size).
+            phase="reactive",
+        )
+        assert summary == "<summary>FOLDED</summary>"
+    assert len(ids) == 2, f"expected two lifecycle starts, got {ids}"
+    assert ids[0] != ids[1], "two fold attempts shared one lifecycle id"
+
+
+@pytest.mark.asyncio
 async def test_run_compaction_over_trigger_folds():
     cid = await create_conversation("fold-me")
     # Seed a long history. The recent rounds carry enough content that the
