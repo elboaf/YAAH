@@ -707,6 +707,14 @@ async def test_trim_retry_reports_progress_before_each_attempt():
                     request_tokens=120_000,
                     limit=10_000,
                 )
+            if kwargs.get("stream"):
+                # #1215: the summary call streams; the rejection above is
+                # raised at stream START (the real chat raises before the
+                # iterator is returned), so the stream path never begins.
+                async def _ok_stream():
+                    yield {"type": "content", "text": "<summary>FOLDED</summary>"}
+                    yield {"type": "finish", "reason": "stop"}
+                return _ok_stream()
             return {
                 "choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]
             }

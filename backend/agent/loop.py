@@ -2713,6 +2713,18 @@ def _replay_rows(
                 # tool_call_id") — skip it instead of poisoning every turn.
                 continue
             answered_call_ids.add(tc_id)
+            # #1215: the tool NAME rides on the replayed message (the
+            # persisted tool_calls column carries [{"id", "name"}]) so the
+            # microcompact pass can apply YCode's compactable-tool set to
+            # the replayed shape. OpenAI ignores unknown message fields, so
+            # this is inert for every provider that does not know it.
+            tool_name = ""
+            _meta = r.get("tool_calls")
+            if isinstance(_meta, list):
+                for _tc in _meta:
+                    if isinstance(_tc, dict) and _tc.get("name"):
+                        tool_name = str(_tc["name"])
+                        break
             content = r["content"] or ""
             if r.get("images") and images_from_rel:
                 # tool-attached image (view_image): replay as parts so a
@@ -2737,6 +2749,7 @@ def _replay_rows(
                     "role": "tool",
                     "tool_call_id": tc_id or "",
                     "content": content,
+                    **({"tool_name": tool_name} if tool_name else {}),
                 }
             )
         # system rows skipped; we inject our own system prompt fresh each turn
@@ -2922,13 +2935,105 @@ async def rebuild_after_mid_turn_fold(
     )
 
 
-async def load_history(conversation_id: int, strict_fold: bool = False) -> list:
+async def _apply_microcompact(conversation_id: int, rows: list, conv: dict) -> list:
+    """#1215: the local microcompact pass over the PERSISTED rows, at replay
+    time (YCode runs its equivalent before every auto-compact check; YAAH
+    applies it at READ time because the transcript is immutable - ADR-0004).
+
+    The trigger math is YCode's (microcompact.py): idle (> 60 min since the
+    last microcompact applied - YCode's lastAssistantCompletedAtMs anchor)
+    or token pressure (the replayed estimate >= min(0.9, trigger - 2000)
+    of the fold trigger). The fold trigger resolves through the SAME chain
+    the engine uses (context_model > model > config model). A pass that
+    applies stamps the conversation's anchor; a failure NEVER breaks replay
+    (the rows pass through un-microcompacted).
+    """
+    try:
+        from backend.agent import microcompact as _mc
+
+        conf = _mc._resolve_config(load_config())
+        cfg = dict(load_config())
+        # The model the prompt size was MEASURED on - the engine's own
+        # fallback chain (#950): context_model (the usage stamp's model)
+        # first, then the pinned model, then the config default.
+        model = (
+            conv.get("context_model")
+            or conv.get("model")
+            or cfg.get("model")
+            or ""
+        )
+        # The window resolves through the same chain the engine uses - and
+        # the engine resolves it even for an empty model id (the built-in
+        # table / probes answer), so the microcompact trigger must too: an
+        # unnamed-model conversation would otherwise never see a pressure
+        # trigger (the idle trigger still applies).
+        trigger = None
+        bare, api_base, api_key = _compaction_engine._cw.split_model_route(
+            model, cfg
+        )
+        window = await _compaction_engine._cw.get_context_window(
+            bare, cfg, api_base=api_base, api_key=api_key
+        )
+        if window:
+            eff = _compaction_mod.effective_context_window(
+                window,
+                _compaction_mod.DEFAULT_OUTPUT_RESERVE_TOKENS,
+                _compaction_mod.DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS,
+            )
+            trigger = _compaction_mod.compaction_trigger(eff)
+        idle = _mc.is_idle(
+            conv.get("microcompact_anchor_at"),
+            idle_minutes=conf["idle_threshold_minutes"],
+        )
+        estimated = (
+            _compaction_mod.estimate_messages(rows) if rows else 0
+        )
+        new_rows, payload = _mc.maybe_microcompact_rows(
+            rows,
+            trigger_tokens=trigger,
+            estimated_tokens=estimated,
+            idle=idle,
+            cfg=cfg,
+        )
+        if payload is None:
+            return rows
+        try:
+            await update_conversation(
+                conversation_id,
+                touch_updated_at=False,
+                microcompact_anchor_at=_mc.anchor_now(),
+            )
+        except Exception as e:  # noqa: BLE001 - the anchor is best-effort
+            log.warning("microcompact_anchor_write_failed: %s", e)
+        log.info(
+            "microcompact: conv %s cleared %d tool result(s) (%d -> %d est "
+            "tokens, saved %d, trigger %s)",
+            conversation_id, payload["clearedMessageCount"],
+            payload["preTokens"], payload["postTokens"],
+            payload["tokensSaved"], payload["trigger"],
+        )
+        return new_rows
+    except Exception as e:  # noqa: BLE001 - microcompact must never break replay
+        log.warning("microcompact_pass_failed: %s", e)
+        return rows
+
+
+async def load_history(conversation_id: int, strict_fold: bool = False,
+                       microcompact: bool = True) -> list:
     """Load the full conversation transcript for replay.
 
     Applies #852 fold: rows at or before the conversation's compaction
     watermark are dropped from replay and replaced by the stored fold summary
     (injected as the oldest message). The message rows themselves are never
     edited — review/export/search still read the originals.
+
+    #1215 (the YCode microcompact port): with ``microcompact=True`` (the
+    default) the replayed history ALSO goes through the local microcompact
+    pass BEFORE the fold-trigger math runs - YCode's turn loop runs
+    ``microcompactIfNeeded`` before every auto-compact check, at every model
+    step. The clearing is applied at READ time (the persisted rows are never
+    edited - ADR-0004); when it applies, the conversation's activity anchor
+    is stamped so the next idle trigger measures from THIS pass.
 
     #1208 review: ``strict_fold=True`` (the mid-turn rebuild) REQUIRES the
     committed fold metadata: a metadata-read failure raises instead of
@@ -2940,6 +3045,7 @@ async def load_history(conversation_id: int, strict_fold: bool = False) -> list:
     rows = await get_messages(conversation_id)
     watermark = None
     summary = None
+    conv = {}
     try:
         conv = await get_conversation(conversation_id) or {}
         watermark = conv.get("compaction_watermark")
@@ -2952,6 +3058,8 @@ async def load_history(conversation_id: int, strict_fold: bool = False) -> list:
         # Drop the folded rows (id <= watermark) before replaying, so the
         # replayed history carries only the recent verbatim rounds.
         rows = [r for r in rows if r.get("id") is None or r["id"] > watermark]
+    if microcompact:
+        rows = await _apply_microcompact(conversation_id, rows, conv)
     replayed = _prune_old_images(_replay_rows(rows))
     if summary:
         # Inject the fold summary as the oldest message of the replayed
@@ -3625,6 +3733,15 @@ async def _run_agent_claimed(
         _compaction_fold_watermark = None
     else:
         try:
+            # #1215 (the YCode port): the microcompact pass runs BEFORE
+            # every fold check - YCode's turn loop runs
+            # ``microcompactIfNeeded`` before ``autoCompactIfNeeded`` at
+            # every model step. It is the cheap first line (old tool-result
+            # content cleared, zero model calls); the fold below only runs
+            # when the pressure remains. The pass is applied at replay time
+            # (load_history) because the transcript is immutable; this call
+            # stamps the idle anchor and logs the clearing.
+            await _apply_microcompact(conversation_id, _compaction_raw_rows, conv or {})
             # #1212: the lifecycle events stream live through the drain
             # helper (the old shape collected them and yielded after the
             # fold returned - the UI saw nothing while the summary ran).
@@ -4057,6 +4174,13 @@ async def _run_agent_claimed(
                             )
                         )
                     if _measured is not None:
+                        # #1215: microcompact before EVERY fold check
+                        # (YCode's turn-loop order) - the cheap local pass
+                        # first, the summary fold only if the pressure
+                        # remains.
+                        await _apply_microcompact(
+                            conversation_id, _fold_rows_now, conv or {}
+                        )
                         # #1212: lifecycle events stream live (the drain
                         # helper yields them as the engine emits them).
                         _fold_box: dict = {}
@@ -4595,6 +4719,13 @@ async def _run_agent_claimed(
                     try:
                         _reactive_folds_this_step += 1
                         _reactive_folds_this_turn += 1
+                        # #1215: microcompact before the reactive fold too
+                        # (YCode's order: the local pass precedes every
+                        # auto-compact check, and the reactive path IS a
+                        # fold check).
+                        await _apply_microcompact(
+                            conversation_id, _rows_now, _conv_before_fold
+                        )
                         # #1212: lifecycle events stream live - the rescue
                         # is no longer a silent window between the overflow
                         # error and the retried request.
@@ -4952,6 +5083,12 @@ async def _run_agent_claimed(
                     _reactive_folds_this_step += 1
                     _reactive_folds_this_turn += 1
                     try:
+                        # #1215: microcompact before the escalation fold
+                        # too (YCode's order: the local pass precedes every
+                        # fold check).
+                        await _apply_microcompact(
+                            conversation_id, _rows_esc, conv or {}
+                        )
                         # #1212: lifecycle events stream live through the
                         # drain helper (the old shape collected them and
                         # yielded after the fold returned).

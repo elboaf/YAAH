@@ -143,6 +143,26 @@ class TestProviderTruthExcess:
             async def chat(self, prompt, **kwargs):
                 self.calls += 1
                 self.sizes.append(_rendered_chars(prompt) // 2)
+                if kwargs.get("stream"):
+                    # #1215: the summary call streams now - the overflow
+                    # must be raised FROM the stream (a mid-stream ModelError
+                    # is the real provider shape for a streamed request).
+                    # Only an OVERSIZED request is rejected, exactly like the
+                    # real provider: a fitting retry returns content.
+                    if self.sizes[-1] > ceiling:
+                        async def _overflow_stream():
+                            raise ModelContextExceeded(
+                                f"request ({requested} tokens) exceeds the available "
+                                f"context size ({ceiling} tokens)",
+                                request_tokens=requested,
+                                limit=ceiling,
+                            )
+                            yield  # pragma: no cover - makes this an async generator
+                        return _overflow_stream()
+
+                    async def _ok_stream():
+                        yield {"type": "content", "text": "<summary>ok</summary>"}
+                    return _ok_stream()
                 if self.sizes[-1] > ceiling:
                     raise ModelContextExceeded(
                         f"request ({requested} tokens) exceeds the available "
@@ -190,4 +210,4 @@ class TestProviderTruthExcess:
         summary = await _engine._summarize_with_degradation(
             Broken(), plan, "m", None
         )
-        assert summary is None
+        assert summary is None

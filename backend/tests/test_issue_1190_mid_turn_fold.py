@@ -87,14 +87,15 @@ class StepClient:
 
     async def chat(self, messages, tools=None, stream=False, model="",
                    effort="", **kwargs):
-        if not stream:
-            # The summary call (tool-free, non-streaming).
+        # #1215: the summary call STREAMS now (YCode's shape). It is
+        # recognisable by tools=None; the turn calls carry the tool list.
+        if tools is None:
             self.summary_calls += 1
-            return {
-                "choices": [
-                    {"message": {"content": "<analysis>a</analysis><summary>HANDOFF_MARKER</summary>"}}
-                ]
-            }
+            async def _summary_stream():
+                yield {"type": "content",
+                       "text": "<analysis>a</analysis><summary>HANDOFF_MARKER</summary>"}
+                yield {"type": "finish", "reason": "stop"}
+            return _summary_stream()
         self.calls.append([dict(m) for m in messages])
         # #1208 review: check the rejection limit BEFORE consuming a
         # scripted response - a rejected request must leave its response
@@ -302,7 +303,9 @@ async def test_failing_summary_does_not_kill_the_turn(monkeypatch):
     class BrokenSummary(StepClient):
         async def chat(self, messages, tools=None, stream=False, model="",
                        effort="", **kwargs):
-            if not stream:
+            if tools is None:
+                # #1215: the summary call streams; the failure lands at
+                # stream start (the real chat raises before the iterator).
                 self.summary_calls += 1
                 raise agent_loop.model_client.ModelError("summarizer down")
             return await super().chat(
@@ -349,9 +352,10 @@ async def test_stop_during_mid_turn_summary_settles_stopped(monkeypatch):
     class HangingSummary(StepClient):
         async def chat(self, messages, tools=None, stream=False, model="",
                        effort="", **kwargs):
-            if not stream:
+            if tools is None:
+                # #1215: the summary call streams; Stop lands while it is
+                # in flight (the engine races cancel_ev inside the call).
                 self.summary_calls += 1
-                # Simulate Stop landing while the summary is in flight.
                 ev = agent_loop._cancel_events.get(cid)
                 if ev is not None:
                     ev.set()

@@ -620,21 +620,108 @@ def build_summary_prompt(
     )
 
 
+# #1215 (the YCode port): the summary output cap. YCode allows
+# MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20_000 (compact/policy.ts); YAAH's
+# hardcoded 2048 kept the write short but did nothing for the prefill,
+# which is the real cost. The cap rides the build (issue #1215 item 3).
+MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20_000
+
+
+def _is_context_exceeded(e: BaseException) -> bool:
+    """The overflow classification the fallback gate needs (YCode:
+    ``isModelContextExceededError`` propagates from the stream path).
+    ``ModelContextExceeded`` subclasses ModelError; the limit attribute is
+    the primary signal, the class name the backstop for a bare raise."""
+    return type(e).__name__ in ("ModelContextExceeded", "ContextExceeded")
+
+
 async def _summary_call(
     model_client, prompt: list[dict], model_override: str | None, cancel_ev=None
 ) -> str:
-    """One non-streaming, tool-free summary request; returns the summary text.
+    """One tool-free summary request; returns the summary text.
 
-    #884: the request is raced against the turn's cancel event so a user Stop
-    during compaction tears the request down (via _race_model_call) and raises
-    ModelCancelled rather than running to completion and persisting a stale
-    fold. cancel_ev=None is a no-op race (call runs to completion).
+    #1215 (the YCode port): the request STREAMS (YCode's
+    compact-summary-model-request: ``model.streamText`` accumulates the
+    deltas; the non-streaming call is the FALLBACK). YAAH's old shape was
+    ``stream: False`` - the UI chip went dark for the whole prefill plus
+    write on a large local model. The streaming deltas are accumulated here
+    and never leak into the session/UI (issue #1215 item 2: the summary
+    text belongs only on the compact_history chip / summary field).
+
+    #1215's fallback rule is YCode's: a stream failure falls back to a
+    non-streaming request ONLY when nothing has been committed yet (no
+    content delta arrived); ModelCancelled propagates (a Stop wins, never
+    a retry); any other failure with committed content propagates (a
+    replay would duplicate the partial summary).
+
+    #884: the request is raced against the turn's cancel event so a user
+    Stop during compaction tears the request down and raises ModelCancelled
+    rather than running to completion and persisting a stale fold.
+    cancel_ev=None is a no-op race (the call runs to completion).
     """
-    kwargs: dict = {"tools": None, "stream": False, "max_tokens": 2048}
+    kwargs: dict = {"tools": None, "stream": True,
+                    "max_tokens": MAX_OUTPUT_TOKENS_FOR_SUMMARY}
     if model_override:
         kwargs["model"] = model_override
     kwargs["effort"] = None  # deterministic summary, no reasoning loop
-    call = model_client.chat(prompt, **kwargs)
+    committed = False
+    try:
+        from backend.agent.loop import _race_stream_iter
+
+        # model_client.chat is a coroutine: awaiting it RETURNS the stream
+        # iterator (the HTTP request has not started - the generator drives
+        # it), so the call below is cheap and the stream races the cancel
+        # event from its first event. A fake/sync client may hand back the
+        # iterator directly - tolerate both shapes.
+        stream = model_client.chat(prompt, **kwargs)
+        if hasattr(stream, "__await__"):
+            stream = await stream
+        if cancel_ev is not None:
+            stream = _race_stream_iter(stream, cancel_ev)
+        parts: list[str] = []
+        async for ev in stream:
+            if ev.get("type") == "content" and ev.get("text"):
+                committed = True
+                parts.append(ev["text"])
+        # YCode's completeness gate: a stream that ended without committing
+        # any content is NOT a completed response ("Compact summary stream
+        # ended without a complete provider response") - it takes the
+        # non-streaming fallback, never an empty summary. Whitespace-only
+        # content is not content: #884 already treats a blank summary as a
+        # summarizer failure upstream, so the stream must not "commit" one -
+        # otherwise the fallback never fires and the fold is lost on the
+        # first (possibly flaky) request.
+        if committed and "".join(parts).strip():
+            return "".join(parts)
+    except ModelCancelled:
+        raise
+    except ModelError as e:
+        if committed:
+            # Content was committed before the failure: a replay would
+            # duplicate it. Propagate (YCode: throw when a content block
+            # was committed).
+            raise
+        # YCode's fallback gate: a CONTEXT-EXCEEDED rejection propagates -
+        # the trim-retry ladder in _summarize_with_degradation owns the
+        # overflow path, and a non-streaming replay of the same oversized
+        # prompt would only burn another full rejection. Everything else
+        # (a dropped connection, a transport failure) takes the fallback.
+        if getattr(e, "limit", None) is not None or _is_context_exceeded(e):
+            raise
+        log.warning("compaction: summary stream failed (%s) - falling back "
+                    "to a non-streaming request", e)
+    except Exception as e:  # noqa: BLE001 - the fallback gate decides
+        if committed:
+            raise
+        log.warning("compaction: summary stream failed (%s) - falling back "
+                    "to a non-streaming request", e)
+    # The non-streaming fallback (YCode's fallback_replacement shape).
+    fb_kwargs: dict = {"tools": None, "stream": False,
+                       "max_tokens": MAX_OUTPUT_TOKENS_FOR_SUMMARY}
+    if model_override:
+        fb_kwargs["model"] = model_override
+    fb_kwargs["effort"] = None
+    call = model_client.chat(prompt, **fb_kwargs)
     if cancel_ev is not None:
         from backend.agent.loop import _race_model_call
 

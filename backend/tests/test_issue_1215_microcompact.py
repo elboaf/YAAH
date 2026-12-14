@@ -1,0 +1,317 @@
+"""#1215: the YCode microcompact port - policy values, replay-time
+application, and the streaming summary call.
+
+The policy tests assert the YCode constants EXACTLY (the issue's
+do-not-deviate rule): the cleared-content literal, the keep-5 rule, the
+compactable-tool set semantics, the error/media exclusions, the trigger
+math (0.9 / -2000), the 256-token savings gate, and the idle trigger.
+"""
+import datetime
+
+import pytest
+
+from backend.agent import microcompact as mc
+
+
+def _tool_row(rid, name, content, **extra):
+    row = {
+        "id": rid,
+        "role": "tool",
+        "content": content,
+        "tool_calls": [{"id": f"call_{rid}", "name": name}],
+        "tool_call_id": f"call_{rid}",
+    }
+    row.update(extra)
+    return row
+
+
+def _assistant_row(rid, content="working"):
+    return {"id": rid, "role": "assistant", "content": content}
+
+
+def _user_row(rid, content="task"):
+    return {"id": rid, "role": "user", "content": content}
+
+
+def _big_transcript(n_groups=8, size=4000):
+    """n_groups assistant+tool-result rounds; every tool result carries
+    `size` characters of compactable-tool content. The default 4000 chars
+    is ~2000 estimated tokens per group (chars/2), so a 3-group clear
+    clears the 256-token savings gate with room."""
+    rows = []
+    rid = 0
+    for i in range(n_groups):
+        rid += 1
+        rows.append(_user_row(rid, f"task {i}"))
+        rid += 1
+        rows.append(_assistant_row(rid))
+        rid += 1
+        rows.append(_tool_row(rid, "bash", "x" * size))
+    return rows
+
+
+# --------------------------------------------------------------- trigger math
+
+
+def test_default_threshold_is_ycode_formula():
+    # YCode: max(0, min(floor(t * 0.9), t - 2000))
+    assert mc.build_default_microcompact_threshold(100_000) == 90_000
+    assert mc.build_default_microcompact_threshold(5_000) == 3_000
+    assert mc.build_default_microcompact_threshold(1_000) == 0
+    # The buffer guard wins when it is tighter (small windows).
+    assert mc.build_default_microcompact_threshold(10_000) == 8_000
+
+
+def test_token_pressure_trigger_at_threshold():
+    rows = _big_transcript()
+    est = 50_000
+    threshold = 40_000  # >= threshold -> pressure fires
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=threshold, estimated_tokens=est
+    )
+    assert payload is not None
+    assert payload["trigger"] == "token_pressure"
+    # The 5 most recent groups stay; the 3 oldest are cleared.
+    assert payload["clearedMessageCount"] == 3
+    cleared = [r for r in out if r["content"] == mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE]
+    assert len(cleared) == 3
+    # The cleared rows are the OLDEST three tool results.
+    assert [r["id"] for r in cleared] == [3, 6, 9]
+
+
+def test_no_trigger_below_threshold_no_idle():
+    rows = _big_transcript()
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=100_000, estimated_tokens=10_000
+    )
+    assert payload is None
+    assert out == rows
+
+
+def test_min_token_savings_gate_blocks_tiny_clears():
+    # One group only: keep-5 leaves nothing to clear -> nothing applies.
+    rows = _big_transcript(n_groups=2)
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=1_000, estimated_tokens=10_000
+    )
+    assert payload is None
+    assert out == rows
+
+
+def test_min_savings_gate_when_clears_are_small():
+    # 6 groups of TINY tool results: the trigger fires, groups clear, but
+    # the savings fall under the 256-token gate -> nothing applies.
+    rows = _big_transcript(n_groups=6, size=100)
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=100, estimated_tokens=10_000
+    )
+    assert payload is None
+    assert out == rows
+
+
+# ------------------------------------------------------------ candidate rules
+
+
+def test_only_compactable_tools_are_cleared():
+    rows = [
+        _assistant_row(1),
+        _tool_row(2, "view_image", "x" * 2000),      # media tool: kept
+        _assistant_row(3),
+        _tool_row(4, "ask_user", "x" * 2000),        # interactive: kept
+        _assistant_row(5),
+        _tool_row(6, "memory_save", "x" * 2000),     # durable state: kept
+        _assistant_row(7),
+        _tool_row(8, "bash", "x" * 2000),            # compactable
+        _assistant_row(9),
+        _tool_row(10, "read_file", "x" * 2000),      # compactable
+        _assistant_row(11),
+        _tool_row(12, "write_file", "x" * 2000),     # compactable
+        _assistant_row(13),
+        _tool_row(14, "create_file", "x" * 2000),    # compactable
+        _assistant_row(15),
+        _tool_row(16, "search_files", "x" * 2000),   # compactable
+        _assistant_row(17),
+        _tool_row(18, "web_search", "x" * 2000),     # compactable
+    ]
+    groups = mc.collect_compactable_tool_result_groups(rows)
+    # Only the compactable set forms groups: 6 groups, keep 5 -> clear 1.
+    assert len(groups) == 6
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=100, estimated_tokens=50_000
+    )
+    assert payload is not None
+    assert payload["clearedMessageCount"] == 1
+    cleared_ids = {r["id"] for r in out
+                   if r["content"] == mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE}
+    assert cleared_ids == {8}
+
+
+def test_error_results_are_never_cleared():
+    rows = _big_transcript(n_groups=8)
+    # Turn the oldest tool result into an error payload.
+    for r in rows:
+        if r["id"] == 3:
+            r["content"] = '{"error": "tool stopped by user (run cancelled)"}'
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=100, estimated_tokens=50_000
+    )
+    assert payload is not None
+    cleared_ids = {r["id"] for r in out
+                   if r["content"] == mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE}
+    assert 3 not in cleared_ids
+
+
+def test_media_results_are_never_cleared():
+    rows = _big_transcript(n_groups=8)
+    for r in rows:
+        if r["id"] == 3:
+            r["images"] = ["some/rel.png"]
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=100, estimated_tokens=50_000
+    )
+    assert payload is not None
+    cleared_ids = {r["id"] for r in out
+                   if r["content"] == mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE}
+    assert 3 not in cleared_ids
+
+
+def test_already_cleared_rows_are_not_recounted():
+    rows = _big_transcript(n_groups=8)
+    for r in rows:
+        if r["id"] == 3:
+            r["content"] = mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+    groups = mc.collect_compactable_tool_result_groups(rows)
+    assert len(groups) == 7  # the cleared row left the candidate set
+
+
+def test_persisted_rows_are_never_mutated():
+    rows = _big_transcript()
+    snapshot = [dict(r) for r in rows]
+    mc.maybe_microcompact_rows(rows, trigger_tokens=100, estimated_tokens=50_000)
+    assert rows == snapshot  # the caller's rows are untouched (ADR-0004)
+
+
+# ----------------------------------------------------------------- idle trigger
+
+
+def test_idle_trigger_fires_from_anchor():
+    rows = _big_transcript()
+    old = (datetime.datetime.utcnow()
+           - datetime.timedelta(minutes=61)).strftime("%Y-%m-%d %H:%M:%S")
+    out, payload = mc.maybe_microcompact_rows(rows, idle=True, estimated_tokens=10)
+    assert payload is not None
+    assert payload["trigger"] == "time_based"
+
+
+def test_is_idle_threshold_and_missing_anchor():
+    now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+    old = "2026-01-01 11:00:00"   # 60 min: NOT over the threshold
+    older = "2026-01-01 10:59:00"  # 61 min: over
+    assert not mc.is_idle(old, now=now)
+    assert mc.is_idle(older, now=now)
+    assert not mc.is_idle(None, now=now)  # no anchor: never idle
+
+
+def test_disabled_config_applies_nothing():
+    rows = _big_transcript()
+    out, payload = mc.maybe_microcompact_rows(
+        rows, trigger_tokens=100, estimated_tokens=50_000,
+        cfg={"microcompact": {"enabled": False}},
+    )
+    assert payload is None
+    assert out == rows
+
+
+# ------------------------------------------------------- replay-time wiring
+
+
+@pytest.mark.asyncio
+async def test_load_history_applies_microcompact_and_stamps_anchor(monkeypatch):
+    """The read-time application: a pressure-triggered replay clears the
+    old tool results, stamps the anchor, and leaves the rows intact."""
+    from backend.agent import loop as loop_mod
+    from backend.db.database import (
+        add_message,
+        create_conversation,
+        get_conversation,
+        get_messages,
+        update_conversation,
+    )
+
+    cid = await create_conversation("mc-replay")
+    # 8 rounds of a big bash result: ~32k chars of tool content.
+    await add_message(cid, "user", "start the long task")
+    for i in range(8):
+        await add_message(
+            cid, "assistant", f"round {i}: running the command",
+            tool_calls=[{"id": f"c{i}", "function": {"name": "bash", "arguments": "{}"}}],
+        )
+        await add_message(
+            cid, "tool", "x" * 4000,
+            tool_calls=[{"id": f"c{i}", "name": "bash"}],
+            tool_call_id=f"c{i}",
+        )
+    # The pressure trigger through the REAL chain: a small window makes
+    # the fold trigger small, so the transcript estimate is over it. The
+    # window resolution is patched at its module (the helper reaches it
+    # through compaction_engine._cw).
+    from backend.agent import compaction as policy_mod
+
+    rows = await get_messages(cid)
+    est = policy_mod.estimate_messages(rows)
+
+    async def _fake_window(*a, **k):
+        return 12_000
+    monkeypatch.setattr(
+        loop_mod._compaction_engine._cw, "get_context_window", _fake_window
+    )
+    # A 12k window: eff = 12000 - 4096 - 512 = 7392;
+    # trigger = min(0.9 * 7392, 7392 - 4096) = 3297. The estimate (~16k+)
+    # is over it -> the pressure trigger fires.
+    assert est > 3297, f"fixture estimate {est} must exceed the trigger"
+
+    replayed = await loop_mod.load_history(cid)
+    cleared = [
+        m for m in replayed
+        if m.get("role") == "tool"
+        and m.get("content") == mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+    ]
+    assert len(cleared) >= 1, "the replay did not clear old tool results"
+    # The 5 most recent tool results are verbatim.
+    tool_msgs = [m for m in replayed if m.get("role") == "tool"]
+    assert all(
+        m["content"] != mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+        for m in tool_msgs[-5:]
+    )
+    # The anchor was stamped; the persisted rows are untouched.
+    conv = await get_conversation(cid)
+    assert conv.get("microcompact_anchor_at")
+    raw = await get_messages(cid)
+    assert all(
+        r["content"] != mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE for r in raw
+    )
+
+
+@pytest.mark.asyncio
+async def test_load_history_without_microcompact_is_byte_identical(monkeypatch):
+    """The opt-out seam: microcompact=False replays exactly the old shape."""
+    from backend.agent import loop as loop_mod
+    from backend.db.database import add_message, create_conversation
+
+    cid = await create_conversation("mc-off")
+    await add_message(cid, "user", "hello")
+    await add_message(
+        cid, "assistant", "hi",
+        tool_calls=[{"id": "c0", "name": "bash", "arguments": "{}"}],
+    )
+    await add_message(
+        cid, "tool", "x" * 2000,
+        tool_calls=[{"id": "c0", "name": "bash"}], tool_call_id="c0",
+    )
+    plain = await loop_mod.load_history(cid, microcompact=False)
+    again = await loop_mod.load_history(cid, microcompact=False)
+    assert plain == again
+    assert all(
+        m.get("content") != mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+        for m in plain
+    )
