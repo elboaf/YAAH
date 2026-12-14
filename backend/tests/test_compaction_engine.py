@@ -203,6 +203,136 @@ async def test_run_compaction_nothing_measured_returns_none():
 
 
 @pytest.mark.asyncio
+async def test_lifecycle_call_id_unique_per_attempt():
+    """#1215 review: a failed reactive fold and the escalation that follows
+    share conversation AND phase. The old f"compact-{cid}-{phase}" gave
+    both attempts the same call_id, and the frontend rejects the second
+    tool_start as a duplicate - the successful fold's chip never rendered.
+    Every attempt must get a distinct lifecycle id.
+
+    Two attempts on TWO fresh conversations (a second attempt on the same
+    conversation would hit the prior-watermark floor and fold nothing -
+    the point of the test is the call_id, not the fold window)."""
+    ids: list[str] = []
+
+    class _FakeMC:
+        async def chat(self, messages, **kwargs):
+            return {
+                "choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]
+            }
+
+    def _emit(e):
+        if e.get("type") == "tool_start" and e.get("name") == "compact_history":
+            ids.append(e.get("call_id"))
+
+    cfg = {"model_context": {"m": {"context_window": 10000}}}
+    for attempt in range(2):
+        cid = await create_conversation(f"fold-ids-{attempt}")
+        long_content = "x " * 1000
+        for mid, role, content in [
+            (1, "user", "task one"),
+            (2, "assistant", long_content),
+            (3, "tool", "tool result one"),
+            (4, "assistant", long_content),
+            (5, "user", "task two"),
+            (6, "assistant", long_content),
+        ]:
+            await loop_mod.add_message(cid, role, content)
+        await set_conversation_usage(cid, 120_000, "m")
+        summary, watermark = await _engine.run_compaction(
+            cid,
+            _FakeMC(),
+            cfg,
+            "m",
+            rows=await get_messages(cid),
+            policy=_policy.CompactionPolicy.defaults(),
+            circuit_breaker=_policy.CircuitBreaker(),
+            last_compacted_tokens=None,
+            cancel_ev=None,
+            emit_status=_emit,
+            # phase="reactive" is the one phase exempt from the monotonic
+            # same-size gate (a reactive trigger IS this exact size).
+            phase="reactive",
+        )
+        assert summary == "<summary>FOLDED</summary>"
+    assert len(ids) == 2, f"expected two lifecycle starts, got {ids}"
+    assert ids[0] != ids[1], "two fold attempts shared one lifecycle id"
+
+@pytest.mark.asyncio
+async def test_no_cut_attempts_same_conversation_get_unique_ids():
+    """#1216 review round 2 (the CodeRabbit follow-up ask): repeated
+    NO-CUT attempts on the SAME conversation and phase must still get
+    distinct lifecycle ids. The prior uniqueness test used two fresh
+    conversations, so it would pass even if the id were built only from
+    conversation + phase. Shape: the trigger fires (measured way over)
+    but the prior watermark covers every row, so the cut finds nothing
+    to fold - the no-cut path emits its failed tool_start/tool_result
+    pair. Two rising measurements, same cid, same phase: the ids must
+    differ or the frontend would reject the second start as a
+    duplicate."""
+    ids: list[str] = []
+    results: list[str] = []
+
+    def _emit(e):
+        if e.get("name") != "compact_history":
+            return
+        if e.get("type") == "tool_start":
+            ids.append(e.get("call_id"))
+        elif e.get("type") == "tool_result":
+            results.append(e.get("call_id"))
+
+    class _FakeMC:
+        async def chat(self, messages, **kwargs):  # pragma: no cover
+            raise AssertionError("the no-cut path must not call the model")
+
+    cfg = {"model_context": {"m": {"context_window": 10000}}}
+    cid = await create_conversation("fold-ids-no-cut")
+    long_content = "x " * 1000
+    for role, content in [
+        ("user", "task one"),
+        ("assistant", long_content),
+        ("tool", "tool result one"),
+        ("assistant", long_content),
+        ("user", "task two"),
+        ("assistant", long_content),
+    ]:
+        await loop_mod.add_message(cid, role, content)
+    # A watermark above every row id: the cut can fold nothing.
+    rows = await get_messages(cid)
+    top = max(r["id"] for r in rows if r.get("id") is not None)
+    await update_conversation(cid, compaction_watermark=top)
+    for measured in (120_000, 121_000):
+        summary, watermark = await _engine.run_compaction(
+            cid,
+            _FakeMC(),
+            cfg,
+            "m",
+            rows=await get_messages(cid),
+            policy=_policy.CompactionPolicy.defaults(),
+            circuit_breaker=_policy.CircuitBreaker(),
+            last_compacted_tokens=None,
+            cancel_ev=None,
+            emit_status=_emit,
+            phase="mid_turn",
+            measured_tokens=measured,
+            # The escalation shape (a failed reactive fold followed by its
+            # no-rounds-kept escalation - the exact scenario the finding
+            # describes): force_keep_rounds=0 with a watermark covering
+            # every row leaves the cut nothing to fold -> the no-cut path.
+            force_keep_rounds=0,
+        )
+        assert summary is None and watermark is None, (
+            "the fixture folded or took the covered-repair path - it no "
+            "longer exercises the no-cut emit path"
+        )
+    assert len(ids) == 2, f"expected two no-cut starts, got {ids}"
+    assert ids[0] != ids[1], (
+        "repeated no-cut attempts on one conversation shared a lifecycle id"
+    )
+    assert results == ids, "every no-cut start must be settled by a result"
+
+
+@pytest.mark.asyncio
 async def test_run_compaction_over_trigger_folds():
     cid = await create_conversation("fold-me")
     # Seed a long history. The recent rounds carry enough content that the
@@ -707,6 +837,14 @@ async def test_trim_retry_reports_progress_before_each_attempt():
                     request_tokens=120_000,
                     limit=10_000,
                 )
+            if kwargs.get("stream"):
+                # #1215: the summary call streams; the rejection above is
+                # raised at stream START (the real chat raises before the
+                # iterator is returned), so the stream path never begins.
+                async def _ok_stream():
+                    yield {"type": "content", "text": "<summary>FOLDED</summary>"}
+                    yield {"type": "finish", "reason": "stop"}
+                return _ok_stream()
             return {
                 "choices": [{"message": {"content": "<summary>FOLDED</summary>"}}]
             }
