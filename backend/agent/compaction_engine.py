@@ -770,6 +770,10 @@ async def run_compaction(
     fixed prompt cost plus the summary. Never raises: a broken summarizer is
     recorded on the circuit breaker and the turn proceeds with the full history.
     """
+    # #1215 review: per-attempt lifecycle id sequence - declared once at
+    # the top (both the no-cut path and the main path bump it; a second
+    # `global` statement later in the function is a SyntaxError).
+    global _lifecycle_seq
     conv = await get_conversation(conversation_id) or {}
     if measured_tokens is None:
         measured_tokens = conv.get("context_tokens")
@@ -949,8 +953,13 @@ async def run_compaction(
         )
         # #1212: the trigger fired and the user should see it tried - the
         # chip opens and closes as a failed call (no summary was made).
+        # #1215 review: the no-cut path needs the SAME per-attempt unique
+        # id as the main path - repeated no-cut attempts with the same
+        # conversation and phase would otherwise share a call_id and the
+        # frontend would reject the second tool_start as a duplicate.
+        _lifecycle_seq += 1
+        _call_id = f"compact-{conversation_id}-{phase}-{_lifecycle_seq}"
         if emit_status:
-            _call_id = f"compact-{conversation_id}-{phase}"
             emit_status({
                 "type": "tool_start",
                 "name": "compact_history",
@@ -1021,7 +1030,6 @@ async def run_compaction(
     # only the FAILED chip visible while the successful fold ran silently.
     # A process-lifetime counter (not id(plan) - CPython may reuse a
     # recycled object's address) keeps every attempt's chip distinct.
-    global _lifecycle_seq
     _lifecycle_seq += 1
     _lifecycle_call_id = (
         f"compact-{conversation_id}-{phase}-{_lifecycle_seq}"
