@@ -258,6 +258,79 @@ async def test_lifecycle_call_id_unique_per_attempt():
     assert len(ids) == 2, f"expected two lifecycle starts, got {ids}"
     assert ids[0] != ids[1], "two fold attempts shared one lifecycle id"
 
+@pytest.mark.asyncio
+async def test_no_cut_attempts_same_conversation_get_unique_ids():
+    """#1216 review round 2 (the CodeRabbit follow-up ask): repeated
+    NO-CUT attempts on the SAME conversation and phase must still get
+    distinct lifecycle ids. The prior uniqueness test used two fresh
+    conversations, so it would pass even if the id were built only from
+    conversation + phase. Shape: the trigger fires (measured way over)
+    but the prior watermark covers every row, so the cut finds nothing
+    to fold - the no-cut path emits its failed tool_start/tool_result
+    pair. Two rising measurements, same cid, same phase: the ids must
+    differ or the frontend would reject the second start as a
+    duplicate."""
+    ids: list[str] = []
+    results: list[str] = []
+
+    def _emit(e):
+        if e.get("name") != "compact_history":
+            return
+        if e.get("type") == "tool_start":
+            ids.append(e.get("call_id"))
+        elif e.get("type") == "tool_result":
+            results.append(e.get("call_id"))
+
+    class _FakeMC:
+        async def chat(self, messages, **kwargs):  # pragma: no cover
+            raise AssertionError("the no-cut path must not call the model")
+
+    cfg = {"model_context": {"m": {"context_window": 10000}}}
+    cid = await create_conversation("fold-ids-no-cut")
+    long_content = "x " * 1000
+    for role, content in [
+        ("user", "task one"),
+        ("assistant", long_content),
+        ("tool", "tool result one"),
+        ("assistant", long_content),
+        ("user", "task two"),
+        ("assistant", long_content),
+    ]:
+        await loop_mod.add_message(cid, role, content)
+    # A watermark above every row id: the cut can fold nothing.
+    rows = await get_messages(cid)
+    top = max(r["id"] for r in rows if r.get("id") is not None)
+    await update_conversation(cid, compaction_watermark=top)
+    for measured in (120_000, 121_000):
+        summary, watermark = await _engine.run_compaction(
+            cid,
+            _FakeMC(),
+            cfg,
+            "m",
+            rows=await get_messages(cid),
+            policy=_policy.CompactionPolicy.defaults(),
+            circuit_breaker=_policy.CircuitBreaker(),
+            last_compacted_tokens=None,
+            cancel_ev=None,
+            emit_status=_emit,
+            phase="mid_turn",
+            measured_tokens=measured,
+            # The escalation shape (a failed reactive fold followed by its
+            # no-rounds-kept escalation - the exact scenario the finding
+            # describes): force_keep_rounds=0 with a watermark covering
+            # every row leaves the cut nothing to fold -> the no-cut path.
+            force_keep_rounds=0,
+        )
+        assert summary is None and watermark is None, (
+            "the fixture folded or took the covered-repair path - it no "
+            "longer exercises the no-cut emit path"
+        )
+    assert len(ids) == 2, f"expected two no-cut starts, got {ids}"
+    assert ids[0] != ids[1], (
+        "repeated no-cut attempts on one conversation shared a lifecycle id"
+    )
+    assert results == ids, "every no-cut start must be settled by a result"
+
 
 @pytest.mark.asyncio
 async def test_run_compaction_over_trigger_folds():
