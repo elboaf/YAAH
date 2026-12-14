@@ -322,12 +322,49 @@ def parse_anchor(raw) -> datetime.datetime | None:
     return None
 
 
+def last_activity(rows: list[dict]) -> str | None:
+    """#1216 review round 2 (issue #1215's spec, verbatim: idle = elapsed
+    "time since the last assistant completion"): the activity clock is the
+    transcript's newest assistant row, not the microcompact anchor. The
+    persisted rows already carry ``created_at`` (SQLite
+    ``datetime('now')``, UTC - the same format ``parse_anchor`` reads), so
+    the timestamp is derived at read time: no schema change, no new
+    column, and a conversation that has NEVER been microcompacted is
+    idle-eligible exactly like YCode's (``lastAssistantCompletedAtMs``
+    exists before the first pass runs). ADOPTED over the shipped
+    anchor-passed-as-activity design (the shipped shape made a never-
+    cleared transcript never-idle and let an active one go "idle" 60
+    minutes after an EARLIER clear - both deviate from the issue)."""
+    ts = None
+    for r in rows:
+        if r.get("role") == "assistant" and r.get("created_at"):
+            if ts is None or str(r["created_at"]) > ts:
+                ts = str(r["created_at"])
+    return ts
+
+
 def is_idle(anchor_raw, now: datetime.datetime | None = None,
-           idle_minutes: int = DEFAULT_MICROCOMPACT_IDLE_THRESHOLD_MINUTES) -> bool:
+           idle_minutes: int = DEFAULT_MICROCOMPACT_IDLE_THRESHOLD_MINUTES,
+           rows: list[dict] | None = None) -> bool:
     """YCode's idle trigger: elapsed time since the last assistant
-    completion exceeds the threshold. No anchor (never microcompacted):
-    not idle."""
-    anchor = parse_anchor(anchor_raw)
+    completion exceeds the threshold.
+
+    ``rows`` (the transcript being considered) is the activity source
+    (#1216 review round 2 - issue #1215's spec): the newest assistant
+    row's ``created_at`` is "the last assistant completion". Without
+    rows, the legacy ``anchor_raw`` argument still answers - the shipped
+    callers pass the anchor and no rows (tests, external callers); the
+    anchor measures the last PASS, which under-counts activity for an
+    active conversation and over-counts idle for a never-cleared one,
+    so in-repo callers must migrate to ``rows=``.
+
+    Nothing measurable (no rows, no anchor): not idle - an empty
+    transcript has nothing to clear and no completion to measure.
+    """
+    source = anchor_raw
+    if rows:
+        source = last_activity(rows)
+    anchor = parse_anchor(source)
     if anchor is None:
         return False
     now = now or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
@@ -339,4 +376,4 @@ def anchor_now() -> str:
     timestamps use."""
     return datetime.datetime.now(
         datetime.timezone.utc
-    ).strftime("%Y-%m-%d %H:%M:%S")
+    ).strftime("%Y-%m-%d %H:%M:%S")

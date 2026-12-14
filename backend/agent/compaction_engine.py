@@ -686,7 +686,14 @@ async def _summary_call(
         parts: list[str] = []
         async for ev in stream:
             if ev.get("type") == "content" and ev.get("text"):
-                committed = True
+                # #1216 review round 2: only NON-WHITESPACE content marks
+                # the response committed. A whitespace-only prefix leaves
+                # the non-streaming fallback available: if the stream dies
+                # after whitespace but before usable content, YCode's gate
+                # (nothing committed -> fall back) still applies, and the
+                # non-streaming replay cannot duplicate a usable summary.
+                if ev["text"].strip():
+                    committed = True
                 parts.append(ev["text"])
         # YCode's completeness gate: a stream that ended without committing
         # any content is NOT a completed response ("Compact summary stream

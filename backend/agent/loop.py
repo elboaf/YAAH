@@ -2937,13 +2937,15 @@ async def _apply_microcompact(
     time (YCode runs its equivalent before every auto-compact check; YAAH
     applies it at READ time because the transcript is immutable - ADR-0004).
 
-    The trigger math is YCode's (microcompact.py): idle (> 60 min since the
-    last microcompact applied - YCode's lastAssistantCompletedAtMs anchor)
-    or token pressure (the replayed estimate >= min(0.9, trigger - 2000)
-    of the fold trigger). The fold trigger resolves through the SAME chain
-    the engine uses (context_model > model > config model). A pass that
-    applies stamps the conversation's anchor; a failure NEVER breaks replay
-    (the rows pass through un-microcompacted).
+    The trigger math is YCode's (microcompact.py): idle (> 60 min since
+    the last ASSISTANT COMPLETION - issue #1215's spec; #1216 review
+    round 2 corrected the clock from the last microcompact pass to the
+    newest assistant row's created_at) or token pressure (the replayed
+    estimate >= min(0.9, trigger - 2000) of the fold trigger). The fold
+    trigger resolves through the SAME chain the engine uses (context_model
+    > model > config model). A pass that applies stamps the conversation's
+    anchor (the record of the last applied pass); a failure NEVER breaks
+    replay (the rows pass through un-microcompacted).
 
     ``out`` is an optional caller-owned dict: when the pass APPLIES, the
     measured savings in estimate units (``tokensSaved``, same estimator as
@@ -2990,6 +2992,14 @@ async def _apply_microcompact(
         idle = _mc.is_idle(
             conv.get("microcompact_anchor_at"),
             idle_minutes=conf["idle_threshold_minutes"],
+            # #1216 review round 2 (issue #1215's spec): idle counts from
+            # the LAST ASSISTANT COMPLETION - the newest assistant row's
+            # created_at - not from the last microcompact pass. The
+            # anchor (the last PASS time) stays only as the record of the
+            # last applied pass (the pre-review shape made a never-
+            # cleared transcript never-idle and an active one go "idle"
+            # 60 minutes after an EARLIER clear).
+            rows=rows,
         )
         estimated = (
             _compaction_mod.estimate_messages(rows) if rows else 0
@@ -3044,8 +3054,9 @@ async def load_history(conversation_id: int, strict_fold: bool = False,
     pass BEFORE the fold-trigger math runs - YCode's turn loop runs
     ``microcompactIfNeeded`` before every auto-compact check, at every model
     step. The clearing is applied at READ time (the persisted rows are never
-    edited - ADR-0004); when it applies, the conversation's activity anchor
-    is stamped so the next idle trigger measures from THIS pass.
+    edited - ADR-0004); when it applies, the conversation's anchor is
+    stamped as the record of the last applied pass (the idle trigger
+    itself measures from the newest assistant row - the issue's spec).
 
     #1208 review: ``strict_fold=True`` (the mid-turn rebuild) REQUIRES the
     committed fold metadata: a metadata-read failure raises instead of

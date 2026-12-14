@@ -115,3 +115,25 @@ async def test_empty_stream_falls_back_to_non_stream():
     text = await eng._summary_call(mc, [], None)
     assert text == "<summary>NON-STREAM</summary>"
     assert mc.non_stream_calls == 1
+
+@pytest.mark.asyncio
+async def test_whitespace_then_model_error_takes_fallback():
+    """#1216 review round 2: whitespace deltas are not committed content.
+    A stream that yields whitespace and then dies with a ModelError must
+    take the non-streaming fallback - the old code marked the response
+    committed on any non-empty text, so the exception propagated and the
+    fold was lost on a request that never produced usable content."""
+    async def _ws_then_error(texts):
+        async def gen():
+            yield {"type": "content", "text": "   "}
+            yield {"type": "content", "text": "\n"}
+            raise ModelError("stream dropped after whitespace")
+        return gen()
+
+    mc = _FakeMC(stream_factory=_ws_then_error)
+    text = await eng._summary_call(
+        mc, [{"role": "user", "content": "t"}], None
+    )
+    assert "NON-STREAM" in text
+    assert mc.stream_calls == 1
+    assert mc.non_stream_calls == 1

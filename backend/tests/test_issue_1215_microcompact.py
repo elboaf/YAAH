@@ -253,7 +253,41 @@ def test_is_idle_threshold_and_missing_anchor():
     older = "2026-01-01 10:59:00"  # 61 min: over
     assert not mc.is_idle(old, now=now)
     assert mc.is_idle(older, now=now)
-    assert not mc.is_idle(None, now=now)  # no anchor: never idle
+    # #1216 review round 2: with rows= (the issue's activity clock - the
+    # newest assistant row), a missing anchor no longer means "not idle":
+    # a conversation that has NEVER been microcompacted is idle-eligible
+    # exactly like YCode's (lastAssistantCompletedAtMs exists before the
+    # first pass).
+    assert mc.is_idle(None, now=now, rows=[
+        {"role": "assistant", "created_at": "2026-01-01 10:59:00"},
+    ])
+    assert not mc.is_idle(None, now=now, rows=[])  # nothing measurable
+
+
+def test_idle_counts_from_last_assistant_row_not_the_anchor():
+    """Issue #1215's spec (and #1216 review round 2): idle = elapsed since
+    the last assistant completion. An active conversation (recent
+    assistant row) is NOT idle even when the last microcompact pass is
+    ancient; a never-cleared transcript IS idle when its last assistant
+    row is old."""
+    now = datetime.datetime(2026, 1, 1, 12, 0, 0)
+    ancient_anchor = "2026-01-01 09:00:00"  # 3h before "now"
+    # Anchor ancient, assistant row recent: active, not idle.
+    assert not mc.is_idle(
+        ancient_anchor, now=now,
+        rows=[{"role": "assistant", "created_at": "2026-01-01 11:30:00"}],
+    )
+    # Anchor missing (never cleared), assistant row old: idle.
+    assert mc.is_idle(
+        None, now=now,
+        rows=[{"role": "user", "created_at": "2026-01-01 11:50:00"},
+              {"role": "assistant", "created_at": "2026-01-01 10:00:00"}],
+    )
+    # Rows without any assistant row: nothing measurable, not idle.
+    assert not mc.is_idle(
+        ancient_anchor, now=now,
+        rows=[{"role": "user", "created_at": "2026-01-01 11:50:00"}],
+    )
 
 
 def test_disabled_config_applies_nothing():
