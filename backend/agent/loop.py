@@ -33,6 +33,10 @@ from backend.agent import extract as extract_mod
 from backend.agent import verify
 from backend.agent import compaction as _compaction_mod
 from backend.agent import compaction_engine as _compaction_engine
+# #1215/#1216: the microcompact pass module (constants + trigger math) -
+# a module-level import: the fold-check call sites reference its marker
+# constant, and a function-scope import left one path UnboundLocalError.
+from backend.agent import microcompact as _mc_mod
 
 from backend.agent import file_changes
 from backend.agent import goal as goal_mod
@@ -2777,8 +2781,17 @@ async def rebuild_after_mid_turn_fold(
     live_msgs: list | None = None,
     strip_replayed: bool = False,
     replay_out: list | None = None,
+    replayed_override: list | None = None,
 ) -> list | None:
     """Rebuild the in-memory prompt after a mid-turn fold (#1190).
+
+    ``replayed_override`` (#1216 review round 2, the microcompact
+    install): use this replay instead of reading load_history. The
+    microcompact prompt-install passes the CLEARED rows' replay when no
+    fold fired - there is no committed fold metadata, so the strict
+    read would raise. Every other assembly step (head, skill tail,
+    live-only messages, identity-preserving strip, tails) runs exactly
+    as the fold rebuild's.
 
     The prompt is [head ... conversation ... tails]: everything from the
     FIRST system message through the end of the replayed conversation is
@@ -2899,7 +2912,11 @@ async def rebuild_after_mid_turn_fold(
     replayed = None
     for _attempt in range(2):
         try:
-            replayed = await load_history(conversation_id, strict_fold=True)
+            replayed = (
+                replayed_override
+                if replayed_override is not None
+                else await load_history(conversation_id, strict_fold=True)
+            )
             break
         except Exception:  # noqa: BLE001 - the rebuild must never break the turn
             log.warning(
@@ -3034,6 +3051,22 @@ async def _apply_microcompact(
             # so callers multiply by the conversation's calibration ratio
             # before comparing against a real-token measurement.
             out["mc_saved"] = int(payload["tokensSaved"])
+            # Stamp each NEWLY-cleared copy with the content it replaced
+            # (zip is order-safe: new_rows substitutes copies in place).
+            # The callers' per-row relief arithmetic reads it - a row's
+            # true contribution to the prompt is its original content.
+            for _orig, _new in zip(rows, new_rows):
+                if (
+                    _new.get("content")
+                    == _mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+                    and _orig.get("content")
+                    != _mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+                ):
+                    _new["original_content"] = _orig.get("content")
+            # #1216 review round 2: the POST-state rows, so a caller can
+            # measure relief relative to a specific row span (the raw
+            # savings re-count rows an earlier pass already cleared).
+            out["mc_rows"] = new_rows
         return new_rows
     except Exception as e:  # noqa: BLE001 - microcompact must never break replay
         log.warning("microcompact_pass_failed: %s", e)
@@ -3739,6 +3772,18 @@ async def _run_agent_claimed(
     # post-fold stamp records what was actually folded (the engine resets the
     # column to 0 on success, so it cannot be re-read afterwards).
     _measured_at_pass = (conv or {}).get("context_tokens")
+    # #1216 review round 2: microcompact savings this turn ALREADY
+    # accounted for in the active prompt's measurement bookkeeping, plus
+    # the rows the turn-start pass cleared. Declared BEFORE the startup
+    # compaction block (the startup pass runs first and sets the
+    # baseline; the per-step checks read both). Each per-step check
+    # re-reads the raw DB rows (ADR-0004 - never edited), so every pass
+    # re-clears the same rows and re-reports the FULL raw savings;
+    # subtracting that whole number again would under-count the prompt
+    # the next call will send. Only the increment over what earlier
+    # passes this turn already accounted for is real new relief.
+    _mc_savings_accounted = 0
+    _mc_baseline_rows = None
     # #1040: the compaction pass runs ONLY when the replay will consume the
     # fold state. In fresh-context (memory-OFF) mode load_history never
     # runs, so a stamped watermark + summary have no consumer there - and
@@ -3771,6 +3816,57 @@ async def _run_agent_claimed(
             _compaction_raw_rows = await _apply_microcompact(
                 conversation_id, _compaction_raw_rows, conv or {}, out=_mc_out
             )
+            # #1216 review round 2 (F8, the startup half): the engine's
+            # gate falls back to the STORED context_tokens when the caller
+            # passes no measurement (compaction_engine.py:778) - a stale
+            # over-trigger stamp would fire a startup summary a pass that
+            # JUST ran can only have relieved. Per-row correction, the
+            # same shape the mid-turn check uses: count only rows the
+            # pass newly cleared that sit ABOVE the watermark (watermarked
+            # rows are not in the replayed prompt the stored measurement
+            # described; already-placeholder baseline rows were already
+            # out of both), convert to real tokens via the calibration
+            # ratio, subtract.
+            if _mc_out.get("mc_saved") and _measured_at_pass:
+                _marker = _mc_mod.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+                try:
+                    _wm_start = int(
+                        (conv or {}).get("compaction_watermark") or 0
+                    )
+                except (TypeError, ValueError):
+                    _wm_start = 0
+                _newly_start_est = 0
+                for _r in _compaction_raw_rows:
+                    _rid = _r.get("id")
+                    if (
+                        _rid is None
+                        or not isinstance(_rid, int)
+                        or _rid <= _wm_start
+                        or _r.get("content") != _marker
+                    ):
+                        continue
+                    _orig = _r.get("original_content")
+                    _orig = _orig if _orig is not None else _r.get("content")
+                    if _orig == _marker:
+                        continue
+                    _newly_start_est += _compaction_mod.estimate_messages(
+                        [{"role": "tool", "content": str(_orig)}]
+                    )
+                _newly_start_tokens = int(
+                    _newly_start_est
+                    * _compaction_engine.calibration_ratio(
+                        conversation_id, _compaction_model
+                    )
+                )
+                if _newly_start_tokens:
+                    _mc_out["mc_startup_adjust"] = max(
+                        0,
+                        int(_measured_at_pass) - _newly_start_tokens,
+                    )
+            # The per-step checks measure their per-row relief relative to
+            # the rows the turn-start pass cleared (never subtract a
+            # pass's raw savings twice).
+            _mc_baseline_rows = _compaction_raw_rows
             # #1212: the lifecycle events stream live through the drain
             # helper (the old shape collected them and yielded after the
             # fold returned - the UI saw nothing while the summary ran).
@@ -3786,6 +3882,12 @@ async def _run_agent_claimed(
                 last_compacted_tokens=_compaction_last_tokens,
                 cancel_ev=cancel_ev,
                 box=_fold_box,
+                # #1216 review round 2 (F8): the startup gate reads the
+                # measurement the microcompact pass corrected, never the
+                # stale stored stamp (compaction_engine.py:778 falls back
+                # to context_tokens only when the caller passes none).
+                measured_tokens=_mc_out.get("mc_startup_adjust",
+                                            _measured_at_pass),
             ):
                 yield _ce
             _compaction_fold_summary, _compaction_fold_watermark = _fold_box.get(
@@ -4218,43 +4320,78 @@ async def _run_agent_claimed(
                             conversation_id, _fold_rows_now, conv or {},
                             out=_mc_out,
                         )
+                        _newly_cleared_est = 0
                         if _mc_out.get("mc_saved"):
-                            # #1215 review (CodeRabbit #1216): the provider
-                            # measurement describes the prompt from BEFORE
-                            # the clearing. Subtract the pass's savings in
-                            # the SAME real-token units the measurement is
-                            # in: the pass measures content chars on its own
-                            # estimator, the measurement was calibrated
-                            # against estimate_messages - so convert through
-                            # the conversation's calibration ratio. A stale
-                            # (over-sized) measurement can fire a fold the
-                            # microcompact already relieved; the engine
-                            # gates directly on this number.
-                            _mc_saved_tokens = int(
-                                _mc_out["mc_saved"]
-                                * _compaction_engine.calibration_ratio(
-                                    conversation_id, _compaction_model
+                            # #1216 review round 2: relief is counted PER
+                            # ROW, not from the pass's raw savings number.
+                            # The pass re-reads raw DB rows at every step
+                            # (ADR-0004 - never edited), so its raw savings
+                            # re-count rows earlier passes this turn
+                            # already cleared (their placeholder is already
+                            # in the prompt and out of the measurement)
+                            # and rows the watermark keeps out of the
+                            # prompt entirely. A row counts as new relief
+                            # only when it sits above the current
+                            # watermark AND was not already a placeholder
+                            # after the last accounted pass (the
+                            # baseline). The pass's returned copies carry
+                            # ``original_content`` (stamped in
+                            # _apply_microcompact), so the estimate is
+                            # exact.
+                            _ratio = _compaction_engine.calibration_ratio(
+                                conversation_id, _compaction_model
+                            )
+                            _marker = (
+                                _mc_mod.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+                            )
+                            try:
+                                _wm_now = int(
+                                    (await get_conversation(conversation_id)
+                                     or {}).get("compaction_watermark") or 0
                                 )
-                            )
-                            _measured = (
-                                max(0, int(_measured) - _mc_saved_tokens)
-                                if _measured is not None
-                                else None
-                            )
+                            except Exception:  # noqa: BLE001
+                                _wm_now = 0
+                            _baseline_cleared = {
+                                r.get("id")
+                                for r in (_mc_baseline_rows or [])
+                                if r.get("content") == _marker
+                            }
+                            for _r in _fold_rows_now:
+                                _rid = _r.get("id")
+                                if (
+                                    _rid is None
+                                    or not isinstance(_rid, int)
+                                    or _rid <= _wm_now
+                                    or _r.get("content") != _marker
+                                    or _rid in _baseline_cleared
+                                ):
+                                    continue
+                                _orig = (
+                                    _r.get("original_content")
+                                    or _r.get("content")
+                                )
+                                _newly_cleared_est += (
+                                    _compaction_mod.estimate_messages(
+                                        [{"role": "tool",
+                                          "content": str(_orig)}]
+                                    )
+                                )
+                            _newly_tokens = int(_newly_cleared_est * _ratio)
+                            if _newly_tokens and _measured is not None:
+                                _measured = max(
+                                    0, int(_measured) - _newly_tokens
+                                )
                             if history:
-                                # #1215 review (CodeRabbit #1216): the
-                                # fixed-cost subtraction compares the
-                                # measured prompt against an estimate of
-                                # the SAME span's history - both sides
-                                # must see the SAME rows. The ``history``
-                                # estimate below is built from the
-                                # pre-clearing replay; rebuild the
-                                # ESTIMATE from the cleared rows (the
-                                # replay shape decides which rows carry
-                                # tool-call text) so the subtraction stays
-                                # unit-consistent. A local estimate only -
-                                # ``history`` itself is the prompt-span
-                                # reference other code reads.
+                                # #1215/#1216 review: the fixed-cost
+                                # subtraction compares the measured prompt
+                                # against an estimate of the SAME span's
+                                # history - both sides must see the SAME
+                                # rows. Rebuild the ESTIMATE from the
+                                # cleared rows (the replay shape decides
+                                # which rows carry tool-call text). A
+                                # local estimate only - ``history`` itself
+                                # is the prompt-span reference other code
+                                # reads.
                                 try:
                                     _mc_out["mc_hist_est"] = (
                                         _compaction_mod.estimate_messages(
@@ -4268,6 +4405,9 @@ async def _run_agent_claimed(
                                     # direction (the keep budget stays
                                     # small, never inflated).
                                     pass
+                            # The next step's per-row arithmetic measures
+                            # against THIS pass's post-state.
+                            _mc_baseline_rows = _fold_rows_now
                         # #1212: lifecycle events stream live (the drain
                         # helper yields them as the engine emits them).
                         _fold_box: dict = {}
@@ -4356,6 +4496,79 @@ async def _run_agent_claimed(
                             # would re-fire the fold on every step.
                             _last_measured = None
                             _measured_row_count = len(_fold_rows_now)
+                        elif _newly_cleared_est:
+                            # #1216 review round 2 (F7): the pass cleared
+                            # NEW content but no summary fold fired - the
+                            # next model call must still receive the
+                            # cleared rows (YCode's pass REPLACES the
+                            # active history). Without the install, the
+                            # cleared rows existed only inside the fold
+                            # check while the real prompt kept the heavy
+                            # content AND the measurement had already
+                            # been reduced - a measurement that
+                            # under-counts the prompt the next call
+                            # sends. In-memory only (ADR-0004: persisted
+                            # rows are never edited); the override replay
+                            # mirrors load_history's construction and the
+                            # rebuild reuses the fold-rebuild assembly
+                            # (head / skill tail / live-only / tails).
+                            _summary_now = (conv or {}).get(
+                                "compaction_summary"
+                            )
+                            _replay_cleared = _prune_old_images(
+                                _replay_rows(_fold_rows_now)
+                            )
+                            if _summary_now:
+                                _replay_cleared.insert(
+                                    0,
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            "<compacted_history>\n"
+                                            f"{_summary_now.strip()}"
+                                            "\n</compacted_history>"
+                                        ),
+                                    },
+                                )
+                            try:
+                                _replaced = (
+                                    await rebuild_after_mid_turn_fold(
+                                        messages,
+                                        conversation_id,
+                                        _fold_tail_msgs,
+                                        cancel_ev,
+                                        live_msgs=_live_msgs,
+                                        strip_replayed=(
+                                            _image_strip_note is not None
+                                        ),
+                                        replayed_override=_replay_cleared,
+                                    )
+                                )
+                                if _replaced is not None:
+                                    messages[:] = _replaced
+                                    # The installed prompt is NOT the one
+                                    # any stored measurement described -
+                                    # the live stamp describes the pre-
+                                    # install prompt (just replaced) and
+                                    # the estimate fallback now reads the
+                                    # cleared rows. Reset the measurement
+                                    # bookkeeping (the same shape as the
+                                    # fold rebuild below): the next call
+                                    # re-stamps the installed prompt.
+                                    _last_measured = None
+                                    _measured_row_count = 0
+                                    log.info(
+                                        "microcompact: prompt rebuilt "
+                                        "from cleared rows (no fold)"
+                                    )
+                            except Exception as e:  # noqa: BLE001
+                                # Never break the turn on the install:
+                                # keep the stale prompt; the next step's
+                                # pass retries the clearing + install.
+                                log.warning(
+                                    "microcompact_prompt_install_failed: %s",
+                                    e,
+                                )
                 except model_client.ModelCancelled:
                     # Stop during a mid-turn summary: settle the turn as
                     # stopped, no fold applied (the engine never reached its
@@ -4370,7 +4583,7 @@ async def _run_agent_claimed(
                     yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                     return
                 except Exception as e:  # noqa: BLE001 - the check must not break the turn
-                    log.warning("mid_turn_fold_check_failed: %s", e)
+                    log.warning("mid_turn_fold_check_failed: %s", e, exc_info=True)
 
 
             # #1208 review: overflow settlements below are automatic
@@ -4912,6 +5125,19 @@ async def _run_agent_claimed(
                         _rows_esc = await get_message_rows_lazy(
                             conversation_id
                         )
+                        # #1216 review round 2 (F6): the escalation fold
+                        # gets the microcompact pass too - it reloads raw
+                        # rows here (ADR-0004 keeps them uncleared), and
+                        # YCode's order runs the local pass before every
+                        # fold check without exception. The escalation's
+                        # no-rounds-kept cut folds everything above the
+                        # watermark either way; clearing old tool results
+                        # first still shrinks what the summarizer reads
+                        # and keeps the escalation prompt consistent with
+                        # the retry's replay (load_history clears again).
+                        _rows_esc = await _apply_microcompact(
+                            conversation_id, _rows_esc, _conv_before_fold
+                        )
                         # #1208 review: the covered branch gave one charge
                         # back above - re-check the bound before the
                         # escalation engine call, and charge the attempt
@@ -5085,6 +5311,9 @@ async def _run_agent_claimed(
                             # mid-turn check has NO measurement (the same rule
                             # as the mid-turn fold path).
                             _last_measured = None
+                            # (Raw row count: the per-step slice indexes
+                            # the raw lazy-rows list; clearing keeps the
+                            # count identical.)
                             _measured_row_count = len(_rows_now)
                             _compaction_engine.record_measured_size(
                                 conversation_id, None
@@ -5262,6 +5491,10 @@ async def _run_agent_claimed(
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
                             _last_measured = None
+                            # (The boundary stays the RAW row count: the
+                            # per-step slice indexes the raw lazy-rows
+                            # list, and clearing replaces content, not
+                            # rows - len() is the same either way.)
                             _measured_row_count = len(_rows_esc)
                             _compaction_engine.record_measured_size(
                                 conversation_id, None

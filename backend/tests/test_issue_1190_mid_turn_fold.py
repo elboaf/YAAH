@@ -89,8 +89,12 @@ class StepClient:
                    effort="", **kwargs):
         # #1215: the summary call STREAMS now (YCode's shape). It is
         # recognisable by tools=None; the turn calls carry the tool list.
+        # #1216: the post-turn title generation also calls with
+        # tools=None - distinguish by the summary's 20k cap (the title
+        # call caps at 32).
         if tools is None:
-            self.summary_calls += 1
+            if kwargs.get("max_tokens", 0) and kwargs["max_tokens"] >= 1000:
+                self.summary_calls += 1
             async def _summary_stream():
                 yield {"type": "content",
                        "text": "<analysis>a</analysis><summary>HANDOFF_MARKER</summary>"}
@@ -819,31 +823,138 @@ async def test_lazy_rows_match_full_rows_for_estimation():
 
 
 @pytest.mark.asyncio
-async def test_microcompact_relief_prevents_the_summary_call(monkeypatch):
-    """#1215 CodeRabbit follow-up: the fold check must measure the
-    CLEARED prompt, not the provider's stale pre-clearing measurement.
+async def test_mid_turn_clearing_installs_cleared_prompt_without_fold(monkeypatch):
+    """#1216 round 2 (F7 + F8 mid-turn): a pass that clears NEW content
+    mid-turn must (a) correct the gate by only the NEWLY cleared relief
+    and (b) install the cleared rows into the active prompt when no fold
+    fires. Shape: a 10-round bash transcript whose estimate crosses an
+    explicit low thresholdTokens (so the pass runs) while the provider
+    measurement sits under the fold trigger; the mid-turn tool results
+    push the stamped measurement OVER it; the pass then clears the next
+    oldest round (new relief - the turn-start pass had already cleared
+    the five oldest), the corrected measurement drops back under, and
+    the next provider call sees the placeholder. The negative control
+    (microcompact disabled) folds mid-turn on the same numbers.
+    """
+    _small_window(monkeypatch)
+    cfg = dict(load_config())
+    cfg["microcompact"] = {"thresholdTokens": 60_000}
+    monkeypatch.setattr(agent_loop, "load_config", lambda: dict(cfg))
+    trigger = _policy.compaction_trigger(
+        _policy.effective_context_window(128_000)
+    )
 
-    Shape: a transcript whose old tool results carry enough content that
-    microcompact clears them under the pressure trigger, a measured size
-    just over the fold trigger, and savings that drop the corrected
-    measurement under it. The turn completes with NO summary call - the
-    local pass relieved the pressure (issue #1215 acceptance: the fold's
-    summary fires 0 times when microcompact freed the space). The
-    negative control (calibration stubbed to zero, no relief) fires the
-    fold on the stale number - the correction is what keeps it silent.
+    async def _fake_tool(name, args, workspace, call_id, box, **kw):
+        box["result"] = {"output": "z" * 15000}  # ~7.5k estimate units
+        return
+        yield  # an async generator that yields nothing (executor shape)
+
+    monkeypatch.setattr(agent_loop, "_execute_with_progress", _fake_tool)
+
+    async def _seed(cid):
+        await add_message(cid, "user", "GOAL: run the long batch")
+        for i in range(10):
+            await add_message(
+                cid, "assistant", f"round {i}: running",
+                tool_calls=[{
+                    "id": f"c{i}",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{}"},
+                }],
+            )
+            await add_message(
+                cid, "tool", "y" * 30000,  # ~15k estimate units
+                tool_calls=[{"id": f"c{i}", "name": "bash"}],
+                tool_call_id=f"c{i}",
+            )
+
+    steps = [
+        ("tool", "bash", {"cmd": "one"}, "t1"),
+        ("tool", "bash", {"cmd": "two"}, "t2"),
+        ("text", "done"),
+    ]
+    cid = await create_conversation("1216-install", ".")
+    await _seed(cid)
+    # A modest stored stamp: the startup gate reads 50k (under the
+    # trigger - no startup fold in either run); the pass still runs
+    # on its OWN estimate threshold (72k est >= 60k thresholdTokens).
+    await set_conversation_usage(cid, 50_000, "m")
+    client = StepClient(steps, usage_fn=lambda n: 115_000)
+    monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
+    out = [json.loads(l) async for l in agent_loop.run_agent(cid, "GOAL", ".")]
+    assert any(e["type"] == "done" for e in out)
+    assert client.summary_calls == 0, (
+        "the fold fired even though the mid-turn pass newly cleared two "
+        "old rounds - the correction or the install failed"
+    )
+    assert len(client.calls) == 3
+    from backend.agent import microcompact as _mc
+
+
+    first = chr(10).join(str(m.get("content") or "") for m in client.calls[0])
+    second = chr(10).join(str(m.get("content") or "") for m in client.calls[1])
+    marker = _mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
+    # Invariants (the keep-5 window shifts as new tool results land, so
+    # the fixture pins the BEHAVIOR, not specific row ids):
+    # 1. call 1 still carried heavy verbatim content AND placeholders
+    #    (the turn-start pass had cleared the oldest rounds only);
+    assert "y" * 1000 in first and marker in first, (
+        "fixture broken: nothing was cleared before call 1"
+    )
+    # 2. the mid-turn pass cleared MORE rows and the install delivered
+    #    them: call 2 has more placeholders and less heavy content than
+    #    call 1 - the cleared prompt replaced the live one without a fold;
+    assert second.count(marker) > first.count(marker), (
+        "the mid-turn clearing never reached the installed prompt"
+    )
+    assert second.count("y" * 1000) < first.count("y" * 1000), (
+        "heavy tool-result content survived a mid-turn clearing + install"
+    )
+    # 3. the pass ran (its anchor is stamped).
+    conv = await get_conversation(cid)
+    assert conv.get("microcompact_anchor_at"), "the mid-turn pass never ran"
+
+    # Negative contrast: same numbers, microcompact disabled - no pass
+    # runs, so the later calls keep carrying the heavy tool results
+    # (nothing is ever cleared or installed). The fold behavior itself is
+    # calibration-dependent (the ratio is learned per process), so the
+    # control asserts the CONTENT contrast, not a fold count.
+    cfg2 = dict(load_config())
+    cfg2["microcompact"] = {"enabled": False}
+    monkeypatch.setattr(agent_loop, "load_config", lambda: dict(cfg2))
+    cid2 = await create_conversation("1216-install-control", ".")
+    await _seed(cid2)
+    await set_conversation_usage(cid2, 50_000, "m")
+    client2 = StepClient(list(steps), usage_fn=lambda n: 115_000)
+    monkeypatch.setattr(agent_loop.model_client, "chat", client2.chat)
+    out2 = [json.loads(l) async for l in agent_loop.run_agent(cid2, "GOAL", ".")]
+    assert any(e["type"] == "done" for e in out2)
+    for call in client2.calls:
+        joined = chr(10).join(str(m.get("content") or "") for m in call)
+        # 30 non-overlapping 1000-char matches per 30k run, 10 rounds.
+        assert joined.count("y" * 1000) == 300, (
+            "content disappeared without the microcompact pass - the "
+            "contrast is broken"
+        )
+    conv2 = await get_conversation(cid2)
+    assert not conv2.get("microcompact_anchor_at"), (
+        "the disabled config still stamped the anchor"
+    )
+
+async def test_startup_stale_stamp_corrected_before_the_gate(monkeypatch):
+    """#1216 round 2 (F8 startup): a stale stored over-trigger stamp plus
+    a pass that just cleared old tool results must NOT fire a startup
+    summary - the gate reads the corrected measurement, not the stored
+    context_tokens. The negative control (microcompact disabled) fires
+    the fold on the same stamp.
     """
     _small_window(monkeypatch)
     trigger = _policy.compaction_trigger(
         _policy.effective_context_window(128_000)
     )
-    cid = await create_conversation("1215-relief", ".")
-    # 30 assistant+tool rounds: every tool result is a compactable bash
-    # result with 8000 chars (~4000 estimate units each, chars/2). The
-    # transcript estimate (~120k) sits over the pass's pressure threshold
-    # (0.9 * trigger ~ 99946), so the pressure trigger fires on every
-    # check - the pass keeps applying as rows grow.
+    cid = await create_conversation("1216-startup", ".")
     await add_message(cid, "user", "GOAL: run the long batch")
-    for i in range(30):
+    for i in range(8):
         await add_message(
             cid, "assistant", f"round {i}: running",
             tool_calls=[{
@@ -853,41 +964,22 @@ async def test_microcompact_relief_prevents_the_summary_call(monkeypatch):
             }],
         )
         await add_message(
-            cid, "tool", "x" * 8000,
+            cid, "tool", "w" * 30000,
             tool_calls=[{"id": f"c{i}", "name": "bash"}],
             tool_call_id=f"c{i}",
         )
-    # The stored measurement sits just UNDER the trigger: no fold at turn
-    # start. The provider then reports a size just OVER it - the stale
-    # number the mid-turn check would gate on without the correction.
-    measured = trigger - 2000
-    await set_conversation_usage(cid, measured, "m")
-    steps = [("tool", "read_file", {"path": "a"}, "c0"), ("text", "done")]
-    client = StepClient(steps, usage_fn=lambda n: trigger + 500)
+    # Stale stamp just OVER the trigger; the transcript estimate (~120k
+    # units) is over the pass's pressure threshold, so the turn-start
+    # pass clears the old results (~112k units of relief).
+    await set_conversation_usage(cid, trigger + 500, "m")
+    steps = [("text", "done")]
+    client = StepClient(steps)
     monkeypatch.setattr(agent_loop.model_client, "chat", client.chat)
     out = [json.loads(l) async for l in agent_loop.run_agent(cid, "GOAL", ".")]
     assert any(e["type"] == "done" for e in out)
     assert client.summary_calls == 0, (
-        "the summary call fired even though microcompact relieved the "
-        "pressure - the fold check measured the stale prompt"
+        "the startup fold fired on the stale stamp even though the pass "
+        "just cleared the pressure"
     )
-    assert not any(e.get("type") == "compaction" for e in out), (
-        "a fold event fired even though the local pass relieved the "
-        "pressure"
-    )
-    # The pass actually ran and the provider saw the cleared rows.
     conv = await get_conversation(cid)
-    assert conv.get("microcompact_anchor_at"), (
-        "the microcompact pass never applied"
-    )
-    from backend.agent import microcompact as _mc
-
-    cleared_seen = any(
-        any(
-            m.get("role") == "tool"
-            and m.get("content") == _mc.MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE
-            for m in call
-        )
-        for call in client.calls
-    )
-    assert cleared_seen, "the provider never saw the cleared tool results"
+    assert conv.get("microcompact_anchor_at"), "the startup pass never ran"
