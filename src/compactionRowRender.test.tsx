@@ -20,7 +20,9 @@ describe('compaction system row (#1213)', () => {
     }
     render(<MessageView msg={msg} />)
     expect(screen.getByText(/context folded/)).toBeTruthy()
-    expect(screen.getByText(/120k tokens folded/)).toBeTruthy()
+    // #1217: the count is the measured pre-fold request size, not the
+    // folded-token count - the wording must not overstate the fold.
+    expect(screen.getByText(/120k tokens before fold/)).toBeTruthy()
     expect(screen.getByText(/mid_turn/)).toBeTruthy()
     // Not raw JSON.
     expect(screen.queryByText(/prompt_tokens/)).toBeNull()
