@@ -86,7 +86,13 @@ _SECURITY_HINTS = (
 )
 
 # Progressive-trim retries when the summary request itself is too large.
-_MAX_TRIM_RETRIES = 4
+# #1209: with provider-truth excess and the shared estimator, each retry's
+# drop is sized from the REAL gap, so the bounded count is a backstop
+# against a pathological provider, not the plan - the first trim closes
+# the gap. Raised from 4 because a plan whose excess is split across many
+# small rounds still needs several round-drops; the loop exits early the
+# moment the rendered plan fits.
+_MAX_TRIM_RETRIES = 8
 
 # #1043: the measurement the engine ACTUALLY gated on, per conversation.
 # The loop's gate stamp must record THIS value, not its own pre-engine
@@ -214,8 +220,22 @@ def reset_ratio_state() -> None:
 
 
 def _estimate_tokens(text: str) -> int:
-    """Rough token count: ~4 characters per token (open-ended, cheap)."""
-    return max(0, len(text) // 4)
+    """Rough token count for free text: ~2 characters per token.
+
+    #1209: this MUST agree with ``compaction.DEFAULT_CHARS_PER_TOKEN`` -
+    the same measure ``estimate_messages`` (the fold budget, the trigger
+    math, the calibration ratio) divides by. The old 4 chars/token guess
+    read every prompt as HALF its real size, so the summary-overflow trim
+    computed a negative excess on prompts that overflowed by 2x and fell
+    to the ceiling//10 fallback: four trims of ~26k against a ~218k gap,
+    the summary call overflowed every time, and the turn died with "the
+    automatic folds could not free enough space" while a fitting plan was
+    one trim away. One estimator, everywhere - a second ruler in this
+    module is the defect class this constant exists to prevent.
+    """
+    from backend.agent.compaction import DEFAULT_CHARS_PER_TOKEN
+
+    return max(0, int(len(text) / DEFAULT_CHARS_PER_TOKEN))
 
 
 def _extract_summary(data: dict) -> str:
@@ -990,7 +1010,15 @@ async def _summarize_with_degradation(
             # returned failure without trimming and let the escalation
             # submit an even larger request). Legacy ModelError
             # responses keep the text fallback.
+            #
+            # #1209: the provider's OWN measurement is authoritative for
+            # the trim amount too, not just the ceiling. A typed overflow
+            # carries request_tokens (what the provider actually counted)
+            # - when present, the excess is provider truth minus the
+            # ceiling, and no local estimate can disagree with the ruler
+            # the rejection was measured on.
             _typed_limit = getattr(e, "limit", None)
+            _typed_request = getattr(e, "request_tokens", None)
             ceiling = (
                 int(_typed_limit)
                 if _typed_limit
@@ -1000,9 +1028,11 @@ async def _summarize_with_degradation(
                 return None  # non-token failure: let the breaker handle it
             # #884: the ceiling is the model's maximum, not the amount to trim.
             # Trim the excess (how far the current request exceeds it) so the
-            # next attempt actually shrinks past the limit. If the request size
-            # can't be estimated, fall back to a bounded reduction.
-            excess = _excess_tokens(base.render(), ceiling)
+            # next attempt actually shrinks past the limit.
+            if _typed_request:
+                excess = max(1, int(_typed_request) - ceiling)
+            else:
+                excess = _excess_tokens(base.render(), ceiling)
             base = _plan_trimmed_by(base, excess)
             if base is None:
                 return None  # could not shrink further
@@ -1022,6 +1052,15 @@ def _plan_trimmed_by(plan: FoldPlan, gap: int) -> FoldPlan | None:
     sane ceiling, and the old shape gave up while it was still reachable.
     None only when the plan was ALREADY empty (nothing left to trim; the
     breaker handles it).
+
+    #1209: the credit for a dropped round is measured on the RENDERED prompt
+    (``render()``), not the bare fold text - the provider measures the whole
+    request (system prompt + security header + prior summary + transcript),
+    and the trim must shrink THAT by the gap. Measuring only the fold text
+    under-credits every round by the fixed overhead's share, so the loop
+    needed extra retries to converge (the test shape: 5 calls instead of 2).
+    The old ``max(1, ...)`` floor is kept only to guarantee forward progress
+    on degenerate empty rounds, which the empty-plan exit covers.
     """
     if plan.transcript_rounds == 0:
         return None
@@ -1029,11 +1068,15 @@ def _plan_trimmed_by(plan: FoldPlan, gap: int) -> FoldPlan | None:
     while dropped < gap:
         if plan.transcript_rounds == 0:
             break
-        before = _estimate_tokens(plan.fold_text())
+        before = _estimate_tokens(
+            "".join(str(m.get("content") or "") for m in plan.render())
+        )
         plan = plan.drop_oldest_rounds(1)
         if plan is None:
             break
-        after = _estimate_tokens(plan.fold_text())
+        after = _estimate_tokens(
+            "".join(str(m.get("content") or "") for m in plan.render())
+        )
         dropped += max(1, before - after)
     return plan
 
@@ -1041,9 +1084,13 @@ def _plan_trimmed_by(plan: FoldPlan, gap: int) -> FoldPlan | None:
 def _excess_tokens(prompt: list[dict], ceiling: int) -> int:
     """How many tokens the current prompt exceeds the ceiling by.
 
-    Rough: estimate the prompt size and subtract the provider's ceiling. If the
-    estimate is unavailable, fall back to a bounded reduction of the ceiling so
-    the retry still shrinks the request.
+    Rough: estimate the prompt size and subtract the provider's ceiling.
+    #1209: the estimator now shares the fold budget's unit (2 chars/token,
+    via ``_estimate_tokens``), so a prompt that overflows for real measures
+    over the ceiling here too - the negative-excess hole that sent every
+    overflow to the fallback is gone. The fallback remains only for a
+    prompt this function cannot read (exotic shapes); a ceiling fraction
+    is a last resort, not a plan.
     """
     try:
         requested = sum(_estimate_tokens(str(r.get("content") or "")) for r in prompt)
