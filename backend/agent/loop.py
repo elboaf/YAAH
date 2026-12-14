@@ -2684,31 +2684,6 @@ def _replay_rows(
     return out
 
 
-async def _settle_overflow_stop(conversation_id: int, db_note: str,
-                                user_message: str) -> str:
-    """#1191: settle a turn that cannot recover from a context overflow.
-
-    The clear message is persisted (the transcript records why the turn
-    stopped) and the turn is marked hard-stopped; the caller yields the
-    wire error event and finalizes the file changes. One shape, every
-    non-recoverable overflow path - the message stays consistent.
-    """
-    await add_message(conversation_id, "system", db_note)
-    # Same mark every stopped exit uses (the closure _mark_hard_stop in
-    # _run_agent_claimed): record THIS run's generation as hard-stopped
-    # so the finalization-window rescue keeps any queued notice held.
-    from backend.agent import detached as _detached_mod
-
-    note_run_stopped(
-        conversation_id, _detached_mod._generation_of(conversation_id)
-    )
-    try:
-        await touch_updated_at(conversation_id)
-    except Exception:  # noqa: BLE001
-        pass
-    return user_message
-
-
 # #1190: the skills loaded into the system head mid-turn (non-static mode
 # only), per live prompt list - the rebuild helper re-stamps them after it
 # replaces the head. Keyed by id(messages); popped on consumption.
@@ -3965,6 +3940,47 @@ async def _run_agent_claimed(
                     log.warning("mid_turn_fold_check_failed: %s", e)
 
 
+            # #1208 review: overflow settlements below are automatic
+            # give-ups, not user Stops (a real Stop raises ModelCancelled
+            # and marks through the sync _mark_hard_stop first) - they
+            # never take the queue hold, and each yields the error BEFORE
+            # the queued_autosend hand-off so the queued message still
+            # fires without waiting for another run.
+            async def _settle_overflow_error(
+                db_note: str, user_message: str
+            ) -> AsyncIterator[str]:
+                """Persist the note best-effort, yield the error event +
+                the queued-message hand-off. Non-recoverable overflow
+                exits inside the step loop."""
+                try:
+                    await add_message(conversation_id, "system", db_note)
+                except Exception as e:  # noqa: BLE001 - error survives
+                    log.warning(
+                        "overflow_settle_note_failed conv=%s: %s",
+                        conversation_id, e,
+                    )
+                async for _fev in _finalize_file_changes():
+                    yield _fev
+                try:
+                    await touch_updated_at(conversation_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                yield _ndjson({"type": "error", "message": user_message})
+                if not cancel_ev.is_set():
+                    remaining = _handoff_end_items(
+                        conversation_id,
+                        workspace=turn_workspace,
+                        model_override=model_override,
+                        effort_override=effort_override,
+                        subagent_scope=subagent_scope,
+                        fire_after_release=True,
+                    )
+                    if remaining:
+                        yield _ndjson({
+                            "type": "queued_autosend",
+                            "items": remaining,
+                        })
+
             # The retry must wrap the whole stream consumption, not just the
             # chat() call: with stream=True the HTTP request only fires when
             # iteration starts, so a ModelError surfaces at the first chunk.
@@ -4229,8 +4245,7 @@ async def _run_agent_claimed(
                         _reactive_folds_this_step >= 2
                         or _reactive_folds_this_turn >= 3
                     ):
-                        _overflow_msg = await _settle_overflow_stop(
-                            conversation_id,
+                        async for _ev in _settle_overflow_error(
                             "turn stopped: the request exceeds the model's "
                             "context window and the reactive folds could not "
                             "free enough space (retry bound reached).",
@@ -4238,28 +4253,57 @@ async def _run_agent_claimed(
                             "and the automatic folds could not free enough "
                             "space. The turn was stopped. Try a smaller "
                             "request or a model with a larger context window.",
-                        )
-                        yield _ndjson({"type": "error", "message": _overflow_msg})
-                        async for _fev in _finalize_file_changes():
-                            yield _fev
+                        ):
+                            yield _ev
                         return
                     if not include_history:
                         # Memory-off (fresh context): nothing to fold, and
                         # the #1040 rule forbids the watermark write in that
                         # mode. One step was too large for the window.
-                        _overflow_msg = await _settle_overflow_stop(
+                        # #1208 review: this is an automatic give-up, not a
+                        # user Stop (a concurrent Stop raises
+                        # ModelCancelled) - settle through the ordinary
+                        # error path so a queued message still gets its
+                        # queued_autosend hand-off instead of waiting for
+                        # another run.
+                        await add_message(
                             conversation_id,
+                            "system",
                             "turn stopped: the request exceeds the model's "
                             "context window and this run has no history to "
                             "fold (memory off).",
-                            "The request exceeds the model's context window. "
-                            "This run has no history to fold (memory off), so "
-                            "one step was too large for the window and the "
-                            "turn was stopped.",
                         )
-                        yield _ndjson({"type": "error", "message": _overflow_msg})
                         async for _fev in _finalize_file_changes():
                             yield _fev
+                        try:
+                            await touch_updated_at(conversation_id)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        yield _ndjson({
+                            "type": "error",
+                            "message": (
+                                "The request exceeds the model's context "
+                                "window. This run has no history to fold "
+                                "(memory off), so one step was too large "
+                                "for the window and the turn was stopped."
+                            ),
+                        })
+                        if not cancel_ev.is_set():
+                            remaining = _handoff_end_items(
+                                conversation_id,
+                                workspace=turn_workspace,
+                                model_override=model_override,
+                                effort_override=effort_override,
+                                subagent_scope=subagent_scope,
+                                fire_after_release=True,
+                            )
+                            if remaining:
+                                yield _ndjson(
+                                    {
+                                        "type": "queued_autosend",
+                                        "items": remaining,
+                                    }
+                                )
                         return
                     # (1) Learn the server's limit: the next pre-call check
                     # uses it in place of a probe that returned nothing. An
@@ -4299,18 +4343,15 @@ async def _run_agent_claimed(
                     if _n_rounds < 2:
                         # Not enough history: nothing to fold (the YCode
                         # hasEnoughMessagesToCompact rule).
-                        _overflow_msg = await _settle_overflow_stop(
-                            conversation_id,
+                        async for _ev in _settle_overflow_error(
                             "turn stopped: the request exceeds the model's "
                             "context window and the conversation has fewer "
                             "than two rounds - there is nothing to fold.",
                             "The request exceeds the model's context window, "
                             "and the conversation has too little history to "
                             "fold. The turn was stopped.",
-                        )
-                        yield _ndjson({"type": "error", "message": _overflow_msg})
-                        async for _fev in _finalize_file_changes():
-                            yield _fev
+                        ):
+                            yield _ev
                         return
                     _conv_before_fold = (
                         await get_conversation(conversation_id) or {}
@@ -4405,6 +4446,26 @@ async def _run_agent_claimed(
                         _rows_esc = await get_message_rows_lazy(
                             conversation_id
                         )
+                        # #1208 review: the covered branch gave one charge
+                        # back above - re-check the bound before the
+                        # escalation engine call, and charge the attempt
+                        # BEFORE the call so a failed summary cannot sneak
+                        # a free fourth fold past the per-step/turn bounds.
+                        if (
+                            _reactive_folds_this_step >= 2
+                            or _reactive_folds_this_turn >= 3
+                        ):
+                            async for _ev in _settle_overflow_error(
+                                "turn stopped: the request exceeds the "
+                                "model's context window and the reactive "
+                                "fold budget was exhausted before the "
+                                "escalation fold.",
+                                "The request exceeds the model's context "
+                                "window and the automatic folds could not "
+                                "free enough space. The turn was stopped.",
+                            ):
+                                yield _ev
+                            return
                         _reactive_folds_this_step += 1
                         _reactive_folds_this_turn += 1
                         try:
@@ -4488,8 +4549,7 @@ async def _run_agent_claimed(
                                 # NEVER resend the rejected prompt (it is
                                 # byte-identical) and never claim a folded
                                 # retry. Stop with the accurate state.
-                                _overflow_msg = await _settle_overflow_stop(
-                                    conversation_id,
+                                async for _ev in _settle_overflow_error(
                                     "turn stopped: the request exceeds the "
                                     "model's context window; the escalation "
                                     "fold committed but the rebuilt prompt "
@@ -4499,12 +4559,8 @@ async def _run_agent_claimed(
                                     "be reloaded into this session. The turn "
                                     "was stopped - a new message retries "
                                     "with the folded history.",
-                                )
-                                yield _ndjson(
-                                    {"type": "error", "message": _overflow_msg}
-                                )
-                                async for _fev in _finalize_file_changes():
-                                    yield _fev
+                                ):
+                                    yield _ev
                                 return
                             for _fe in _reactive_events:
                                 yield _fe
@@ -4527,18 +4583,15 @@ async def _run_agent_claimed(
                         # Even the escalation fold made no progress: stop
                         # with the clear message (never resend an unchanged
                         # prompt).
-                        _overflow_msg = await _settle_overflow_stop(
-                            conversation_id,
+                        async for _ev in _settle_overflow_error(
                             "turn stopped: the request exceeds the model's "
                             "context window and the escalation fold could "
                             "not free enough space.",
                             "The request exceeds the model's context window "
                             "and the automatic folds could not free enough "
                             "space. The turn was stopped.",
-                        )
-                        yield _ndjson({"type": "error", "message": _overflow_msg})
-                        async for _fev in _finalize_file_changes():
-                            yield _fev
+                        ):
+                            yield _ev
                         return
                     if (
                         _r_summary is not None
@@ -4593,8 +4646,7 @@ async def _run_agent_claimed(
                             # claims a folded retry. Stop with the accurate
                             # state; a new message replays from the database
                             # (folded).
-                            _overflow_msg = await _settle_overflow_stop(
-                                conversation_id,
+                            async for _ev in _settle_overflow_error(
                                 "turn stopped: the request exceeds the "
                                 "model's context window; the fold committed "
                                 "but the rebuilt prompt could not be read "
@@ -4604,12 +4656,9 @@ async def _run_agent_claimed(
                                 "reloaded into this session. The turn was "
                                 "stopped - a new message retries with the "
                                 "folded history.",
-                            )
-                            yield _ndjson(
-                                {"type": "error", "message": _overflow_msg}
-                            )
-                            async for _fev in _finalize_file_changes():
-                                yield _fev
+                            ):
+                                yield _ev
+                            return
                             return
                         yield _ndjson({
                             "type": "note",
@@ -4644,18 +4693,15 @@ async def _run_agent_claimed(
                         # retried or returned, so this cannot normally be
                         # reached - but if it is, an escalation already ran
                         # at this state: stop, never resend.
-                        _overflow_msg = await _settle_overflow_stop(
-                            conversation_id,
+                        async for _ev in _settle_overflow_error(
                             "turn stopped: the request exceeds the model's "
                             "context window and the escalation fold could "
                             "not free enough space.",
                             "The request exceeds the model's context window "
                             "and the automatic folds could not free enough "
                             "space. The turn was stopped.",
-                        )
-                        yield _ndjson({"type": "error", "message": _overflow_msg})
-                        async for _fev in _finalize_file_changes():
-                            yield _fev
+                        ):
+                            yield _ev
                         return
                     _reactive_escalated = True
                     # #1207 review: a failed fold left the prompt UNCHANGED -
@@ -4668,6 +4714,26 @@ async def _run_agent_claimed(
                     # same size. When even the escalation made no progress,
                     # stop with the clear message instead of resending.
                     _rows_esc = await get_message_rows_lazy(conversation_id)
+                    # #1208 review: check and charge the budget before this
+                    # engine call too - the previous fold already consumed
+                    # a charge, so without this a failed summary here runs
+                    # a free extra fold past the per-step/turn bounds.
+                    if (
+                        _reactive_folds_this_step >= 2
+                        or _reactive_folds_this_turn >= 3
+                    ):
+                        async for _ev in _settle_overflow_error(
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the reactive fold budget "
+                            "was exhausted before the escalation fold.",
+                            "The request exceeds the model's context window "
+                            "and the automatic folds could not free enough "
+                            "space. The turn was stopped.",
+                        ):
+                            yield _ev
+                        return
+                    _reactive_folds_this_step += 1
+                    _reactive_folds_this_turn += 1
                     try:
                         _esc_summary, _esc_wm = (
                             await _compaction_engine.run_compaction(
@@ -4748,8 +4814,7 @@ async def _run_agent_claimed(
                             # the prompt could not be rebuilt - never resend
                             # the rejected prompt, never claim a folded
                             # retry. Stop with the accurate state.
-                            _overflow_msg = await _settle_overflow_stop(
-                                conversation_id,
+                            async for _ev in _settle_overflow_error(
                                 "turn stopped: the request exceeds the "
                                 "model's context window; the escalation "
                                 "fold committed but the rebuilt prompt "
@@ -4759,12 +4824,8 @@ async def _run_agent_claimed(
                                 "reloaded into this session. The turn was "
                                 "stopped - a new message retries with the "
                                 "folded history.",
-                            )
-                            yield _ndjson(
-                                {"type": "error", "message": _overflow_msg}
-                            )
-                            async for _fev in _finalize_file_changes():
-                                yield _fev
+                            ):
+                                yield _ev
                             return
                         for _fe in _reactive_events:
                             yield _fe
@@ -4786,18 +4847,15 @@ async def _run_agent_claimed(
                         continue
                     # Even the escalation fold made no progress: stop with
                     # the clear message (never resend an unchanged prompt).
-                    _overflow_msg = await _settle_overflow_stop(
-                        conversation_id,
+                    async for _ev in _settle_overflow_error(
                         "turn stopped: the request exceeds the model's "
                         "context window and the escalation fold could "
                         "not free enough space.",
                         "The request exceeds the model's context window "
                         "and the automatic folds could not free enough "
                         "space. The turn was stopped.",
-                    )
-                    yield _ndjson({"type": "error", "message": _overflow_msg})
-                    async for _fev in _finalize_file_changes():
-                        yield _fev
+                    ):
+                        yield _ev
                     return
                 except model_client.ModelError:
                     if attempt >= 2 or cancel_ev.is_set():
