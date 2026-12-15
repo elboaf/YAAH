@@ -1421,8 +1421,15 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
         if primary_thread.is_alive():
             # The loop is STILL RUNNING: close() under it raises and
             # would mask the original failure - leave the loop open
-            # (the daemon thread dies with the process) and report the
-            # teardown failure separately.
+            # (the daemon thread dies with the process). The teardown
+            # timeout FAILS the test when no earlier failure is active
+            # (sys.exc_info() in the finally shows the in-flight
+            # exception); when one IS active, it is reported separately
+            # on stderr and the original failure still propagates.
+            if sys.exc_info()[0] is None:
+                raise RuntimeError(
+                    "the primary loop thread did not stop within 5s - "
+                    "the loop was left running (teardown failure)")
             print("WARNING: the primary loop thread did not stop within "
                   "5s - the loop was left running (teardown failure)",
                   file=sys.stderr)
@@ -1635,8 +1642,15 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
         if primary_thread.is_alive():
             # The loop is STILL RUNNING: close() under it raises and
             # would mask the original failure - leave the loop open
-            # (the daemon thread dies with the process) and report the
-            # teardown failure separately.
+            # (the daemon thread dies with the process). The teardown
+            # timeout FAILS the test when no earlier failure is active
+            # (sys.exc_info() in the finally shows the in-flight
+            # exception); when one IS active, it is reported separately
+            # on stderr and the original failure still propagates.
+            if sys.exc_info()[0] is None:
+                raise RuntimeError(
+                    "the primary loop thread did not stop within 5s - "
+                    "the loop was left running (teardown failure)")
             print("WARNING: the primary loop thread did not stop within "
                   "5s - the loop was left running (teardown failure)",
                   file=sys.stderr)
