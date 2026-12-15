@@ -1348,10 +1348,12 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
             # The checkpoint fired: the queue is full and a put is parked.
             # Record the count HERE (before the disconnect), not after.
             produced_at_disconnect.append(len(produced))
-            await wrapper.aclose()  # the disconnect: tail teardown must NOT hang
+            # #1223 review (Minor): the disconnect itself is bounded -
+            # a teardown that hangs fails as a timeout, not a hung suite.
+            await aio.wait_for(wrapper.aclose(), timeout=10)
             result_box.append(first)
         finally:
-            await wrapper.aclose()
+            await aio.wait_for(wrapper.aclose(), timeout=10)
 
     def _run_worker():
         try:
@@ -1525,14 +1527,19 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
                 "the pump's EOF attempt must have happened before the resume"
             # Resume: drain the tail to its end. The pre-fix shape
             # blocked here forever (the sentinel was dropped); the
-            # wait_for turns a regression into a failure instead of a
-            # hung suite.
+            # in-loop bound turns a regression into a failure instead
+            # of a hung suite (#1223 review: the drain itself is
+            # bounded ON `other`, not by the worker join alone).
             got = [first]
-            async for item in wrapper:
-                got.append(item)
+
+            async def _drain():
+                async for item in wrapper:
+                    got.append(item)
+
+            await aio.wait_for(_drain(), timeout=20)
             result_box.append(got)
         finally:
-            await wrapper.aclose()
+            await aio.wait_for(wrapper.aclose(), timeout=10)
 
     def _run_worker():
         try:

@@ -266,6 +266,11 @@ _last_tail_park: threading.Event | None = None
 # checkpoint (set after the pump's EOF attempt - sentinel write + close
 # flag). Tests wait on it before their next read; production never reads.
 _last_tail_eof: threading.Event | None = None
+# #1223 review (Minor, test-shape): set when a LAN handoff is SCHEDULED
+# on the primary loop but has not run yet (the loop is gated). The
+# delayed-handoff regression test waits on it to prove the POST reached
+# the handoff boundary before the gate opens; production never reads.
+_last_tail_handoff_scheduled: threading.Event | None = None
 
 
 def teardown_started() -> bool:
@@ -2104,6 +2109,14 @@ def _server_owned_tail(conversation_id: int, agen):
             finally:
                 _ready.set()
 
+        # #1223 review (Minor, test-shape): announce the handoff
+        # SCHEDULING boundary - the delayed-handoff regression test
+        # waits on this to prove the POST reached the handoff before it
+        # opens the gate. Production never reads.
+        global _last_tail_handoff_scheduled
+        _last_tail_handoff_scheduled = threading.Event()
+        handoff_scheduled = _last_tail_handoff_scheduled
+
         if primary.is_running():
             # Production shape: the primary loop runs in its own thread;
             # schedule the driver across from this (caller's) loop.
@@ -2130,6 +2143,11 @@ def _server_owned_tail(conversation_id: int, agen):
                 # call: the pump's poll is the only path left.
                 pass
             else:
+                # #1223 review (Minor, test-shape): the handoff is now
+                # SCHEDULED on the primary loop - announce it (the
+                # delayed-handoff test waits here before opening the
+                # gate).
+                handoff_scheduled.set()
                 await asyncio.to_thread(_ready.wait, 10.0)
         else:
             # Tests hand over a not-yet-running loop: the primary thread
@@ -2155,6 +2173,9 @@ def _server_owned_tail(conversation_id: int, agen):
             except RuntimeError:
                 pass
             else:
+                # #1223 review (Minor, test-shape): same scheduling
+                # announcement as the running-loop branch above.
+                handoff_scheduled.set()
                 await asyncio.to_thread(_ready.wait, 10.0)
         # The handle: whatever the handoff published (the sentinel wait
         # above guarantees it ran in the not-yet-running branch; the

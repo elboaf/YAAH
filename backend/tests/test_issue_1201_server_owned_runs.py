@@ -292,30 +292,42 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
         except asyncio.CancelledError:
             pass
 
-        # #1223 review (Minor): after the cancellation and BEFORE the
-        # gate opens, the claim must STILL be held - the run belongs to
-        # the server, not to the request; a request-owned shape would
-        # have released it with the cancelled stream.
-        assert await real_runs.is_running("host-a", "731"), \
-            "the claim must survive the request's cancellation"
-
         # #1223 review (Minor): capture the driver BEFORE the gate opens
-        # (the claim state records it - #1223 round) and JOIN it in
-        # cleanup - the driver task must not outlive the test (a leaked
-        # task would hold the claim into the next test).
+        # (the claim state records it - #1223 round). The cleanup below
+        # runs on EVERY path - a failed assertion included - and a driver
+        # that does not finish within the join window is cancelled and
+        # awaited, so it can never outlive the test (a leaked task would
+        # hold the claim into the next test).
         _entries = real_runs.driver_entries()
         driver = next((st.task for (_k, st) in _entries
                        if _k == ("host-a", "731") and st.task is not None),
                       None)
         try:
+            # #1223 review (Minor): after the cancellation and BEFORE
+            # the gate opens, the claim must STILL be held - the run
+            # belongs to the server, not to the request; a request-owned
+            # shape would have released it with the cancelled stream.
+            # INSIDE the try: a failed assertion still runs the cleanup.
+            assert await real_runs.is_running("host-a", "731"), \
+                "the claim must survive the request's cancellation"
             release_turn.set()
             await asyncio.wait_for(commit_ran.wait(), timeout=5)
         finally:
+            release_turn.set()
             if driver is not None:
                 try:
                     await asyncio.wait_for(asyncio.shield(driver), timeout=5)
                 except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
+                    # The join window expired: cancel and AWAIT the
+                    # driver so it cannot hold the claim into the next
+                    # test.
+                    driver.cancel()
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(driver), timeout=5)
+                    except (asyncio.CancelledError, asyncio.TimeoutError,
+                            Exception):
+                        pass
 
     assert claim_at_cancel == [True], \
         "the claim must be held AT cancel time, not only in the finally"
@@ -538,10 +550,17 @@ async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, mon
             post_task = asyncio.create_task(c.post(
                 f"/api/agent/{cid}",
                 json={"message": "go", "workspace": ""}))
-            # The handoff is queued on the primary loop but cannot run:
-            # give the request time to land, then verify the primary
-            # loop is still gated (nothing ran), and ONLY THEN release.
-            await asyncio.sleep(0.2)
+            # #1223 review (Minor): wait for the HANDOFF SCHEDULING
+            # checkpoint (the tail publishes it when it schedules the
+            # handoff on the primary loop) - the POST has genuinely
+            # reached the handoff boundary while the gate is still
+            # closed. The sleep+is_running shape proved only that
+            # nothing ran, not that the handoff was queued.
+            scheduled = mainmod._last_tail_handoff_scheduled
+            assert scheduled is not None, \
+                "the tail must publish its handoff-scheduling checkpoint"
+            await asyncio.wait_for(
+                asyncio.to_thread(scheduled.wait, 5.0), timeout=10)
             assert not primary.is_running(), \
                 "the primary loop must still be gated when the POST lands"
             gate.set()  # release the starvation: the handoff may now run
