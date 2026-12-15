@@ -1562,11 +1562,45 @@ def _server_owned_tail(conversation_id: int, agen):
         from backend.agent.loop import start_server_run
 
         tail_q: asyncio.Queue = asyncio.Queue()
+        # #1222 review (Major): completion is a FLAG plus a one-way
+        # CLOSED latch (same discipline as the LAN branch's done_flag).
+        # The old closer did `await task` and put(None) AFTER it: a
+        # driver that RAISED (e.g. the first message write failing
+        # before the run's in-band error handler) made the closer raise
+        # too, the sentinel was never written, and the HTTP iterator
+        # blocked on tail_q.get() forever while the claim had already
+        # released. The latch keeps the three closers (driver-end,
+        # mirror teardown, closer task) from double-closing; the flag
+        # is the guarantee the mirror checks when its queue drains.
+        done_flag = threading.Event()
+        closed = False
+
+        def _write_done() -> None:
+            """Close the tail exactly once, on ANY driver outcome
+            (success, failure, cancellation). Idempotent: the closer
+            and the tail's own teardown may both reach it."""
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            try:
+                tail_q.put_nowait(None)
+            except Exception:  # noqa: BLE001 - teardown must never raise
+                pass
+            done_flag.set()
 
         async def _same_loop_tail():
             # An async GENERATOR (yield required): the factory's call
             # result must be an async iterator - a yield-less async def
             # is a coroutine and would fail the driver's async-for.
+            #
+            # NOTE: no finally-close here. The run generator raising
+            # must surface through the DRIVER task (the closer's await
+            # turns it into the client's error event); closing the tail
+            # at generator-end would let a disconnect-cancelled
+            # generator's own finally end the stream silently while the
+            # run lives on - and a silent end is exactly the wedge this
+            # fix removes. The closer task owns the single close.
             async for item in agen:
                 await tail_q.put(item)
                 yield item
@@ -1580,27 +1614,63 @@ def _server_owned_tail(conversation_id: int, agen):
         def _tail_factory():
             return _same_loop_tail()
 
-        start_server_run(conversation_id, _tail_factory)
+        task = start_server_run(conversation_id, _tail_factory)
 
         async def _mirror_tail():
             while True:
-                item = await tail_q.get()
+                try:
+                    item = tail_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    # Drained: end only on the flag - never wait on a
+                    # sentinel a failed closer could not write.
+                    if done_flag.is_set():
+                        return
+                    await asyncio.sleep(0.01)
+                    continue
                 if item is None:
                     return
                 yield item
 
-        # Signal the mirror's end when the driver finishes.
+        # Signal the mirror's end on EVERY outcome of the exact task
+        # start_server_run returned: success ends the stream silently,
+        # an unexpected failure crosses as an NDJSON error event (the
+        # remote driver's discipline, #1222 review), cancellation - the
+        # lifecycle/explicit-stop path - ends silently.
         async def _close_mirror() -> None:
-            from backend.agent.loop import server_run_task
-
-            task = server_run_task(conversation_id)
-            if task is not None:
+            try:
                 await task
-            await tail_q.put(None)
+            except asyncio.CancelledError:
+                # The driver was cancelled (lifecycle/explicit stop):
+                # end the stream silently.
+                _write_done()
+                return
+            except BaseException as e:  # noqa: BLE001 - the error travels to the client
+                try:
+                    tail_q.put_nowait(json.dumps({
+                        "type": "error",
+                        "message": f"{type(e).__name__}: {e}",
+                        "fatal": True,
+                    }) + "\n")
+                except Exception:  # noqa: BLE001 - teardown must never raise
+                    pass
+                _write_done()
+                return
+            _write_done()
 
-        asyncio.get_running_loop().create_task(_close_mirror())
-        return _mirror_tail()
+        closer = asyncio.get_running_loop().create_task(_close_mirror())
 
+        async def _mirror_tail_guarded():
+            try:
+                async for item in _mirror_tail():
+                    yield item
+            finally:
+                # A client disconnect tears down THIS tail only: the
+                # driver keeps consuming the run. The closer task is
+                # cancelled with the tail so it cannot linger.
+                _write_done()
+                closer.cancel()
+
+        return _mirror_tail_guarded()
     # Bounded handoff: the pump waits on put while the buffer is full
     # (bounded backpressure for a CONNECTED, consuming client). The wait
     # is cancellable - a disconnect against a FULL queue must exit the

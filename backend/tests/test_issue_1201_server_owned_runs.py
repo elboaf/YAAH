@@ -344,3 +344,49 @@ async def test_remote_driver_failure_reports_error_before_eof(_clean_runs, monke
     # And the run does not strand: the claim released on the driver's
     # finally even though the turn raised.
     assert not await real_runs.is_running("host-a", "731")
+
+
+async def test_interactive_driver_failure_ends_the_desktop_stream(_clean_runs, monkeypatch):
+    """#1222 review (Major): the same-loop (desktop) tail must end when
+    its driver FAILS. The pre-fix closer did `await task` and wrote the
+    end sentinel AFTER it - a driver that raised (e.g. the first message
+    write failing before the run's in-band error handler) made the
+    closer raise too, the sentinel was never written, and the HTTP
+    iterator blocked on the tail queue forever while the claim had
+    already released. The stream must now end with an error event and
+    the run state must settle."""
+    cid = await create_conversation("1201-driver-fail")
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            yield '{"type": "text", "text": "partial before failure"}\n'
+            # An unexpected driver failure AFTER partial output.
+            raise RuntimeError("message write exploded")
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        # wait_for turns the pre-fix hang into a failure instead of a
+        # stuck suite.
+        res = await asyncio.wait_for(
+            c.post(f"/api/agent/{cid}", json={"message": "go", "workspace": ""}),
+            timeout=10,
+        )
+    assert res.status_code == 200, res.text
+    events = await _drain(res)
+    types = [e["type"] for e in events]
+    assert types[0] == "text", events
+    assert types[-1] == "error", \
+        f"a failed driver must end the stream with an error event, got {events}"
+    assert "message write exploded" in events[-1].get("message", ""), events[-1]
+    # The run state settles: the claim released, no driver entry lingers.
+    assert not loop_mod.agent_is_running(cid)
+    for _ in range(100):
+        if loop_mod.server_run_task(cid) is None:
+            break
+        await asyncio.sleep(0.01)
+    assert loop_mod.server_run_task(cid) is None
