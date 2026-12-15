@@ -47,11 +47,13 @@ def _clean_runs():
     detaches late must not see a previous test's closed taps)."""
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
+    loop_mod._reserved_cancel_events.clear()
     runner_mod._remote_turn_taps.clear()
     runner_mod._retired_taps.clear()
     yield
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
+    loop_mod._reserved_cancel_events.clear()
     runner_mod._remote_turn_taps.clear()
     runner_mod._retired_taps.clear()
 
@@ -558,12 +560,15 @@ async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, 
         try:
             started.set()
             await release_run.wait()
-            # The run's own cancel view: registered event, the driver's
+            # The run's own cancel view: registered event, the
+            # endpoint's reserved signal (#1223 review), the driver's
             # event (set by cancel_agent while the run was in setup),
             # or the pre-admission marker.
             ev = loop_mod._cancel_events.get(conversation_id)
+            reserved = loop_mod._reserved_cancel_events.get(conversation_id)
             driver_ev = loop_mod.server_run_event(conversation_id)
             if (ev is not None and ev.is_set()) or \
+                    (reserved is not None and reserved.is_set()) or \
                     (driver_ev is not None and driver_ev.is_set()) or \
                     conversation_id in loop_mod._pre_admission_stops:
                 saw_stop.set()
@@ -582,11 +587,15 @@ async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, 
         # The Stop lands while the run is mid-setup: the run's own
         # cancel event does not exist yet (the stub stands in for the
         # setup window) - cancel_agent must leave a signal SOMEWHERE:
-        # the driver's event (the same-loop shape publishes it before
-        # the run's first step) or the pre-admission marker.
+        # the endpoint's reserved signal (#1223 review: the run adopts
+        # it as its own cancel event), the driver's event (the
+        # same-loop shape publishes it before the run's first step), or
+        # the pre-admission marker.
         loop_mod.cancel_agent(cid)
         driver_ev = loop_mod.server_run_event(cid)
-        assert (driver_ev is not None and driver_ev.is_set()) or \
+        reserved = loop_mod._reserved_cancel_events.get(cid)
+        assert (reserved is not None and reserved.is_set()) or \
+            (driver_ev is not None and driver_ev.is_set()) or \
             cid in loop_mod._pre_admission_stops or \
             (loop_mod._cancel_events.get(cid) is not None and
              loop_mod._cancel_events[cid].is_set()), \

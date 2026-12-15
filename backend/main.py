@@ -1550,6 +1550,17 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             )
         except Exception:  # noqa: BLE001 - prefetch must never break the send
             pass
+    # #1223 review (Minor): reserve this run's cancel signal BEFORE the
+    # first await of the run's own body. A Stop that lands anywhere in
+    # the admission window (here, in the claim, or before the run
+    # registers its event) sets THIS event directly; the run adopts it
+    # as its own cancel signal, so no marker-discard window can swallow
+    # the Stop. A Stop with no pending turn never sets it (cancel_agent
+    # finds no event and marks the conversation instead), so a later
+    # run is unaffected.
+    from backend.agent.loop import cancel_event_for_run
+
+    run_cancel = cancel_event_for_run(conversation_id)
     return StreamingResponse(
         _server_owned_tail(
             conversation_id,
@@ -1558,7 +1569,8 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
                       attachments=body.attachments,
                       persist_user=not body.resume,
                       model_override=turn_model, effort_override=turn_effort,
-                      subagent_scope=subagent_scope),
+                      subagent_scope=subagent_scope,
+                      cancel_event=run_cancel),
         ),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -1672,10 +1684,20 @@ def _server_owned_tail(conversation_id: int, agen):
         # lifecycle/explicit-stop path - ends silently.
         async def _close_mirror() -> None:
             try:
-                await task
+                # #1223 review (Major): the await is SHIELDED. A client
+                # disconnect cancels this closer task with the tail
+                # (mirror guard's finally); an unshielded `await task`
+                # propagates that cancellation INTO the driver - the
+                # driver is cancelled by a network event, the one thing
+                # #1201 forbids. The shield keeps the closer's own
+                # cancellation local; explicit lifecycle cancellation
+                # still targets the driver task directly.
+                await asyncio.shield(task)
             except asyncio.CancelledError:
-                # The driver was cancelled (lifecycle/explicit stop):
-                # end the stream silently.
+                # THIS closer task was cancelled (tail teardown) - the
+                # driver keeps its fate. If the DRIVER was cancelled
+                # (lifecycle/explicit stop, raised through the shield),
+                # that arrives here too: end the stream silently.
                 _write_done()
                 return
             except BaseException as e:  # noqa: BLE001 - the error travels to the client
