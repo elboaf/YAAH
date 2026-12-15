@@ -1554,6 +1554,8 @@ export interface AgentEvent {
     | 'note'
     | 'goal'
     | 'compaction'
+    /** Driver dropped events for a saturated tail (#1222 review). */
+    | 'remote_stream_overflow'
   text?: string
   name?: string
   args?: unknown

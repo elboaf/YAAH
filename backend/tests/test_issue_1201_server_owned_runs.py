@@ -42,14 +42,18 @@ PATH = "/api/remote/devices/host-a/turns/731"
 
 @pytest.fixture
 def _clean_runs():
-    """Drop any claim/driver/tap state a test's stub turn left behind."""
+    """Drop any claim/driver/tap state a test's stub turn left behind
+    (#1222 review button-up: the retired-tap list too - a test that
+    detaches late must not see a previous test's closed taps)."""
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
     runner_mod._remote_turn_taps.clear()
+    runner_mod._retired_taps.clear()
     yield
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
     runner_mod._remote_turn_taps.clear()
+    runner_mod._retired_taps.clear()
 
 
 # --------------------------------------------------------------------------
@@ -241,6 +245,13 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
     started = asyncio.Event()
     release_turn = asyncio.Event()
     commit_ran = asyncio.Event()
+    # #1222 review (button-up, test-shape): the claim-held checkpoint.
+    # The stub records the claim state BEFORE the gate opens, so the
+    # test proves the claim was held AT CANCEL time - not merely that
+    # the finally ran later (the old shape set its markers in finally,
+    # so a request-owning cancellation could pass without the run ever
+    # holding the slot).
+    claim_at_cancel: list[bool] = []
 
     async def fake_turn(owner_id, conversation_id, message, workspace="",
                         model_override="", effort_override=None, claimed=False):
@@ -263,6 +274,9 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
         await asyncio.wait_for(started.wait(), timeout=5)
         assert await real_runs.is_running("host-a", "731"), \
             "the turn must hold the claim mid-flight"
+        # The checkpoint BEFORE the gate opens: the claim is held right
+        # now, at cancel time - recorded, not assumed.
+        claim_at_cancel.append(await real_runs.is_running("host-a", "731"))
 
         # The client abandons the stream mid-turn.
         task.cancel()
@@ -271,9 +285,18 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
         except asyncio.CancelledError:
             pass
 
-        release_turn.set()
-        await asyncio.wait_for(commit_ran.wait(), timeout=5)
+        # #1222 review (button-up, test-shape): release the gate and
+        # JOIN the driver even if an assertion fails - the driver task
+        # must not outlive the test (a leaked task would hold the claim
+        # into the next test).
+        try:
+            release_turn.set()
+            await asyncio.wait_for(commit_ran.wait(), timeout=5)
+        finally:
+            pass
 
+    assert claim_at_cancel == [True], \
+        "the claim must be held AT cancel time, not only in the finally"
     assert not await real_runs.is_running("host-a", "731"), \
         "a disconnect must not strand the remote claim (#1202)"
     # A follow-up send can claim the slot again (no restart needed).
@@ -442,6 +465,74 @@ async def test_lan_fast_driver_ends_stream_promptly_with_all_events(_clean_runs,
         primary.close()
 
 
+async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, monkeypatch):
+    """#1222 review (button-up, the CI-red regression test): the LAN
+    handoff must survive a STARVED primary loop. The pre-fix shape
+    scheduled the handoff on the primary loop and created the pump
+    immediately, betting the registry publish would beat the pump's
+    2s poll - on a loaded CI runner the primary thread can be
+    OS-starved for seconds and the bet lost ('driver task not published
+    within the handoff window'). This test reproduces the starvation:
+    the primary loop's thread is held off run_forever until the test
+    releases it; the turn must still stream every event once the
+    handoff runs, with no error event."""
+    cid = await create_conversation("1201-delayed-handoff")
+    import backend.main as mainmod
+
+    primary = asyncio.new_event_loop()
+    # The gate: the primary thread waits HERE before entering
+    # run_forever - the loop is created but NOT running while the
+    # request lands, so the tail's is_running() check is False and the
+    # not-yet-running branch carries the handoff.
+    gate = threading.Event()
+
+    def _run_primary():
+        asyncio.set_event_loop(primary)
+        gate.wait(timeout=10)
+        primary.run_forever()
+
+    thread = threading.Thread(target=_run_primary, daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            for i in range(3):
+                yield f'{{"type": "text", "text": "delayed {i}"}}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    try:
+        # Let the request land WHILE the primary loop is still gated
+        # (not running): the tail takes the not-yet-running branch and
+        # waits on the handoff's sentinel.
+        await asyncio.sleep(0.2)
+        gate.set()  # release the starvation: the handoff may now run
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await asyncio.wait_for(
+                c.post(f"/api/agent/{cid}",
+                       json={"message": "go", "workspace": ""}),
+                timeout=15,
+            )
+        assert res.status_code == 200, res.text
+        events = await _drain(res)
+        types = [e["type"] for e in events]
+        assert "error" not in types, \
+            f"a starved handoff must not end the stream with an error: {events}"
+        assert [e["text"] for e in events] == \
+            [f"delayed {i}" for i in range(3)], events
+        assert not loop_mod.agent_is_running(cid)
+    finally:
+        gate.set()
+        primary.call_soon_threadsafe(primary.stop)
+        await asyncio.to_thread(thread.join, 5)
+        primary.close()
+
+
 async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, monkeypatch):
     """#1222 review (Major): a Stop that lands before the run registers
     its cancel event must still stop the run. The pre-fix shape found no
@@ -510,3 +601,103 @@ async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, 
     assert not loop_mod.agent_is_running(cid), "the run must release its claim"
     assert cid not in loop_mod._pre_admission_stops, \
         "the marker must not leak into a later turn"
+
+
+async def test_full_queue_tail_reports_overflow_and_error_from_tap_state(_clean_runs, monkeypatch, _remote_device):
+    """#1222 review (button-up): the signals a SATURATED queue could not
+    carry must survive on the tap. The pre-fix shape dropped the
+    overflow marker AND the error line when the queue was full, then
+    removed the tap entry - the close check scanned an empty registry and
+    returned False, so the tail could wait indefinitely and the failure
+    was never reported. The tap now records closed/error/overflow on
+    the tap OBJECT; a dropped tap is retired (not erased) until the
+    consumer detaches, and the tail yields the error line then the
+    overflow marker after draining the buffered data."""
+    await _preclaim()
+
+    async def fake_turn(owner_id, conversation_id, message, workspace="",
+                        model_override="", effort_override=None, claimed=False):
+        assert claimed is True
+        try:
+            # Flood past the 512-slot tap queue: the tail reads nothing,
+            # so every put after the 512th finds the queue full - the
+            # driver records overflow on the tap and drops the events.
+            for i in range(600):
+                yield f'{{"type": "text", "text": "flood {i}"}}\n'
+            raise RuntimeError("exploded after the flood")
+        finally:
+            await real_runs.release(owner_id, conversation_id)
+
+    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await asyncio.wait_for(
+            c.post(PATH, json={"message": "hi", "workspace": WS}),
+            timeout=15,
+        )
+    assert res.status_code == 200, res.text
+    events = await _drain(res)
+    types = [e["type"] for e in events]
+    # The failure is reported BEFORE the end of stream (the error line
+    # rode the tap's record, not the saturated queue).
+    assert types[-1] == "error" or "error" in types, \
+        f"the driver's failure must reach the tail: {types[-5:]}"
+    # The overflow marker is reported too (the dropped events are
+    # visible, not a silent gap).
+    assert "remote_stream_overflow" in types, \
+        f"dropped events must surface as an overflow marker: {types[-5:]}"
+    # Error BEFORE overflow (the failure precedes the lost-output notice).
+    assert types.index("error") < types.index("remote_stream_overflow"), types
+    assert not await real_runs.is_running("host-a", "731")
+
+
+async def test_retired_tap_survives_entry_drop_until_detach(_clean_runs):
+    """#1222 review (button-up): the tap's close/error/overflow state
+    outlives the driver's registry drop. A consumer that drains a full
+    queue AFTER the driver's cleanup ran must still find the signals -
+    the retired tap carries them until the consumer's own detach ends
+    their life."""
+    q = runner_mod.attach_remote_turn_tap("host-a", "731")
+    token = object()
+    runner_mod._register_taps(token, runner_mod._tap_key("host-a", "731"), q)
+    runner_mod._fan_out_close(token, error=RuntimeError("late failure"))
+    runner_mod._drop_run_taps(token)
+    # The live registry is empty; the tap is retired, not erased.
+    assert runner_mod._remote_turn_taps.get(("host-a", "731")) is None
+    assert runner_mod._retired_taps, "the closed tap must be retired, not erased"
+    closed, error_line, overflowed = runner_mod._tap_state(q)
+    assert closed is True, "the close must survive the entry drop"
+    assert error_line is not None and "late failure" in error_line, error_line
+    assert overflowed is False
+    # The consumer's detach ends the tap's life.
+    runner_mod.detach_remote_turn_tap("host-a", "731", q)
+    assert not runner_mod._retired_taps
+    assert runner_mod._tap_state(q) == (False, None, False)
+
+
+async def test_a_new_run_in_the_same_conversation_keeps_its_taps(_clean_runs):
+    """#1222 review (button-up): run A's cleanup must not touch run B's
+    taps. Both runs share the conversation key's entry; the per-token
+    fan-out/close/drop reaches only A's own tap objects, so B's queue
+    is neither closed by A's end nor dropped by A's cleanup."""
+    qa = runner_mod.attach_remote_turn_tap("host-a", "731")
+    token_a = object()
+    runner_mod._register_taps(token_a, runner_mod._tap_key("host-a", "731"), qa)
+    qb = runner_mod.attach_remote_turn_tap("host-a", "731")
+    token_b = object()
+    runner_mod._register_taps(token_b, runner_mod._tap_key("host-a", "731"), qb)
+    # Run A ends: its close reaches ONLY its own tap.
+    runner_mod._fan_out_close(token_a)
+    runner_mod._drop_run_taps(token_a)
+    closed_a, _, _ = runner_mod._tap_state(qa)
+    closed_b, _, _ = runner_mod._tap_state(qb)
+    assert closed_a is True, "run A's close must reach A's tap"
+    assert closed_b is False, "run A's cleanup must NOT close run B's tap"
+    # Run B's queue is still live in the registry.
+    assert any(tap["q"] is qb
+               for entry in runner_mod._remote_turn_taps.values()
+               for tap in entry), "run B's tap must survive run A's cleanup"
+    # And B can still be closed independently.
+    runner_mod._fan_out_close(token_b)
+    assert runner_mod._tap_state(qb)[0] is True

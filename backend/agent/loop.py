@@ -3862,10 +3862,23 @@ async def _run_agent_claimed(
         try:
             from backend.agent import host_mcp
 
-            host_mcp.ensure_started()  # idempotent; also re-kicks a dead child
-            _host_tail = host_mcp.host_connection_tail_message()
-            if _host_tail:
-                messages.append(_host_tail)
+            # #1222 review (button-up): the teardown gate. A driver
+            # still unwinding past the shutdown's bounded settle window
+            # must not re-kick a service that lifespan_teardown is (or
+            # will be) stopping - skip the tail instead of calling a
+            # stopped service. The gate lives in main (the shutdown
+            # owner); a missing module attribute means "not tearing
+            # down" (the pre-gate shape).
+            try:
+                from backend.main import teardown_started as _teardown_started
+                _shutting_down = _teardown_started()
+            except Exception:  # noqa: BLE001 - gate lookup must never kill the turn
+                _shutting_down = False
+            if not _shutting_down:
+                host_mcp.ensure_started()  # idempotent; also re-kicks a dead child
+                _host_tail = host_mcp.host_connection_tail_message()
+                if _host_tail:
+                    messages.append(_host_tail)
         except Exception:  # noqa: BLE001 — a turn must never die here
             log.warning("host_mcp_tail_failed")
     # Static mode, invoked skills: the this-turn-only instruction bodies ride
