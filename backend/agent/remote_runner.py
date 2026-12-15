@@ -338,12 +338,39 @@ def _fan_out_event(token: object, line) -> None:
                     pass
 
 
-def _fan_out_close(token: object) -> None:
+def _fan_out_close(token: object, error: BaseException | None = None) -> None:
     """End this run's taps. The close is closed-flag based, NOT queue
     based: a full queue must never drop the only end-of-stream signal
     (#1222 review). The best-effort sentinel keeps the fast path
     queue-ordered; the closed flag is the guarantee - the tail checks it
-    whenever its queue drains empty."""
+    whenever its queue drains empty.
+
+    ``error`` carries an UNEXPECTED driver failure to every tail as a
+    client-safe NDJSON error event BEFORE the close (#1222 review):
+    without it a driver that raised mid-turn (e.g. vision setup failing
+    on a qualified override for a removed provider) produced a
+    normal-looking EOF - no error, no turn event, the failure existed
+    only in the task's exception. Cancellation is NOT an error: a
+    cancelled driver is the lifecycle/explicit-stop path and ends its
+    tails silently."""
+    if error is not None and not isinstance(error, asyncio.CancelledError):
+        line = json.dumps({
+            "type": "error",
+            # `message` is the shape every error consumer reads (the
+            # remote viewer's ev.message strip, the local run's error
+            # handler); `fatal` marks a driver-level failure, not a
+            # turn-body error event the turn already delivered.
+            "message": f"{type(error).__name__}: {error}",
+            "fatal": True,
+        }) + "\n"
+        with _remote_turn_taps_lock:
+            for tap in _driver_taps_locked(token):
+                try:
+                    tap["q"].put_nowait(line)
+                except asyncio.QueueFull:
+                    # The tail is saturated; its overflow marker plus
+                    # the close still reach it - the run must not stall.
+                    pass
     with _remote_turn_taps_lock:
         for tap in _driver_taps_locked(token):
             tap["closed"] = True
@@ -487,7 +514,15 @@ def start_remote_server_turn(
         try:
             async for line in agen:
                 _fan_out_event(token, line)
-        finally:
+        except BaseException as e:
+            # Carry an unexpected failure to every tail as a client-safe
+            # NDJSON error BEFORE the close (#1222 review); cancellation
+            # (lifecycle/explicit stop) closes silently. Reraise so the
+            # task still ends as failed/cancelled for the done-callback.
+            _fan_out_close(token, error=e)
+            _drop_run_taps(token)
+            raise
+        else:
             # End ONLY this run's tails, then drop ONLY this run's list.
             _fan_out_close(token)
             _drop_run_taps(token)

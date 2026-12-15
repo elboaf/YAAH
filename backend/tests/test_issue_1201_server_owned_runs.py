@@ -304,3 +304,43 @@ async def test_remote_turn_streams_normally(_clean_runs, monkeypatch, _remote_de
     events = await _drain(res)
     assert [e["type"] for e in events] == ["text", "done"], events
     assert not await real_runs.is_running("host-a", "731")
+
+async def test_remote_driver_failure_reports_error_before_eof(_clean_runs, monkeypatch, _remote_device):
+    """#1222 review (Major): an UNEXPECTED driver failure must reach the
+    client as an error event before the stream ends. The pre-fix shape
+    retrieved the exception only to suppress the 'never retrieved' log at
+    GC time, and the tail ended at the close sentinel regardless - a turn
+    that raised mid-stream (e.g. vision setup failing on a qualified
+    override for a removed provider) produced a normal-looking EOF: no
+    error, no turn event, the failure existed only in the task."""
+    await _preclaim()
+
+    async def fake_turn(owner_id, conversation_id, message, workspace="",
+                        model_override="", effort_override=None, claimed=False):
+        assert claimed is True
+        try:
+            yield '{"type": "text", "text": "partial output"}\n'
+            # An unexpected failure AFTER some output: the driver must
+            # carry it to the tail before closing.
+            raise RuntimeError("vision setup exploded")
+        finally:
+            # The real turn releases in its own finally - the driver
+            # task runs it even on the failure path.
+            await real_runs.release(owner_id, conversation_id)
+
+    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(PATH, json={"message": "hi", "workspace": WS})
+    assert res.status_code == 200, res.text
+    events = await _drain(res)
+    types = [e["type"] for e in events]
+    assert types[0] == "text", events
+    # The failure surfaces as an error event BEFORE the end of stream.
+    assert types[-1] == "error", \
+        f"an unexpected driver failure must end the stream with an error event, got {events}"
+    assert "vision setup exploded" in events[-1].get("message", ""), events[-1]
+    # And the run does not strand: the claim released on the driver's
+    # finally even though the turn raised.
+    assert not await real_runs.is_running("host-a", "731")
