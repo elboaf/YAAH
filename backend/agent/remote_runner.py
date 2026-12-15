@@ -297,20 +297,33 @@ def _tap_key(owner_id: str, conversation_id: str) -> tuple[str, str]:
     return owner_id, conversation_id
 
 
-def attach_remote_turn_tap(owner_id: str, conversation_id: str) -> asyncio.Queue:
+def attach_remote_turn_tap(owner_id: str, conversation_id: str) -> tuple[asyncio.Queue, dict]:
     """Create this response's tail queue and REGISTER it as a tap under
-    the conversation key. Returns the queue; the driver (or the caller,
-    when it passes ``pre_attached`` to ``start_remote_server_turn``)
-    tags it with the run's token on the driver's first step."""
+    the conversation key. Returns the queue AND its tap object; the
+    driver (or the caller, when it passes ``pre_attached`` to
+    ``start_remote_server_turn``) tags it with the run's token on the
+    driver's first step.
+
+    #1223 review (Minor): the returned tap is the consumer's DIRECT
+    reference to its own state. The registry lookup (and the retired
+    list behind it) is bounded - a slow tail can be evicted by 1,024
+    later retirements while it is still attached - so the consumer
+    reads its terminal state from the object it holds, never from a
+    lookup that can miss."""
     key = _tap_key(owner_id, conversation_id)
     q: asyncio.Queue = asyncio.Queue(maxsize=512)
+    tap = {"q": q, "closed": False, "error": None, "overflowed": False,
+           # #1223 review (Major): pending actionable questions (ask_user
+           # tool_start) ride OUTSIDE the lossy queue fan-out - a full
+           # queue drops text, never the call ID the parked dialog needs.
+           "pending_questions": []}
     with _remote_turn_taps_lock:
-        _remote_turn_taps.setdefault(key, []).append(
-            {"q": q, "closed": False, "error": None, "overflowed": False})
-    return q
+        _remote_turn_taps.setdefault(key, []).append(tap)
+    return q, tap
 
 
-def detach_remote_turn_tap(owner_id: str, conversation_id: str, q: asyncio.Queue) -> None:
+def detach_remote_turn_tap(owner_id: str, conversation_id: str,
+                           q: asyncio.Queue, tap: dict | None = None) -> None:
     """Remove this queue's tap from the registry AND from the retired
     list - the consumer's teardown is what ends the tap state's life
     (#1222 review button-up: the close/error state must outlive the
@@ -319,14 +332,32 @@ def detach_remote_turn_tap(owner_id: str, conversation_id: str, q: asyncio.Queue
     with _remote_turn_taps_lock:
         entry = _remote_turn_taps.get(key)
         if entry is not None:
-            for tap in list(entry):
-                if tap["q"] is q:
-                    entry.remove(tap)
+            for t in list(entry):
+                if t["q"] is q:
+                    entry.remove(t)
             if not entry:
                 _remote_turn_taps.pop(key, None)
-        for tap in list(_retired_taps):
-            if tap["q"] is q:
-                _retired_taps.remove(tap)
+        for t in list(_retired_taps):
+            if t["q"] is q:
+                _retired_taps.remove(t)
+
+
+def tap_state_direct(tap: dict) -> tuple[bool, str | None, bool, list, list]:
+    """(closed, error_line, overflowed, pending_questions, turn_errors)
+    read DIRECTLY from a consumer-held tap object (#1223 review,
+    terminal-state finding): no registry lookup, so eviction cannot
+    hide the terminal state. The lock guards the fields the driver
+    mutates under it.
+
+    ``turn_errors`` carries the turn-level error lines the bounded
+    queues could not (#1223 review): the tail reports them BEFORE the
+    driver-level fatal record, and the overflow marker stays owed on
+    its own flag - a queued error never suppresses either."""
+    with _remote_turn_taps_lock:
+        return (bool(tap["closed"]), tap.get("error"),
+                bool(tap.get("overflowed")),
+                list(tap.get("pending_questions") or []),
+                list(tap.get("turn_errors") or []))
 
 
 def _tap_find(q: asyncio.Queue) -> dict | None:
@@ -353,19 +384,40 @@ def _tap_state(q: asyncio.Queue) -> tuple[bool, str | None, bool]:
         return bool(tap["closed"]), tap.get("error"), bool(tap.get("overflowed"))
 
 
-def _fan_out_event(token: object, line) -> None:
+def _fan_out_event(token: object, line, *, kind: str = "text") -> None:
+    """Fan one event line to this run's taps.
+
+    ``kind`` selects the delivery guarantee (#1223 review):
+    - "text": best-effort. A dead-slow tail drops the event; the run
+      must not stall. The drop is recorded ON THE TAP (not the queue):
+      the saturated queue cannot carry the marker, but the tail reads
+      the tap's overflow flag when it drains - silent discard would
+      read as a normal EOS (#1222 review button-up).
+    - "error": a TURN-LEVEL error. Recorded on EVERY tap independently
+      of the bounded queues (``error``), so a saturated tail still
+      reports it on drain instead of settling idle (#1223 review).
+    - "question": an actionable ask_user tool_start. Retained on every
+      tap OUTSIDE the queue (``pending_questions``) - the parked
+      dialog needs the call ID and the overflow marker only arrives at
+      close, too late to answer (#1223 review). Also queued
+      best-effort for the ordered fast path.
+    """
     with _remote_turn_taps_lock:
         for tap in _driver_taps_locked(token):
+            if kind == "error":
+                # The turn-level error record: recorded on EVERY tap
+                # (the saturated queue cannot carry the line), but kept
+                # SEPARATE from the driver-level fatal record the close
+                # writes - the tail reports both independently and
+                # dedups only an actually-delivered copy (#1223 review).
+                tap.setdefault("turn_errors", []).append(line)
+            elif kind == "question":
+                tap.setdefault("pending_questions", []).append(line)
             try:
                 tap["q"].put_nowait(line)
             except asyncio.QueueFull:
-                # A dead-slow tail drops the event; the run must not
-                # stall. Record the drop ON THE TAP (not the queue):
-                # the saturated queue cannot carry the marker, but the
-                # tail reads the tap's overflow flag when it drains -
-                # silent discard would read as a normal EOS (#1222
-                # review button-up).
-                tap["overflowed"] = True
+                if kind == "text":
+                    tap["overflowed"] = True
 
 
 def _fan_out_close(
@@ -470,7 +522,8 @@ def _register_taps(token: object, key: tuple, pre_attached) -> None:
         if pre_attached is not None and not any(
                 tap["q"] is pre_attached for tap in entry):
             entry.append({"q": pre_attached, "closed": False, "error": None,
-                          "overflowed": False, "token": token})
+                          "overflowed": False, "pending_questions": [],
+                          "token": token})
 
 
 def _driver_taps(token: object) -> list[dict]:
@@ -548,7 +601,23 @@ def start_remote_server_turn(
         )
         try:
             async for line in agen:
-                _fan_out_event(token, line)
+                # #1223 review: classify the line so the lossy queue
+                # fan-out carries the right guarantee - turn-level
+                # errors are recorded on every tap independently of the
+                # bounded queues, actionable ask_user questions are
+                # retained outside them, text stays best-effort.
+                try:
+                    payload = json.loads(line)
+                except (ValueError, AttributeError):
+                    payload = None
+                if isinstance(payload, dict) and payload.get("type") == "error":
+                    _fan_out_event(token, line, kind="error")
+                elif (isinstance(payload, dict)
+                        and payload.get("type") == "tool_start"
+                        and payload.get("name") == "ask_user"):
+                    _fan_out_event(token, line, kind="question")
+                else:
+                    _fan_out_event(token, line)
         except BaseException as e:
             # Carry an unexpected failure to every tail as a client-safe
             # NDJSON error BEFORE the close (#1222 review); cancellation

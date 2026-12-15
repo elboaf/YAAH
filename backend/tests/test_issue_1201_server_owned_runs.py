@@ -667,7 +667,7 @@ async def test_retired_tap_survives_entry_drop_until_detach(_clean_runs):
     queue AFTER the driver's cleanup ran must still find the signals -
     the retired tap carries them until the consumer's own detach ends
     their life."""
-    q = runner_mod.attach_remote_turn_tap("host-a", "731")
+    q, tap_obj = runner_mod.attach_remote_turn_tap("host-a", "731")
     token = object()
     runner_mod._register_taps(token, runner_mod._tap_key("host-a", "731"), q)
     runner_mod._fan_out_close(token, error=RuntimeError("late failure"))
@@ -679,8 +679,13 @@ async def test_retired_tap_survives_entry_drop_until_detach(_clean_runs):
     assert closed is True, "the close must survive the entry drop"
     assert error_line is not None and "late failure" in error_line, error_line
     assert overflowed is False
+    # #1223 review: the consumer-held tap object reports the same state
+    # directly - eviction from the bounded retired list cannot hide it.
+    d_closed, d_error, d_overflow, _d_q, _d_te =         runner_mod.tap_state_direct(tap_obj)
+    assert (d_closed, d_overflow) == (True, False)
+    assert d_error is not None and "late failure" in d_error, d_error
     # The consumer's detach ends the tap's life.
-    runner_mod.detach_remote_turn_tap("host-a", "731", q)
+    runner_mod.detach_remote_turn_tap("host-a", "731", q, tap_obj)
     assert not runner_mod._retired_taps
     assert runner_mod._tap_state(q) == (False, None, False)
 
@@ -690,10 +695,10 @@ async def test_a_new_run_in_the_same_conversation_keeps_its_taps(_clean_runs):
     taps. Both runs share the conversation key's entry; the per-token
     fan-out/close/drop reaches only A's own tap objects, so B's queue
     is neither closed by A's end nor dropped by A's cleanup."""
-    qa = runner_mod.attach_remote_turn_tap("host-a", "731")
+    qa, _tap_a = runner_mod.attach_remote_turn_tap("host-a", "731")
     token_a = object()
     runner_mod._register_taps(token_a, runner_mod._tap_key("host-a", "731"), qa)
-    qb = runner_mod.attach_remote_turn_tap("host-a", "731")
+    qb, _tap_b = runner_mod.attach_remote_turn_tap("host-a", "731")
     token_b = object()
     runner_mod._register_taps(token_b, runner_mod._tap_key("host-a", "731"), qb)
     # Run A ends: its close reaches ONLY its own tap.

@@ -5190,8 +5190,11 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
 
     # Attach the tail's queue BEFORE the driver starts: create_task
     # defers the driver, but an explicit order removes the race entirely -
-    # a fast turn must never finish into an empty tap registry.
-    tail_q = attach_remote_turn_tap(owner_id, conversation_id)
+    # a fast turn must never finish into an empty tap registry. The tap
+    # object is the tail's DIRECT reference to its own state (#1223
+    # review): eviction from the bounded retired list can no longer hide
+    # the terminal state from this response.
+    tail_q, tail_tap = attach_remote_turn_tap(owner_id, conversation_id)
 
     start_remote_server_turn(
         owner_id, conversation_id, body.message, workspace,
@@ -5211,12 +5214,51 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
         # consuming the turn to completion (claim release + durable
         # commit included).
         from backend.agent.remote_runner import (
-            _tap_state,
             detach_remote_turn_tap,
+            tap_state_direct,
         )
 
+        # #1223 review (Minor): the signals each category owes the
+        # client, tracked INDEPENDENTLY - a queued turn-level error no
+        # longer suppresses the overflow marker or the driver's fatal
+        # record, and a delivered copy dedups only itself.
+        delivered = {"fatal_error": False, "turn_errors": 0,
+                     "overflow": False, "questions": 0}
+
+        def _owed_signals() -> list[str]:
+            """The lines the tap still owes this tail, in order: the
+            undelivered turn-level errors, the driver's fatal failure
+            (deduped only when an ACTUAL queued copy was delivered -
+            a turn-level error is not that copy), the pending ask_user
+            questions the saturated queue could not carry, then the
+            overflow marker (owed on its own flag, last)."""
+            closed, error_line, overflowed, questions, turn_errors = \
+                tap_state_direct(tail_tap)
+            out: list[str] = []
+            for i, line in enumerate(turn_errors):
+                if i >= delivered["turn_errors"]:
+                    out.append(line)
+            delivered["turn_errors"] = max(delivered["turn_errors"],
+                                           len(turn_errors))
+            if error_line is not None and not delivered["fatal_error"]:
+                # The close's queued copy for THIS tail was skipped
+                # (q= pre_attached) or dropped (full queue): the tap
+                # record is the delivery. A turn-level error delivered
+                # earlier does NOT count - it was never this failure's
+                # copy (#1223 review).
+                out.append(error_line)
+            for i, line in enumerate(questions):
+                if i >= delivered["questions"]:
+                    out.append(line)
+            delivered["questions"] = max(delivered["questions"],
+                                         len(questions))
+            if overflowed and not delivered["overflow"]:
+                out.append(json.dumps({
+                    "type": "remote_stream_overflow",
+                }) + "\n")
+            return out
+
         try:
-            signals_reported = False
             while True:
                 try:
                     line = tail_q.get_nowait()
@@ -5224,24 +5266,12 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                     # Drain complete: end only when the driver marked the
                     # tap closed - never wait on a sentinel a full queue
                     # could not carry (#1222 review). BEFORE ending,
-                    # report the signals the driver recorded on the tap
-                    # that the queue could not carry: the failure line,
-                    # then the overflow marker (failure first, lost
-                    # output after). This covers the saturated queue
-                    # (the line could not be enqueued) and the fast
-                    # error path (the driver deliberately skips the
-                    # queue copy for this tail) - the flag makes it
-                    # exactly-once either way.
-                    closed, error_line, overflowed = _tap_state(tail_q)
+                    # report every signal the tap still owes (#1223
+                    # review: independently tracked per category).
+                    closed, _e, _o, _q, _te = tap_state_direct(tail_tap)
                     if closed:
-                        if not signals_reported:
-                            signals_reported = True
-                            if error_line is not None:
-                                yield error_line
-                            if overflowed:
-                                yield json.dumps({
-                                    "type": "remote_stream_overflow",
-                                }) + "\n"
+                        for owed in _owed_signals():
+                            yield owed
                         return
                     await asyncio.sleep(0.01)
                     continue
@@ -5254,30 +5284,40 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                     # and the error recorded. Fall through to the same
                     # drained-signals check the empty-queue branch makes;
                     # the tap state is the guarantee (#1222 review).
-                    closed, error_line, overflowed = _tap_state(tail_q)
+                    closed, _e, _o, _q, _te = tap_state_direct(tail_tap)
                     if closed:
-                        if not signals_reported:
-                            signals_reported = True
-                            if error_line is not None:
-                                yield error_line
-                            if overflowed:
-                                yield json.dumps({
-                                    "type": "remote_stream_overflow",
-                                }) + "\n"
+                        for owed in _owed_signals():
+                            yield owed
                         return
                     continue
-                # A yielded error line already carried the failure
-                # (queued copy): the close-time report must not repeat
-                # it - but an overflow marker is still owed if events
-                # were dropped along the way.
+                # A delivered error line: a FATAL one is the driver
+                # failure's actual queued copy (dedup the close-time
+                # record); a turn-level one only counts toward its own
+                # category - it is never the fatal record's copy
+                # (#1223 review).
                 try:
-                    if json.loads(line).get("type") == "error":
-                        signals_reported = True
+                    payload = json.loads(line)
                 except (ValueError, AttributeError):
-                    pass
+                    payload = None
+                if isinstance(payload, dict):
+                    if payload.get("type") == "error" and payload.get("fatal"):
+                        # The driver failure's actual queued copy: the
+                        # close-time record is deduped.
+                        delivered["fatal_error"] = True
+                    elif payload.get("type") == "error":
+                        # A turn-level error: counts toward its own
+                        # category only - it is never the fatal
+                        # record's copy (#1223 review).
+                        delivered["turn_errors"] += 1
+                    elif payload.get("type") == "tool_start" and \
+                            payload.get("name") == "ask_user":
+                        # A pending question delivered in order: the
+                        # tap's retained copy is already in the client.
+                        delivered["questions"] += 1
                 yield line
         finally:
-            detach_remote_turn_tap(owner_id, conversation_id, tail_q)
+            detach_remote_turn_tap(owner_id, conversation_id, tail_q,
+                                   tail_tap)
 
     return StreamingResponse(
         _tail_remote(),
