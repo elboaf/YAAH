@@ -157,15 +157,18 @@ async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatc
     thread.start()
     monkeypatch.setattr(mainmod, "_primary_loop", primary)
 
-    completed_on_primary: list[bool] = []
+    completed_on_primary: list = []
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
         assert loop_mod.try_begin_run(conversation_id)
         try:
+            # #1222 review (Minor): record WHICH loop ran the turn -
+            # a boolean would pass even if the endpoint ran the turn on
+            # the request loop instead of the primary one.
+            completed_on_primary.append(asyncio.get_running_loop())
             yield '{"type": "text", "text": "lan run"}\n'
         finally:
             loop_mod._running_convs.discard(conversation_id)
-            completed_on_primary.append(True)
 
     monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
 
@@ -184,6 +187,9 @@ async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatc
                 break
             await asyncio.sleep(0.01)
         assert completed_on_primary, "the driver must consume the run to completion"
+        # The turn ran ON the primary loop - not the request loop.
+        assert completed_on_primary[0] is primary, \
+            "the LAN-shape turn must run on the primary loop"
         assert not loop_mod.agent_is_running(cid), \
             "the claim must release on the primary loop after the run"
     finally:

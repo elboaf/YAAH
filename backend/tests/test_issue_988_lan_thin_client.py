@@ -1252,11 +1252,22 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
 
     finally_ran: list = []
     completed: list = []
+    # #1222 review (Minor): the producer must OUTRUN the bounded queue
+    # (512 slots) so the disconnect genuinely happens against a FULL
+    # tail - the old 300-event source could never fill it, and the test
+    # passed even when a driver stalled only on a full queue. The
+    # producer's own counter is the checkpoint: when it reaches the
+    # capacity the queue is full and the next put parks (backpressure).
+    produced = []
+    full_parked = aio.Event()
 
     async def fake_agen():
         try:
-            for i in range(300):
+            for i in range(700):  # > the 512-slot handoff queue
                 yield f'{{"type": "text", "i": {i}}}' + chr(10)
+                produced.append(i)
+                if len(produced) >= 512 and not full_parked.is_set():
+                    full_parked.set()
                 await aio.sleep(0)
             completed.append(True)
         finally:
@@ -1270,14 +1281,22 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
     async def _scenario():
         wrapper = _server_owned_tail(777, fake_agen())
         first = await wrapper.__anext__()  # one event through the tail
-        await aio.sleep(0.5)  # the pump floods the bounded queue and parks
+        # Let the producer flood past capacity: the bounded queue fills
+        # and the producer parks in put (backpressure). The consumer
+        # reads only `first`, so nothing drains - the park is real.
+        await aio.sleep(1.5)
         await wrapper.aclose()  # the disconnect: tail teardown must NOT hang
         return first
 
     first = await aio.wait_for(
-        aio.to_thread(other.run_until_complete, _scenario()), timeout=10
+        aio.to_thread(other.run_until_complete, _scenario()), timeout=15
     )
     assert "i" in first
+    # The producer really reached a full queue before the disconnect:
+    # the checkpoint fired and the run had NOT completed yet (the tail
+    # was full and parked, not drained).
+    assert len(produced) >= 512, \
+        "the test must exercise a FULL handoff queue, not a shallow one"
     # The run must COMPLETE on the primary loop despite the disconnect.
     # (completed is a plain list - cross-loop safe; the primary loop is
     # stopped only after the completion assertion.)

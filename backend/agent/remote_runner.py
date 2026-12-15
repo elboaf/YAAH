@@ -32,6 +32,7 @@ import asyncio
 import json
 import logging
 import secrets
+import threading
 import time
 from typing import AsyncIterator
 
@@ -265,7 +266,17 @@ async def run_remote_turn(
 # Queue-based (not a second generator consumer): two consumers of one
 # async generator would interleave events, so the driver is the SOLE
 # consumer and fans each event to every attached tail's queue.
-_remote_turn_taps: dict[tuple[str, str], list[asyncio.Queue]] = {}
+_remote_turn_taps: dict[tuple[str, str], list[dict]] = {}
+# #1222 review (Minor, run-scoped taps): the tap registry key identifies a
+# conversation, not a run - Desktop and LAN requests can execute driver
+# cleanup on different threads, so a completed run's cleanup could close
+# the NEXT run's queue and drop its taps. Every tap now carries the token
+# of the run it was attached for; the driver fans out to and closes only
+# ITS OWN tap list, and the registry entry is dropped only when it still
+# holds that run's list. The lock guards attach/detach/fan-out/close as
+# one critical section - same-loop scheduling alone does not protect the
+# separate LAN listener thread.
+_remote_turn_taps_lock = threading.Lock()
 
 
 def _tap_key(owner_id: str, conversation_id: str) -> tuple[str, str]:
@@ -273,35 +284,144 @@ def _tap_key(owner_id: str, conversation_id: str) -> tuple[str, str]:
 
 
 def attach_remote_turn_tap(owner_id: str, conversation_id: str) -> asyncio.Queue:
+    """Create this response's tail queue and REGISTER it as a tap under
+    the conversation key. Returns the queue; the driver (or the caller,
+    when it passes ``pre_attached`` to ``start_remote_server_turn``)
+    tags it with the run's token on the driver's first step."""
     key = _tap_key(owner_id, conversation_id)
     q: asyncio.Queue = asyncio.Queue(maxsize=512)
-    _remote_turn_taps.setdefault(key, []).append(q)
+    with _remote_turn_taps_lock:
+        _remote_turn_taps.setdefault(key, []).append({"q": q, "closed": False})
     return q
 
 
 def detach_remote_turn_tap(owner_id: str, conversation_id: str, q: asyncio.Queue) -> None:
     key = _tap_key(owner_id, conversation_id)
-    queues = _remote_turn_taps.get(key)
-    if queues is None:
-        return
-    try:
-        queues.remove(q)
-    except ValueError:
-        pass
-    if not queues:
-        _remote_turn_taps.pop(key, None)
+    with _remote_turn_taps_lock:
+        entry = _remote_turn_taps.get(key)
+        if entry is None:
+            return
+        for tap in entry:
+            if tap["q"] is q:
+                entry.remove(tap)
+                break
+        if not entry:
+            _remote_turn_taps.pop(key, None)
+
+
+def _tap_closed(owner_id: str, conversation_id: str, q: asyncio.Queue) -> bool:
+    """Has this run's driver marked this queue closed? Registry-wide scan
+    by queue identity: the entry may already have been dropped (run end
+    drops the whole list) - a dropped entry with this queue still attached
+    means the close already happened."""
+    with _remote_turn_taps_lock:
+        for entry in _remote_turn_taps.values():
+            for tap in entry:
+                if tap["q"] is q:
+                    return bool(tap.get("closed"))
+    return False
+
+
+def _fan_out_event(token: object, line) -> None:
+    with _remote_turn_taps_lock:
+        for tap in _driver_taps_locked(token):
+            try:
+                tap["q"].put_nowait(line)
+            except asyncio.QueueFull:
+                # A dead-slow tail drops the event; the run must not
+                # stall. Mark the drop explicitly so the tail can signal
+                # lost output (reconciliation) before the response ends
+                # (#1222 review: silent discard read as a normal EOS).
+                try:
+                    tap["q"].put_nowait({"type": "remote_stream_overflow"})
+                except asyncio.QueueFull:
+                    pass
+
+
+def _fan_out_close(token: object) -> None:
+    """End this run's taps. The close is closed-flag based, NOT queue
+    based: a full queue must never drop the only end-of-stream signal
+    (#1222 review). The best-effort sentinel keeps the fast path
+    queue-ordered; the closed flag is the guarantee - the tail checks it
+    whenever its queue drains empty."""
+    with _remote_turn_taps_lock:
+        for tap in _driver_taps_locked(token):
+            tap["closed"] = True
+            try:
+                tap["q"].put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+
+def _drop_run_taps(token: object) -> None:
+    """Drop this run's tap list from the registry - only if the entry
+    still holds THIS run's list (a newer run's taps stay untouched)."""
+    with _remote_turn_taps_lock:
+        for key, entry in list(_remote_turn_taps.items()):
+            if any(t.get("token") is token for t in entry):
+                _remote_turn_taps.pop(key, None)
+
+
+def _register_taps(token: object, key: tuple, pre_attached) -> None:
+    """Tag this run's taps on the driver's first step.
+
+    The endpoint attaches the initiating queue BEFORE creating the
+    driver, so the entry under the key may hold OTHER runs' taps (their
+    cleanup has not run yet) - appending a fresh list would leave those
+    taps orphaned from any closer. Instead: CLAIM the untagged taps
+    (they belong to this run's response) and create this run's list when
+    the key is empty. ``pre_attached`` is the endpoint's queue, passed
+    explicitly; when the claim already found it (the endpoint's queue is
+    the untagged tap) it is not appended twice.
+    """
+    with _remote_turn_taps_lock:
+        entry = _remote_turn_taps.get(key)
+        if entry is None:
+            entry = []
+            _remote_turn_taps[key] = entry
+        for tap in entry:
+            if "token" not in tap:
+                tap["token"] = token
+        if pre_attached is not None and not any(
+                tap["q"] is pre_attached for tap in entry):
+            entry.append({"q": pre_attached, "closed": False, "token": token})
+
+
+def _driver_taps(token: object) -> list[dict]:
+    with _remote_turn_taps_lock:
+        return _driver_taps_locked(token)
+
+
+def _driver_taps_locked(token: object) -> list[dict]:
+    """This run's OWN tap list, found by token - never by conversation
+    key alone (a newer run may have replaced the key's list already;
+    its taps must survive this run's cleanup). CALLER HOLDS THE LOCK."""
+    for entry in _remote_turn_taps.values():
+        for tap in entry:
+            if tap.get("token") is token:
+                return entry
+    return []
 
 
 async def remote_turn_tap(owner_id: str, conversation_id: str):
     """One attached tail: yield the driver's events until the run ends.
 
     A queue close (driver finished) or this generator's cancellation (the
-    client left) both end the tail; neither touches the run.
+    client left) both end the tail; neither touches the run. The close is
+    checked against the tap's ``closed`` flag whenever the queue drains
+    empty - a full queue at run-end must never strand the tail waiting
+    for a sentinel that could not be enqueued (#1222 review).
     """
     q = attach_remote_turn_tap(owner_id, conversation_id)
     try:
         while True:
-            item = await q.get()
+            try:
+                item = q.get_nowait()
+            except asyncio.QueueEmpty:
+                if _tap_closed(owner_id, conversation_id, q):
+                    return
+                await asyncio.sleep(0.01)
+                continue
             if item is None:
                 return
             yield item
@@ -320,6 +440,7 @@ def start_remote_server_turn(
     # always uses run_remote_turn). Kept as a parameter - not a module
     # attribute - so module-level stubs cannot leak across tests.
     _turn_factory=None,
+    pre_attached: asyncio.Queue | None = None,
 ) -> asyncio.Task:
     """Own one remote-owned turn on the server and return the driver task.
 
@@ -328,8 +449,17 @@ def start_remote_server_turn(
     own finally - now on the driver task, never on request cancellation.
     Every event is fanned to the attached tails; the last one closing (or
     the run ending) ends the driver.
+
+    ``pre_attached`` is the endpoint's initiating tail queue, attached
+    BEFORE the driver exists: the driver registers it as ITS OWN tap
+    (token-tagged) on its first step, so a fast turn's close still
+    reaches it.
     """
     loop = asyncio.get_running_loop()
+    # Run-scoped tap ownership (#1222 review): the token identifies THIS
+    # driver; only its own taps are fanned to, closed, and dropped. A
+    # conversation key alone can name the NEXT run's list by cleanup time.
+    token = object()
     # Late binding: the module attribute is read at CALL time, so a
     # monkeypatched run_remote_turn (the existing suites' seam) is seen.
     def _default_factory(*args, **kwargs):
@@ -338,6 +468,12 @@ def start_remote_server_turn(
     turn_factory = _turn_factory or _default_factory
 
     async def _drive() -> None:
+        # Tag this run's taps BEFORE the first step: the endpoint's
+        # pre-attached queue (attached while the registry may be empty)
+        # joins THIS run's list, and a mid-run attacher's untagged queue
+        # is claimed too - the close below must reach every tail that
+        # belongs to this conversation's current run, and only this run.
+        _register_taps(token, _tap_key(owner_id, conversation_id), pre_attached)
         # The turn reads its cancel signal from the claim registry itself
         # (remote_runs.cancel_event): the endpoint claimed BEFORE starting
         # this driver, so the registry's event belongs to THIS turn - an
@@ -350,19 +486,11 @@ def start_remote_server_turn(
         )
         try:
             async for line in agen:
-                for q in list(_remote_turn_taps.get(_tap_key(owner_id, conversation_id), ())):
-                    try:
-                        q.put_nowait(line)
-                    except asyncio.QueueFull:
-                        pass  # a dead-slow tail drops; the run must not stall
+                _fan_out_event(token, line)
         finally:
-            # End every tail, then drop the tap registry entry.
-            for q in list(_remote_turn_taps.get(_tap_key(owner_id, conversation_id), ())):
-                try:
-                    q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
-            _remote_turn_taps.pop(_tap_key(owner_id, conversation_id), None)
+            # End ONLY this run's tails, then drop ONLY this run's list.
+            _fan_out_close(token)
+            _drop_run_taps(token)
 
     task = loop.create_task(_drive())
     # Surface driver failures once (a failed turn already yields its own
