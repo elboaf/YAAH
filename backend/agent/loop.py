@@ -1513,10 +1513,14 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
     clobber it). Cancellation of THIS task is the explicit/lifecycle
     teardown path: it propagates into the generator, whose nested finally
     releases the claim unconditionally (#1056 discipline).
+
+    The registry entry is published SYNCHRONOUSLY (before this returns),
+    so a cross-loop caller that starts the driver via call_soon_threadsafe
+    still holds the exact task for its completion handle - #1222 review:
+    a missing/lagging registry entry must never be read as completion.
     """
     loop = asyncio.get_running_loop()
     event = asyncio.Event()
-    _server_runs[conversation_id] = {"task": None, "event": event}
 
     async def _drive() -> None:
         # A callable factory (not itself an async iterator) is CALLED on
@@ -1538,7 +1542,7 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
                 _server_runs.pop(conversation_id, None)
 
     task = loop.create_task(_drive())
-    _server_runs[conversation_id]["task"] = task
+    _server_runs[conversation_id] = {"task": task, "event": event}
     return task
 
 

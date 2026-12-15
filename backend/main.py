@@ -1714,87 +1714,101 @@ def _server_owned_tail(conversation_id: int, agen):
                 # instead of looping on a dead executor.
                 return
 
-    async def _pump() -> None:
+    async def _pump(driver_task) -> None:
         """Wait for the driver's end and close the queue. The driver task
         owns the run; this pump only learns when it finished. The task
         lives on the PRIMARY loop, so its done-future is awaited from
         THIS (caller's) loop through a threadsafe handoff - never by
-        awaiting the foreign task directly (cross-loop RuntimeError)."""
+        awaiting the foreign task directly (cross-loop RuntimeError).
+
+        #1222 review (Major): completion comes from the PER-RESPONSE
+        completion handle - the exact task this response started - NOT
+        from a registry lookup. The old shape polled
+        ``server_run_task(conversation_id)`` for up to 2s and read a
+        missing entry as completion: a fast driver that had already
+        popped its entry ended the stream on the polling budget, and a
+        delayed driver (entry not yet published) could be cut short
+        before the run emitted anything. ``start_server_run`` now
+        publishes the entry SYNCHRONOUSLY, so the handle is the task
+        itself from the first moment; the poll remains only as a bounded
+        fallback for a handoff that has not run yet, and exhaustion is
+        an error, never a silent EOF."""
         try:
-            from backend.agent.loop import server_run_task
+            task = driver_task
+            if task is None:
+                # Handoff not yet run (defensive: the production path
+                # passes the task directly). Bounded wait for the
+                # synchronous registry publish; exhaustion is an ERROR -
+                # a missing entry must never be read as completion.
+                from backend.agent.loop import server_run_task
 
-            # The registry entry appears only when the driver coroutine
-            # first runs ON the primary loop; the handoff across loops
-            # can be delayed. Wait for it here (the tail's own registry
-            # poll was lost with the not-yet-running-loop branch) - a
-            # fast turn that finishes before the pump looked up the task
-            # must still end the stream via the done callback below.
-            task = None
-            for _ in range(200):
-                task = server_run_task(conversation_id)
-                if task is not None:
-                    break
-                await asyncio.sleep(0.01)
-            if task is not None:
-                # #1222 review (Minor): the callback must be REGISTERED
-                # and SETTLE on their owning loops. The driver task lives
-                # on the PRIMARY loop; `done` is a future of THIS (LAN)
-                # loop. The old shape registered the callback from the
-                # LAN loop and set `done` directly from the primary
-                # loop's callback - a cross-loop future set (RuntimeError
-                # under debug mode; the waiter could stay pending after
-                # the future was marked done). Register on the primary
-                # loop, marshal the settlement onto THIS loop.
-                done = asyncio.Future()
+                for _ in range(200):
+                    task = server_run_task(conversation_id)
+                    if task is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                if task is None:
+                    raise RuntimeError(
+                        "server-run driver task not published within the handoff window")
+            # #1222 review (Minor): the callback must be REGISTERED
+            # and SETTLE on their owning loops. The driver task lives
+            # on the PRIMARY loop; `done` is a future of THIS (LAN)
+            # loop. The old shape registered the callback from the
+            # LAN loop and set `done` directly from the primary
+            # loop's callback - a cross-loop future set (RuntimeError
+            # under debug mode; the waiter could stay pending after
+            # the future was marked done). Register on the primary
+            # loop, marshal the settlement onto THIS loop.
+            done = asyncio.Future()
 
-                def _settle() -> None:
-                    if done.done():
-                        return
-                    try:
-                        if task.cancelled():
-                            done.set_exception(asyncio.CancelledError())
-                        elif task.exception() is not None:
-                            done.set_exception(task.exception())
-                        else:
-                            done.set_result(None)
-                    except RuntimeError:
-                        # This loop is closing (teardown): the tail ends
-                        # by its own cancellation, nothing more.
-                        pass
-
-                def _on_primary_done(_t) -> None:
-                    # Runs ON the primary loop (the task's own loop):
-                    # cross the settlement to the LAN loop threadsafe.
-                    try:
-                        this_loop.call_soon_threadsafe(_settle)
-                    except RuntimeError:
-                        # The LAN loop is closing: nothing left to wake.
-                        pass
-
-                if primary is asyncio.get_running_loop():
-                    task.add_done_callback(_on_primary_done)
-                else:
-                    # The driver task may not be done YET when the
-                    # callback is registered - add_done_callback fires it
-                    # immediately for a finished task, ON THIS (caller's)
-                    # loop, where call_soon_threadsafe back to the LAN
-                    # loop would be a no-op cross. Handle both from the
-                    # primary loop instead.
-                    def _register() -> None:
-                        task.add_done_callback(_on_primary_done)
-
-                    try:
-                        primary.call_soon_threadsafe(_register)
-                    except RuntimeError:
-                        # The primary loop is closing (teardown): the
-                        # pump's finally still ends the stream.
-                        pass
-                try:
-                    await asyncio.shield(done)
-                except asyncio.CancelledError:
-                    # The tail is being torn down (client gone); the
-                    # driver keeps running - that is the whole point.
+            def _settle() -> None:
+                if done.done():
                     return
+                try:
+                    if task.cancelled():
+                        done.set_exception(asyncio.CancelledError())
+                    elif task.exception() is not None:
+                        done.set_exception(task.exception())
+                    else:
+                        done.set_result(None)
+                except RuntimeError:
+                    # This loop is closing (teardown): the tail ends
+                    # by its own cancellation, nothing more.
+                    pass
+
+            def _on_primary_done(_t) -> None:
+                # Runs ON the primary loop (the task's own loop):
+                # cross the settlement to the LAN loop threadsafe.
+                try:
+                    this_loop.call_soon_threadsafe(_settle)
+                except RuntimeError:
+                    # The LAN loop is closing: nothing left to wake.
+                    pass
+
+            if primary is asyncio.get_running_loop():
+                task.add_done_callback(_on_primary_done)
+            else:
+                # The driver task may not be done YET when the
+                # callback is registered - add_done_callback fires it
+                # immediately for a finished task, ON THIS (caller's)
+                # loop, where call_soon_threadsafe back to the LAN
+                # loop would be a no-op cross. Handle both from the
+                # primary loop instead.
+                def _register() -> None:
+                    task.add_done_callback(_on_primary_done)
+
+                try:
+                    primary.call_soon_threadsafe(_register)
+                except RuntimeError:
+                    # The primary loop is closing (teardown): the
+                    # pump's finally still ends the stream.
+                    pass
+            try:
+                await asyncio.shield(done)
+            except asyncio.CancelledError:
+                # The tail is being torn down (client gone); the
+                # driver keeps running - that is the whole point.
+                return
         except BaseException as e:  # noqa: BLE001 - the error travels to the client
             await _put_bounded(e)
         finally:
@@ -1831,15 +1845,29 @@ def _server_owned_tail(conversation_id: int, agen):
 
             return _tail()
 
+        # The per-response completion handle (#1222 review): the exact
+        # task THIS response started, captured the moment the handoff
+        # runs on the primary loop. The pump waits on THIS - never on a
+        # registry lookup whose missing entry could be misread.
+        driver_task: asyncio.Task | None = None
+
         async def _drive_on_primary() -> None:
             # start_server_run takes the FACTORY (not its call result):
             # it invokes it on the driver's loop and consumes the
-            # returned async iterator.
-            start_server_run(conversation_id, _tail_factory)
+            # returned async iterator. The task is published SYNCHRONOUSLY
+            # into the registry (loop.py), so the pump's registry lookup
+            # finds it the moment the driver coroutine first runs - a
+            # missing entry is never read as completion (#1222 review).
+            nonlocal driver_task
+            driver_task = start_server_run(conversation_id, _tail_factory)
 
         if primary.is_running():
             # Production shape: the primary loop runs in its own thread;
-            # schedule the driver across from this (caller's) loop.
+            # schedule the driver across from this (caller's) loop. The
+            # handoff runs before the pump's first step (the registry
+            # publish is synchronous inside it), so the pump captures
+            # the per-response handle; the defensive poll inside _pump
+            # covers a handoff that has not run yet.
             primary.call_soon_threadsafe(asyncio.ensure_future, _drive_on_primary())
         else:
             # Tests hand over a not-yet-running loop: the primary thread
@@ -1854,7 +1882,7 @@ def _server_owned_tail(conversation_id: int, agen):
                 if server_run_event(conversation_id) is not None:
                     break
                 await asyncio.sleep(0.01)
-        pump = asyncio.create_task(_pump())
+        pump = asyncio.create_task(_pump(driver_task))
         pump_task.append(pump)
         try:
             while True:
