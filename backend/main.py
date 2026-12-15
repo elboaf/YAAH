@@ -1821,6 +1821,13 @@ def _server_owned_tail(conversation_id: int, agen):
     # wait immediately. The timeout stays only as the safety net for a
     # put that was already inside q.put when detach fired.
     detach = threading.Event()
+    # #1223 review (Major, residual): the BUSY refusal flag, set when
+    # the handoff finds a foreign live driver. It lives at the TAIL's
+    # scope, NOT inside _tail_stream: _pump is a SIBLING function (its
+    # scope chain is _server_owned_tail only) and reads this flag when
+    # the handoff published no driver - a local of _tail_stream was a
+    # free variable there and raised NameError on the busy path.
+    busy_refused = threading.Event()
     # #1222 review (button-up, test-shape): the park checkpoint. Set
     # the first time a put finds the queue FULL and starts waiting -
     # the test that proves the prompt-exit waits on THIS, not on a
@@ -2033,11 +2040,8 @@ def _server_owned_tail(conversation_id: int, agen):
         driver_task: list = []
 
         _ready = threading.Event()
-        # #1223 review (Major): a BUSY refusal, set when the handoff
-        # finds a foreign live driver (see below). The pump ends the
-        # stream after delivering the busy line instead of waiting on a
-        # driver this response never started.
-        busy_refused = threading.Event()
+        # `busy_refused` lives at the tail's scope (next to `detach`),
+        # NOT here: _pump reads it and is NOT nested in this function.
 
         def _detach_tail() -> None:
             """#1223 review (Major): the tail's teardown, callable from
@@ -2117,79 +2121,89 @@ def _server_owned_tail(conversation_id: int, agen):
         _last_tail_handoff_scheduled = threading.Event()
         handoff_scheduled = _last_tail_handoff_scheduled
 
-        if primary.is_running():
-            # Production shape: the primary loop runs in its own thread;
-            # schedule the driver across from this (caller's) loop.
-            #
-            # WAIT for the handoff's sentinel before creating the pump
-            # (#1222 review CI flake): the old shape scheduled the
-            # handoff and created the pump immediately, betting the
-            # handoff's synchronous registry publish would beat the
-            # pump's defensive poll. On a loaded runner the primary
-            # thread can be OS-starved for seconds (2-vCPU CI boxes
-            # run 2 xdist workers + this thread + the caller's loop),
-            # and the bet lost: the poll exhausted and the tail died
-            # with 'driver task not published within the handoff
-            # window' while the run was fine. The wait is a THREAD
-            # wait (to_thread), immune to the caller loop's schedule;
-            # a generous budget turns extreme-load slowness into a
-            # slow start instead of a false error. The pump's poll
-            # stays as the last-resort fallback.
-            try:
-                primary.call_soon_threadsafe(asyncio.ensure_future,
-                                             _drive_and_signal())
-            except RuntimeError:
-                # The primary loop closed between the check and the
-                # call: the pump's poll is the only path left.
-                pass
-            else:
-                # #1223 review (Minor, test-shape): the handoff is now
-                # SCHEDULED on the primary loop - announce it (the
-                # delayed-handoff test waits here before opening the
-                # gate).
-                handoff_scheduled.set()
-                await asyncio.to_thread(_ready.wait, 10.0)
-        else:
-            # Tests hand over a not-yet-running loop: the primary thread
-            # is blocked in run_forever, so hand the driver over with
-            # call_soon_threadsafe (the primary thread wakes and runs
-            # it) and wait for the sentinel THIS handoff sets before
-            # starting the pump.
-            #
-            # Wait for a sentinel THIS handoff sets - not for the
-            # registry entry: a previous response's driver on this
-            # conversation can still occupy the entry when this
-            # handoff has not run yet, so "entry exists" captures the
-            # WRONG task (or None, when the previous driver pops its
-            # entry inside the wait) and the pump falls into its
-            # defensive poll against the same race - the flaky
-            # 'not published within the handoff window' red this
-            # replaces. _drive_on_primary is identity-guarded, so the
-            # task the sentinel waits on is THIS response's driver,
-            # never a predecessor's.
-            try:
-                primary.call_soon_threadsafe(asyncio.ensure_future,
-                                             _drive_and_signal())
-            except RuntimeError:
-                pass
-            else:
-                # #1223 review (Minor, test-shape): same scheduling
-                # announcement as the running-loop branch above.
-                handoff_scheduled.set()
-                await asyncio.to_thread(_ready.wait, 10.0)
-        # The handle: whatever the handoff published (the sentinel wait
-        # above guarantees it ran in the not-yet-running branch; the
-        # pump's defensive poll covers a delayed handoff otherwise).
-        #
-        # #1223 review (Major): the handoff and the read loop share one
-        # cleanup scope. A disconnect during the _ready.wait above used
-        # to skip BOTH the pump and the read loop's finally - detach
-        # was never set and a driver filling the queue parked with no
-        # reader while holding its claim. The try below covers the pump
-        # creation and the wait's aftermath; the handoff task's own
-        # cleanup (_drive_and_signal) detaches when IT is cancelled,
-        # and this scope's finally covers a cancellation landing here.
+        # #1223 review (Major, residual): the handoff schedule AND the
+        # sentinel wait now run INSIDE the cleanup scope below - a
+        # disconnect landing during either _ready.wait reaches the
+        # scope's finally (detach + pump cancel) instead of skipping
+        # both. The old shape left the waits above the try.
+        pump = None
         try:
+            if primary.is_running():
+                # Production shape: the primary loop runs in its own thread;
+                # schedule the driver across from this (caller's) loop.
+                #
+                # WAIT for the handoff's sentinel before creating the pump
+                # (#1222 review CI flake): the old shape scheduled the
+                # handoff and created the pump immediately, betting the
+                # handoff's synchronous registry publish would beat the
+                # pump's defensive poll. On a loaded runner the primary
+                # thread can be OS-starved for seconds (2-vCPU CI boxes
+                # run 2 xdist workers + this thread + the caller's loop),
+                # and the bet lost: the poll exhausted and the tail died
+                # with 'driver task not published within the handoff
+                # window' while the run was fine. The wait is a THREAD
+                # wait (to_thread), immune to the caller loop's schedule;
+                # a generous budget turns extreme-load slowness into a
+                # slow start instead of a false error. The pump's poll
+                # stays as the last-resort fallback.
+                try:
+                    primary.call_soon_threadsafe(asyncio.ensure_future,
+                                                 _drive_and_signal())
+                except RuntimeError:
+                    # The primary loop closed between the check and the
+                    # call: the pump's poll is the only path left.
+                    pass
+                else:
+                    # #1223 review (Minor, test-shape): the handoff is now
+                    # SCHEDULED on the primary loop - announce it (the
+                    # delayed-handoff test waits here before opening the
+                    # gate).
+                    handoff_scheduled.set()
+                    await asyncio.to_thread(_ready.wait, 10.0)
+            else:
+                # Tests hand over a not-yet-running loop: the primary thread
+                # is blocked in run_forever, so hand the driver over with
+                # call_soon_threadsafe (the primary thread wakes and runs
+                # it) and wait for the sentinel THIS handoff sets before
+                # starting the pump.
+                #
+                # Wait for a sentinel THIS handoff sets - not for the
+                # registry entry: a previous response's driver on this
+                # conversation can still occupy the entry when this
+                # handoff has not run yet, so "entry exists" captures the
+                # WRONG task (or None, when the previous driver pops its
+                # entry inside the wait) and the pump falls into its
+                # defensive poll against the same race - the flaky
+                # 'not published within the handoff window' red this
+                # replaces. _drive_on_primary is identity-guarded, so the
+                # task the sentinel waits on is THIS response's driver,
+                # never a predecessor's.
+                try:
+                    primary.call_soon_threadsafe(asyncio.ensure_future,
+                                                 _drive_and_signal())
+                except RuntimeError:
+                    pass
+                else:
+                    # #1223 review (Minor, test-shape): same scheduling
+                    # announcement as the running-loop branch above.
+                    handoff_scheduled.set()
+                    await asyncio.to_thread(_ready.wait, 10.0)
+            # The handle: whatever the handoff published (the sentinel
+            # wait above guarantees it ran in the not-yet-running
+            # branch; the pump's defensive poll covers a delayed handoff
+            # otherwise).
+            #
+            # #1223 review (Major): the handoff AND the read loop share
+            # one cleanup scope - the scope starts ABOVE the schedule,
+            # so a disconnect during either _ready.wait reaches the
+            # finally: detach is set (the driver's later puts return
+            # without waiting) and the pump, if it was created, is
+            # cancelled. The old shape left the waits outside, and a
+            # cancellation landing there skipped BOTH the pump and the
+            # read loop's finally - a driver filling the queue parked
+            # with no reader while holding its claim. The handoff task's
+            # own cleanup (_drive_and_signal) detaches when IT is
+            # cancelled.
             pump = asyncio.create_task(_pump(driver_task[0] if driver_task else None))
             pump_task.append(pump)
             while True:
@@ -2224,8 +2238,12 @@ def _server_owned_tail(conversation_id: int, agen):
             # A client disconnect (or a normal end) tears down THIS tail
             # only: the pump's queue is abandoned and the driver task on
             # the primary loop keeps consuming the run to completion.
+            # `pump` may be unbound (cancellation landed before its
+            # creation - inside the schedule/wait this scope now covers):
+            # cancel only what exists.
             _detach_tail()
-            pump.cancel()
+            if pump is not None:
+                pump.cancel()
 
     return _tail_stream()
 

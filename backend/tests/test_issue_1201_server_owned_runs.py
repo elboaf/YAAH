@@ -499,6 +499,92 @@ async def test_lan_fast_driver_ends_stream_promptly_with_all_events(_clean_runs,
         primary.close()
 
 
+async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkeypatch):
+    """#1223 review (Major, residual): a SECOND LAN send whose handoff
+    finds a live foreign driver must be REFUSED with a busy line - not
+    adopt the foreign task (its message would never run) and not replace
+    the registry entry. The endpoint's early 409 covers the common case
+    (the claim already registered); the handoff's busy branch covers the
+    RACE - both sends pass the early check before either claims, and the
+    handoff is what must refuse. The busy path runs inside _pump with NO
+    driver of its own: the pre-fix shape read `busy_refused` as a free
+    variable in _pump's scope (it was a local of the SIBLING
+    _tail_stream) and raised NameError instead of ending cleanly."""
+    cid = await create_conversation("1201-lan-busy")
+    import backend.main as mainmod
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+
+    release_first = asyncio.Event()
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            first_started.set()
+            # Hold the turn open until the test releases it: the second
+            # POST's handoff must find THIS driver live.
+            await release_first.wait()
+            yield '{"type": "text", "text": "first done"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    # Seed the RACE state directly: the claim is already registered
+    # (the early endpoint check would 409 otherwise - the race both
+    # sends pass it before either claims), and a LIVE driver entry for
+    # the conversation sits on the primary loop. The second send's
+    # handoff must find the entry and refuse as busy.
+    loop_mod._running_convs.add(cid)
+
+    def _seed():
+        async def _holder():
+            await release_first.wait()
+        loop_mod._server_runs[cid] = {
+            "task": asyncio.ensure_future(_holder()),
+            "event": asyncio.Event(),
+        }
+
+    primary.call_soon_threadsafe(_seed)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            # The second send: the early check sees the seeded claim and
+            # would 409 - so bypass the endpoint check by calling the
+            # tail directly, the way the RACE leaves it (both sends
+            # passed the check; the handoff is what must refuse).
+            wrapper = mainmod._server_owned_tail(
+                cid, _fake_agen_for(cid))
+            events = []
+            async for chunk in wrapper:
+                events.append(json.loads(chunk))
+        assert any(e.get("kind") == "busy" for e in events), \
+            f"the handoff must refuse as busy: {events}"
+        assert not any(e.get("text") for e in events), \
+            "the refused send must not stream the foreign turn's events"
+    finally:
+        release_first.set()
+        loop_mod._running_convs.discard(cid)
+        primary.call_soon_threadsafe(primary.stop)
+        await asyncio.to_thread(thread.join, 5)
+        primary.close()
+
+
+def _fake_agen_for(cid):
+    """A tail source for the busy test: never consumed (the handoff
+    refuses before starting a driver), but must exist as an iterator."""
+    async def _gen():
+        if False:  # pragma: no cover - never yields
+            yield ""
+    return _gen()
+
+
 async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, monkeypatch):
     """#1222 review (button-up, the CI-red regression test): the LAN
     handoff must survive a STARVED primary loop. The pre-fix shape
