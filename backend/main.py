@@ -25,6 +25,18 @@ log = logging.getLogger("yaah.main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # #1223 review (residual, CI red): the teardown gate is
+    # LIFESPAN-SCOPED. A TestClient-using test runs the full lifespan
+    # per test in a shared xdist worker; the gate flag its teardown
+    # left behind made start_server_run refuse every driver of the
+    # NEXT test (the interactive streams came back empty). A fresh
+    # lifespan OPENS the gate and stamps its own generation identity
+    # (_live_generation), so a stale flag from a previous generation
+    # can never refuse this one. Production boots one lifespan and
+    # shuts it down once: the observable behaviour there is identical.
+    global _teardown_started, _live_generation
+    _teardown_started = False
+    _live_generation = object()
     db = await get_db()
     await db.close()
     # #132 one-time repair: qualify conversations/agents rows still carrying
@@ -116,6 +128,16 @@ async def lifespan(app: FastAPI):
         # outlive the app), and normal shutdown flows through the same
         # finally.
         await lifespan_teardown()
+        # #1223 review (residual, CI red): the lifespan is OVER - its
+        # generation is no longer live. Clear the gate so a teardown
+        # flag stamped during this lifespan cannot refuse a LATER
+        # lifespan's drivers (the TestClient-in-a-shared-worker leak:
+        # every interactive test after a TestClient test streamed
+        # empty). Production exits the process here, so the clear is a
+        # no-op in practice. (The global was declared at the top of
+        # this function - one declaration per name per scope.)
+        _teardown_started = False
+        _live_generation = None
 
 
 async def lifespan_teardown() -> None:
@@ -143,8 +165,15 @@ async def lifespan_teardown() -> None:
     # the flag only when entries existed: a LAN request starting a
     # driver in the window escaped both cancel and wait, and an empty
     # snapshot left the flag false for the whole teardown.
-    global _teardown_started
+    global _teardown_started, _teardown_generation
     _teardown_started = True
+    # Stamp the generation this teardown belongs to (#1223 residual,
+    # CI red): the LIVE identity when inside a lifespan - the gate
+    # refuses while it stays current - or a fresh identity when called
+    # outside any lifespan (a bare test call), which no live generation
+    # matches, so the gate stays open for everyone else instead of
+    # leaking a permanent refusal.
+    _teardown_generation = _live_generation or object()
     entries = [e for e in loop_cleanup._server_runs.values()
                if e.get("task") is not None and not e["task"].done()]
     # #1223 review (Major): detached remote drivers join the settlement.
@@ -289,8 +318,17 @@ async def lifespan_teardown() -> None:
 # before touching a shared service (host MCP, scheduler, wake,
 # discovery) so a driver still unwinding past the bounded settle window
 # ends its turn with a shutdown error instead of calling a stopped
-# service. Read-only elsewhere; set-once at shutdown.
+# service. Read-only elsewhere; set-once per lifespan.
+# #1223 review (residual, CI red): the gate is LIFESPAN-SCOPED. The
+# flag is stamped with the generation it belongs to
+# (_teardown_generation); the live generation is whatever the current
+# lifespan stamped at startup (_live_generation). teardown_started()
+# refuses only while the two are the same object - a flag left behind
+# by a previous lifespan's teardown (a TestClient-using test in a
+# shared xdist worker) can never refuse a later test's driver.
 _teardown_started = False
+_teardown_generation: object | None = None
+_live_generation: object | None = None
 # #1222 review (button-up, test-shape): the most recent LAN tail's park
 # checkpoint (a threading.Event set when a put first finds the queue
 # full). Tests wait on it instead of sleeping; production never reads.
@@ -307,8 +345,23 @@ _last_tail_handoff_scheduled: threading.Event | None = None
 
 
 def teardown_started() -> bool:
-    """Has lifespan_teardown begun stopping services? (#1222 button-up)"""
-    return _teardown_started
+    """Has the CURRENT lifespan begun stopping services?
+
+    (#1222 button-up; #1223 residual, CI red: lifespan-scoped.) True
+    only while the flag is set AND the generation that set it is still
+    the live one. The lifespan's finally clears both, so a teardown
+    flag left behind by a finished lifespan (the TestClient-in-a-
+    shared-worker leak that made every later test's driver get
+    refused) can never survive into the next generation.
+    """
+    if not _teardown_started:
+        return False
+    # A bare lifespan_teardown() call outside any lifespan (a test)
+    # stamps a fresh identity no live generation matches: the gate
+    # stays open for everyone else instead of leaking a refusal.
+    if _live_generation is None:
+        return _teardown_generation is None
+    return _teardown_generation is _live_generation
 
 
 # The sidecar always serves on this port (backend_entry.py, lib.rs spawn).
