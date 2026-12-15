@@ -390,3 +390,53 @@ async def test_interactive_driver_failure_ends_the_desktop_stream(_clean_runs, m
             break
         await asyncio.sleep(0.01)
     assert loop_mod.server_run_task(cid) is None
+
+
+async def test_lan_fast_driver_ends_stream_promptly_with_all_events(_clean_runs, monkeypatch):
+    """#1222 review (Major): the LAN pump must not infer completion from
+    a missing registry entry. The pre-fix shape polled
+    server_run_task(conversation_id) for up to 2s: a FAST driver that
+    finished and popped its entry before the pump looked could end the
+    stream on the polling budget, and a delayed driver could be cut
+    short. The pump now waits on the per-response completion handle -
+    the exact task the response started - so a fast turn ends as soon
+    as it finishes, with EVERY event delivered."""
+    cid = await create_conversation("1201-lan-fast")
+    import backend.main as mainmod
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            # A fast turn: emit everything and finish immediately - the
+            # driver pops its registry entry before the pump ever looks.
+            for i in range(5):
+                yield f'{{"type": "text", "text": "fast {i}"}}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            # The whole request must complete well inside the old 2s
+            # polling budget - a registry-inference EOF would burn it.
+            res = await asyncio.wait_for(
+                c.post(f"/api/agent/{cid}", json={"message": "go", "workspace": ""}),
+                timeout=5,
+            )
+        assert res.status_code == 200, res.text
+        events = await _drain(res)
+        assert [e["text"] for e in events] == [f"fast {i}" for i in range(5)], events
+        assert not loop_mod.agent_is_running(cid)
+    finally:
+        primary.call_soon_threadsafe(primary.stop)
+        await asyncio.to_thread(thread.join, 5)
+        primary.close()
