@@ -459,6 +459,15 @@ def _fan_out_close(
             if error_line is not None and tap.get("error") is None:
                 tap["error"] = error_line
             tap["closed"] = True
+            # #1223 review (Minor): a terminal close (the turn ended -
+            # completed, stopped, or failed) retires this run's
+            # retained questions. A retained ask_user start delivered
+            # after the close would otherwise open an answer card for a
+            # call that no longer accepts answers. The clear is
+            # token-scoped: only THIS run's taps, so a newer turn's
+            # live question in the same conversation survives.
+            if tap.get("pending_questions"):
+                tap["pending_questions"] = []
             # ``q`` names ONE tail whose error record the caller (the
             # endpoint's tail pump) has already reported from the tap
             # state on drain - do not ALSO enqueue the line for it:
@@ -614,7 +623,14 @@ def start_remote_server_turn(
                     _fan_out_event(token, line, kind="error")
                 elif (isinstance(payload, dict)
                         and payload.get("type") == "tool_start"
-                        and payload.get("name") == "ask_user"):
+                        and payload.get("name") in ("ask_user", "exit_plan")):
+                    # #1223 review (Minor): exit_plan joins ask_user on
+                    # the RETAINED path. The frontend renders the
+                    # plan-approval card only on this tool_start, and
+                    # _exit_plan blocks until the user answers - a
+                    # saturated queue dropping the event would wedge the
+                    # turn with no card to answer (the run waits in
+                    # _exit_plan until cancelled).
                     _fan_out_event(token, line, kind="question")
                 else:
                     _fan_out_event(token, line)

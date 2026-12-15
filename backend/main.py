@@ -184,7 +184,7 @@ async def lifespan_teardown() -> None:
     # its per-run state now carries the driver task and owning loop.
     from backend.agent.remote_runner import remote_runs as remote_runs_settle
 
-    remote_entries = remote_runs_settle.driver_entries()
+    remote_entries = await remote_runs_settle.driver_entries()
     if entries or remote_entries:
         def _cancel_all() -> None:
             for entry in entries:
@@ -1766,6 +1766,12 @@ def _server_owned_tail(conversation_id: int, agen):
         # is the guarantee the mirror checks when its queue drains.
         done_flag = threading.Event()
         closed = False
+        # #1223 review (Minor): the same-loop branch's detach latch. The
+        # LAN branch has its own `detach` event far below; this branch
+        # needs one too - the tail's guard sets it on teardown and the
+        # tail generator checks it before buffering (a detached tail has
+        # no reader; the run is still consumed to settlement).
+        same_loop_detached = threading.Event()
 
         def _write_done() -> None:
             """Close the tail exactly once, on ANY driver outcome
@@ -1794,7 +1800,15 @@ def _server_owned_tail(conversation_id: int, agen):
             # run lives on - and a silent end is exactly the wedge this
             # fix removes. The closer task owns the single close.
             async for item in agen:
-                await tail_q.put(item)
+                # #1223 review (Minor): stop buffering after the tail
+                # detaches. The client is gone - no reader will take
+                # another item - but the run must STILL be consumed to
+                # settlement (claim release + durable commit live in
+                # the generator's finallys). Skipping the put keeps a
+                # long tool's post-disconnect output from piling into
+                # the unbounded queue the driver holds until it ends.
+                if not same_loop_detached.is_set():
+                    await tail_q.put(item)
                 yield item
 
         # start_server_run receives a FACTORY (a plain callable, not an
@@ -1869,6 +1883,10 @@ def _server_owned_tail(conversation_id: int, agen):
                 # A client disconnect tears down THIS tail only: the
                 # driver keeps consuming the run. The closer task is
                 # cancelled with the tail so it cannot linger.
+                # #1223 review (Minor): latch the detachment so the
+                # tail generator stops buffering into the unbounded
+                # queue (the driver keeps consuming to settlement).
+                same_loop_detached.set()
                 _write_done()
                 closer.cancel()
 
@@ -5316,6 +5334,20 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     # claim_with_grace rides out that transient teardown window.
     if not await remote_runs.claim_with_grace(owner_id, conversation_id):
         raise HTTPException(status_code=409, detail="a turn is already running in this conversation")
+
+    # #1223 review (Minor): refuse admission during shutdown settlement.
+    # The LAN listener keeps forwarding /api requests until its
+    # stop_server call, which runs AFTER settlement - a remote turn
+    # admitted after the snapshot escaped settlement entirely: no cancel
+    # event set, no cancel, and its durable commit could be skipped when
+    # the server loop closed. The gate is re-checked AFTER the claim and
+    # BEFORE the driver starts, with no await between the check and the
+    # start; on refusal the claim is released and no tap is attached.
+    from backend.main import teardown_started as _remote_teardown_started
+
+    if _remote_teardown_started():
+        await remote_runs.release(owner_id, conversation_id)
+        raise HTTPException(status_code=503, detail="server is shutting down")
 
     # #1201/#1202 (ADR-0036): a server task owns the remote-owned turn.
     # The old shape streamed the generator straight into the response, so

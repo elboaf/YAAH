@@ -116,14 +116,18 @@ class RemoteRunRegistry:
         async with self._lock:
             return self._runs.pop(key, None) is not None
 
-    def driver_entries(self) -> list[tuple[tuple[str, str], "_RunState"]]:
+    async def driver_entries(self) -> list[tuple[tuple[str, str], "_RunState"]]:
         """Snapshot of the live claims with their driver state (#1223
-        review, shutdown settlement). Called from the lifespan teardown
-        thread: the dict is never mutated by the claim paths while the
-        lock is held elsewhere, and a torn read of a dataclass attribute
-        pair is harmless here (a None task/loop means 'nothing to
-        settle' - the settlement skips it)."""
-        return [(key, state) for key, state in self._runs.items()]
+        review, shutdown settlement). The claim paths mutate ``self._runs``
+        under ``self._lock`` (claim, claim_with_grace, release), so an
+        unlocked comprehension could raise ``RuntimeError: dictionary
+        changed size during iteration`` when a release lands mid-snapshot
+        - and the settlement's snapshot call runs BEFORE its try block,
+        so that error would stop shutdown before service cleanup. The
+        copy happens under the lock instead (a None task/loop still means
+        'nothing to settle' - the settlement skips it)."""
+        async with self._lock:
+            return [(key, state) for key, state in self._runs.items()]
 
     @staticmethod
     def _key(owner_id: str, conversation_id: str) -> tuple[str, str]:

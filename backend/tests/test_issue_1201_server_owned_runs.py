@@ -298,7 +298,7 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
         # that does not finish within the join window is cancelled and
         # awaited, so it can never outlive the test (a leaked task would
         # hold the claim into the next test).
-        _entries = real_runs.driver_entries()
+        _entries = await real_runs.driver_entries()
         driver = next((st.task for (_k, st) in _entries
                        if _k == ("host-a", "731") and st.task is not None),
                       None)
@@ -1275,3 +1275,141 @@ async def test_shutdown_settlement_gives_remote_drivers_a_stop_window(
     other.call_soon_threadsafe(other.stop)
     await asyncio.to_thread(other_thread.join, 5)
     other.close()
+
+
+async def test_the_registry_snapshot_takes_the_lock(_clean_runs):
+    """#1223 review (Minor): driver_entries() read the claim dict
+    WITHOUT the lock the claim paths hold while mutating it - a release
+    landing mid-comprehension raised RuntimeError, and the settlement's
+    snapshot call runs BEFORE its try block, so the error would stop
+    shutdown before service cleanup. The snapshot now copies under the
+    lock; this drives a concurrent release against it and asserts the
+    snapshot never raises."""
+    # Seed a claim, then swap in a dict that mutates DURING iteration -
+    # the pre-fix unlocked comprehension raised RuntimeError here.
+    assert await real_runs.claim("host-a", "snap-conv")
+    mutated = {"v": False}
+    real_items = dict(real_runs._runs)
+
+    class _ExplodingDict(dict):
+        def items(self):
+            if not mutated["v"]:
+                # A release landing mid-snapshot: the dict changes size
+                # while the comprehension walks it.
+                real_items.pop(("host-a", "snap-conv"), None)
+                mutated["v"] = True
+            return super().items()
+
+    real_runs._runs = _ExplodingDict(real_items)
+    try:
+        # The locked snapshot must NOT raise: the copy happens under
+        # the lock, and the mutation above is the test's own doing.
+        await real_runs.driver_entries()
+        assert mutated["v"], "the snapshot must have read the dict"
+        await real_runs.release("host-a", "snap-conv")
+        entries = await real_runs.driver_entries()
+        assert entries == []
+    finally:
+        real_runs._runs = dict(real_items)
+
+
+async def test_an_exit_plan_start_is_retained_like_ask_user(_clean_runs):
+    """#1223 review (Minor): the plan-approval card renders ONLY on the
+    exit_plan tool_start, and _exit_plan blocks until the user answers -
+    a saturated queue dropping the event wedged the turn with no card.
+    exit_plan now rides the retained question path: the queued copy is
+    best-effort, the tap's retained copy survives."""
+    owner_id, conversation_id = "host-a", "732"
+    key = runner_mod._tap_key(owner_id, conversation_id)
+    tail_q, tail_tap = runner_mod.attach_remote_turn_tap(
+        owner_id, conversation_id)
+    token = object()
+    runner_mod._register_taps(token, key, tail_q)
+
+    for i in range(512):
+        tail_q.put_nowait('{"type": "text", "text": "flood %d"}\n' % i)
+    plan_line = ('{"type": "tool_start", "name": "exit_plan", '
+                 '"call_id": "plan-7"}\n')
+    runner_mod._fan_out_event(token, plan_line, kind="question")
+    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
+        tail_tap)
+    assert questions == [plan_line], \
+        "the retained copy must survive the saturated queue"
+    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
+                                      tail_q, tail_tap)
+
+
+async def test_a_terminal_close_clears_the_retained_questions(_clean_runs):
+    """#1223 review (Minor): a retained ask_user start delivered AFTER
+    the turn closed would open an answer card for a call that no longer
+    accepts answers (Stop raced the tool_result drop). The terminal
+    close now clears the run's OWN retained questions - and only the
+    closing run's: a newer turn's live question survives."""
+    owner_id, conversation_id = "host-a", "733"
+    key = runner_mod._tap_key(owner_id, conversation_id)
+    q_old, tap_old = runner_mod.attach_remote_turn_tap(
+        owner_id, conversation_id)
+    token_old = object()
+    runner_mod._register_taps(token_old, key, q_old)
+    q_new, tap_new = runner_mod.attach_remote_turn_tap(
+        owner_id, conversation_id)
+    token_new = object()
+    runner_mod._register_taps(token_new, key, q_new)
+
+    question_line = ('{"type": "tool_start", "name": "ask_user", '
+                     '"call_id": "call-9"}\n')
+    runner_mod._fan_out_event(token_old, question_line, kind="question")
+    runner_mod._fan_out_event(token_new, question_line, kind="question")
+    _c, _e, _o, qs_old, _te = runner_mod.tap_state_direct(tap_old)
+    assert qs_old == [question_line]
+
+    # The OLD run's turn ends (completed or stopped): its close clears
+    # its own retained questions only.
+    runner_mod._fan_out_close(token_old)
+    _c, _e, _o, qs_old, _te = runner_mod.tap_state_direct(tap_old)
+    assert qs_old == [], \
+        "a terminal close must retire the run's retained questions"
+    _c, _e, _o, qs_new, _te = runner_mod.tap_state_direct(tap_new)
+    assert qs_new == [question_line], \
+        "a newer turn's live question must survive the old run's close"
+    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
+                                      q_old, tap_old)
+    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
+                                      q_new, tap_new)
+
+
+async def test_a_remote_turn_during_shutdown_is_refused(_clean_runs, monkeypatch, _remote_device):
+    """#1223 review (Minor): the LAN listener keeps forwarding /api
+    requests until its stop_server call - AFTER settlement. A remote
+    turn admitted after the snapshot escaped settlement entirely (no
+    cancel, no cancel event, durable commit skipped when the loop
+    closed). The endpoint now refuses admission during shutdown: the
+    claim is released, no driver starts, no tap is attached."""
+    import backend.main as mainmod
+
+    async def fake_turn(owner_id, conversation_id, message, workspace="",
+                        model_override="", effort_override=None, claimed=False):
+        yield '{"type": "done"}\n'
+        await real_runs.release(owner_id, conversation_id)
+
+    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
+    # The gate is lifespan-scoped (teardown_started()): stamp BOTH the
+    # flag and the matching generation identity, or the gate reads open.
+    gen = object()
+    mainmod._teardown_started = True
+    mainmod._teardown_generation = gen
+    mainmod._live_generation = gen
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await c.post(PATH, json={"message": "hi", "workspace": WS})
+    finally:
+        mainmod._teardown_started = False
+        mainmod._teardown_generation = None
+        mainmod._live_generation = None
+    assert res.status_code == 503, res.text
+    assert not await real_runs.is_running("host-a", "731"), \
+        "the refused turn must not strand the claim"
+    assert runner_mod._remote_turn_taps.get(
+        runner_mod._tap_key("host-a", "731")) is None, \
+        "the refusal must not attach a tap"

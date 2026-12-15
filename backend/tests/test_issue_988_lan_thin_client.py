@@ -1348,7 +1348,12 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
             # time, not after the producer ran on.
             park = _main_mod._last_tail_park
             assert park is not None, "the tail must publish its park checkpoint"
-            await aio.wait_for(aio.to_thread(park.wait, 5.0), timeout=10)
+            # #1223 review (Minor): the checkpoint result is ASSERTED,
+            # not discarded - a False return (no write parked within
+            # the window) would pass silently, and the producer count
+            # alone does not prove the NEXT write actually parked.
+            parked = await aio.wait_for(aio.to_thread(park.wait, 5.0), timeout=10)
+            assert parked, "the tail's bounded put must reach the park checkpoint"
             # The checkpoint fired: the queue is full and a put is parked.
             # Record the count HERE (before the disconnect), not after.
             produced_at_disconnect.append(len(produced))
