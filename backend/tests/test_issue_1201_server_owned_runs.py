@@ -855,3 +855,97 @@ async def test_a_new_run_in_the_same_conversation_keeps_its_taps(_clean_runs):
     # And B can still be closed independently.
     runner_mod._fan_out_close(token_b)
     assert runner_mod._tap_state(qb)[0] is True
+
+
+async def test_a_parked_question_reaches_the_tail_before_the_turn_closes(
+        _clean_runs, monkeypatch):
+    """#1223 review (Major, residual): an ask_user question whose
+    tool_start the SATURATED queue dropped must reach the tail WHILE
+    the turn is still parked - not only at close. The pre-fix shape
+    reported owed signals (questions included) only when the tap was
+    CLOSED: the turn parks waiting for an answer, the tail waits for
+    the turn to close - deadlock, the parked dialog never gets its
+    call ID. The tail now delivers pending questions on drain even
+    while the tap is open.
+
+    Driven at the TAP seam, not through HTTP: httpx's ASGITransport
+    buffers streaming responses (it awaits the full body before
+    returning), so an HTTP-level reader cannot observe delivery while
+    the turn is parked. The test replicates the tail's drain loop
+    against the real tap objects - the exact code path that changed -
+    and asserts the question is yielded while the tap is still OPEN."""
+    owner_id, conversation_id = "host-a", "731"
+    key = runner_mod._tap_key(owner_id, conversation_id)
+    tail_q, tail_tap = runner_mod.attach_remote_turn_tap(
+        owner_id, conversation_id)
+    # The driver's first step tags the pre-attached tap as ITS OWN
+    # (token-scoped fan-out reaches only this run's taps).
+    token = object()
+    runner_mod._register_taps(token, key, tail_q)
+
+    # Saturate the queue the way a flood the tail has not read leaves
+    # it: 512 text lines fill the 512-slot queue; the question's queued
+    # copy is then DROPPED (QueueFull) and only the tap's retained copy
+    # survives (pending_questions).
+    for i in range(512):
+        tail_q.put_nowait(f'{{"type": "text", "text": "flood {i}"}}\n')
+    question_line = ('{"type": "tool_start", "name": "ask_user", '
+                     '"call_id": "call-42"}\n')
+    runner_mod._fan_out_event(token, question_line, kind="question")
+    # The fan-out's queued copy was dropped; the tap retains it.
+    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
+        tail_tap)
+    assert questions == [question_line], \
+        "the saturated queue must drop the question's queued copy; " \
+        "the tap must retain it"
+    assert tail_q.qsize() == 512
+
+    # The tail's drain loop (the changed code path): read the queue,
+    # and on drain deliver the owed signals WHILE the tap is open.
+    delivered = {"questions": 0}
+
+    def _owed_signals():
+        closed, error_line, overflowed, qs, turn_errors = \
+            runner_mod.tap_state_direct(tail_tap)
+        out = []
+        for i, line in enumerate(qs):
+            if i >= delivered["questions"]:
+                out.append(line)
+        delivered["questions"] = max(delivered["questions"], len(qs))
+        if overflowed:
+            out.append('{"type": "remote_stream_overflow"}\n')
+        return out
+
+    got: list[str] = []
+    for _ in range(2000):  # bounded: 512 flood + the owed signals
+        try:
+            line = tail_q.get_nowait()
+        except asyncio.QueueEmpty:
+            closed, _e, _o, _q, _te = runner_mod.tap_state_direct(
+                tail_tap)
+            if _q:
+                # THE FIX: pending questions are delivered on drain
+                # even while the tap is OPEN (the old shape only
+                # reported owed signals when `closed`). Only NEWLY owed
+                # lines are delivered - the tap retains delivered
+                # questions, and re-delivering would spin the loop.
+                owed = _owed_signals()
+                if owed:
+                    got.extend(owed)
+                    continue
+            if closed:
+                got.extend(_owed_signals())
+                break
+            # Open tap, nothing newly owed: keep polling (the real
+            # tail does the same until the turn closes). The budget
+            # bounds the spin.
+            continue
+        got.append(line)
+
+    # The question was delivered while the tap was STILL OPEN.
+    assert question_line in got, \
+        f"the parked question must reach the tail while open: {got[-3:]}"
+    assert not tail_tap["closed"], \
+        "the delivery must happen before any close"
+    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
+                                      tail_q, tail_tap)

@@ -5318,12 +5318,35 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                 try:
                     line = tail_q.get_nowait()
                 except asyncio.QueueEmpty:
-                    # Drain complete: end only when the driver marked the
-                    # tap closed - never wait on a sentinel a full queue
-                    # could not carry (#1222 review). BEFORE ending,
-                    # report every signal the tap still owes (#1223
-                    # review: independently tracked per category).
+                    # Drain complete. #1223 review (Major, residual):
+                    # PENDING QUESTIONS ride OUTSIDE the queue - a
+                    # saturated queue drops the ask_user tool_start and
+                    # the turn PARKS waiting for an answer, while the
+                    # tail (this loop) waits for the turn to close
+                    # before reporting the owed signals. Deadlock
+                    # shape: the question must be delivered WHILE the
+                    # tap is still open. Other categories (errors,
+                    # overflow, fatal) stay close-time: none of them
+                    # parks the turn.
                     closed, _e, _o, _q, _te = tap_state_direct(tail_tap)
+                    # #1223 review (Major, residual): pending questions
+                    # are delivered on drain EVEN WHILE the tap is open
+                    # - a saturated queue drops the ask_user tool_start
+                    # and the turn PARKS waiting for an answer, while
+                    # the tail waiting for the turn to close would
+                    # deadlock the parked dialog. The owed set decides:
+                    # deliver only what is NEWLY owed (the tap retains
+                    # delivered questions; re-delivering them would
+                    # spin the loop forever).
+                    owed = _owed_signals() if _q else []
+                    if owed:
+                        for line in owed:
+                            yield line
+                        await asyncio.sleep(0.01)
+                        continue
+                    # End only when the driver marked the tap closed -
+                    # never wait on a sentinel a full queue could not
+                    # carry (#1222 review).
                     if closed:
                         for owed in _owed_signals():
                             yield owed
