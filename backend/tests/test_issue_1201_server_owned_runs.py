@@ -440,3 +440,73 @@ async def test_lan_fast_driver_ends_stream_promptly_with_all_events(_clean_runs,
         primary.call_soon_threadsafe(primary.stop)
         await asyncio.to_thread(thread.join, 5)
         primary.close()
+
+
+async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, monkeypatch):
+    """#1222 review (Major): a Stop that lands before the run registers
+    its cancel event must still stop the run. The pre-fix shape found no
+    event (cancel_agent returned ok while the run sailed on) and under
+    #1201 the UI's stream abort only detaches the tail - nothing stopped
+    the run. A pre-admission Stop marker now covers the window; the run
+    reads it when it registers its cancel event and stops on the first
+    step boundary."""
+    cid = await create_conversation("1201-stop-before")
+
+    started = asyncio.Event()
+    release_run = asyncio.Event()
+    saw_stop = asyncio.Event()
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        # Mirror the real run's shape: claim, register, then read the
+        # cancel signals at the step boundary. The stub blocks so the
+        # test can fire the Stop mid-setup. The REAL run reads the
+        # driver's event at registration (loop.py: inherit its set
+        # state) - the stub must read the same signals, or it would
+        # never see a Stop that landed on the driver's event.
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            started.set()
+            await release_run.wait()
+            # The run's own cancel view: registered event, the driver's
+            # event (set by cancel_agent while the run was in setup),
+            # or the pre-admission marker.
+            ev = loop_mod._cancel_events.get(conversation_id)
+            driver_ev = loop_mod.server_run_event(conversation_id)
+            if (ev is not None and ev.is_set()) or \
+                    (driver_ev is not None and driver_ev.is_set()) or \
+                    conversation_id in loop_mod._pre_admission_stops:
+                saw_stop.set()
+            yield '{"type": "stopped", "reason": "cancelled by user"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+            loop_mod._pre_admission_stops.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        task = asyncio.create_task(c.post(
+            f"/api/agent/{cid}", json={"message": "go", "workspace": ""}))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # The Stop lands while the run is mid-setup: the run's own
+        # cancel event does not exist yet (the stub stands in for the
+        # setup window) - cancel_agent must leave a signal SOMEWHERE:
+        # the driver's event (the same-loop shape publishes it before
+        # the run's first step) or the pre-admission marker.
+        loop_mod.cancel_agent(cid)
+        driver_ev = loop_mod.server_run_event(cid)
+        assert (driver_ev is not None and driver_ev.is_set()) or \
+            cid in loop_mod._pre_admission_stops or \
+            (loop_mod._cancel_events.get(cid) is not None and
+             loop_mod._cancel_events[cid].is_set()), \
+            "a Stop before registration must leave a signal, not a no-op"
+        release_run.set()
+        await asyncio.wait_for(saw_stop.wait(), timeout=5)
+        try:
+            await asyncio.wait_for(task, timeout=5)
+        except asyncio.CancelledError:
+            pass
+
+    assert not loop_mod.agent_is_running(cid), "the run must release its claim"
+    assert cid not in loop_mod._pre_admission_stops, \
+        "the marker must not leak into a later turn"
