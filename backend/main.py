@@ -1882,19 +1882,44 @@ def _server_owned_tail(conversation_id: int, agen):
                 return
             driver_task.append(start_server_run(conversation_id, _tail_factory))
 
+        async def _drive_and_signal() -> None:
+            # The handoff both branches schedule: run it, then wake the
+            # waiter (a THREAD wait - see the branches below).
+            await _drive_on_primary()
+            _ready.set()
+
         if primary.is_running():
             # Production shape: the primary loop runs in its own thread;
-            # schedule the driver across from this (caller's) loop. The
-            # handoff runs before the pump's first step (the registry
-            # publish is synchronous inside it), so the pump captures
-            # the per-response handle; the defensive poll inside _pump
-            # covers a handoff that has not run yet.
-            primary.call_soon_threadsafe(asyncio.ensure_future, _drive_on_primary())
+            # schedule the driver across from this (caller's) loop.
+            #
+            # WAIT for the handoff's sentinel before creating the pump
+            # (#1222 review CI flake): the old shape scheduled the
+            # handoff and created the pump immediately, betting the
+            # handoff's synchronous registry publish would beat the
+            # pump's defensive poll. On a loaded runner the primary
+            # thread can be OS-starved for seconds (2-vCPU CI boxes
+            # run 2 xdist workers + this thread + the caller's loop),
+            # and the bet lost: the poll exhausted and the tail died
+            # with 'driver task not published within the handoff
+            # window' while the run was fine. The wait is a THREAD
+            # wait (to_thread), immune to the caller loop's schedule;
+            # a generous budget turns extreme-load slowness into a
+            # slow start instead of a false error. The pump's poll
+            # stays as the last-resort fallback.
+            try:
+                primary.call_soon_threadsafe(asyncio.ensure_future,
+                                             _drive_and_signal())
+            except RuntimeError:
+                # The primary loop closed between the check and the
+                # call: the pump's poll is the only path left.
+                pass
+            else:
+                await asyncio.to_thread(_ready.wait, 10.0)
         else:
             # Tests hand over a not-yet-running loop: the primary thread
-            # is blocked in run_forever, so hand the driver coroutine over
-            # with call_soon_threadsafe (the primary thread wakes and runs
-            # it), then wait for a sentinel THIS handoff sets before
+            # is blocked in run_forever, so hand the driver over with
+            # call_soon_threadsafe (the primary thread wakes and runs
+            # it) and wait for the sentinel THIS handoff sets before
             # starting the pump.
             #
             # Wait for a sentinel THIS handoff sets - not for the
@@ -1908,13 +1933,13 @@ def _server_owned_tail(conversation_id: int, agen):
             # replaces. _drive_on_primary is identity-guarded, so the
             # task the sentinel waits on is THIS response's driver,
             # never a predecessor's.
-
-            async def _drive_and_signal() -> None:
-                _drive_on_primary()
-                _ready.set()
-
-            primary.call_soon_threadsafe(asyncio.ensure_future, _drive_and_signal)
-            await asyncio.to_thread(_ready.wait, 2.0)
+            try:
+                primary.call_soon_threadsafe(asyncio.ensure_future,
+                                             _drive_and_signal())
+            except RuntimeError:
+                pass
+            else:
+                await asyncio.to_thread(_ready.wait, 10.0)
         # The handle: whatever the handoff published (the sentinel wait
         # above guarantees it ran in the not-yet-running branch; the
         # pump's defensive poll covers a delayed handoff otherwise).
