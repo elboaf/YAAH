@@ -1,0 +1,300 @@
+"""#1201/#1202 (ADR-0036) - interactive and remote runs belong to the
+SERVER, not to an HTTP request.
+
+Pinned behaviors:
+
+  1. Interactive (same-loop shape): a client disconnect mid-run cancels
+     the streaming tail only - the server driver task keeps consuming
+     the run to completion and the conversation claim releases. The
+     pre-fix shape streamed the run generator straight into the
+     response, so a disconnect cancelled the generator inside its own
+     finally and the conversation stayed busy.
+  2. Interactive (LAN/primary-loop shape): the driver task is created
+     on the primary loop and the run's claim is released there, after
+     the tail's client is gone.
+  3. Remote (#1202): a disconnect mid-turn leaves no stranded claim -
+     the driver releases the run slot and the durable commit still ran.
+  4. A completed run leaves no driver entry behind (the registry does
+     not leak per-conversation tasks).
+
+The turn bodies are stubbed at the module seam (the claim/ownership
+shape is the subject, not the model loop); the real endpoints, the real
+driver tasks and the real claim registries carry the load.
+"""
+
+import asyncio
+import json
+import threading
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from backend.agent import loop as loop_mod
+from backend.agent import remote_runner as runner_mod
+from backend.agent.remote_run_state import remote_runs as real_runs
+from backend.db.database import create_conversation
+from backend.main import app
+
+
+WS = "remote:host-a:C:/repo"
+PATH = "/api/remote/devices/host-a/turns/731"
+
+
+@pytest.fixture
+def _clean_runs():
+    """Drop any claim/driver/tap state a test's stub turn left behind."""
+    loop_mod._running_convs.clear()
+    loop_mod._server_runs.clear()
+    runner_mod._remote_turn_taps.clear()
+    yield
+    loop_mod._running_convs.clear()
+    loop_mod._server_runs.clear()
+    runner_mod._remote_turn_taps.clear()
+
+
+# --------------------------------------------------------------------------
+# 1. Interactive: a mid-run disconnect must not strand the claim.
+# --------------------------------------------------------------------------
+
+
+async def _drain(res) -> list[dict]:
+    return [json.loads(line) for line in res.text.splitlines() if line.strip()]
+
+
+async def test_interactive_disconnect_mid_run_completes_and_releases(_clean_runs, monkeypatch):
+    """The #1201 wedge, producer side: the client abandons the stream
+    while the run is mid-flight. The driver task must carry the run to
+    completion (its finally runs, the claim releases) even though the
+    response generator was cancelled."""
+    cid = await create_conversation("1201-disconnect")
+
+    started = asyncio.Event()
+    release_run = asyncio.Event()
+    completed = asyncio.Event()
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        # Mirror run_agent's claim/finally shape: claim at the first
+        # step, release unconditionally in the finally. The stub blocks
+        # mid-stream so the test can pull the client away first.
+        assert loop_mod.try_begin_run(conversation_id), "the stub run must claim"
+        try:
+            started.set()
+            await release_run.wait()
+            yield '{"type": "text", "text": "finished after the client left"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+            completed.set()
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        task = asyncio.create_task(c.post(
+            f"/api/agent/{cid}", json={"message": "go", "workspace": ""}))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert loop_mod.agent_is_running(cid), "the run must hold the claim mid-flight"
+
+        # The client abandons the stream mid-run.
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+        # The driver keeps going: let the run finish and wait for its
+        # finally (claim release) - the whole point of #1201.
+        release_run.set()
+        await asyncio.wait_for(completed.wait(), timeout=5)
+
+    assert not loop_mod.agent_is_running(cid), \
+        "the claim must release after a disconnect, not strand"
+    # And the driver entry is gone once the run completed.
+    for _ in range(100):
+        if loop_mod.server_run_task(cid) is None:
+            break
+        await asyncio.sleep(0.01)
+    assert loop_mod.server_run_task(cid) is None, \
+        "a completed run must not leave a driver entry behind"
+
+
+async def test_interactive_run_completes_stream_normally(_clean_runs, monkeypatch):
+    """The non-disconnect path stays intact: a full read of the stream
+    yields every event and ends cleanly."""
+    cid = await create_conversation("1201-normal")
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            yield '{"type": "text", "text": "hello"}\n'
+            yield '{"type": "done"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+    assert res.status_code == 200, res.text
+    events = await _drain(res)
+    assert [e["type"] for e in events] == ["text", "done"], events
+    assert not loop_mod.agent_is_running(cid)
+
+
+async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatch):
+    """The cross-loop shape (#988 M8 family): with a primary loop on a
+    worker thread, the driver task is created THERE and the run's claim
+    releases on that loop after the run completes - the tail never owns
+    the run's fate."""
+    cid = await create_conversation("1201-lan")
+    import backend.main as mainmod
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+
+    completed_on_primary: list[bool] = []
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            yield '{"type": "text", "text": "lan run"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+            completed_on_primary.append(True)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await c.post(f"/api/agent/{cid}",
+                               json={"message": "go", "workspace": ""})
+        assert res.status_code == 200, res.text
+        events = await _drain(res)
+        assert any(e["type"] == "text" for e in events), events
+
+        # Wait for the driver's finally on the primary loop.
+        for _ in range(500):
+            if completed_on_primary:
+                break
+            await asyncio.sleep(0.01)
+        assert completed_on_primary, "the driver must consume the run to completion"
+        assert not loop_mod.agent_is_running(cid), \
+            "the claim must release on the primary loop after the run"
+    finally:
+        primary.call_soon_threadsafe(primary.stop)
+        await asyncio.to_thread(thread.join, 5)
+        primary.close()
+
+
+# --------------------------------------------------------------------------
+# 3. Remote (#1202): a mid-turn disconnect leaves no stranded claim.
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def _remote_device(monkeypatch):
+    """Register the test device and resolve the cached workspace row."""
+    import backend.main as mainmod
+    from backend.agent import remote as remote_mod
+
+    class _FakeSession:
+        host_id = "host-a"
+
+    monkeypatch.setattr(mainmod, "_remote_device_profiles",
+                        lambda: [{"host_id": "host-a"}])
+    monkeypatch.setattr(remote_mod, "get_remote", lambda host_id=None: _FakeSession())
+
+    async def fake_list(owner_id):
+        return [{"conversation_id": "731", "workspace": WS}]
+
+    monkeypatch.setattr(mainmod, "list_remote_conversations", fake_list)
+
+
+async def _preclaim():
+    # The endpoint itself claims with grace BEFORE streaming, so the
+    # tests do NOT pre-hold the slot (a pre-claim would collide with
+    # the handler's own claim and 409). The stubs below assert
+    # claimed=True and release in their finally - the #1202 discipline.
+    pass
+
+
+async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkeypatch, _remote_device):
+    """The #1202 wedge, producer side: the client abandons the remote
+    turn's stream mid-flight. The driver task must carry the turn to
+    completion, run the durable commit, and release the run slot - the
+    pre-fix shape cancelled the generator inside its finally and the
+    claim stranded (permanent 409 until backend restart)."""
+    await _preclaim()
+
+    started = asyncio.Event()
+    release_turn = asyncio.Event()
+    commit_ran = asyncio.Event()
+
+    async def fake_turn(owner_id, conversation_id, message, workspace="",
+                        model_override="", effort_override=None, claimed=False):
+        assert claimed is True, "the endpoint must pass the claim through"
+        try:
+            started.set()
+            await release_turn.wait()
+            yield '{"type": "done"}\n'
+        finally:
+            # The durable commit and the release both ride the turn's
+            # own finally - on the driver task, never the request.
+            commit_ran.set()
+            await real_runs.release(owner_id, conversation_id)
+
+    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        task = asyncio.create_task(c.post(PATH, json={"message": "hi", "workspace": WS}))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert await real_runs.is_running("host-a", "731"), \
+            "the turn must hold the claim mid-flight"
+
+        # The client abandons the stream mid-turn.
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+        release_turn.set()
+        await asyncio.wait_for(commit_ran.wait(), timeout=5)
+
+    assert not await real_runs.is_running("host-a", "731"), \
+        "a disconnect must not strand the remote claim (#1202)"
+    # A follow-up send can claim the slot again (no restart needed).
+    assert await real_runs.claim("host-a", "731")
+    await real_runs.release("host-a", "731")
+
+
+async def test_remote_turn_streams_normally(_clean_runs, monkeypatch, _remote_device):
+    """The non-disconnect path stays intact: a full read yields every
+    event, and the claim releases exactly once."""
+    await _preclaim()
+
+    async def fake_turn(owner_id, conversation_id, message, workspace="",
+                        model_override="", effort_override=None, claimed=False):
+        assert claimed is True
+        try:
+            yield '{"type": "text", "text": "remote hello"}\n'
+            yield '{"type": "done"}\n'
+        finally:
+            await real_runs.release(owner_id, conversation_id)
+
+    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(PATH, json={"message": "hi", "workspace": WS})
+    assert res.status_code == 200, res.text
+    events = await _drain(res)
+    assert [e["type"] for e in events] == ["text", "done"], events
+    assert not await real_runs.is_running("host-a", "731")

@@ -1473,6 +1473,76 @@ def cancel_agent(conversation_id: int):
         marshal_shared(conversation_id, ev.set)
 
 
+# ---- #1201 (ADR-0036): the server-task run driver --------------------------
+# Interactive runs belong to the SERVER, not to an HTTP request. The
+# endpoint starts a driver task that consumes the run to completion (or
+# park); the HTTP stream is a disposable tail that attaches to the run's
+# events and detaches on client disconnect WITHOUT touching the run. The
+# claim-release discipline in run_agent's nested finally is unchanged -
+# what changed is the trigger: the task ends on completion, park,
+# explicit cancel, or lifecycle (shutdown / conversation deletion), never
+# on network silence.
+#
+# The registry is keyed by conversation and holds the driver task plus
+# its cancel event. Entries survive a completed run until the next claim
+# replaces them, so a late tail attach can still resolve the event.
+_server_runs: dict[int, dict] = {}
+
+
+def server_run_event(conversation_id: int) -> asyncio.Event | None:
+    """The current driver task's cancel event, if a driver exists."""
+    entry = _server_runs.get(conversation_id)
+    return entry["event"] if entry else None
+
+
+def server_run_task(conversation_id: int) -> asyncio.Task | None:
+    entry = _server_runs.get(conversation_id)
+    return entry["task"] if entry else None
+
+
+def start_server_run(conversation_id: int, source) -> asyncio.Task:
+    """Own one run on the server: consume ``source`` to completion in a
+    driver task and return the task.
+
+    ``source`` is an async iterator (the run generator) OR an async
+    factory returning one - a factory is needed when the generator must
+    be CREATED on the driver's loop (claim/registration side effects).
+
+    The task's cancel event is installed BEFORE the first step of the run,
+    so an immediate /cancel lands on the event the run will read (the run
+    registers its own cancel event at its first step and would otherwise
+    clobber it). Cancellation of THIS task is the explicit/lifecycle
+    teardown path: it propagates into the generator, whose nested finally
+    releases the claim unconditionally (#1056 discipline).
+    """
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    _server_runs[conversation_id] = {"task": None, "event": event}
+
+    async def _drive() -> None:
+        # A callable factory (not itself an async iterator) is CALLED on
+        # the driver's loop; a bare async generator/iterator is consumed.
+        # (A separate name: rebinding the closure parameter would make it
+        # a local for the whole function - UnboundLocalError.)
+        agen = source() if (callable(source) and not hasattr(source, "__aiter__")) else source
+        try:
+            async for _ in agen:
+                if event.is_set():
+                    # An explicit cancel arrived before the run registered
+                    # its own event: signal that one too, then let the run
+                    # unwind on its own terms.
+                    marshal_shared(conversation_id, event.set)
+                    break
+        finally:
+            # Drop the entry only if no newer driver replaced it.
+            if _server_runs.get(conversation_id, {}).get("task") is asyncio.current_task():
+                _server_runs.pop(conversation_id, None)
+
+    task = loop.create_task(_drive())
+    _server_runs[conversation_id]["task"] = task
+    return task
+
+
 # ---- Message queue + steering (issue #7) ------------------------------------
 # Messages typed while a run is in flight, held server-side per conversation
 # (in-memory, same lifetime as the run itself). The loop drains the queue at
@@ -3540,6 +3610,13 @@ async def _run_agent_claimed(
     # The cancel event is registered BEFORE setup awaits (issue #389):
     # Stop during setup must find the event.
     cancel_ev = asyncio.Event()
+    # #1201 (ADR-0036): a server-task driver may have installed its own
+    # cancel event before the first step (an explicit /cancel landing in
+    # that window). Inherit its set state so the run unwinds on the same
+    # signal; the registry entry keeps pointing at THIS event from here on.
+    _driver_event = server_run_event(conversation_id)
+    if _driver_event is not None and _driver_event.is_set():
+        cancel_ev.set()
     _cancel_events[conversation_id] = cancel_ev
 
     # #852 follow-up (#883): pre-call compaction pass. At turn start, read the
