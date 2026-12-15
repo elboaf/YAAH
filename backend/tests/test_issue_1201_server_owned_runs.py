@@ -585,6 +585,101 @@ def _fake_agen_for(cid):
     return _gen()
 
 
+async def test_a_driver_published_during_shutdown_is_refused(_clean_runs, monkeypatch):
+    """#1223 review (Major, residual): a driver published DURING
+    shutdown settlement escapes it - the snapshot was already taken, so
+    nothing cancels or awaits the late driver. start_server_run now
+    checks the teardown gate BEFORE publishing: a late caller gets a
+    task that ends immediately and never registers an entry (the
+    run's own claim path refuses during teardown anyway - the gate
+    closes the registry window)."""
+    import backend.main as mainmod
+
+    cid = await create_conversation("1201-teardown-gate")
+
+    consumed = False
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        nonlocal consumed
+        consumed = True
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            yield '{"type": "text", "text": "never runs"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The gate flips: start_server_run must refuse BEFORE publishing.
+    monkeypatch.setattr(mainmod, "_teardown_started", True, raising=False)
+    # main.py's gate lives on the module; loop.py reads it through the
+    # import, so the monkeypatch target IS the attribute the gate reads.
+    monkeypatch.setattr(mainmod, "teardown_started", lambda: True)
+
+    task = loop_mod.start_server_run(cid, fake_run_agent)
+    await asyncio.wait_for(task, timeout=5)
+    assert task.done() and not task.cancelled(), \
+        "the refused driver ends immediately, not cancelled"
+    assert cid not in loop_mod._server_runs, \
+        "a refused driver must not publish a registry entry"
+    assert not consumed, "the run generator must never be created"
+    assert not loop_mod.agent_is_running(cid), "no claim may be held"
+
+
+async def test_a_cancelled_driver_closes_its_owned_iterator_chain(_clean_runs):
+    """#1223 review (Major, residual): a cancellation landing while the
+    driver is suspended at a yield left the run generator chain
+    un-closed - its finallys (claim release, terminal event) ran only at
+    GC time, so the claim could release LATER than the driver's
+    retirement. The driver now aclose()s the owned chain in its finally:
+    the run's finally must have run BY the time the driver task ends."""
+    cid = await create_conversation("1201-driver-aclose")
+
+    run_finally = asyncio.Event()
+    # The run puts an item, then parks on `release` suspended at its
+    # yield - the driver is then suspended at the run's yield too, the
+    # exact suspension the old shape raced (cancel -> chain left open).
+    first_item = asyncio.Queue()
+    release = asyncio.Event()
+    claim = {"held": False}
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        claim["held"] = loop_mod.try_begin_run(conversation_id)
+        try:
+            await first_item.put("one")
+            yield '{"type": "text", "text": "one"}\n'
+            await release.wait()
+            yield '{"type": "text", "text": "two"}\n'
+        finally:
+            claim["held"] = False
+            loop_mod._running_convs.discard(conversation_id)
+            run_finally.set()
+
+    def _tail_factory():
+        # A PLAIN callable: the driver calls the factory on its own
+        # loop and consumes the RETURNED async iterator.
+        async def _tail():
+            async for item in fake_run_agent(cid, "go"):
+                yield item
+        return _tail()
+
+    task = loop_mod.start_server_run(cid, _tail_factory)
+    await asyncio.wait_for(first_item.get(), timeout=5)
+    assert claim["held"], "the stub run must hold the claim mid-flight"
+
+    # Cancel the driver while it is suspended at the run's yield: the
+    # old shape left the generator chain open until GC.
+    task.cancel()
+    try:
+        await asyncio.wait_for(task, timeout=5)
+    except asyncio.CancelledError:
+        pass  # the driver was cancelled - that is the scenario
+
+    assert run_finally.is_set(), \
+        "the driver's aclose must run the chain's finally before retiring"
+    assert not claim["held"], \
+        "the claim must release with the driver, not at GC time"
+
+
 async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, monkeypatch):
     """#1222 review (button-up, the CI-red regression test): the LAN
     handoff must survive a STARVED primary loop. The pre-fix shape

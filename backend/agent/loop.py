@@ -1574,8 +1574,35 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
     so a cross-loop caller that starts the driver via call_soon_threadsafe
     still holds the exact task for its completion handle - #1222 review:
     a missing/lagging registry entry must never be read as completion.
+
+    #1223 review (Major, residual): a driver published DURING shutdown
+    settlement escapes it - the snapshot was already taken, so nothing
+    cancels or awaits it. start_server_run now checks the teardown gate
+    BEFORE publishing: a late caller gets a never-scheduled task that
+    ends immediately (the run's own claim path refuses during teardown
+    anyway - this closes the registry window, not the claim).
     """
     loop = asyncio.get_running_loop()
+    # #1223 review (Major, residual): refuse admission during shutdown
+    # settlement - a driver published after the snapshot is never
+    # cancelled or awaited by this shutdown pass. The gate lives in
+    # main (the shutdown owner); a missing module attribute means "not
+    # tearing down" (the pre-gate shape).
+    try:
+        from backend.main import teardown_started as _teardown_started
+        _shutting_down = _teardown_started()
+    except Exception:  # noqa: BLE001 - gate lookup must never kill the run
+        _shutting_down = False
+    if _shutting_down:
+        # A refused driver: the generator chain is NEVER created and
+        # nothing is published. The task completes immediately with no
+        # result - the POST's read loop ends on its own queue's drain
+        # (the same-loop branch) or on its handoff's bounded wait, both
+        # of which treat "the driver task ended without a run" as "no
+        # stream content". Callers never iterate this task's result.
+        async def _refused() -> None:
+            return
+        return loop.create_task(_refused())
     # #1223 review (Minor): the slot is RESERVED before the task is
     # scheduled. Two concurrent POSTs for one conversation can both pass
     # the endpoint's running check; the old shape let the second
@@ -1612,6 +1639,23 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
                     # the generator exactly like the old break did.
                     marshal_shared(conversation_id, event.set)
         finally:
+            # #1223 review (Major, residual): CLOSE the owned iterator
+            # chain before retiring. A cancellation landing while the
+            # run is suspended at a yield leaves the generator chain
+            # (the tail factory's wrapper around the run generator)
+            # un-closed: its finallys - the claim release, the terminal
+            # event - run only at GC time, so the claim can release
+            # LATER than the driver's retirement. aclose() drives the
+            # chain's own finallys NOW, on the driver's own terms.
+            close = getattr(agen, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001 - teardown best-effort
+                    # Teardown is best-effort: a generator that refuses
+                    # to close (already closed, or raising in its
+                    # finally) must not replace the driver's outcome.
+                    pass
             # Drop the entry only if no newer driver replaced it.
             if _server_runs.get(conversation_id, {}).get("task") is asyncio.current_task():
                 _server_runs.pop(conversation_id, None)
