@@ -342,15 +342,6 @@ async def test_broken_summarizer_records_failure_and_writes_no_watermark():
     class Broken:
         async def chat(self, messages, **kwargs):
             calls["n"] += 1
-            # #1215: the summary call streams now. The broken summarizer
-            # commits NOTHING (whitespace-only content), so YCode's rule
-            # sends it to the non-streaming fallback - one logical call,
-            # two provider requests. Count logical calls, not requests.
-            if kwargs.get("stream"):
-                async def _blank_stream():
-                    yield {"type": "content", "text": "   "}
-                    yield {"type": "finish", "reason": "stop"}
-                return _blank_stream()
             return {"choices": [{"message": {"content": "   "}}]}
 
     summary, wm = await _engine.run_compaction(
@@ -358,9 +349,7 @@ async def test_broken_summarizer_records_failure_and_writes_no_watermark():
         rows=await get_messages(cid), policy=_policy.CompactionPolicy.defaults(),
         circuit_breaker=breaker, last_compacted_tokens=None,
         cancel_ev=None, emit_status=None)
-    # #1215: 2 provider requests = ONE logical call (the stream + the
-    # non-streaming fallback YCode's rule takes when nothing committed).
-    assert calls["n"] == 2, "the summarizer was never called, so this test proved nothing"
+    assert calls["n"] == 1, "the summarizer was never called, so this test proved nothing"
     assert summary is None and wm is None
     assert breaker.consecutive_failures == 1
     assert (await get_conversation(cid))["compaction_watermark"] is None

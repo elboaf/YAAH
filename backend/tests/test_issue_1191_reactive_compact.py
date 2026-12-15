@@ -91,15 +91,14 @@ class StepClient:
 
     async def chat(self, messages, tools=None, stream=False, model="",
                    effort="", **kwargs):
-        # #1215: the summary call STREAMS now (YCode's shape). It is
-        # recognisable by tools=None; the turn calls carry the tool list.
-        if tools is None:
+        if not stream:
+            # The summary call (tool-free, non-streaming).
             self.summary_calls += 1
-            async def _summary_stream():
-                yield {"type": "content",
-                       "text": "<analysis>a</analysis><summary>HANDOFF_MARKER</summary>"}
-                yield {"type": "finish", "reason": "stop"}
-            return _summary_stream()
+            return {
+                "choices": [
+                    {"message": {"content": "<analysis>a</analysis><summary>HANDOFF_MARKER</summary>"}}
+                ]
+            }
         self.calls.append([dict(m) for m in messages])
         step = self.steps.pop(0)
         if step[0] == "overflow":
@@ -450,10 +449,9 @@ async def test_stop_during_reactive_summary_settles_stopped(monkeypatch):
     class HangingSummary(StepClient):
         async def chat(self, messages, tools=None, stream=False, model="",
                        effort="", **kwargs):
-            if tools is None:
-                # #1215: the summary call streams; the Stop lands while it
-                # is in flight (the engine races cancel_ev inside the call).
+            if not stream:
                 self.summary_calls += 1
+                # Simulate Stop landing while the summary is in flight.
                 ev = agent_loop._cancel_events.get(cid)
                 if ev is not None:
                     ev.set()
@@ -619,23 +617,18 @@ async def test_fold_lifecycle_events_reach_the_wire_during_the_summary(monkeypat
 
         async def chat(self, messages, tools=None, stream=False, model="",
                        effort="", **kwargs):
-            if tools is None:
-                # #1215: the summary call streams. The snapshot runs while
-                # the summary is IN FLIGHT: the call yields to the loop
-                # first (the drain task needs real loop time to move the
-                # queued tool_start through the queue and the consumer into
-                # the collected list - sleep(0) is not enough because the
-                # drain's queue.get() is itself a future), then snapshots,
-                # then streams.
-                import asyncio as _asyncio
-                await _asyncio.sleep(0.05)
+            if not stream:
+                self.summary_calls += 1
+                # Snapshot the wire state while the summary is in flight -
+                # populated by the test via the collected output list.
                 self.events_seen_during_summary.append(
                     list(_collected_out)
                 )
-                async def _summary_stream():
-                    yield {"type": "content", "text": "<summary>HANDOFF_MARKER</summary>"}
-                    yield {"type": "finish", "reason": "stop"}
-                return _summary_stream()
+                return {
+                    "choices": [
+                        {"message": {"content": "<summary>HANDOFF_MARKER</summary>"}}
+                    ]
+                }
             return await super().chat(
                 messages, tools=tools, stream=stream, model=model,
                 effort=effort, **kwargs,

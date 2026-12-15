@@ -414,15 +414,6 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN compaction_watermark INTEGER"
         )
-    if "microcompact_anchor_at" not in conv_cols:
-        # #1215 (the YCode microcompact port): when a local microcompact
-        # last applied - the YCode ``lastAssistantCompletedAtMs`` anchor.
-        # NULL = never microcompacted (the idle trigger never fires).
-        # Derived bookkeeping, like compaction_watermark; never conversation
-        # content.
-        await db.execute(
-            "ALTER TABLE conversations ADD COLUMN microcompact_anchor_at TEXT"
-        )
     if "cost_spent" not in conv_cols:
         # Per-session cumulative billed cost (issue #627). NULL = never
         # tracked / unknown provider. OpenRouter reports exact billed
@@ -1283,7 +1274,6 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "session_todos",
         "compaction_summary",
         "compaction_watermark",
-        "microcompact_anchor_at",
         "model",
         "effort",
         "subagent_model",
@@ -1933,12 +1923,8 @@ async def commit_remote_conversation(
             # summary + watermark (the snapshot is the new truth) instead of
             # letting a stale watermark drop the committed rows from replay
             # and inject a summary of deleted rows. A later fold can re-fire
-            # on the new transcript. #1215: the microcompact anchor is fold
-            # bookkeeping of the SAME kind - the replaced rows were never
-            # the anchor's subject, so a stale anchor would fire the idle
-            # trigger against a transcript that just changed under it.
-            " compaction_summary = NULL, compaction_watermark = NULL,"
-            " microcompact_anchor_at = NULL"
+            # on the new transcript.
+            " compaction_summary = NULL, compaction_watermark = NULL"
             " WHERE id = ?",
             (conversation_id,),
         )
