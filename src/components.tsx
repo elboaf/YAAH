@@ -3082,10 +3082,10 @@ export function RemoteTranscriptDialog({
         followMirrorRef.current = false
         useAgent.getState().setStatus(followKey, 'idle')
         lastSeen = undefined
-        return
+      } else {
+        if (active) lastSeen = 'active'
+        else if (lastSeen === undefined) lastSeen = 'idle'
       }
-      if (active) lastSeen = 'active'
-      else if (lastSeen === undefined) lastSeen = 'idle'
       // While the viewer's own turn or an edit lease is open, the loop keeps
       // ticking but pulls nothing - the guard above holds the buffer.
       timer = window.setTimeout(() => void tick(), 2000)

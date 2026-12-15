@@ -155,6 +155,33 @@ describe('issue #1183: remote transcript live-follow (poll-bridge)', () => {
     expect(screen.getByText('initial transcript')).toBeTruthy()
   })
 
+  it('keeps following when the peer starts a SECOND run after the first completed', async () => {
+    renderDialog()
+    await settleOpen()
+    // First run: follow, then complete.
+    peerRunning = { running: ['7'], pending: [] }
+    transcriptContent = 'run one tail'
+    await tick()
+    expect(useAgent.getState().statusByConv[KEY]).toBe('thinking')
+    peerRunning = { running: [], pending: [] }
+    transcriptContent = 'run one end'
+    await tick()
+    expect(useAgent.getState().statusByConv[KEY]).toBe('idle')
+    // Second run on the same chat: the follow loop must still be alive and
+    // pick it up (the completion branch must not kill the loop).
+    peerRunning = { running: ['7'], pending: [] }
+    transcriptContent = 'run two tail'
+    await tick()
+    expect(useAgent.getState().statusByConv[KEY]).toBe('thinking')
+    expect(useRemoteConversations.getState().transcripts[KEY]?.slice(-1)[0]?.content).toBe('run two tail')
+    // And it completes cleanly again.
+    peerRunning = { running: [], pending: [] }
+    transcriptContent = 'run two end'
+    await tick()
+    expect(useAgent.getState().statusByConv[KEY]).toBe('idle')
+    expect(useRemoteConversations.getState().transcripts[KEY]?.slice(-1)[0]?.content).toBe('run two end')
+  })
+
   it('stays quiet while the conversation sits idle on the peer', async () => {
     renderDialog()
     await settleOpen()
