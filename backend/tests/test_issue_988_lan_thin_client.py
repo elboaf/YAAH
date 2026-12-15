@@ -1372,42 +1372,41 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
             "the worker coroutine must finish (the in-loop timeout fires)"
         if error_box:
             raise error_box[0]
-    except BaseException:
-        # #1223 review: cleanup runs on EVERY failure path - a join
-        # timeout or a worker error must not skip it. The primary loop
-        # stays ALIVE through the failure: the driver task on it keeps
-        # consuming the run, and the completion assertions below must
-        # be able to observe that (a stopped primary loop would wedge
-        # the driver mid-drain and report a false failure).
+        first = result_box[0]
+        assert "i" in first
+        # #1222 review (button-up, test-shape): the count is checked AT
+        # DISCONNECT time (recorded inside the scenario before aclose),
+        # not after the producer ran on - the old shape could reach 512
+        # after the disconnect and still pass.
+        assert produced_at_disconnect and produced_at_disconnect[0] >= 512, \
+            "the test must exercise a FULL handoff queue, not a shallow one"
+        # The run must COMPLETE on the primary loop despite the
+        # disconnect. (completed is a plain list - cross-loop safe; the
+        # primary loop is stopped only AFTER this assertion - see the
+        # finally below.)
+        for _ in range(100):
+            if completed:
+                break
+            await aio.sleep(0.05)
+        assert completed, "the driver must consume the run to completion"
+        assert finally_ran == [True], \
+            "the run's finally runs at RUN end, once"
+    finally:
+        # #1223 review: cleanup runs on EVERY path - a worker error, a
+        # join timeout, or a failed assertion below. The primary loop
+        # stays ALIVE until here: the driver task on it keeps consuming
+        # the run, and the completion assertions above must be able to
+        # observe that (a loop stopped before them wedges the driver
+        # mid-drain and reports a false failure). `other` is closed
+        # only after its worker has exited - a running worker would
+        # make close() raise and mask the real failure.
         if worker.is_alive():
             worker.join(timeout=5)
         if not worker.is_alive():
             other.close()
-        raise
-    first = result_box[0]
-    assert "i" in first
-    # #1222 review (button-up, test-shape): the count is checked AT
-    # DISCONNECT time (recorded inside the scenario before aclose),
-    # not after the producer ran on - the old shape could reach 512
-    # after the disconnect and still pass.
-    assert produced_at_disconnect and produced_at_disconnect[0] >= 512, \
-        "the test must exercise a FULL handoff queue, not a shallow one"
-    # The run must COMPLETE on the primary loop despite the disconnect.
-    # (completed is a plain list - cross-loop safe; the primary loop is
-    # stopped only after the completion assertion.)
-    for _ in range(100):
-        if completed:
-            break
-        await aio.sleep(0.05)
-    assert completed, "the driver must consume the run to completion"
-    assert finally_ran == [True], "the run's finally runs at RUN end, once"
-    # #1223 review: the worker was joined above (a still-running worker
-    # fails the join assertion before this point), so `other` is safe
-    # to close.
-    other.close()
-    primary.call_soon_threadsafe(primary.stop)
-    await aio.sleep(0.1)
-    primary.close()
+        primary.call_soon_threadsafe(primary.stop)
+        await aio.sleep(0.1)
+        primary.close()
 
 
 async def test_token_less_image_get_gets_a_structured_denial(_clean, monkeypatch, tmp_path):
@@ -1576,30 +1575,29 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
             "the worker coroutine must finish (the in-loop timeout fires)"
         if error_box:
             raise error_box[0]
-    except BaseException:
-        # #1223 review: cleanup on EVERY failure path. The primary loop
-        # stays alive through the failure - the driver task on it keeps
-        # consuming the run, and the assertions below must observe that
-        # (a stopped primary loop wedges the driver mid-drain and
-        # reports a false failure).
+        got = result_box[0]
+        # The reader observed completion: the run finished while it was
+        # away.
+        assert completed, "the run must complete while the reader is paused"
+        # #1223 review (Minor): assert the COMPLETE event sequence -
+        # every buffered event arrived, in order - not just the length
+        # and the last item.
+        expected = [f'{{"type": "text", "i": {i}}}' + chr(10)
+                    for i in range(513)]
+        assert [g.strip() for g in got] == [e.strip() for e in expected], \
+            f"every event must arrive in order (got {len(got)})"
+        assert got[-1].strip().endswith('"i": 512}'), got[-1]
+    finally:
+        # #1223 review: cleanup runs on EVERY path - a worker error, a
+        # join timeout, or a failed assertion above. The primary loop
+        # stays ALIVE until here (the driver task on it keeps consuming
+        # the run; the assertions above must observe that). `other` is
+        # closed only after its worker has exited - a running worker
+        # would make close() raise and mask the real failure.
         if worker.is_alive():
             worker.join(timeout=5)
         if not worker.is_alive():
             other.close()
-        raise
-    got = result_box[0]
-    # The reader observed completion: the run finished while it was away.
-    assert completed, "the run must complete while the reader is paused"
-    # #1223 review (Minor): assert the COMPLETE event sequence - every
-    # buffered event arrived, in order - not just the length and the
-    # last item.
-    expected = [f'{{"type": "text", "i": {i}}}' + chr(10) for i in range(513)]
-    assert [g.strip() for g in got] == [e.strip() for e in expected], \
-        f"every event must arrive in order (got {len(got)})"
-    assert got[-1].strip().endswith('"i": 512}'), got[-1]
-    # #1223 review: join the worker before closing `other` (the join
-    # assertion above already proved it finished).
-    other.close()
-    primary.call_soon_threadsafe(primary.stop)
-    await aio.sleep(0.1)
-    primary.close()
+        primary.call_soon_threadsafe(primary.stop)
+        await aio.sleep(0.1)
+        primary.close()
