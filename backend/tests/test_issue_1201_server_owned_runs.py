@@ -1249,9 +1249,15 @@ async def test_shutdown_settlement_gives_remote_drivers_a_stop_window(
 
     # The settlement must give the stop a window: the driver observes
     # the stop signal and commits BEFORE any cancel can land.
+    # lifespan_teardown flips the module-level teardown gate and never
+    # resets it - restore it here so the gate cannot refuse a LATER
+    # test's driver in the same worker (the CI red this replaces).
     import time
     t0 = time.monotonic()
-    await mainmod.lifespan_teardown()
+    try:
+        await mainmod.lifespan_teardown()
+    finally:
+        mainmod._teardown_started = False
     elapsed = time.monotonic() - t0
 
     assert stop_observed.is_set(), \
