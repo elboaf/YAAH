@@ -3341,6 +3341,11 @@ async def run_agent(
         scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
+        # #1223 review (Minor, residual): the endpoint's reserved cancel
+        # signal dies WITH the run. A stale entry would be re-adopted by
+        # the NEXT turn's reservation (cancel_event_for_run reuses it) -
+        # a Stop that stopped THIS turn would stop the next one too.
+        _reserved_cancel_events.pop(conversation_id, None)
         # #1222 review: the run's lifecycle ends - a pre-admission Stop
         # marker (if any survived to here) must not leak into a later
         # turn of the same conversation.

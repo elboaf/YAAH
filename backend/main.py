@@ -169,36 +169,67 @@ async def lifespan_teardown() -> None:
             for (owner_id, conv_id), state in remote_entries:
                 state.cancel_event.set()
 
+        # #1223 review (residual): the cooperative stop gets a bounded
+        # window of its OWN before ANY raw cancel is scheduled. The old
+        # shape scheduled the cancels immediately after the stop signal:
+        # a driver could be cancelled before it ever reached its durable
+        # commit (queue_remote_commit), and each per-loop callback
+        # cancelled ALL remote tasks - a driver on another loop was
+        # killed by a callback running on this loop.
+        _SETTLE_STOP_WINDOW = 0.5
+        _SETTLE_TOTAL_WINDOW = 5.0
+
+        def _settle_remote_tasks() -> list:
+            """Remote tasks not done yet, re-read at cancel time."""
+            return [st.task for (_k, st) in remote_entries
+                    if st.task is not None and not st.task.done()]
+
         try:
             if _primary_loop is not None and not _primary_loop.is_closed():
                 if _primary_loop.is_running():
                     _primary_loop.call_soon_threadsafe(_signal_remote_stop)
-                    _primary_loop.call_soon_threadsafe(_cancel_all)
-                    # Give the drivers a bounded window to unwind (their
-                    # finallys release claims and commit); shutdown must
-                    # not hang on a wedged run. Remote drivers are
-                    # cancelled ON THEIR OWNING LOOP (the claim registry
-                    # records it); a raw cancel is the backstop for a
-                    # driver that ignores the cooperative stop.
-                    deadline = asyncio.get_running_loop().time() + 5.0
-                    pending = [e["task"] for e in entries]
-                    remote_tasks = [
-                        st.task for (_k, st) in remote_entries
-                        if st.task is not None and not st.task.done()
-                    ]
+                    # Bounded stop window: give the remote drivers time
+                    # to observe the stop at a step boundary and settle
+                    # through their durable commit. Shutdown must not
+                    # hang on a wedged run - the raw cancel below is the
+                    # backstop for a driver that ignores the stop.
+                    stop_deadline = (asyncio.get_running_loop().time()
+                                     + _SETTLE_STOP_WINDOW)
+                    while asyncio.get_running_loop().time() < stop_deadline:
+                        if not _settle_remote_tasks():
+                            break
+                        await asyncio.sleep(0.05)
 
-                    if remote_tasks:
-                        def _cancel_remote_backstop() -> None:
-                            for t in remote_tasks:
+                    # Interactive drivers: cancelled on the primary loop
+                    # (they live there).
+                    _primary_loop.call_soon_threadsafe(_cancel_all)
+
+                    # Remote backstop: ONLY this loop's tasks, cancelled
+                    # ON their owning loop (the claim registry records
+                    # it) - a callback running on loop X must never
+                    # cancel a driver owned by loop Y.
+                    def _cancel_mine(loop_ref) -> None:
+                        for t in _settle_remote_tasks():
+                            if getattr(t, "get_loop", lambda: None)() is loop_ref:
                                 t.cancel()
 
-                        for (_k, st) in remote_entries:
-                            if st.task is not None and not st.task.done():
-                                try:
-                                    st.loop.call_soon_threadsafe(_cancel_remote_backstop)
-                                except RuntimeError:
+                    this_loop = asyncio.get_running_loop()
+                    _cancel_mine(this_loop)  # tasks on THIS loop, now
+                    for (_k, st) in remote_entries:
+                        if st.loop is not None and st.loop is not this_loop:
+                            try:
+                                st.loop.call_soon_threadsafe(
+                                    _cancel_mine, st.loop)
+                            except RuntimeError:
+                                # The owning loop is closing: cancel the
+                                # task directly - it cannot run its own
+                                # callbacks anymore.
+                                if (st.task is not None
+                                        and not st.task.done()):
                                     st.task.cancel()
-                        pending += remote_tasks
+                    pending = [e["task"] for e in entries] + _settle_remote_tasks()
+                    deadline = (asyncio.get_running_loop().time()
+                                + _SETTLE_TOTAL_WINDOW)
                     while pending and asyncio.get_running_loop().time() < deadline:
                         if all(t.done() for t in pending):
                             break
@@ -210,11 +241,13 @@ async def lifespan_teardown() -> None:
                             "after the 5s window; their service calls will be "
                             "refused by the teardown gate", len(stragglers))
                 else:
+                    _signal_remote_stop()
                     _cancel_all()
                     for (_k, st) in remote_entries:
                         if st.task is not None and not st.task.done():
                             st.task.cancel()
             else:
+                _signal_remote_stop()
                 _cancel_all()
                 for (_k, st) in remote_entries:
                     if st.task is not None and not st.task.done():
@@ -1558,6 +1591,16 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         content = record.get("content") if isinstance(record, dict) else None
         if isinstance(content, str) and len(content.encode("utf-8")) > INLINE_LIMIT_BYTES:
             raise HTTPException(status_code=413, detail="attachment content exceeds the 100 KB inline limit")
+    # #1223 review (Minor, residual): reserve this run's cancel signal
+    # BEFORE the first await of the endpoint - the metadata load below
+    # included. A Stop landing during the metadata await now hits THIS
+    # exact event (cancel_agent prefers the reserved signal over the
+    # pre-admission marker), so the marker's discard window can no
+    # longer swallow a Stop that arrived while the POST was still
+    # loading conversation metadata.
+    from backend.agent.loop import cancel_event_for_run
+
+    run_cancel = cancel_event_for_run(conversation_id)
     # Working directory for this turn (issue #8): the conversation row's
     # workspace — the same column the sidebar groups by, so a moved chat's
     # next message runs inside the workspace it was moved TO, and a stale
@@ -1609,17 +1652,8 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             )
         except Exception:  # noqa: BLE001 - prefetch must never break the send
             pass
-    # #1223 review (Minor): reserve this run's cancel signal BEFORE the
-    # first await of the run's own body. A Stop that lands anywhere in
-    # the admission window (here, in the claim, or before the run
-    # registers its event) sets THIS event directly; the run adopts it
-    # as its own cancel signal, so no marker-discard window can swallow
-    # the Stop. A Stop with no pending turn never sets it (cancel_agent
-    # finds no event and marks the conversation instead), so a later
-    # run is unaffected.
-    from backend.agent.loop import cancel_event_for_run
-
-    run_cancel = cancel_event_for_run(conversation_id)
+    # (The run's cancel signal was reserved above, BEFORE the first
+    # await - #1223 review residual.)
     return StreamingResponse(
         _server_owned_tail(
             conversation_id,

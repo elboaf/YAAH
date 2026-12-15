@@ -847,6 +847,114 @@ async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, 
         "the marker must not leak into a later turn"
 
 
+async def test_stop_during_metadata_load_is_not_swallowed(_clean_runs, monkeypatch):
+    """#1223 review (Minor, residual): the endpoint reserved the run's
+    cancel signal AFTER its first await (get_conversation_meta). A Stop
+    landing during that await set only the pre-admission marker, which
+    the run discarded after the claim - the Stop was lost. The
+    reservation now happens BEFORE the first await, so the Stop hits the
+    exact event the run adopts. And the reservation must not leak: a
+    stale entry would be re-adopted by the next turn's reservation and
+    a Stop that stopped THIS turn would stop the next one too."""
+    import backend.db.database as dbmod
+    import backend.main as mainmod
+
+    cid = await create_conversation("1201-stop-metadata")
+
+    # Hold the metadata load open: the Stop lands inside the window the
+    # reservation now covers.
+    meta_gate = asyncio.Event()
+    real_meta = dbmod.get_conversation_meta
+
+    async def slow_meta(conversation_id):
+        await meta_gate.wait()
+        return await real_meta(conversation_id)
+
+    monkeypatch.setattr(mainmod, "get_conversation_meta", slow_meta)
+
+    started = asyncio.Event()
+    release_run = asyncio.Event()
+    saw_stop = asyncio.Event()
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            started.set()
+            await release_run.wait()
+            # The run's cancel view: the endpoint's reserved signal must
+            # carry the Stop (the marker was discarded by the old shape).
+            reserved = loop_mod._reserved_cancel_events.get(conversation_id)
+            ev = loop_mod._cancel_events.get(conversation_id)
+            if (reserved is not None and reserved.is_set()) or \
+                    (ev is not None and ev.is_set()):
+                saw_stop.set()
+            yield '{"type": "stopped", "reason": "cancelled by user"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        task = asyncio.create_task(c.post(
+            f"/api/agent/{cid}", json={"message": "go", "workspace": ""}))
+        # Wait until the endpoint is parked INSIDE the metadata await -
+        # the window the reservation must cover.
+        for _ in range(200):
+            if cid in loop_mod._reserved_cancel_events:
+                break
+            await asyncio.sleep(0.01)
+        assert cid in loop_mod._reserved_cancel_events, \
+            "the reservation must exist BEFORE the first await"
+        # The Stop lands DURING the metadata load: it must hit the
+        # reserved event, not the marker the run discards.
+        loop_mod.cancel_agent(cid)
+        reserved = loop_mod._reserved_cancel_events.get(cid)
+        assert reserved is not None and reserved.is_set(), \
+            "a Stop during the metadata load must set the reserved signal"
+        meta_gate.set()
+        await asyncio.wait_for(started.wait(), timeout=5)
+        release_run.set()
+        await asyncio.wait_for(saw_stop.wait(), timeout=5)
+        try:
+            await asyncio.wait_for(task, timeout=5)
+        except asyncio.CancelledError:
+            pass
+
+    assert not loop_mod.agent_is_running(cid), "the run must release its claim"
+
+
+async def test_the_reserved_signal_dies_with_the_run(_clean_runs, monkeypatch):
+    """#1223 review (Minor, residual): the endpoint's reserved cancel
+    signal was never removed in production - a stale entry is re-adopted
+    by the NEXT turn's reservation (cancel_event_for_run reuses it), so
+    a Stop that stopped THIS turn would stop the next one too. The run's
+    finally now pops the reservation with the run."""
+    cid = await create_conversation("1201-reserved-pop")
+
+    ev = loop_mod.cancel_event_for_run(cid)
+    assert cid in loop_mod._reserved_cancel_events, \
+        "the reservation must exist after the endpoint reserves it"
+
+    # Drive the REAL run_agent to a quick end: the claimed body is
+    # stubbed (the model loop is not the subject), but run_agent's own
+    # finally - the pop under test - runs for real. The claim happens
+    # INSIDE run_agent (no pre-claim here - a double claim would make
+    # run_agent yield busy and skip its own finally).
+    async def fake_claimed(*args, **kwargs):
+        yield '{"type": "done"}\n'
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_claimed)
+
+    async def _consume():
+        async for _ in loop_mod.run_agent(cid, "hi", "", cancel_event=ev):
+            pass
+
+    await asyncio.wait_for(_consume(), timeout=5)
+    assert cid not in loop_mod._reserved_cancel_events, \
+        "the reserved signal must die with the run, not leak into the next"
+
+
 async def test_full_queue_tail_reports_overflow_and_error_from_tap_state(_clean_runs, monkeypatch, _remote_device):
     """#1222 review (button-up): the signals a SATURATED queue could not
     carry must survive on the tap. The pre-fix shape dropped the
@@ -1044,3 +1152,120 @@ async def test_a_parked_question_reaches_the_tail_before_the_turn_closes(
         "the delivery must happen before any close"
     runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
                                       tail_q, tail_tap)
+
+
+async def test_shutdown_settlement_gives_remote_drivers_a_stop_window(
+        _clean_runs, monkeypatch, _remote_device):
+    """#1223 review (Major, residual): shutdown scheduled raw cancels
+    BEFORE the cooperative stop had any window - a remote driver could
+    be cancelled before it reached its durable commit - and each
+    per-loop cancel callback cancelled ALL remote tasks, so a driver on
+    one loop was killed by a callback running on another. The settlement
+    now gives the stop a bounded window of its own, then cancels each
+    driver ON ITS OWNING LOOP, and only that loop's tasks."""
+    import backend.main as mainmod
+
+    cid = "731"
+    owner = "host-a"
+
+    # The claim is seeded ON THE TEST LOOP (the settlement's loop): the
+    # registry's cancel event belongs to this loop, and the settlement
+    # sets it from here. The stub driver runs on the OTHER loop (the
+    # stand-in owning loop) and polls the event across loops - the real
+    # runner's shape (remote_runs.cancel_event is loop-agnostic; only
+    # the wait is loop-bound, and the stub's poll is a sleep loop).
+    assert await real_runs.claim(owner, cid)
+    cancel_ev = await real_runs.cancel_event(owner, cid)
+    assert cancel_ev is not None
+
+    # A second event loop standing in for "another owning loop".
+    other = asyncio.new_event_loop()
+    other_thread = threading.Thread(
+        target=lambda: (asyncio.set_event_loop(other), other.run_forever()),
+        daemon=True)
+    other_thread.start()
+
+    started = asyncio.Event()
+    commit_ran = asyncio.Event()
+    stop_observed = asyncio.Event()
+    claim_held_at_commit = {"v": False}
+
+    async def fake_turn(owner_id, conversation_id, message, workspace="",
+                        model_override="", effort_override=None, claimed=False):
+        # The turn polls its cancel event at step boundaries (the real
+        # runner's shape): it observes the stop signal, then settles
+        # through its durable commit.
+        for _ in range(400):
+            ev = await real_runs.cancel_event(owner_id, conversation_id)
+            if ev is not None and ev.is_set():
+                stop_observed.set()
+                break
+            await asyncio.sleep(0.01)
+        # The durable commit: runs while the claim is still held.
+        claim_held_at_commit["v"] = await real_runs.is_running(owner_id, cid)
+        commit_ran.set()
+        yield '{"type": "remote_turn_committed", "revision": "1"}\n'
+        yield '{"type": "done"}\n'
+        await real_runs.release(owner_id, conversation_id)
+
+    # The driver task is created on the OTHER loop (the stand-in owning
+    # loop) and recorded on the claim - exactly the production shape the
+    # settlement must honour.
+    def _seed_driver():
+        async def _drive_on_other():
+            async for _line in fake_turn(owner, cid, "hi", WS,
+                                         model_override="", effort_override=None,
+                                         claimed=True):
+                pass
+        return asyncio.ensure_future(_drive_on_other())
+
+    # _seed_driver is a PLAIN function (not a coroutine): submit it to
+    # the other loop with call_soon_threadsafe and grab the task it
+    # creates there.
+    holder: list = []
+    other.call_soon_threadsafe(lambda: holder.append(_seed_driver()))
+    for _ in range(100):
+        if holder:
+            break
+        await asyncio.sleep(0.01)
+    assert holder, "the driver task must be created on the other loop"
+    driver = holder[0]
+    # Record the driver on the claim (the production runner does this
+    # synchronously at start; the test mirrors it).
+    state = real_runs._runs.get((owner, cid))
+    assert state is not None, "the seeded claim must exist"
+    state.task = driver
+    state.loop = other
+
+    # Give the driver a moment to reach its poll loop.
+    for _ in range(100):
+        if state.task is not None and not state.task.done():
+            break
+        await asyncio.sleep(0.01)
+
+    # The primary loop is the test loop (as in production: the lifespan
+    # captured it); the settlement runs FROM here.
+    monkeypatch.setattr(mainmod, "_primary_loop", asyncio.get_running_loop())
+
+    # The settlement must give the stop a window: the driver observes
+    # the stop signal and commits BEFORE any cancel can land.
+    import time
+    t0 = time.monotonic()
+    await mainmod.lifespan_teardown()
+    elapsed = time.monotonic() - t0
+
+    assert stop_observed.is_set(), \
+        "the cooperative stop must reach the driver before the cancel backstop"
+    assert commit_ran.is_set(), \
+        "the driver must settle through its durable commit before shutdown"
+    assert claim_held_at_commit["v"], \
+        "the commit must happen while the claim is still held"
+    # The settlement window stays bounded.
+    assert elapsed < 6.0, \
+        f"the settlement window must stay bounded (took {elapsed:.1f}s)"
+    assert not await real_runs.is_running(owner, cid), \
+        "the driver must release the claim during settlement"
+
+    other.call_soon_threadsafe(other.stop)
+    await asyncio.to_thread(other_thread.join, 5)
+    other.close()
