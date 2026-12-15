@@ -129,32 +129,76 @@ async def lifespan_teardown() -> None:
     # The drivers live on the primary loop - settle them FROM there.
     from backend.agent import loop as loop_cleanup
 
+    # #1222 review (button-up, Major): after the bounded window, a
+    # driver still unwinding must NOT reach the stopped services.
+    # The teardown gate flips: run paths that check it before
+    # touching a service (host MCP, scheduler, wake, discovery)
+    # skip the call and end the turn with a shutdown error instead.
+    # The window itself stays bounded - shutdown must not hang on a
+    # wedged run - but "still running at the deadline" now means
+    # "service use refused", not "service use against a corpse".
+    #
+    # #1223 review (Major): the gate flips BEFORE the snapshot, and
+    # unconditionally. The old shape took the snapshot first and set
+    # the flag only when entries existed: a LAN request starting a
+    # driver in the window escaped both cancel and wait, and an empty
+    # snapshot left the flag false for the whole teardown.
+    global _teardown_started
+    _teardown_started = True
     entries = [e for e in loop_cleanup._server_runs.values()
                if e.get("task") is not None and not e["task"].done()]
-    if entries:
+    # #1223 review (Major): detached remote drivers join the settlement.
+    # The remote endpoint discards its driver handle, so the interactive
+    # registry cannot see them: a remote client that disconnected before
+    # the turn reached its durable commit had its teardown race the
+    # service stops. The claim registry holds every live remote run;
+    # its per-run state now carries the driver task and owning loop.
+    from backend.agent.remote_runner import remote_runs as remote_runs_settle
+
+    remote_entries = remote_runs_settle.driver_entries()
+    if entries or remote_entries:
         def _cancel_all() -> None:
             for entry in entries:
                 entry["task"].cancel()
 
-        # #1222 review (button-up, Major): after the bounded window, a
-        # driver still unwinding must NOT reach the stopped services.
-        # The teardown gate flips: run paths that check it before
-        # touching a service (host MCP, scheduler, wake, discovery)
-        # skip the call and end the turn with a shutdown error instead.
-        # The window itself stays bounded - shutdown must not hang on a
-        # wedged run - but "still running at the deadline" now means
-        # "service use refused", not "service use against a corpse".
-        global _teardown_started
-        _teardown_started = True
+        # Cooperative Stop FIRST for the remote drivers: the turn checks
+        # its cancel event at step boundaries and settles through its
+        # durable commit instead of being killed mid-flight by a raw
+        # cancel. Cancellation stays the bounded-window backstop.
+        def _signal_remote_stop() -> None:
+            for (owner_id, conv_id), state in remote_entries:
+                state.cancel_event.set()
+
         try:
             if _primary_loop is not None and not _primary_loop.is_closed():
                 if _primary_loop.is_running():
+                    _primary_loop.call_soon_threadsafe(_signal_remote_stop)
                     _primary_loop.call_soon_threadsafe(_cancel_all)
                     # Give the drivers a bounded window to unwind (their
                     # finallys release claims and commit); shutdown must
-                    # not hang on a wedged run.
+                    # not hang on a wedged run. Remote drivers are
+                    # cancelled ON THEIR OWNING LOOP (the claim registry
+                    # records it); a raw cancel is the backstop for a
+                    # driver that ignores the cooperative stop.
                     deadline = asyncio.get_running_loop().time() + 5.0
                     pending = [e["task"] for e in entries]
+                    remote_tasks = [
+                        st.task for (_k, st) in remote_entries
+                        if st.task is not None and not st.task.done()
+                    ]
+
+                    if remote_tasks:
+                        def _cancel_remote_backstop() -> None:
+                            for t in remote_tasks:
+                                t.cancel()
+
+                        for (_k, st) in remote_entries:
+                            if st.task is not None and not st.task.done():
+                                try:
+                                    st.loop.call_soon_threadsafe(_cancel_remote_backstop)
+                                except RuntimeError:
+                                    st.task.cancel()
+                        pending += remote_tasks
                     while pending and asyncio.get_running_loop().time() < deadline:
                         if all(t.done() for t in pending):
                             break
@@ -167,8 +211,14 @@ async def lifespan_teardown() -> None:
                             "refused by the teardown gate", len(stragglers))
                 else:
                     _cancel_all()
+                    for (_k, st) in remote_entries:
+                        if st.task is not None and not st.task.done():
+                            st.task.cancel()
             else:
                 _cancel_all()
+                for (_k, st) in remote_entries:
+                    if st.task is not None and not st.task.done():
+                        st.task.cancel()
         except Exception as e:  # noqa: BLE001 - shutdown must never die here
             log.warning("server-run driver settle on shutdown failed: %s", e)
     # LAN listener (#988) FIRST among services: stop accepting and drain
@@ -1826,6 +1876,15 @@ def _server_owned_tail(conversation_id: int, agen):
         try:
             task = driver_task
             if task is None:
+                # #1223 review (Major): a BUSY refusal or a cancelled
+                # handoff - this response started no driver (the busy
+                # line is already on the queue, or detach was set).
+                # End the stream here: the busy reader exits on the
+                # queue's close; the cancelled handoff must never fall
+                # into the registry poll below and adopt a FOREIGN
+                # driver's task.
+                if busy_refused.is_set():
+                    return
                 # Handoff not yet run (defensive: the production path
                 # passes the task directly). Bounded wait for the
                 # synchronous registry publish; exhaustion is an ERROR -
@@ -1953,6 +2012,25 @@ def _server_owned_tail(conversation_id: int, agen):
         driver_task: list = []
 
         _ready = threading.Event()
+        # #1223 review (Major): a BUSY refusal, set when the handoff
+        # finds a foreign live driver (see below). The pump ends the
+        # stream after delivering the busy line instead of waiting on a
+        # driver this response never started.
+        busy_refused = threading.Event()
+
+        def _detach_tail() -> None:
+            """#1223 review (Major): the tail's teardown, callable from
+            ANY scope that can fail before the read loop's own finally
+            runs (a disconnect during the handoff's sentinel wait). The
+            driver keeps its fate; its later puts return without
+            waiting."""
+            q.state = _QUEUE_STATE_CLOSED
+            detach.set()
+            try:
+                q.put_nowait(_DONE)
+            except queue.Full:
+                pass
+            done_flag.set()
 
         async def _drive_on_primary() -> None:
             # start_server_run takes the FACTORY (not its call result):
@@ -1962,25 +2040,53 @@ def _server_owned_tail(conversation_id: int, agen):
             # finds it the moment the driver coroutine first runs - a
             # missing entry is never read as completion (#1222 review).
             #
-            # Identity-guarded (#1222 review CI flake): if the registry
-            # already holds a LIVE driver for this conversation, that
-            # entry belongs to a NEWER starter - this (possibly delayed
-            # or duplicated) handoff must not clobber it with a second
-            # driver consuming the same run generator. Adopt the live
-            # entry as this response's handle instead.
+            # #1223 review (Major): a live entry for this conversation
+            # belongs to a DIFFERENT POST's run. The old shape adopted
+            # it as this response's handle: the adopted prompt never ran
+            # (its events ride the OTHER response's queue) and this
+            # stream ended with a clean EOF when the foreign turn
+            # finished. Restore the pre-#1201 contract: refuse as busy -
+            # the busy line goes on THIS response's queue, the pump ends
+            # right after it, and no driver is started or replaced.
             from backend.agent.loop import _server_runs
 
             entry = _server_runs.get(conversation_id)
             if entry is not None and not entry["task"].done():
-                driver_task.append(entry["task"])
+                busy = json.dumps({
+                    "type": "error",
+                    "message": "a turn is already running in this conversation",
+                    "fatal": False,
+                    "kind": "busy",
+                }) + "\n"
+                try:
+                    q.put_nowait(busy)
+                except queue.Full:
+                    pass
+                driver_task.append(None)
+                busy_refused.set()
                 return
             driver_task.append(start_server_run(conversation_id, _tail_factory))
 
         async def _drive_and_signal() -> None:
             # The handoff both branches schedule: run it, then wake the
             # waiter (a THREAD wait - see the branches below).
-            await _drive_on_primary()
-            _ready.set()
+            #
+            # #1223 review (Major): the handoff runs under its own
+            # cleanup scope. The old shape let a client disconnect
+            # during the _ready.wait below skip the pump AND the tail's
+            # finally - detach was never set, so a driver filling the
+            # 512-slot queue parked with no reader while holding its
+            # claim. A cancelled handoff now detaches (the driver's
+            # later puts return without waiting) and still refuses to
+            # start a second driver.
+            try:
+                await _drive_on_primary()
+            except asyncio.CancelledError:
+                _detach_tail()
+                busy_refused.set()
+                raise
+            finally:
+                _ready.set()
 
         if primary.is_running():
             # Production shape: the primary loop runs in its own thread;
@@ -2037,9 +2143,18 @@ def _server_owned_tail(conversation_id: int, agen):
         # The handle: whatever the handoff published (the sentinel wait
         # above guarantees it ran in the not-yet-running branch; the
         # pump's defensive poll covers a delayed handoff otherwise).
-        pump = asyncio.create_task(_pump(driver_task[0] if driver_task else None))
-        pump_task.append(pump)
+        #
+        # #1223 review (Major): the handoff and the read loop share one
+        # cleanup scope. A disconnect during the _ready.wait above used
+        # to skip BOTH the pump and the read loop's finally - detach
+        # was never set and a driver filling the queue parked with no
+        # reader while holding its claim. The try below covers the pump
+        # creation and the wait's aftermath; the handoff task's own
+        # cleanup (_drive_and_signal) detaches when IT is cancelled,
+        # and this scope's finally covers a cancellation landing here.
         try:
+            pump = asyncio.create_task(_pump(driver_task[0] if driver_task else None))
+            pump_task.append(pump)
             while True:
                 try:
                     item = q.get_nowait()
@@ -2072,15 +2187,7 @@ def _server_owned_tail(conversation_id: int, agen):
             # A client disconnect (or a normal end) tears down THIS tail
             # only: the pump's queue is abandoned and the driver task on
             # the primary loop keeps consuming the run to completion.
-            q.state = _QUEUE_STATE_CLOSED
-            # Wake any put parked on the full queue - the tail is gone,
-            # the item would never be read (#1222 review button-up).
-            detach.set()
-            try:
-                q.put_nowait(_DONE)
-            except queue.Full:
-                pass
-            done_flag.set()
+            _detach_tail()
             pump.cancel()
 
     return _tail_stream()

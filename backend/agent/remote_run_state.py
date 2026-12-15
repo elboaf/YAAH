@@ -14,6 +14,14 @@ from dataclasses import dataclass, field
 @dataclass
 class _RunState:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    # #1223 review (Major): the driver task and its owning loop, recorded
+    # when the endpoint starts the driver. Shutdown settlement enumerates
+    # the claim registry and cancels each driver ON ITS OWNING LOOP -
+    # the endpoint's handle was previously discarded, so a remote client
+    # that disconnected before the durable commit raced the service
+    # teardown.
+    task: "asyncio.Task | None" = None
+    loop: "asyncio.AbstractEventLoop | None" = None
 
 
 class RemoteRunRegistry:
@@ -107,6 +115,15 @@ class RemoteRunRegistry:
         key = self._key(owner_id, conversation_id)
         async with self._lock:
             return self._runs.pop(key, None) is not None
+
+    def driver_entries(self) -> list[tuple[tuple[str, str], "_RunState"]]:
+        """Snapshot of the live claims with their driver state (#1223
+        review, shutdown settlement). Called from the lifespan teardown
+        thread: the dict is never mutated by the claim paths while the
+        lock is held elsewhere, and a torn read of a dataclass attribute
+        pair is harmless here (a None task/loop means 'nothing to
+        settle' - the settlement skips it)."""
+        return [(key, state) for key, state in self._runs.items()]
 
     @staticmethod
     def _key(owner_id: str, conversation_id: str) -> tuple[str, str]:

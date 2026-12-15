@@ -566,6 +566,19 @@ def start_remote_server_turn(
             _drop_run_taps(token)
 
     task = loop.create_task(_drive())
+    # #1223 review (Major): record the driver on the claim so shutdown
+    # settlement can find it - the endpoint discards its handle, and a
+    # remote client that disconnected before the durable commit must not
+    # race the service teardown. Cooperative stop first (the claim's
+    # cancel event), raw cancel as the bounded-window backstop.
+    try:
+        _state = remote_runs._runs.get(
+            remote_runs._key(owner_id, conversation_id))
+        if _state is not None:
+            _state.task = task
+            _state.loop = loop
+    except Exception:  # noqa: BLE001 - settlement is best-effort
+        pass
     # Surface driver failures once (a failed turn already yields its own
     # error event; this only keeps an unexpected exception from logging
     # as "never retrieved" at GC time).
