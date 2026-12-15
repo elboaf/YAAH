@@ -2859,6 +2859,10 @@ export function RemoteTranscriptDialog({
   const [draftMessages, setDraftMessages] = useState<ChatMessage[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
+  // #1183: live-follow (poll-bridge). 'live' = the /running poll works;
+  // 'unavailable' = this backend has no run-state route (old peer) - the
+  // dialog degrades to the refresh-required behavior with a visible hint.
+  const [liveState, setLiveState] = useState<'live' | 'unavailable'>('live')
 
   useEffect(() => {
     let cancelled = false
@@ -2989,6 +2993,109 @@ export function RemoteTranscriptDialog({
   const [composerText, setComposerText] = useState('')
   const [sendNote, setSendNote] = useState<string | null>(null)
   const streamingRef = useRef(false)
+
+  // ---- #1183: live-follow (poll-bridge) ----------------------------------
+  // A peer-started run (phone, another desktop) has no stream into this
+  // dialog - the RemoteRunWatcher deliberately skips the ON-SCREEN remote
+  // chat (its stream owns this key's status), and an idle transcript never
+  // re-fetches. So the dialog follows the run itself: while the peer's
+  // /running list carries this conversation, pull the transcript and mirror
+  // the status; on the active->idle transition do ONE final pull, release
+  // the status, and stop. Guards: the viewer's OWN turn is excluded (its
+  // stream owns the buffer and the status), and an open edit lease pauses
+  // the pull so the draft is never clobbered mid-edit. A /running poll that
+  // fails (old peer without the route) flips the dialog to the visible
+  // refresh-required hint instead of silently freezing.
+  // The mirror the follow tick writes ('thinking') must not latch the
+  // exclusion: the loop reads its own write back on the next tick and would
+  // freeze mid-follow, never releasing 'idle' when the run ends. The loop
+  // tracks its own mirror with a ref (set on write, cleared on release);
+  // while the ref says the status is the loop's own, the exclusion ignores
+  // it. Only a turn from ANOTHER source (the viewer's own send, a hub
+  // mirror) or an open edit lease excludes. The ref is refreshed in a
+  // layout effect - BEFORE passive effects (the follow loop) run - so the
+  // loop never reads a stale value.
+  const followMirrorRef = useRef(false)
+  const followStatusOwn =
+    useAgent((s) => s.statusByConv[remoteConversationKey(hostId, conversationId)]) === 'thinking' &&
+    followMirrorRef.current
+  const ownTurnActive = (remoteStatus === 'thinking' || remoteStatus === 'running-tool') && !followStatusOwn
+  const followExcluded = ownTurnActive || editing
+  const excludedRef = useRef(followExcluded)
+  useLayoutEffect(() => {
+    excludedRef.current = followExcluded
+  }, [followExcluded])
+  useEffect(() => {
+    if (!online || liveState !== 'live') return
+    let alive = true
+    let timer: number | undefined
+    // 'active' / 'idle' / undefined - the conversation's last seen state on
+    // the peer. The final pull fires on the active -> idle transition only.
+    let lastSeen: 'active' | 'idle' | undefined
+    const followKey = remoteConversationKey(hostId, conversationId)
+
+    const pullTranscript = () =>
+      getRemoteDeviceMessages(hostId, conversationId)
+        .then((rows) => {
+          if (!alive) return
+          setTranscript(
+            hostId,
+            conversationId,
+            buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId)),
+          )
+        })
+        .catch(() => {
+          // A failed pull is not a terminal state - the next tick retries.
+        })
+
+    const tick = async () => {
+      let res: RemoteRunning
+      try {
+        res = await getRemoteDeviceRunning(hostId)
+      } catch {
+        // Old peer (no /running route) or unreachable device: degrade to the
+        // visible hint once; the dialog keeps its loaded transcript.
+        if (alive) setLiveState('unavailable')
+        return
+      }
+      if (!alive) return
+      const active =
+        (res.running ?? []).includes(conversationId) ||
+        (res.pending ?? []).includes(conversationId)
+      if (!excludedRef.current && active) {
+        await pullTranscript()
+        if (!alive) return
+        followMirrorRef.current = true
+        useAgent.getState().setStatus(followKey, 'thinking')
+      }
+      // Only a run THIS dialog was following may release the status - a
+      // turn the viewer itself started owns its status transition, and a
+      // dialog that never followed must not idle it out (issue #279 shape
+      // rules aside, writing 'idle' over a live local stream would be a
+      // visible regression).
+      const followed = !excludedRef.current && lastSeen === 'active' && !active
+      if (followed) {
+        // The run just finished (or parked out of the list): one final pull
+        // catches the tail, then release the status and stop following.
+        await pullTranscript()
+        if (!alive) return
+        followMirrorRef.current = false
+        useAgent.getState().setStatus(followKey, 'idle')
+        lastSeen = undefined
+        return
+      }
+      if (active) lastSeen = 'active'
+      else if (lastSeen === undefined) lastSeen = 'idle'
+      // While the viewer's own turn or an edit lease is open, the loop keeps
+      // ticking but pulls nothing - the guard above holds the buffer.
+      timer = window.setTimeout(() => void tick(), 2000)
+    }
+    timer = window.setTimeout(() => void tick(), 2000)
+    return () => {
+      alive = false
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [hostId, conversationId, online, liveState, setTranscript])
 
   // Live transcript updates stream into the SAME buffer the viewer renders
   // from, so the optimistic rows are visible even before the backend cache
@@ -3187,6 +3294,15 @@ export function RemoteTranscriptDialog({
           {error && <div role="alert" className="flex items-center gap-2 py-4 text-xs text-red-400"><span>Could not load this transcript. {online ? 'Check the device connection and retry.' : 'Reconnect to this device to refresh its cached copy.'}</span><button className="shrink-0 rounded   px-2 py-1 text-[10px] text-zinc-300 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-500" onClick={() => setRetry((value) => value + 1)}>Retry</button></div>}
           {(loading && messages === null) && !error && <div aria-label="Loading remote transcript" className="space-y-3 py-2"><div className="h-3 w-1/3 animate-pulse rounded bg-zinc-800"/><div className="h-12 w-2/3 animate-pulse rounded bg-zinc-800/70"/><div className="h-8 w-1/2 animate-pulse rounded bg-zinc-800/50"/></div>}
           {syncMessage && <p role="status" className="mb-2 text-xs text-amber-300">{syncMessage}</p>}
+          {/* #1183: old-peer degrade - the /running poll failed (no run-state
+              route on this peer's backend), so live-follow is off. Say so
+              instead of freezing silently; the Reload button re-pulls the
+              transcript by hand. */}
+          {liveState === 'unavailable' && (
+            <p role="status" className="mb-2 text-xs text-amber-300">
+              Live updates unavailable on this device - it may be running an older version. Use Reload to refresh the transcript.
+            </p>
+          )}
           {editing && draftMessages && <p className="mb-2 font-mono text-[10px] text-emerald-400">EDIT LEASE HELD · transcript-only changes; composer disabled while editing</p>}
           {!editing && sendNote && <p role="status" className="mb-2 text-xs text-red-400">{sendNote}</p>}
           {renderedMessages?.length === 0 && <p className="py-4 text-xs text-zinc-500">This device chat has no messages yet.</p>}
