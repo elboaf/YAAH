@@ -256,6 +256,122 @@ async def run_remote_turn(
         await remote_runs.release(owner_id, conversation_id)
 
 
+# ---- #1201/#1202 (ADR-0036): server-task ownership for remote turns --------
+# The endpoint starts a driver task that consumes the turn to completion;
+# the HTTP response is a disposable tail reading this registry's queue.
+# A client disconnect cancels the tail only - the claim releases and the
+# durable commit runs inside the turn's own finally, on the driver task.
+#
+# Queue-based (not a second generator consumer): two consumers of one
+# async generator would interleave events, so the driver is the SOLE
+# consumer and fans each event to every attached tail's queue.
+_remote_turn_taps: dict[tuple[str, str], list[asyncio.Queue]] = {}
+
+
+def _tap_key(owner_id: str, conversation_id: str) -> tuple[str, str]:
+    return owner_id, conversation_id
+
+
+def attach_remote_turn_tap(owner_id: str, conversation_id: str) -> asyncio.Queue:
+    key = _tap_key(owner_id, conversation_id)
+    q: asyncio.Queue = asyncio.Queue(maxsize=512)
+    _remote_turn_taps.setdefault(key, []).append(q)
+    return q
+
+
+def detach_remote_turn_tap(owner_id: str, conversation_id: str, q: asyncio.Queue) -> None:
+    key = _tap_key(owner_id, conversation_id)
+    queues = _remote_turn_taps.get(key)
+    if queues is None:
+        return
+    try:
+        queues.remove(q)
+    except ValueError:
+        pass
+    if not queues:
+        _remote_turn_taps.pop(key, None)
+
+
+async def remote_turn_tap(owner_id: str, conversation_id: str):
+    """One attached tail: yield the driver's events until the run ends.
+
+    A queue close (driver finished) or this generator's cancellation (the
+    client left) both end the tail; neither touches the run.
+    """
+    q = attach_remote_turn_tap(owner_id, conversation_id)
+    try:
+        while True:
+            item = await q.get()
+            if item is None:
+                return
+            yield item
+    finally:
+        detach_remote_turn_tap(owner_id, conversation_id, q)
+
+
+def start_remote_server_turn(
+    owner_id: str,
+    conversation_id: str,
+    user_text: str,
+    workspace: str = "",
+    model_override: str = "",
+    effort_override: str | None = None,
+    # Test seam: inject the turn generator factory (the production path
+    # always uses run_remote_turn). Kept as a parameter - not a module
+    # attribute - so module-level stubs cannot leak across tests.
+    _turn_factory=None,
+) -> asyncio.Task:
+    """Own one remote-owned turn on the server and return the driver task.
+
+    The caller has already claimed the slot (claim_with_grace); the
+    runner is invoked with claimed=True and releases exactly once in its
+    own finally - now on the driver task, never on request cancellation.
+    Every event is fanned to the attached tails; the last one closing (or
+    the run ending) ends the driver.
+    """
+    loop = asyncio.get_running_loop()
+    # Late binding: the module attribute is read at CALL time, so a
+    # monkeypatched run_remote_turn (the existing suites' seam) is seen.
+    def _default_factory(*args, **kwargs):
+        return run_remote_turn(*args, **kwargs)
+
+    turn_factory = _turn_factory or _default_factory
+
+    async def _drive() -> None:
+        # The turn reads its cancel signal from the claim registry itself
+        # (remote_runs.cancel_event): the endpoint claimed BEFORE starting
+        # this driver, so the registry's event belongs to THIS turn - an
+        # explicit cancel endpoint hits it directly, no mirroring needed.
+        agen = turn_factory(
+            owner_id, conversation_id, user_text, workspace,
+            model_override=model_override,
+            effort_override=effort_override,
+            claimed=True,
+        )
+        try:
+            async for line in agen:
+                for q in list(_remote_turn_taps.get(_tap_key(owner_id, conversation_id), ())):
+                    try:
+                        q.put_nowait(line)
+                    except asyncio.QueueFull:
+                        pass  # a dead-slow tail drops; the run must not stall
+        finally:
+            # End every tail, then drop the tap registry entry.
+            for q in list(_remote_turn_taps.get(_tap_key(owner_id, conversation_id), ())):
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+            _remote_turn_taps.pop(_tap_key(owner_id, conversation_id), None)
+
+    task = loop.create_task(_drive())
+    # Surface driver failures once (a failed turn already yields its own
+    # error event; this only keeps an unexpected exception from logging
+    # as "never retrieved" at GC time).
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    return task
+
+
 async def _run_claimed(
     owner_id: str,
     conversation_id: str,

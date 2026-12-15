@@ -46,7 +46,11 @@ class _ShortGraceRuns:
 
 @pytest.fixture
 def _stub_turn(monkeypatch):
-    """Record the runner call; the handler must pass claimed=True."""
+    """Record the runner call; the handler must pass claimed=True.
+
+    #1201: the driver reads the module attribute at CALL time (late
+    binding), so this monkeypatch is what the server task consumes.
+    """
     from backend.agent import remote_runner as runner_mod
 
     calls = []

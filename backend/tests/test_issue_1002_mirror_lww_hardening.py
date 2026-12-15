@@ -362,8 +362,8 @@ async def test_phone_started_run_answered_mid_flight_through_the_bridge(
     events: list[dict] = []
     try:
         # The phone's turn: driven on the CALLER's loop (the LAN
-        # listener's shape), bridged onto the primary loop by the real
-        # _bridge_run_stream inside the endpoint.
+        # listener's shape), the run owned by a server task on the
+        # primary loop (#1201/_server_owned_tail inside the endpoint).
         token = await _pair("bridge-phone")
 
         async def _phone_turn():

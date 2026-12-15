@@ -1404,125 +1404,6 @@ class ConfigUpdate(BaseModel):
     wake: dict | None = None
 
 
-def _bridge_run_stream(agen):
-    """Route the turn onto the PRIMARY loop when the request arrived on
-    the LAN listener (#988 review M8, hardened by round 2 S3/S13).
-
-    The agent loop's primitives (ask-user futures, cancel/steer events)
-    belong to the loop that first iterates the generator - the loop that
-    claims the run. A phone's StreamingResponse lives on the LAN
-    listener's loop, so without a bridge the run would register the LAN
-    loop as its owner. Instead, a LAN-served request drives the
-    generator with a pump task on the primary loop; events cross to the
-    LAN loop through a BOUNDED handoff (the pump waits when the phone
-    falls behind, so memory cannot grow without limit), and the wrapper
-    OWNS the pump: a phone disconnect cancels the pump on the primary
-    loop, waits for it to unwind, and only then closes the generator -
-    so the run claim releases exactly as it does for the desktop and
-    nothing keeps the conversation busy after the phone is gone."""
-    try:
-        this_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        this_loop = None
-    primary = _primary_loop
-    if primary is None or primary is this_loop or primary.is_closed():
-        return agen
-
-    # Bounded handoff: the pump waits on put while the buffer is full
-    # (bounded backpressure for a CONNECTED, consuming client). The wait
-    # is cancellable - round-3 review (4796833151): CancelledError is a
-    # BaseException, so without the dedicated except a phone disconnect
-    # against a FULL queue left the cancellation blocked inside q.put
-    # forever: the error put, and even the finally's _DONE put, queued
-    # behind items nobody would ever consume, _shutdown_pump hung at
-    # await task and never reached agen.aclose(), and the conversation
-    # stayed busy. Now cancellation exits the put immediately, the error
-    # and _DONE writes have their own bounded exit paths (the queue is
-    # marked CLOSED at shutdown), and the awaited pump task terminates
-    # promptly so shutdown reaches agen.aclose().
-    q: queue.Queue = queue.Queue(maxsize=512)
-    _QUEUE_STATE_OPEN = 0
-    _QUEUE_STATE_CLOSED = 1
-    q.state = _QUEUE_STATE_OPEN
-    _DONE = object()
-    pump_task: list = []
-    done_written = False
-
-    async def _put_bounded(item) -> None:
-        """Bounded put with an exit path: blocked by backpressure ->
-        per-get cancellation; queue abandoned by shutdown (state CLOSED)
-        -> drop the item rather than stall the pump's unwinding."""
-        while True:
-            try:
-                await asyncio.to_thread(q.put, item, timeout=0.5)
-                return
-            except queue.Full:
-                if q.state > _QUEUE_STATE_OPEN:
-                    return
-
-    async def _pull() -> None:
-        nonlocal done_written
-        try:
-            while True:
-                item = await agen.asend(None)
-                await _put_bounded(item)
-        except StopAsyncIteration:
-            pass
-        except asyncio.CancelledError:
-            # A phone disconnect cancels the pump (round-3 review
-            # 4796833151): exit NOW - no error write, no blocking in a
-            # full queue; the finally's _DONE write below is bounded.
-            raise
-        except BaseException as e:  # noqa: BLE001 - the error travels to the phone
-            await _put_bounded(e)
-        finally:
-            if not done_written:
-                done_written = True
-                try:
-                    await _put_bounded(_DONE)
-                except Exception:  # noqa: BLE001 - shutdown races are fine here
-                    pass
-
-    def _start() -> None:
-        task = primary.create_task(_pull())
-        pump_task.append(task)
-
-    primary.call_soon_threadsafe(_start)
-
-    async def _wrapper():
-        try:
-            while True:
-                # to_thread: the phone's loop must keep serving other
-                # requests while it waits for the next event.
-                item = await asyncio.to_thread(q.get)
-                if item is _DONE:
-                    break
-                if isinstance(item, BaseException):
-                    raise item
-                yield item
-        finally:
-            async def _shutdown_pump():
-                q.state = _QUEUE_STATE_CLOSED
-                task = pump_task[0] if pump_task else None
-                if task is not None and not task.done():
-                    task.cancel()
-                    try:
-                        await task
-                    except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                        pass
-                await agen.aclose()
-
-            def _schedule():
-                primary.create_task(_shutdown_pump())
-
-            try:
-                primary.call_soon_threadsafe(_schedule)
-            except RuntimeError:
-                pass
-
-    return _wrapper()
-
-
 @app.post("/api/agent/{conversation_id}")
 async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request):
     """Run one agent turn; stream JSON-line events."""
@@ -1598,17 +1479,253 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         except Exception:  # noqa: BLE001 - prefetch must never break the send
             pass
     return StreamingResponse(
-        _bridge_run_stream(
+        _server_owned_tail(
+            conversation_id,
             run_agent(conversation_id, body.message, turn_workspace,
                       image_paths=image_paths, skill_names=body.skills,
                       attachments=body.attachments,
                       persist_user=not body.resume,
                       model_override=turn_model, effort_override=turn_effort,
-                      subagent_scope=subagent_scope)
+                      subagent_scope=subagent_scope),
         ),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def _server_owned_tail(conversation_id: int, agen):
+    """#1201 (ADR-0036): the interactive turn endpoint's stream wrapper.
+
+    The run is owned by a server task (start_server_run); this generator
+    is the initiating client's disposable TAIL. A client disconnect
+    cancels this generator only - the driver task consumes the run to
+    completion (or park) regardless, and the run's claim releases on
+    completion/cancel/lifecycle, never on network silence.
+
+    Cross-loop safety (#988 M8): the agent loop's primitives (cancel/
+    steer events, ask-user futures) belong to the loop that first
+    iterates the generator. A LAN-served request's StreamingResponse
+    lives on the LAN listener's loop, so the tail pumps the generator on
+    the PRIMARY loop and crosses events to this loop through the SAME
+    bounded handoff the old bridge used - the wrapper no longer owns the
+    pump's fate: a disconnect tears down THIS tail, not the run.
+    """
+    try:
+        this_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        this_loop = None
+    primary = _primary_loop
+    if primary is None or primary is this_loop or primary.is_closed():
+        # Same loop (or no listener yet): start the driver here and tail
+        # the generator directly - disconnect cancels the tail only. The
+        # driver consumes the run generator ITSELF (it is the sole
+        # consumer); this tail is a queue-fed mirror so StreamingResponse
+        # never iterates the run generator from two places.
+        from backend.agent.loop import start_server_run
+
+        tail_q: asyncio.Queue = asyncio.Queue()
+
+        async def _same_loop_tail():
+            # An async GENERATOR (yield required): the factory's call
+            # result must be an async iterator - a yield-less async def
+            # is a coroutine and would fail the driver's async-for.
+            async for item in agen:
+                await tail_q.put(item)
+                yield item
+
+        # start_server_run receives a FACTORY (a plain callable, not an
+        # async generator function): it is invoked on the driver's loop
+        # and the RETURNED async generator is consumed. Passing the
+        # generator function itself would take the iterator branch and
+        # the run's first step would happen on the CALLER's iteration
+        # timing, not the driver's.
+        def _tail_factory():
+            return _same_loop_tail()
+
+        start_server_run(conversation_id, _tail_factory)
+
+        async def _mirror_tail():
+            while True:
+                item = await tail_q.get()
+                if item is None:
+                    return
+                yield item
+
+        # Signal the mirror's end when the driver finishes.
+        async def _close_mirror() -> None:
+            from backend.agent.loop import server_run_task
+
+            task = server_run_task(conversation_id)
+            if task is not None:
+                await task
+            await tail_q.put(None)
+
+        asyncio.get_running_loop().create_task(_close_mirror())
+        return _mirror_tail()
+
+    # Bounded handoff: the pump waits on put while the buffer is full
+    # (bounded backpressure for a CONNECTED, consuming client). The wait
+    # is cancellable - a disconnect against a FULL queue must exit the
+    # put immediately (CancelledError is a BaseException; without the
+    # dedicated except the pump would block inside q.put forever and the
+    # tail would never finish unwinding).
+    q: queue.Queue = queue.Queue(maxsize=512)
+    _QUEUE_STATE_OPEN = 0
+    _QUEUE_STATE_CLOSED = 1
+    q.state = _QUEUE_STATE_OPEN
+    _DONE = object()
+    pump_task: list = []
+    done_written = False
+
+    async def _put_bounded(item) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(q.put, item, timeout=0.5)
+                return
+            except queue.Full:
+                if q.state > _QUEUE_STATE_OPEN:
+                    return
+            except RuntimeError:
+                # The default executor shut down (test teardown): the
+                # queue can never drain again - drop the item and exit
+                # instead of looping on a dead executor.
+                return
+
+    async def _pump() -> None:
+        """Wait for the driver's end and close the queue. The driver task
+        owns the run; this pump only learns when it finished. The task
+        lives on the PRIMARY loop, so its done-future is awaited from
+        THIS (caller's) loop through a threadsafe handoff - never by
+        awaiting the foreign task directly (cross-loop RuntimeError)."""
+        nonlocal done_written
+        try:
+            from backend.agent.loop import server_run_task
+
+            # The registry entry appears only when the driver coroutine
+            # first runs ON the primary loop; the handoff across loops
+            # can be delayed. Wait for it here (the tail's own registry
+            # poll was lost with the not-yet-running-loop branch) - a
+            # fast turn that finishes before the pump looked up the task
+            # must still end the stream via the done callback below.
+            task = None
+            for _ in range(200):
+                task = server_run_task(conversation_id)
+                if task is not None:
+                    break
+                await asyncio.sleep(0.01)
+            if task is not None:
+                done = asyncio.Future()
+
+                def _on_done(t):
+                    if not done.done():
+                        # Done-callbacks run in the task's loop via
+                        # call_soon, so setting the future from here IS
+                        # threadsafe onto THIS loop (the future's owner).
+                        try:
+                            if t.cancelled():
+                                done.set_exception(asyncio.CancelledError())
+                            elif t.exception() is not None:
+                                done.set_exception(t.exception())
+                            else:
+                                done.set_result(None)
+                        except RuntimeError:
+                            # This loop is closing (teardown): the tail
+                            # ends by its own cancellation, nothing more.
+                            pass
+
+                task.add_done_callback(_on_done)
+                try:
+                    await asyncio.shield(done)
+                except asyncio.CancelledError:
+                    # The tail is being torn down (client gone); the
+                    # driver keeps running - that is the whole point.
+                    return
+        except BaseException as e:  # noqa: BLE001 - the error travels to the client
+            await _put_bounded(e)
+        finally:
+            if not done_written:
+                done_written = True
+                # Mark closed FIRST: the tail's own finally sets the same
+                # flag; a concurrent set from both sides could otherwise
+                # write _DONE twice, and the tail would then block in
+                # q.get until a later run writes _DONE - flaky hangs.
+                q.state = _QUEUE_STATE_CLOSED
+                try:
+                    await asyncio.to_thread(q.put, _DONE, timeout=0.5)
+                except queue.Full:
+                    pass
+
+    async def _tail_stream():
+        nonlocal done_written
+        # The driver task is created on the PRIMARY loop (the run's
+        # events, cancel event and ask-user futures must live there);
+        # the pump below only waits and crosses events back to this loop.
+        from backend.agent.loop import start_server_run
+
+        def _tail_factory():
+            # A factory: the tail generator is CREATED on the driver's
+            # loop, so its first-step side effects bind there. The body
+            # YIELDS (an async def without yield is a coroutine function -
+            # that was the bug this comment replaced).
+            async def _tail():
+                async for item in agen:
+                    await _put_bounded(item)
+                    yield item
+
+            return _tail()
+
+        async def _drive_on_primary() -> None:
+            # start_server_run takes the FACTORY (not its call result):
+            # it invokes it on the driver's loop and consumes the
+            # returned async iterator.
+            start_server_run(conversation_id, _tail_factory)
+
+        if primary.is_running():
+            # Production shape: the primary loop runs in its own thread;
+            # schedule the driver across from this (caller's) loop.
+            primary.call_soon_threadsafe(asyncio.ensure_future, _drive_on_primary())
+        else:
+            # Tests hand over a not-yet-running loop: the primary thread
+            # is blocked in run_forever, so hand the driver coroutine over
+            # with call_soon_threadsafe (the primary thread wakes and runs
+            # it), then wait for the registry entry from THIS loop before
+            # starting the pump.
+            primary.call_soon_threadsafe(asyncio.ensure_future, _drive_on_primary())
+            from backend.agent.loop import server_run_event
+
+            for _ in range(200):
+                if server_run_event(conversation_id) is not None:
+                    break
+                await asyncio.sleep(0.01)
+        pump = asyncio.create_task(_pump())
+        pump_task.append(pump)
+        try:
+            while True:
+                try:
+                    item = await asyncio.to_thread(q.get, True, 0.5)
+                except queue.Empty:
+                    # Poll interval expired with nothing queued: loop and
+                    # re-check (a to_thread race surfaces the Empty raise
+                    # instead of a None return; swallowing it here keeps
+                    # the wait bounded per call, not per stream).
+                    continue
+                if item is _DONE:
+                    return
+                yield item
+        finally:
+            # A client disconnect (or a normal end) tears down THIS tail
+            # only: the pump's queue is abandoned and the driver task on
+            # the primary loop keeps consuming the run to completion.
+            q.state = _QUEUE_STATE_CLOSED
+            if not done_written:
+                done_written = True
+                try:
+                    await asyncio.to_thread(q.put, _DONE, timeout=0.5)
+                except queue.Full:
+                    pass
+            pump.cancel()
+
+    return _tail_stream()
 
 
 @app.get("/api/images/{rel:path}")
@@ -4593,15 +4710,50 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     if not await remote_runs.claim_with_grace(owner_id, conversation_id):
         raise HTTPException(status_code=409, detail="a turn is already running in this conversation")
 
+    # #1201/#1202 (ADR-0036): a server task owns the remote-owned turn.
+    # The old shape streamed the generator straight into the response, so
+    # a client disconnect cancelled it mid-finally: the claim could strand
+    # (permanent 409 until backend restart) and the durable commit never
+    # ran. The driver task consumes the turn to completion; the HTTP
+    # stream is a disposable tail whose teardown touches nothing. The
+    # driver's cancel event is the turn's cancel signal (explicit cancel
+    # and lifecycle only - network silence never cancels).
+    from backend.agent.remote_runner import (
+        attach_remote_turn_tap,
+        start_remote_server_turn,
+    )
+
+    # Attach the tail's queue BEFORE the driver starts: create_task
+    # defers the driver, but an explicit order removes the race entirely -
+    # a fast turn must never finish into an empty tap registry.
+    tail_q = attach_remote_turn_tap(owner_id, conversation_id)
+
+    start_remote_server_turn(
+        owner_id, conversation_id, body.message, workspace,
+        # #132: a client-supplied bare id would route ambient on the
+        # owner machine — qualify it against the local config.
+        model_override=qualify_model_scope(body.model_override),
+        effort_override=body.effort_override,
+    )
+
+    async def _tail_remote():
+        # The initiating client's tail: read the pre-attached queue. A
+        # disconnect cancels this generator only - the driver task keeps
+        # consuming the turn to completion (claim release + durable
+        # commit included).
+        from backend.agent.remote_runner import detach_remote_turn_tap
+
+        try:
+            while True:
+                line = await tail_q.get()
+                if line is None:
+                    return
+                yield line
+        finally:
+            detach_remote_turn_tap(owner_id, conversation_id, tail_q)
+
     return StreamingResponse(
-        run_remote_turn(
-            owner_id, conversation_id, body.message, workspace,
-            # #132: a client-supplied bare id would route ambient on the
-            # owner machine — qualify it against the local config.
-            model_override=qualify_model_scope(body.model_override),
-            effort_override=body.effort_override,
-            claimed=True,
-        ),
+        _tail_remote(),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

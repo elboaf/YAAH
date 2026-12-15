@@ -622,7 +622,7 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
     import threading
 
     from backend.agent import loop as loop_mod
-    from backend.main import _bridge_run_stream
+    from backend.main import _server_owned_tail
 
     async def fake_run_agent(*_a, **_k):
         loop_mod.register_run_loop(777)
@@ -658,12 +658,14 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
             loop_mod.unregister_run_loop(777)
 
     async def _consume():
-        async for chunk in _bridge_run_stream(fake_with_registration()):
+        async for chunk in _server_owned_tail(777, fake_with_registration()):
             chunks.append(chunk)
 
     chunks: list = []
     try:
-        await aio.to_thread(other.run_until_complete, _consume())
+        await aio.wait_for(
+            aio.to_thread(other.run_until_complete, _consume()), timeout=10
+        )
     finally:
         primary.call_soon_threadsafe(primary.stop)
         await aio.to_thread(thread.join, 5)
@@ -1230,29 +1232,33 @@ async def test_a_peer_can_still_update_unrelated_remote_keys(_clean):
     assert res.status_code == 200
 
 
-async def test_a_full_queue_disconnect_still_releases_the_run(_clean, monkeypatch):
-    """Round-3 review (4796833151): a phone disconnect while the bridge
-    queue is FULL must not strand shutdown. The pump blocks on a bounded
-    put; cancellation exits it, the queue is marked closed, and
-    _shutdown_pump reaches agen.aclose() - the generator's finally runs
-    and the run claim would release. Under the old code this exact
-    sequence hung until the timeout."""
+async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, monkeypatch):
+    """#1201 (ADR-0036) inverts the old round-3 guarantee (4796833151):
+    a phone disconnect while the tail queue is FULL must not strand the
+    tail's shutdown (the queue is marked closed and the DONE write has a
+    bounded exit), but the RUN must survive - the driver task on the
+    primary loop keeps consuming the generator to completion, and its
+    finally runs only when the RUN ends, not when the client leaves.
+    Under the pre-#1201 shape this sequence closed the run (the old
+    test asserted exactly that); now it must complete instead."""
     import asyncio as aio
     import threading
 
-    from backend.main import _bridge_run_stream
+    from backend.main import _server_owned_tail
 
     primary = aio.new_event_loop()
     threading.Thread(target=primary.run_forever, daemon=True).start()
     monkeypatch.setattr("backend.main._primary_loop", primary)
 
     finally_ran: list = []
+    completed: list = []
 
     async def fake_agen():
         try:
-            for i in range(5000):
+            for i in range(300):
                 yield f'{{"type": "text", "i": {i}}}' + chr(10)
                 await aio.sleep(0)
+            completed.append(True)
         finally:
             finally_ran.append(True)
 
@@ -1262,23 +1268,25 @@ async def test_a_full_queue_disconnect_still_releases_the_run(_clean, monkeypatc
     other = aio.new_event_loop()
 
     async def _scenario():
-        wrapper = _bridge_run_stream(fake_agen())
-        first = await wrapper.__anext__()  # one event through the bridge
+        wrapper = _server_owned_tail(777, fake_agen())
+        first = await wrapper.__anext__()  # one event through the tail
         await aio.sleep(0.5)  # the pump floods the bounded queue and parks
-        await wrapper.aclose()  # the disconnect: teardown must NOT hang
+        await wrapper.aclose()  # the disconnect: tail teardown must NOT hang
         return first
 
     first = await aio.wait_for(
         aio.to_thread(other.run_until_complete, _scenario()), timeout=10
     )
     assert "i" in first
-    # The bounded DONE write can take up to 0.5s before the pump unwinds;
-    # poll for the generator's finally instead of a fixed sleep.
+    # The run must COMPLETE on the primary loop despite the disconnect.
+    # (completed is a plain list - cross-loop safe; the primary loop is
+    # stopped only after the completion assertion.)
     for _ in range(100):
-        if finally_ran:
+        if completed:
             break
         await aio.sleep(0.05)
-    assert finally_ran == [True], "the run generator must be closed"
+    assert completed, "the driver must consume the run to completion"
+    assert finally_ran == [True], "the run's finally runs at RUN end, once"
     primary.call_soon_threadsafe(primary.stop)
     await aio.sleep(0.1)
     primary.close()
