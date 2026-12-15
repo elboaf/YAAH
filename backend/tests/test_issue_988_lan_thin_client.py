@@ -661,15 +661,56 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
         async for chunk in _server_owned_tail(777, fake_with_registration()):
             chunks.append(chunk)
 
+    # #1223 review (Minor): the timeout runs INSIDE `other` - the old
+    # shape timed the AWAIT of a to_thread worker, so a missing EOF left
+    # the worker coroutine running and `other.close()` could raise
+    # 'Cannot close a running event loop' instead of reporting the
+    # timeout. The tail is closed on that loop, the worker is joined,
+    # and only then is the loop closed.
+    async def _run_with_timeout():
+        tail = _server_owned_tail(777, fake_with_registration())
+        try:
+            await aio.wait_for(_drain_tail(tail), timeout=10)
+        finally:
+            await tail.aclose()
+
+    async def _drain_tail(tail):
+        async for chunk in tail:
+            chunks.append(chunk)
+
     chunks: list = []
+    worker_box: list = []
+
+    def _run_worker():
+        # The worker thread: run the scenario (timeout inside `other`),
+        # then record the outcome for the join.
+        try:
+            other.run_until_complete(_run_with_timeout())
+        except BaseException as e:  # noqa: BLE001 - reported after join
+            worker_box.append(e)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
     try:
-        await aio.wait_for(
-            aio.to_thread(other.run_until_complete, _consume()), timeout=10
-        )
+        worker.start()
+        # Join the worker with a bounded wait: a scenario that hangs
+        # fails HERE (a clean timeout report), not in other.close().
+        await aio.to_thread(worker.join, 15)
+        assert not worker.is_alive(), \
+            "the worker coroutine must finish (the in-loop timeout fires)"
+        if worker_box:
+            raise worker_box[0]
     finally:
         primary.call_soon_threadsafe(primary.stop)
         await aio.to_thread(thread.join, 5)
-        other.close()
+        # Join first, close second: a still-running worker would make
+        # close() raise instead of reporting the real failure.
+        if worker.is_alive():
+            worker.join(timeout=5)
+        if not other.is_running():
+            other.close()
+        else:
+            # Still running: let the worker's own finally close it.
+            pass
         primary.close()
     assert chunks and 'done' in chunks[-1]
     assert owner_loop_seen and owner_loop_seen[0] is primary, (
@@ -1278,30 +1319,54 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
 
     import backend.main as _main_mod
 
+    # #1223 review (Minor): the timeout runs INSIDE `other` (the old
+    # shape timed the AWAIT of the to_thread worker - a missing EOF left
+    # the worker running and close() could raise instead of reporting
+    # the timeout), the tail is closed on that loop, and the worker is
+    # joined before the loop closes.
+    result_box: list = []
+    error_box: list = []
+
     async def _scenario():
         wrapper = _server_owned_tail(777, fake_agen())
-        first = await wrapper.__anext__()  # one event through the tail
-        # #1222 review (button-up, test-shape): wait for the PARK
-        # checkpoint instead of sleeping - the queue is full AND a put
-        # is genuinely in flight when the checkpoint fires. The consumer
-        # reads only `first`, so nothing drains - the park is real.
-        # #1222 review (button-up, test-shape, round 2): the checkpoint
-        # is read AFTER the first event (the tail publishes it when its
-        # first bounded put parks), and the producer-count check moves
-        # INSIDE the scenario - before aclose() - so it proves the queue
-        # was full AT DISCONNECT time, not after the producer ran on.
-        park = _main_mod._last_tail_park
-        assert park is not None, "the tail must publish its park checkpoint"
-        await aio.to_thread(park.wait, 5.0)
-        # The checkpoint fired: the queue is full and a put is parked.
-        # Record the count HERE (before the disconnect), not after.
-        produced_at_disconnect.append(len(produced))
-        await wrapper.aclose()  # the disconnect: tail teardown must NOT hang
-        return first
+        try:
+            first = await aio.wait_for(wrapper.__anext__(), timeout=15)
+            # #1222 review (button-up, test-shape): wait for the PARK
+            # checkpoint instead of sleeping - the queue is full AND a
+            # put is genuinely in flight when the checkpoint fires. The
+            # consumer reads only `first`, so nothing drains - the park
+            # is real.
+            # #1222 review (button-up, test-shape, round 2): the
+            # checkpoint is read AFTER the first event (the tail
+            # publishes it when its first bounded put parks), and the
+            # producer-count check moves INSIDE the scenario - before
+            # aclose() - so it proves the queue was full AT DISCONNECT
+            # time, not after the producer ran on.
+            park = _main_mod._last_tail_park
+            assert park is not None, "the tail must publish its park checkpoint"
+            await aio.wait_for(aio.to_thread(park.wait, 5.0), timeout=10)
+            # The checkpoint fired: the queue is full and a put is parked.
+            # Record the count HERE (before the disconnect), not after.
+            produced_at_disconnect.append(len(produced))
+            await wrapper.aclose()  # the disconnect: tail teardown must NOT hang
+            result_box.append(first)
+        finally:
+            await wrapper.aclose()
 
-    first = await aio.wait_for(
-        aio.to_thread(other.run_until_complete, _scenario()), timeout=15
-    )
+    def _run_worker():
+        try:
+            other.run_until_complete(_scenario())
+        except BaseException as e:  # noqa: BLE001 - reported after join
+            error_box.append(e)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
+    worker.start()
+    await aio.to_thread(worker.join, 20)
+    assert not worker.is_alive(), \
+        "the worker coroutine must finish (the in-loop timeout fires)"
+    if error_box:
+        raise error_box[0]
+    first = result_box[0]
     assert "i" in first
     # #1222 review (button-up, test-shape): the count is checked AT
     # DISCONNECT time (recorded inside the scenario before aclose),
@@ -1318,6 +1383,10 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
         await aio.sleep(0.05)
     assert completed, "the driver must consume the run to completion"
     assert finally_ran == [True], "the run's finally runs at RUN end, once"
+    # #1223 review: the worker was joined above (a still-running worker
+    # fails the join assertion before this point), so `other` is safe
+    # to close.
+    other.close()
     primary.call_soon_threadsafe(primary.stop)
     await aio.sleep(0.1)
     primary.close()
@@ -1429,35 +1498,66 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
             pass
 
     other = aio.new_event_loop()
+    result_box: list = []
+    error_box: list = []
 
     async def _scenario():
         wrapper = _server_owned_tail(778, fake_agen())
-        first = await wrapper.__anext__()  # one event through the tail
-        # The reader goes away: no one drains the queue while the driver
-        # floods it and then FINISHES (the run completes entirely while
-        # the queue is full - the pre-fix _DONE write hits QueueFull).
-        # Wait for the run's completion + the EOF attempt, NOT a sleep:
-        # the checkpoint is the driver's own end.
-        for _ in range(500):
-            if completed:
-                break
-            await aio.sleep(0.01)
-        # Resume: drain the tail to its end. The pre-fix shape blocked
-        # here forever (the sentinel was dropped); the wait_for turns a
-        # regression into a failure instead of a hung suite.
-        got = [first]
-        async for item in wrapper:
-            got.append(item)
-        return got
+        try:
+            first = await wrapper.__anext__()  # one event through the tail
+            # The reader goes away: no one drains the queue while the
+            # driver floods it and then FINISHES (the run completes
+            # entirely while the queue is full - the pre-fix _DONE
+            # write hits QueueFull).
+            # #1223 review (Minor): wait for the run's completion AND
+            # the pump's EOF ATTEMPT (the published checkpoint, set
+            # after the sentinel write + close flag) - NOT the
+            # generator's end, which fires BEFORE the pump tries. A
+            # sentinel-only implementation can no longer pass by
+            # freeing a slot before the attempt.
+            for _ in range(500):
+                if completed and _main_mod._last_tail_eof is not None \
+                        and _main_mod._last_tail_eof.is_set():
+                    break
+                await aio.sleep(0.01)
+            assert _main_mod._last_tail_eof is not None \
+                and _main_mod._last_tail_eof.is_set(), \
+                "the pump's EOF attempt must have happened before the resume"
+            # Resume: drain the tail to its end. The pre-fix shape
+            # blocked here forever (the sentinel was dropped); the
+            # wait_for turns a regression into a failure instead of a
+            # hung suite.
+            got = [first]
+            async for item in wrapper:
+                got.append(item)
+            result_box.append(got)
+        finally:
+            await wrapper.aclose()
 
-    got = await aio.wait_for(
-        aio.to_thread(other.run_until_complete, _scenario()), timeout=30
-    )
+    def _run_worker():
+        try:
+            other.run_until_complete(_scenario())
+        except BaseException as e:  # noqa: BLE001 - reported after join
+            error_box.append(e)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
+    worker.start()
+    await aio.to_thread(worker.join, 35)
+    assert not worker.is_alive(), \
+        "the worker coroutine must finish (the in-loop timeout fires)"
+    if error_box:
+        raise error_box[0]
+    got = result_box[0]
     # The reader observed completion: the run finished while it was away.
     assert completed, "the run must complete while the reader is paused"
-    # Every buffered event arrived, in order, and the stream ENDED
-    # cleanly (the async-for above terminating IS the end-of-stream
-    # assertion - a dropped sentinel hangs instead).
-    assert len(got) == 513, f"expected all 513 events, got {len(got)}"
+    # #1223 review (Minor): assert the COMPLETE event sequence - every
+    # buffered event arrived, in order - not just the length and the
+    # last item.
+    expected = [f'{{"type": "text", "i": {i}}}' + chr(10) for i in range(513)]
+    assert [g.strip() for g in got] == [e.strip() for e in expected], \
+        f"every event must arrive in order (got {len(got)})"
     assert got[-1].strip().endswith('"i": 512}'), got[-1]
+    # #1223 review: join the worker before closing `other` (the join
+    # assertion above already proved it finished).
+    other.close()
     primary.call_soon_threadsafe(primary.stop)

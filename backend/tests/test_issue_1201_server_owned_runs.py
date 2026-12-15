@@ -261,11 +261,16 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
         try:
             started.set()
             await release_turn.wait()
+            # #1223 review (Minor): completion is recorded only AFTER
+            # the producer crosses the gate - the old finally placement
+            # let a producer cancelled before the gate set the flag too,
+            # so a request-owning implementation could pass without the
+            # turn ever completing.
+            commit_ran.set()
             yield '{"type": "done"}\n'
         finally:
             # The durable commit and the release both ride the turn's
             # own finally - on the driver task, never the request.
-            commit_ran.set()
             await real_runs.release(owner_id, conversation_id)
 
     monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
@@ -287,15 +292,30 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
         except asyncio.CancelledError:
             pass
 
-        # #1222 review (button-up, test-shape): release the gate and
-        # JOIN the driver even if an assertion fails - the driver task
-        # must not outlive the test (a leaked task would hold the claim
-        # into the next test).
+        # #1223 review (Minor): after the cancellation and BEFORE the
+        # gate opens, the claim must STILL be held - the run belongs to
+        # the server, not to the request; a request-owned shape would
+        # have released it with the cancelled stream.
+        assert await real_runs.is_running("host-a", "731"), \
+            "the claim must survive the request's cancellation"
+
+        # #1223 review (Minor): capture the driver BEFORE the gate opens
+        # (the claim state records it - #1223 round) and JOIN it in
+        # cleanup - the driver task must not outlive the test (a leaked
+        # task would hold the claim into the next test).
+        _entries = real_runs.driver_entries()
+        driver = next((st.task for (_k, st) in _entries
+                       if _k == ("host-a", "731") and st.task is not None),
+                      None)
         try:
             release_turn.set()
             await asyncio.wait_for(commit_ran.wait(), timeout=5)
         finally:
-            pass
+            if driver is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(driver), timeout=5)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
 
     assert claim_at_cancel == [True], \
         "the claim must be held AT cancel time, not only in the finally"
@@ -508,18 +528,24 @@ async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, mon
     monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
 
     try:
-        # Let the request land WHILE the primary loop is still gated
+        # Start the POST in a task WHILE the primary loop is still gated
         # (not running): the tail takes the not-yet-running branch and
-        # waits on the handoff's sentinel.
-        await asyncio.sleep(0.2)
-        gate.set()  # release the starvation: the handoff may now run
+        # waits on the handoff's sentinel. The handoff cannot run yet
+        # (the primary thread is parked on the gate) - the request is
+        # genuinely queued behind the starvation.
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
-            res = await asyncio.wait_for(
-                c.post(f"/api/agent/{cid}",
-                       json={"message": "go", "workspace": ""}),
-                timeout=15,
-            )
+            post_task = asyncio.create_task(c.post(
+                f"/api/agent/{cid}",
+                json={"message": "go", "workspace": ""}))
+            # The handoff is queued on the primary loop but cannot run:
+            # give the request time to land, then verify the primary
+            # loop is still gated (nothing ran), and ONLY THEN release.
+            await asyncio.sleep(0.2)
+            assert not primary.is_running(), \
+                "the primary loop must still be gated when the POST lands"
+            gate.set()  # release the starvation: the handoff may now run
+            res = await asyncio.wait_for(post_task, timeout=15)
         assert res.status_code == 200, res.text
         events = await _drain(res)
         types = [e["type"] for e in events]

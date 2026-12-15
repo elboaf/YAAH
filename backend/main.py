@@ -262,6 +262,10 @@ _teardown_started = False
 # checkpoint (a threading.Event set when a put first finds the queue
 # full). Tests wait on it instead of sleeping; production never reads.
 _last_tail_park: threading.Event | None = None
+# #1223 review (Minor, test-shape): the most recent LAN tail's EOF
+# checkpoint (set after the pump's EOF attempt - sentinel write + close
+# flag). Tests wait on it before their next read; production never reads.
+_last_tail_eof: threading.Event | None = None
 
 
 def teardown_started() -> bool:
@@ -1788,6 +1792,13 @@ def _server_owned_tail(conversation_id: int, agen):
     _QUEUE_STATE_CLOSED = 1
     q.state = _QUEUE_STATE_OPEN
     _DONE = object()
+    # #1223 review (Minor, test-shape): set after the pump's EOF attempt
+    # (the sentinel write + close flag) - a regression test can wait for
+    # the EOF attempt to have HAPPENED before its next read, instead of
+    # betting on the generator's end ordering. Production never reads.
+    eof_attempted = threading.Event()
+    global _last_tail_eof
+    _last_tail_eof = eof_attempted
     pump_task: list = []
     # #1222 review (Major): completion is a FLAG, not a queue slot. The
     # old shape wrote the _DONE sentinel into the bounded queue with a
@@ -1979,6 +1990,11 @@ def _server_owned_tail(conversation_id: int, agen):
             except queue.Full:
                 pass
             done_flag.set()
+            # #1223 review: the EOF attempt has HAPPENED (sentinel write
+            # attempted, close flag set) - regression tests wait here
+            # before their next read, instead of betting on the
+            # generator's end ordering.
+            eof_attempted.set()
 
     async def _tail_stream():
         # The driver task is created on the PRIMARY loop (the run's
