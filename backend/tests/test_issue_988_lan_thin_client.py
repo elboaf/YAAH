@@ -1375,3 +1375,66 @@ def test_heartbeat_persist_throttle_is_per_session(_clean, monkeypatch, tmp_path
     for _ in range(5):
         lan_host._persist_sessions()
     assert writes == [], "an idle heartbeat must not write"
+
+
+async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, monkeypatch):
+    """#1222 review (Major): the LAN handoff's end-of-stream signal must
+    survive a full queue. The pre-fix shape wrote the _DONE sentinel into
+    the bounded 512-slot queue with a 0.5s timeout and dropped it on
+    Full - a driver that finished while the queue was occupied, and a
+    reader paused past the timeout, lost the ONLY end signal and then
+    polled an empty queue forever. Completion is now a flag the reader
+    checks after draining the buffered data; this test reproduces the
+    wedge: flood the queue past capacity, let the run COMPLETE while the
+    reader is away, then resume - the reader must get every buffered
+    event AND a clean end (the generator returns), not a hang."""
+    import asyncio as aio
+    import threading
+
+    from backend.main import _server_owned_tail
+
+    primary = aio.new_event_loop()
+    threading.Thread(target=primary.run_forever, daemon=True).start()
+    monkeypatch.setattr("backend.main._primary_loop", primary)
+
+    completed: list = []
+
+    async def fake_agen():
+        try:
+            # 700 events > the 512-slot queue: the queue fills and the
+            # producer parks (backpressure) with the reader away.
+            for i in range(700):
+                yield f'{{"type": "text", "i": {i}}}' + chr(10)
+                await aio.sleep(0)
+            completed.append(True)
+        finally:
+            pass
+
+    other = aio.new_event_loop()
+
+    async def _scenario():
+        wrapper = _server_owned_tail(778, fake_agen())
+        first = await wrapper.__anext__()  # one event through the tail
+        # The reader goes away: no one drains the queue while the driver
+        # floods it and then FINISHES (the run completes entirely while
+        # the queue is full - the pre-fix _DONE write hits QueueFull).
+        await aio.sleep(2.0)
+        # Resume: drain the tail to its end. The pre-fix shape blocked
+        # here forever (the sentinel was dropped); the wait_for turns a
+        # regression into a failure instead of a hung suite.
+        got = [first]
+        async for item in wrapper:
+            got.append(item)
+        return got
+
+    got = await aio.wait_for(
+        aio.to_thread(other.run_until_complete, _scenario()), timeout=30
+    )
+    # The reader observed completion: the run finished while it was away.
+    assert completed, "the run must complete while the reader is paused"
+    # Every buffered event arrived, in order, and the stream ENDED
+    # cleanly (the async-for above terminating IS the end-of-stream
+    # assertion - a dropped sentinel hangs instead).
+    assert len(got) == 700, f"expected all 700 events, got {len(got)}"
+    assert got[-1].strip().endswith('"i": 699}'), got[-1]
+    primary.call_soon_threadsafe(primary.stop)

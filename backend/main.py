@@ -13,6 +13,7 @@ import logging
 import os
 import queue
 import re
+import threading
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
@@ -1612,7 +1613,14 @@ def _server_owned_tail(conversation_id: int, agen):
     q.state = _QUEUE_STATE_OPEN
     _DONE = object()
     pump_task: list = []
-    done_written = False
+    # #1222 review (Major): completion is a FLAG, not a queue slot. The
+    # old shape wrote the _DONE sentinel into the bounded queue with a
+    # 0.5s timeout and dropped it on Full - a driver that finished with
+    # the queue occupied and a reader paused past the timeout lost the
+    # ONLY end-of-stream signal and polled an empty queue forever. Both
+    # sides (pump end, tail teardown) set this flag; the reader checks
+    # it whenever the queue drains empty, AFTER the buffered data.
+    done_flag = threading.Event()
 
     async def _put_bounded(item) -> None:
         while True:
@@ -1642,7 +1650,6 @@ def _server_owned_tail(conversation_id: int, agen):
         lives on the PRIMARY loop, so its done-future is awaited from
         THIS (caller's) loop through a threadsafe handoff - never by
         awaiting the foreign task directly (cross-loop RuntimeError)."""
-        nonlocal done_written
         try:
             from backend.agent.loop import server_run_task
 
@@ -1721,20 +1728,22 @@ def _server_owned_tail(conversation_id: int, agen):
         except BaseException as e:  # noqa: BLE001 - the error travels to the client
             await _put_bounded(e)
         finally:
-            if not done_written:
-                done_written = True
-                # Mark closed FIRST: the tail's own finally sets the same
-                # flag; a concurrent set from both sides could otherwise
-                # write _DONE twice, and the tail would then block in
-                # q.get until a later run writes _DONE - flaky hangs.
-                q.state = _QUEUE_STATE_CLOSED
-                try:
-                    await asyncio.to_thread(q.put, _DONE, timeout=0.5)
-                except queue.Full:
-                    pass
+            # Mark closed FIRST: the tail's own finally sets the same
+            # flag; a concurrent set from both sides could otherwise
+            # write _DONE twice, and the tail would then block in
+            # q.get until a later run writes _DONE - flaky hangs.
+            q.state = _QUEUE_STATE_CLOSED
+            try:
+                # Best-effort sentinel for the fast path (queue-ordered
+                # after the buffered data). The GUARANTEE is done_flag:
+                # a full queue can no longer drop the end-of-stream
+                # signal (#1222 review).
+                q.put_nowait(_DONE)
+            except queue.Full:
+                pass
+            done_flag.set()
 
     async def _tail_stream():
-        nonlocal done_written
         # The driver task is created on the PRIMARY loop (the run's
         # events, cancel event and ask-user futures must live there);
         # the pump below only waits and crosses events back to this loop.
@@ -1780,13 +1789,21 @@ def _server_owned_tail(conversation_id: int, agen):
         try:
             while True:
                 try:
-                    item = await asyncio.to_thread(q.get, True, 0.5)
+                    item = q.get_nowait()
                 except queue.Empty:
-                    # Poll interval expired with nothing queued: loop and
-                    # re-check (a to_thread race surfaces the Empty raise
-                    # instead of a None return; swallowing it here keeps
-                    # the wait bounded per call, not per stream).
-                    continue
+                    # Queue drained: completion is the FLAG, checked
+                    # AFTER the buffered data - a sentinel the full
+                    # queue could not carry no longer strands the
+                    # reader (#1222 review).
+                    if done_flag.is_set():
+                        return
+                    # Bounded poll: a to_thread get with a timeout lets
+                    # a disconnect cancel the wait promptly; a plain
+                    # sleep(0.5) between drains cannot.
+                    try:
+                        item = await asyncio.to_thread(q.get, True, 0.5)
+                    except queue.Empty:
+                        continue
                 if item is _DONE:
                     return
                 if isinstance(item, BaseException):
@@ -1803,12 +1820,11 @@ def _server_owned_tail(conversation_id: int, agen):
             # only: the pump's queue is abandoned and the driver task on
             # the primary loop keeps consuming the run to completion.
             q.state = _QUEUE_STATE_CLOSED
-            if not done_written:
-                done_written = True
-                try:
-                    await asyncio.to_thread(q.put, _DONE, timeout=0.5)
-                except queue.Full:
-                    pass
+            try:
+                q.put_nowait(_DONE)
+            except queue.Full:
+                pass
+            done_flag.set()
             pump.cancel()
 
     return _tail_stream()
