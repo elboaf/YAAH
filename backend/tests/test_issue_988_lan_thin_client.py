@@ -1288,7 +1288,10 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
     from backend.main import _server_owned_tail
 
     primary = aio.new_event_loop()
-    threading.Thread(target=primary.run_forever, daemon=True).start()
+    # #1223 review: the thread is RETAINED - the finally joins it after
+    # the stop, so close() cannot race a still-running run_forever.
+    primary_thread = threading.Thread(target=primary.run_forever, daemon=True)
+    primary_thread.start()
     monkeypatch.setattr("backend.main._primary_loop", primary)
 
     finally_ran: list = []
@@ -1405,7 +1408,11 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
         if not worker.is_alive():
             other.close()
         primary.call_soon_threadsafe(primary.stop)
-        await aio.sleep(0.1)
+        # #1223 review: join the primary THREAD after the stop - the
+        # 0.1s sleep does not guarantee run_forever has returned, and
+        # close() under a still-running loop can raise and mask the
+        # original failure.
+        await aio.to_thread(primary_thread.join, 5)
         primary.close()
 
 
@@ -1492,7 +1499,10 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
     from backend.main import _server_owned_tail
 
     primary = aio.new_event_loop()
-    threading.Thread(target=primary.run_forever, daemon=True).start()
+    # #1223 review: the thread is RETAINED - the finally joins it after
+    # the stop, so close() cannot race a still-running run_forever.
+    primary_thread = threading.Thread(target=primary.run_forever, daemon=True)
+    primary_thread.start()
     monkeypatch.setattr("backend.main._primary_loop", primary)
 
     import backend.main as _main_mod
@@ -1599,5 +1609,9 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
         if not worker.is_alive():
             other.close()
         primary.call_soon_threadsafe(primary.stop)
-        await aio.sleep(0.1)
+        # #1223 review: join the primary THREAD after the stop - the
+        # 0.1s sleep does not guarantee run_forever has returned, and
+        # close() under a still-running loop can raise and mask the
+        # original failure.
+        await aio.to_thread(primary_thread.join, 5)
         primary.close()
