@@ -3235,6 +3235,12 @@ export function RemoteTranscriptDialog({
             note: 'Some live output was dropped while the transcript was saturated; the saved transcript is authoritative.',
           }),
         })
+        // #1223 review (Major): flag the incomplete buffer for
+        // reconciliation - the completion handler reloads the SAVED
+        // transcript instead of caching the gap-ridden stream, and the
+        // send buffer is rebuilt from it so a later send cannot
+        // restore the incomplete rows.
+        overflowSeen = true
       }
       setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
     }
@@ -3242,6 +3248,32 @@ export function RemoteTranscriptDialog({
     // stream. Once an event has been delivered the turn started; a later
     // rejection keeps its rows and signals error instead of rolling back.
     let turnStarted = false
+    // #1223 review (Major): a remote_stream_overflow event means the
+    // driver dropped live output - the streamed buffer is INCOMPLETE.
+    // The completion/error handlers below reload the saved transcript
+    // (authoritative) instead of caching the gap, and rebuild the send
+    // buffer from the reload so a later send cannot restore it.
+    let overflowSeen = false
+    const reloadSavedTranscript = async (): Promise<ChatMessage[] | null> => {
+      if (!online) return null
+      try {
+        const rows = await getRemoteDeviceMessages(hostId, conversationId)
+        const saved = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
+        // The send buffer (messagesByConv) is what a later send appends
+        // to - update it from the saved transcript too, or the next send
+        // restores the incomplete cached stream over the repair.
+        useAgent.setState((s) => ({
+          messagesByConv: { ...s.messagesByConv, [remoteKey]: saved },
+        }))
+        setTranscript(hostId, conversationId, saved)
+        return saved
+      } catch {
+        // The reload failed (offline/flaky peer): keep the streamed
+        // rows - the overflow system row already says the saved
+        // transcript is authoritative.
+        return null
+      }
+    }
     const onEvent = (ev: { type: string; text?: string; say?: string; name?: string; result?: unknown; args?: unknown }) => {
       turnStarted = true
       applyEvent(ev)
@@ -3260,8 +3292,15 @@ export function RemoteTranscriptDialog({
       if (useAgent.getState().statusByConv[remoteKey] !== 'error') {
         useAgent.getState().setStatus(remoteKey, 'idle')
       }
-      // Persist the streamed rows into the viewer's own transcript cache.
-      setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+      // Persist the streamed rows into the viewer's own transcript
+      // cache - UNLESS the stream overflowed: then the saved
+      // transcript is authoritative and the incomplete buffer must not
+      // be cached (#1223 review).
+      if (overflowSeen) {
+        await reloadSavedTranscript()
+      } else {
+        setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+      }
     } catch (error) {
       if (turnStarted) {
         // The stream failed mid-turn: preserve what was streamed and mark the
@@ -3269,7 +3308,13 @@ export function RemoteTranscriptDialog({
         useAgent.getState().setStatus(remoteKey, 'error')
         // A question parked when the stream died can never be answered.
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
-        setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+        // #1223 review: an overflowed stream is incomplete - reload the
+        // saved transcript (and the send buffer) instead of caching it.
+        if (overflowSeen) {
+          await reloadSavedTranscript()
+        } else {
+          setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+        }
         setSendNote(`Turn failed — ${errorMessage(error)}`)
       } else {
         // The turn never started (offline/409): roll the optimistic rows back
