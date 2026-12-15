@@ -1849,7 +1849,16 @@ def _server_owned_tail(conversation_id: int, agen):
         # task THIS response started, captured the moment the handoff
         # runs on the primary loop. The pump waits on THIS - never on a
         # registry lookup whose missing entry could be misread.
-        driver_task: asyncio.Task | None = None
+        # LIST, not a bare name: a cross-thread nonlocal write has no
+        # visibility guarantee on the reader thread (CPython got away
+        # with it for years, but the handoff's publish and this
+        # function's read are separate threads with no happens-before
+        # edge between them - the flaky 'handoff window' reads of None
+        # came from exactly that). A list cell read through the same
+        # call_soon_threadsafe channel as the write is ordered.
+        driver_task: list = []
+
+        _ready = threading.Event()
 
         async def _drive_on_primary() -> None:
             # start_server_run takes the FACTORY (not its call result):
@@ -1858,8 +1867,20 @@ def _server_owned_tail(conversation_id: int, agen):
             # into the registry (loop.py), so the pump's registry lookup
             # finds it the moment the driver coroutine first runs - a
             # missing entry is never read as completion (#1222 review).
-            nonlocal driver_task
-            driver_task = start_server_run(conversation_id, _tail_factory)
+            #
+            # Identity-guarded (#1222 review CI flake): if the registry
+            # already holds a LIVE driver for this conversation, that
+            # entry belongs to a NEWER starter - this (possibly delayed
+            # or duplicated) handoff must not clobber it with a second
+            # driver consuming the same run generator. Adopt the live
+            # entry as this response's handle instead.
+            from backend.agent.loop import _server_runs
+
+            entry = _server_runs.get(conversation_id)
+            if entry is not None and not entry["task"].done():
+                driver_task.append(entry["task"])
+                return
+            driver_task.append(start_server_run(conversation_id, _tail_factory))
 
         if primary.is_running():
             # Production shape: the primary loop runs in its own thread;
@@ -1873,21 +1894,31 @@ def _server_owned_tail(conversation_id: int, agen):
             # Tests hand over a not-yet-running loop: the primary thread
             # is blocked in run_forever, so hand the driver coroutine over
             # with call_soon_threadsafe (the primary thread wakes and runs
-            # it), then wait for the registry entry from THIS loop before
-            # starting the pump. The entry appears SYNCHRONOUSLY inside
-            # the handoff, so this wait is also the wait for the handle:
-            # capture it for the pump instead of letting _pump fall into
-            # its defensive poll (which would race the same handoff and
-            # could exhaust before it ran - the CI red this replaces).
-            primary.call_soon_threadsafe(asyncio.ensure_future, _drive_on_primary())
-            from backend.agent.loop import server_run_event, server_run_task
+            # it), then wait for a sentinel THIS handoff sets before
+            # starting the pump.
+            #
+            # Wait for a sentinel THIS handoff sets - not for the
+            # registry entry: a previous response's driver on this
+            # conversation can still occupy the entry when this
+            # handoff has not run yet, so "entry exists" captures the
+            # WRONG task (or None, when the previous driver pops its
+            # entry inside the wait) and the pump falls into its
+            # defensive poll against the same race - the flaky
+            # 'not published within the handoff window' red this
+            # replaces. _drive_on_primary is identity-guarded, so the
+            # task the sentinel waits on is THIS response's driver,
+            # never a predecessor's.
 
-            for _ in range(200):
-                if server_run_event(conversation_id) is not None:
-                    driver_task = server_run_task(conversation_id)
-                    break
-                await asyncio.sleep(0.01)
-        pump = asyncio.create_task(_pump(driver_task))
+            async def _drive_and_signal() -> None:
+                _drive_on_primary()
+                _ready.set()
+
+            primary.call_soon_threadsafe(asyncio.ensure_future, _drive_and_signal)
+            await asyncio.to_thread(_ready.wait, 2.0)
+        # The handle: whatever the handoff published (the sentinel wait
+        # above guarantees it ran in the not-yet-running branch; the
+        # pump's defensive poll covers a delayed handoff otherwise).
+        pump = asyncio.create_task(_pump(driver_task[0] if driver_task else None))
         pump_task.append(pump)
         try:
             while True:

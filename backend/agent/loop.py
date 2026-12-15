@@ -1095,6 +1095,17 @@ def _default_system_prompt(workspace: str = "") -> str:
 # Per-conversation cancellation flags checked between model/tool steps.
 _cancel_events: dict[int, asyncio.Event] = {}
 
+# #1222 review (Major): a Stop that lands BEFORE the run registers its
+# cancel event (the window between prompt save and first-step
+# registration) used to find no event - cancel_agent returned ok:true
+# while the run sailed on, and under #1201 the UI's stream abort only
+# detaches the tail, so nothing stopped the run at all. The server-run
+# driver's own event (start_server_run) covers the window from driver
+# start; this set covers the gap until the run takes over. Keyed per
+# conversation, one-way: a Stop before admission stops the run; the
+# event is never cleared here (the run's own lifecycle pops its entries).
+_pre_admission_stops: set[int] = set()
+
 # ---- owner-loop registry (#988 review M8) -----------------------------------
 # With the LAN thin client, shared agent state can be touched from TWO
 # event loops: the desktop's (primary server) and the LAN listener's
@@ -1467,10 +1478,25 @@ async def _ask_user(
 
 
 def cancel_agent(conversation_id: int):
-    """Request cancellation of a running agent turn for this conversation."""
+    """Request cancellation of a running agent turn for this conversation.
+
+    #1222 review (Major): a Stop with NO registered event is not a
+    no-op. Two server-owned signals cover the windows before the run's
+    own event exists: the server-run driver's event (installed by
+    start_server_run BEFORE the run's first step) and, when even the
+    driver has not started, a pre-admission stop marker the run reads at
+    its cancel-event registration. The endpoint keeps returning ok - the
+    request is honoured, not refused.
+    """
     ev = _cancel_events.get(conversation_id)
     if ev is not None:
         marshal_shared(conversation_id, ev.set)
+        return
+    driver_ev = server_run_event(conversation_id)
+    if driver_ev is not None:
+        marshal_shared(conversation_id, driver_ev.set)
+        return
+    _pre_admission_stops.add(conversation_id)
 
 
 # ---- #1201 (ADR-0036): the server-task run driver --------------------------
@@ -3132,6 +3158,15 @@ async def run_agent(
     # AFTER the claim succeeds - a lease-refused or busy attempt must not
     # leave an owner-loop entry for a run that never started, and must
     # not overwrite the live entry of the run that holds the claim.
+    #
+    # #1222 review (Major): consume a pre-admission Stop. A Stop that
+    # landed before this run registered its cancel event (the window
+    # between prompt save and first-step registration, or before the
+    # driver even started) marked the conversation; the run must stop
+    # on the same signal instead of sailing on. Checked right after the
+    # claim - a refused/busy attempt never reaches here and never
+    # consumes the marker.
+    _pre_admission_stops.discard(conversation_id)
     register_run_loop(conversation_id)
     # #1105: stamp this run's generation. A detached spawn records it; when
     # the process exits, the watcher delivers a completion only if the
@@ -3199,6 +3234,10 @@ async def run_agent(
         scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
+        # #1222 review: the run's lifecycle ends - a pre-admission Stop
+        # marker (if any survived to here) must not leak into a later
+        # turn of the same conversation.
+        _pre_admission_stops.discard(conversation_id)
         _steer_flags.pop(conversation_id, None)
         # #1056: a run that ends with tool calls still in flight was torn
         # down mid-tool (stream death, crash, Stop) - persist the trace a
@@ -3620,6 +3659,12 @@ async def _run_agent_claimed(
     # signal; the registry entry keeps pointing at THIS event from here on.
     _driver_event = server_run_event(conversation_id)
     if _driver_event is not None and _driver_event.is_set():
+        cancel_ev.set()
+    # #1222 review (Major): a pre-admission Stop (cancel_agent fired
+    # before this run registered its event) must stop THIS run too -
+    # the driver's event covers the window from driver start; the
+    # marker covers everything before it.
+    if conversation_id in _pre_admission_stops:
         cancel_ev.set()
     _cancel_events[conversation_id] = cancel_ev
 
