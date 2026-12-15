@@ -118,8 +118,45 @@ async def lifespan(app: FastAPI):
 
 
 async def lifespan_teardown() -> None:
-    # LAN listener (#988) FIRST: stop accepting and drain in-flight LAN
-    # requests before the shared services below tear down (M7 review).
+    # #1222 review (Minor): server-run drivers FIRST. After a client
+    # disconnects no response holds the server, so a graceful stop could
+    # tear down host MCP, the scheduler, the wake watcher, discovery and
+    # the LAN listener while a detached run was still executing - the
+    # run would call services that had already stopped. Cancel and await
+    # every registered driver before the first service stop (the driver's
+    # nested finally releases the claim; the run's teardown is its own).
+    # The drivers live on the primary loop - settle them FROM there.
+    from backend.agent import loop as loop_cleanup
+
+    entries = [e for e in loop_cleanup._server_runs.values()
+               if e.get("task") is not None and not e["task"].done()]
+    if entries:
+        def _cancel_all() -> None:
+            for entry in entries:
+                entry["task"].cancel()
+
+        try:
+            if _primary_loop is not None and not _primary_loop.is_closed():
+                if _primary_loop.is_running():
+                    _primary_loop.call_soon_threadsafe(_cancel_all)
+                    # Give the drivers a bounded window to unwind (their
+                    # finallys release claims and commit); shutdown must
+                    # not hang on a wedged run.
+                    deadline = asyncio.get_running_loop().time() + 5.0
+                    pending = [e["task"] for e in entries]
+                    while pending and asyncio.get_running_loop().time() < deadline:
+                        if all(t.done() for t in pending):
+                            break
+                        await asyncio.sleep(0.05)
+                else:
+                    _cancel_all()
+            else:
+                _cancel_all()
+        except Exception as e:  # noqa: BLE001 - shutdown must never die here
+            log.warning("server-run driver settle on shutdown failed: %s", e)
+    # LAN listener (#988) FIRST among services: stop accepting and drain
+    # in-flight LAN requests before the shared services below tear down
+    # (M7 review).
     from backend.agent import lan_host as lan_host_cleanup
 
     try:
@@ -1579,6 +1616,14 @@ def _server_owned_tail(conversation_id: int, agen):
 
     async def _put_bounded(item) -> None:
         while True:
+            # #1222 review (Minor): check CLOSED BEFORE the put - after
+            # a disconnect there is no reader to free a slot, and every
+            # put on a full queue would otherwise pay the full timeout
+            # before the state check could drop it. A put already in
+            # progress still exits via its own bounded timeout or the
+            # state check below (the tail's finally flips the state).
+            if q.state > _QUEUE_STATE_OPEN:
+                return
             try:
                 await asyncio.to_thread(q.put, item, timeout=0.5)
                 return
@@ -1614,26 +1659,59 @@ def _server_owned_tail(conversation_id: int, agen):
                     break
                 await asyncio.sleep(0.01)
             if task is not None:
+                # #1222 review (Minor): the callback must be REGISTERED
+                # and SETTLE on their owning loops. The driver task lives
+                # on the PRIMARY loop; `done` is a future of THIS (LAN)
+                # loop. The old shape registered the callback from the
+                # LAN loop and set `done` directly from the primary
+                # loop's callback - a cross-loop future set (RuntimeError
+                # under debug mode; the waiter could stay pending after
+                # the future was marked done). Register on the primary
+                # loop, marshal the settlement onto THIS loop.
                 done = asyncio.Future()
 
-                def _on_done(t):
-                    if not done.done():
-                        # Done-callbacks run in the task's loop via
-                        # call_soon, so setting the future from here IS
-                        # threadsafe onto THIS loop (the future's owner).
-                        try:
-                            if t.cancelled():
-                                done.set_exception(asyncio.CancelledError())
-                            elif t.exception() is not None:
-                                done.set_exception(t.exception())
-                            else:
-                                done.set_result(None)
-                        except RuntimeError:
-                            # This loop is closing (teardown): the tail
-                            # ends by its own cancellation, nothing more.
-                            pass
+                def _settle() -> None:
+                    if done.done():
+                        return
+                    try:
+                        if task.cancelled():
+                            done.set_exception(asyncio.CancelledError())
+                        elif task.exception() is not None:
+                            done.set_exception(task.exception())
+                        else:
+                            done.set_result(None)
+                    except RuntimeError:
+                        # This loop is closing (teardown): the tail ends
+                        # by its own cancellation, nothing more.
+                        pass
 
-                task.add_done_callback(_on_done)
+                def _on_primary_done(_t) -> None:
+                    # Runs ON the primary loop (the task's own loop):
+                    # cross the settlement to the LAN loop threadsafe.
+                    try:
+                        this_loop.call_soon_threadsafe(_settle)
+                    except RuntimeError:
+                        # The LAN loop is closing: nothing left to wake.
+                        pass
+
+                if primary is asyncio.get_running_loop():
+                    task.add_done_callback(_on_primary_done)
+                else:
+                    # The driver task may not be done YET when the
+                    # callback is registered - add_done_callback fires it
+                    # immediately for a finished task, ON THIS (caller's)
+                    # loop, where call_soon_threadsafe back to the LAN
+                    # loop would be a no-op cross. Handle both from the
+                    # primary loop instead.
+                    def _register() -> None:
+                        task.add_done_callback(_on_primary_done)
+
+                    try:
+                        primary.call_soon_threadsafe(_register)
+                    except RuntimeError:
+                        # The primary loop is closing (teardown): the
+                        # pump's finally still ends the stream.
+                        pass
                 try:
                     await asyncio.shield(done)
                 except asyncio.CancelledError:
@@ -1711,6 +1789,14 @@ def _server_owned_tail(conversation_id: int, agen):
                     continue
                 if item is _DONE:
                     return
+                if isinstance(item, BaseException):
+                    # #1222 review (Minor): the pump crosses driver
+                    # failures on the queue as ITEMS; yielding the
+                    # exception object as NDJSON body content is not a
+                    # valid chunk. Raise it instead (the old bridge's
+                    # behavior) - the finally below tears down this tail
+                    # only; the driver keeps its fate.
+                    raise item
                 yield item
         finally:
             # A client disconnect (or a normal end) tears down THIS tail
@@ -4734,6 +4820,10 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
         # owner machine — qualify it against the local config.
         model_override=qualify_model_scope(body.model_override),
         effort_override=body.effort_override,
+        # #1222 review (run-scoped taps): the driver tags this queue as
+        # ITS OWN tap on its first step, so the run's close reaches it
+        # even when the turn finishes before the pump ever looks.
+        pre_attached=tail_q,
     )
 
     async def _tail_remote():
@@ -4741,11 +4831,23 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
         # disconnect cancels this generator only - the driver task keeps
         # consuming the turn to completion (claim release + durable
         # commit included).
-        from backend.agent.remote_runner import detach_remote_turn_tap
+        from backend.agent.remote_runner import (
+            _tap_closed,
+            detach_remote_turn_tap,
+        )
 
         try:
             while True:
-                line = await tail_q.get()
+                try:
+                    line = tail_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    # Drain complete: end only when the driver marked the
+                    # tap closed - never wait on a sentinel a full queue
+                    # could not carry (#1222 review).
+                    if _tap_closed(owner_id, conversation_id, tail_q):
+                        return
+                    await asyncio.sleep(0.01)
+                    continue
                 if line is None:
                     return
                 yield line
