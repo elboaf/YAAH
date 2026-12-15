@@ -545,22 +545,31 @@ async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, mon
         # waits on the handoff's sentinel. The handoff cannot run yet
         # (the primary thread is parked on the gate) - the request is
         # genuinely queued behind the starvation.
+        # #1223 review (Minor): clear any checkpoint a previous request
+        # published - the test must wait for THIS request's event, not
+        # read a stale one.
+        mainmod._last_tail_handoff_scheduled = None
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
             post_task = asyncio.create_task(c.post(
                 f"/api/agent/{cid}",
                 json={"message": "go", "workspace": ""}))
-            # #1223 review (Minor): wait for the HANDOFF SCHEDULING
-            # checkpoint (the tail publishes it when it schedules the
-            # handoff on the primary loop) - the POST has genuinely
-            # reached the handoff boundary while the gate is still
-            # closed. The sleep+is_running shape proved only that
-            # nothing ran, not that the handoff was queued.
-            scheduled = mainmod._last_tail_handoff_scheduled
+            # #1223 review (Minor): wait for THIS request's HANDOFF
+            # SCHEDULING checkpoint (the tail publishes it when it
+            # schedules the handoff on the primary loop) - the POST has
+            # genuinely reached the handoff boundary while the gate is
+            # still closed. The wait's return value is asserted: a
+            # False (timeout) must fail here, not slip past.
+            scheduled = None
+            for _ in range(200):
+                scheduled = mainmod._last_tail_handoff_scheduled
+                if scheduled is not None and scheduled.is_set():
+                    break
+                await asyncio.sleep(0.01)
             assert scheduled is not None, \
                 "the tail must publish its handoff-scheduling checkpoint"
-            await asyncio.wait_for(
-                asyncio.to_thread(scheduled.wait, 5.0), timeout=10)
+            assert await asyncio.to_thread(scheduled.wait, 5.0) is True, \
+                "this request's handoff must be scheduled before the gate opens"
             assert not primary.is_running(), \
                 "the primary loop must still be gated when the POST lands"
             gate.set()  # release the starvation: the handoff may now run

@@ -1363,11 +1363,27 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
 
     worker = threading.Thread(target=_run_worker, daemon=True)
     worker.start()
-    await aio.to_thread(worker.join, 20)
-    assert not worker.is_alive(), \
-        "the worker coroutine must finish (the in-loop timeout fires)"
-    if error_box:
-        raise error_box[0]
+    try:
+        # #1223 review: the join budget must cover the scenario's
+        # sequential in-loop timeouts (15 + 10 + 10), or the join can
+        # expire before the scenario's own bound fires.
+        await aio.to_thread(worker.join, 45)
+        assert not worker.is_alive(), \
+            "the worker coroutine must finish (the in-loop timeout fires)"
+        if error_box:
+            raise error_box[0]
+    except BaseException:
+        # #1223 review: cleanup runs on EVERY failure path - a join
+        # timeout or a worker error must not skip it. The primary loop
+        # stays ALIVE through the failure: the driver task on it keeps
+        # consuming the run, and the completion assertions below must
+        # be able to observe that (a stopped primary loop would wedge
+        # the driver mid-drain and report a false failure).
+        if worker.is_alive():
+            worker.join(timeout=5)
+        if not worker.is_alive():
+            other.close()
+        raise
     first = result_box[0]
     assert "i" in first
     # #1222 review (button-up, test-shape): the count is checked AT
@@ -1506,7 +1522,10 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
     async def _scenario():
         wrapper = _server_owned_tail(778, fake_agen())
         try:
-            first = await wrapper.__anext__()  # one event through the tail
+            # #1223 review: the first read is bounded IN-LOOP (the old
+            # shape awaited it unbounded - a tail that never produced
+            # left the worker running after the join timed out).
+            first = await aio.wait_for(wrapper.__anext__(), timeout=15)
             # The reader goes away: no one drains the queue while the
             # driver floods it and then FINISHES (the run completes
             # entirely while the queue is full - the pre-fix _DONE
@@ -1549,11 +1568,25 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
 
     worker = threading.Thread(target=_run_worker, daemon=True)
     worker.start()
-    await aio.to_thread(worker.join, 35)
-    assert not worker.is_alive(), \
-        "the worker coroutine must finish (the in-loop timeout fires)"
-    if error_box:
-        raise error_box[0]
+    try:
+        # #1223 review: the join budget covers the scenario's sequential
+        # in-loop timeouts (15 first-read + 20 drain + 10 aclose).
+        await aio.to_thread(worker.join, 50)
+        assert not worker.is_alive(), \
+            "the worker coroutine must finish (the in-loop timeout fires)"
+        if error_box:
+            raise error_box[0]
+    except BaseException:
+        # #1223 review: cleanup on EVERY failure path. The primary loop
+        # stays alive through the failure - the driver task on it keeps
+        # consuming the run, and the assertions below must observe that
+        # (a stopped primary loop wedges the driver mid-drain and
+        # reports a false failure).
+        if worker.is_alive():
+            worker.join(timeout=5)
+        if not worker.is_alive():
+            other.close()
+        raise
     got = result_box[0]
     # The reader observed completion: the run finished while it was away.
     assert completed, "the run must complete while the reader is paused"
@@ -1568,3 +1601,5 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
     # assertion above already proved it finished).
     other.close()
     primary.call_soon_threadsafe(primary.stop)
+    await aio.sleep(0.1)
+    primary.close()
