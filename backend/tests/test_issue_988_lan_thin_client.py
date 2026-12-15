@@ -1419,10 +1419,15 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
         # propagates.
         await aio.to_thread(primary_thread.join, 5)
         if primary_thread.is_alive():
+            # The loop is STILL RUNNING: close() under it raises and
+            # would mask the original failure - leave the loop open
+            # (the daemon thread dies with the process) and report the
+            # teardown failure separately.
             print("WARNING: the primary loop thread did not stop within "
                   "5s - the loop was left running (teardown failure)",
                   file=sys.stderr)
-        primary.close()
+        else:
+            primary.close()
 
 
 async def test_token_less_image_get_gets_a_structured_denial(_clean, monkeypatch, tmp_path):
@@ -1628,7 +1633,12 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
         # propagates.
         await aio.to_thread(primary_thread.join, 5)
         if primary_thread.is_alive():
+            # The loop is STILL RUNNING: close() under it raises and
+            # would mask the original failure - leave the loop open
+            # (the daemon thread dies with the process) and report the
+            # teardown failure separately.
             print("WARNING: the primary loop thread did not stop within "
                   "5s - the loop was left running (teardown failure)",
                   file=sys.stderr)
-        primary.close()
+        else:
+            primary.close()
