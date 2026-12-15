@@ -1259,15 +1259,13 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
     # producer's own counter is the checkpoint: when it reaches the
     # capacity the queue is full and the next put parks (backpressure).
     produced = []
-    full_parked = aio.Event()
+    produced_at_disconnect: list[int] = []
 
     async def fake_agen():
         try:
             for i in range(700):  # > the 512-slot handoff queue
                 yield f'{{"type": "text", "i": {i}}}' + chr(10)
                 produced.append(i)
-                if len(produced) >= 512 and not full_parked.is_set():
-                    full_parked.set()
                 await aio.sleep(0)
             completed.append(True)
         finally:
@@ -1278,13 +1276,26 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
     # loop would reject a nested run_until_complete).
     other = aio.new_event_loop()
 
+    import backend.main as _main_mod
+
     async def _scenario():
         wrapper = _server_owned_tail(777, fake_agen())
         first = await wrapper.__anext__()  # one event through the tail
-        # Let the producer flood past capacity: the bounded queue fills
-        # and the producer parks in put (backpressure). The consumer
+        # #1222 review (button-up, test-shape): wait for the PARK
+        # checkpoint instead of sleeping - the queue is full AND a put
+        # is genuinely in flight when the checkpoint fires. The consumer
         # reads only `first`, so nothing drains - the park is real.
-        await aio.sleep(1.5)
+        # #1222 review (button-up, test-shape, round 2): the checkpoint
+        # is read AFTER the first event (the tail publishes it when its
+        # first bounded put parks), and the producer-count check moves
+        # INSIDE the scenario - before aclose() - so it proves the queue
+        # was full AT DISCONNECT time, not after the producer ran on.
+        park = _main_mod._last_tail_park
+        assert park is not None, "the tail must publish its park checkpoint"
+        await aio.to_thread(park.wait, 5.0)
+        # The checkpoint fired: the queue is full and a put is parked.
+        # Record the count HERE (before the disconnect), not after.
+        produced_at_disconnect.append(len(produced))
         await wrapper.aclose()  # the disconnect: tail teardown must NOT hang
         return first
 
@@ -1292,10 +1303,11 @@ async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, mon
         aio.to_thread(other.run_until_complete, _scenario()), timeout=15
     )
     assert "i" in first
-    # The producer really reached a full queue before the disconnect:
-    # the checkpoint fired and the run had NOT completed yet (the tail
-    # was full and parked, not drained).
-    assert len(produced) >= 512, \
+    # #1222 review (button-up, test-shape): the count is checked AT
+    # DISCONNECT time (recorded inside the scenario before aclose),
+    # not after the producer ran on - the old shape could reach 512
+    # after the disconnect and still pass.
+    assert produced_at_disconnect and produced_at_disconnect[0] >= 512, \
         "the test must exercise a FULL handoff queue, not a shallow one"
     # The run must COMPLETE on the primary loop despite the disconnect.
     # (completed is a plain list - cross-loop safe; the primary loop is
@@ -1397,13 +1409,19 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
     threading.Thread(target=primary.run_forever, daemon=True).start()
     monkeypatch.setattr("backend.main._primary_loop", primary)
 
-    completed: list = []
+    import backend.main as _main_mod
 
+    completed: list = []
+    # #1222 review (button-up, test-shape): 513 events, not 700. With
+    # 700 the backpressure keeps the producer parked INSIDE the queue,
+    # so the driver cannot FINISH while the reader is paused - the test
+    # would exercise a different interleaving than the original case
+    # (driver completes with the queue full). 513 = one event read +
+    # 512 slots: the queue fills exactly, the driver finishes, and the
+    # EOF attempt happens while the queue is still full.
     async def fake_agen():
         try:
-            # 700 events > the 512-slot queue: the queue fills and the
-            # producer parks (backpressure) with the reader away.
-            for i in range(700):
+            for i in range(513):
                 yield f'{{"type": "text", "i": {i}}}' + chr(10)
                 await aio.sleep(0)
             completed.append(True)
@@ -1418,7 +1436,12 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
         # The reader goes away: no one drains the queue while the driver
         # floods it and then FINISHES (the run completes entirely while
         # the queue is full - the pre-fix _DONE write hits QueueFull).
-        await aio.sleep(2.0)
+        # Wait for the run's completion + the EOF attempt, NOT a sleep:
+        # the checkpoint is the driver's own end.
+        for _ in range(500):
+            if completed:
+                break
+            await aio.sleep(0.01)
         # Resume: drain the tail to its end. The pre-fix shape blocked
         # here forever (the sentinel was dropped); the wait_for turns a
         # regression into a failure instead of a hung suite.
@@ -1435,6 +1458,6 @@ async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, mo
     # Every buffered event arrived, in order, and the stream ENDED
     # cleanly (the async-for above terminating IS the end-of-stream
     # assertion - a dropped sentinel hangs instead).
-    assert len(got) == 700, f"expected all 700 events, got {len(got)}"
-    assert got[-1].strip().endswith('"i": 699}'), got[-1]
+    assert len(got) == 513, f"expected all 513 events, got {len(got)}"
+    assert got[-1].strip().endswith('"i": 512}'), got[-1]
     primary.call_soon_threadsafe(primary.stop)

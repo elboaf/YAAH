@@ -136,6 +136,16 @@ async def lifespan_teardown() -> None:
             for entry in entries:
                 entry["task"].cancel()
 
+        # #1222 review (button-up, Major): after the bounded window, a
+        # driver still unwinding must NOT reach the stopped services.
+        # The teardown gate flips: run paths that check it before
+        # touching a service (host MCP, scheduler, wake, discovery)
+        # skip the call and end the turn with a shutdown error instead.
+        # The window itself stays bounded - shutdown must not hang on a
+        # wedged run - but "still running at the deadline" now means
+        # "service use refused", not "service use against a corpse".
+        global _teardown_started
+        _teardown_started = True
         try:
             if _primary_loop is not None and not _primary_loop.is_closed():
                 if _primary_loop.is_running():
@@ -149,6 +159,12 @@ async def lifespan_teardown() -> None:
                         if all(t.done() for t in pending):
                             break
                         await asyncio.sleep(0.05)
+                    stragglers = [t for t in pending if not t.done()]
+                    if stragglers:
+                        log.warning(
+                            "shutdown: %d server-run driver(s) still unwinding "
+                            "after the 5s window; their service calls will be "
+                            "refused by the teardown gate", len(stragglers))
                 else:
                     _cancel_all()
             else:
@@ -183,6 +199,24 @@ async def lifespan_teardown() -> None:
         host_mcp_mod.stop_sync()
     except Exception as e:  # noqa: BLE001 — shutdown must never die here
         log.warning("host mcp stop on shutdown failed: %s", e)
+
+
+# #1222 review (button-up, Major): the teardown gate. Flipped by
+# lifespan_teardown BEFORE the first service stop; run paths check it
+# before touching a shared service (host MCP, scheduler, wake,
+# discovery) so a driver still unwinding past the bounded settle window
+# ends its turn with a shutdown error instead of calling a stopped
+# service. Read-only elsewhere; set-once at shutdown.
+_teardown_started = False
+# #1222 review (button-up, test-shape): the most recent LAN tail's park
+# checkpoint (a threading.Event set when a put first finds the queue
+# full). Tests wait on it instead of sleeping; production never reads.
+_last_tail_park: threading.Event | None = None
+
+
+def teardown_started() -> bool:
+    """Has lifespan_teardown begun stopping services? (#1222 button-up)"""
+    return _teardown_started
 
 
 # The sidecar always serves on this port (backend_entry.py, lib.rs spawn).
@@ -1691,22 +1725,56 @@ def _server_owned_tail(conversation_id: int, agen):
     # sides (pump end, tail teardown) set this flag; the reader checks
     # it whenever the queue drains empty, AFTER the buffered data.
     done_flag = threading.Event()
+    # #1222 review (button-up, Major): a put already PARKED on a full
+    # queue must wake the moment the tail detaches - not pay its full
+    # timeout per parked item. The tail's finally sets `detach` (a
+    # threading.Event, settable from any thread); the parked put waits
+    # on it INSTEAD of the blind 0.5s timeout, so detachment ends the
+    # wait immediately. The timeout stays only as the safety net for a
+    # put that was already inside q.put when detach fired.
+    detach = threading.Event()
+    # #1222 review (button-up, test-shape): the park checkpoint. Set
+    # the first time a put finds the queue FULL and starts waiting -
+    # the test that proves the prompt-exit waits on THIS, not on a
+    # sleep, so the disconnect genuinely lands against a parked put.
+    # Published on the module for the test's reach (a leaked reference
+    # is one event object, bounded).
+    park_observed = threading.Event()
+    global _last_tail_park
+    _last_tail_park = park_observed
+
+    def _park_put(item) -> None:
+        """Run ON the executor thread: wait for a queue slot OR for the
+        tail's detachment, whichever comes first. A detached tail has no
+        reader - the item is dropped, not parked (#1222 review
+        button-up: the prompt-exit path for a put already in flight)."""
+        while not detach.is_set():
+            try:
+                q.put(item, timeout=0.05)
+                return
+            except queue.Full:
+                park_observed.set()
+                continue
 
     async def _put_bounded(item) -> None:
         while True:
-            # #1222 review (Minor): check CLOSED BEFORE the put - after
-            # a disconnect there is no reader to free a slot, and every
-            # put on a full queue would otherwise pay the full timeout
-            # before the state check could drop it. A put already in
-            # progress still exits via its own bounded timeout or the
-            # state check below (the tail's finally flips the state).
-            if q.state > _QUEUE_STATE_OPEN:
+            # #1222 review (Minor): check CLOSED/DETACH BEFORE the put -
+            # after a disconnect there is no reader to free a slot, and
+            # every put on a full queue would otherwise pay the full
+            # timeout before the state check could drop it.
+            if q.state > _QUEUE_STATE_OPEN or detach.is_set():
                 return
             try:
-                await asyncio.to_thread(q.put, item, timeout=0.5)
+                # Park on the detach event, not on a blind timeout: the
+                # executor thread waits for a slot OR detachment, and
+                # the tail's finally sets `detach` so the wait ends the
+                # instant the client is gone (#1222 review button-up).
+                # The 0.5s timeout remains as the safety net for the
+                # window between the state check and the park.
+                await asyncio.to_thread(_park_put, item)
                 return
             except queue.Full:
-                if q.state > _QUEUE_STATE_OPEN:
+                if q.state > _QUEUE_STATE_OPEN or detach.is_set():
                     return
             except RuntimeError:
                 # The default executor shut down (test teardown): the
@@ -1817,6 +1885,10 @@ def _server_owned_tail(conversation_id: int, agen):
             # write _DONE twice, and the tail would then block in
             # q.get until a later run writes _DONE - flaky hangs.
             q.state = _QUEUE_STATE_CLOSED
+            # Wake any put parked on the full queue: the pump is ending,
+            # a parked item would otherwise pay its timeout (#1222
+            # review button-up).
+            detach.set()
             try:
                 # Best-effort sentinel for the fast path (queue-ordered
                 # after the buffered data). The GUARANTEE is done_flag:
@@ -1979,6 +2051,9 @@ def _server_owned_tail(conversation_id: int, agen):
             # only: the pump's queue is abandoned and the driver task on
             # the primary loop keeps consuming the run to completion.
             q.state = _QUEUE_STATE_CLOSED
+            # Wake any put parked on the full queue - the tail is gone,
+            # the item would never be read (#1222 review button-up).
+            detach.set()
             try:
                 q.put_nowait(_DONE)
             except queue.Full:
@@ -5007,24 +5082,70 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
         # consuming the turn to completion (claim release + durable
         # commit included).
         from backend.agent.remote_runner import (
-            _tap_closed,
+            _tap_state,
             detach_remote_turn_tap,
         )
 
         try:
+            signals_reported = False
             while True:
                 try:
                     line = tail_q.get_nowait()
                 except asyncio.QueueEmpty:
                     # Drain complete: end only when the driver marked the
                     # tap closed - never wait on a sentinel a full queue
-                    # could not carry (#1222 review).
-                    if _tap_closed(owner_id, conversation_id, tail_q):
+                    # could not carry (#1222 review). BEFORE ending,
+                    # report the signals the driver recorded on the tap
+                    # that the queue could not carry: the failure line,
+                    # then the overflow marker (failure first, lost
+                    # output after). This covers the saturated queue
+                    # (the line could not be enqueued) and the fast
+                    # error path (the driver deliberately skips the
+                    # queue copy for this tail) - the flag makes it
+                    # exactly-once either way.
+                    closed, error_line, overflowed = _tap_state(tail_q)
+                    if closed:
+                        if not signals_reported:
+                            signals_reported = True
+                            if error_line is not None:
+                                yield error_line
+                            if overflowed:
+                                yield json.dumps({
+                                    "type": "remote_stream_overflow",
+                                }) + "\n"
                         return
                     await asyncio.sleep(0.01)
                     continue
                 if line is None:
-                    return
+                    # The close sentinel is a best-effort ORDERING hint
+                    # (it keeps the fast path queue-ordered), NOT the
+                    # end: the driver records the failure on the tap and
+                    # retires the tap AFTER enqueuing it, so on the error
+                    # path the sentinel can land BEFORE the tap is closed
+                    # and the error recorded. Fall through to the same
+                    # drained-signals check the empty-queue branch makes;
+                    # the tap state is the guarantee (#1222 review).
+                    closed, error_line, overflowed = _tap_state(tail_q)
+                    if closed:
+                        if not signals_reported:
+                            signals_reported = True
+                            if error_line is not None:
+                                yield error_line
+                            if overflowed:
+                                yield json.dumps({
+                                    "type": "remote_stream_overflow",
+                                }) + "\n"
+                        return
+                    continue
+                # A yielded error line already carried the failure
+                # (queued copy): the close-time report must not repeat
+                # it - but an overflow marker is still owed if events
+                # were dropped along the way.
+                try:
+                    if json.loads(line).get("type") == "error":
+                        signals_reported = True
+                except (ValueError, AttributeError):
+                    pass
                 yield line
         finally:
             detach_remote_turn_tap(owner_id, conversation_id, tail_q)

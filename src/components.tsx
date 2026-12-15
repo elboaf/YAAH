@@ -3223,6 +3223,18 @@ export function RemoteTranscriptDialog({
         }
       } else if (ev.type === 'error') {
         useAgent.getState().setStatus(remoteKey, 'error')
+      } else if (ev.type === 'remote_stream_overflow') {
+        // #1222 review (button-up): the driver dropped events for this
+        // saturated tail. Surface it as a system row so the lost output
+        // is visible instead of a silent gap (#1182's reconcile is the
+        // durable repair path; this row is the immediate notice).
+        useAgent.getState().appendRawMessage(remoteKey, {
+          id: `remote-overflow-${Date.now()}`,
+          role: 'system',
+          content: JSON.stringify({
+            note: 'Some live output was dropped while the transcript was saturated; the saved transcript is authoritative.',
+          }),
+        })
       }
       setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
     }
