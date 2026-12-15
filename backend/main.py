@@ -1874,12 +1874,17 @@ def _server_owned_tail(conversation_id: int, agen):
             # is blocked in run_forever, so hand the driver coroutine over
             # with call_soon_threadsafe (the primary thread wakes and runs
             # it), then wait for the registry entry from THIS loop before
-            # starting the pump.
+            # starting the pump. The entry appears SYNCHRONOUSLY inside
+            # the handoff, so this wait is also the wait for the handle:
+            # capture it for the pump instead of letting _pump fall into
+            # its defensive poll (which would race the same handoff and
+            # could exhaust before it ran - the CI red this replaces).
             primary.call_soon_threadsafe(asyncio.ensure_future, _drive_on_primary())
-            from backend.agent.loop import server_run_event
+            from backend.agent.loop import server_run_event, server_run_task
 
             for _ in range(200):
                 if server_run_event(conversation_id) is not None:
+                    driver_task = server_run_task(conversation_id)
                     break
                 await asyncio.sleep(0.01)
         pump = asyncio.create_task(_pump(driver_task))
