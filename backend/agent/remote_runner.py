@@ -459,15 +459,21 @@ def _fan_out_close(
             if error_line is not None and tap.get("error") is None:
                 tap["error"] = error_line
             tap["closed"] = True
-            # #1223 review (Minor): a terminal close (the turn ended -
-            # completed, stopped, or failed) retires this run's
-            # retained questions. A retained ask_user start delivered
-            # after the close would otherwise open an answer card for a
-            # call that no longer accepts answers. The clear is
+            # #1223 review (Minor) + round-3 follow-up: a terminal
+            # close (the turn ended - completed, stopped, or failed)
+            # RETIRES this run's retained questions. Retirement is a
+            # MARK, not an erase: the close must not destroy retained
+            # questions a still-attached tail is owed - a saturated
+            # queue drops the exit_plan tool_start and the turn PARKS
+            # in _exit_plan waiting for the answer, so the tail owes
+            # the client the call ID even at close (erasing it here
+            # left the parked dialog with no card, forever). The owed
+            # set is what a drain delivers; a tail that detaches
+            # without draining drops the retired copies, which is the
+            # stale-card guard the erase used to provide. The mark is
             # token-scoped: only THIS run's taps, so a newer turn's
             # live question in the same conversation survives.
-            if tap.get("pending_questions"):
-                tap["pending_questions"] = []
+            tap["retired"] = True
             # ``q`` names ONE tail whose error record the caller (the
             # endpoint's tail pump) has already reported from the tap
             # state on drain - do not ALSO enqueue the line for it:

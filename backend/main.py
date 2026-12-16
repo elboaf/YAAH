@@ -5438,15 +5438,27 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
             (deduped only when an ACTUAL queued copy was delivered -
             a turn-level error is not that copy), the pending ask_user
             questions the saturated queue could not carry, then the
-            overflow marker (owed on its own flag, last)."""
+            overflow marker (owed on its own flag, last).
+
+            A RETIRED retained list (the close marked the turn ended -
+            #1223 round-3 follow-up) delivers nothing here: the owed
+            questions were either carried by the queue (counted) or
+            belong to a card the closed run can no longer answer. The
+            close must not erase the list instead - a tail that is
+            still attached and still owed needs the copies (a
+            saturated queue drops the exit_plan tool_start and the
+            turn parks waiting for it) - but once closed, the erase
+            guarantee returns as this skip."""
             closed, error_line, overflowed, questions, turn_errors = \
                 tap_state_direct(tail_tap)
+            if tail_tap.get("retired"):
+                questions = []
             out: list[str] = []
-            for i, line in enumerate(turn_errors):
-                if i >= delivered["turn_errors"]:
-                    out.append(line)
+            new_errors = [line for i, line in enumerate(turn_errors)
+                          if i >= delivered["turn_errors"]]
             delivered["turn_errors"] = max(delivered["turn_errors"],
                                            len(turn_errors))
+            out.extend(new_errors)
             if error_line is not None and not delivered["fatal_error"]:
                 # The close's queued copy for THIS tail was skipped
                 # (q= pre_attached) or dropped (full queue): the tap
@@ -5454,15 +5466,17 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                 # earlier does NOT count - it was never this failure's
                 # copy (#1223 review).
                 out.append(error_line)
-            for i, line in enumerate(questions):
-                if i >= delivered["questions"]:
-                    out.append(line)
+                delivered["fatal_error"] = True
+            new_questions = [line for i, line in enumerate(questions)
+                             if i >= delivered["questions"]]
             delivered["questions"] = max(delivered["questions"],
                                          len(questions))
+            out.extend(new_questions)
             if overflowed and not delivered["overflow"]:
                 out.append(json.dumps({
                     "type": "remote_stream_overflow",
                 }) + "\n")
+                delivered["overflow"] = True
             return out
 
         try:
@@ -5487,10 +5501,10 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                     # and the turn PARKS waiting for an answer, while
                     # the tail waiting for the turn to close would
                     # deadlock the parked dialog. The owed set decides:
-                    # deliver only what is NEWLY owed (the tap retains
-                    # delivered questions; re-delivering them would
-                    # spin the loop forever).
-                    owed = _owed_signals() if _q else []
+                    # deliver only what is NEWLY owed (the delivered
+                    # counters advance past every retained copy, so a
+                    # re-delivery cannot spin the loop).
+                    owed = _owed_signals()
                     if owed:
                         for line in owed:
                             yield line

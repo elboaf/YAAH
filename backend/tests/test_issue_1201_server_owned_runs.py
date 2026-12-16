@@ -297,6 +297,13 @@ def _remote_device(monkeypatch):
     class _FakeSession:
         host_id = "host-a"
 
+    # The shutdown gate is OPEN for these tests (#1223 round-3 CI red):
+    # a teardown a PREVIOUS test ran outside any lifespan leaves the
+    # module flag True, and the endpoint's fast-path refusal (503) then
+    # rejects every direct endpoint call in the next test. The fixture
+    # owns the gate for its whole life: open on the way in, restored on
+    # the way out.
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
     monkeypatch.setattr(mainmod, "_remote_device_profiles",
                         lambda: [{"host_id": "host-a"}])
     monkeypatch.setattr(remote_mod, "get_remote", lambda host_id=None: _FakeSession())
@@ -1418,12 +1425,16 @@ async def test_an_exit_plan_start_is_retained_like_ask_user(_clean_runs):
                                       tail_q, tail_tap)
 
 
-async def test_a_terminal_close_clears_the_retained_questions(_clean_runs):
-    """#1223 review (Minor): a retained ask_user start delivered AFTER
-    the turn closed would open an answer card for a call that no longer
-    accepts answers (Stop raced the tool_result drop). The terminal
-    close now clears the run's OWN retained questions - and only the
-    closing run's: a newer turn's live question survives."""
+async def test_a_terminal_close_retires_the_retained_questions(_clean_runs):
+    """#1223 review (Minor) + round-3 follow-up: a retained ask_user
+    start delivered AFTER the turn closed would open an answer card
+    for a call that no longer accepts answers (Stop raced the
+    tool_result drop). The terminal close now RETIRES the closing
+    run's own retained questions - a mark, not an erase (#1223
+    round-3: erasing destroyed the copies a still-attached,
+    still-owed tail needed; the drain skips a retired list, which is
+    the stale-card guard) - and only the closing run's: a newer
+    turn's live question survives."""
     owner_id, conversation_id = "host-a", "733"
     key = runner_mod._tap_key(owner_id, conversation_id)
     q_old, tap_old = runner_mod.attach_remote_turn_tap(
@@ -1442,12 +1453,16 @@ async def test_a_terminal_close_clears_the_retained_questions(_clean_runs):
     _c, _e, _o, qs_old, _te = runner_mod.tap_state_direct(tap_old)
     assert qs_old == [question_line]
 
-    # The OLD run's turn ends (completed or stopped): its close clears
-    # its own retained questions only.
+    # The OLD run's turn ends (completed or stopped): its close marks
+    # its own retained questions retired only.
     runner_mod._fan_out_close(token_old)
-    _c, _e, _o, qs_old, _te = runner_mod.tap_state_direct(tap_old)
-    assert qs_old == [], \
+    assert tap_old.get("retired") is True, \
         "a terminal close must retire the run's retained questions"
+    _c, _e, _o, qs_old, _te = runner_mod.tap_state_direct(tap_old)
+    assert qs_old == [question_line], \
+        "retirement is a mark: the copies outlive the close"
+    assert tap_new.get("retired") is not True, \
+        "only the closing run's taps are retired"
     _c, _e, _o, qs_new, _te = runner_mod.tap_state_direct(tap_new)
     assert qs_new == [question_line], \
         "a newer turn's live question must survive the old run's close"
@@ -1608,6 +1623,120 @@ async def test_admission_and_settlement_snapshot_never_split_a_driver(
         await real_runs.release(*k)
 
 
+async def test_the_production_drain_delivers_each_question_exactly_once(
+        _clean_runs, monkeypatch, _remote_device):
+    """#1223 review round 3 (bot follow-up): the drain's question
+    classification must be tested through the PRODUCTION response -
+    the endpoint called directly and its StreamingResponse's
+    body_iterator consumed (ASGITransport buffers the full body, so
+    an HTTP-level reader cannot observe the drain). Queued AND
+    full-queue exit_plan delivery while the turn is active: the
+    queued copies drain in order and count as delivered; the
+    saturated copy is retained and delivered ONCE at the close; no
+    call id is ever delivered twice."""
+    import backend.main as mainmod
+
+    owner_id, conversation_id = "host-a", "735"
+    ask_line = ('{"type": "tool_start", "name": "ask_user", '
+                '"call_id": "call-q1"}\n')
+    plan_queued = ('{"type": "tool_start", "name": "exit_plan", '
+                   '"call_id": "plan-q1"}\n')
+    plan_saturated = ('{"type": "tool_start", "name": "exit_plan", '
+                      '"call_id": "plan-sat"}\n')
+
+    drain_started = asyncio.Event()
+    flood_done = asyncio.Event()
+
+    async def fake_turn(owner_id_, conversation_id_, message, workspace="",
+                        model_override="", effort_override=None,
+                        claimed=False):
+        # The queue fills (512 slots), the flood past it drops, and the
+        # saturated exit_plan survives only in the tap's retained list.
+        # The turn then PARKS - like the real _exit_plan - until the
+        # drain delivers the retained call id (drain_started) or the
+        # test's timeout. A generator with no awaits after the flood
+        # would let the driver finish and CLOSE before any drain pass
+        # runs (the StreamingResponse body is consumed only once the
+        # caller iterates it), which is not the shape under test.
+        #
+        # The release is the PRODUCTION shape: run_remote_turn releases
+        # the claim in its OWN finally, when the turn generator ends -
+        # NOT when the driver task ends. The driver consumes the turn
+        # to completion, so the two coincide in production; a test stub
+        # that releases only after the driver's post-turn close would
+        # settle the claim late and race the test's assertion.
+        try:
+            yield ask_line
+            yield plan_queued
+            for i in range(600):
+                yield '{"type": "text", "text": "flood %d"}\n' % i
+            flood_done.set()
+            yield plan_saturated
+            await drain_started.wait()
+            yield '{"type": "done"}\n'
+        finally:
+            await real_runs.release(owner_id_, conversation_id_)
+
+    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
+
+    # The PRODUCTION endpoint, called directly: the response's
+    # body_iterator IS the tail drain under test.
+    body = mainmod.RemoteDeviceTurn(message="hi", workspace=WS)
+    response = await mainmod.api_remote_device_turn(
+        owner_id, conversation_id, body)
+    assert response.status_code == 200
+
+    # Consume the drain WHILE the turn is active: the parked turn
+    # holds the claim until the drain delivers the retained copy
+    # (drain_started) and the driver task ends (the claim releases in
+    # the driver's own finally - the production shape).
+    collected: list[str] = []
+
+    async def _collect():
+        async for chunk in response.body_iterator:
+            collected.append(chunk)
+            # The drain's owed-signals pass delivers the retained
+            # exit_plan once the queue empties; its arrival releases
+            # the parked turn. (The flood's tail lines never reach the
+            # client - the saturated queue dropped them.)
+            if '"call_id": "plan-sat"' in chunk:
+                drain_started.set()
+
+    drain_task = asyncio.create_task(_collect())
+    await asyncio.wait_for(flood_done.wait(), timeout=15)
+    # Wait for the drain to deliver the retained copy and release the
+    # parked turn; the turn's finally then releases the claim.
+    await asyncio.wait_for(drain_started.wait(), timeout=15)
+    for _ in range(500):
+        if not await real_runs.is_running(owner_id, conversation_id):
+            break
+        await asyncio.sleep(0.01)
+    assert not await real_runs.is_running(owner_id, conversation_id), \
+        "the turn must settle through the production path"
+    await asyncio.wait_for(drain_task, timeout=15)
+
+    # Parse the delivered stream: every question call id appears
+    # EXACTLY ONCE - the queued copies counted as delivered, the
+    # saturated copy delivered once from the retained list, and the
+    # close never re-delivering a drained copy.
+    events = [json.loads(line) for line in "".join(collected).splitlines()
+              if line.strip()]
+    starts = [e for e in events
+              if e.get("type") == "tool_start"
+              and e.get("name") in ("ask_user", "exit_plan")]
+    call_ids = [e["call_id"] for e in starts]
+    assert call_ids.count("call-q1") == 1, \
+        f"the queued ask_user must be delivered exactly once: {call_ids}"
+    assert call_ids.count("plan-q1") == 1, \
+        f"the queued exit_plan must be delivered exactly once: {call_ids}"
+    assert call_ids.count("plan-sat") == 1, \
+        f"the saturated exit_plan must be delivered exactly once: {call_ids}"
+    # The saturation itself is visible (the dropped flood lines).
+    assert any(e.get("type") == "remote_stream_overflow"
+               for e in events), \
+        "the dropped flood must surface as an overflow marker"
+
+
 async def test_a_queued_exit_plan_is_not_re_delivered_at_close(_clean_runs):
     """#1223 review round 3: the drain classified only ask_user as a
     delivered question copy, but the retained path now carries
@@ -1672,11 +1801,17 @@ async def test_a_queued_exit_plan_is_not_re_delivered_at_close(_clean_runs):
     assert owed == [plan_line_2], \
         "only the saturated (never-queued) copy stays owed"
 
-    # The close retires the retained list; a saturated tail that
-    # drained everything sees no owed questions at close.
+    # The close RETIRES the retained list (a mark, not an erase -
+    # #1223 round-3 follow-up): the copies survive on the tap so a
+    # still-attached, still-owed tail can deliver them, and the drain
+    # skips a retired list (the endpoint's _owed_signals), which is
+    # the stale-card guard the old erase provided.
     runner_mod._fan_out_close(token)
     _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
         tail_tap)
-    assert questions == []
+    assert tail_tap.get("retired") is True, \
+        "the close must mark the retained list retired"
+    assert questions == [ask_line, plan_line, plan_line_2], \
+        "retirement is a mark: the copies outlive the close"
     runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
                                       tail_q, tail_tap)
