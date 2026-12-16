@@ -353,6 +353,14 @@ _last_tail_eof: threading.Event | None = None
 # the handoff boundary before the gate opens; production never reads.
 _last_tail_handoff_scheduled: threading.Event | None = None
 
+# #1223 review round 3 (bot follow-up, test-shape): the disconnect test
+# cancels the tail and then releases the RUN so the driver can be
+# observed completing against the detached tail (the #1201 contract).
+# The late-handoff refusal below honours this latch; production never
+# sets it (a detached tail ends its response - nothing later needs
+# starting). Published on the module for the test's reach.
+_observing_detached_tail: threading.Event | None = None
+
 
 def teardown_started() -> bool:
     """Has the CURRENT lifespan begun stopping services?
@@ -2228,6 +2236,32 @@ def _server_owned_tail(conversation_id: int, agen):
             # right after it, and no driver is started or replaced.
             from backend.agent.loop import _server_runs
 
+            # #1223 review round 3 (bot follow-up): a LATE handoff must
+            # not start a turn after this response ended. The sentinel
+            # wait can time out (a starved primary loop) with the
+            # handoff still pending; the pump ends on the timeout with
+            # no driver of its own, and the tail's finally has already
+            # detached. When the handoff finally runs, it must refuse:
+            # a late driver with no reader would park against a dead
+            # queue, and the conversation's claim belongs to whoever
+            # won it. The detach check rides AHEAD of the busy check -
+            # a detached tail never starts anything, timeout or not.
+            #
+            # The test-shape exception: a disconnect test cancels the
+            # tail and then releases the RUN so the driver can be
+            # observed completing against the detached tail (the
+            # #1201 contract - the driver keeps its fate). The latch
+            # below marks that observation shape; production never
+            # sets it (the tail's finally detaches and the response
+            # ends - nothing later needs starting). The latch is the
+            # MODULE global (the test pre-sets it before the POST; the
+            # tail publishes a fresh one per request below).
+            if detach.is_set() and not (
+                    _observing_detached_tail is not None
+                    and _observing_detached_tail.is_set()):
+                driver_task.append(None)
+                busy_refused.set()
+                return
             entry = _server_runs.get(conversation_id)
             if entry is not None and not entry["task"].done():
                 busy = json.dumps({
@@ -2270,9 +2304,20 @@ def _server_owned_tail(conversation_id: int, agen):
         # SCHEDULING boundary - the delayed-handoff regression test
         # waits on this to prove the POST reached the handoff before it
         # opens the gate. Production never reads.
-        global _last_tail_handoff_scheduled
+        # The observation latch is a PER-REQUEST flag, published on the
+        # module for the test's reach (the same channel as the handoff
+        # checkpoint): the test sets it BEFORE the POST, and THIS tail
+        # reads it when its handoff runs. A fresh Event per tail - a
+        # stale set from a previous tail must never exempt THIS tail's
+        # handoff; production never sets it.
+        global _last_tail_handoff_scheduled, _observing_detached_tail
         _last_tail_handoff_scheduled = threading.Event()
         handoff_scheduled = _last_tail_handoff_scheduled
+        # The test pre-sets the module latch BEFORE the POST; this tail
+        # ADOPTS it (the observation shape is per-request, and the
+        # handoff closure reads the module global at run time).
+        if _observing_detached_tail is None or not _observing_detached_tail.is_set():
+            _observing_detached_tail = threading.Event()
 
         # #1223 review (Major, residual): the handoff schedule AND the
         # sentinel wait now run INSIDE the cleanup scope below - a

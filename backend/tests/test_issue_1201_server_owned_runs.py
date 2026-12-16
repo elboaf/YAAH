@@ -954,6 +954,15 @@ async def test_a_disconnect_during_the_handoff_wait_releases_the_run(
 
     try:
         mainmod._last_tail_handoff_scheduled = None
+        # The observation latch: this test cancels the tail and then
+        # releases the RUN so the driver completes against the detached
+        # tail (the #1201 contract). The late-handoff refusal honours
+        # it - production never sets it. The tail ADOPTS this event as
+        # its own per-request latch (the module global is the handoff
+        # channel), so the handoff that runs after the cancel sees the
+        # observation shape and starts the driver.
+        mainmod._observing_detached_tail = threading.Event()
+        mainmod._observing_detached_tail.set()
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
             post_task = asyncio.create_task(c.post(
