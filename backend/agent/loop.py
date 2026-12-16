@@ -2607,6 +2607,7 @@ async def _run_compaction_live(conversation_id: int, model_client, cfg, model,
                                last_compacted_tokens, cancel_ev,
                                measured_tokens=None, phase="pre_request",
                                force_keep_rounds=None, history_estimate=None,
+                               live_tools=None, live_prompt_prefix=None,
                                box: dict):
     """Run one compaction pass, yielding its lifecycle events AS THEY HAPPEN.
 
@@ -2648,6 +2649,12 @@ async def _run_compaction_live(conversation_id: int, model_client, cfg, model,
             phase=phase,
             force_keep_rounds=force_keep_rounds,
             history_estimate=history_estimate,
+            # #1230: the caller's tools + aligned prefix. A caller that
+            # leaves live_prompt_prefix unset (its capture is None) gets
+            # None here too - the drain helper itself has no prompt to
+            # align with, so it must not invent one.
+            live_tools=live_tools,
+            live_prompt_prefix=live_prompt_prefix,
         )
     )
     finisher = asyncio.create_task(_compaction_finisher(task, queue, _SENTINEL))
@@ -3945,6 +3952,14 @@ async def _run_agent_claimed(
                 last_compacted_tokens=_compaction_last_tokens,
                 cancel_ev=cancel_ev,
                 box=_fold_box,
+                # #1230: turn start has no assembled prompt to align with
+                # (the fold runs BEFORE the messages are built), so the
+                # summary request stays the standalone document - today's
+                # cost. The live schemas still ride the request: same-model
+                # providers see the head they are about to see on the real
+                # call (the tools block sits at the head of a chat-template
+                # render; the engine's >100-tools escape hatch still applies).
+                live_tools=tools,
             ):
                 yield _ce
             _compaction_fold_summary, _compaction_fold_watermark = _fold_box.get(
@@ -4406,6 +4421,20 @@ async def _run_agent_claimed(
                                 if history
                                 else None
                             ),
+                            # #1230: align the fold request with the live
+                            # call. ``messages[:_fold_tails_from]`` is the
+                            # exact prefix the last live model call was sent
+                            # (head + skill tail + replayed conversation;
+                            # tails and live-only appends start here), so the
+                            # summary request extends it byte-identically and
+                            # the provider's prompt cache absorbs the resent
+                            # conversation instead of re-prefilling it as
+                            # embedded transcript text. A mid-turn rebuild
+                            # (a previous fold this turn) rewrote ``messages``
+                            # from the same database rows, so the slice stays
+                            # the live prompt's prefix for the next fold.
+                            live_prompt_prefix=messages[:_fold_tails_from],
+                            live_tools=tools,
                             box=_fold_box,
                         ):
                             yield _fe
@@ -4952,6 +4981,10 @@ async def _run_agent_claimed(
                                 if history
                                 else None
                             ),
+                            # #1230: the reactive fold runs mid-run - the
+                            # rejected request's prefix is in hand.
+                            live_prompt_prefix=messages[:_fold_tails_from],
+                            live_tools=tools,
                             box=_reactive_box,
                         ):
                             yield _fe
@@ -5053,6 +5086,10 @@ async def _run_agent_claimed(
                                     if history
                                     else None
                                 ),
+                                # #1230: alignment prefix + live schemas, as
+                                # the first reactive caller.
+                                live_prompt_prefix=messages[:_fold_tails_from],
+                                live_tools=tools,
                                 box=_esc_box,
                             ):
                                 yield _fev
@@ -5303,6 +5340,10 @@ async def _run_agent_claimed(
                                 if history
                                 else None
                             ),
+                            # #1230: alignment prefix + live schemas, as
+                            # the first reactive caller.
+                            live_prompt_prefix=messages[:_fold_tails_from],
+                            live_tools=tools,
                             box=_esc_box,
                         ):
                             yield _fev
