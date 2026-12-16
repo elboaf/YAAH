@@ -897,7 +897,7 @@ async def test_a_sentinel_timeout_never_adopts_a_foreign_driver(
                 if scheduled is not None and scheduled.is_set():
                     break
                 await asyncio.sleep(0.01)
-            assert scheduled is not None, \
+            assert scheduled is not None and scheduled.is_set(), \
                 "the tail must publish its handoff-scheduling checkpoint"
             # NOW the foreign driver registers (the race: the first POST
             # claimed after both sends passed the early check).
@@ -1217,7 +1217,7 @@ async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, mon
                 if scheduled is not None and scheduled.is_set():
                     break
                 await asyncio.sleep(0.01)
-            assert scheduled is not None, \
+            assert scheduled is not None and scheduled.is_set(), \
                 "the tail must publish its handoff-scheduling checkpoint"
             assert await asyncio.to_thread(scheduled.wait, 5.0) is True, \
                 "this request's handoff must be scheduled before the gate opens"
@@ -1320,7 +1320,7 @@ async def test_a_disconnect_during_the_handoff_wait_releases_the_run(
                 if scheduled is not None and scheduled.is_set():
                     break
                 await asyncio.sleep(0.01)
-            assert scheduled is not None, \
+            assert scheduled is not None and scheduled.is_set(), \
                 "the tail must publish its handoff-scheduling checkpoint"
             # The client abandons the stream WHILE the handoff wait is
             # pending: the cancellation must reach the cleanup scope.
@@ -1426,7 +1426,7 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
                 if scheduled is not None and scheduled.is_set():
                     break
                 await asyncio.sleep(0.01)
-            assert scheduled is not None, \
+            assert scheduled is not None and scheduled.is_set(), \
                 "the tail must publish its handoff-scheduling checkpoint"
             # (2) The settlement runs NOW - while the handoff is still
             # gated, i.e. after the schedule, before the release. The
