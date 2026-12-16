@@ -6080,16 +6080,13 @@ async def _run_agent_claimed(
                         )
                     elif tc.get("id", "") in _batch_results:
                         # #1088: this read ran inside the concurrent batch -
-                        # take its already-collected result.
+                        # take its already-collected result. The guard
+                        # feed happens ONCE at the common tail below
+                        # (#1227 re-check: this branch used to feed too,
+                        # double-recording the same result - harmless
+                        # while record_result is digest-idempotent, but
+                        # the single record point is the contract).
                         result = _batch_results.pop(tc.get("id", ""))
-                        if _lg_state is not None:
-                            _lg_state.record_result(
-                                result,
-                                sig=_lg_state.call_sig(
-                                    (tc.get("function") or {}).get("name", ""),
-                                    (tc.get("function") or {}).get("arguments"),
-                                ),
-                            )
                     else:
                         # Access-mode gate (PLAN-access-modes.md). The mode is
                         # read ONCE here and passed in, so the request event
