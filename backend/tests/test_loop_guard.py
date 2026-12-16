@@ -448,3 +448,93 @@ async def test_disabled_guard_changes_nothing_and_counts_nothing(
             assert n == before_events.get(shape, 0), (
                 f"disabled guard must not count events ({model}/{shape})"
             )
+
+
+def test_mixed_step_repair_of_b_still_enforces_on_a():
+    # CodeRabbit round-2 follow-up: a repair retry of B sharing a step
+    # with repeated A calls must not suppress enforcement on A - the
+    # repair shield is scoped to the repairing signature only.
+    g = mk(level="full")
+    sig_a = ("bash", _canonical_args('{"command": "probe_a"}'))
+    sig_b = ("bash", _canonical_args('{"command": "probe_b"}'))
+    b_call = {
+        "id": "call_b", "type": "function",
+        "function": {"name": "bash", "arguments": '{"command": "probe_b"}'},
+    }
+    a_call = {
+        "id": "call_a", "type": "function",
+        "function": {"name": "bash", "arguments": '{"command": "probe_a"}'},
+    }
+    g.observe_step([b_call], "")
+    g.record_result({"error": "boom"}, sig=sig_b)
+    # MIXED step: B's repair retry first (B == prev, so it classifies
+    # as a repair), then A's identical run builds IN THE SAME STEP.
+    # The old whole-step flag suppressed the ladder for A too; the
+    # scoped shield lets A's identical verdict fire and arm narration.
+    v = g.observe_step([b_call, a_call, a_call, a_call], "")
+    assert g._repair_sig == ("bash:" + _canonical_args('{"command": "probe_b"}'))
+    assert v is not None and v["shape"] == "identical" and v["streak"] == 2
+    act = g.pending_action()
+    assert act is not None and act["action"] == "narrate"
+
+
+def test_changing_error_output_resets_streak():
+    # CodeRabbit round-2 follow-up: after the repair allowance is
+    # exhausted, a same-signature call whose ERROR output keeps
+    # changing (new offset in a stack trace) is new information - the
+    # streak must reset, not advance toward denial.
+    g = mk(level="full")
+    sig = _sig()
+    g.observe_step([bash("probe")], "")
+    g.record_result({"error": "boom at 10"}, sig=sig)
+    g.observe_step([bash("probe")], "")   # repair 1
+    g.record_result({"error": "boom at 11"}, sig=sig)
+    g.observe_step([bash("probe")], "")   # repair 2 (allowance spent)
+    g.record_result({"error": "boom at 12"}, sig=sig)
+    g.observe_step([bash("probe")], "")   # streak 1 - counted now
+    g.record_result({"error": "boom at 13"}, sig=sig)  # CHANGED error
+    # the change resets the streak: the next step is a fresh count
+    assert g._last_identical is None
+    g.observe_step([bash("probe")], "")
+    act = g.pending_action()
+    assert act is None  # fresh streak 1, far from the ladder
+
+
+def test_delegation_result_records_under_its_own_signature():
+    # CodeRabbit round-2 follow-up: spawn_agent outcomes feed the
+    # guard under the delegation's own signature - the digest lands,
+    # a sub-agent error does NOT arm a different call's repair gate,
+    # and a changed sub-agent outcome resets a repeated spawn streak.
+    g = mk(level="full")
+    spawn_call = {
+        "id": "call_s", "type": "function",
+        "function": {
+            "name": "spawn_agent",
+            "arguments": '{"agent_type": "explore", "prompt": "dig"}',
+        },
+    }
+    spawn_sig = g.call_sig("spawn_agent", spawn_call["function"]["arguments"])
+    other_sig = _sig()
+    g.observe_step([spawn_call], "")
+    # first delegation: sub-agent failed; stores the digest under the
+    # spawn signature, arms ONLY that signature's repair gate
+    g.record_result(
+        {"status": "error", "error": "sub died"},
+        sig=spawn_sig,
+    )
+    assert g._sig_results.get(spawn_sig) is not None
+    assert g._sig_repair.get(spawn_sig) == 0
+    assert g._sig_repair.get(other_sig) is None
+    # a different repeated call is unaffected by the sub-agent error
+    g.observe_step([bash("probe")], "")
+    g.record_result({"output": "ok", "exit_code": 0}, sig=other_sig)
+    v = g.observe_step([bash("probe")], "")
+    assert v is None or v["streak"] == 1  # plain first repeat
+    # same outcome again -> the spawn's own streak builds (streak 1)
+    v = g.observe_step([spawn_call], "")
+    assert v is None  # first repeat of the spawn signature
+    # outcome CHANGES (sub succeeded this time) -> spawn streak resets
+    g.record_result({"status": "completed", "output": "done"}, sig=spawn_sig)
+    assert g._last_identical is None or (
+        g._last_identical.get("signature", "").startswith("spawn_agent") is False
+    )

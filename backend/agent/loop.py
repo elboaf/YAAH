@@ -6528,11 +6528,22 @@ async def _run_agent_claimed(
                     # the in-flight set so the run's finally does not
                     # double-record it.
                     _track_tool_end(conversation_id, tc.get("id", ""))
-                    # F16: a sub-agent outcome never arms the parent's
-                    # repair gate - delegation results stay separate from
-                    # the parent call's result state.
+                    # F16: delegation results feed the guard under the
+                    # spawn's OWN signature - a sub-agent outcome never
+                    # touches a different call's repair gate or streak.
+                    # The transcript is per-run noise (ids/timestamps);
+                    # the stable summary is the outcome, so repeated
+                    # identical delegations with the same result still
+                    # classify as a loop while a changed outcome resets.
                     if _lg_state is not None:
-                        _lg_state.record_result(result, from_delegation=True)
+                        _lg_state.record_result(
+                            {k: v for k, v in result.items()
+                             if k != "transcript"},
+                            sig=_lg_state.call_sig(
+                                "spawn_agent",
+                                (tc.get("function") or {}).get("arguments"),
+                            ),
+                        )
                     summary = {
                         k: v for k, v in result.items() if k != "transcript"
                     }

@@ -229,6 +229,12 @@ class LoopGuardState:
         #   call's error must not open the repair gate for a DIFFERENT
         #   identical call (the shared flag let a sibling error exempt
         #   an unrelated repeat)
+        self._repair_sig: str | None = None
+        #   _sig_str form of the signature whose retry was classified
+        #   as a repair THIS step - enforcement suppression is scoped
+        #   to exactly that call (a mixed step with a repair of B and
+        #   a repeated A still enforces on A; the old whole-step flag
+        #   suppressed both)
         self.events: list[dict] = []  # in-turn detections (tests/meter)
         # --- phase 2 (#1226) enforcement bookkeeping ---
         self._nudges_this_turn = 0   # tier 1 cap (per turn)
@@ -236,8 +242,6 @@ class LoopGuardState:
         self._denied_this_turn = 0
         self._recovered_after_nudge = 0
         self._awaiting_recovery = False
-        self._step_is_repair = False  # the #985-instructed retry: never
-        #                               deny/stop a repair step
         self._stopped = False
         self._deny_next = False  # the NEXT result is the guard's own
         #                           denial: it must NOT arm the repair
@@ -281,7 +285,7 @@ class LoopGuardState:
             self._silent_steps_total += 1
 
         verdict: dict | None = None
-        self._step_is_repair = False
+        self._repair_sig = None
         if not narrated:
             # A narrated step's calls are never shape-observed: the
             # reset above already rebuilt nothing, and observing them
@@ -333,11 +337,15 @@ class LoopGuardState:
         level = self.cfg.get("level", "narrate")
         if (
             self._last_identical is None
-            or self._step_is_repair
             or self._silent_steps == 0
         ):
-            # narrators and repair runs are never enforced; the ladder
-            # only arms on a silent identical run
+            # narrators are never enforced; the ladder only arms on a
+            # silent identical run. A repair step shields only its own
+            # signature (checked below against the tracked call).
+            return None
+        if self._repair_sig == self._last_identical.get("signature"):
+            # the #985-instructed identical retry of the TRACKED call:
+            # never deny/stop a repair
             return None
         sig = self._last_identical["signature"]
         fn = sig.split(":", 1)[0]
@@ -475,7 +483,11 @@ class LoopGuardState:
                 # result - a sibling call's error can no longer open
                 # the repair gate for an unrelated repeated call.
                 self._sig_repair[sig] = self._sig_repair.get(sig, 0) + 1
-                self._step_is_repair = True
+                # Scoped to THIS call: only the repairing signature is
+                # shielded from enforcement this step (a mixed step
+                # with a repair of B and a repeated A still enforces
+                # on A - the old whole-step flag suppressed both).
+                self._repair_sig = _sig_str(sig)
             elif self._mutated:
                 # First identical repeat after a world change is the
                 # VERIFY step of fix-and-verify - grace, don't count.
@@ -537,7 +549,6 @@ class LoopGuardState:
         self,
         result: object,
         sig: tuple[str, str] | None = None,
-        from_delegation: bool = False,
     ) -> None:
         """Feed one executed tool result so the repair allowance can
         distinguish a legitimate identical retry from a blind one, and
@@ -547,16 +558,13 @@ class LoopGuardState:
         sig: the (tool, canonical-args) identity of the call that
         produced this result - the loop derives it via call_sig() so
         the key matches the detector's classification exactly. A
-        result fed without a key falls back to the legacy behavior
-        (repair bookkeeping only, no F7 comparison).
-
-        from_delegation: True for spawn_agent results - a sub-agent's
-        outcome is never the parent call's result, so it neither arms
-        the parent's repair gate nor resets the parent's streak (the
-        two paths stay separate, as the review finding requires).
+        result fed without a key falls back to legacy behavior
+        (bookkeeping only, no F7 comparison). spawn_agent results are
+        fed under the delegation's own signature - a sub-agent outcome
+        never touches a DIFFERENT call's repair gate or streak.
 
         With several calls per step, feed each call its own result -
-        unkeyed feeds fall back to repair-only bookkeeping.
+        unkeyed feeds fall back to bookkeeping-only.
         """
         if self._deny_next:
             # The guard's own denial: not a tool error the model should
@@ -569,8 +577,6 @@ class LoopGuardState:
             result.get("error")
             or result.get("exit_code") not in (None, 0, "0", False)
         )
-        if from_delegation:
-            return
         if sig is None:
             return
         digest = hashlib.sha1(
@@ -583,11 +589,14 @@ class LoopGuardState:
             # signature starts at 0 spent, a known one keeps its spent
             # budget (consecutive errors burn the same allowance).
             self._sig_repair[sig] = self._sig_repair.get(sig, 0)
-            return
-        # Success: the repair gate reopens fully for this signature,
-        # and the F7 comparison decides whether the identical streak
-        # survives (same content) or resets (the world moved).
-        self._sig_repair.pop(sig, None)
+        else:
+            # Success: the repair gate reopens fully for this
+            # signature.
+            self._sig_repair.pop(sig, None)
+        # F7 applies to BOTH outcomes: a same-signature result that
+        # CHANGED - error text included (a stack trace with a new
+        # offset is new information too) - resets the identical
+        # streak. Only an unchanged digest keeps the loop classified.
         if prior is not None and prior != digest and self._last_identical:
             # _last_identical["signature"] is already the _sig_str form
             cur = self._last_identical.get("signature", "")
