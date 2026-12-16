@@ -3348,6 +3348,19 @@ async def run_agent(
     # the admission window hits the exact signal this run reads - a
     # marker discarded mid-claim can no longer be missed.
     cancel_event: "asyncio.Event | None" = None,
+    # #1229 review (Major): when set, the CLAIM VERDICT is recorded on it
+    # before the first yield - set = the verdict is final (claimed = the
+    # run body proceeds; refused = lease-held or busy). The endpoint's
+    # admission wait reads it so a refused turn answers the POST with
+    # the real verdict instead of a run_started that never runs. A
+    # refused run never reaches the inner body, so its finally's pops
+    # never run - the verdict recorder does that cleanup on the refusal
+    # path instead.
+    claim_verdict: "asyncio.Event | None" = None,
+    # #1229 review: when set, the run body records the refusal REASON
+    # ("busy" or "lease_held") on it before yielding its refusal event,
+    # so the endpoint can answer the POST with the honest detail.
+    claim_refusal_kind: "list | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -3364,6 +3377,19 @@ async def run_agent(
         # set the reservation during the refusal window would be
         # re-adopted by the next turn's reservation and stop it too.
         _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            # #1229 review: record the refusal REASON + release the
+            # endpoint's verdict signal BEFORE the yield, then clean up
+            # the endpoint-side registration the inner finally never
+            # reaches: a refused run never entered the claimed body, so
+            # the marker discard and the loop registration (done after
+            # the claim below) need their refusal-path twins here.
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("lease_held")
+            claim_verdict.set()
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
         yield _ndjson(
             {
                 "type": "error",
@@ -3380,6 +3406,15 @@ async def run_agent(
         # Same discipline as the lease refusal above: this run never
         # started, so the reservation dies here (identity-guarded).
         _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            # #1229 review: refusal verdict for the endpoint's wait
+            # (same refusal-path cleanup as the lease branch above).
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("busy")
+            claim_verdict.set()
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
         yield _ndjson(
             {
                 "type": "error",
@@ -3389,6 +3424,15 @@ async def run_agent(
             }
         )
         return
+    if claim_verdict is not None:
+        # #1229 review: the claim SUCCEEDED - record it and release the
+        # endpoint's wait. The record is the verdict's SOURCE OF TRUTH:
+        # the live claim set is not (a fast run may claim, finish and
+        # release before the endpoint's wait resumes - reading the set
+        # then would misread a completed run as a refusal).
+        if claim_refusal_kind is not None:
+            claim_refusal_kind.append("claimed")
+        claim_verdict.set()
 
     # S10 (round-2 review, id 4796198612): registration happens only
     # AFTER the claim succeeds - a lease-refused or busy attempt must not
@@ -3467,6 +3511,10 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
             cancel_event=cancel_event,
+            # #1229 review: propagate the endpoint's claim verdict so
+            # a refusal inside the claimed body reaches the POST.
+            claim_verdict=claim_verdict,
+            claim_refusal_kind=claim_refusal_kind,
         ):
             # Record before publishing so socket and catch-up share the same
             # sequence. Never modify the initiating client's NDJSON line.
@@ -3565,6 +3613,12 @@ async def _run_agent_claimed(
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
     cancel_event: "asyncio.Event | None" = None,
+    # #1229 review: propagated from run_agent (the claim verdict /
+    # refusal reason the endpoint's admission wait reads). The inner
+    # generator never refuses - the claim already happened - so it only
+    # needs to accept them.
+    claim_verdict: "asyncio.Event | None" = None,
+    claim_refusal_kind: "list | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 

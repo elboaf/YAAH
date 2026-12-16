@@ -356,6 +356,11 @@ _live_generation: object | None = None
 # still start later and the client's retry meets the busy 409. A
 # module constant so a regression test can shrink it.
 _RUN_START_VERDICT_TIMEOUT = 10.0
+# #1229 review: the claim verdict is the run's FIRST awaits (the claim
+# transaction) - milliseconds in practice. A timeout here means the
+# claim path is wedged, not that the run failed: the honest answer is
+# run_started (the retry meets the busy 409), never a false refusal.
+_RUN_CLAIM_VERDICT_TIMEOUT = 10.0
 
 
 def teardown_started() -> bool:
@@ -1682,6 +1687,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     from backend.agent.loop import cancel_event_for_run
 
     run_cancel = cancel_event_for_run(conversation_id)
+    # #1229 review (Major): the claim verdict signal. The run body
+    # records its claim/refusal here before its first yield; the
+    # admission wait below reads it so a refused turn (a remote edit
+    # lease, or a scheduled run that won the claim during this POST's
+    # metadata wait) answers the requester instead of discarding its
+    # refusal inside the driver.
+    claim_verdict = asyncio.Event()
+    claim_refusal: list = []
     # Working directory for this turn (issue #8): the conversation row's
     # workspace — the same column the sidebar groups by, so a moved chat's
     # next message runs inside the workspace it was moved TO, and a stale
@@ -1749,7 +1762,13 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
                         persist_user=not body.resume,
                         model_override=turn_model, effort_override=turn_effort,
                         subagent_scope=subagent_scope,
-                        cancel_event=run_cancel)
+                        cancel_event=run_cancel,
+                        # #1229 review: the claim verdict the admission
+                        # wait below reads - a refused turn (lease-held
+                        # or busy) answers the POST instead of hiding
+                        # its refusal in a discarded driver yield.
+                        claim_verdict=claim_verdict,
+                        claim_refusal_kind=claim_refusal)
 
     # Cross-loop safety (#988 M8, preserved through the cutover): the
     # agent loop's primitives (cancel/steer events, ask-user futures)
@@ -1780,7 +1799,35 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         if verdict is RUN_SHUTTING_DOWN:
             raise HTTPException(
                 status_code=503, detail="server is shutting down")
-        return {"run_started": True}
+        # #1229 review: await the CLAIM verdict only (the claim is the
+        # run's first awaits - milliseconds; never the model work). The
+        # driver consumes the generator, so the verdict yield would
+        # otherwise be discarded and the refusal never reaches the
+        # requester. Request-scoped: the refusal is this POST's answer,
+        # not a conversation-wide terminal event.
+        try:
+            await asyncio.wait_for(claim_verdict.wait(),
+                                   timeout=_RUN_CLAIM_VERDICT_TIMEOUT)
+        except asyncio.TimeoutError:
+            # The driver has not claimed yet (wedged claim path): the
+            # run may still start - the client's retry meets the busy
+            # 409 (the same honest-refusal shape the cross-loop timeout
+            # uses). The driver task is untouched; its refusal (if any)
+            # stays visible to hub subscribers.
+            return {"run_started": True}
+        # The verdict record is the source of truth - NOT the live
+        # claim set: a fast run may claim, finish and release before
+        # this wait resumes, and reading the set then would misread a
+        # COMPLETED run as a refusal. The run body recorded "claimed"
+        # or the refusal kind on this request's own list.
+        _reason = (claim_refusal[0] if claim_refusal else "busy")
+        if _reason == "claimed":
+            return {"run_started": True}
+        raise HTTPException(
+            status_code=409,
+            detail=("a remote edit lease is active in this conversation"
+                    if _reason == "lease_held"
+                    else "a turn is already running in this conversation"))
 
     # LAN thread -> primary loop: the verdict crosses back through a
     # concurrent future (set on the primary loop, awaited here). A
@@ -1789,9 +1836,25 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # and the client's retry meets the busy 409.
     from concurrent.futures import Future as _CFuture
 
+    # #1229 review (Major): expiry and the handoff are ONE decision on
+    # shared admission state - both may "win" otherwise. The waiter
+    # claims the decision under this lock: whoever gets it first owns
+    # the outcome, the other backs off.
+    admission_lock = threading.Lock()
+    admission: dict = {"decided": False, "expired": False}
+
+    def _admission_expired() -> bool:
+        with admission_lock:
+            return admission["expired"] and not admission["decided"]
+
     verdict_future: _CFuture = _CFuture()
 
     def _handoff() -> None:
+        # The expiry may have won while this callback sat queued: the
+        # POST already answered 503, so admitting the run now would
+        # start a turn nobody asked for. Drop it instead.
+        if _admission_expired():
+            return
         try:
             verdict_future.set_result(
                 start_server_run(conversation_id, _run_factory))
@@ -1803,6 +1866,8 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     except RuntimeError:
         # The primary loop closed between the check and the call
         # (shutdown): the run cannot bind there; refuse honestly.
+        with admission_lock:
+            admission["decided"] = True
         raise HTTPException(
             status_code=503, detail="server is shutting down")
     try:
@@ -1811,13 +1876,25 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             timeout=_RUN_START_VERDICT_TIMEOUT,
         )
     except asyncio.TimeoutError:
+        with admission_lock:
+            # Expiry claims the decision; a handoff that already won
+            # (decided) keeps its verdict - this request is refused by
+            # timeout either way, but a LATE handoff must never admit.
+            admission["decided"] = True
+            admission["expired"] = True
         raise HTTPException(
             status_code=503, detail="server did not confirm the run start")
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001 - the handoff failed on the primary
+        with admission_lock:
+            admission["decided"] = True
         raise HTTPException(
             status_code=500, detail=f"could not start the run: {e}")
+    with admission_lock:
+        # Publication won the race: the decision is final, a queued
+        # expiry can no longer discard it.
+        admission["decided"] = True
     if verdict is RUN_BUSY:
         raise HTTPException(
             status_code=409, detail="conversation already running")

@@ -198,12 +198,16 @@ async def test_local_events_reach_hub_subscriber(_clean_hub, _clean_runs, monkey
 
     hub_mod.subscribe(cid, {"send": send, "conversation_id": cid})
 
+    async def fake_claim(cid_):
+        # #1229: the real claim adds the conversation to _running_convs
+        # (the endpoint's claim-verdict read checks that set); the stub
+        # must match the real claim's observable state.
+        loop_mod._running_convs.add(cid_)
+        return True
+
     async def fake_claimed(*args, **kwargs):
         yield loop_mod._ndjson({"type": "text", "text": "hello"})
         yield loop_mod._ndjson({"type": "done"})
-
-    async def fake_claim(cid_):
-        return True
 
     monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_claimed)
     monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease", fake_claim)
@@ -555,3 +559,130 @@ async def test_remote_tape_served_while_the_peer_is_offline(_clean_hub, _clean_r
     finally:
         scheduler_mod._tape_buffers.pop(key, None)
         save_config(saved_cfg)
+
+
+# --------------------------------------------------------------------------
+# 8. #1229 review: the claim verdict reaches the POSTING client. The
+#    endpoint awaits the CLAIM verdict (never the model work) and
+#    answers the refusal itself - request-scoped, not a conversation-
+#    wide terminal event.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_busy_refusal_reaches_the_posting_client(
+        _clean_hub, _clean_runs, monkeypatch):
+    """A scheduled run wins the claim during the POST's metadata wait:
+    the POST must answer 409 with the busy detail instead of a
+    run_started for a turn that never runs."""
+    import backend.main as mainmod
+    from backend.db.database import RemoteProtocolError
+
+    cid = await create_conversation("1203-busy-verdict")
+
+    meta_gate = asyncio.Event()
+
+    async def gated_meta(conversation_id_arg):
+        await meta_gate.wait()
+        return {"workspace": "", "chat_type": "chat"}
+
+    monkeypatch.setattr(mainmod, "get_conversation_meta", gated_meta)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    # The claim is REFUSED busy: the conversation is already claimed
+    # (the scheduled-run shape) when the run body checks.
+    async def busy_claim(conversation_id):
+        return False
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        busy_claim)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        post = asyncio.create_task(
+            c.post(f"/api/agent/{cid}", json={"message": "go", "workspace": ""}))
+        # Let the POST park at the metadata gate (past the early check),
+        # then release: the claim refuses and the verdict must reach
+        # THIS request.
+        for _ in range(200):
+            if cid in loop_mod._reserved_cancel_events:
+                break
+            await asyncio.sleep(0.01)
+        meta_gate.set()
+        res = await asyncio.wait_for(post, timeout=10)
+        assert res.status_code == 409, res.text
+        assert "already running" in res.json()["detail"], res.text
+
+    assert cid not in loop_mod._server_runs, \
+        "a refused admission must not publish a registry entry"
+    assert not loop_mod.agent_is_running(cid), "no claim may be held"
+
+
+@pytest.mark.asyncio
+async def test_lease_refusal_reaches_the_posting_client(
+        _clean_hub, _clean_runs, monkeypatch):
+    """The remote-edit-lease refusal (the #1229 anchor case): a local
+    send against a chat with an active remote lease gets the refusal on
+    the POST, not a run_started whose claim_refused yield the driver
+    discards."""
+    import backend.main as mainmod
+    from backend.db.database import RemoteProtocolError
+
+    cid = await create_conversation("1203-lease-verdict")
+
+    async def lease_held(conversation_id):
+        raise RemoteProtocolError("lease_held")
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        lease_held)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+        assert res.status_code == 409, res.text
+        assert "lease" in res.json()["detail"], res.text
+
+    assert cid not in loop_mod._server_runs
+    assert not loop_mod.agent_is_running(cid)
+    # The refusal-path cleanup left no residue for the next turn.
+    assert cid not in loop_mod._reserved_cancel_events
+
+
+@pytest.mark.asyncio
+async def test_successful_claim_still_answers_run_started(
+        _clean_hub, _clean_runs, monkeypatch):
+    """The happy path is untouched: a claimed run answers
+    {"run_started": True} immediately - the wait covers the claim
+    only, never the model work."""
+    import backend.main as mainmod
+
+    cid = await create_conversation("1203-claimed-ok")
+    release = asyncio.Event()
+
+    async def held_run(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            await release.wait()
+            yield '{"type": "text", "text": "ok"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr("backend.main.run_agent", held_run)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+        assert res.status_code == 200, res.text
+        assert res.json() == {"run_started": True}
+        # The POST returned while the run is still held: the wait did
+        # NOT wait for the run.
+        assert loop_mod.agent_is_running(cid)
+    release.set()
+    for _ in range(200):
+        if not loop_mod.agent_is_running(cid):
+            break
+        await asyncio.sleep(0.01)
