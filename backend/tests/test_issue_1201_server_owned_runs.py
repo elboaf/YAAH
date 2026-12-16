@@ -712,6 +712,123 @@ async def test_a_competing_desktop_post_is_refused_busy_not_adopted(
         holder_task.cancel()
 
 
+async def test_a_sentinel_timeout_never_adopts_a_foreign_driver(
+        _clean_runs, monkeypatch):
+    """#1223 review round 3 (bot follow-up, Major): the sentinel wait can
+    time out while the tail is STILL ATTACHED (a starved primary loop).
+    The old shape's pump then polled the SHARED registry and could adopt a
+    FOREIGN driver - another POST's live run - holding this stream open
+    until the unrelated run finished. The timeout path now waits on THIS
+    response's handoff sentinel and reads only this response's cell: with
+    the handoff still gated, the stream ends with the exhaustion ERROR -
+    never the foreign driver, never a silent EOF. The wait_for is the
+    discriminator: the OLD shape adopted the foreign driver and hung here
+    until it finished."""
+    cid = await create_conversation("1201-timeout-no-adoption")
+    import backend.main as mainmod
+
+    primary = asyncio.new_event_loop()
+    # The gate: the primary thread waits HERE before entering run_forever -
+    # the handoff is SCHEDULED but cannot run, so the tail's sentinel wait
+    # times out with the handoff still pending (the starvation shape).
+    gate = threading.Event()
+
+    def _run_primary():
+        asyncio.set_event_loop(primary)
+        gate.wait(timeout=15)
+        primary.run_forever()
+
+    thread = threading.Thread(target=_run_primary, daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    # Shrink the budgets: the timeout path is otherwise a 10s wait.
+    # (raising=False: against a pre-constant tree the budgets simply
+    # stay at their defaults - the test still exercises the path.)
+    monkeypatch.setattr(mainmod, "_HANDOFF_SENTINEL_TIMEOUT", 0.3,
+                        raising=False)
+    monkeypatch.setattr(mainmod, "_HANDOFF_FALLBACK_WINDOW", 0.3,
+                        raising=False)
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        # Never consumed: the handoff is gated, so no driver starts.
+        if False:  # pragma: no cover
+            yield ""
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The production shape: the observation latch must be CLEAR for this
+    # tail (a previous test may have left the module global set; this
+    # tail would ADOPT a set latch and bypass the detach refusal).
+    mainmod._observing_detached_tail = None
+    # Clear any checkpoint a PREVIOUS request published: this test must
+    # wait for THIS request's handoff-scheduling event, not break on a
+    # stale set one (which would seed the foreign claim before the
+    # POST's early check and 409 it).
+    mainmod._last_tail_handoff_scheduled = None
+
+    # The FOREIGN driver's holder: created now (a live task the old
+    # shape's registry poll could adopt), but registered in the dict
+    # only AFTER the POST passes the endpoint's early check - the race
+    # shape: both sends pass the check before either claims.
+    holder_task = asyncio.ensure_future(asyncio.sleep(30))
+
+    try:
+        async with AsyncClient(
+                transport=ASGITransport(app=app, raise_app_exceptions=True),
+                base_url="http://127.0.0.1:8765") as c:
+            post_task = asyncio.create_task(c.post(
+                f"/api/agent/{cid}",
+                json={"message": "go", "workspace": ""}))
+            # Wait for THIS request's handoff-scheduling checkpoint: the
+            # tail has scheduled the handoff and is parked in the
+            # sentinel wait (the primary thread is still gated).
+            scheduled = None
+            for _ in range(200):
+                scheduled = mainmod._last_tail_handoff_scheduled
+                if scheduled is not None and scheduled.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert scheduled is not None, \
+                "the tail must publish its handoff-scheduling checkpoint"
+            # NOW the foreign driver registers (the race: the first POST
+            # claimed after both sends passed the early check).
+            loop_mod._running_convs.add(cid)
+            loop_mod._server_runs[cid] = {"task": holder_task,
+                                          "event": asyncio.Event()}
+            # The exhaustion error surfaces out of the stream. The OLD
+            # shape adopted the foreign driver and hung until it
+            # finished, so wait_for firing with TimeoutError (not
+            # RuntimeError) is the red signal.
+            with pytest.raises(RuntimeError, match="not published within"):
+                await asyncio.wait_for(post_task, timeout=8)
+        # The foreign driver is untouched: still live, still the registry
+        # entry, claim still held by the foreign run.
+        assert loop_mod._server_runs[cid]["task"] is holder_task, \
+            "the timing-out stream must never replace the foreign entry"
+        assert not holder_task.done(), \
+            "the timing-out stream must never adopt (or end) the foreign driver"
+        assert loop_mod.agent_is_running(cid), \
+            "the foreign run's claim must survive the refusal"
+    finally:
+        holder_task.cancel()
+        loop_mod._server_runs.pop(cid, None)
+        loop_mod._running_convs.discard(cid)
+        mainmod._observing_detached_tail = None
+        gate.set()
+        # Drain the loop BEFORE stopping it: the scheduled handoff task
+        # was queued while the thread was gated; stopping now would
+        # leave it pending and the coroutine warns 'never awaited'.
+        # The probe is queued AFTER the task-creation callback (FIFO),
+        # so when it fires the handoff has already run (it refuses -
+        # the tail is detached - and sets the sentinel; no awaits).
+        handoff_ran = threading.Event()
+        primary.call_soon_threadsafe(handoff_ran.set)
+        assert await asyncio.to_thread(handoff_ran.wait, 5), \
+            "the scheduled handoff must run before the loop stops"
+        primary.call_soon_threadsafe(primary.stop)
+        await asyncio.to_thread(thread.join, 5)
+        primary.close()
+
+
 async def test_a_driver_published_during_shutdown_is_refused(_clean_runs, monkeypatch):
     """#1223 review (Major, residual): a driver published DURING
     shutdown settlement escapes it - the snapshot was already taken, so

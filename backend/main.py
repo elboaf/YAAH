@@ -361,6 +361,13 @@ _last_tail_handoff_scheduled: threading.Event | None = None
 # starting). Published on the module for the test's reach.
 _observing_detached_tail: threading.Event | None = None
 
+# #1223 review round 3 (bot follow-up, Major): the handoff's sentinel-
+# wait budget and the pump's fallback window, as module constants so a
+# regression test can shrink them (the timeout path is otherwise a
+# 10-second wait). Production shapes unchanged.
+_HANDOFF_SENTINEL_TIMEOUT = 10.0
+_HANDOFF_FALLBACK_WINDOW = 2.0
+
 
 def teardown_started() -> bool:
     """Has the CURRENT lifespan begun stopping services?
@@ -2038,7 +2045,7 @@ def _server_owned_tail(conversation_id: int, agen):
                 # instead of looping on a dead executor.
                 return
 
-    async def _pump(driver_task) -> None:
+    async def _pump(task_cell, handoff_ready) -> None:
         """Wait for the driver's end and close the queue. The driver task
         owns the run; this pump only learns when it finished. The task
         lives on the PRIMARY loop, so its done-future is awaited from
@@ -2054,32 +2061,54 @@ def _server_owned_tail(conversation_id: int, agen):
         delayed driver (entry not yet published) could be cut short
         before the run emitted anything. ``start_server_run`` now
         publishes the entry SYNCHRONOUSLY, so the handle is the task
-        itself from the first moment; the poll remains only as a bounded
-        fallback for a handoff that has not run yet, and exhaustion is
-        an error, never a silent EOF."""
+        itself from the first moment.
+
+        #1223 review round 3 (bot follow-up, Major): the bounded
+        fallback no longer polls the SHARED registry either - it waits
+        on THIS response's handoff sentinel (``_ready``, set by the
+        handoff's finally AFTER it published or refused into the
+        ``driver_task`` cell) and then reads the cell. The registry
+        read was the adoption vector: a sentinel timeout with a
+        FOREIGN driver live (another POST's run) let the poll select
+        that driver and hold this stream open until the unrelated run
+        finished. The cell can only ever hold THIS response's handoff
+        result; exhaustion stays an error, never a silent EOF."""
         try:
-            task = driver_task
+            task = task_cell[0] if task_cell else None
             if task is None:
                 # #1223 review (Major): a BUSY refusal or a cancelled
                 # handoff - this response started no driver (the busy
                 # line is already on the queue, or detach was set).
                 # End the stream here: the busy reader exits on the
                 # queue's close; the cancelled handoff must never fall
-                # into the registry poll below and adopt a FOREIGN
-                # driver's task.
+                # into the fallback below and adopt a FOREIGN driver's
+                # task.
                 if busy_refused.is_set():
                     return
-                # Handoff not yet run (defensive: the production path
-                # passes the task directly). Bounded wait for the
-                # synchronous registry publish; exhaustion is an ERROR -
-                # a missing entry must never be read as completion.
-                from backend.agent.loop import server_run_task
-
-                for _ in range(200):
-                    task = server_run_task(conversation_id)
-                    if task is not None:
-                        break
-                    await asyncio.sleep(0.01)
+                # #1223 review round 3 (bot follow-up, Major): the
+                # sentinel timed out while the tail is STILL ATTACHED -
+                # the handoff has not run (or ran without publishing).
+                # Wait for THIS response's handoff outcome on the
+                # per-response sentinel (set by the handoff's finally
+                # AFTER it published or refused into the cell), then
+                # read the CELL - never the shared registry. The old
+                # registry poll was the adoption vector: a FOREIGN
+                # driver (another POST's live run) got selected here and
+                # this stream stayed open until the unrelated run
+                # finished. The cell can only ever hold THIS response's
+                # handoff result: None after the sentinel = the handoff
+                # refused or published nothing. Exhaustion stays an
+                # ERROR, never a silent EOF.
+                await asyncio.to_thread(handoff_ready.wait,
+                                        _HANDOFF_FALLBACK_WINDOW)
+                # A handoff that ran DURING the fallback window may
+                # have refused (busy or detach): its refusal ends the
+                # stream cleanly (the busy line is on the queue; the
+                # detach refusal closed it) - never read that as the
+                # exhaustion error below.
+                if busy_refused.is_set():
+                    return
+                task = task_cell[0] if task_cell else None
                 if task is None:
                     raise RuntimeError(
                         "server-run driver task not published within the handoff window")
@@ -2357,7 +2386,7 @@ def _server_owned_tail(conversation_id: int, agen):
                     # delayed-handoff test waits here before opening the
                     # gate).
                     handoff_scheduled.set()
-                    await asyncio.to_thread(_ready.wait, 10.0)
+                    await asyncio.to_thread(_ready.wait, _HANDOFF_SENTINEL_TIMEOUT)
             else:
                 # Tests hand over a not-yet-running loop: the primary thread
                 # is blocked in run_forever, so hand the driver over with
@@ -2385,7 +2414,7 @@ def _server_owned_tail(conversation_id: int, agen):
                     # #1223 review (Minor, test-shape): same scheduling
                     # announcement as the running-loop branch above.
                     handoff_scheduled.set()
-                    await asyncio.to_thread(_ready.wait, 10.0)
+                    await asyncio.to_thread(_ready.wait, _HANDOFF_SENTINEL_TIMEOUT)
             # The handle: whatever the handoff published (the sentinel
             # wait above guarantees it ran in the not-yet-running
             # branch; the pump's defensive poll covers a delayed handoff
@@ -2402,7 +2431,7 @@ def _server_owned_tail(conversation_id: int, agen):
             # with no reader while holding its claim. The handoff task's
             # own cleanup (_drive_and_signal) detaches when IT is
             # cancelled.
-            pump = asyncio.create_task(_pump(driver_task[0] if driver_task else None))
+            pump = asyncio.create_task(_pump(driver_task, _ready))
             pump_task.append(pump)
             while True:
                 try:
