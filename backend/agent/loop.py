@@ -5282,6 +5282,7 @@ async def _run_agent_claimed(
                     )
             _lg_note = None
             _lg_deny_calls: set[str] = set()
+            _lg_act_verdict: dict | None = None
             _lg_stop = None
             # The action decision runs EVERY step: verdict objects
             # freeze at their fire-time streak, so the ladder (deny at
@@ -5670,6 +5671,58 @@ async def _run_agent_claimed(
             # every other tool stays sequential (v1 contract).
             spawn_calls = [tc for tc in tool_calls if tc["function"]["name"] == "spawn_agent"]
             regular_calls = [tc for tc in tool_calls if tc["function"]["name"] != "spawn_agent"]
+
+            # #1227 tier-2/3 seam: a spawn_agent marked by the guard is
+            # denied BEFORE launch. Delegations used to run to completion
+            # even when marked - the regular seam's denial branch is
+            # unreachable for spawns (they are partitioned out above), so
+            # the deny set was never consulted on this path. A denied
+            # delegation emits no tool_start (it never launched) and gets
+            # a synthetic tool row in the same persist shape the healthy
+            # path uses, so the assistant/tool protocol pair stays valid;
+            # note_denied() keeps the meter's denied_calls count honest
+            # for spawns too.
+            for _spawn_deny in [
+                tc for tc in spawn_calls if tc.get("id", "") in _lg_deny_calls
+            ]:
+                spawn_calls.remove(_spawn_deny)
+                _lg_state.note_denied()
+                _sd_summary = {
+                    "error": _lg_state.deny_message(_lg_act_verdict or {})
+                }
+                _sd_str = _clip_result_str(_sd_summary)
+                await add_message(
+                    conversation_id,
+                    "tool",
+                    _sd_str,
+                    tool_calls=[{
+                        "id": _spawn_deny.get("id", ""),
+                        "name": "spawn_agent",
+                    }],
+                    tool_call_id=_spawn_deny.get("id", ""),
+                    sub_agent_transcript=_sd_summary | {"transcript": None},
+                    duration_ms=0,
+                )
+                # The result is persisted - drop it from the in-flight
+                # set so the run's finally does not double-record it
+                # (same #1056 contract as the healthy spawn tail).
+                _track_tool_end(conversation_id, _spawn_deny.get("id", ""))
+                yield _ndjson(
+                    {
+                        "type": "tool_result",
+                        "name": "spawn_agent",
+                        "result": _sd_summary,
+                        "call_id": _spawn_deny.get("id", ""),
+                        "duration_ms": 0,
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": _spawn_deny.get("id", ""),
+                        "content": _sd_str,
+                    }
+                )
 
             # Execute each regular tool call in order (#1088: contiguous
             # read-only runs execute concurrently inside the loop body).

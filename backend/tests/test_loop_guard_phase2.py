@@ -414,3 +414,155 @@ async def test_narrate_default_never_denies_or_stops(tmp_path, monkeypatch):
     assert sum(
         1 for e in events if e["type"] == "loop_guard"
     ) == 1
+
+
+# ------------------------------------------------------------- spawn seam (F12)
+
+
+def spawn(sig="research", ident=None):
+    return {
+        "id": ident or f"call_spawn_{sig}",
+        "type": "function",
+        "function": {
+            "name": "spawn_agent",
+            "arguments": json.dumps({"agent_type": "explore", "prompt": sig}),
+        },
+    }
+
+
+def spawn_scripts(n):
+    """n silent identical spawn_agent steps (the delegation loop shape).
+
+    The PROMPT stays constant (identical signature for the guard); only
+    the call id varies, the way a real model numbers its calls."""
+    return [
+        [{"type": "tool_calls", "tool_calls": [spawn("research", ident=f"call_sp_{i}")]}]
+        for i in range(n)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tier2_denies_a_marked_spawn_before_launch(tmp_path, monkeypatch):
+    """A spawn_agent marked by the guard must be denied BEFORE the
+    delegation launches: no tool_start, no spawn_batch entry, synthetic
+    tool row persisted (the regular seam's denial branch is unreachable
+    for spawns - they are partitioned out first)."""
+    from backend.db.database import get_messages
+
+    force_level(monkeypatch, "full")
+
+    launched: list[list[dict]] = []
+
+    async def fake_spawn_batch(batch_calls, *args, **kwargs):
+        launched.append(list(batch_calls))
+        return {
+            c["call_id"]: {"status": "completed", "output": "sub done"}
+            for c in batch_calls
+        }
+
+    from backend.agent import subagents as subagents_mod
+    monkeypatch.setattr(subagents_mod, "spawn_batch", fake_spawn_batch)
+
+    # streak N = call N+1 under shipped 2,3,8: call 3 narrates (and the
+    # nudge fires), call 4 crosses deny_after and must be denied.
+    scripts = spawn_scripts(4) + [
+        [{"type": "content", "text": "Done."}]
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="tier2 deny spawn"
+    )
+
+    assert any(e["type"] == "done" for e in events)
+    # only 3 delegations EVER launch - the marked 4th never does
+    assert sum(len(b) for b in launched) == 3, (
+        "the denied spawn_agent must not reach spawn_batch"
+    )
+    # no tool_start for the denied call (it never launched)
+    starts = [
+        e for e in events
+        if e["type"] == "tool_start" and e.get("name") == "spawn_agent"
+    ]
+    assert len(starts) == 3
+
+    # the model SAW the synthetic denial on the next model call
+    assert any(
+        "Blocked by loop guard" in json.dumps(c) for c in calls[4:]
+    )
+
+    # persisted as the real tool row (protocol stays valid)
+    rows = await get_messages(cid)
+    tool_rows = [r for r in rows if r["role"] == "tool"]
+    assert len(tool_rows) == 4
+    assert "Blocked by loop guard" in tool_rows[3]["content"]
+
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.deny_steps") == 1
+    assert diff.get("actions.denied_calls") == 1
+
+
+@pytest.mark.asyncio
+async def test_two_identical_spawns_in_one_step_denied_pre_launch(tmp_path, monkeypatch):
+    """Same-signature marking on the spawn seam: two IDENTICAL spawns
+    in the deny step are both marked and both denied before launch -
+    neither delegation ever reaches spawn_batch."""
+    from backend.db.database import get_messages
+
+    force_level(monkeypatch, "full")
+
+    launched: list[list[dict]] = []
+
+    async def fake_spawn_batch(batch_calls, *args, **kwargs):
+        launched.append(list(batch_calls))
+        return {
+            c["call_id"]: {"status": "completed", "output": "sub done"}
+            for c in batch_calls
+        }
+
+    from backend.agent import subagents as subagents_mod
+    monkeypatch.setattr(subagents_mod, "spawn_batch", fake_spawn_batch)
+
+    # steps 1-3: one identical spawn each (nudge fires at streak 2);
+    # step 4: TWO identical spawns (streak 3 and 4) - both cross
+    # deny_after=3 and share one signature, so both get marked.
+    scripts = spawn_scripts(3) + [
+        [{"type": "tool_calls", "tool_calls": [
+            spawn("research", ident="call_sp_3a"),
+            spawn("research", ident="call_sp_3b"),
+        ]}],
+        [{"type": "content", "text": "Done."}],
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="spawn pair deny"
+    )
+
+    assert any(e["type"] == "done" for e in events)
+    # exactly the three pre-threshold delegations ever launch
+    all_launched = [c["call_id"] for b in launched for c in b]
+    assert all_launched == ["call_sp_0", "call_sp_1", "call_sp_2"]
+    # no tool_start for either denied spawn (neither launched)
+    starts = [
+        e for e in events
+        if e["type"] == "tool_start" and e.get("name") == "spawn_agent"
+    ]
+    assert len(starts) == 3
+
+    # both synthetic denials persisted as real tool rows
+    rows = await get_messages(cid)
+    tool_rows = [r for r in rows if r["role"] == "tool"]
+    assert len(tool_rows) == 5
+    assert all(
+        "Blocked by loop guard" in r["content"] for r in tool_rows[3:]
+    )
+
+    # the model saw both denials on the next model call
+    assert any(
+        "Blocked by loop guard" in json.dumps(c) for c in calls[4:]
+    )
+
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.deny_steps") == 1
+    assert diff.get("actions.denied_calls") == 2
