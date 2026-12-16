@@ -1,0 +1,416 @@
+"""#1225 loop guard, phase 1: silent tool-call loop DETECTOR (dry-run).
+
+Watch-only. This module classifies degenerate repetition in the agent
+step loop and counts events; it changes NO behavior - no execution,
+history, or transcript changes. The enforcement tiers (force-narrate,
+deny, stop) are #1226 and stay gated on a week of this module's firing
+data.
+
+Evidence (2026-12 DB audit of all 155 qwen4 conversations): 19 of them
+contained a run of >=10 byte-identical consecutive tool calls (extreme:
+x876 identical greps under 946 consecutive empty-narration turns);
+roughly 3,940 identical-consecutive calls across the corpus. Empty
+narration is a model trait, not a harness convention (qwen4 86% of
+assistant turns carry no text vs glm 55% / deepseek 25%), and the loops
+hide inside those silent stretches.
+
+Three loop shapes, all present in the audit:
+
+- identical:  the same (tool, canonical args) call re-issued while the
+  previous result was a SUCCESS (nothing in the world changed).
+- alternation: period-2 ping-pong between two non-mutating calls
+  (conv 1765: nine turns of ``ls Interface/`` /
+  ``ls Interface/Interface``, a command that only ever errors).
+- silent-drift: N consecutive steps with empty narration (the
+  small-variant drift shape - conv 1818 re-read lines 393-396 one line
+  apart 130+ times - never repeats byte-exactly, so only the narration
+  floor sees it).
+
+False-positive controls (the repair path is LOAD-BEARING):
+
+- an identical call right after an ERRORED result is a legitimate
+  repair - the #985 empty-args self-correcting error INSTRUCTS the
+  model to retry the identical call unchanged - so repairs consume a
+  repair allowance before they start counting;
+- any mutating call (edit/write/create/delete/move) between identical
+  calls resets every counter: edit -> pytest -> pytest -> pytest is
+  healthy; pytest x16 with no edit between is conv 1807's loop;
+- read -> edit -> read (the verify-after-fix rhythm) must NOT count as
+  alternation: the intervening call being mutating resets instead;
+- narrated steps never count: a model explaining itself is not
+  thrashing, whatever its call pattern looks like.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from collections import deque
+
+from backend.agent.config import load_config
+from backend.db.database import open_db
+
+log = logging.getLogger("yaah.loop_guard")
+
+METER_KEY = "loop_guard_meter"
+
+#: Calls that change the world - they reset every counter (the
+#: fix-and-verify rhythm is the healthiest pattern a loop can show).
+MUTATING_TOOLS = frozenset(
+    {"edit_file", "write_file", "create_file", "delete_file", "move_file"}
+)
+
+#: Never counted regardless of shape (a repeated question is a retry
+#: against a human, not a machine loop).
+EXEMPT_TOOLS = frozenset({"ask_user", "exit_plan"})
+
+#: Keys understood in the ``loop_guard`` config block (and mergeable
+#: per-model via ``model_loop_guard``).
+_CFG_KEYS = (
+    "enabled",
+    "narrate_after",
+    "silent_narrate_after",
+    "repair_allowance",
+    "disabled_providers",
+)
+
+_CFG_DEFAULTS: dict = {
+    "enabled": True,
+    # identical repeats (with success results) counted before the shape
+    # fires: 2 == the 3rd identical call.
+    "narrate_after": 2,
+    # consecutive empty-narration steps before the drift floor fires.
+    # TO CALIBRATE from dry-run data before #1226 ships enforcement:
+    # healthy coderabbit chats showed silent streaks of 30-460 while
+    # still making progress, so 25 is deliberately conservative for a
+    # watch-only phase.
+    "silent_narrate_after": 25,
+    # identical retries allowed right after an errored result before
+    # they start counting (#985's self-correcting error tells the model
+    # to retry the identical call unchanged).
+    "repair_allowance": 2,
+    # provider prefixes ("ollama", "llamacpp", ...) with the guard off.
+    "disabled_providers": [],
+}
+
+
+def resolve_loop_guard_config(model: str = "", cfg: dict | None = None) -> dict:
+    """Merge the loop-guard config: defaults < global block < per-model.
+
+    Precedence mirrors ``_resolve_max_steps`` (per-model beats global).
+    A provider prefix in ``disabled_providers`` forces ``enabled`` off.
+    """
+    cfg = cfg if cfg is not None else load_config()
+    merged = dict(_CFG_DEFAULTS)
+
+    block = cfg.get("loop_guard")
+    if isinstance(block, dict):
+        merged.update({k: v for k, v in block.items() if k in _CFG_KEYS})
+
+    per_model = cfg.get("model_loop_guard")
+    if isinstance(per_model, dict) and model:
+        entry = per_model.get(model)
+        if isinstance(entry, dict):
+            merged.update({k: v for k, v in entry.items() if k in _CFG_KEYS})
+
+    provider = model.partition("::")[0] if "::" in model else ""
+    disabled = merged.get("disabled_providers")
+    if provider and isinstance(disabled, list) and provider in disabled:
+        merged["enabled"] = False
+    # Clamp: narrate_after must be >=1 (0 would fire on the grace
+    # branch itself); the others just need to be non-negative.
+    try:
+        merged["narrate_after"] = max(1, int(merged["narrate_after"]))
+        merged["silent_narrate_after"] = max(
+            1, int(merged["silent_narrate_after"])
+        )
+        merged["repair_allowance"] = max(
+            0, int(merged["repair_allowance"])
+        )
+    except (TypeError, ValueError):
+        pass
+    return merged
+
+
+def _canonical_args(raw: str | None) -> str:
+    """Stable fingerprint of a call's arguments.
+
+    JSON-parsed, key-sorted, whitespace-insensitive; strings over 200
+    chars collapse to a content hash so two different file *contents*
+    compare equal (the file path still distinguishes them).
+    """
+    raw = raw or ""
+    try:
+        obj = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return re.sub(r"\s+", " ", raw).strip()[:200]
+
+    def walk(v):
+        if isinstance(v, str):
+            v = re.sub(r"\s+", " ", v).strip()
+            if len(v) > 200:
+                return "sha1:" + hashlib.sha1(
+                    v.encode("utf-8", "replace")
+                ).hexdigest()[:16]
+            return v
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        return v
+
+    try:
+        return json.dumps(
+            walk(obj), sort_keys=True, separators=(",", ":")
+        )[:512]
+    except (TypeError, ValueError):
+        return re.sub(r"\s+", " ", raw).strip()[:200]
+
+
+def _sig_str(sig: tuple[str, str]) -> str:
+    return f"{sig[0]}:{sig[1]}"
+
+
+class LoopGuardState:
+    """Turn-scoped detector state. Created once per turn, OUTSIDE the
+    step loop (same placement rule as ``_reactive_folds_this_turn`` -
+    a per-step reset would let every tool step start a fresh budget)."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self._prev: "deque[tuple[str, str]]" = deque(maxlen=2)
+        self._streak = 0          # identical repeats beyond the first
+        self._alt = 0             # period-2 alternation repeats
+        self._silent_steps = 0    # consecutive steps with empty narration
+        self._silent_steps_total = 0
+        self._mutated = False     # a mutating call landed since the
+        #                           last identical-repeat count
+        self._last_errored = False
+        self._repair_used = 0
+        self.events: list[dict] = []  # in-turn detections (tests/meter)
+
+    # -- observation ---------------------------------------------------
+
+    def observe_step(self, tool_calls: list | None, narration: str) -> dict | None:
+        """Observe one step (its calls + narration). Dry-run: returns a
+        detection dict on the step that crosses a threshold, else None.
+        Never mutates anything the caller owns."""
+        narrated = bool((narration or "").strip())
+        if narrated:
+            # A model explaining itself is not thrashing - reset the
+            # whole classification, not just the silence counter.
+            self._streak = 0
+            self._alt = 0
+            self._silent_steps = 0
+            self._repair_used = 0
+            self._mutated = False
+            self._last_errored = False
+            self._prev.clear()
+        else:
+            self._silent_steps += 1
+            self._silent_steps_total += 1
+
+        verdict: dict | None = None
+        for tc in tool_calls or []:
+            v = self._observe_call(tc)
+            if v is not None and verdict is None:
+                verdict = v
+
+        if verdict is None and not narrated:
+            if self._silent_steps == int(self.cfg["silent_narrate_after"]):
+                verdict = {
+                    "shape": "silent-drift",
+                    "streak": self._silent_steps,
+                    "signature": "",
+                }
+        if verdict is not None:
+            verdict["muted_streak"] = self._silent_steps
+            self.events.append(verdict)
+        return verdict
+
+    def _observe_call(self, tc: dict) -> dict | None:
+        fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+        name = fn.get("name") or ""
+        if not name:
+            return None
+        if name in EXEMPT_TOOLS:
+            # A repeated question is a retry against a human - and the
+            # ANSWER is new information, so whatever identical call
+            # follows it is legitimate. Reset the shape counters; the
+            # signature deque is left alone (exempt calls are never
+            # appended to it).
+            self._streak = 0
+            self._alt = 0
+            self._mutated = False
+            self._repair_used = 0
+            return None
+        sig = (name, _canonical_args(fn.get("arguments")))
+        narrate_after = int(self.cfg["narrate_after"])
+
+        if name in MUTATING_TOOLS:
+            # World changed: every counter resets (fix-and-verify
+            # rhythm), and the signature history is dropped so the call
+            # AFTER the mutation starts clean too.
+            self._streak = 0
+            self._alt = 0
+            self._silent_steps = 0
+            self._mutated = True
+            self._repair_used = 0
+            self._prev.clear()
+            self._prev.append(sig)
+            return None
+
+        prev1 = self._prev[-1] if self._prev else None
+        prev2 = self._prev[-2] if len(self._prev) >= 2 else None
+        verdict = None
+
+        if sig == prev1:
+            if self._last_errored and self._repair_used < int(
+                self.cfg["repair_allowance"]
+            ):
+                # #985 contract: identical retry after an error is the
+                # INSTRUCTED repair - spend the allowance, don't count.
+                self._repair_used += 1
+            elif self._mutated:
+                # First identical repeat after a world change is the
+                # VERIFY step of fix-and-verify - grace, don't count.
+                self._mutated = False
+                self._streak = 0
+            elif self._streak == 0:
+                # First repeat after a divergence starts a fresh count.
+                self._streak = 1
+            else:
+                self._streak += 1
+            if self._streak == narrate_after:
+                verdict = {
+                    "shape": "identical",
+                    "streak": self._streak,
+                    "signature": _sig_str(sig),
+                }
+        elif prev2 == sig and sig != prev1:
+            # Period-2 ping-pong. (A mutating call between the two
+            # sides cannot reach here: the mutating branch drops the
+            # signature history, so the next call diverges into the
+            # reset branch instead - read -> edit -> read never counts.)
+            self._alt += 1
+            if self._alt == narrate_after:
+                verdict = {
+                    "shape": "alternation",
+                    "streak": self._alt,
+                    "signature": (
+                        f"{_sig_str(sig)}<>{_sig_str(prev1)}"
+                        if prev1 else _sig_str(sig)
+                    ),
+                }
+        else:
+            self._streak = 0
+            self._alt = 0
+
+        self._prev.append(sig)
+        return verdict
+
+    # -- result feedback -----------------------------------------------
+
+    def record_result(self, result: object) -> None:
+        """Feed the step-loop's tool result so the repair allowance can
+        distinguish a legitimate identical retry from a blind one.
+        With several calls per step, feed the LAST executed result -
+        good enough for dry-run classification."""
+        errored = isinstance(result, dict) and bool(
+            result.get("error")
+            or result.get("exit_code") not in (None, 0, "0", False)
+        )
+        self._last_errored = errored
+        if not errored:
+            self._repair_used = 0
+
+    # -- meter flush ----------------------------------------------------
+
+    def turn_summary(self) -> dict:
+        """Turn-level counters for the meter. Shape events are counted
+        per-event by ``record_event``; this carries the denominators."""
+        return {
+            "turns": 1,
+            "silent_steps_total": self._silent_steps_total,
+        }
+
+
+async def _bump_meter(model: str, patch: dict) -> None:
+    """Best-effort app_meta meter update. The meter must never break a
+    turn: every failure is swallowed (logged at debug). Patch values
+    are ints (added) or dicts of int (per-key added). Uses open_db so
+    the connection CLOSES - a bare get_db() leaks a worker thread that
+    hangs interpreter shutdown in the test suite."""
+    try:
+        async with open_db() as db:
+            row = await (
+                await db.execute(
+                    "SELECT value FROM app_meta WHERE key = ?", (METER_KEY,)
+                )
+            ).fetchone()
+            try:
+                meter = json.loads(row[0]) if row else {}
+            except Exception:
+                meter = {}
+            slot = meter.setdefault(model or "?", {})
+            for k, v in patch.items():
+                if isinstance(v, dict):
+                    bucket = slot.setdefault(k, {})
+                    if not isinstance(bucket, dict):
+                        # a previous write crashed mid-shape: reseed it
+                        bucket = slot[k] = {}
+                    for kk, vv in v.items():
+                        bucket[kk] = bucket.get(kk, 0) + vv
+                else:
+                    current = slot.get(k, 0)
+                    slot[k] = current + v if isinstance(current, int) else v
+            await db.execute(
+                "INSERT INTO app_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (METER_KEY, json.dumps(meter)),
+            )
+            await db.commit()
+    except Exception:  # noqa: BLE001 - watch-only: never break a turn
+        log.debug("loop guard meter update failed", exc_info=True)
+
+
+async def record_event(
+    verdict: dict, *, conversation_id: int, model: str
+) -> None:
+    """Count one detection event (per shape, per model). Fires at the
+    threshold CROSSING only, so a long loop logs once, not per call."""
+    shape = verdict.get("shape", "?")
+    log.info(
+        "loop guard: %s (streak=%s) conv=%s model=%s sig=%.120s",
+        shape,
+        verdict.get("streak"),
+        conversation_id,
+        model,
+        verdict.get("signature", ""),
+    )
+    await _bump_meter(model, {"events": {shape: 1}})
+
+
+async def flush_turn_summary(
+    state: "LoopGuardState", *, conversation_id: int, model: str
+) -> None:
+    """Persist the turn-level counters from the run's finally block, so
+    a consumer disconnect mid-loop still lands the dry-run data."""
+    await _bump_meter(model, state.turn_summary())
+
+
+async def read_meter() -> dict:
+    """Read the meter back (tests + ops one-liner). Uses open_db so the
+    connection closes (see _bump_meter)."""
+    async with open_db() as db:
+        row = await (
+            await db.execute(
+                "SELECT value FROM app_meta WHERE key = ?", (METER_KEY,)
+            )
+        ).fetchone()
+    try:
+        return json.loads(row[0]) if row else {}
+    except Exception:
+        return {}

@@ -57,6 +57,21 @@ DEFAULTS = {
     # model's own stop). True = the ycode parity default; a flaky provider
     # fails OPEN (the turn still completes) rather than wedging.
     "completion_verifier": True,
+    # #1225 phase 1: silent tool-call loop detector, watch-only (dry run).
+    # Counts degenerate repetition events per model into app_meta
+    # (loop_guard_meter); enforcement tiers are #1226, gated on a week
+    # of this meter's firing data. Per-model overrides via
+    # "model_loop_guard": {"ollama::Model": {...}} (model > global).
+    # Ops: sqlite ~/.yaah/agent.db "select value from app_meta where
+    # key='loop_guard_meter'".
+    "loop_guard": {
+        "enabled": True,
+        "narrate_after": 2,
+        "silent_narrate_after": 25,
+        "repair_allowance": 2,
+        "disabled_providers": [],
+    },
+    "model_loop_guard": {},
     # Last workspace chosen in the sidebar, so it survives app restarts.
     "last_workspace": "",
     # Interface scale for the whole UI (CSS zoom on the app root). The

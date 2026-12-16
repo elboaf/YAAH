@@ -36,6 +36,7 @@ from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
 from backend.agent import goal as goal_mod
+from backend.agent import loop_guard as _loop_guard
 from backend.agent.config import load_config, save_config
 from backend.agent.imagedata import load_data_url
 from backend.agent import skills as skill_registry
@@ -3578,6 +3579,20 @@ async def _run_agent_claimed(
         _live_model = (
             model_override or (conv or {}).get("context_model") or ""
         )
+
+    # #1225 phase 1: the loop guard is watch-only - it classifies silent
+    # tool-call repetition and counts events, never blocks. Config is
+    # resolved once per turn (per-model > global, mirrors
+    # _resolve_max_steps precedence), gated on the RESOLVED live model
+    # so the meter attributes events to the model that served them.
+    # The state object is created HERE, outside the step loop, with the
+    # same turn-scoped-budget rule as _reactive_folds_this_turn (#1207
+    # review: a per-step reset lets every tool step start a fresh
+    # budget); it is consumed at the tool seam below.
+    _lg_cfg = _loop_guard.resolve_loop_guard_config(_live_model)
+    _lg_state = (
+        _loop_guard.LoopGuardState(_lg_cfg) if _lg_cfg["enabled"] else None
+    )
     # #950: resolve the compaction model from context_model (the model the
     # prompt size was measured on) first, matching the engine's fallback chain.
     # The old chain read the pinned conv["model"], which diverges from the
@@ -5230,6 +5245,20 @@ async def _run_agent_claimed(
             tool_calls = state["tool_calls"]
             finish_reason = state["finish"]
 
+            # #1225 (watch-only): classify the step's calls before any
+            # execution. A detection changes nothing here - it is logged
+            # and counted; enforcement is #1226.
+            if _lg_state is not None:
+                _lg_verdict = _lg_state.observe_step(
+                    tool_calls, assistant_content
+                )
+                if _lg_verdict is not None:
+                    await _loop_guard.record_event(
+                        _lg_verdict,
+                        conversation_id=conversation_id,
+                        model=_live_model,
+                    )
+
             # #207: the whole channel is gated on voice.say_emissions —
             # off means no prompt section, no `say` event, no fallback.
             # Tag-stripping above is NOT gated: stray tags never become
@@ -5900,6 +5929,8 @@ async def _run_agent_claimed(
                         # #1088: this read ran inside the concurrent batch -
                         # take its already-collected result.
                         result = _batch_results.pop(tc.get("id", ""))
+                        if _lg_state is not None:
+                            _lg_state.record_result(result)
                     else:
                         # Access-mode gate (PLAN-access-modes.md). The mode is
                         # read ONCE here and passed in, so the request event
@@ -6028,6 +6059,12 @@ async def _run_agent_claimed(
                 # set BEFORE the result row persists so a teardown between
                 # here and the add_message below cannot double-record it.
                 _track_tool_end(conversation_id, tc.get("id", ""))
+                # #1225: feed the guard the executed result so the repair
+                # allowance can tell an instructed identical retry
+                # (#985) from a blind one. One step of lag when several
+                # calls share a step - acceptable for dry-run counting.
+                if _lg_state is not None:
+                    _lg_state.record_result(result)
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
@@ -6481,6 +6518,19 @@ async def _run_agent_claimed(
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     finally:
+        # #1225: land the turn's dry-run counters on every exit path -
+        # a consumer disconnect mid-loop must not lose the observation
+        # data. Best-effort: a meter failure must never mask the
+        # original exit or break teardown.
+        if _lg_state is not None:
+            try:
+                await _loop_guard.flush_turn_summary(
+                    _lg_state,
+                    conversation_id=conversation_id,
+                    model=_live_model,
+                )
+            except Exception:  # noqa: BLE001 - watch-only
+                log.debug("loop guard flush failed", exc_info=True)
         try:
             if not file_summary_emitted:
                 # If the stream was disconnected/closed, there may be nobody
