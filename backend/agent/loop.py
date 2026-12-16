@@ -3579,6 +3579,23 @@ async def _run_agent_claimed(
         _live_model = (
             model_override or (conv or {}).get("context_model") or ""
         )
+        _route_provider = ""
+
+    # Guard identity: provider::model, so `model_loop_guard["ollama::X"]`
+    # overrides and `disabled_providers` actually match, and two
+    # providers serving the same model id meter separately (#1227).
+    # _resolve_call_cfg stores the BARE model id and keeps the routing
+    # provider in active_provider - recombine them here. Bare-id chats
+    # get the ambient default provider; a failed resolution falls back
+    # to the raw override string.
+    try:
+        _lg_provider = str(_route_cfg.get("active_provider") or "")
+    except Exception:  # noqa: BLE001
+        _lg_provider = ""
+    if _live_model and "::" not in _live_model and _lg_provider:
+        _lg_identity = f"{_lg_provider}::{_live_model}"
+    else:
+        _lg_identity = _live_model
 
     # #1225 phase 1: the loop guard is watch-only - it classifies silent
     # tool-call repetition and counts events, never blocks. Config is
@@ -3589,7 +3606,7 @@ async def _run_agent_claimed(
     # same turn-scoped-budget rule as _reactive_folds_this_turn (#1207
     # review: a per-step reset lets every tool step start a fresh
     # budget); it is consumed at the tool seam below.
-    _lg_cfg = _loop_guard.resolve_loop_guard_config(_live_model)
+    _lg_cfg = _loop_guard.resolve_loop_guard_config(_lg_identity)
     _lg_state = (
         _loop_guard.LoopGuardState(_lg_cfg) if _lg_cfg["enabled"] else None
     )
@@ -5261,7 +5278,7 @@ async def _run_agent_claimed(
                     await _loop_guard.record_event(
                         _lg_verdict,
                         conversation_id=conversation_id,
-                        model=_live_model,
+                        model=_lg_identity,
                     )
             _lg_note = None
             _lg_deny_calls: set[str] = set()
@@ -5276,26 +5293,55 @@ async def _run_agent_claimed(
                 if _lg_act is not None:
                     if _lg_act["action"] == "narrate":
                         _lg_note = _lg_state.note_nudged()
+                        await _loop_guard.record_action(
+                            _lg_act["action"],
+                            _lg_act["verdict"],
+                            conversation_id=conversation_id,
+                            model=_lg_identity,
+                        )
                     elif _lg_act["action"] in ("deny", "stop"):
                         # stop ALSO denies this step's call: the turn
                         # is ending, the call must not execute first
                         # (the stop check runs at the end of the step).
-                        _fn = _lg_act["verdict"].get(
-                            "signature", ""
-                        ).split(":", 1)[0]
+                        # Match by SIGNATURE, not tool name (#1227): a
+                        # new bash command riding along with a denied
+                        # probe is a distinct call and must not be
+                        # denied. The live streak (not the frozen
+                        # fire-time verdict) rides the action so the
+                        # denial message counts repeats, not "?" (#1227).
+                        _sig = _lg_act["verdict"].get("signature", "")
+                        # the signature is "<tool>:<canonical-args>" -
+                        # split at the tool/args boundary, NOT any colon
+                        # inside the JSON args.
+                        _sig_parts = _sig.split(":", 1)
+                        _fn = _sig_parts[0]
+                        _arg_part = _sig_parts[1] if len(_sig_parts) > 1 else ""
+                        _lg_act_verdict = dict(_lg_act["verdict"])
                         for _tc in tool_calls or []:
-                            if (
-                                (_tc.get("function") or {}).get("name")
-                            ) == _fn:
-                                _lg_deny_calls.add(_tc.get("id", ""))
+                            if (_tc.get("function") or {}).get("name") != _fn:
+                                continue
+                            if _arg_part and _arg_part != _loop_guard._canonical_args(
+                                (_tc.get("function") or {}).get("arguments")
+                            ):
+                                continue  # distinct args, same tool: NOT denied
+                            _lg_deny_calls.add(_tc.get("id", ""))
+                        if _lg_state._last_identical:
+                            _lg_act_verdict["streak"] = int(
+                                _lg_state._last_identical["streak"]
+                            )
                         if _lg_act["action"] == "stop":
-                            _lg_stop = _lg_act["verdict"]
-                    await _loop_guard.record_action(
-                        _lg_act["action"],
-                        _lg_act["verdict"],
-                        conversation_id=conversation_id,
-                        model=_live_model,
-                    )
+                            _lg_stop = _lg_act_verdict
+                        # #1227: enforcement is counted only when the
+                        # loop APPLIES it - a no-tool step past the
+                        # threshold no longer counts a deny that
+                        # denied nothing.
+                        if _lg_deny_calls:
+                            await _loop_guard.record_action(
+                                _lg_act["action"],
+                                _lg_act_verdict,
+                                conversation_id=conversation_id,
+                                model=_lg_identity,
+                            )
 
             # #207: the whole channel is gated on voice.say_emissions —
             # off means no prompt section, no `say` event, no fallback.
@@ -5670,7 +5716,13 @@ async def _run_agent_claimed(
             _batch_of: list = [None] * len(regular_calls)
             _i = 0
             while _i < len(regular_calls):
-                if _batchable(regular_calls[_i]):
+                # #1227: a call marked for denial never joins the
+                # concurrent batch - executing it there wastes the I/O
+                # and its result gets discarded at the denial branch.
+                if _batchable(regular_calls[_i]) and (
+                    regular_calls[_i].get("id", "")
+                    not in _lg_deny_calls
+                ):
                     _run = [regular_calls[_i]]
                     _j = _i + 1
                     while _j < len(regular_calls) and _batchable(regular_calls[_j]):
@@ -6462,8 +6514,32 @@ async def _run_agent_claimed(
                 )
                 async for _fev in _finalize_file_changes():
                     yield _fev
-                yield _ndjson({"type": "say", "text": _lg_reason})
+                if _say_emissions_enabled():
+                    yield _ndjson({"type": "say", "text": _lg_reason})
                 yield _ndjson({"type": "error", "message": _lg_reason})
+                # #1227: hand off queued work exactly like the
+                # budget-exhaustion tail below - a message queued after
+                # the last tool-result drain would otherwise never
+                # auto-send (the run returns before the boundary drain).
+                for _inj in await _take_injections(conversation_id):
+                    yield _ndjson({
+                        "type": "user_injected",
+                        "text": _inj["text"],
+                        "id": _inj["id"],
+                        "images": _inj.get("images", []),
+                        "attachments": _inj.get("attachments", []),
+                        "skills": _inj.get("skills", []),
+                    })
+                _lg_remaining = _handoff_end_items(
+                    conversation_id,
+                    workspace=turn_workspace,
+                    model_override=model_override,
+                    effort_override=effort_override,
+                    subagent_scope=subagent_scope,
+                    fire_after_release=True,
+                )
+                if _lg_remaining and not cancel_ev.is_set():
+                    yield _ndjson({"type": "queued_autosend", "items": _lg_remaining})
                 return
 
         budget_msg = _step_budget_message(max_steps)
@@ -6609,7 +6685,7 @@ async def _run_agent_claimed(
                 await _loop_guard.flush_turn_summary(
                     _lg_state,
                     conversation_id=conversation_id,
-                    model=_live_model,
+                    model=_lg_identity,
                 )
             except Exception:  # noqa: BLE001 - watch-only
                 log.debug("loop guard flush failed", exc_info=True)

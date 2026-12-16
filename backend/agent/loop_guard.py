@@ -140,18 +140,21 @@ def resolve_loop_guard_config(model: str = "", cfg: dict | None = None) -> dict:
         merged["enabled"] = False
     # Clamp: narrate_after must be >=1 (0 would fire on the grace
     # branch itself); the others just need to be non-negative.
-    try:
-        merged["narrate_after"] = max(1, int(merged["narrate_after"]))
-        merged["silent_narrate_after"] = max(
-            1, int(merged["silent_narrate_after"])
-        )
-        merged["repair_allowance"] = max(
-            0, int(merged["repair_allowance"])
-        )
-        merged["deny_after"] = max(1, int(merged["deny_after"]))
-        merged["stop_after"] = max(1, int(merged["stop_after"]))
-    except (TypeError, ValueError):
-        pass
+    # Each threshold validates INDEPENDENTLY - one bad value (e.g. a
+    # null in config.json) falls back to its default without dragging
+    # the other valid overrides down with it.
+    _clamp_spec = (
+        ("narrate_after", 1),
+        ("silent_narrate_after", 1),
+        ("repair_allowance", 0),
+        ("deny_after", 1),
+        ("stop_after", 1),
+    )
+    for _key, _floor in _clamp_spec:
+        try:
+            merged[_key] = max(_floor, int(merged[_key]))
+        except (TypeError, ValueError):
+            merged[_key] = _CFG_DEFAULTS[_key]
     if merged.get("level") not in _VALID_LEVELS:
         merged["level"] = "narrate"
     return merged
@@ -168,11 +171,17 @@ def _canonical_args(raw: str | None) -> str:
     try:
         obj = json.loads(raw) if raw.strip() else {}
     except Exception:
-        return re.sub(r"\s+", " ", raw).strip()[:200]
+        # Non-JSON: hash the COMPLETE raw text, never a truncated or
+        # whitespace-collapsed form - `grep 'a  b'` and `grep 'a b'`
+        # are different commands and must stay different.
+        return "sha1:" + hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:32]
 
     def walk(v):
         if isinstance(v, str):
-            v = re.sub(r"\s+", " ", v).strip()
+            # String VALUES are preserved verbatim (whitespace is
+            # content); only long strings collapse to a content hash
+            # (the file path still distinguishes them). The complete
+            # hash covers the whole string, not a prefix.
             if len(v) > 200:
                 return "sha1:" + hashlib.sha1(
                     v.encode("utf-8", "replace")
@@ -187,9 +196,9 @@ def _canonical_args(raw: str | None) -> str:
     try:
         return json.dumps(
             walk(obj), sort_keys=True, separators=(",", ":")
-        )[:512]
+        )
     except (TypeError, ValueError):
-        return re.sub(r"\s+", " ", raw).strip()[:200]
+        return "sha1:" + hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:32]
 
 
 def _sig_str(sig: tuple[str, str]) -> str:
@@ -230,6 +239,10 @@ class LoopGuardState:
         self._last_identical: dict | None = None  # CURRENT identical
         #   run info (signature + live streak) - verdict objects freeze
         #   at their fire-time streak, the ladder needs the live one
+        self._drift_recorded = False  # the silent-drift crossing for
+        #   the CURRENT silent streak has already been recorded (the
+        #   >= crossing check + this latch keep it a once-per-streak
+        #   event that no call-shape verdict can swallow)
 
     # -- observation ---------------------------------------------------
 
@@ -248,6 +261,7 @@ class LoopGuardState:
             self._mutated = False
             self._last_errored = False
             self._consec_denied = 0
+            self._drift_recorded = False
             self._last_identical = None
             self._prev.clear()
             if self._awaiting_recovery:
@@ -260,18 +274,37 @@ class LoopGuardState:
 
         verdict: dict | None = None
         self._step_is_repair = False
-        for tc in tool_calls or []:
-            v = self._observe_call(tc)
-            if v is not None and verdict is None:
-                verdict = v
+        if not narrated:
+            # A narrated step's calls are never shape-observed: the
+            # reset above already rebuilt nothing, and observing them
+            # would immediately re-arm the streak the reset just
+            # cleared (a narrated step with identical calls is an
+            # explanation, not a loop).
+            for tc in tool_calls or []:
+                v = self._observe_call(tc)
+                if v is not None and verdict is None:
+                    verdict = v
 
-        if verdict is None and not narrated:
-            if self._silent_steps == int(self.cfg["silent_narrate_after"]):
-                verdict = {
+            # Drift crossing is recorded INDEPENDENTLY of the
+            # call-shape verdict: an identical verdict on the same step
+            # must not swallow the drift event (the next step is
+            # already past the threshold, so a `==` check would never
+            # see the crossing again).
+            if (
+                self._silent_steps >= int(self.cfg["silent_narrate_after"])
+                and self._drift_recorded is False
+            ):
+                self._drift_recorded = True
+                drift = {
                     "shape": "silent-drift",
                     "streak": self._silent_steps,
                     "signature": "",
                 }
+                self.events.append(drift)
+                if verdict is None:
+                    verdict = drift
+        else:
+            self._drift_recorded = False
         if verdict is not None:
             verdict["muted_streak"] = self._silent_steps
             self.events.append(verdict)
@@ -303,13 +336,22 @@ class LoopGuardState:
         if fn in MUTATING_TOOLS:
             return None
         streak = int(self._last_identical["streak"])
+        # The ladder reads its own docstring's promise: narration gets
+        # its chance FIRST. Deny/stop only arm once a nudge has fired
+        # for this run, so equal-or-lower deny_after/stop_after
+        # thresholds can never stop the turn before the model was ever
+        # asked to explain itself. The shipped 2,3,8 sequence is
+        # untouched (narrate fires well before deny there).
+        nudged = self._nudges_this_turn >= 1
         if (
             level == "full"
+            and nudged
             and streak >= int(self.cfg["stop_after"])
         ):
             return {"action": "stop", "verdict": dict(self._last_identical)}
         if (
             level == "full"
+            and nudged
             and streak >= int(self.cfg["deny_after"])
         ):
             return {"action": "deny", "verdict": dict(self._last_identical)}
@@ -383,7 +425,13 @@ class LoopGuardState:
             self._mutated = False
             self._repair_used = 0
             self._consec_denied = 0
+            self._drift_recorded = False
             self._last_identical = None
+            # The answer is new information: the signature history from
+            # BEFORE the question must not feed the period-2 match
+            # against calls AFTER it (A, B, ask_user, A must not read
+            # as B<>A alternation).
+            self._prev.clear()
             return None
         sig = (name, _canonical_args(fn.get("arguments")))
         narrate_after = int(self.cfg["narrate_after"])
@@ -507,6 +555,12 @@ async def _bump_meter(model: str, patch: dict) -> None:
     hangs interpreter shutdown in the test suite."""
     try:
         async with open_db() as db:
+            # #1227: take the write transaction BEFORE the read - the
+            # meter is a read-modify-write of one JSON row, and two
+            # turns that read the same value would drop one
+            # increment. BEGIN IMMEDIATE is the repo's own pattern for
+            # read-modify-write helpers (backend/db/database.py).
+            await db.execute("BEGIN IMMEDIATE")
             row = await (
                 await db.execute(
                     "SELECT value FROM app_meta WHERE key = ?", (METER_KEY,)

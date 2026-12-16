@@ -215,6 +215,17 @@ def test_pending_action_never_touches_repairs_or_mutations():
     g.observe_step([bash("probe")], "")
     g.record_result({"error": "boom"})
     act = g.pending_action()
+    # The ladder arms, but NARRATION GOES FIRST (#1227): even though
+    # the counted repeats are past deny_after, deny/stop only arm
+    # after a nudge has fired for this run.
+    assert act is not None and act["action"] == "narrate"
+    g.note_nudged()
+    # the nudge resets the silent counter by design: the ladder
+    # re-arms from the repeats that follow it
+    for _ in range(3):
+        g.observe_step([bash("probe")], "")
+        g.record_result({"error": "boom"})
+    act = g.pending_action()
     assert act is not None and act["action"] == "deny"
 
     # a mutating call in the loop resets everything

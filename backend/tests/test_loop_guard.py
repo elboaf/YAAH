@@ -51,10 +51,24 @@ def fire(steps_args, narration="", **over):
 # ------------------------------------------------------------- canonical args
 
 
-def test_canonical_args_ignores_whitespace_and_key_order():
-    a = _canonical_args('{"command": "grep  x", "path": "f.py"}')
+def test_canonical_args_ignores_json_syntax_and_key_order():
+    # JSON syntax (whitespace between tokens) and key order normalize;
+    # whitespace INSIDE string values is content and stays distinct
+    # (`grep 'a  b'` != `grep 'a b'` - CodeRabbit #1227).
+    a = _canonical_args('{ "command": "grep x", "path": "f.py" }')
     b = _canonical_args('{"path":"f.py","command":"grep x"}')
     assert a == b
+    c = _canonical_args('{"command": "grep  x"}')
+    d = _canonical_args('{"command": "grep x"}')
+    assert c != d
+
+
+def test_canonical_args_differs_past_the_old_slice():
+    # The old 512-char slice made arguments equal when they differed
+    # only past the cut; equality now covers the complete form.
+    a = _canonical_args('{"content": "' + "y" * 190 + 'ZZZ"}')
+    b = _canonical_args('{"content": "' + "y" * 190 + 'QQQ"}')
+    assert a != b
 
 
 def test_canonical_args_hashes_long_strings():
@@ -67,7 +81,12 @@ def test_canonical_args_hashes_long_strings():
 
 
 def test_canonical_args_fallback_on_invalid_json():
-    assert _canonical_args("not json{") == "not json{"
+    # Non-JSON falls back to a hash of the COMPLETE raw text - equal
+    # inputs stay equal, distinct inputs (including whitespace-only
+    # differences) stay distinct.
+    assert _canonical_args("not json{") == _canonical_args("not json{")
+    assert _canonical_args("a  b") != _canonical_args("a b")
+    assert _canonical_args(None) == _canonical_args("")
 
 
 # ------------------------------------------------------------- config
@@ -131,7 +150,7 @@ def test_narrated_steps_reset_everything():
     g = mk()
     verdicts = []
     for s in steps:
-        v = g.observe_step([] if s == "narrated" else s, "" if s == "narrated" else "thinking about it")
+        v = g.observe_step([] if s == "narrated" else s, "thinking about it" if s == "narrated" else "")
         if v is not None:
             verdicts.append(v)
     assert verdicts == []
@@ -223,13 +242,16 @@ def test_narration_turn_off_drift_floor():
 
 def test_exempt_ask_user_resets_shape_counters():
     # A repeated question is a human retry, and the ANSWER is new
-    # information: identical calls around it must not accumulate.
+    # information: identical calls around it must not accumulate, and
+    # the PRE-question signature history must not feed the post-answer
+    # period-2 match either (CodeRabbit #1227: clear _prev on reset).
     steps = [
         [bash("probe")],
         [bash("probe")],                      # streak 1
         [{"id": "q", "type": "function",
           "function": {"name": "ask_user", "arguments": "{}"}}],
-        [bash("probe")],                      # fresh count, streak 1
+        [bash("probe")],                      # fresh history, no match
+        [bash("probe")],                      # first repeat, streak 1
         [bash("probe")],                      # streak 2 -> fire HERE
     ]
     verdicts = fire(steps)
