@@ -3131,7 +3131,13 @@ export function RemoteTranscriptDialog({
     // the clean-completion path retires exactly this card below.
     // Cleared on answer/tool_result delivery, so a live question of a
     // NEWER turn is never touched (only this send's own card id).
-    let openedQuestionCallId: string | null = null
+    //
+    // #1223 review round 3 (bot follow-up): a SET, not one id - one
+    // turn can ask several questions, and tracking only the first
+    // left the second card visible after completion when both
+    // results were dropped. Every ask_user start this send delivers
+    // joins the set; the completion path retires the whole set.
+    const openedQuestionCallIds = new Set<string>()
     const workspace = remoteConversationWorkspace ?? ""
     useAgent.setState((s) => ({
       messagesByConv: {
@@ -3210,9 +3216,7 @@ export function RemoteTranscriptDialog({
             question?: string
             options?: Array<{ label: string; description?: string }>
           }
-          if (openedQuestionCallId === null) {
-            openedQuestionCallId = ev.call_id ?? ''
-          }
+          openedQuestionCallIds.add(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion({
             callId: ev.call_id ?? '',
             question: a.question ?? '',
@@ -3247,9 +3251,7 @@ export function RemoteTranscriptDialog({
           }
         }
         if (ev.name === 'ask_user') {
-          if ((ev.call_id ?? '') === openedQuestionCallId) {
-            openedQuestionCallId = null
-          }
+          openedQuestionCallIds.delete(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && q.callId === (ev.call_id ?? '') ? null : q))
         }
       } else if (ev.type === 'error') {
@@ -3272,6 +3274,15 @@ export function RemoteTranscriptDialog({
         // send buffer is rebuilt from it so a later send cannot
         // restore the incomplete rows.
         overflowSeen = true
+      } else if (ev.type === 'done' || ev.type === 'stopped') {
+        // #1223 review round 3 (bot follow-up): the CONFIRMED turn
+        // closure marker. streamNdjson returns on EOF, and an early
+        // clean EOF (a truncated response) must NOT read as closure -
+        // a live question would be cleared for a turn still running.
+        // The retire below fires only on this marker; a bare EOF with
+        // no marker leaves the card alone (the failure path already
+        // clears it on a stream error).
+        turnClosedCleanly = true
       }
       setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
     }
@@ -3285,6 +3296,11 @@ export function RemoteTranscriptDialog({
     // (authoritative) instead of caching the gap, and rebuild the send
     // buffer from the reload so a later send cannot restore it.
     let overflowSeen = false
+    // #1223 review round 3 (bot follow-up): set ONLY by the done/stopped
+    // event - the confirmed closure marker. A bare EOF without it is a
+    // truncated response, not a closure: the question retire must not
+    // fire on it (a live question would be cleared mid-turn).
+    let turnClosedCleanly = false
     const reloadSavedTranscript = async (generation?: number): Promise<ChatMessage[] | null> => {
       if (!online) return null
       try {
@@ -3332,15 +3348,17 @@ export function RemoteTranscriptDialog({
       if (useAgent.getState().statusByConv[remoteKey] !== 'error') {
         useAgent.getState().setStatus(remoteKey, 'idle')
       }
-      // #1223 review round 3: a clean completion retires ONLY this
-      // send's own ask_user card - a saturated tap can drop the
-      // matching tool_result, so a queued start drains after the
-      // close and the card would stay open for a call that no longer
-      // accepts answers. Call-id scoped: a live question of a newer
-      // turn (a different call id) survives; an answered card
-      // (openedQuestionCallId already cleared) is a no-op.
-      if (openedQuestionCallId !== null) {
-        useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && q.callId === openedQuestionCallId ? null : q))
+      // #1223 review round 3: a CONFIRMED clean closure (the done/
+      // stopped marker - never a bare EOF, which can be a truncated
+      // response) retires ONLY this send's own ask_user cards - a
+      // saturated tap can drop the matching tool_results, so queued
+      // starts drain after the close and the cards would stay open
+      // for calls that no longer accept answers. Call-id scoped (the
+      // SET of ids this send opened): a live question of a newer turn
+      // (a different call id) survives; an answered card (deleted
+      // from the set on tool_result delivery) is a no-op.
+      if (turnClosedCleanly && openedQuestionCallIds.size > 0) {
+        useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
       }
       // Persist the streamed rows into the viewer's own transcript
       // cache - UNLESS the stream overflowed: then the saved

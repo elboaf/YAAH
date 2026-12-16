@@ -86,11 +86,83 @@ describe('stale queued question card (#1223 review round 3)', () => {
     // The card renders (an option row the user could click).
     await waitFor(() => expect(screen.getByText('Ship it?')).toBeTruthy())
 
-    // The stream completes CLEANLY - no error, no tool_result for the
-    // question. The fix retires this send's card on completion.
-    await act(async () => { resolveStream!() })
+    // The stream completes CLEANLY - the done marker is the confirmed
+    // closure (a bare EOF would not retire: a truncated response must
+    // not clear a live question). No tool_result for the question.
+    await act(async () => {
+      deliver!({ type: 'done' })
+      resolveStream!()
+    })
     await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]).toBeUndefined())
     await waitFor(() => expect(screen.queryByText('Ship it?')).toBeNull())
+  })
+
+  it('retires EVERY question one turn asked (consecutive questions, both results dropped)', async () => {
+    let deliver: ((ev: { type: string; text?: string; name?: string; call_id?: string; args?: unknown }) => void) | null = null
+    let resolveStream: (() => void) | null = null
+    streamRemoteTurn.mockImplementation((_h, _c, _m, _w, onEvent) => {
+      deliver = onEvent
+      return new Promise<void>((resolve) => { resolveStream = resolve })
+    })
+
+    render(dialog())
+    await screen.findAllByText('earlier message')
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'go' } })
+    })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /send/i })) })
+    await waitFor(() => expect(streamRemoteTurn).toHaveBeenCalledTimes(1))
+
+    // One turn asks TWO questions in a row; the saturated tap drops
+    // BOTH tool_results. The store keeps only the latest card, but
+    // the retire set must carry BOTH ids - tracking only the first
+    // left the second card visible after completion.
+    await act(async () => {
+      deliver!({ type: 'tool_start', name: 'ask_user', call_id: 'call-A', args: { question: 'First?', options: [] } })
+      deliver!({ type: 'tool_start', name: 'ask_user', call_id: 'call-B', args: { question: 'Second?', options: [] } })
+    })
+    await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]?.callId).toBe('call-B'))
+
+    await act(async () => {
+      deliver!({ type: 'done' })
+      resolveStream!()
+    })
+    // Both of this send's cards are retired (the store holds at most
+    // one remote card at a time; the set guarantees the LATEST is
+    // the one cleared, and a second send's own card would be a
+    // different id).
+    await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]).toBeUndefined())
+  })
+
+  it('an early clean EOF with no done marker does NOT retire a live question', async () => {
+    let deliver: ((ev: { type: string; text?: string; name?: string; call_id?: string; args?: unknown }) => void) | null = null
+    let resolveStream: (() => void) | null = null
+    streamRemoteTurn.mockImplementation((_h, _c, _m, _w, onEvent) => {
+      deliver = onEvent
+      return new Promise<void>((resolve) => { resolveStream = resolve })
+    })
+
+    render(dialog())
+    await screen.findAllByText('earlier message')
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'go' } })
+    })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /send/i })) })
+    await waitFor(() => expect(streamRemoteTurn).toHaveBeenCalledTimes(1))
+
+    await act(async () => {
+      deliver!({ type: 'tool_start', name: 'ask_user', call_id: 'call-live', args: { question: 'Still live?', options: [] } })
+    })
+    await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]).not.toBeNull())
+
+    // The stream ends with NO done/stopped marker: a truncated
+    // response, not a confirmed closure. The card must survive.
+    await act(async () => { resolveStream!() })
+    await waitFor(() => expect(
+      (useAgent.getState().messagesByConv[KEY] ?? []).length).toBeGreaterThan(0))
+    expect(useAgent.getState().pendingQuestions[KEY]?.callId).toBe('call-live')
   })
 
   it('a clean completion leaves a NEWER turn\'s live question alone', async () => {
@@ -110,9 +182,10 @@ describe('stale queued question card (#1223 review round 3)', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /send/i })) })
     await waitFor(() => expect(streamRemoteTurn).toHaveBeenCalledTimes(1))
 
-    // This send opens NO question of its own (openedQuestionCallId
-    // stays null); a DIFFERENT, newer turn's question is already in
-    // the store when this stream completes.
+    // This send opens NO question of its own (the set stays empty);
+    // a DIFFERENT, newer turn's question is already in the store when
+    // this stream completes. The done marker confirms closure, but
+    // the retire is call-id scoped - the newer turn's card survives.
     useAgent.getState().setPendingQuestion({
       callId: 'call-newer',
       question: 'Newer turn question?',
@@ -121,7 +194,10 @@ describe('stale queued question card (#1223 review round 3)', () => {
     })
     await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]).not.toBeNull())
 
-    await act(async () => { resolveStream!() })
+    await act(async () => {
+      deliver!({ type: 'done' })
+      resolveStream!()
+    })
     await waitFor(() => expect(
       (useAgent.getState().messagesByConv[KEY] ?? []).length).toBeGreaterThan(0))
     // The newer turn's card survives the completion retire.
