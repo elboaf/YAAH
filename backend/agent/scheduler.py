@@ -110,6 +110,9 @@ _TAPE_FIELDS = (
     # #93: ask_user's payload — without args the open chat cannot render the
     # question card, without call_id the answer cannot be routed back.
     "args", "call_id",
+    # #1229 review: a fatal driver error must read as fatal on the tape
+    # too - a catch-up reader settles its running state on the flag.
+    "fatal",
     # #1182 review round 14: tool_result's duration feeds the chip's
     # elapsed readout, and the mirror's catch-up drain renders tape
     # events through tapeChunkForEvent - without the field the drained
@@ -286,8 +289,15 @@ def mark_persisted_text(conv_id, row_id: int) -> None:
             buf["persisted_text"] = {"row_id": row_id, "seq": buf["seq"]}
 
 
-def settle_interactive_tape(conv_id) -> None:
+def settle_interactive_tape(conv_id, expected: dict | None = None) -> None:
     """Settle and RETIRE the conversation's interactive tape buffer.
+
+    #1229 review: with `expected` (the exact buffer object the run
+    stamped or pre-armed) the settlement is identity-guarded the same
+    way `_tape_append` guards its writes: a driver that releases its
+    claim BEFORE settling can be overtaken by a successor's rearm, and
+    must never retire the successor's fresh buffer. `expected=None`
+    keeps the key-only settlement the pre-existing callers rely on.
 
     The buffer stays in place (the reconnect catch-up poll still serves
     its events), but its running flag clears and the owner tag leaves
@@ -303,6 +313,12 @@ def settle_interactive_tape(conv_id) -> None:
     with _tape_lock:
         buf = _tape_buffers.get(conv_id)
         if buf is None:
+            return
+        if expected is not None and buf is not expected:
+            # The caller's buffer was REPLACED after it stamped: a
+            # successor run owns this key now and settles its own
+            # buffer. Retiring it here would make the live successor
+            # read as running:false to every catch-up reader.
             return
         if buf.get("owner") == "interactive":
             buf["running"] = False

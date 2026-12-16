@@ -359,16 +359,33 @@ def start_remote_server_turn(
             # error the turn already delivered). Cancellation
             # (lifecycle/explicit stop) is NOT an error and stays quiet.
             if not isinstance(e, asyncio.CancelledError):
-                hub_mod.fanout_line(hub_key, {
+                _err = {
                     "type": "error",
                     "message": f"{type(e).__name__}: {e}",
                     "fatal": True,
-                })
+                }
+                # #1229 review: record the fatal error on the driver's
+                # OWN tape before publishing, so a catch-up reader that
+                # missed the live frame still sees the failure outcome
+                # (identity-guarded - never write into a successor's
+                # buffer; a driver that died before the arm has no
+                # buffer and stays hub-only).
+                if own_tape is not None and scheduler_mod._tape_append(
+                    hub_key, _err, expected=own_tape
+                ):
+                    hub_mod.fanout_line(
+                        hub_key, {**_err, "tape_seq": own_tape["seq"]})
+                else:
+                    hub_mod.fanout_line(hub_key, _err)
             raise
         finally:
             # Settle the qualified buffer: events stay readable for
             # catch-up, the running flag clears (the next run re-arms).
-            scheduler_mod.settle_interactive_tape(hub_key)
+            # #1229 review: identity-guarded - a successor that claimed
+            # this conversation in the window between the claim release
+            # and this settlement has already re-armed its own buffer,
+            # and must not be retired by the predecessor's cleanup.
+            scheduler_mod.settle_interactive_tape(hub_key, expected=own_tape)
 
     task = loop.create_task(_drive())
     # #1223 review (Major): record the driver on the claim so shutdown
@@ -399,7 +416,9 @@ def start_remote_server_turn(
         # status; a pre-armed tape buffer is retired so it never reads
         # as a live run.
         if pre_armed is not None:
-            scheduler_mod.settle_interactive_tape(hub_key)
+            # #1229 review: identity-guarded - only retire the buffer
+            # THIS publish refused, never a successor's rearm.
+            scheduler_mod.settle_interactive_tape(hub_key, expected=pre_armed)
         return None
     # Surface driver failures once (a failed turn already yields its own
     # error event; this only keeps an unexpected exception from logging

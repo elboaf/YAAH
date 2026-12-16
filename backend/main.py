@@ -4882,7 +4882,9 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
         # run outside settlement. Refuse cleanly: retire the pre-armed tape
         # buffer so it never reads as a live run, and answer the shutdown
         # status. The refusal itself released the claim; no driver ran.
-        scheduler_mod.settle_interactive_tape(hub_key)
+        # #1229 review: identity-guarded - only retire the buffer THIS
+        # endpoint pre-armed, never a successor's rearm.
+        scheduler_mod.settle_interactive_tape(hub_key, expected=pre_armed)
         raise HTTPException(status_code=503, detail="server is shutting down")
 
     return {"run_started": True}
@@ -4938,8 +4940,11 @@ async def api_remote_device_tape(host_id: str, conversation_id: str,
     if not any(profile.get("host_id") == host_id
                for profile in _remote_device_profiles()):
         raise HTTPException(status_code=404, detail="remote device not found")
-    if remote_mod.get_remote(host_id) is None:
-        raise HTTPException(status_code=503, detail="remote device is offline")
+    # #1229 review: the tape is THIS backend's retained record (the
+    # remote driver appends into it here), so an offline peer does not
+    # block reading it - a disconnected saved device's retained events
+    # stay recoverable until the peer reconnects. The saved-device
+    # validation above stays.
     hub_key = hub_mod.remote_hub_key(host_id, conversation_id)
     return scheduler_mod.tape_snapshot(hub_key, after)
 

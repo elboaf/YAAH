@@ -1655,6 +1655,11 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task | object:
     if entry is not None and not entry["task"].done():
         return RUN_BUSY
     event = asyncio.Event()
+    # #1229 review: run_agent fills this once it arms the run's tape;
+    # the driver's fatal-error path records the failure on THAT buffer
+    # (identity-guarded). A run that dies before the arm stays
+    # hub-only (no tape handle).
+    _tape_ref: dict = {}
 
     async def _drive() -> None:
         # A callable factory (not itself an async iterator) is CALLED on
@@ -1693,11 +1698,26 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task | object:
             _failed = not isinstance(e, asyncio.CancelledError)
             if _failed:
                 from backend.agent import hub as hub_mod
-                hub_mod.fanout_line(conversation_id, {
+                _err = {
                     "type": "error",
                     "message": f"{type(e).__name__}: {e}",
                     "fatal": True,
-                })
+                }
+                # #1229 review: record the fatal error on the run's OWN
+                # tape BEFORE publishing it, so a catch-up reader that
+                # missed the live frame still sees the failure outcome
+                # (identity-guarded: never write into a successor's
+                # buffer - the run may have died before the tape was
+                # armed, or been replaced after it was).
+                from backend.agent import scheduler as _sched_err
+                _own = _server_runs.get(conversation_id, {}).get("tape")
+                if _own is not None and _sched_err._tape_append(
+                    conversation_id, _err, expected=_own
+                ):
+                    hub_mod.fanout_line(
+                        conversation_id, {**_err, "tape_seq": _own["seq"]})
+                else:
+                    hub_mod.fanout_line(conversation_id, _err)
             raise
         finally:
             # #1223 review (Major, residual): CLOSE the owned iterator
@@ -1732,7 +1752,12 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task | object:
                 scheduler_mod.settle_interactive_tape(conversation_id)
 
     task = loop.create_task(_drive())
-    _server_runs[conversation_id] = {"task": task, "event": event}
+    # #1229 review: the driver's fatal-error path records on the run's
+    # own tape; the buffer handle rides the registry entry so the
+    # identity guard can check it (a run that died before run_agent
+    # armed its tape has no handle and stays hub-only).
+    _server_runs[conversation_id] = {"task": task, "event": event,
+                                     "tape": _tape_ref.get("buf")}
     return task
 
 
@@ -3403,9 +3428,18 @@ async def run_agent(
     from backend.agent import scheduler as scheduler_mod
     from backend.agent import hub as hub_mod
 
+    # #1229 review: the driver's fatal-error path records on the run's
+    # own tape; the buffer handle rides the registry entry so its
+    # identity guard can check it (a run that dies before this arm has
+    # no handle and stays hub-only).
+    _tape_ref: dict = {}
+
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled,
     )
+    # #1229 review: hand the armed buffer to the driver's registry entry
+    # so its fatal-error path can record the failure on THIS run's tape.
+    _tape_ref["buf"] = _own_tape
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them

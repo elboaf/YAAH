@@ -420,3 +420,138 @@ async def test_driver_failure_reaches_hub_subscribers(_clean_hub, _clean_runs, m
         "the failed driver must settle the tape buffer"
 
     assert not loop_mod.agent_is_running(cid)
+
+
+@pytest.mark.asyncio
+async def test_fatal_driver_error_lands_on_the_tape(_clean_hub, _clean_runs, monkeypatch):
+    """#1229 review (Major): the fatal error a driver fans to live
+    subscribers must ALSO be recorded on the run's own tape, so a
+    catch-up reader that missed the live frame still sees the failure
+    outcome instead of text + running:false with no error."""
+    from backend.agent import scheduler as scheduler_mod
+
+    cid = await create_conversation("1203-fatal-on-tape")
+
+    class BoomError(Exception):
+        pass
+
+    async def _exploding_run(conversation_id, user_text, workspace="", **kwargs):
+        """Arms the run's tape (the real run_agent does), emits one
+        text event, then raises - the failure shape the review flagged:
+        a connected subscriber sees text + fatal error; a catch-up
+        reader must see BOTH on the tape."""
+        own = scheduler_mod.rearm_interactive_tape(conversation_id)
+        # The event is ALSO recorded on the tape by the run's own tap
+        # (run_agent's inner loop) in production; the stub replaces that
+        # seam, so record it here the same way (identity-guarded).
+        scheduler_mod._tape_append(conversation_id,
+                                   {"type": "text", "text": "working"},
+                                   expected=own)
+        # The real run_agent publishes its armed buffer to the driver's
+        # registry entry; the stub must do the same or the driver's
+        # fatal-error path has no tape handle to record into.
+        loop_mod._server_runs[conversation_id]["tape"] = own
+        yield loop_mod._ndjson({"type": "text", "text": "working"})
+        raise BoomError("driver died mid-run")
+
+    monkeypatch.setattr("backend.main.run_agent",
+                        lambda *a, **k: _exploding_run(*a, **k))
+    scheduler_mod._tape_buffers.pop(cid, None)
+
+    frames: list[dict] = []
+
+    async def send(payload):
+        frames.append(json.loads(payload))
+
+    hub_mod.subscribe(cid, {"send": send, "close": None})
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+        assert res.status_code == 200
+        for _ in range(200):
+            if frames:
+                break
+            await asyncio.sleep(0.01)
+
+    assert frames, "the driver failure must fan out to subscribers"
+    snap = scheduler_mod.tape_snapshot(cid)
+    types = [ev["type"] for ev in snap["events"]]
+    assert types == ["text", "error"], \
+        f"the tape must carry the failure outcome, got {types}"
+    err = snap["events"][-1]
+    assert err["fatal"] is True and "BoomError" in err["message"]
+    assert not snap.get("running"), "the failed driver settles the tape"
+    # The live frame carried its tape sequence (catch-up cursor).
+    assert frames[-1].get("tape_seq") is not None, \
+        "the published fatal frame rides its tape sequence"
+
+
+def test_settle_identity_guard_spares_a_successors_buffer():
+    """#1229 review (Minor): the driver releases its claim BEFORE it
+    settles the tape; a successor that claimed and re-armed in that gap
+    owns the key now. Settlement with the expected buffer must retire
+    only the caller's own buffer, never the successor's."""
+    from backend.agent import scheduler as scheduler_mod
+
+    conv = "remote:host-a:settle-identity"
+    own = scheduler_mod.rearm_interactive_tape(conv)
+    try:
+        # The predecessor's settlement, identity-guarded.
+        scheduler_mod.settle_interactive_tape(conv, expected=own)
+        assert own["running"] is False and own["owner"] == "settled"
+        # A successor re-arms a fresh buffer on the same key.
+        succ = scheduler_mod.rearm_interactive_tape(conv)
+        assert succ is not own
+        # A LATE settlement of the predecessor must not retire it.
+        scheduler_mod.settle_interactive_tape(conv, expected=own)
+        snap = scheduler_mod.tape_snapshot(conv)
+        assert snap["running"] is True, \
+            "the successor's live buffer must keep reporting running"
+    finally:
+        scheduler_mod._tape_buffers.pop(conv, None)
+
+
+@pytest.mark.asyncio
+async def test_remote_tape_served_while_the_peer_is_offline(_clean_hub, _clean_runs, monkeypatch):
+    """#1229 review (Minor): the tape is THIS backend's retained record
+    (the remote driver appends into it here). A saved peer going offline
+    must not 503 the catch-up reader - the retained events stay
+    recoverable. An unknown device still 404s."""
+    from backend.agent import scheduler as scheduler_mod
+    from backend.agent import remote as remote_mod
+    from backend.agent.config import load_config, save_config
+    import backend.main as mainmod
+
+    key = hub_mod.remote_hub_key("host-a", "731")
+    buf = scheduler_mod.rearm_interactive_tape(key)
+    scheduler_mod._tape_append(key, {"type": "text", "text": "retained"})
+    scheduler_mod.settle_interactive_tape(key, expected=buf)
+    saved_cfg = load_config()
+    try:
+        # A saved device with no live session (offline).
+        monkeypatch.setattr(mainmod, "_remote_device_profiles",
+                            lambda: [{"host_id": "host-a", "url": "http://h"}])
+        monkeypatch.setattr(remote_mod, "get_remote",
+                            lambda host_id=None: None)
+        save_config({"remote": {"passphrase": "tape-offline-secret"}})
+        headers = {"X-Yaah-Remote": "1",
+                   "X-Yaah-Passphrase": "tape-offline-secret"}
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await c.get("/api/remote/devices/host-a/tape?conversation_id=731",
+                              headers=headers)
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert [ev["type"] for ev in body["events"]] == ["text"]
+        # An unknown device is still a 404 (saved-device validation stays).
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await c.get(
+                "/api/remote/devices/host-zz/tape?conversation_id=731",
+                headers=headers)
+        assert res.status_code == 404
+    finally:
+        scheduler_mod._tape_buffers.pop(key, None)
+        save_config(saved_cfg)
