@@ -4350,9 +4350,18 @@ async def _run_agent_claimed(
                             live_msgs=_live_msgs,
                             strip_replayed=(_image_strip_note is not None),
                             replay_out=_active_replay_box,
+                            boundary_out=_fold_boundary_box,
                         )
                         if _retried is not None:
                             messages[:] = _retried
+                            # #1230 review: refresh the moved tail boundary
+                            # here too - the pending-rebuild retry installs
+                            # a rebuilt prompt exactly like the fold sites,
+                            # and a stale index would split an
+                            # assistant/tool group on the next prefix slice.
+                            _fold_tails_from = _fold_boundary_box.get(
+                                "value", _fold_tails_from
+                            )
                             _last_measured = None
                             _measured_row_count = 0
                             log.info(
