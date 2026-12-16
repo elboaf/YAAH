@@ -36,6 +36,7 @@ from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
 from backend.agent import goal as goal_mod
+from backend.agent import loop_guard as _loop_guard
 from backend.agent.config import load_config, save_config
 from backend.agent.imagedata import load_data_url
 from backend.agent import skills as skill_registry
@@ -3578,6 +3579,37 @@ async def _run_agent_claimed(
         _live_model = (
             model_override or (conv or {}).get("context_model") or ""
         )
+        _route_provider = ""
+
+    # Guard identity: provider::model, so `model_loop_guard["ollama::X"]`
+    # overrides and `disabled_providers` actually match, and two
+    # providers serving the same model id meter separately (#1227).
+    # _resolve_call_cfg stores the BARE model id and keeps the routing
+    # provider in active_provider - recombine them here. Bare-id chats
+    # get the ambient default provider; a failed resolution falls back
+    # to the raw override string.
+    try:
+        _lg_provider = str(_route_cfg.get("active_provider") or "")
+    except Exception:  # noqa: BLE001
+        _lg_provider = ""
+    if _live_model and "::" not in _live_model and _lg_provider:
+        _lg_identity = f"{_lg_provider}::{_live_model}"
+    else:
+        _lg_identity = _live_model
+
+    # #1225 phase 1: the loop guard is watch-only - it classifies silent
+    # tool-call repetition and counts events, never blocks. Config is
+    # resolved once per turn (per-model > global, mirrors
+    # _resolve_max_steps precedence), gated on the RESOLVED live model
+    # so the meter attributes events to the model that served them.
+    # The state object is created HERE, outside the step loop, with the
+    # same turn-scoped-budget rule as _reactive_folds_this_turn (#1207
+    # review: a per-step reset lets every tool step start a fresh
+    # budget); it is consumed at the tool seam below.
+    _lg_cfg = _loop_guard.resolve_loop_guard_config(_lg_identity)
+    _lg_state = (
+        _loop_guard.LoopGuardState(_lg_cfg) if _lg_cfg["enabled"] else None
+    )
     # #950: resolve the compaction model from context_model (the model the
     # prompt size was measured on) first, matching the engine's fallback chain.
     # The old chain read the pinned conv["model"], which diverges from the
@@ -5230,6 +5262,88 @@ async def _run_agent_claimed(
             tool_calls = state["tool_calls"]
             finish_reason = state["finish"]
 
+            # #1225/#1226: classify the step's calls before any
+            # execution. Detections are logged and counted; the verdict
+            # also drives the enforcement tiers below (tier 1 narrate
+            # nudge fires at the END of the step, after every tool
+            # result - injecting HERE would land a user row between the
+            # assistant's tool-call row and its tool results, which
+            # strict chat templates reject).
+            _lg_verdict = None
+            if _lg_state is not None:
+                _lg_verdict = _lg_state.observe_step(
+                    tool_calls, assistant_content
+                )
+                if _lg_verdict is not None:
+                    await _loop_guard.record_event(
+                        _lg_verdict,
+                        conversation_id=conversation_id,
+                        model=_lg_identity,
+                    )
+            _lg_note = None
+            _lg_deny_calls: set[str] = set()
+            _lg_act_verdict: dict | None = None
+            _lg_stop = None
+            # The action decision runs EVERY step: verdict objects
+            # freeze at their fire-time streak, so the ladder (deny at
+            # streak N, stop at streak M) must read the guard's LIVE
+            # state each step, not just on steps that cross a
+            # detection threshold.
+            if _lg_state is not None:
+                _lg_act = _lg_state.pending_action()
+                if _lg_act is not None:
+                    if _lg_act["action"] == "narrate":
+                        _lg_note = _lg_state.note_nudged()
+                        await _loop_guard.record_action(
+                            _lg_act["action"],
+                            _lg_act["verdict"],
+                            conversation_id=conversation_id,
+                            model=_lg_identity,
+                        )
+                    elif _lg_act["action"] in ("deny", "stop"):
+                        # stop ALSO denies this step's call: the turn
+                        # is ending, the call must not execute first
+                        # (the stop check runs at the end of the step).
+                        # Match by SIGNATURE, not tool name (#1227): a
+                        # new bash command riding along with a denied
+                        # probe is a distinct call and must not be
+                        # denied. The live streak (not the frozen
+                        # fire-time verdict) rides the action so the
+                        # denial message counts repeats, not "?" (#1227).
+                        _sig = _lg_act["verdict"].get("signature", "")
+                        # the signature is "<tool>:<canonical-args>" -
+                        # split at the tool/args boundary, NOT any colon
+                        # inside the JSON args.
+                        _sig_parts = _sig.split(":", 1)
+                        _fn = _sig_parts[0]
+                        _arg_part = _sig_parts[1] if len(_sig_parts) > 1 else ""
+                        _lg_act_verdict = dict(_lg_act["verdict"])
+                        for _tc in tool_calls or []:
+                            if (_tc.get("function") or {}).get("name") != _fn:
+                                continue
+                            if _arg_part and _arg_part != _loop_guard._canonical_args(
+                                (_tc.get("function") or {}).get("arguments")
+                            ):
+                                continue  # distinct args, same tool: NOT denied
+                            _lg_deny_calls.add(_tc.get("id", ""))
+                        if _lg_state._last_identical:
+                            _lg_act_verdict["streak"] = int(
+                                _lg_state._last_identical["streak"]
+                            )
+                        if _lg_act["action"] == "stop":
+                            _lg_stop = _lg_act_verdict
+                        # #1227: enforcement is counted only when the
+                        # loop APPLIES it - a no-tool step past the
+                        # threshold no longer counts a deny that
+                        # denied nothing.
+                        if _lg_deny_calls:
+                            await _loop_guard.record_action(
+                                _lg_act["action"],
+                                _lg_act_verdict,
+                                conversation_id=conversation_id,
+                                model=_lg_identity,
+                            )
+
             # #207: the whole channel is gated on voice.say_emissions —
             # off means no prompt section, no `say` event, no fallback.
             # Tag-stripping above is NOT gated: stray tags never become
@@ -5558,6 +5672,58 @@ async def _run_agent_claimed(
             spawn_calls = [tc for tc in tool_calls if tc["function"]["name"] == "spawn_agent"]
             regular_calls = [tc for tc in tool_calls if tc["function"]["name"] != "spawn_agent"]
 
+            # #1227 tier-2/3 seam: a spawn_agent marked by the guard is
+            # denied BEFORE launch. Delegations used to run to completion
+            # even when marked - the regular seam's denial branch is
+            # unreachable for spawns (they are partitioned out above), so
+            # the deny set was never consulted on this path. A denied
+            # delegation emits no tool_start (it never launched) and gets
+            # a synthetic tool row in the same persist shape the healthy
+            # path uses, so the assistant/tool protocol pair stays valid;
+            # note_denied() keeps the meter's denied_calls count honest
+            # for spawns too.
+            for _spawn_deny in [
+                tc for tc in spawn_calls if tc.get("id", "") in _lg_deny_calls
+            ]:
+                spawn_calls.remove(_spawn_deny)
+                _lg_state.note_denied()
+                _sd_summary = {
+                    "error": _lg_state.deny_message(_lg_act_verdict or {})
+                }
+                _sd_str = _clip_result_str(_sd_summary)
+                await add_message(
+                    conversation_id,
+                    "tool",
+                    _sd_str,
+                    tool_calls=[{
+                        "id": _spawn_deny.get("id", ""),
+                        "name": "spawn_agent",
+                    }],
+                    tool_call_id=_spawn_deny.get("id", ""),
+                    sub_agent_transcript=_sd_summary | {"transcript": None},
+                    duration_ms=0,
+                )
+                # The result is persisted - drop it from the in-flight
+                # set so the run's finally does not double-record it
+                # (same #1056 contract as the healthy spawn tail).
+                _track_tool_end(conversation_id, _spawn_deny.get("id", ""))
+                yield _ndjson(
+                    {
+                        "type": "tool_result",
+                        "name": "spawn_agent",
+                        "result": _sd_summary,
+                        "call_id": _spawn_deny.get("id", ""),
+                        "duration_ms": 0,
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": _spawn_deny.get("id", ""),
+                        "content": _sd_str,
+                    }
+                )
+
             # Execute each regular tool call in order (#1088: contiguous
             # read-only runs execute concurrently inside the loop body).
             # #1088: batch state lives across the WHOLE emission. Batchable
@@ -5603,7 +5769,13 @@ async def _run_agent_claimed(
             _batch_of: list = [None] * len(regular_calls)
             _i = 0
             while _i < len(regular_calls):
-                if _batchable(regular_calls[_i]):
+                # #1227: a call marked for denial never joins the
+                # concurrent batch - executing it there wastes the I/O
+                # and its result gets discarded at the denial branch.
+                if _batchable(regular_calls[_i]) and (
+                    regular_calls[_i].get("id", "")
+                    not in _lg_deny_calls
+                ):
                     _run = [regular_calls[_i]]
                     _j = _i + 1
                     while _j < len(regular_calls) and _batchable(regular_calls[_j]):
@@ -5846,7 +6018,17 @@ async def _run_agent_claimed(
                         # below, which re-runs them - the cancel_ev check
                         # in _execute_with_progress turns that into the
                         # standard cancel error immediately.
-                    if name == "ask_user":
+                    if tc.get("id", "") in _lg_deny_calls:
+                        # #1226 tier 2 (level=full): the identical call
+                        # is NOT executed. The assistant row is already
+                        # persisted, so the protocol stays valid - the
+                        # synthetic error result replaces execution and
+                        # becomes the model's imitation template (it
+                        # names the correct next move explicitly).
+                        _lg_state.note_denied()
+                        result = {"error": _lg_state.deny_message(_lg_verdict or {})}
+                        duration_ms = 0
+                    elif name == "ask_user":
                         if policy is not None and not allow_ask_user:
                             # Scheduled run without the ask opt-in (#93): no
                             # user is guaranteed to be watching, and an
@@ -5898,7 +6080,12 @@ async def _run_agent_claimed(
                         )
                     elif tc.get("id", "") in _batch_results:
                         # #1088: this read ran inside the concurrent batch -
-                        # take its already-collected result.
+                        # take its already-collected result. The guard
+                        # feed happens ONCE at the common tail below
+                        # (#1227 re-check: this branch used to feed too,
+                        # double-recording the same result - harmless
+                        # while record_result is digest-idempotent, but
+                        # the single record point is the contract).
                         result = _batch_results.pop(tc.get("id", ""))
                     else:
                         # Access-mode gate (PLAN-access-modes.md). The mode is
@@ -6028,6 +6215,19 @@ async def _run_agent_claimed(
                 # set BEFORE the result row persists so a teardown between
                 # here and the add_message below cannot double-record it.
                 _track_tool_end(conversation_id, tc.get("id", ""))
+                # #1225: feed the guard the executed result so the repair
+                # allowance can tell an instructed identical retry
+                # (#985) from a blind one. Keyed per call (#1227 F7/F16):
+                # the digest comparison and the repair gate both bind to
+                # THIS call's signature, not to whatever ran last.
+                if _lg_state is not None:
+                    _lg_state.record_result(
+                        result,
+                        sig=_lg_state.call_sig(
+                            (tc.get("function") or {}).get("name", ""),
+                            (tc.get("function") or {}).get("arguments"),
+                        ),
+                    )
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
@@ -6325,6 +6525,22 @@ async def _run_agent_claimed(
                     # the in-flight set so the run's finally does not
                     # double-record it.
                     _track_tool_end(conversation_id, tc.get("id", ""))
+                    # F16: delegation results feed the guard under the
+                    # spawn's OWN signature - a sub-agent outcome never
+                    # touches a different call's repair gate or streak.
+                    # The transcript is per-run noise (ids/timestamps);
+                    # the stable summary is the outcome, so repeated
+                    # identical delegations with the same result still
+                    # classify as a loop while a changed outcome resets.
+                    if _lg_state is not None:
+                        _lg_state.record_result(
+                            {k: v for k, v in result.items()
+                             if k != "transcript"},
+                            sig=_lg_state.call_sig(
+                                "spawn_agent",
+                                (tc.get("function") or {}).get("arguments"),
+                            ),
+                        )
                     summary = {
                         k: v for k, v in result.items() if k != "transcript"
                     }
@@ -6346,6 +6562,64 @@ async def _run_agent_claimed(
                             "content": result_str,
                         }
                     )
+
+            # #1226 tier 1: the force-narrate demand rides at the END of
+            # the step - after every tool result row, never between the
+            # assistant's tool-call row and its results (strict templates
+            # pair them). One nudge per identical run; a narrated
+            # follow-up resets the run in the guard state (recovery is
+            # metered).
+            if _lg_note is not None:
+                messages.append({"role": "user", "content": _lg_note})
+                _fold_tail_msgs.append(messages[-1])
+                yield _ndjson(
+                    {
+                        "type": "loop_guard",
+                        "action": "narrate",
+                        "shape": (_lg_verdict or {}).get("shape", ""),
+                        "streak": (_lg_verdict or {}).get("streak", 0),
+                    }
+                )
+
+            # #1226 tier 3 (level=full): the turn stops itself - same
+            # persistence + event shape as the budget-exhaustion tail
+            # below, with the guard's reason in the system row. Voice
+            # users hear why the run died via the say event.
+            if _lg_stop is not None:
+                _lg_state.note_stopped()
+                _lg_reason = _lg_state.stop_message(_lg_stop)
+                await add_message(
+                    conversation_id, "system", f"turn failed: {_lg_reason}"
+                )
+                async for _fev in _finalize_file_changes():
+                    yield _fev
+                if _say_emissions_enabled():
+                    yield _ndjson({"type": "say", "text": _lg_reason})
+                yield _ndjson({"type": "error", "message": _lg_reason})
+                # #1227: hand off queued work exactly like the
+                # budget-exhaustion tail below - a message queued after
+                # the last tool-result drain would otherwise never
+                # auto-send (the run returns before the boundary drain).
+                for _inj in await _take_injections(conversation_id):
+                    yield _ndjson({
+                        "type": "user_injected",
+                        "text": _inj["text"],
+                        "id": _inj["id"],
+                        "images": _inj.get("images", []),
+                        "attachments": _inj.get("attachments", []),
+                        "skills": _inj.get("skills", []),
+                    })
+                _lg_remaining = _handoff_end_items(
+                    conversation_id,
+                    workspace=turn_workspace,
+                    model_override=model_override,
+                    effort_override=effort_override,
+                    subagent_scope=subagent_scope,
+                    fire_after_release=True,
+                )
+                if _lg_remaining and not cancel_ev.is_set():
+                    yield _ndjson({"type": "queued_autosend", "items": _lg_remaining})
+                return
 
         budget_msg = _step_budget_message(max_steps)
         await add_message(conversation_id, "system", f"turn failed: {budget_msg}")
@@ -6481,6 +6755,19 @@ async def _run_agent_claimed(
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     finally:
+        # #1225: land the turn's dry-run counters on every exit path -
+        # a consumer disconnect mid-loop must not lose the observation
+        # data. Best-effort: a meter failure must never mask the
+        # original exit or break teardown.
+        if _lg_state is not None:
+            try:
+                await _loop_guard.flush_turn_summary(
+                    _lg_state,
+                    conversation_id=conversation_id,
+                    model=_lg_identity,
+                )
+            except Exception:  # noqa: BLE001 - watch-only
+                log.debug("loop guard flush failed", exc_info=True)
         try:
             if not file_summary_emitted:
                 # If the stream was disconnected/closed, there may be nobody

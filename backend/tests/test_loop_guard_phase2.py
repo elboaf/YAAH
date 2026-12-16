@@ -1,0 +1,570 @@
+"""#1226 loop guard phase 2: enforcement ladder tests.
+
+Tier 1 (force-narrate) ships default-on; tiers 2 (deny) and 3 (stop)
+exist only under loop_guard.level="full". The end-to-end tests drive
+real run_agent turns and assert the exact execution/history/meter
+effects of each tier.
+"""
+import json
+
+import pytest
+
+from backend.agent import loop_guard
+from backend.agent.loop_guard import (
+    LoopGuardState,
+    resolve_loop_guard_config,
+)
+
+
+def bash(sig):
+    return {
+        "id": f"call_{sig}",
+        "type": "function",
+        "function": {"name": "bash", "arguments": json.dumps({"command": sig})},
+    }
+
+
+def edit(sig="f.txt"):
+    return {
+        "id": f"call_edit_{sig}",
+        "type": "function",
+        "function": {"name": "edit_file", "arguments": json.dumps({"path": sig})},
+    }
+
+
+def mk(**over):
+    cfg = {"loop_guard": dict(over)}
+    return LoopGuardState(resolve_loop_guard_config("", cfg=cfg))
+
+
+class FakeStream:
+    def __init__(self, events):
+        self._events = list(events)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._events:
+            raise StopAsyncIteration
+        return self._events.pop(0)
+
+
+async def run_guarded_turn(monkeypatch, tmp_path, scripts, *, title="guard turn"):
+    """Drive one real run_agent turn over scripted model responses.
+
+    Returns (conversation_id, calls, events); calls[i] is a snapshot of
+    the messages list the i-th model call saw - the assertion surface
+    for what the model actually received."""
+    from backend.agent import loop
+    from backend.db.database import create_conversation
+
+    async def no_title(*_args):
+        return None
+
+    monkeypatch.setattr(loop, "_generate_conversation_title", no_title)
+    cid = await create_conversation(title)
+    calls: list[list[dict]] = []
+
+    async def fake_chat(messages, tools=None, stream=True):
+        calls.append([dict(m) for m in messages])
+        events = scripts.pop(0) if scripts else [{"type": "finish"}]
+        return FakeStream(events)
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+    events = []
+    async for e in loop.run_agent(cid, "go", str(tmp_path)):
+        events.append(json.loads(e))
+    return cid, calls, events
+
+
+def silent_probe_scripts(n):
+    """n silent identical-probe steps (the audit's loop shape)."""
+    return [
+        [{"type": "tool_calls", "tool_calls": [{
+            "id": f"call_p{i}", "type": "function",
+            "function": {"name": "bash",
+                         "arguments": json.dumps({"command": "echo probe"})},
+        }]}]
+        for i in range(n)
+    ]
+
+
+def force_level(monkeypatch, level):
+    """Pin loop_guard.level for one test (bypasses config plumbing)."""
+    from backend.agent import loop as loop_mod
+
+    real = loop_guard.resolve_loop_guard_config
+
+    def pinned(model="", cfg=None):
+        merged = real(model, cfg)
+        merged["level"] = level
+        return merged
+
+    monkeypatch.setattr(
+        loop_mod._loop_guard, "resolve_loop_guard_config", pinned
+    )
+
+
+def meter_delta(before, after):
+    """Nested diff of two meter snapshots - the meter is SESSION-
+    cumulative (one DB file per pytest run), so every meter assertion
+    must be a delta, never a total."""
+    out: dict = {}
+    for model, slot in after.items():
+        b = (before or {}).get(model, {})
+        for key in ("events", "actions"):
+            as_ = slot.get(key, {})
+            bs = b.get(key, {})
+            for k, v in as_.items():
+                d = v - bs.get(k, 0)
+                if d:
+                    out[f"{key}.{k}"] = d
+        for key in ("turns", "silent_steps_total"):
+            d = slot.get(key, 0) - b.get(key, 0)
+            if d:
+                out[key] = d
+    return out
+
+
+def probe_exec_counter(monkeypatch):
+    """Swap execute_tool for a counting stub; returns the call list."""
+    from backend.agent import loop as loop_mod
+
+    exec_calls: list[str] = []
+
+    async def fake_execute(name, args, ws, **kw):
+        exec_calls.append(name)
+        return {"output": "probe", "exit_code": 0}
+
+    monkeypatch.setattr(loop_mod, "execute_tool", fake_execute)
+    return exec_calls
+
+
+# ------------------------------------------------------------- config
+
+
+def test_config_phase2_levels_and_clamps():
+    base = resolve_loop_guard_config("")
+    assert base["level"] == "narrate"  # safe default
+    assert base["deny_after"] == 3 and base["stop_after"] == 8
+
+    bogus = resolve_loop_guard_config(
+        "",
+        cfg={"loop_guard": {"level": "aggressively", "deny_after": 0,
+                            "stop_after": -5}},
+    )
+    assert bogus["level"] == "narrate"  # invalid level falls back
+    assert bogus["deny_after"] == 1 and bogus["stop_after"] == 1
+
+    full = resolve_loop_guard_config("", cfg={"loop_guard": {"level": "full"}})
+    assert full["level"] == "full"
+
+
+# ------------------------------------------------------- state machine
+
+
+def test_pending_action_narrate_level_caps_at_one_nudge():
+    g = mk()  # default level: narrate
+    for _ in range(3):
+        g.observe_step([bash("probe")], "")
+    a1 = g.pending_action()
+    assert a1 is not None and a1["action"] == "narrate"
+    g.note_nudged()
+    for _ in range(3):
+        g.observe_step([bash("probe")], "")
+    # narrate level has no deny/stop - and the nudge is once per run
+    assert g.pending_action() is None
+
+
+def test_pending_action_full_ladder_order():
+    g = mk(level="full")
+    g.observe_step([bash("probe")], "")
+    g.observe_step([bash("probe")], "")
+    assert g.pending_action() is None  # streak 1: below narrate_after
+    g.observe_step([bash("probe")], "")
+    assert g.pending_action()["action"] == "narrate"  # streak 2
+    g.note_nudged()
+    g.observe_step([bash("probe")], "")
+    assert g.pending_action()["action"] == "deny"  # streak 3 = deny_after
+    for _ in range(5):
+        g.observe_step([bash("probe")], "")
+    assert g.pending_action()["action"] == "stop"  # streak 8, still silent
+    g.note_stopped()
+    assert g.pending_action() is None  # stopped: terminal
+
+
+def test_pending_action_never_touches_repairs_or_mutations():
+    # WITHIN the allowance: the #985-instructed identical retries
+    # after an errored result never produce an action, even at full.
+    # F16 (#1227): results are fed under the call's own signature.
+    _psig = ("bash", loop_guard._canonical_args('{"command": "probe"}'))
+    g = mk(level="full")
+    g.observe_step([bash("probe")], "")
+    g.record_result({"error": "boom"}, sig=_psig)
+    g.observe_step([bash("probe")], "")   # repair 1
+    g.record_result({"error": "boom"}, sig=_psig)
+    g.observe_step([bash("probe")], "")   # repair 2
+    g.record_result({"error": "boom"}, sig=_psig)
+    assert g.pending_action() is None
+    # BEYOND the allowance the identical repeats count (an endless
+    # identical error-retry run IS the audited pathology) and the
+    # ladder arms: 3 counted repeats reach deny_after
+    g.observe_step([bash("probe")], "")
+    g.record_result({"error": "boom"}, sig=_psig)
+    g.observe_step([bash("probe")], "")
+    g.record_result({"error": "boom"}, sig=_psig)
+    g.observe_step([bash("probe")], "")
+    g.record_result({"error": "boom"}, sig=_psig)
+    act = g.pending_action()
+    # The ladder arms, but NARRATION GOES FIRST (#1227): even though
+    # the counted repeats are past deny_after, deny/stop only arm
+    # after a nudge has fired for this run.
+    assert act is not None and act["action"] == "narrate"
+    g.note_nudged()
+    # the nudge resets the silent counter by design: the ladder
+    # re-arms from the repeats that follow it
+    for _ in range(3):
+        g.observe_step([bash("probe")], "")
+        g.record_result({"error": "boom"})
+    act = g.pending_action()
+    assert act is not None and act["action"] == "deny"
+
+    # a mutating call in the loop resets everything
+    g2 = mk(level="full")
+    for _ in range(3):
+        g2.observe_step([bash("probe")], "")
+    g2.observe_step([edit()], "")
+    assert g2.pending_action() is None
+
+
+def test_nudge_recovery_is_metered():
+    g = mk()
+    for _ in range(3):
+        g.observe_step([bash("probe")], "")
+    g.note_nudged()
+    g.observe_step([bash("probe")], "checking a wider range this time")
+    summary = g.turn_summary()
+    assert summary["actions"]["nudges"] == 1
+    assert summary["actions"]["recovered_after_nudge"] == 1
+
+
+def test_deny_and_stop_messages_name_the_next_move():
+    msg = mk().deny_message({"streak": 3})
+    assert "NOT executed" in msg and "Change the arguments" in msg
+    stop = mk().stop_message({"streak": 8})
+    assert "loop guard" in stop
+
+
+# ---------------------------------------------------------- end-to-end
+
+
+@pytest.mark.asyncio
+async def test_tier1_nudge_injected_in_memory_only(tmp_path, monkeypatch):
+    from backend.db.database import get_messages
+
+    scripts = silent_probe_scripts(3) + [
+        [{"type": "content",
+          "text": "concluded: nothing new, moving on"},
+         {"type": "tool_calls", "tool_calls": [{
+             "id": "call_after_nudge", "type": "function",
+             "function": {"name": "bash",
+                          "arguments": json.dumps({"command": "echo done2"})},
+         }]}],
+        [{"type": "content", "text": "Done."}],
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="tier1 narrate"
+    )
+
+    assert any(e["type"] == "loop_guard" and e["action"] == "narrate"
+               for e in events)
+    assert any(e["type"] == "done" for e in events)
+
+    # the nudge row reached the NEXT model call (call index 3), in memory
+    nudged = calls[3]
+    assert any(
+        m.get("role") == "user"
+        and "harness notice" in (m.get("content") or "")
+        for m in nudged
+    )
+    # ...positioned AFTER the corresponding tool result (never between
+    # the assistant's tool-call row and its results)
+    idx_notice = next(
+        i for i, m in enumerate(nudged)
+        if m.get("role") == "user"
+        and "harness notice" in (m.get("content") or "")
+    )
+    assert nudged[idx_notice - 1]["role"] == "tool"
+
+    # the DB transcript has NO such row (in-memory only)
+    rows = await get_messages(cid)
+    assert not any(
+        "harness notice" in (r["content"] or "")
+        for r in rows if r["role"] == "user"
+    )
+
+    # meter: one narrate action, one recovery (delta - the meter is
+    # session-cumulative)
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.narrate_steps") == 1
+    assert diff.get("actions.recovered_after_nudge") == 1
+
+
+@pytest.mark.asyncio
+async def test_tier2_denies_the_fourth_identical_call(tmp_path, monkeypatch):
+    from backend.db.database import get_messages
+
+    force_level(monkeypatch, "full")
+    exec_calls = probe_exec_counter(monkeypatch)
+
+    scripts = silent_probe_scripts(4) + [
+        [{"type": "content", "text": "Done."}]
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="tier2 deny"
+    )
+
+    assert any(e["type"] == "done" for e in events)
+    assert len(exec_calls) == 3, "the 4th identical call must NOT execute"
+
+    # the model SAW the synthetic denial on the next model call
+    assert any(
+        "Blocked by loop guard" in json.dumps(c) for c in calls[4:]
+    )
+
+    # and the denial is PERSISTED as the real tool row (protocol valid)
+    rows = await get_messages(cid)
+    tool_rows = [r for r in rows if r["role"] == "tool"]
+    assert len(tool_rows) == 4
+    assert "Blocked by loop guard" in tool_rows[3]["content"]
+
+    after = await loop_guard.read_meter()
+    assert meter_delta(meter_before, after).get("actions.deny_steps") == 1
+
+
+@pytest.mark.asyncio
+async def test_tier3_stops_the_turn_at_stop_after(tmp_path, monkeypatch):
+    from backend.db.database import get_messages
+
+    force_level(monkeypatch, "full")
+    exec_calls = probe_exec_counter(monkeypatch)
+
+    # 9 silent identical steps: streak N = call N+1, so stop_after=8
+    # arms on the 9th call (calls 1-3 execute, 4-8 are denied, the 9th
+    # crosses stop_after and ends the turn)
+    scripts = silent_probe_scripts(9) + [
+        [{"type": "content", "text": "never reached - guard must stop"}]
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="tier3 stop"
+    )
+
+    # the turn STOPPED: error terminal with the guard reason, no done,
+    # and the voice briefing rode the say event
+    assert any(
+        e["type"] == "error" and "loop guard" in e["message"]
+        for e in events
+    )
+    assert any(
+        e["type"] == "say" and "loop guard" in e["text"] for e in events
+    )
+    assert not any(e["type"] == "done" for e in events)
+    assert len(exec_calls) == 3, (
+        "calls 1-3 execute (nudge at streak 2); from streak 3 every "
+        "identical call is denied - including the stop step's own call"
+    )
+
+    # system row persisted with the guard reason
+    rows = await get_messages(cid)
+    assert any(
+        r["role"] == "system"
+        and "turn stopped by loop guard" in r["content"]
+        for r in rows
+    )
+
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.narrate_steps") == 1
+    # deny actions at streaks 3-7; the stop step (streak 8) counts as
+    # a stop action, though its call is denied too
+    assert diff.get("actions.deny_steps") == 5
+    assert diff.get("actions.stop_steps") == 1
+    assert diff.get("actions.denied_calls") == 6
+
+
+@pytest.mark.asyncio
+async def test_narrate_default_never_denies_or_stops(tmp_path, monkeypatch):
+    """The shipped default (level=narrate) caps at ONE nudge: a long
+    silent identical run is never denied and never stopped."""
+    probe_exec_counter(monkeypatch)
+
+    scripts = silent_probe_scripts(6) + [
+        [{"type": "content", "text": "Done."}]
+    ]
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="narrate cap"
+    )
+
+    assert any(e["type"] == "done" for e in events)
+    assert not any(e["type"] == "error" for e in events)
+    # exactly one nudge across the whole run
+    assert sum(
+        1 for e in events if e["type"] == "loop_guard"
+    ) == 1
+
+
+# ------------------------------------------------------------- spawn seam (F12)
+
+
+def spawn(sig="research", ident=None):
+    return {
+        "id": ident or f"call_spawn_{sig}",
+        "type": "function",
+        "function": {
+            "name": "spawn_agent",
+            "arguments": json.dumps({"agent_type": "explore", "prompt": sig}),
+        },
+    }
+
+
+def spawn_scripts(n):
+    """n silent identical spawn_agent steps (the delegation loop shape).
+
+    The PROMPT stays constant (identical signature for the guard); only
+    the call id varies, the way a real model numbers its calls."""
+    return [
+        [{"type": "tool_calls", "tool_calls": [spawn("research", ident=f"call_sp_{i}")]}]
+        for i in range(n)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tier2_denies_a_marked_spawn_before_launch(tmp_path, monkeypatch):
+    """A spawn_agent marked by the guard must be denied BEFORE the
+    delegation launches: no tool_start, no spawn_batch entry, synthetic
+    tool row persisted (the regular seam's denial branch is unreachable
+    for spawns - they are partitioned out first)."""
+    from backend.db.database import get_messages
+
+    force_level(monkeypatch, "full")
+
+    launched: list[list[dict]] = []
+
+    async def fake_spawn_batch(batch_calls, *args, **kwargs):
+        launched.append(list(batch_calls))
+        return {
+            c["call_id"]: {"status": "completed", "output": "sub done"}
+            for c in batch_calls
+        }
+
+    from backend.agent import subagents as subagents_mod
+    monkeypatch.setattr(subagents_mod, "spawn_batch", fake_spawn_batch)
+
+    # streak N = call N+1 under shipped 2,3,8: call 3 narrates (and the
+    # nudge fires), call 4 crosses deny_after and must be denied.
+    scripts = spawn_scripts(4) + [
+        [{"type": "content", "text": "Done."}]
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="tier2 deny spawn"
+    )
+
+    assert any(e["type"] == "done" for e in events)
+    # only 3 delegations EVER launch - the marked 4th never does
+    assert sum(len(b) for b in launched) == 3, (
+        "the denied spawn_agent must not reach spawn_batch"
+    )
+    # no tool_start for the denied call (it never launched)
+    starts = [
+        e for e in events
+        if e["type"] == "tool_start" and e.get("name") == "spawn_agent"
+    ]
+    assert len(starts) == 3
+
+    # the model SAW the synthetic denial on the next model call
+    assert any(
+        "Blocked by loop guard" in json.dumps(c) for c in calls[4:]
+    )
+
+    # persisted as the real tool row (protocol stays valid)
+    rows = await get_messages(cid)
+    tool_rows = [r for r in rows if r["role"] == "tool"]
+    assert len(tool_rows) == 4
+    assert "Blocked by loop guard" in tool_rows[3]["content"]
+
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.deny_steps") == 1
+    assert diff.get("actions.denied_calls") == 1
+
+
+@pytest.mark.asyncio
+async def test_two_identical_spawns_in_one_step_denied_pre_launch(tmp_path, monkeypatch):
+    """Same-signature marking on the spawn seam: two IDENTICAL spawns
+    in the deny step are both marked and both denied before launch -
+    neither delegation ever reaches spawn_batch."""
+    from backend.db.database import get_messages
+
+    force_level(monkeypatch, "full")
+
+    launched: list[list[dict]] = []
+
+    async def fake_spawn_batch(batch_calls, *args, **kwargs):
+        launched.append(list(batch_calls))
+        return {
+            c["call_id"]: {"status": "completed", "output": "sub done"}
+            for c in batch_calls
+        }
+
+    from backend.agent import subagents as subagents_mod
+    monkeypatch.setattr(subagents_mod, "spawn_batch", fake_spawn_batch)
+
+    # steps 1-3: one identical spawn each (nudge fires at streak 2);
+    # step 4: TWO identical spawns (streak 3 and 4) - both cross
+    # deny_after=3 and share one signature, so both get marked.
+    scripts = spawn_scripts(3) + [
+        [{"type": "tool_calls", "tool_calls": [
+            spawn("research", ident="call_sp_3a"),
+            spawn("research", ident="call_sp_3b"),
+        ]}],
+        [{"type": "content", "text": "Done."}],
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="spawn pair deny"
+    )
+
+    assert any(e["type"] == "done" for e in events)
+    # exactly the three pre-threshold delegations ever launch
+    all_launched = [c["call_id"] for b in launched for c in b]
+    assert all_launched == ["call_sp_0", "call_sp_1", "call_sp_2"]
+    # no tool_start for either denied spawn (neither launched)
+    starts = [
+        e for e in events
+        if e["type"] == "tool_start" and e.get("name") == "spawn_agent"
+    ]
+    assert len(starts) == 3
+
+    # both synthetic denials persisted as real tool rows
+    rows = await get_messages(cid)
+    tool_rows = [r for r in rows if r["role"] == "tool"]
+    assert len(tool_rows) == 5
+    assert all(
+        "Blocked by loop guard" in r["content"] for r in tool_rows[3:]
+    )
+
+    # the model saw both denials on the next model call
+    assert any(
+        "Blocked by loop guard" in json.dumps(c) for c in calls[4:]
+    )
+
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.deny_steps") == 1
+    assert diff.get("actions.denied_calls") == 2
