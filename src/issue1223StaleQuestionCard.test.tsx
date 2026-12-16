@@ -165,6 +165,48 @@ describe('stale queued question card (#1223 review round 3)', () => {
     expect(useAgent.getState().pendingQuestions[KEY]?.callId).toBe('call-live')
   })
 
+  it('a saturated stream delivers the closure marker on drain and retires the card (#1223 round-3 follow-up)', async () => {
+    // The saturated sequence: the ask_user start queues, the tap
+    // saturates, the turn's done event is DROPPED, and the backend
+    // reports the confirmed closure on drain (remote_turn_closed -
+    // the tap's own record). The retire must fire on that marker;
+    // a bare EOF would leave the card stale.
+    let deliver: ((ev: { type: string; text?: string; name?: string; call_id?: string; args?: unknown }) => void) | null = null
+    let resolveStream: (() => void) | null = null
+    streamRemoteTurn.mockImplementation((_h, _c, _m, _w, onEvent) => {
+      deliver = onEvent
+      return new Promise<void>((resolve) => { resolveStream = resolve })
+    })
+
+    render(dialog())
+    await screen.findAllByText('earlier message')
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'go' } })
+    })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /send/i })) })
+    await waitFor(() => expect(streamRemoteTurn).toHaveBeenCalledTimes(1))
+
+    // The queued ask_user start drains; the overflow marker says the
+    // tail lost output; the done event never arrives (dropped).
+    await act(async () => {
+      deliver!({ type: 'tool_start', name: 'ask_user', call_id: 'call-sat', args: { question: 'Ship it?', options: [] } })
+      deliver!({ type: 'remote_stream_overflow' })
+    })
+    await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]?.callId).toBe('call-sat'))
+
+    // The stream ends: NO done/stopped in the queue, but the drain
+    // delivered the tap's confirmed-closure marker.
+    await act(async () => {
+      deliver!({ type: 'remote_turn_closed' })
+      resolveStream!()
+    })
+    await waitFor(() => expect(
+      (useAgent.getState().messagesByConv[KEY] ?? []).length).toBeGreaterThan(0))
+    // The confirmed closure retires this send's card.
+    expect(useAgent.getState().pendingQuestions[KEY]).toBeUndefined()
+  })
+
   it('a clean completion leaves a NEWER turn\'s live question alone', async () => {
     let deliver: ((ev: { type: string; text?: string; name?: string; call_id?: string; args?: unknown }) => void) | null = null
     let resolveStream: (() => void) | null = null
@@ -182,17 +224,25 @@ describe('stale queued question card (#1223 review round 3)', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /send/i })) })
     await waitFor(() => expect(streamRemoteTurn).toHaveBeenCalledTimes(1))
 
-    // This send opens NO question of its own (the set stays empty);
-    // a DIFFERENT, newer turn's question is already in the store when
-    // this stream completes. The done marker confirms closure, but
-    // the retire is call-id scoped - the newer turn's card survives.
+    // #1223 round-3 follow-up (bot): the replacement shape - this
+    // send OPENS its own question first (the set is non-empty), then
+    // a newer turn's question REPLACES it in the store while this
+    // stream is still open. The done marker confirms closure: the
+    // retire is call-id scoped, so the newer turn's card survives
+    // and this send's own (already replaced) card is a no-op.
+    await act(async () => {
+      deliver!({ type: 'tool_start', name: 'ask_user', call_id: 'call-own', args: { question: 'My own question?', options: [] } })
+    })
+    await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]?.callId).toBe('call-own'))
+
+    // A newer turn's question replaces this send's card in the store.
     useAgent.getState().setPendingQuestion({
       callId: 'call-newer',
       question: 'Newer turn question?',
       options: [{ label: 'Yes' }],
       convKey: KEY,
     })
-    await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]).not.toBeNull())
+    await waitFor(() => expect(useAgent.getState().pendingQuestions[KEY]?.callId).toBe('call-newer'))
 
     await act(async () => {
       deliver!({ type: 'done' })

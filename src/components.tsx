@@ -3274,7 +3274,13 @@ export function RemoteTranscriptDialog({
         // send buffer is rebuilt from it so a later send cannot
         // restore the incomplete rows.
         overflowSeen = true
-      } else if (ev.type === 'done' || ev.type === 'stopped') {
+      } else if (ev.type === 'done' || ev.type === 'stopped'
+          // #1223 round-3 follow-up (bot): a saturated tap can drop
+          // the done/stopped event itself; the backend then reports
+          // the CONFIRMED closure on drain (remote_turn_closed, the
+          // tap's own record). Same meaning - a bare EOF still sets
+          // nothing (the retire must not fire on a truncated stream).
+          || ev.type === 'remote_turn_closed') {
         // #1223 review round 3 (bot follow-up): the CONFIRMED turn
         // closure marker. streamNdjson returns on EOF, and an early
         // clean EOF (a truncated response) must NOT read as closure -

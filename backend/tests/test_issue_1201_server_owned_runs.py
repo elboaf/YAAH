@@ -1737,6 +1737,62 @@ async def test_the_production_drain_delivers_each_question_exactly_once(
         "the dropped flood must surface as an overflow marker"
 
 
+async def test_a_saturated_stream_reports_the_closure_marker_on_drain(
+        _clean_runs, monkeypatch, _remote_device):
+    """#1223 review round 3 (bot follow-up): a saturated tap can drop
+    the turn's done event itself - the tail then drains the queued
+    question and ends with NO closure marker, and the frontend's
+    stale-card retire (which fires ONLY on a confirmed marker) leaves
+    a card open for a call that no longer accepts answers. The close
+    now records a closure marker on the tap; the drain reports it
+    (remote_turn_closed) exactly once, after the queue could not
+    carry the event. Bare EOF stays nonterminal: no marker, no report.
+    """
+    import backend.main as mainmod
+
+    owner_id, conversation_id = "host-a", "743"
+    flood_done = asyncio.Event()
+
+    async def fake_turn(owner_id_, conversation_id_, message, workspace="",
+                        model_override="", effort_override=None,
+                        claimed=False):
+        try:
+            # The ask_user start queues (slot 3); the flood saturates
+            # the queue; the done event is DROPPED (QueueFull) and
+            # survives only as the tap's closure marker.
+            yield '{"type": "tool_start", "name": "ask_user", "call_id": "call-s"}\n'
+            for i in range(600):
+                yield '{"type": "text", "text": "flood %d"}\n' % i
+            flood_done.set()
+            yield '{"type": "done"}\n'
+        finally:
+            await real_runs.release(owner_id_, conversation_id_)
+
+    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
+
+    body = mainmod.RemoteDeviceTurn(message="hi", workspace=WS)
+    response = await mainmod.api_remote_device_turn(
+        owner_id, conversation_id, body)
+    assert response.status_code == 200
+
+    collected: list[str] = []
+    async for chunk in response.body_iterator:
+        collected.append(chunk)
+    events = [json.loads(line) for line in "".join(collected).splitlines()
+              if line.strip()]
+    closed = [e for e in events
+              if e.get("type") == "remote_turn_closed"]
+    assert len(closed) == 1,         f"the closure marker must be reported exactly once: {closed}"
+    # The queued question survived (the saturated queue's first slots).
+    starts = [e for e in events
+              if e.get("type") == "tool_start"
+              and e.get("name") == "ask_user"]
+    assert [e["call_id"] for e in starts] == ["call-s"], starts
+    # The overflow marker is there too (the dropped flood is visible).
+    assert any(e.get("type") == "remote_stream_overflow" for e in events)
+    assert not await real_runs.is_running(owner_id, conversation_id)
+
+
 async def test_a_queued_exit_plan_is_not_re_delivered_at_close(_clean_runs):
     """#1223 review round 3: the drain classified only ask_user as a
     delivered question copy, but the retained path now carries

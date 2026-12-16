@@ -5430,7 +5430,8 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
         # longer suppresses the overflow marker or the driver's fatal
         # record, and a delivered copy dedups only itself.
         delivered = {"fatal_error": False, "turn_errors": 0,
-                     "overflow": False, "questions": 0}
+                     "overflow": False, "questions": 0,
+                     "closed_marker": False}
 
         def _owed_signals() -> list[str]:
             """The lines the tap still owes this tail, in order: the
@@ -5477,6 +5478,22 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                     "type": "remote_stream_overflow",
                 }) + "\n")
                 delivered["overflow"] = True
+            if tail_tap.get("closed_marker") and not delivered["closed_marker"]:
+                # The confirmed closure marker (done/stopped) the
+                # saturated queue dropped (#1223 round-3 follow-up):
+                # reported on drain so the frontend's retire fires on
+                # the CONFIRMED closure, never on a bare EOF. A queued
+                # copy delivered in order counts (the main loop sets
+                # the flag); this is the drained-tail's only copy.
+                # A driver FAILURE speaks for itself: the fatal error
+                # line already ended the stream, and the frontend's
+                # error path retires the card - a closure marker after
+                # it would only confuse the ordering (error LAST).
+                if error_line is None:
+                    out.append(json.dumps({
+                        "type": "remote_turn_closed",
+                    }) + "\n")
+                delivered["closed_marker"] = True
             return out
 
         try:
@@ -5553,6 +5570,11 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                         # category only - it is never the fatal
                         # record's copy (#1223 review).
                         delivered["turn_errors"] += 1
+                    elif payload.get("type") in ("done", "stopped"):
+                        # The confirmed closure marker rode the queue
+                        # (the fast path): the drained-tail check must
+                        # not ALSO emit the tap's copy.
+                        delivered["closed_marker"] = True
                     elif payload.get("type") == "tool_start" and \
                             payload.get("name") in ("ask_user", "exit_plan"):
                         # A pending question delivered in order: the

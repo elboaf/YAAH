@@ -459,6 +459,18 @@ def _fan_out_close(
             if error_line is not None and tap.get("error") is None:
                 tap["error"] = error_line
             tap["closed"] = True
+            # #1223 round-3 follow-up (bot): a CONFIRMED CLOSURE MARKER
+            # rides the tap state itself - the same guarantee shape as
+            # the error record. A saturated queue drops the turn's last
+            # lines (the done/stopped event included), and a tail that
+            # drains after the close would otherwise end with no
+            # closure marker: the frontend's stale-card retire (which
+            # fires ONLY on a confirmed marker) would leave a card open
+            # for a call that no longer accepts answers. The marker is
+            # recorded here for EVERY tap, so a drained tail reports it
+            # on drain; bare EOF stays nonterminal (no marker = no
+            # retire).
+            tap["closed_marker"] = True
             # #1223 review (Minor) + round-3 follow-up: a terminal
             # close (the turn ended - completed, stopped, or failed)
             # RETIRES this run's retained questions. Retirement is a
