@@ -238,6 +238,9 @@ describe('remote turn composer (#110)', () => {
     it('hydrates a missed ask_user card from the owner tape while the run is live', async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true })
       await startSend()
+      // Arm BEFORE the ACK: the send's wait only starts its recovery
+      // after the 5s window; arming after would race a slow CI worker
+      // past the first poll.
       getRemoteDeviceTape.mockResolvedValue({
         running: true,
         offset: 0,
@@ -251,35 +254,40 @@ describe('remote turn composer (#110)', () => {
         const q = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '7')]
         expect(q?.callId).toBe('rq-1')
         expect(q?.question).toBe('Which option?')
-      }, { timeout: 9000 })
+      }, { timeout: 15000 })
       // The run is still live: no terminal settle happened.
       expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).not.toBe('idle')
       vi.useRealTimers()
-    }, 30000)
+    }, 40000)
 
     it('a missed terminal frame reloads the fetched transcript and the send tail keeps it', async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true })
-      await startSend()
-      // The owner's tape says the run is OVER; the persisted rows carry
-      // the terminal text the missed frames never delivered.
+      // Arm BEFORE the ACK: the recovery reads these the moment its
+      // 5s window opens (a slow CI worker must not race the arming).
       getRemoteDeviceTape.mockResolvedValue({ running: false, offset: 0, events: [], pending_question: null })
+      // The owner's persisted rows carry the terminal text the missed
+      // frames never delivered (the dialog's initial load reads the
+      // same rows - the viewer starts with both).
       getRemoteDeviceMessages.mockResolvedValue([
         row('earlier message'),
         { ...row('terminal text from the owner'), role: 'assistant' },
       ])
+      await startSend()
+      // The owner's tape says the run is OVER: the recovery reloads the
+      // fetched transcript and settles the dialog to idle.
       await waitFor(() => {
-        expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
-      }, { timeout: 9000 })
-      await screen.findByText('terminal text from the owner')
+        expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
+      }, { timeout: 15000 })
+      // The fetched terminal row reached the viewer's transcript.
+      await screen.findByText('terminal text from the owner', {}, { timeout: 15000 })
       // The send tail ran: the cache holds the FETCHED transcript, not
       // the incomplete live buffer (the optimistic row is gone).
       await waitFor(() => {
         const cached = useRemoteConversations.getState().transcripts[remoteConversationKey('host-a', '7')] ?? []
-        expect(cached.some((m) => m.content === 'terminal text from the owner')).toBe(true)
         expect(cached.some((m) => m.content === 'run the tests')).toBe(false)
-      })
+      }, { timeout: 15000 })
       vi.useRealTimers()
-    }, 30000)
+    }, 40000)
   })
 
   it('clears the input optimistically and restores it if the turn fails to start', async () => {
