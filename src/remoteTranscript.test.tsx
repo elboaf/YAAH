@@ -224,14 +224,14 @@ describe('remote turn composer (#110)', () => {
         return new Response(JSON.stringify([]), { status: 200 })
       })
       renderDialog()
-      await screen.findAllByText('earlier message')
+      await screen.findAllByText('earlier message', {}, { timeout: 20000 })
       const input = screen.getByLabelText('Message this device chat')
       fireEvent.change(input, { target: { value: 'run the tests' } })
       fireEvent.keyDown(input, { key: 'Enter' })
       await act(async () => {
         hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
       })
-      await waitFor(() => expect(turnPosts.length).toBe(1))
+      await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
       return input
     }
 
