@@ -4768,7 +4768,9 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
 
     The local model/provider executes; transcript persistence goes through the
     owner's lease-checked snapshot commit, never the local integer-keyed
-    tables. Streaming NDJSON, same shapes as /api/agent/{id}.
+    tables. #1203 (ADR-0036): the POST answers {run_started: true}
+    immediately - every event rides the hub under the owner-qualified key
+    plus tape catch-up, same as /api/agent/{id}.
     """
     from backend.agent.remote_runner import remote_runs, run_remote_turn
 
