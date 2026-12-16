@@ -6083,7 +6083,13 @@ async def _run_agent_claimed(
                         # take its already-collected result.
                         result = _batch_results.pop(tc.get("id", ""))
                         if _lg_state is not None:
-                            _lg_state.record_result(result)
+                            _lg_state.record_result(
+                                result,
+                                sig=_lg_state.call_sig(
+                                    (tc.get("function") or {}).get("name", ""),
+                                    (tc.get("function") or {}).get("arguments"),
+                                ),
+                            )
                     else:
                         # Access-mode gate (PLAN-access-modes.md). The mode is
                         # read ONCE here and passed in, so the request event
@@ -6214,10 +6220,17 @@ async def _run_agent_claimed(
                 _track_tool_end(conversation_id, tc.get("id", ""))
                 # #1225: feed the guard the executed result so the repair
                 # allowance can tell an instructed identical retry
-                # (#985) from a blind one. One step of lag when several
-                # calls share a step - acceptable for dry-run counting.
+                # (#985) from a blind one. Keyed per call (#1227 F7/F16):
+                # the digest comparison and the repair gate both bind to
+                # THIS call's signature, not to whatever ran last.
                 if _lg_state is not None:
-                    _lg_state.record_result(result)
+                    _lg_state.record_result(
+                        result,
+                        sig=_lg_state.call_sig(
+                            (tc.get("function") or {}).get("name", ""),
+                            (tc.get("function") or {}).get("arguments"),
+                        ),
+                    )
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
@@ -6515,6 +6528,11 @@ async def _run_agent_claimed(
                     # the in-flight set so the run's finally does not
                     # double-record it.
                     _track_tool_end(conversation_id, tc.get("id", ""))
+                    # F16: a sub-agent outcome never arms the parent's
+                    # repair gate - delegation results stay separate from
+                    # the parent call's result state.
+                    if _lg_state is not None:
+                        _lg_state.record_result(result, from_delegation=True)
                     summary = {
                         k: v for k, v in result.items() if k != "transcript"
                     }

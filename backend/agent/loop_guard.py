@@ -219,8 +219,16 @@ class LoopGuardState:
         self._silent_steps_total = 0
         self._mutated = False     # a mutating call landed since the
         #                           last identical-repeat count
-        self._last_errored = False
-        self._repair_used = 0
+        self._sig_results: dict[tuple[str, str], str] = {}
+        #   last result DIGEST per call signature (#1227 F7): the
+        #   identical streak resets when a fresh execution of the SAME
+        #   call returns different content - polling a growing log is
+        #   progress, not a loop
+        self._sig_repair: dict[tuple[str, str], int] = {}
+        #   spent repair allowance per call signature (#1227 F16): one
+        #   call's error must not open the repair gate for a DIFFERENT
+        #   identical call (the shared flag let a sibling error exempt
+        #   an unrelated repeat)
         self.events: list[dict] = []  # in-turn detections (tests/meter)
         # --- phase 2 (#1226) enforcement bookkeeping ---
         self._nudges_this_turn = 0   # tier 1 cap (per turn)
@@ -257,9 +265,9 @@ class LoopGuardState:
             self._streak = 0
             self._alt = 0
             self._silent_steps = 0
-            self._repair_used = 0
+            self._sig_results.clear()
+            self._sig_repair.clear()
             self._mutated = False
-            self._last_errored = False
             self._consec_denied = 0
             self._drift_recorded = False
             self._last_identical = None
@@ -423,7 +431,7 @@ class LoopGuardState:
             self._streak = 0
             self._alt = 0
             self._mutated = False
-            self._repair_used = 0
+            self._sig_repair.clear()
             self._consec_denied = 0
             self._drift_recorded = False
             self._last_identical = None
@@ -444,7 +452,7 @@ class LoopGuardState:
             self._alt = 0
             self._silent_steps = 0
             self._mutated = True
-            self._repair_used = 0
+            self._sig_repair.clear()
             self._consec_denied = 0
             self._last_identical = None
             self._prev.clear()
@@ -456,13 +464,17 @@ class LoopGuardState:
         verdict = None
 
         if sig == prev1:
-            if self._last_errored and self._repair_used < int(
-                self.cfg["repair_allowance"]
+            if (
+                sig in self._sig_repair
+                and self._sig_repair[sig] < int(self.cfg["repair_allowance"])
             ):
                 # #985 contract: identical retry after an error is the
                 # INSTRUCTED repair - spend the allowance, don't count,
-                # and never deny/stop this step.
-                self._repair_used += 1
+                # and never deny/stop this step. F16 (#1227): the gate
+                # reads THIS signature's own spent budget and stored
+                # result - a sibling call's error can no longer open
+                # the repair gate for an unrelated repeated call.
+                self._sig_repair[sig] = self._sig_repair.get(sig, 0) + 1
                 self._step_is_repair = True
             elif self._mutated:
                 # First identical repeat after a world change is the
@@ -507,28 +519,86 @@ class LoopGuardState:
         self._prev.append(sig)
         return verdict
 
+    def call_sig(self, name: str, arguments: object) -> tuple[str, str]:
+        """Public form of the guard's call signature - the loop keys
+        result feedback (#1227 F7/F16) on exactly the identity the
+        detector classified, so a stored digest can never be matched
+        against a differently-canonicalized string."""
+        if isinstance(arguments, str):
+            return (name, _canonical_args(arguments))
+        return (
+            name,
+            _canonical_args(json.dumps(arguments or {}, sort_keys=True)),
+        )
+
     # -- result feedback -----------------------------------------------
 
-    def record_result(self, result: object) -> None:
-        """Feed the step-loop's tool result so the repair allowance can
-        distinguish a legitimate identical retry from a blind one.
-        With several calls per step, feed the LAST executed result -
-        good enough for dry-run classification."""
+    def record_result(
+        self,
+        result: object,
+        sig: tuple[str, str] | None = None,
+        from_delegation: bool = False,
+    ) -> None:
+        """Feed one executed tool result so the repair allowance can
+        distinguish a legitimate identical retry from a blind one, and
+        so the identical streak resets when a same-signature result
+        CHANGES (#1227 F7/F16).
+
+        sig: the (tool, canonical-args) identity of the call that
+        produced this result - the loop derives it via call_sig() so
+        the key matches the detector's classification exactly. A
+        result fed without a key falls back to the legacy behavior
+        (repair bookkeeping only, no F7 comparison).
+
+        from_delegation: True for spawn_agent results - a sub-agent's
+        outcome is never the parent call's result, so it neither arms
+        the parent's repair gate nor resets the parent's streak (the
+        two paths stay separate, as the review finding requires).
+
+        With several calls per step, feed each call its own result -
+        unkeyed feeds fall back to repair-only bookkeeping.
+        """
         if self._deny_next:
             # The guard's own denial: not a tool error the model should
             # "repair" - treating it as one would let the next
             # identical call execute under the #985 allowance and turn
             # the ladder into a deny/execute ping-pong.
             self._deny_next = False
-            self._last_errored = False
             return
         errored = isinstance(result, dict) and bool(
             result.get("error")
             or result.get("exit_code") not in (None, 0, "0", False)
         )
-        self._last_errored = errored
-        if not errored:
-            self._repair_used = 0
+        if from_delegation:
+            return
+        if sig is None:
+            return
+        digest = hashlib.sha1(
+            repr(result).encode("utf-8", "replace")
+        ).hexdigest()[:32]
+        prior = self._sig_results.get(sig)
+        self._sig_results[sig] = digest
+        if errored:
+            # A live error arms THIS call's repair gate: a fresh
+            # signature starts at 0 spent, a known one keeps its spent
+            # budget (consecutive errors burn the same allowance).
+            self._sig_repair[sig] = self._sig_repair.get(sig, 0)
+            return
+        # Success: the repair gate reopens fully for this signature,
+        # and the F7 comparison decides whether the identical streak
+        # survives (same content) or resets (the world moved).
+        self._sig_repair.pop(sig, None)
+        if prior is not None and prior != digest and self._last_identical:
+            # _last_identical["signature"] is already the _sig_str form
+            cur = self._last_identical.get("signature", "")
+            if cur == _sig_str(sig):
+                # F7: a fresh execution of the tracked identical call
+                # returned DIFFERENT content - the world moved, the
+                # identical streak resets (polling a growing log is
+                # progress, not a loop).
+                self._streak = 0
+                self._alt = 0
+                self._last_identical = None
 
     # -- meter flush ----------------------------------------------------
 

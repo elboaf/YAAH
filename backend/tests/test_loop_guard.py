@@ -156,32 +156,78 @@ def test_narrated_steps_reset_everything():
     assert verdicts == []
 
 
+def _sig(name="bash", args='{"command": "probe"}'):
+    return (name, _canonical_args(args))
+
+
 def test_repair_allowance_absorbs_instructed_identical_retries():
     # error -> identical retry is the #985-instructed repair: two of
     # those are absorbed, counting resumes after the allowance.
+    # F16 (#1227): the result is fed under the call's own signature.
     g = mk()
     g.observe_step([bash("probe")], "")
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_sig())
     assert g.observe_step([bash("probe")], "") is None  # repair 1
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_sig())
     assert g.observe_step([bash("probe")], "") is None  # repair 2
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_sig())
     assert g.observe_step([bash("probe")], "") is None  # streak 1
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_sig())
     v = g.observe_step([bash("probe")], "")  # streak 2 -> fire
     assert v is not None and v["shape"] == "identical"
+
+
+def test_sibling_error_never_opens_repair_gate():
+    # F16 (#1227): an errored sibling call must not exempt a DIFFERENT
+    # identical call - the repair gate reads the signature's own result.
+    g = mk()
+    g.observe_step([bash("probe")], "")
+    g.record_result({"error": "boom"}, sig=_sig(args='{"command": "echo other"}'))
+    # the identical 'probe' call now repeats with the sibling's error
+    # on file: it counts (streak 1), it is NOT a free repair.
+    assert g.observe_step([bash("probe")], "") is None
+    assert g._last_identical is not None and g._last_identical["streak"] == 1
 
 
 def test_successful_result_reopens_repair_allowance():
     g = mk()
     g.observe_step([bash("probe")], "")
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_sig())
     g.observe_step([bash("probe")], "")  # repair 1 spent
-    g.record_result({"output": "ok", "exit_code": 0})
+    g.record_result({"output": "ok", "exit_code": 0}, sig=_sig())
     # success resets the allowance: the next identical call is a plain
     # first repeat (streak 1), not a repair and not a counted repeat.
-    assert g._repair_used == 0
+    assert g._sig_repair.get(_sig()) is None
     assert g.observe_step([bash("probe")], "") is None
+
+
+def test_result_change_resets_identical_streak():
+    # F7 (#1227): silently polling a build log with identical read
+    # arguments must not advance the streak once the content changes -
+    # the fresh execution returned different bytes, the world moved.
+    g = mk()
+    g.observe_step([bash("probe")], "")
+    g.record_result({"output": "line1", "exit_code": 0}, sig=_sig())
+    g.observe_step([bash("probe")], "")          # streak 1
+    g.record_result({"output": "line1", "exit_code": 0}, sig=_sig())
+    v = g.observe_step([bash("probe")], "")      # streak 2 -> narrate fires
+    assert v is not None and v["shape"] == "identical"
+    # the log grew: same call, DIFFERENT result -> streak resets
+    g.record_result({"output": "line1\nline2", "exit_code": 0}, sig=_sig())
+    assert g._last_identical is None
+    assert g.observe_step([bash("probe")], "") is None  # fresh count
+
+
+def test_frozen_result_keeps_counting():
+    # the F7 counterweight: an UNCHANGED result keeps the streak alive,
+    # so a true blind loop is still detected.
+    g = mk()
+    g.observe_step([bash("probe")], "")
+    g.record_result({"output": "same", "exit_code": 0}, sig=_sig())
+    g.observe_step([bash("probe")], "")
+    g.record_result({"output": "same", "exit_code": 0}, sig=_sig())
+    v = g.observe_step([bash("probe")], "")
+    assert v is not None and v["shape"] == "identical"
 
 
 def test_mutating_call_grants_verify_grace_then_counts():

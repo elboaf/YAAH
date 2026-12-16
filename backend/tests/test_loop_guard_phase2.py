@@ -196,24 +196,26 @@ def test_pending_action_full_ladder_order():
 
 def test_pending_action_never_touches_repairs_or_mutations():
     # WITHIN the allowance: the #985-instructed identical retries
-    # after an errored result never produce an action, even at full
+    # after an errored result never produce an action, even at full.
+    # F16 (#1227): results are fed under the call's own signature.
+    _psig = ("bash", loop_guard._canonical_args('{"command": "probe"}'))
     g = mk(level="full")
     g.observe_step([bash("probe")], "")
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_psig)
     g.observe_step([bash("probe")], "")   # repair 1
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_psig)
     g.observe_step([bash("probe")], "")   # repair 2
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_psig)
     assert g.pending_action() is None
     # BEYOND the allowance the identical repeats count (an endless
     # identical error-retry run IS the audited pathology) and the
     # ladder arms: 3 counted repeats reach deny_after
     g.observe_step([bash("probe")], "")
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_psig)
     g.observe_step([bash("probe")], "")
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_psig)
     g.observe_step([bash("probe")], "")
-    g.record_result({"error": "boom"})
+    g.record_result({"error": "boom"}, sig=_psig)
     act = g.pending_action()
     # The ladder arms, but NARRATION GOES FIRST (#1227): even though
     # the counted repeats are past deny_after, deny/stop only arm
