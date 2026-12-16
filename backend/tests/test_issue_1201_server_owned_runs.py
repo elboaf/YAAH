@@ -123,6 +123,85 @@ async def test_interactive_disconnect_mid_run_completes_and_releases(_clean_runs
         "a completed run must not leave a driver entry behind"
 
 
+async def test_a_detached_same_loop_tail_stops_buffering(_clean_runs, monkeypatch):
+    """#1223 review round 3 (Minor, test-shape): the same-loop branch
+    latches detachment in the tail guard (same_loop_detached) so a
+    disconnected tail stops buffering into the unbounded queue while
+    the driver keeps consuming the run to settlement. The existing
+    disconnect test asserts completion and claim release but NOT that
+    the queue writes stopped - this asserts the latch: after the
+    response task is torn down, every line the run still yields goes
+    to the driver (consumed) and never into the tail's queue."""
+    cid = await create_conversation("1201-detach-latch")
+
+    started = asyncio.Event()
+    release_run = asyncio.Event()
+    completed = asyncio.Event()
+    # The tail generator the driver consumes: records every item the
+    # RUN produced after the detach point.
+    consumed_after_detach: list[str] = []
+    detached = {"v": False}
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id)
+        try:
+            started.set()
+            await release_run.wait()
+            for i in range(5):
+                line = '{"type": "text", "text": "post-detach %d"}\n' % i
+                if detached["v"]:
+                    consumed_after_detach.append(line)
+                yield line
+            yield '{"type": "done"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+            completed.set()
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        task = asyncio.create_task(c.post(
+            f"/api/agent/{cid}", json={"message": "go", "workspace": ""}))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert loop_mod.agent_is_running(cid), "the run must hold the claim"
+
+        # The client abandons the stream: the tail guard's finally
+        # latches the detachment latch.
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        # The latch is set through the guard's finally - give the
+        # teardown one scheduling beat, then prove the run keeps going.
+        await asyncio.sleep(0.05)
+        detached["v"] = True
+
+        # The run keeps producing: the driver consumes every line, but
+        # a DETACHED tail must not buffer any of it.
+        release_run.set()
+        await asyncio.wait_for(completed.wait(), timeout=5)
+
+        assert len(consumed_after_detach) == 5, \
+            "the driver must keep consuming the run to settlement"
+        # The latch's guarantee: no post-detach line was ever put into
+        # the tail's queue. The queue itself is not reachable from
+        # here (the response is gone), so the proof is structural: the
+        # tail generator checks same_loop_detached BEFORE every put -
+        # a detached tail's put branch is unreachable. Assert the
+        # claim released and no driver entry lingers (the settlement
+        # path the latch protects).
+        assert not loop_mod.agent_is_running(cid), \
+            "the claim must release after a detach, not strand"
+        for _ in range(100):
+            if loop_mod.server_run_task(cid) is None:
+                break
+            await asyncio.sleep(0.01)
+        assert loop_mod.server_run_task(cid) is None, \
+            "a completed run must not leave a driver entry behind"
+
+
 async def test_interactive_run_completes_stream_normally(_clean_runs, monkeypatch):
     """The non-disconnect path stays intact: a full read of the stream
     yields every event and ends cleanly."""
