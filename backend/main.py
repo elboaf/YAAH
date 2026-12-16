@@ -165,8 +165,16 @@ async def lifespan_teardown() -> None:
     # the flag only when entries existed: a LAN request starting a
     # driver in the window escaped both cancel and wait, and an empty
     # snapshot left the flag false for the whole teardown.
+    #
+    # #1223 review round 3 (Major): the flip happens UNDER the run
+    # registry's lock (begin_settlement) and the snapshot is taken by
+    # the very next call - one atomic step against the admission path.
+    # A LAN request admitted before the flip publishes its driver
+    # before the snapshot can complete; a request admitted after sees
+    # the closed gate and refuses. The old shape left a window: gate
+    # passed here, claim snapshot missed the still-None driver there,
+    # driver started after settlement moved on.
     global _teardown_started, _teardown_generation
-    _teardown_started = True
     # Stamp the generation this teardown belongs to (#1223 residual,
     # CI red): the LIVE identity when inside a lifespan - the gate
     # refuses while it stays current - or a fresh identity when called
@@ -174,6 +182,10 @@ async def lifespan_teardown() -> None:
     # matches, so the gate stays open for everyone else instead of
     # leaking a permanent refusal.
     _teardown_generation = _live_generation or object()
+    from backend.agent.remote_runner import remote_runs as remote_runs_settle
+
+    remote_runs_settle.begin_settlement()
+    _teardown_started = True
     entries = [e for e in loop_cleanup._server_runs.values()
                if e.get("task") is not None and not e["task"].done()]
     # #1223 review (Major): detached remote drivers join the settlement.
@@ -182,9 +194,7 @@ async def lifespan_teardown() -> None:
     # the turn reached its durable commit had its teardown race the
     # service stops. The claim registry holds every live remote run;
     # its per-run state now carries the driver task and owning loop.
-    from backend.agent.remote_runner import remote_runs as remote_runs_settle
-
-    remote_entries = await remote_runs_settle.driver_entries()
+    remote_entries = await remote_runs_settle.snapshot_for_settlement()
     if entries or remote_entries:
         def _cancel_all() -> None:
             for entry in entries:
@@ -362,6 +372,20 @@ def teardown_started() -> bool:
     if _live_generation is None:
         return _teardown_generation is None
     return _teardown_generation is _live_generation
+
+
+def mark_teardown_started() -> None:
+    """Flip the teardown gate (#1223 review round 3, Major).
+
+    lifespan_teardown calls this THROUGH the run registry's
+    begin_settlement() - the flip happens under the registry's lock,
+    so the admission path (RemoteRunRegistry.admit) can never pass
+    the gate and then have the settlement snapshot miss its claim.
+    The generation stamping is the lifespan's own; this only sets the
+    flag the gate reads.
+    """
+    global _teardown_started
+    _teardown_started = True
 
 
 # The sidecar always serves on this port (backend_entry.py, lib.rs spawn).
@@ -5331,23 +5355,32 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     # let two concurrent sends both pass the is_running check (the claim
     # happened inside the stream generator) and 409'd a fresh send while a
     # finished/abandoned turn's stream was still tearing down (#903).
-    # claim_with_grace rides out that transient teardown window.
-    if not await remote_runs.claim_with_grace(owner_id, conversation_id):
-        raise HTTPException(status_code=409, detail="a turn is already running in this conversation")
-
-    # #1223 review (Minor): refuse admission during shutdown settlement.
-    # The LAN listener keeps forwarding /api requests until its
-    # stop_server call, which runs AFTER settlement - a remote turn
-    # admitted after the snapshot escaped settlement entirely: no cancel
-    # event set, no cancel, and its durable commit could be skipped when
-    # the server loop closed. The gate is re-checked AFTER the claim and
-    # BEFORE the driver starts, with no await between the check and the
-    # start; on refusal the claim is released and no tap is attached.
+    # The grace window rides out that transient teardown gap.
+    #
+    # #1223 review (Minor) + round 3 (Major): the claim AND the shutdown
+    # gate check are ONE atomic step (RemoteRunRegistry.admit, under the
+    # registry's threading lock). The old shape checked the gate and the
+    # claim as separate steps: a LAN request could pass the gate (the
+    # primary loop had not flipped it yet), the primary could flip and
+    # snapshot while this request's driver did not exist yet (task
+    # still None - the snapshot skips it), and the request then started
+    # a driver that escaped settlement entirely. admit() collapses the
+    # decision: refused means the gate closed OR the slot is busy past
+    # the grace - the caller cannot tell the two apart on the wire the
+    # way the old shape did (a busy slot answers 409 before the gate
+    # ever mattered), so the shutdown refusal keeps its own 503.
     from backend.main import teardown_started as _remote_teardown_started
 
     if _remote_teardown_started():
-        await remote_runs.release(owner_id, conversation_id)
+        # Fast-path refusal (the common shutdown case): no claim was
+        # taken, nothing to release.
         raise HTTPException(status_code=503, detail="server is shutting down")
+    if not await remote_runs.admit(
+            owner_id, conversation_id,
+            gate_closed=_remote_teardown_started):
+        if _remote_teardown_started():
+            raise HTTPException(status_code=503, detail="server is shutting down")
+        raise HTTPException(status_code=409, detail="a turn is already running in this conversation")
 
     # #1201/#1202 (ADR-0036): a server task owns the remote-owned turn.
     # The old shape streamed the generator straight into the response, so

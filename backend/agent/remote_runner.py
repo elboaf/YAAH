@@ -568,7 +568,7 @@ def start_remote_server_turn(
 ) -> asyncio.Task:
     """Own one remote-owned turn on the server and return the driver task.
 
-    The caller has already claimed the slot (claim_with_grace); the
+    The caller has already claimed the slot (admit); the
     runner is invoked with claimed=True and releases exactly once in its
     own finally - now on the driver task, never on request cancellation.
     Every event is fanned to the attached tails; the last one closing (or
@@ -656,14 +656,21 @@ def start_remote_server_turn(
     # remote client that disconnected before the durable commit must not
     # race the service teardown. Cooperative stop first (the claim's
     # cancel event), raw cancel as the bounded-window backstop.
-    try:
-        _state = remote_runs._runs.get(
-            remote_runs._key(owner_id, conversation_id))
-        if _state is not None:
-            _state.task = task
-            _state.loop = loop
-    except Exception:  # noqa: BLE001 - settlement is best-effort
-        pass
+    #
+    # #1223 review round 3 (Major): the publish takes the registry's
+    # lock (publish_driver), synchronously after the endpoint's admit()
+    # - no await between admission and here. The settlement's gate
+    # flip + snapshot run behind the same lock, so the driver either
+    # lands before the snapshot (settlement settles it) or the
+    # admission refused (gate closed) - never in between.
+    #
+    # #1223 round-3 follow-up (test-shape): the suite stubs
+    # runner_mod.remote_runs with a shim that has no publish_driver;
+    # a missing method must never kill the driver (settlement skips a
+    # None task anyway - the production shape is best-effort).
+    _publish = getattr(remote_runs, "publish_driver", None)
+    if _publish is not None:
+        _publish(owner_id, conversation_id, task, loop)
     # Surface driver failures once (a failed turn already yields its own
     # error event; this only keeps an unexpected exception from logging
     # as "never retrieved" at GC time).

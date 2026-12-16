@@ -38,10 +38,11 @@ class _ShortGraceRuns:
     def __getattr__(self, name):
         return getattr(real_runs, name)
 
-    async def claim_with_grace(self, owner_id, conversation_id,
-                               grace_seconds=2.0, poll_seconds=0.1):
-        return await real_runs.claim_with_grace(
-            owner_id, conversation_id, grace_seconds=0.5, poll_seconds=0.05)
+    async def admit(self, owner_id, conversation_id, *, gate_closed,
+                    grace_seconds=2.0, poll_seconds=0.1):
+        return await real_runs.admit(
+            owner_id, conversation_id, gate_closed=gate_closed,
+            grace_seconds=0.5, poll_seconds=0.05)
 
 
 @pytest.fixture

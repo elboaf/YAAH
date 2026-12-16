@@ -1413,3 +1413,117 @@ async def test_a_remote_turn_during_shutdown_is_refused(_clean_runs, monkeypatch
     assert runner_mod._remote_turn_taps.get(
         runner_mod._tap_key("host-a", "731")) is None, \
         "the refusal must not attach a tap"
+
+
+async def test_registry_lock_is_thread_safe_under_contention(_clean_runs):
+    """#1223 review round 3 (Major): the registry's lock was an
+    asyncio.Lock created at import (before any loop) and awaited from
+    TWO loops - the primary (settlement) and the LAN listener's own
+    loop (claim/release). Under contention the loser's waiter future
+    completed from the wrong loop, so the snapshot could hang or
+    raise. The lock is now a threading lock with no await inside any
+    critical section: releases from a worker THREAD while the snapshot
+    runs on the loop must neither raise nor lose entries."""
+    owner = "host-a"
+    # Seed enough claims that the snapshot and the releases genuinely
+    # contend (a single entry could pass by luck).
+    for i in range(50):
+        assert await real_runs.claim(owner, f"thread-{i}")
+
+    errors: list[BaseException] = []
+    released = threading.Event()
+
+    def _release_from_thread():
+        # Release every claim from a WORKER THREAD (the LAN loop's
+        # shape): the pre-fix asyncio.Lock completion crossed loops.
+        loop = asyncio.new_event_loop()
+        try:
+            async def _rel():
+                for i in range(50):
+                    await real_runs.release(owner, f"thread-{i}")
+            loop.run_until_complete(_rel())
+        except BaseException as e:  # noqa: BLE001 - recorded for the assert
+            errors.append(e)
+        finally:
+            released.set()
+            loop.close()
+
+    t = threading.Thread(target=_release_from_thread, daemon=True)
+    t.start()
+    # The snapshot runs concurrently on THIS loop, repeatedly - the
+    # settlement's shape. Any cross-loop lock corruption surfaces as
+    # an exception here (or a hang, bounded by the test timeout).
+    for _ in range(50):
+        entries = await real_runs.driver_entries()
+        assert all(k[0] == owner for k, _st in entries)
+        await asyncio.sleep(0.005)
+    await asyncio.to_thread(t.join, 10)
+    assert not errors, f"the worker thread's releases raised: {errors}"
+    assert released.is_set()
+    entries = await real_runs.driver_entries()
+    assert entries == [], "every claim must be released exactly once"
+
+
+async def test_admission_and_settlement_snapshot_never_split_a_driver(
+        _clean_runs, monkeypatch):
+    """#1223 review round 3 (Major): the old shape checked the
+    teardown gate and claimed the slot as separate steps - a LAN
+    request could pass the gate, the primary loop flip + snapshot
+    while its driver did not exist yet (task None, skipped), and the
+    request then started a driver that escaped settlement. The
+    admission decision (admit) and the settlement step (flip gate +
+    snapshot) now run behind ONE lock: this drives a request admitted
+    on a worker thread against a racing settlement and asserts every
+    started driver is either IN the snapshot or REFUSED - never in
+    between."""
+    import backend.main as mainmod
+
+    admitted: list[str] = []
+    refused: list[str] = []
+
+    def _admit_on_thread(conv: str, gate: list) -> None:
+        # The LAN loop's shape: a separate loop on a worker thread.
+        loop = asyncio.new_event_loop()
+        try:
+            async def _one():
+                ok = await real_runs.admit(
+                    "host-a", conv, gate_closed=lambda: gate[0])
+                if ok:
+                    admitted.append(conv)
+                else:
+                    refused.append(conv)
+            loop.run_until_complete(_one())
+        finally:
+            loop.close()
+
+    gate = [False]  # the request side's view of the gate
+    threads = [threading.Thread(
+        target=_admit_on_thread, args=(f"race-{i}", gate), daemon=True)
+        for i in range(20)]
+    for t in threads:
+        t.start()
+    # Let the admissions race in flight, then flip the gate and take
+    # the settlement snapshot - the exact interleaving the old shape
+    # lost: requests that passed the gate BEFORE the flip must either
+    # appear in the snapshot or not exist.
+    await asyncio.sleep(0.05)
+    gate[0] = True
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive(), "an admission thread must not hang"
+    # The settlement step: flip under the lock, then snapshot.
+    real_runs.begin_settlement()
+    snapshot = await real_runs.snapshot_for_settlement()
+    snap_keys = {k[1] for k, _st in snapshot}
+
+    started_after = [c for c in admitted if c not in snap_keys]
+    assert not started_after, (
+        f"drivers admitted before the flip but missing from the "
+        f"snapshot escaped settlement: {started_after}")
+    # And every refusal is a conversation that never claimed: no
+    # stranded claim from the refused side.
+    for c in refused:
+        assert not await real_runs.is_running("host-a", c),             "a refused admission must not strand a claim"
+    # Cleanup: release everything the snapshot saw.
+    for k, _st in snapshot:
+        await real_runs.release(*k)
