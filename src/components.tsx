@@ -165,6 +165,18 @@ function bufferKeyFor(conversationId: number | null): string {
   return conversationId === null ? "draft" : String(conversationId)
 }
 
+// #1223 review (Minor): the per-conversation send generation, MODULE
+// level - the component's streamingRef resets on every remount, so a
+// dialog close/reopen cannot see that a newer send started. An
+// overflowed turn's saved-transcript reload is slow; when the user
+// reopens the dialog and sends again, the OLDER reload's response can
+// land after the new send and replace both the send buffer and the
+// transcript cache with a snapshot taken before it - wiping the new
+// turn's optimistic rows while its stream still writes to them. The
+// generation is captured at send time and checked before any reload
+// write: a reload from an older generation is skipped.
+const remoteSendGenerations = new Map<string, number>()
+
 export function hasProviderMarkup(title: string): boolean {
   return /^<system_\w+>/.test(title)
 }
@@ -3104,6 +3116,11 @@ export function RemoteTranscriptDialog({
     const text = composerText.trim()
     if (!text || streamingRef.current || editing || !online) return
     streamingRef.current = true
+    // #1223 review (Minor): stamp this send's generation (module-level,
+    // survives remounts) so reloadSavedTranscript can skip a stale
+    // reload that lands after a newer send started.
+    const sendGeneration = (remoteSendGenerations.get(remoteKey) ?? 0) + 1
+    remoteSendGenerations.set(remoteKey, sendGeneration)
     setSendNote(null)
     const userId = `remote-user-${Date.now()}`
     let asstId = `remote-asst-${Date.now()}`
@@ -3254,10 +3271,19 @@ export function RemoteTranscriptDialog({
     // (authoritative) instead of caching the gap, and rebuild the send
     // buffer from the reload so a later send cannot restore it.
     let overflowSeen = false
-    const reloadSavedTranscript = async (): Promise<ChatMessage[] | null> => {
+    const reloadSavedTranscript = async (generation?: number): Promise<ChatMessage[] | null> => {
       if (!online) return null
       try {
         const rows = await getRemoteDeviceMessages(hostId, conversationId)
+        // #1223 review (Minor): a newer send for this conversation has
+        // started while the reload was in flight - its optimistic rows
+        // are already in both stores. Writing this (older) snapshot now
+        // would remove them while the newer stream still writes to its
+        // assistant row. Skip BOTH stores so they stay consistent.
+        if (generation !== undefined
+            && (remoteSendGenerations.get(remoteKey) ?? 0) > generation) {
+          return null
+        }
         const saved = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
         // The send buffer (messagesByConv) is what a later send appends
         // to - update it from the saved transcript too, or the next send
@@ -3297,7 +3323,7 @@ export function RemoteTranscriptDialog({
       // transcript is authoritative and the incomplete buffer must not
       // be cached (#1223 review).
       if (overflowSeen) {
-        await reloadSavedTranscript()
+        await reloadSavedTranscript(sendGeneration)
       } else {
         setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
       }
@@ -3311,7 +3337,7 @@ export function RemoteTranscriptDialog({
         // #1223 review: an overflowed stream is incomplete - reload the
         // saved transcript (and the send buffer) instead of caching it.
         if (overflowSeen) {
-          await reloadSavedTranscript()
+          await reloadSavedTranscript(sendGeneration)
         } else {
           setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
         }
