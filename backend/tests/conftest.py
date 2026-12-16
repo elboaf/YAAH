@@ -161,9 +161,20 @@ async def _join_server_runs():
             await asyncio.wait_for(asyncio.shield(task), timeout=2)
         except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
             task.cancel()
+            # #1229 review (Minor): a driver that completes in response
+            # to cancel() makes the SECOND wait raise CancelledError -
+            # an Exception does not catch it, and an uncaught raise here
+            # would abort the drain and skip every LATER driver. Wait
+            # for completion and inspect the child's outcome separately;
+            # the FIXTURE's own cancellation still propagates (a
+            # CancelledError landing on THIS await is not swallowed -
+            # only the shielded child's outcome is).
+            done, _pending = await asyncio.wait({task}, timeout=2)
+            if not done:
+                continue
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=2)
-            except Exception:
+                task.result()
+            except (asyncio.CancelledError, Exception):
                 pass
 
 

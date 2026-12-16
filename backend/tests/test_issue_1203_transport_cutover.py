@@ -91,24 +91,36 @@ async def test_local_turn_post_returns_immediately(_clean_hub, _clean_runs, monk
     import backend.main as mainmod
     monkeypatch.setattr(mainmod, "_teardown_started", False)
     
-    async with AsyncClient(transport=ASGITransport(app=app),
-                           base_url="http://127.0.0.1:8765") as c:
-        # The POST must return immediately (before the run finishes).
-        res = await c.post(f"/api/agent/{cid}", json={"message": "go", "workspace": ""})
-        assert res.status_code == 200
-        assert res.json() == {"run_started": True}
-        
-        # The driver is running (claim held).
-        await asyncio.wait_for(started.wait(), timeout=5)
-        assert loop_mod.agent_is_running(cid)
-        
-        # Let the run finish.
+    try:
+        # #1229 review (Minor): a deadline on BOTH immediate-return
+        # POSTs - if either route ever starts awaiting the driver, the
+        # test must report the regression instead of hanging (HTTPX's
+        # ASGI transport awaits the app directly, so the later
+        # started.wait() timeout does not protect the POST itself).
+        # The stub's event is released in the finally so a failed
+        # assertion or timeout cannot leave the driver parked.
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            # The POST must return immediately (before the run finishes).
+            res = await asyncio.wait_for(
+                c.post(f"/api/agent/{cid}", json={"message": "go", "workspace": ""}),
+                timeout=5)
+            assert res.status_code == 200
+            assert res.json() == {"run_started": True}
+
+            # The driver is running (claim held).
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert loop_mod.agent_is_running(cid)
+
+            # Let the run finish.
+            release_run.set()
+            for _ in range(100):
+                if not loop_mod.agent_is_running(cid):
+                    break
+                await asyncio.sleep(0.01)
+    finally:
         release_run.set()
-        for _ in range(100):
-            if not loop_mod.agent_is_running(cid):
-                break
-            await asyncio.sleep(0.01)
-    
+
     assert not loop_mod.agent_is_running(cid), "the claim must release"
 
 
@@ -157,23 +169,31 @@ async def test_remote_turn_post_returns_immediately(_clean_hub, _clean_runs,
     
     monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
     
-    async with AsyncClient(transport=ASGITransport(app=app),
-                           base_url="http://127.0.0.1:8765") as c:
-        res = await c.post(PATH, json={"message": "hi", "workspace": WS})
-        assert res.status_code == 200
-        assert res.json() == {"run_started": True}
-        
-        # The driver is running (claim held).
-        await asyncio.wait_for(started.wait(), timeout=5)
-        assert await real_runs.is_running("host-a", "731")
-        
-        # Let the turn finish.
+    try:
+        # #1229 review (Minor): deadline on the immediate-return POST -
+        # a route that starts awaiting the turn must fail the test, not
+        # hang it. The stub's event releases in the finally.
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await asyncio.wait_for(
+                c.post(PATH, json={"message": "hi", "workspace": WS}),
+                timeout=5)
+            assert res.status_code == 200
+            assert res.json() == {"run_started": True}
+
+            # The driver is running (claim held).
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert await real_runs.is_running("host-a", "731")
+
+            # Let the turn finish.
+            release_turn.set()
+            for _ in range(100):
+                if not await real_runs.is_running("host-a", "731"):
+                    break
+                await asyncio.sleep(0.01)
+    finally:
         release_turn.set()
-        for _ in range(100):
-            if not await real_runs.is_running("host-a", "731"):
-                break
-            await asyncio.sleep(0.01)
-    
+
     assert not await real_runs.is_running("host-a", "731")
 
 
@@ -256,15 +276,30 @@ async def test_remote_events_reach_hub_subscriber_under_qualified_key(_clean_hub
     
     monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
     
+    # #1229 review (Minor): wait for the DRIVER to finish, then assert
+    # the EXACT sequence under the qualified key - two copies of the
+    # text frame and no done would pass a ">= 2 frames" check, and no
+    # other test in this suite proves the dialog's done frame arrives.
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
-        await c.post(PATH, json={"message": "hi", "workspace": WS})
-        await asyncio.sleep(0.1)
-    
+        res = await asyncio.wait_for(
+            c.post(PATH, json={"message": "hi", "workspace": WS}),
+            timeout=5)
+        assert res.status_code == 200
+        # The driver releases its claim in its finally - poll for that.
+        for _ in range(500):
+            if not await real_runs.is_running("host-a", "731"):
+                break
+            await asyncio.sleep(0.01)
+    assert not await real_runs.is_running("host-a", "731"), \
+        "the driver must finish before the sequence assertion"
+
     assert len(frames) >= 2, "the hub must receive the events"
     # The frame's conversation_id echoes the qualified key.
     assert frames[0]["conversation_id"] == hub_key
-    assert frames[0]["event"]["type"] == "text"
+    # The EXACT sequence: one text, then done - no duplicates, no
+    # missing terminal frame.
+    assert [f["event"]["type"] for f in frames] == ["text", "done"], frames
 
 
 # --------------------------------------------------------------------------
@@ -373,9 +408,20 @@ async def test_driver_failure_reaches_hub_subscribers(_clean_hub, _clean_runs, m
     class BoomError(Exception):
         pass
 
+    armed = {}
+
     async def _exploding_run(conversation_id, user_text, workspace="", **kwargs):
         """A run generator that raises mid-iteration - the driver-level
-        failure shape the run's own error path never delivers."""
+        failure shape the run's own error path never delivers.
+
+        #1229 review (Minor): arm the tape FIRST and verify it reports
+        running before raising - a missing tape already reads
+        running:false, so the post-failure assertion would pass even if
+        the driver stopped settling tapes."""
+        armed["buf"] = scheduler_mod.rearm_interactive_tape(conversation_id)
+        snap = scheduler_mod.tape_snapshot(conversation_id)
+        assert snap.get("running"), \
+            "the armed tape must report running before the failure"
         raise BoomError("driver died before the run body")
         yield  # pragma: no cover - keeps this an async generator function
 

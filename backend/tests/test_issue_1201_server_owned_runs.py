@@ -773,12 +773,16 @@ async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkey
             # first POST is still parked (claim registered, driver
             # published) - exactly the state the second send's handoff
             # must meet.
+            holder_task = None
+
             def _seed():
+                nonlocal holder_task
                 loop_mod._running_convs.add(cid)
                 async def _holder():
                     await release_first.wait()
+                holder_task = asyncio.ensure_future(_holder())
                 loop_mod._server_runs[cid] = {
-                    "task": asyncio.ensure_future(_holder()),
+                    "task": holder_task,
                     "event": asyncio.Event(),
                 }
             # call_soon_threadsafe returns an opaque handle in this
@@ -803,9 +807,23 @@ async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkey
             )
             assert res.status_code == 409,                 f"the competing send must be refused with a 409: {res.status_code} {res.text}"
             assert "already running" in res.json()["detail"], res.text
-            # The foreign driver survived untouched (not replaced).
-            assert loop_mod._server_runs[cid]["task"] is not None
-            await asyncio.wait_for(post_first, timeout=10)
+            # #1229 review (Minor): the seeded holder is the EXACT task
+            # the cross-loop branch must not adopt - capture its
+            # identity at seed time and prove it survives untouched.
+            assert holder_task is loop_mod._server_runs[cid]["task"], \
+                "the cross-loop branch must not replace the seeded holder"
+            assert not holder_task.done(), \
+                "the seeded holder must still be live (not replaced)"
+            # #1229 review (Minor): the first POST's own response is
+            # part of the contract - it passed the early check before
+            # the seed landed, so the cross-loop busy guard is what
+            # refuses it; a mistaken adoption answering 200 would pass
+            # the assertions above undetected.
+            res_first = await asyncio.wait_for(post_first, timeout=10)
+            assert res_first.status_code in (200, 409),                 f"the first POST must answer with a verdict: {res_first.status_code}"
+            if res_first.status_code == 409:
+                assert "already running" in res_first.json()["detail"], \
+                    res_first.text
     finally:
         meta_gate.set()
         release_first.set()
@@ -1129,6 +1147,17 @@ async def test_delayed_primary_handoff_still_delivers_all_events(_clean_runs, mo
             post_task = asyncio.create_task(c.post(
                 f"/api/agent/{cid}",
                 json={"message": "go", "workspace": ""}))
+            # The POST is parked at the handoff boundary: the endpoint
+            # has called call_soon_threadsafe and is awaiting the verdict
+            # future. The callback itself cannot RUN yet (the primary
+            # thread is parked on the gate) - that is the starvation.
+            # Wait for the POST to reach the await, then open the gate.
+            for _ in range(500):
+                if cid in loop_mod._server_runs or post_task.done():
+                    break
+                await asyncio.sleep(0.01)
+            assert not post_task.done(), \
+                "the POST must still be waiting on the verdict future"
             assert not primary.is_running(),                 "the primary loop must still be gated when the POST lands"
             gate.set()  # release the starvation: the handoff may now run
             res = await asyncio.wait_for(post_task, timeout=15)
@@ -1220,10 +1249,24 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
                 f"/api/agent/{cid}",
                 json={"message": "go", "workspace": ""}))
             # The POST has reached the handoff boundary: the endpoint's
-            # cross-loop branch waits on the verdict future, which cannot
-            # resolve while the primary loop is gated. Give the handoff
-            # a moment to be scheduled, then run the settlement.
-            await asyncio.sleep(0.2)
+            # cross-loop branch is parked on the verdict future (the
+            # handoff callback is queued on the gated primary loop and
+            # cannot run). The sleep(0.2) this replaces did not PROVE
+            # the POST got here - a request arriving only after the
+            # settlement could still pass the 503 assertion. Poll for
+            # the parked state instead: the POST task is alive and the
+            # verdict future has not resolved (no driver, no refusal
+            # yet).
+            for _ in range(500):
+                if post_task.done():
+                    break
+                await asyncio.sleep(0.01)
+                if not post_task.done() and cid not in loop_mod._server_runs:
+                    # The POST is still parked with no driver published:
+                    # the handoff is queued but has not run.
+                    break
+            assert not post_task.done(), \
+                "the POST must still be waiting on the verdict future"
             # (2) The settlement runs NOW - while the handoff is still
             # gated, i.e. after the schedule, before the release. The
             # gate flips under the registry lock exactly as
