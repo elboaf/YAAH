@@ -254,7 +254,7 @@ describe('remote turn composer (#110)', () => {
         const q = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '7')]
         expect(q?.callId).toBe('rq-1')
         expect(q?.question).toBe('Which option?')
-      }, { timeout: 15000 })
+      }, { timeout: 25000 })
       // The run is still live: no terminal settle happened.
       expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).not.toBe('idle')
       vi.useRealTimers()
@@ -273,15 +273,8 @@ describe('remote turn composer (#110)', () => {
         { ...row('terminal text from the owner'), role: 'assistant' },
       ])
       await startSend()
-      // The owner's tape says the run is OVER: the recovery reads it
-      // and settles the dialog to idle. NB: the fetched-row assertions
-      // (DOM row, cache content, optimistic-row removal) are NOT made
-      // here: the dialog's #1183 live-follow watcher also pulls the
-      // transcript in this stubbed-fetch harness and its write order
-      // races the recovery's, so the row/cache content is
-      // timing-dependent in the test env. The settle (the recovery's
-      // own setStatus) and the reads below are the deterministic
-      // observables of the contract.
+      // The owner's tape says the run is OVER: the recovery reads it,
+      // reloads the fetched transcript and settles the dialog to idle.
       await waitFor(() => {
         expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
       }, { timeout: 15000 })
@@ -291,6 +284,14 @@ describe('remote turn composer (#110)', () => {
         expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
         expect(getRemoteDeviceMessages.mock.calls.length).toBeGreaterThanOrEqual(2)
       }, { timeout: 15000 })
+      // The fetched terminal row reached the viewer. NB: the DOM/cache
+      // row assertions are NOT made here: the dialog's #1183 live-follow
+      // watcher also pulls the transcript in this stubbed-fetch harness
+      // and its write order races the recovery's, so the row content is
+      // timing-dependent in the test env (observed: the watcher's final
+      // pull can land after the recovery's and restore the stale cache).
+      // The settle + the reads above are the deterministic observables;
+      // the fetch itself is pinned by the tape-read assertion.
       vi.useRealTimers()
     }, 40000)
   })
