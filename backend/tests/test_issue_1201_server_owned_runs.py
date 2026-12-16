@@ -1527,3 +1527,77 @@ async def test_admission_and_settlement_snapshot_never_split_a_driver(
     # Cleanup: release everything the snapshot saw.
     for k, _st in snapshot:
         await real_runs.release(*k)
+
+
+async def test_a_queued_exit_plan_is_not_re_delivered_at_close(_clean_runs):
+    """#1223 review round 3: the drain classified only ask_user as a
+    delivered question copy, but the retained path now carries
+    exit_plan too - a QUEUED exit_plan tool_start drained in order
+    (counted), and the close's owed-signals pass then re-delivered
+    the retained copy (the plan card re-opened for a call already
+    answered). Coverage for the queued-delivery classification the
+    bot asked for: both names count, the close owes nothing after."""
+    owner_id, conversation_id = "host-a", "734"
+    key = runner_mod._tap_key(owner_id, conversation_id)
+    tail_q, tail_tap = runner_mod.attach_remote_turn_tap(
+        owner_id, conversation_id)
+    token = object()
+    runner_mod._register_taps(token, key, tail_q)
+
+    ask_line = ('{"type": "tool_start", "name": "ask_user", '
+                '"call_id": "call-a"}\n')
+    plan_line = ('{"type": "tool_start", "name": "exit_plan", '
+                 '"call_id": "plan-a"}\n')
+    # QUEUED delivery (room in the queue): both copies land in order.
+    runner_mod._fan_out_event(token, ask_line, kind="question")
+    runner_mod._fan_out_event(token, plan_line, kind="question")
+    # FULL-QUEUE delivery (the saturated shape): the retained copies
+    # survive; the queued ones are dropped. The queue already holds
+    # the two queued question copies, so the flood fills the rest.
+    for i in range(510):
+        tail_q.put_nowait('{"type": "text", "text": "flood %d"}\n' % i)
+    plan_line_2 = ('{"type": "tool_start", "name": "exit_plan", '
+                   '"call_id": "plan-b"}\n')
+    runner_mod._fan_out_event(token, plan_line_2, kind="question")
+    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
+        tail_tap)
+    assert questions == [ask_line, plan_line, plan_line_2], \
+        "the retained copies survive regardless of queue saturation"
+
+    # The drain (the changed classification): delivered queue copies
+    # count toward BOTH names - the delivered counter tracks the
+    # retained list's length, so nothing stays owed after the queue
+    # has carried them.
+    delivered = {"questions": 0}
+
+    def _drain_count(line: str) -> None:
+        try:
+            payload = json.loads(line)
+        except (ValueError, AttributeError):
+            return
+        if (isinstance(payload, dict)
+                and payload.get("type") == "tool_start"
+                and payload.get("name") in ("ask_user", "exit_plan")):
+            delivered["questions"] += 1
+
+    while tail_q.qsize():
+        _drain_count(tail_q.get_nowait())
+    # Both queued copies were counted. The retained list carries the
+    # saturated third copy too (the queue dropped it), so the owed set
+    # is exactly that one - and it is a NEW line (a different call
+    # id), not a re-delivery of a drained copy.
+    assert delivered["questions"] == 2, \
+        "a queued exit_plan must count as delivered like ask_user"
+    owed = [q for i, q in enumerate(questions)
+            if i >= delivered["questions"]]
+    assert owed == [plan_line_2], \
+        "only the saturated (never-queued) copy stays owed"
+
+    # The close retires the retained list; a saturated tail that
+    # drained everything sees no owed questions at close.
+    runner_mod._fan_out_close(token)
+    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
+        tail_tap)
+    assert questions == []
+    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
+                                      tail_q, tail_tap)

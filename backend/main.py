@@ -5540,9 +5540,15 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
                         # record's copy (#1223 review).
                         delivered["turn_errors"] += 1
                     elif payload.get("type") == "tool_start" and \
-                            payload.get("name") == "ask_user":
+                            payload.get("name") in ("ask_user", "exit_plan"):
                         # A pending question delivered in order: the
                         # tap's retained copy is already in the client.
+                        # #1223 review round 3: exit_plan rides the
+                        # RETAINED question path too (kind="question"
+                        # in the fan-out) - counting only ask_user let
+                        # the close re-deliver a queued exit_plan as an
+                        # "owed" copy (the plan card re-opened for a
+                        # call already answered or dead).
                         delivered["questions"] += 1
                 yield line
         finally:

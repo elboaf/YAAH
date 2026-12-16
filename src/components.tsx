@@ -3124,6 +3124,14 @@ export function RemoteTranscriptDialog({
     setSendNote(null)
     const userId = `remote-user-${Date.now()}`
     let asstId = `remote-asst-${Date.now()}`
+    // #1223 review round 3: the ask_user card this send OPENED (the
+    // call id of its first ask_user tool_start). A saturated tap can
+    // drop the matching tool_result, so a queued start drains AFTER
+    // the turn closed and the card would stay open for a dead call -
+    // the clean-completion path retires exactly this card below.
+    // Cleared on answer/tool_result delivery, so a live question of a
+    // NEWER turn is never touched (only this send's own card id).
+    let openedQuestionCallId: string | null = null
     const workspace = remoteConversationWorkspace ?? ""
     useAgent.setState((s) => ({
       messagesByConv: {
@@ -3202,6 +3210,9 @@ export function RemoteTranscriptDialog({
             question?: string
             options?: Array<{ label: string; description?: string }>
           }
+          if (openedQuestionCallId === null) {
+            openedQuestionCallId = ev.call_id ?? ''
+          }
           useAgent.getState().setPendingQuestion({
             callId: ev.call_id ?? '',
             question: a.question ?? '',
@@ -3236,6 +3247,9 @@ export function RemoteTranscriptDialog({
           }
         }
         if (ev.name === 'ask_user') {
+          if ((ev.call_id ?? '') === openedQuestionCallId) {
+            openedQuestionCallId = null
+          }
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && q.callId === (ev.call_id ?? '') ? null : q))
         }
       } else if (ev.type === 'error') {
@@ -3317,6 +3331,16 @@ export function RemoteTranscriptDialog({
       // Issue #308: through setStatus so the #25 finish signal can fire.
       if (useAgent.getState().statusByConv[remoteKey] !== 'error') {
         useAgent.getState().setStatus(remoteKey, 'idle')
+      }
+      // #1223 review round 3: a clean completion retires ONLY this
+      // send's own ask_user card - a saturated tap can drop the
+      // matching tool_result, so a queued start drains after the
+      // close and the card would stay open for a call that no longer
+      // accepts answers. Call-id scoped: a live question of a newer
+      // turn (a different call id) survives; an answered card
+      // (openedQuestionCallId already cleared) is a no-op.
+      if (openedQuestionCallId !== null) {
+        useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && q.callId === openedQuestionCallId ? null : q))
       }
       // Persist the streamed rows into the viewer's own transcript
       // cache - UNLESS the stream overflowed: then the saved
