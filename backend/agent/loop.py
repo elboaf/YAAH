@@ -1498,6 +1498,18 @@ def cancel_event_for_run(conversation_id: int) -> asyncio.Event:
     return ev
 
 
+def _drop_reserved_cancel(conversation_id: int,
+                          ev: "asyncio.Event | None") -> None:
+    """Drop a run's reserved cancel signal when the run NEVER STARTED
+    (#1223 round-3 follow-up): a refused admission (lease-held or busy)
+    returns before the claimed body's finally - the pop that kills the
+    reservation with a COMPLETED run never runs. IDENTITY-GUARDED: only
+    when the dict still holds THIS run's event - a concurrent caller's
+    newer reservation must survive a stale refusal's cleanup."""
+    if ev is not None and _reserved_cancel_events.get(conversation_id) is ev:
+        _reserved_cancel_events.pop(conversation_id, None)
+
+
 def cancel_agent(conversation_id: int):
     """Request cancellation of a running agent turn for this conversation.
 
@@ -3230,6 +3242,15 @@ async def run_agent(
     except RemoteProtocolError as error:
         if error.code != "lease_held":
             raise
+        # #1223 review round 3 (bot follow-up): a REFUSED admission
+        # still owns the endpoint's reserved cancel signal - the run
+        # never started, so its lifecycle finally (the pop) never runs.
+        # The reservation is dropped HERE, identity-guarded: only when
+        # the dict still holds THIS run's event (a concurrent caller's
+        # newer reservation must survive). Without this, a Stop that
+        # set the reservation during the refusal window would be
+        # re-adopted by the next turn's reservation and stop it too.
+        _drop_reserved_cancel(conversation_id, cancel_event)
         yield _ndjson(
             {
                 "type": "error",
@@ -3243,6 +3264,9 @@ async def run_agent(
         )
         return
     if not claimed:
+        # Same discipline as the lease refusal above: this run never
+        # started, so the reservation dies here (identity-guarded).
+        _drop_reserved_cancel(conversation_id, cancel_event)
         yield _ndjson(
             {
                 "type": "error",

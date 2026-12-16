@@ -1041,6 +1041,54 @@ async def test_the_reserved_signal_dies_with_the_run(_clean_runs, monkeypatch):
         "the reserved signal must die with the run, not leak into the next"
 
 
+async def test_a_refused_admission_drops_its_reservation(_clean_runs, monkeypatch):
+    """#1223 review round 3 (bot follow-up): a REFUSED admission (lease
+    held or busy) returns before the claimed body's finally - the pop
+    that kills the reservation with a COMPLETED run never runs. A Stop
+    that set the reservation during the refusal window would be
+    re-adopted by the NEXT turn's reservation and stop it too. The
+    refusal paths now drop the reservation, identity-guarded: only
+    when the dict still holds THIS run's event."""
+    cid = await create_conversation("1201-reserved-refused")
+
+    # The endpoint's reservation, then a Stop landing in the refusal
+    # window (the real cancel_agent path - the reserved event is set
+    # directly, outranking the marker).
+    ev = loop_mod.cancel_event_for_run(cid)
+    loop_mod.cancel_agent(cid)
+    assert ev.is_set(), "the Stop must hit the reserved signal"
+
+    # The REAL run_agent, refused at the claim: the lease-held path.
+    async def lease_held(conversation_id):
+        from backend.db.database import RemoteProtocolError
+        raise RemoteProtocolError("lease_held")
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        lease_held)
+
+    async def _consume():
+        return [json.loads(line) async for line in
+                loop_mod.run_agent(cid, "hi", "", cancel_event=ev)]
+
+    events = await asyncio.wait_for(_consume(), timeout=5)
+    assert events and events[0].get("kind") == "claim_refused", events
+    assert cid not in loop_mod._reserved_cancel_events, \
+        "a refused admission must drop its reservation"
+
+    # The NEXT turn's reservation is a FRESH event: the stale, set one
+    # is gone, so the next turn does not start cancelled.
+    ev2 = loop_mod.cancel_event_for_run(cid)
+    assert ev2 is not ev and not ev2.is_set(), \
+        "the next turn must reserve a fresh, unset signal"
+
+    # Identity guard: a concurrent caller's newer reservation survives
+    # a stale refusal's cleanup.
+    ev3 = loop_mod.cancel_event_for_run(cid)
+    loop_mod._drop_reserved_cancel(cid, ev)  # stale event: not the current one
+    assert loop_mod._reserved_cancel_events.get(cid) is ev3, \
+        "a stale refusal must not drop a newer reservation"
+
+
 async def test_full_queue_tail_reports_overflow_and_error_from_tap_state(_clean_runs, monkeypatch, _remote_device):
     """#1222 review (button-up): the signals a SATURATED queue could not
     carry must survive on the tap. The pre-fix shape dropped the
