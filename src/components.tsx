@@ -3281,22 +3281,56 @@ export function RemoteTranscriptDialog({
     // terminal event - the run belongs to the server; this viewer only
     // watches. A disconnect mid-turn cannot touch the run (#1202).
     const hubKey = remoteHubKey(hostId, conversationId)
-    const offHub = hubOnEvent((frame) => {
-      if (frame.conversation_id !== hubKey) return
-      const ev = frame.event as {
-        type: string; text?: string; say?: string; name?: string
-        result?: unknown; args?: unknown; call_id?: string
-      }
+    // #1229 review (Major, quick win): ONE applier per send - the
+    // closure's event state (the emission cursor, the text buffer) must
+    // survive across frames; rebuilding it per frame resets that state.
+    const applyFrame = (ev: {
+      type: string; text?: string; say?: string; name?: string
+      result?: unknown; args?: unknown; call_id?: string
+    }) => {
       turnStarted = true
       applyEvent(ev)
+    }
+    const offHub = hubOnEvent((frame) => {
+      if (frame.conversation_id !== hubKey) return
+      applyFrame(frame.event as Parameters<typeof applyFrame>[0])
     })
-    hubSubscribe(hubKey)
+    // #1229 review (Major): wait for the server's subscription ACK
+    // before POSTing - the hub is a live tail and never replays what a
+    // subscription missed; a run finishing before the registration
+    // would leave the dialog waiting on a frame that already happened.
+    // Bounded: a backend that never answers the subscribe must not
+    // block the send forever.
+    await new Promise<void>((resolve) => {
+      const ackTimeout = window.setTimeout(() => {
+        offAck()
+        resolve()
+      }, 3000)
+      const offAck = hubOnAck((frame) => {
+        if (frame.type === 'subscribed' && frame.conversation_id === hubKey) {
+          window.clearTimeout(ackTimeout)
+          offAck()
+          resolve()
+        }
+      })
+      hubSubscribe(hubKey)
+    })
     try {
       await postRemoteTurn(hostId, conversationId, text, workspace ?? '', ac.signal)
       turnStarted = true
       // Follow the hub until the terminal event. The dialog closing
       // (streamingRef released) ends the wait - the RUN keeps going on
       // the server either way.
+      // #1229 review (Major): the wait carries a BACKEND-TRUTH recovery
+      // path - a socket drop before the terminal frame (or a run that
+      // finished before the subscription registered) would otherwise
+      // strand the dialog at "Running..." forever: the transcript poll
+      // excludes this dialog's own send (ownTurnActive) and the wait
+      // only ever sees the live status.
+      const POLL_MS = 100
+      const RECOVER_AFTER_MS = 5000
+      const started = Date.now()
+      let lastRecover = 0
       await new Promise<void>((resolve) => {
         const check = window.setInterval(() => {
           if (!streamingRef.current) {
@@ -3308,8 +3342,36 @@ export function RemoteTranscriptDialog({
           if (turnClosedCleanly || status === 'error' || status === 'idle') {
             window.clearInterval(check)
             resolve()
+            return
           }
-        }, 100)
+          const elapsed = Date.now() - started
+          if (elapsed >= RECOVER_AFTER_MS && Date.now() - lastRecover >= RECOVER_AFTER_MS) {
+            lastRecover = Date.now()
+            // Reconcile against the OWNER's run state: the peer says the
+            // conversation is no longer running -> the terminal frame
+            // was missed; reload the transcript and settle.
+            void getRemoteDeviceRunning(hostId)
+              .then((res) => {
+                const active =
+                  (res.running ?? []).includes(conversationId) ||
+                  (res.pending ?? []).includes(conversationId)
+                if (active || !streamingRef.current) return
+                return getRemoteDeviceMessages(hostId, conversationId)
+                  .then((rows) => {
+                    if (!streamingRef.current) return
+                    setTranscript(
+                      hostId,
+                      conversationId,
+                      buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId)),
+                    )
+                    useAgent.getState().setStatus(remoteKey, 'idle')
+                    turnClosedCleanly = true
+                  })
+                  .catch(() => {})
+              })
+              .catch(() => {})
+          }
+        }, POLL_MS)
       })
       // Issue #308: through setStatus so the #25 finish signal can fire.
       if (useAgent.getState().statusByConv[remoteKey] !== 'error') {
@@ -10401,16 +10463,72 @@ export function Composer({
    *  statusByConv check sees it. The stop path ends the wait by
    *  aborting the caller's signal (the catch handles it); the run
    *  itself keeps going on the server until the cancel endpoint
-   *  settles it (#1203: a client disconnect never cancels a run). */
+   *  settles it (#1203: a client disconnect never cancels a run).
+   *
+   *  #1229 review (Major, the hub-recovery cluster): the wait is a
+   *  STATUS poll - a socket drop before the terminal event would strand
+   *  the send (the mirror's reconcile skips runLiveByConv clients, and
+   *  that flag clears only after this wait returns). The recovery path:
+   *  when the terminal status never lands, reconcile against BACKEND
+   *  truth (the tape's running flag + the persisted transcript) instead
+   *  of waiting forever on an event that may already be history. */
+  const reconcileTerminalFromTape = async (bufKey: string, cid: number) => {
+    const key = bufKey
+    try {
+      const res = await getAgentTape(cid, useAgent.getState().tapeContiguousSeq(key))
+      // A live run on the backend: keep waiting (the status poll or a
+      // later reconnect will settle it).
+      if (res.running) return false
+      // The backend says the run is OVER. Reconcile BOTH buffers: the
+      // persisted transcript (the terminal rows the hub frames never
+      // delivered) and the status (idle, so the wait resolves and the
+      // composer reopens). The status clears FIRST: a live run's
+      // loadHistory guard skips a wholesale reload while the buffer
+      // reads thinking - the run is over, the guard must not fire.
+      // preserveIds carries this client's own rows across the rebuild
+      // (an empty list is a valid merge, never a local takeover).
+      const st = useAgent.getState()
+      if (st.statusByConv[key] === 'thinking') st.setStatus(key, 'idle')
+      const rows = await getMessages(cid)
+      useAgent.getState().loadHistory(cid, rows, {
+        preserveIds: useAgent.getState().mirroredAssistantIds,
+      })
+      return true
+    } catch {
+      // The backend is unreachable: stay in the wait (the mirror's
+      // reconnect reconcile owns recovery from there).
+    }
+    return false
+  }
+
   const followRunToTerminal = async (bufKey: string, cid: number) => {
+    // #1229 review: bounded status poll with backend-truth recovery -
+    // a missed terminal event (socket drop, fast run finishing before
+    // the subscription registered) reconciles from the tape + transcript
+    // instead of stranding the send at "thinking" forever.
+    const POLL_MS = 100
+    const RECOVER_AFTER_MS = 5000
+    const started = Date.now()
+    let lastRecover = 0
     await new Promise<void>((resolve) => {
       const check = window.setInterval(() => {
         const status = useAgent.getState().statusByConv[bufKey]
         if (status === 'idle' || status === 'error') {
           window.clearInterval(check)
           resolve()
+          return
         }
-      }, 100)
+        const elapsed = Date.now() - started
+        if (elapsed >= RECOVER_AFTER_MS && Date.now() - lastRecover >= RECOVER_AFTER_MS) {
+          lastRecover = Date.now()
+          void reconcileTerminalFromTape(bufKey, cid).then((settled) => {
+            if (settled) {
+              window.clearInterval(check)
+              resolve()
+            }
+          })
+        }
+      }, POLL_MS)
     })
   }
 
@@ -10480,6 +10598,10 @@ export function Composer({
     }
     setSending(true)
     setSendError(null)
+    // #1229 review: a fresh send clears any stale pre-admission stop
+    // (the flag is consumed at the admission check below; a send that
+    // never reached it must not leave the stop armed for the next one).
+    pendingSendStopRef.current = false
 
     // Structured attachments (#142): the attachments travel as data
     // alongside the message — the visible text holds only the user's words.
@@ -10571,6 +10693,17 @@ export function Composer({
         setSendingKey(bufKey)
       } else {
         cid = targetConversationId
+      }
+      // #1229 review (Minor): a Stop that landed while the draft's
+      // conversation was being created has no endpoint to cancel - the
+      // pre-admission flag carries it here. Abort BEFORE the POST: the
+      // conversation exists (the user sees it) but its first turn never
+      // starts. The ac abort rolls the optimistic rows back through the
+      // existing AbortError path.
+      if (pendingSendStopRef.current) {
+        pendingSendStopRef.current = false
+        ac.abort()
+        throw new DOMException('stopped before admission', 'AbortError')
       }
       // #895: a new run's root prompt becomes the durable objective, mirroring
       // the backend's session_goal reset (loop.py). The overlay STEPS refresh
@@ -10778,13 +10911,26 @@ export function Composer({
     }
   }
 
+  // #1229 review (Minor): a Stop landing while a DRAFT send is still
+  // creating its conversation (conversationId null, the POST not yet
+  // sent) has no endpoint to cancel - the flag below carries the stop
+  // into the pre-admission window; send() checks it before posting.
+  const pendingSendStopRef = useRef(false)
+
   const stop = () => {
     // Cancel server-side (mid-loop) - scoped to the conversation on
     // screen (issue #10: a background chat's run must keep running).
     // #1203: the cancel endpoint is the ONLY stop channel; the client
     // signal no longer tears anything down (the run is server-owned -
     // a client-side abort would only end this viewer's wait).
-    if (conversationId !== null) void cancelAgent(conversationId).catch(() => {})
+    if (conversationId !== null) {
+      void cancelAgent(conversationId).catch(() => {})
+      return
+    }
+    // #1229 review: pre-admission Stop - the draft's conversation does
+    // not exist yet; remember the stop so the send aborts before the
+    // POST instead of starting a run nobody stopped.
+    pendingSendStopRef.current = true
   }
 
   /** Queue the current composer draft into the running turn (#7): POST it

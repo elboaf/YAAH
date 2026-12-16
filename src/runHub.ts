@@ -250,6 +250,19 @@ export function hubDeliverForTests(frame: RunHubFrame) {
   deliverRunEvent(frame)
 }
 
+/** Test seam: deliver one ACK frame (subscribe/unsubscribe) to every
+ *  registered ack listener - the socket's own onmessage routes these
+ *  frames there, never through the run-event feed. */
+export function hubAckForTests(frame: RunHubAckFrame) {
+  for (const listener of [...ackListeners]) {
+    try {
+      listener(frame)
+    } catch {
+      // One bad ack listener must not kill the feed.
+    }
+  }
+}
+
 /** Test seam: drop the socket and all subscription state. */
 export function hubResetForTests() {
   closedByUs = true

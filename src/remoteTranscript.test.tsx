@@ -22,7 +22,7 @@ vi.mock('./api', async (importOriginal) => ({
   cancelRemoteDeviceTurn,
 }))
 
-import { hubResetForTests, hubDeliverForTests, remoteHubKey } from './runHub'
+import { hubResetForTests, hubDeliverForTests, hubAckForTests, remoteHubKey } from './runHub'
 
 beforeEach(() => {
   // #1203: the dialog subscribes to the hub on send; a clean feed per
@@ -160,6 +160,13 @@ describe('remote turn composer (#110)', () => {
     // in flight; press Enter instead (the textarea's own send gesture).
     fireEvent.keyDown(input, { key: 'Enter' })
 
+    // #1229 review: the send waits for the server's subscription ACK
+    // before posting - deliver it (the socket's ack frame; the test
+    // seam routes it to the ack listeners).
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
+    })
+
     // #1203: the POST carries the turn and answers immediately; the
     // events ride the hub under the owner-qualified key.
     await waitFor(() => expect(turnPosts.length).toBe(1))
@@ -208,6 +215,12 @@ describe('remote turn composer (#110)', () => {
     // #1203: the send button's label flips to 'Running…' while a turn is
     // in flight; press Enter instead (the textarea's own send gesture).
     fireEvent.keyDown(input, { key: 'Enter' })
+
+    // #1229 review: deliver the subscription ACK so the send proceeds
+    // to the (failing) POST.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
+    })
 
     await waitFor(() => expect((screen.getByLabelText('Message this device chat') as HTMLTextAreaElement).value).toBe('do a thing'))
     // The objective card is also role="status"; scope to the error banner by

@@ -31,7 +31,7 @@ vi.mock('./api', async (importOriginal) => ({
 import { DeviceGroups, RemoteTranscriptDialog } from './components'
 import { useAgent } from './store'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
-import { hubResetForTests, hubDeliverForTests, remoteHubKey } from './runHub'
+import { hubResetForTests, hubDeliverForTests, hubAckForTests, remoteHubKey } from './runHub'
 import type { RemoteDevice, WorkspaceRow } from './api'
 
 const KEY = remoteConversationKey('host-a', '7')
@@ -191,6 +191,10 @@ describe('remote turn path (#308): status flows through setStatus', () => {
     // #1203: the send button's label flips to 'Running…' while a turn is
     // in flight; press Enter instead (the textarea's own send gesture).
     fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
     await waitFor(() => expect(useAgent.getState().statusByConv[KEY]).toBe('thinking'))
 
     // Switch away: dialog closes; the RUN keeps going on the server.
@@ -211,6 +215,10 @@ describe('remote turn path (#308): status flows through setStatus', () => {
     await screen.findAllByText('earlier message')
     fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'run it' } })
     fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
     await scriptRun([{ type: 'done' }])
     await waitFor(() => expect(useAgent.getState().statusByConv[KEY]).toBe('idle'))
     expect(useAgent.getState().finishedByConv[KEY]).toBeUndefined()
@@ -227,6 +235,10 @@ describe('remote turn path (#308): status flows through setStatus', () => {
     await screen.findAllByText('earlier message')
     fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'run it' } })
     fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
     await scriptRun([
       { type: 'text', text: 'partial reply' },
       { type: 'error', message: 'run died', fatal: true },
@@ -248,6 +260,10 @@ describe('remote turn path (#308): status flows through setStatus', () => {
     await screen.findAllByText('earlier message')
     fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'run it' } })
     fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
     await waitFor(() =>
       expect((useAgent.getState().messagesByConv[KEY] ?? []).some((m) => m.role === 'user' && m.content === 'run it')).toBe(false),
     )
