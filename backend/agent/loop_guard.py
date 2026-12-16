@@ -73,6 +73,9 @@ _CFG_KEYS = (
     "narrate_after",
     "silent_narrate_after",
     "repair_allowance",
+    "level",
+    "deny_after",
+    "stop_after",
     "disabled_providers",
 )
 
@@ -91,9 +94,25 @@ _CFG_DEFAULTS: dict = {
     # they start counting (#985's self-correcting error tells the model
     # to retry the identical call unchanged).
     "repair_allowance": 2,
+    # --- phase 2 (#1226): enforcement ---------------------------------
+    # "narrate" = force-narration nudges only (SAFE default: worst case
+    # is one injected prompt row). "full" adds call denial and the
+    # turn stop - OFF by default because those tiers are irreversible
+    # and their thresholds ship uncalibrated; flip per model after the
+    # meter justifies it.
+    "level": "narrate",
+    # identical repeats with identical results before the call is
+    # DENIED (level=full only). Fires one counted repeat after the
+    # narrate threshold so narration always gets its chance first.
+    "deny_after": 3,
+    # identical silent repeats before the TURN is stopped (level=full
+    # only). Budgets the token-burn ceiling for an unresponsive model.
+    "stop_after": 8,
     # provider prefixes ("ollama", "llamacpp", ...) with the guard off.
     "disabled_providers": [],
 }
+
+_VALID_LEVELS = ("narrate", "full")
 
 
 def resolve_loop_guard_config(model: str = "", cfg: dict | None = None) -> dict:
@@ -129,8 +148,12 @@ def resolve_loop_guard_config(model: str = "", cfg: dict | None = None) -> dict:
         merged["repair_allowance"] = max(
             0, int(merged["repair_allowance"])
         )
+        merged["deny_after"] = max(1, int(merged["deny_after"]))
+        merged["stop_after"] = max(1, int(merged["stop_after"]))
     except (TypeError, ValueError):
         pass
+    if merged.get("level") not in _VALID_LEVELS:
+        merged["level"] = "narrate"
     return merged
 
 
@@ -190,6 +213,23 @@ class LoopGuardState:
         self._last_errored = False
         self._repair_used = 0
         self.events: list[dict] = []  # in-turn detections (tests/meter)
+        # --- phase 2 (#1226) enforcement bookkeeping ---
+        self._nudges_this_turn = 0   # tier 1 cap (per turn)
+        self._consec_denied = 0      # consecutive denied identical calls
+        self._denied_this_turn = 0
+        self._recovered_after_nudge = 0
+        self._awaiting_recovery = False
+        self._step_is_repair = False  # the #985-instructed retry: never
+        #                               deny/stop a repair step
+        self._stopped = False
+        self._deny_next = False  # the NEXT result is the guard's own
+        #                           denial: it must NOT arm the repair
+        #                           allowance (a "do not re-issue" denial
+        #                           followed by an identical call is
+        #                           defiance - it counts as a repeat)
+        self._last_identical: dict | None = None  # CURRENT identical
+        #   run info (signature + live streak) - verdict objects freeze
+        #   at their fire-time streak, the ladder needs the live one
 
     # -- observation ---------------------------------------------------
 
@@ -207,12 +247,19 @@ class LoopGuardState:
             self._repair_used = 0
             self._mutated = False
             self._last_errored = False
+            self._consec_denied = 0
+            self._last_identical = None
             self._prev.clear()
+            if self._awaiting_recovery:
+                # narration after a tier-1 nudge: the demand worked
+                self._recovered_after_nudge += 1
+                self._awaiting_recovery = False
         else:
             self._silent_steps += 1
             self._silent_steps_total += 1
 
         verdict: dict | None = None
+        self._step_is_repair = False
         for tc in tool_calls or []:
             v = self._observe_call(tc)
             if v is not None and verdict is None:
@@ -230,6 +277,96 @@ class LoopGuardState:
             self.events.append(verdict)
         return verdict
 
+    # -- phase 2: enforcement decisions ---------------------------------
+
+    def pending_action(self) -> dict | None:
+        """Pure decision for the step-loop, evaluated AFTER the
+        detection verdict of the current step. Narration is always
+        tried first (``level="narrate"`` is the safe default); denial
+        and stop exist only under ``level="full"``, and only AFTER a
+        nudge already fired for the run (narration gets its chance
+        first). A repair step (#985-instructed identical retry) and
+        edit-family calls are never denied."""
+        if self._stopped:
+            return None
+        level = self.cfg.get("level", "narrate")
+        if (
+            self._last_identical is None
+            or self._step_is_repair
+            or self._silent_steps == 0
+        ):
+            # narrators and repair runs are never enforced; the ladder
+            # only arms on a silent identical run
+            return None
+        sig = self._last_identical["signature"]
+        fn = sig.split(":", 1)[0]
+        if fn in MUTATING_TOOLS:
+            return None
+        streak = int(self._last_identical["streak"])
+        if (
+            level == "full"
+            and streak >= int(self.cfg["stop_after"])
+        ):
+            return {"action": "stop", "verdict": dict(self._last_identical)}
+        if (
+            level == "full"
+            and streak >= int(self.cfg["deny_after"])
+        ):
+            return {"action": "deny", "verdict": dict(self._last_identical)}
+        if (
+            self._nudges_this_turn < 1
+            and streak >= int(self.cfg["narrate_after"])
+        ):
+            return {"action": "narrate", "verdict": dict(self._last_identical)}
+        return None
+
+    def note_nudged(self) -> str:
+        """Arm tier 1: returns the injected narration demand. Fires
+        once per turn per identical run."""
+        self._nudges_this_turn += 1
+        self._awaiting_recovery = True
+        self._silent_steps = 0
+        return (
+            "[harness notice] Loop guard: your last tool calls repeated "
+            "the same call on an unchanged result, with no narration. In "
+            "one sentence, state what you expect THIS call to return that "
+            "the previous identical calls did not. If the honest answer is "
+            "'nothing', change the approach - widen the range, pick a "
+            "different file or a different tool - or end the turn with a "
+            "text-only summary of what you have concluded so far."
+        )
+
+    def note_denied(self) -> None:
+        """Bookkeep a tier-2 denial (the loop synthesizes the result)."""
+        self._denied_this_turn += 1
+        self._consec_denied += 1
+        self._deny_next = True
+
+    def note_stopped(self) -> None:
+        """Bookkeep a tier-3 stop."""
+        self._stopped = True
+
+    def deny_message(self, verdict: dict) -> str:
+        """The synthetic tool result for a denied call. Names the next
+        move explicitly: the repo's own precedent (the finish_reason=
+        'length' malformed-args comment) is that a vague error makes a
+        small model retry the identical call."""
+        return (
+            "Blocked by loop guard: this exact call has already run "
+            f"{verdict.get('streak', '?')} times on an unchanged result "
+            "and was NOT executed again. Do not re-issue it unchanged. "
+            "Change the arguments (different file, wider range, different "
+            "tool), or explain your conclusion in text with no tool call."
+        )
+
+    def stop_message(self, verdict: dict) -> str:
+        """System-row reason for a tier-3 stop."""
+        return (
+            f"turn stopped by loop guard: the model re-issued the same "
+            f"call {verdict.get('streak', '?')} times with identical "
+            "results and no narration"
+        )
+
     def _observe_call(self, tc: dict) -> dict | None:
         fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
         name = fn.get("name") or ""
@@ -245,6 +382,8 @@ class LoopGuardState:
             self._alt = 0
             self._mutated = False
             self._repair_used = 0
+            self._consec_denied = 0
+            self._last_identical = None
             return None
         sig = (name, _canonical_args(fn.get("arguments")))
         narrate_after = int(self.cfg["narrate_after"])
@@ -258,6 +397,8 @@ class LoopGuardState:
             self._silent_steps = 0
             self._mutated = True
             self._repair_used = 0
+            self._consec_denied = 0
+            self._last_identical = None
             self._prev.clear()
             self._prev.append(sig)
             return None
@@ -271,8 +412,10 @@ class LoopGuardState:
                 self.cfg["repair_allowance"]
             ):
                 # #985 contract: identical retry after an error is the
-                # INSTRUCTED repair - spend the allowance, don't count.
+                # INSTRUCTED repair - spend the allowance, don't count,
+                # and never deny/stop this step.
                 self._repair_used += 1
+                self._step_is_repair = True
             elif self._mutated:
                 # First identical repeat after a world change is the
                 # VERIFY step of fix-and-verify - grace, don't count.
@@ -283,6 +426,10 @@ class LoopGuardState:
                 self._streak = 1
             else:
                 self._streak += 1
+            self._last_identical = {
+                "signature": _sig_str(sig),
+                "streak": self._streak,
+            }
             if self._streak == narrate_after:
                 verdict = {
                     "shape": "identical",
@@ -307,6 +454,7 @@ class LoopGuardState:
         else:
             self._streak = 0
             self._alt = 0
+            self._last_identical = None
 
         self._prev.append(sig)
         return verdict
@@ -318,6 +466,14 @@ class LoopGuardState:
         distinguish a legitimate identical retry from a blind one.
         With several calls per step, feed the LAST executed result -
         good enough for dry-run classification."""
+        if self._deny_next:
+            # The guard's own denial: not a tool error the model should
+            # "repair" - treating it as one would let the next
+            # identical call execute under the #985 allowance and turn
+            # the ladder into a deny/execute ping-pong.
+            self._deny_next = False
+            self._last_errored = False
+            return
         errored = isinstance(result, dict) and bool(
             result.get("error")
             or result.get("exit_code") not in (None, 0, "0", False)
@@ -330,10 +486,16 @@ class LoopGuardState:
 
     def turn_summary(self) -> dict:
         """Turn-level counters for the meter. Shape events are counted
-        per-event by ``record_event``; this carries the denominators."""
+        per-event by ``record_event``; this carries the denominators
+        plus the phase-2 action counters."""
         return {
             "turns": 1,
             "silent_steps_total": self._silent_steps_total,
+            "actions": {
+                "nudges": self._nudges_this_turn,
+                "denied_calls": self._denied_this_turn,
+                "recovered_after_nudge": self._recovered_after_nudge,
+            },
         }
 
 
@@ -391,6 +553,19 @@ async def record_event(
         verdict.get("signature", ""),
     )
     await _bump_meter(model, {"events": {shape: 1}})
+
+
+async def record_action(
+    action: str, verdict: dict, *, conversation_id: int, model: str
+) -> None:
+    """Count one ENFORCEMENT action (narrate/deny/stop) per model, so
+    the meter answers both halves of #1226's question: how often does
+    the guard fire, and how often does each tier have to escalate."""
+    log.info(
+        "loop guard action: %s conv=%s model=%s streak=%s",
+        action, conversation_id, model, verdict.get("streak"),
+    )
+    await _bump_meter(model, {"actions": {f"{action}_steps": 1}})
 
 
 async def flush_turn_summary(

@@ -69,6 +69,12 @@ DEFAULTS = {
         "narrate_after": 2,
         "silent_narrate_after": 25,
         "repair_allowance": 2,
+        # #1226: "narrate" (default) = force-narration nudges only;
+        # "full" adds call denial and the turn stop. Full is opt-in
+        # per model until the meter calibrates the thresholds.
+        "level": "narrate",
+        "deny_after": 3,
+        "stop_after": 8,
         "disabled_providers": [],
     },
     "model_loop_guard": {},

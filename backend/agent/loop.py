@@ -5245,9 +5245,14 @@ async def _run_agent_claimed(
             tool_calls = state["tool_calls"]
             finish_reason = state["finish"]
 
-            # #1225 (watch-only): classify the step's calls before any
-            # execution. A detection changes nothing here - it is logged
-            # and counted; enforcement is #1226.
+            # #1225/#1226: classify the step's calls before any
+            # execution. Detections are logged and counted; the verdict
+            # also drives the enforcement tiers below (tier 1 narrate
+            # nudge fires at the END of the step, after every tool
+            # result - injecting HERE would land a user row between the
+            # assistant's tool-call row and its tool results, which
+            # strict chat templates reject).
+            _lg_verdict = None
             if _lg_state is not None:
                 _lg_verdict = _lg_state.observe_step(
                     tool_calls, assistant_content
@@ -5255,6 +5260,39 @@ async def _run_agent_claimed(
                 if _lg_verdict is not None:
                     await _loop_guard.record_event(
                         _lg_verdict,
+                        conversation_id=conversation_id,
+                        model=_live_model,
+                    )
+            _lg_note = None
+            _lg_deny_calls: set[str] = set()
+            _lg_stop = None
+            # The action decision runs EVERY step: verdict objects
+            # freeze at their fire-time streak, so the ladder (deny at
+            # streak N, stop at streak M) must read the guard's LIVE
+            # state each step, not just on steps that cross a
+            # detection threshold.
+            if _lg_state is not None:
+                _lg_act = _lg_state.pending_action()
+                if _lg_act is not None:
+                    if _lg_act["action"] == "narrate":
+                        _lg_note = _lg_state.note_nudged()
+                    elif _lg_act["action"] in ("deny", "stop"):
+                        # stop ALSO denies this step's call: the turn
+                        # is ending, the call must not execute first
+                        # (the stop check runs at the end of the step).
+                        _fn = _lg_act["verdict"].get(
+                            "signature", ""
+                        ).split(":", 1)[0]
+                        for _tc in tool_calls or []:
+                            if (
+                                (_tc.get("function") or {}).get("name")
+                            ) == _fn:
+                                _lg_deny_calls.add(_tc.get("id", ""))
+                        if _lg_act["action"] == "stop":
+                            _lg_stop = _lg_act["verdict"]
+                    await _loop_guard.record_action(
+                        _lg_act["action"],
+                        _lg_act["verdict"],
                         conversation_id=conversation_id,
                         model=_live_model,
                     )
@@ -5875,7 +5913,17 @@ async def _run_agent_claimed(
                         # below, which re-runs them - the cancel_ev check
                         # in _execute_with_progress turns that into the
                         # standard cancel error immediately.
-                    if name == "ask_user":
+                    if tc.get("id", "") in _lg_deny_calls:
+                        # #1226 tier 2 (level=full): the identical call
+                        # is NOT executed. The assistant row is already
+                        # persisted, so the protocol stays valid - the
+                        # synthetic error result replaces execution and
+                        # becomes the model's imitation template (it
+                        # names the correct next move explicitly).
+                        _lg_state.note_denied()
+                        result = {"error": _lg_state.deny_message(_lg_verdict or {})}
+                        duration_ms = 0
+                    elif name == "ask_user":
                         if policy is not None and not allow_ask_user:
                             # Scheduled run without the ask opt-in (#93): no
                             # user is guaranteed to be watching, and an
@@ -6383,6 +6431,40 @@ async def _run_agent_claimed(
                             "content": result_str,
                         }
                     )
+
+            # #1226 tier 1: the force-narrate demand rides at the END of
+            # the step - after every tool result row, never between the
+            # assistant's tool-call row and its results (strict templates
+            # pair them). One nudge per identical run; a narrated
+            # follow-up resets the run in the guard state (recovery is
+            # metered).
+            if _lg_note is not None:
+                messages.append({"role": "user", "content": _lg_note})
+                _fold_tail_msgs.append(messages[-1])
+                yield _ndjson(
+                    {
+                        "type": "loop_guard",
+                        "action": "narrate",
+                        "shape": (_lg_verdict or {}).get("shape", ""),
+                        "streak": (_lg_verdict or {}).get("streak", 0),
+                    }
+                )
+
+            # #1226 tier 3 (level=full): the turn stops itself - same
+            # persistence + event shape as the budget-exhaustion tail
+            # below, with the guard's reason in the system row. Voice
+            # users hear why the run died via the say event.
+            if _lg_stop is not None:
+                _lg_state.note_stopped()
+                _lg_reason = _lg_state.stop_message(_lg_stop)
+                await add_message(
+                    conversation_id, "system", f"turn failed: {_lg_reason}"
+                )
+                async for _fev in _finalize_file_changes():
+                    yield _fev
+                yield _ndjson({"type": "say", "text": _lg_reason})
+                yield _ndjson({"type": "error", "message": _lg_reason})
+                return
 
         budget_msg = _step_budget_message(max_steps)
         await add_message(conversation_id, "system", f"turn failed: {budget_msg}")
