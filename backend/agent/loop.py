@@ -2608,6 +2608,7 @@ async def _run_compaction_live(conversation_id: int, model_client, cfg, model,
                                measured_tokens=None, phase="pre_request",
                                force_keep_rounds=None, history_estimate=None,
                                live_tools=None, live_prompt_prefix=None,
+                               prefix_history_from: int = 0,
                                box: dict):
     """Run one compaction pass, yielding its lifecycle events AS THEY HAPPEN.
 
@@ -2655,6 +2656,7 @@ async def _run_compaction_live(conversation_id: int, model_client, cfg, model,
             # align with, so it must not invent one.
             live_tools=live_tools,
             live_prompt_prefix=live_prompt_prefix,
+            prefix_history_from=prefix_history_from,
         )
     )
     finisher = asyncio.create_task(_compaction_finisher(task, queue, _SENTINEL))
@@ -2982,6 +2984,7 @@ async def rebuild_after_mid_turn_fold(
     live_msgs: list | None = None,
     strip_replayed: bool = False,
     replay_out: list | None = None,
+    boundary_out: dict | None = None,
 ) -> list | None:
     """Rebuild the in-memory prompt after a mid-turn fold (#1190).
 
@@ -3125,6 +3128,18 @@ async def rebuild_after_mid_turn_fold(
     # the base).
     if replay_out is not None:
         replay_out[:] = replayed
+    # #1230 review: report the NEW tail boundary so the caller's
+    # _fold_tails_from stays valid after this rebuild replaced ``messages`` -
+    # a stale index makes the next aligned fold's prefix slice split an
+    # assistant/tool group. Same expression as the return assembly below:
+    # everything before the replayed conversation.
+    if boundary_out is not None:
+        boundary_out["value"] = (
+            len(head)
+            + (1 if _skill_tail_obj is not None else 0)
+            + len(live_only)
+            + len(replayed)
+        )
     return (
         head
         + ([_skill_tail_obj] if _skill_tail_obj is not None else [])
@@ -3822,6 +3837,22 @@ async def _run_agent_claimed(
         cancel_ev = cancel_event
     _cancel_events[conversation_id] = cancel_ev
 
+    # #1230 review: the tool schemas initialize BEFORE the compaction pass -
+    # the pass sends them on its summary request (live_tools), and the old
+    # position (after prompt assembly) left the turn-start pass reading an
+    # unbound name (F821) that the pass's bare except swallowed, silently
+    # killing every turn-start fold.
+    tools = get_schemas(workspace=workspace)
+    if not include_history:
+        tools = [
+            schema for schema in tools
+            if schema["function"]["name"] != "search_conversation_history"
+        ]
+    # exit_plan exists only while plan mode is on (the schema is how the
+    # model learns it can ask for approval at all).
+    if current_access_mode() == "plan":
+        tools = tools + [EXIT_PLAN_SCHEMA]
+
     # #852 follow-up (#883): pre-call compaction pass. At turn start, read the
     # DB-stored measured prompt size (usage.prompt_tokens of the PREVIOUS
     # turn's model call, persisted via set_conversation_usage), resolve the
@@ -4026,6 +4057,10 @@ async def _run_agent_claimed(
     # messages begin (objective, todo, host connection, skill block) - the
     # mid-turn rebuild keeps the head and re-appends everything from here.
     _fold_tails_from = len(messages)
+    # #1230 review: the rebuild reports its NEW boundary through this box -
+    # a rebuild replaces ``messages`` wholesale, so the captured index must
+    # be refreshed before the next aligned fold slices a prefix from it.
+    _fold_boundary_box: dict = {}
     # Only when the verifier is on AND history is replayed: the objective
     # tail is part of the #844 loop, so an off verifier (or a memory-off,
     # fresh-context run) must leave the prompt byte-identical to before.
@@ -4140,16 +4175,8 @@ async def _run_agent_claimed(
             "content": reinline_attachments(user_text, attachments),
         })
 
-    tools = get_schemas(workspace=workspace)
-    if not include_history:
-        tools = [
-            schema for schema in tools
-            if schema["function"]["name"] != "search_conversation_history"
-        ]
-    # exit_plan exists only while plan mode is on (the schema is how the
-    # model learns it can ask for approval at all).
-    if current_access_mode() == "plan":
-        tools = tools + [EXIT_PLAN_SCHEMA]
+    # #1230 review: schemas initialized above (before the compaction pass) -
+    # the same list instance serves the fold request and the live calls.
     async def _record_parent_tool(
         name: str, args: dict, result: object, tool_workspace: str,
         *, duration_ms: int | None = None,
@@ -4270,6 +4297,9 @@ async def _run_agent_claimed(
     # slotcache save fingerprints THIS (a stale fingerprint made the
     # next turn's chain check reject the saved bin).
     _active_replay_box: list = []
+    # #1230 review: seed with the turn-start replay so the aligned fold's
+    # history boundary is always computable (rebuilds overwrite this box).
+    _active_replay_box.append(history)
     # #1191: the reactive-compact bounds - at most 2 reactive folds per
     # model step, at most 3 per TURN. The turn counter lives OUTSIDE the
     # step loop (#1207 review: inside it, every tool step got a fresh
@@ -4435,6 +4465,10 @@ async def _run_agent_claimed(
                             # the live prompt's prefix for the next fold.
                             live_prompt_prefix=messages[:_fold_tails_from],
                             live_tools=tools,
+                            prefix_history_from=(
+                                _fold_tails_from - len(_active_replay_box[0])
+                                if _active_replay_box else _fold_tails_from
+                            ),
                             box=_fold_box,
                         ):
                             yield _fe
@@ -4450,9 +4484,18 @@ async def _run_agent_claimed(
                                 live_msgs=_live_msgs,
                                 strip_replayed=(_image_strip_note is not None),
                                 replay_out=_active_replay_box,
+                                boundary_out=_fold_boundary_box,
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
+                                # #1230 review: the rebuild replaced
+                                # ``messages`` - the tail boundary moved
+                                # with it. A stale index makes the next
+                                # aligned fold's prefix slice split an
+                                # assistant/tool group.
+                                _fold_tails_from = _fold_boundary_box.get(
+                                    "value", _fold_tails_from
+                                )
                             else:
                                 # #1208 review: the fold COMMITTED (summary +
                                 # watermark persisted) but the prompt could
@@ -4985,6 +5028,10 @@ async def _run_agent_claimed(
                             # rejected request's prefix is in hand.
                             live_prompt_prefix=messages[:_fold_tails_from],
                             live_tools=tools,
+                            prefix_history_from=(
+                                _fold_tails_from - len(_active_replay_box[0])
+                                if _active_replay_box else _fold_tails_from
+                            ),
                             box=_reactive_box,
                         ):
                             yield _fe
@@ -5090,6 +5137,12 @@ async def _run_agent_claimed(
                                 # the first reactive caller.
                                 live_prompt_prefix=messages[:_fold_tails_from],
                                 live_tools=tools,
+                                prefix_history_from=(
+                                    _fold_tails_from
+                                    - len(_active_replay_box[0])
+                                    if _active_replay_box
+                                    else _fold_tails_from
+                                ),
                                 box=_esc_box,
                             ):
                                 yield _fev
@@ -5119,9 +5172,15 @@ async def _run_agent_claimed(
                                 live_msgs=_live_msgs,
                                 strip_replayed=(_image_strip_note is not None),
                                 replay_out=_active_replay_box,
+                                boundary_out=_fold_boundary_box,
                             )
                             if _rebuilt is not None:
                                 messages[:] = _rebuilt
+                                # #1230 review: refresh the moved tail
+                                # boundary (see the mid-turn fold site).
+                                _fold_tails_from = _fold_boundary_box.get(
+                                    "value", _fold_tails_from
+                                )
                                 _last_measured = None
                                 _measured_row_count = len(_rows_esc)
                                 _compaction_engine.record_measured_size(
@@ -5199,9 +5258,15 @@ async def _run_agent_claimed(
                             live_msgs=_live_msgs,
                             strip_replayed=(_image_strip_note is not None),
                             replay_out=_active_replay_box,
+                            boundary_out=_fold_boundary_box,
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
+                            # #1230 review: refresh the moved tail
+                            # boundary (see the mid-turn fold site).
+                            _fold_tails_from = _fold_boundary_box.get(
+                                "value", _fold_tails_from
+                            )
                             # The next call measures the POST-fold prompt; the
                             # provider re-stamps the exact size. Until then the
                             # mid-turn check has NO measurement (the same rule
@@ -5344,6 +5409,10 @@ async def _run_agent_claimed(
                             # the first reactive caller.
                             live_prompt_prefix=messages[:_fold_tails_from],
                             live_tools=tools,
+                            prefix_history_from=(
+                                _fold_tails_from - len(_active_replay_box[0])
+                                if _active_replay_box else _fold_tails_from
+                            ),
                             box=_esc_box,
                         ):
                             yield _fev
@@ -5373,9 +5442,15 @@ async def _run_agent_claimed(
                             live_msgs=_live_msgs,
                             strip_replayed=(_image_strip_note is not None),
                             replay_out=_active_replay_box,
+                            boundary_out=_fold_boundary_box,
                         )
                         if _rebuilt is not None:
                             messages[:] = _rebuilt
+                            # #1230 review: refresh the moved tail boundary
+                            # (see the mid-turn fold site).
+                            _fold_tails_from = _fold_boundary_box.get(
+                                "value", _fold_tails_from
+                            )
                             _last_measured = None
                             _measured_row_count = len(_rows_esc)
                             _compaction_engine.record_measured_size(

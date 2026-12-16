@@ -10,24 +10,36 @@ buildCompactSummaryRequestMessages) appends the fold instruction to the REAL
 conversation entries instead, and keeps the runtime tools on the request, so
 the provider's prompt cache absorbs the resent prefix.
 
-This file pins the three behaviors that make that work:
-1. FoldPlan.render renders the appended-turn shape, and None keeps the
-   byte-identical legacy standalone document (turn start has no prompt).
-2. run_compaction threads the live tools through to the summary call, with
-   the >100-tools escape hatch (YCode's COMPACT_TOOL_KEEP_MAX_COUNT).
-3. The aligned prefix is the invariant part across overflow trim retries,
-   and the structurally undroppable blocks (#966) survive every retry.
+Review-round contracts (CodeRabbit on PR #1231, all six Majors):
+- The aligned contract message embeds NO rounds — the prefix carries the
+  conversation once; the contract carries the instructions + residual #966
+  blocks (double-carry made an uncached fold ~2x the standalone cost).
+- The prefix rows are copied whole (tool_calls / tool_call_id survive) —
+  a role/content-only copy broke prefix identity and tool protocol.
+- The aligned shape still sends the compaction instructions (the standalone
+  system message), re-framed for "the conversation above".
+- Aligned overflow shrinks the PREFIX (oldest whole groups first, down to a
+  contract-only request) — plan trimming cannot shrink a prefix.
+- The turn-start pass gets its tool schemas BEFORE the pass runs (the old
+  position read an unbound name the pass's bare except swallowed).
+- Mid-turn rebuilds report their new tail boundary, so the aligned prefix
+  slice never splits an assistant/tool group.
 """
+import asyncio
 import json
 
 import pytest
 
 from backend.agent import compaction as _policy
 from backend.agent import compaction_engine as _engine
+from backend.agent import loop as loop_mod
 from backend.db.database import (
+    add_message,
     create_conversation,
+    get_conversation,
     get_messages,
     set_conversation_usage,
+    update_conversation,
 )
 
 
@@ -64,9 +76,10 @@ def test_render_none_keeps_legacy_standalone_document():
 
 
 def test_render_aligned_appends_one_user_turn_to_prefix():
-    """YCode's shape: the prefix rows replay as THEMSELVES (roles and
-    content untouched) and the whole fold contract is ONE appended user
-    message - 'the conversation above', not an embedded document."""
+    """YCode's shape: the prefix rows replay as THEMSELVES (every field
+    intact) and ONE user turn is appended. The contract message embeds NO
+    rounds - the prefix already carries the conversation (double-carry made
+    an uncached aligned fold ~2x the standalone cost)."""
     prefix = [
         {"role": "system", "content": "HEAD"},
         {"role": "user", "content": "task one"},
@@ -78,19 +91,26 @@ def test_render_aligned_appends_one_user_turn_to_prefix():
         assert got == want  # byte-identical prefix: the cache-reuse contract
     tail = prompt[-1]
     assert tail["role"] == "user"
-    assert "Transcript to compress:" in tail["content"]
-    # The undroppable blocks ride inside the appended message (#966).
+    # The instructions live in the contract message (the aligned shape has
+    # no system message of its own).
+    assert "The ENTIRE conversation above is the transcript" in tail["content"]
+    assert "<summary>" in tail["content"]
+    assert "INTENT" in tail["content"]
+    # Residual undroppable blocks ride in the contract message (#966).
     assert "PRIOR SUMMARY" in tail["content"]
-    assert "SECURITY-RELEVANT INSTRUCTIONS" not in prefix[-1]["content"]
+    # THE FIX: the folded rounds are NOT embedded a second time.
+    assert "worked on task one" not in tail["content"]
+    assert "worked on task two" not in tail["content"]
 
 
 def test_render_aligned_empty_prefix_still_appends_contract():
     """An explicit (possibly empty) list is the aligned shape, not the
-    legacy document - the caller decided there is nothing to resend."""
+    legacy document - the caller decided there is nothing to resend (the
+    end state of an aligned overflow trim)."""
     prompt = _plan().render([])
     assert len(prompt) == 1
     assert prompt[0]["role"] == "user"
-    assert "Transcript to compress:" in prompt[0]["content"]
+    assert "The ENTIRE conversation above is the transcript" in prompt[0]["content"]
 
 
 def test_render_security_lines_survive_in_contract_message():
@@ -101,6 +121,28 @@ def test_render_security_lines_survive_in_contract_message():
     prompt = plan.render([{"role": "system", "content": "HEAD"}])
     assert "never edit file X" in prompt[-1]["content"]
     assert "SECURITY-RELEVANT INSTRUCTIONS" in prompt[-1]["content"]
+
+
+def test_render_aligned_preserves_tool_protocol_fields():
+    """The prefix copy keeps EVERY field: dropping tool_calls / tool_call_id
+    broke prefix identity AND produced tool messages strict providers
+    reject."""
+    prefix = [
+        {"role": "system", "content": "HEAD"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "file body"},
+    ]
+    prompt = _plan().render(prefix)
+    assert prompt[:3] == prefix
+    assert prompt[3]["role"] == "user"
 
 
 # --------------------------------------------------------- tools threading
@@ -163,8 +205,6 @@ async def test_run_compaction_over_100_tools_sends_none():
         (3, "user", "task two"),
         (4, "assistant", "more work " * 500),
     ]:
-        from backend.db.database import add_message
-
         await add_message(cid, role, content)
     cfg = {"model_context": {"m": {"context_window": 10000}}}
 
@@ -206,11 +246,10 @@ async def test_run_compaction_over_100_tools_sends_none():
 @pytest.mark.asyncio
 async def test_run_compaction_aligned_render_reaches_the_model():
     """The prefix rows the caller handed in reach the summary call as
-    themselves, followed by exactly one contract message."""
+    themselves (every field intact), followed by exactly one contract
+    message that embeds NO rounds."""
     cid = await create_conversation("aligned-reach")
     await set_conversation_usage(cid, 120_000, "m")
-    from backend.db.database import add_message
-
     for role, content in [
         ("user", "task one"),
         ("assistant", "work " * 500),
@@ -252,51 +291,196 @@ async def test_run_compaction_aligned_render_reaches_the_model():
     assert sent[:2] == prefix
     assert len(sent) == 3
     assert sent[-1]["role"] == "user"
-    assert "Transcript to compress:" in sent[-1]["content"]
+    assert "The ENTIRE conversation above is the transcript" in sent[-1]["content"]
+    # No double-carry: the folded rounds ride ONLY in the prefix.
+    assert "work work" not in sent[-1]["content"]
 
 
-# ------------------------------------------------------ trim shape (#1230)
+# ------------------------------------------------------ aligned trim (#1230)
 
 
 @pytest.mark.asyncio
-async def test_trim_keeps_prefix_invariant_and_contract_last():
-    """R3 + acceptance 3: on an overflow trim, the aligned prefix is the
-    invariant part - every retry's prompt is prefix rows + ONE (shrinking)
-    contract message - and the security header + prior summary ride inside
-    that message, never dropped."""
+async def test_aligned_overflow_shrinks_prefix_and_never_the_plan():
+    """Aligned overflow shrinks the PREFIX (oldest whole groups first,
+    ending at a contract-only request) - plan trimming cannot shrink a
+    prefix, and the plan's rounds must survive (the watermark is cut from
+    them, not just the prompt). The #966 blocks stay in the contract
+    message on every attempt."""
     plan = _engine.FoldPlan.build([
-        _row("user", "never edit file X. task one", 1),
-        _row("assistant", "round one " * 400, 2),
-        _row("user", "task two", 3),
-        _row("assistant", "round two " * 400, 4),
-        _row("user", "task three", 5),
-        _row("assistant", "round three " * 400, 6),
+        _row("assistant", "round one " * 100, 1),
+        _row("user", "never edit file X. task two", 2),
+        _row("assistant", "round two " * 100, 3),
+        _row("user", "task three", 4),
+        _row("assistant", "round three " * 100, 5),
     ]).with_prior_summary("PRIOR SUMMARY")
-    prefix = [{"role": "system", "content": "HEAD"}, {"role": "user", "content": "go"}]
+    big = "x" * 8000  # ~4000 estimated tokens per big row (2 chars/token)
+    prefix = [
+        {"role": "system", "content": "H" * 8000},
+        {"role": "user", "content": "g" * 200},
+        {"role": "assistant", "content": big},
+        {"role": "tool", "tool_call_id": "c1", "content": big},
+        {"role": "user", "content": "next"},
+        {"role": "assistant", "content": big},
+    ]
 
     attempts: list[list[dict]] = []
 
-    class _OverflowOnceMC:
+    class _OverflowUntilFitsMC:
+        """Size-aware overflow: rejects while the request's estimated size
+        exceeds the ceiling (2 chars/token), succeeds once it fits."""
+
         async def chat(self, messages, **kwargs):
             attempts.append(json.loads(json.dumps(messages)))
-            if len(attempts) == 1:
+            est = sum(len(str(m.get("content") or "")) for m in messages) // 2
+            if est > 750:
                 raise _engine.ModelError(
-                    "prompt too large: maximum of 900 tokens allowed in request"
+                    "prompt too large: maximum of 750 tokens allowed in request"
                 )
             return {"choices": [{"message": {"content": "<summary>T</summary>"}}]}
 
     summary = await _engine._summarize_with_degradation(
-        _OverflowOnceMC(), plan, None, None,
+        _OverflowUntilFitsMC(), plan, None, None,
         tools=[{"type": "function", "function": {"name": "run_bash"}}],
         prefix_rows=prefix,
+        prefix_history_from=2,
     )
     assert summary == "<summary>T</summary>"
     assert len(attempts) >= 2
-    for sent in attempts:
-        assert sent[:2] == prefix  # invariant prefix on EVERY attempt
-        assert len(sent) == 3
-        assert sent[-1]["role"] == "user"
-        assert "PRIOR SUMMARY" in sent[-1]["content"]
-        assert "never edit file X" in sent[-1]["content"]
-    # The retry actually shrank the transcript.
-    assert len(attempts[0][-1]["content"]) > len(attempts[-1][-1]["content"])
+    # Attempt 1 is the intact aligned shape.
+    assert attempts[0][:6] == prefix
+    # Each retry's prefix is a SHORTEVER head of the original (oldest
+    # whole groups dropped first, head rows last), never a tail-broken one.
+    for prev, curr in zip(attempts, attempts[1:]):
+        n_prev = len(prev) - 1
+        n_curr = len(curr) - 1
+        assert n_curr < n_prev
+        assert curr[:n_curr] == prev[:n_curr]
+    # The end state is contract-only and still carries the #966 blocks.
+    final = attempts[-1]
+    assert len(final) == 1
+    assert final[0]["role"] == "user"
+    assert "PRIOR SUMMARY" in final[0]["content"]
+    assert "never edit file X" in final[0]["content"]
+    # The plan itself kept its rounds (only the prefix shrank).
+    assert plan.transcript_rounds == 3
+
+
+# ----------------------------------------------------- loop wiring (review)
+
+
+@pytest.mark.asyncio
+async def test_turn_start_pass_receives_live_tools(tmp_path, monkeypatch):
+    """Review finding: the turn-start pass read `tools` before its
+    assignment - an UnboundLocalError the pass's bare except swallowed,
+    silently killing EVERY turn-start fold. The schemas must initialize
+    before the pass. This test drives the loop's real argument assembly:
+    on the old code the spy never fires at all."""
+    from backend.agent import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(loop_mod, "load_config", cfgmod.load_config)
+    cfgmod.save_config({
+        "model": "m",
+        "model_context": {"m": {"context_window": 10_000}},
+    })
+
+    cid = await create_conversation("tools-before-pass-1230")
+    await set_conversation_usage(cid, 120_000, "m")
+    for i in range(6):
+        await add_message(cid, "user" if i % 2 == 0 else "assistant",
+                          f"row {i} " * 200)
+
+    calls: list[dict] = []
+
+    async def spy_run(*args, **kwargs):
+        calls.append(kwargs)
+        return None, None
+
+    monkeypatch.setattr(_engine, "run_compaction", spy_run)
+
+    async def spy_chat(messages, tools=None, stream=True, model="", effort=""):
+        class S:
+            def __init__(self):
+                self.events = iter([{"type": "finish"}])
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self.events)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        return S()
+
+    monkeypatch.setattr(loop_mod.model_client, "chat", spy_chat)
+    loop_mod._compaction_last_fold_tokens.pop(cid, None)
+
+    async def _collect(gen):
+        out = []
+        async for line in gen:
+            out.append(line)
+        return out
+
+    await _collect(loop_mod.run_agent(cid, "go", "."))
+
+    assert len(calls) >= 1, "the turn-start fold pass never ran (the old "
+    "UnboundLocalError path)"
+    live_tools = calls[0].get("live_tools")
+    assert isinstance(live_tools, list) and live_tools, (
+        "live_tools must carry the turn's schemas"
+    )
+
+
+@pytest.mark.asyncio
+async def test_rebuild_reports_new_tail_boundary():
+    """Review finding: a rebuild replaces `messages` wholesale, so the
+    captured `_fold_tails_from` goes stale and the next aligned fold's
+    prefix slice can split an assistant/tool group. The rebuild now
+    reports its new boundary; the refreshed slice must keep groups whole."""
+    cid = await create_conversation("boundary-1230")
+    for role, content in [
+        ("user", "task one"),
+        ("assistant", "work " * 300),
+        ("user", "task two"),
+        ("assistant", "more " * 300),
+        ("user", "task three"),
+        ("assistant", "final " * 300),
+    ]:
+        await add_message(cid, role, content)
+    # Commit a real fold (strict_fold replay REQUIRES the metadata) that
+    # folds rows 1-4: the replay becomes [compacted_history, row5, row6].
+    # The watermark is the ROW ID of the newest folded row - ids are global
+    # autoincrement, so read the 4th row's real id instead of guessing 4.
+    all_rows = await get_messages(cid)
+    await update_conversation(
+        cid,
+        touch_updated_at=False,
+        compaction_summary="FOLD SUMMARY",
+        compaction_watermark=all_rows[3]["id"],
+    )
+    head = [{"role": "system", "content": "H"}]
+    replay = await loop_mod.load_history(cid, strict_fold=True)
+    assert len(replay) == 3
+    tails = [
+        {"role": "user", "content": "objective tail"},
+        {"role": "user", "content": "todo tail"},
+    ]
+    messages = head + replay + tails
+
+    box: dict = {}
+    rebuilt = await loop_mod.rebuild_after_mid_turn_fold(
+        messages,
+        cid,
+        tails,
+        asyncio.Event(),
+        boundary_out=box,
+    )
+    assert rebuilt is not None
+    assert box["value"] == 1 + len(replay)
+    prefix = rebuilt[: box["value"]]
+    # Groups are whole: no tool row without its assistant call (this
+    # replay has none, and the boundary must never cut one mid-pair).
+    roles = [m["role"] for m in prefix]
+    assert roles == ["system", "user", "user", "assistant"]
