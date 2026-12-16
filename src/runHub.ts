@@ -15,7 +15,10 @@ import { IS_LAN_PAGE, getLanToken } from './lanSession'
 
 export interface RunHubFrame {
   type: string
-  conversation_id: number
+  /** The hub key's own shape (#1203): an int for local conversations,
+   *  the owner-qualified string ("remote:<owner>:<conv>") for remote
+   *  ones - a frame can never masquerade as another namespace's. */
+  conversation_id: number | string
   event: Record<string, unknown>
   /** The tape sequence the backend assigned this event (#1182 review
    *  round 12). Present when the run's tape recorded the event; the
@@ -33,7 +36,7 @@ export interface RunHubFrame {
 /** The ack reports the server tip, not the client's resume cursor. */
 export interface RunHubAckFrame {
   type: 'subscribed' | 'unsubscribed'
-  conversation_id: number
+  conversation_id: number | string
   tape_cursor?: number
   /** #1182 review round 14: the backend instance's epoch. The tape
    *  sequences are process-memory, so a restart starts them at 0 - a
@@ -59,9 +62,14 @@ let droppedSinceOpen = false
 
 // Subscriptions the client WANTS (the open conversation). The socket
 // re-sends these on every (re)connect; unsubscribe removes them.
-const wanted = new Set<number>()
-const subscribed = new Set<number>()
-export const hubIsSubscribed = (id: number) => subscribed.has(id)
+// Hub keys (#1203): int conversation ids (local chats, scheduled fires)
+// PLUS owner-qualified remote strings ("remote:<owner>:<conv>"). The
+// remote path's bare conversation id must never enter the int namespace
+// - the backend's key normalization is the single minting point.
+export type HubKey = number | string
+const wanted = new Set<HubKey>()
+const subscribed = new Set<HubKey>()
+export const hubIsSubscribed = (id: HubKey) => subscribed.has(id)
 const listeners = new Set<RunHubListener>()
 // The acknowledgment starts catch-up from the client's own cursor.
 const ackListeners = new Set<RunHubAckListener>()
@@ -168,13 +176,7 @@ function connect() {
       return
     }
     if (frame.type !== 'run_event') return
-    for (const listener of [...listeners]) {
-      try {
-        listener(frame)
-      } catch {
-        // One bad listener must not kill the feed.
-      }
-    }
+    deliverRunEvent(frame)
   }
   socket.onclose = () => {
     connecting = false
@@ -202,15 +204,22 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, 15000)
 }
 
-/** Subscribe to a conversation's run events (idempotent). */
-export function hubSubscribe(conversationId: number) {
+/** The hub key for a remote-owned conversation (owner-qualified; the
+ *  backend's hub.remote_hub_key is the single minting point). */
+export function remoteHubKey(ownerId: string, conversationId: string): string {
+  return `remote:${ownerId}:${conversationId}`
+}
+
+/** Subscribe to a conversation's run events (idempotent). The key is an
+ *  int conversation id or an owner-qualified remote hub key (#1203). */
+export function hubSubscribe(conversationId: HubKey) {
   wanted.add(conversationId)
   connect()
   sendFrame({ type: 'subscribe', conversation_id: conversationId })
 }
 
 /** Unsubscribe from a conversation's run events (idempotent). */
-export function hubUnsubscribe(conversationId: number) {
+export function hubUnsubscribe(conversationId: HubKey) {
   subscribed.delete(conversationId)
   wanted.delete(conversationId)
   sendFrame({ type: 'unsubscribe', conversation_id: conversationId })
@@ -220,6 +229,25 @@ export function hubUnsubscribe(conversationId: number) {
 export function hubOnEvent(listener: RunHubListener): () => void {
   listeners.add(listener)
   return () => listeners.delete(listener)
+}
+
+/** One run_event frame to every registered listener. One bad listener
+ *  must not kill the feed. Shared by the socket dispatch and the test
+ *  seam below (the socket layer is stubbed in tests - no real
+ *  WebSocket). */
+function deliverRunEvent(frame: RunHubFrame) {
+  for (const listener of [...listeners]) {
+    try {
+      listener(frame)
+    } catch {
+      // One bad listener must not kill the feed.
+    }
+  }
+}
+
+/** Test seam: deliver one frame to every registered listener. */
+export function hubDeliverForTests(frame: RunHubFrame) {
+  deliverRunEvent(frame)
 }
 
 /** Test seam: drop the socket and all subscription state. */

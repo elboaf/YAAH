@@ -241,334 +241,39 @@ async def run_remote_turn(
             owner_id, conversation_id, user_text, workspace,
             model_override, effort_override,
         ):
-            # #1182 review (Major): NO hub tap here. A remote turn's
-            # conversation id is the OWNER's raw id (often a plain
-            # number like "7"); the hub would int()-coerce it and fan
-            # the turn's text, tool args and terminal events out to
-            # every client subscribed to LOCAL conversation 7 - a
-            # cross-owner leak. Remote live-follow is deferred (#1183);
-            # when it lands, the tap must use an owner-qualified hub key
-            # end to end (never a bare remote id). The settled design's
-            # "one tap per run path" shape keeps its meaning: every run
-            # path funnels events through ONE place - the remote path's
-            # place is here, owner-qualified, not the local namespace.
+            # #1182 review (Major) predicted this landing: the tap for
+            # a remote turn must use an OWNER-QUALIFIED hub key end to
+            # end (never the bare remote id, which would int()-coerce
+            # into LOCAL conversation 7 and leak across owners). #1203
+            # landed it in the DRIVER below (start_remote_server_turn):
+            # every event fans out under hub.remote_hub_key(owner, conv)
+            # and records on the tape's same qualified key. This
+            # generator stays transport-agnostic - it yields lines; the
+            # driver decides where they travel.
             yield event
     finally:
         await remote_runs.release(owner_id, conversation_id)
 
 
-# ---- #1201/#1202 (ADR-0036): server-task ownership for remote turns --------
-# The endpoint starts a driver task that consumes the turn to completion;
-# the HTTP response is a disposable tail reading this registry's queue.
-# A client disconnect cancels the tail only - the claim releases and the
-# durable commit runs inside the turn's own finally, on the driver task.
+# ---- #1201/#1202/#1203 (ADR-0036): server-task ownership for remote turns --
+# The endpoint admits the turn, starts a driver task that consumes it to
+# completion, and returns {"run_started": True} - there is NO response
+# stream (#1203, ADR-0036 decision 3). The driver fans every event to
+# the run event hub under the OWNER-QUALIFIED key ("remote:<owner>:<conv>",
+# hub.remote_hub_key - the qualified shape #1182's review demanded and
+# the bare remote id must never take) and records it on the conversation's
+# tape under the SAME qualified key, so a client that misses a live frame
+# catches up over REST and socket and catch-up share one sequence.
 #
-# Queue-based (not a second generator consumer): two consumers of one
-# async generator would interleave events, so the driver is the SOLE
-# consumer and fans each event to every attached tail's queue.
-_remote_turn_taps: dict[tuple[str, str], list[dict]] = {}
-# #1222 review (Minor, run-scoped taps): the tap registry key identifies a
-# conversation, not a run - Desktop and LAN requests can execute driver
-# cleanup on different threads, so a completed run's cleanup could close
-# the NEXT run's queue and drop its taps. Every tap now carries the token
-# of the run it was attached for; the driver fans out to, closes, and
-# drops only ITS OWN tap objects - never a list shared with another run
-# (a newer run's taps survive this run's cleanup; an older run's close
-# never reaches this run's queue). The lock guards attach/detach/fan-
-# out/close as one critical section - same-loop scheduling alone does
-# not protect the separate LAN listener thread.
+# A client disconnect cannot touch the run any more (there is no response
+# to cancel): the claim releases and the durable commit runs inside the
+# turn's own finally, on the driver task (#1202), and the events keep
+# flowing to every subscriber of the qualified key.
 #
-# #1222 review (button-up): the tap's close/error/overflow state lives
-# on the tap OBJECT, and a dropped tap moves to _retired_taps instead of
-# vanishing - a consumer that drains a full queue after the driver's
-# cleanup can still find its close (and the failure/overflow markers
-# the saturated queue could not carry). _retired_taps entries are
-# removed by detach_remote_turn_tap, so the lifetime is bounded by the
-# consumer's own teardown.
-_remote_turn_taps_lock = threading.Lock()
-_retired_taps: list[dict] = []
-# Bound the retired list: a consumer that never detaches (a killed
-# process's tail, a leaked generator) must not grow it without limit.
-# Oldest entries are dropped first - their consumers are gone anyway.
-_RETIRED_TAPS_MAX = 1024
-
-
-def _tap_key(owner_id: str, conversation_id: str) -> tuple[str, str]:
-    return owner_id, conversation_id
-
-
-def attach_remote_turn_tap(owner_id: str, conversation_id: str) -> tuple[asyncio.Queue, dict]:
-    """Create this response's tail queue and REGISTER it as a tap under
-    the conversation key. Returns the queue AND its tap object; the
-    driver (or the caller, when it passes ``pre_attached`` to
-    ``start_remote_server_turn``) tags it with the run's token on the
-    driver's first step.
-
-    #1223 review (Minor): the returned tap is the consumer's DIRECT
-    reference to its own state. The registry lookup (and the retired
-    list behind it) is bounded - a slow tail can be evicted by 1,024
-    later retirements while it is still attached - so the consumer
-    reads its terminal state from the object it holds, never from a
-    lookup that can miss."""
-    key = _tap_key(owner_id, conversation_id)
-    q: asyncio.Queue = asyncio.Queue(maxsize=512)
-    tap = {"q": q, "closed": False, "error": None, "overflowed": False,
-           # #1223 review (Major): pending actionable questions (ask_user
-           # tool_start) ride OUTSIDE the lossy queue fan-out - a full
-           # queue drops text, never the call ID the parked dialog needs.
-           "pending_questions": []}
-    with _remote_turn_taps_lock:
-        _remote_turn_taps.setdefault(key, []).append(tap)
-    return q, tap
-
-
-def detach_remote_turn_tap(owner_id: str, conversation_id: str,
-                           q: asyncio.Queue, tap: dict | None = None) -> None:
-    """Remove this queue's tap from the registry AND from the retired
-    list - the consumer's teardown is what ends the tap state's life
-    (#1222 review button-up: the close/error state must outlive the
-    driver's entry drop, but not the consumer itself)."""
-    key = _tap_key(owner_id, conversation_id)
-    with _remote_turn_taps_lock:
-        entry = _remote_turn_taps.get(key)
-        if entry is not None:
-            for t in list(entry):
-                if t["q"] is q:
-                    entry.remove(t)
-            if not entry:
-                _remote_turn_taps.pop(key, None)
-        for t in list(_retired_taps):
-            if t["q"] is q:
-                _retired_taps.remove(t)
-
-
-def tap_state_direct(tap: dict) -> tuple[bool, str | None, bool, list, list]:
-    """(closed, error_line, overflowed, pending_questions, turn_errors)
-    read DIRECTLY from a consumer-held tap object (#1223 review,
-    terminal-state finding): no registry lookup, so eviction cannot
-    hide the terminal state. The lock guards the fields the driver
-    mutates under it.
-
-    ``turn_errors`` carries the turn-level error lines the bounded
-    queues could not (#1223 review): the tail reports them BEFORE the
-    driver-level fatal record, and the overflow marker stays owed on
-    its own flag - a queued error never suppresses either."""
-    with _remote_turn_taps_lock:
-        return (bool(tap["closed"]), tap.get("error"),
-                bool(tap.get("overflowed")),
-                list(tap.get("pending_questions") or []),
-                list(tap.get("turn_errors") or []))
-
-
-def _tap_find(q: asyncio.Queue) -> dict | None:
-    """This queue's tap object, in the live registry or the retired
-    list. CALLER HOLDS THE LOCK."""
-    for entry in _remote_turn_taps.values():
-        for tap in entry:
-            if tap["q"] is q:
-                return tap
-    for tap in _retired_taps:
-        if tap["q"] is q:
-            return tap
-    return None
-
-
-def _tap_state(q: asyncio.Queue) -> tuple[bool, str | None, bool]:
-    """(closed, error_line, overflowed) for this queue's tap. The state
-    survives the driver's registry drop: a dropped tap is RETIRED, not
-    erased, until the consumer detaches (#1222 review button-up)."""
-    with _remote_turn_taps_lock:
-        tap = _tap_find(q)
-        if tap is None:
-            return False, None, False
-        return bool(tap["closed"]), tap.get("error"), bool(tap.get("overflowed"))
-
-
-def _fan_out_event(token: object, line, *, kind: str = "text") -> None:
-    """Fan one event line to this run's taps.
-
-    ``kind`` selects the delivery guarantee (#1223 review):
-    - "text": best-effort. A dead-slow tail drops the event; the run
-      must not stall. The drop is recorded ON THE TAP (not the queue):
-      the saturated queue cannot carry the marker, but the tail reads
-      the tap's overflow flag when it drains - silent discard would
-      read as a normal EOS (#1222 review button-up).
-    - "error": a TURN-LEVEL error. Recorded on EVERY tap independently
-      of the bounded queues (``error``), so a saturated tail still
-      reports it on drain instead of settling idle (#1223 review).
-    - "question": an actionable ask_user tool_start. Retained on every
-      tap OUTSIDE the queue (``pending_questions``) - the parked
-      dialog needs the call ID and the overflow marker only arrives at
-      close, too late to answer (#1223 review). Also queued
-      best-effort for the ordered fast path.
-    """
-    with _remote_turn_taps_lock:
-        for tap in _driver_taps_locked(token):
-            if kind == "error":
-                # The turn-level error record: recorded on EVERY tap
-                # (the saturated queue cannot carry the line), but kept
-                # SEPARATE from the driver-level fatal record the close
-                # writes - the tail reports both independently and
-                # dedups only an actually-delivered copy (#1223 review).
-                tap.setdefault("turn_errors", []).append(line)
-            elif kind == "question":
-                tap.setdefault("pending_questions", []).append(line)
-            try:
-                tap["q"].put_nowait(line)
-            except asyncio.QueueFull:
-                if kind == "text":
-                    tap["overflowed"] = True
-
-
-def _fan_out_close(
-    token: object,
-    error: BaseException | None = None,
-    *,
-    q: asyncio.Queue | None = None,
-) -> None:
-    """End this run's taps. The close is tap-state based, NOT queue
-    based: a full queue must never drop the only end-of-stream signal
-    (#1222 review). The best-effort sentinel keeps the fast path
-    queue-ordered; the tap's closed flag is the guarantee - the tail
-    checks it whenever its queue drains empty.
-
-    ``error`` carries an UNEXPECTED driver failure to every tail as a
-    client-safe NDJSON error event BEFORE the close (#1222 review):
-    without it a driver that raised mid-turn (e.g. vision setup failing
-    on a qualified override for a removed provider) produced a
-    normal-looking EOF - no error, no turn event, the failure existed
-    only in the task's exception. The error line is ALSO recorded on
-    the tap, so a saturated queue (which cannot carry the line) still
-    reports the failure through the drained-signals check (#1222
-    review button-up). Cancellation is NOT an error: a cancelled
-    driver is the lifecycle/explicit-stop path and ends its tails
-    silently."""
-    error_line = None
-    if error is not None and not isinstance(error, asyncio.CancelledError):
-        error_line = json.dumps({
-            "type": "error",
-            # `message` is the shape every error consumer reads (the
-            # remote viewer's ev.message strip, the local run's error
-            # handler); `fatal` marks a driver-level failure, not a
-            # turn-body error event the turn already delivered.
-            "message": f"{type(error).__name__}: {error}",
-            "fatal": True,
-        }) + "\n"
-    with _remote_turn_taps_lock:
-        for tap in _driver_taps_locked(token):
-            if error_line is not None and tap.get("error") is None:
-                tap["error"] = error_line
-            tap["closed"] = True
-            # #1223 round-3 follow-up (bot): a CONFIRMED CLOSURE MARKER
-            # rides the tap state itself - the same guarantee shape as
-            # the error record. A saturated queue drops the turn's last
-            # lines (the done/stopped event included), and a tail that
-            # drains after the close would otherwise end with no
-            # closure marker: the frontend's stale-card retire (which
-            # fires ONLY on a confirmed marker) would leave a card open
-            # for a call that no longer accepts answers. The marker is
-            # recorded here for EVERY tap, so a drained tail reports it
-            # on drain; bare EOF stays nonterminal (no marker = no
-            # retire).
-            tap["closed_marker"] = True
-            # #1223 review (Minor) + round-3 follow-up: a terminal
-            # close (the turn ended - completed, stopped, or failed)
-            # RETIRES this run's retained questions. Retirement is a
-            # MARK, not an erase: the close must not destroy retained
-            # questions a still-attached tail is owed - a saturated
-            # queue drops the exit_plan tool_start and the turn PARKS
-            # in _exit_plan waiting for the answer, so the tail owes
-            # the client the call ID even at close (erasing it here
-            # left the parked dialog with no card, forever). The owed
-            # set is what a drain delivers; a tail that detaches
-            # without draining drops the retired copies, which is the
-            # stale-card guard the erase used to provide. The mark is
-            # token-scoped: only THIS run's taps, so a newer turn's
-            # live question in the same conversation survives.
-            tap["retired"] = True
-            # ``q`` names ONE tail whose error record the caller (the
-            # endpoint's tail pump) has already reported from the tap
-            # state on drain - do not ALSO enqueue the line for it:
-            # a queue that drained has room, and a queued copy would
-            # duplicate the failure the pump yields (#1222 review).
-            if error_line is not None and q is not None and tap["q"] is q:
-                pass
-            elif error_line is not None:
-                try:
-                    tap["q"].put_nowait(error_line)
-                except asyncio.QueueFull:
-                    # The tail is saturated; the tap's error record
-                    # plus the close still reach it on drain - the run
-                    # must not stall.
-                    pass
-            try:
-                tap["q"].put_nowait(None)
-            except asyncio.QueueFull:
-                pass
-
-
-def _drop_run_taps(token: object) -> None:
-    """Retire this run's OWN tap objects from the registry - per-tap
-    removal by token, never a whole-entry pop (a newer run's taps in
-    the same conversation entry survive; #1222 review button-up). The
-    retired taps keep their close/error/overflow state so a consumer
-    draining a full queue after the drop still finds the signals;
-    detach_remote_turn_tap ends their life."""
-    with _remote_turn_taps_lock:
-        for key, entry in list(_remote_turn_taps.items()):
-            mine = [t for t in entry if t.get("token") is token]
-            for tap in mine:
-                entry.remove(tap)
-                _retired_taps.append(tap)
-            if not entry:
-                _remote_turn_taps.pop(key, None)
-        while len(_retired_taps) > _RETIRED_TAPS_MAX:
-            _retired_taps.pop(0)
-
-
-def _register_taps(token: object, key: tuple, pre_attached) -> None:
-    """Tag this run's taps on the driver's first step.
-
-    The endpoint attaches the initiating queue BEFORE creating the
-    driver, so the entry under the key may hold OTHER runs' taps (their
-    cleanup has not run yet) - appending a fresh list would leave those
-    taps orphaned from any closer. Instead: CLAIM the untagged taps
-    (they belong to this run's response) and create this run's list when
-    the key is empty. ``pre_attached`` is the endpoint's queue, passed
-    explicitly; when the claim already found it (the endpoint's queue is
-    the untagged tap) it is not appended twice.
-    """
-    with _remote_turn_taps_lock:
-        entry = _remote_turn_taps.get(key)
-        if entry is None:
-            entry = []
-            _remote_turn_taps[key] = entry
-        for tap in entry:
-            if "token" not in tap:
-                tap["token"] = token
-        if pre_attached is not None and not any(
-                tap["q"] is pre_attached for tap in entry):
-            entry.append({"q": pre_attached, "closed": False, "error": None,
-                          "overflowed": False, "pending_questions": [],
-                          "token": token})
-
-
-def _driver_taps(token: object) -> list[dict]:
-    with _remote_turn_taps_lock:
-        return _driver_taps_locked(token)
-
-
-def _driver_taps_locked(token: object) -> list[dict]:
-    """This run's OWN tap objects, found by token - never a list shared
-    by conversation key (a newer run's taps under the same key must not
-    be fanned to, closed, or dropped by this run's cleanup; #1222
-    review button-up). CALLER HOLDS THE LOCK."""
-    mine: list[dict] = []
-    for entry in _remote_turn_taps.values():
-        for tap in entry:
-            if tap.get("token") is token:
-                mine.append(tap)
-    return mine
+# The #1201/#1202 per-response tap queues are GONE: the hub + tape
+# replaced them as the delivery channel, and the saturated-tail machinery
+# they carried (overflow markers, owed-signal drains, retired taps,
+# run-scoped tokens) has no consumer once no response reads a queue.
 
 
 def start_remote_server_turn(
@@ -582,7 +287,7 @@ def start_remote_server_turn(
     # always uses run_remote_turn). Kept as a parameter - not a module
     # attribute - so module-level stubs cannot leak across tests.
     _turn_factory=None,
-    pre_attached: asyncio.Queue | None = None,
+    pre_armed: dict | None = None,
 ) -> asyncio.Task | None:
     """Own one remote-owned turn on the server and return the driver task.
 
@@ -590,24 +295,24 @@ def start_remote_server_turn(
     admit() and the driver publish (#1223 review round 3 bot follow-up):
     publish_driver re-checks the gate under the registry lock and refuses
     (claim popped, the not-yet-started task cancelled). The caller must
-    then refuse cleanly instead of streaming a driver that will not run.
+    then refuse cleanly with the shutdown status instead of reporting a
+    run that will not start.
 
-    The caller has already claimed the slot (admit); the
-    runner is invoked with claimed=True and releases exactly once in its
-    own finally - now on the driver task, never on request cancellation.
-    Every event is fanned to the attached tails; the last one closing (or
-    the run ending) ends the driver.
+    The caller has already claimed the slot (admit); the runner is
+    invoked with claimed=True and releases exactly once in its own
+    finally - on the driver task, never on request cancellation.
 
-    ``pre_attached`` is the endpoint's initiating tail queue, attached
-    BEFORE the driver exists: the driver registers it as ITS OWN tap
-    (token-tagged) on its first step, so a fast turn's close still
-    reaches it.
+    ``pre_armed`` is the endpoint's tape buffer (armed right after the
+    admit, before this call): the closing window between the claim and
+    the driver's first step is then invisible to a tape poll - the
+    buffer exists and reads running from the moment of admission. When
+    None the driver arms its own buffer on its first step.
     """
+    from backend.agent import hub as hub_mod
+    from backend.agent import scheduler as scheduler_mod
+
     loop = asyncio.get_running_loop()
-    # Run-scoped tap ownership (#1222 review): the token identifies THIS
-    # driver; only its own taps are fanned to, closed, and dropped. A
-    # conversation key alone can name the NEXT run's list by cleanup time.
-    token = object()
+    hub_key = hub_mod.remote_hub_key(owner_id, conversation_id)
     # Late binding: the module attribute is read at CALL time, so a
     # monkeypatched run_remote_turn (the existing suites' seam) is seen.
     def _default_factory(*args, **kwargs):
@@ -616,12 +321,12 @@ def start_remote_server_turn(
     turn_factory = _turn_factory or _default_factory
 
     async def _drive() -> None:
-        # Tag this run's taps BEFORE the first step: the endpoint's
-        # pre-attached queue (attached while the registry may be empty)
-        # joins THIS run's list, and a mid-run attacher's untagged queue
-        # is claimed too - the close below must reach every tail that
-        # belongs to this conversation's current run, and only this run.
-        _register_taps(token, _tap_key(owner_id, conversation_id), pre_attached)
+        # Arm this run's tape buffer under the qualified key - the SAME
+        # machinery the local loop uses (arm on claim, append with the
+        # identity-checked expected buffer, settle in the finally). The
+        # endpoint pre-arms when it can (admit-adjacent), so the arm
+        # here is the fallback, not the usual path.
+        own_tape = pre_armed or scheduler_mod.rearm_interactive_tape(hub_key)
         # The turn reads its cancel signal from the claim registry itself
         # (remote_runs.cancel_event): the endpoint claimed BEFORE starting
         # this driver, so the registry's event belongs to THIS turn - an
@@ -634,45 +339,36 @@ def start_remote_server_turn(
         )
         try:
             async for line in agen:
-                # #1223 review: classify the line so the lossy queue
-                # fan-out carries the right guarantee - turn-level
-                # errors are recorded on every tap independently of the
-                # bounded queues, actionable ask_user questions are
-                # retained outside them, text stays best-effort.
+                # Record before publishing so socket and catch-up share
+                # the same sequence - the local loop's exact discipline.
                 try:
                     payload = json.loads(line)
-                except (ValueError, AttributeError):
+                except (ValueError, TypeError):
                     payload = None
-                if isinstance(payload, dict) and payload.get("type") == "error":
-                    _fan_out_event(token, line, kind="error")
-                elif (isinstance(payload, dict)
-                        and payload.get("type") == "tool_start"
-                        and payload.get("name") in ("ask_user", "exit_plan")):
-                    # #1223 review (Minor): exit_plan joins ask_user on
-                    # the RETAINED path. The frontend renders the
-                    # plan-approval card only on this tool_start, and
-                    # _exit_plan blocks until the user answers - a
-                    # saturated queue dropping the event would wedge the
-                    # turn with no card to answer (the run waits in
-                    # _exit_plan until cancelled).
-                    _fan_out_event(token, line, kind="question")
+                if isinstance(payload, dict) and scheduler_mod._tape_append(
+                    hub_key, payload, expected=own_tape
+                ):
+                    hub_mod.fanout_line(
+                        hub_key, {**payload, "tape_seq": own_tape["seq"]})
                 else:
-                    _fan_out_event(token, line)
+                    hub_mod.fanout_line(hub_key, line)
         except BaseException as e:
-            # Carry an unexpected failure to every tail as a client-safe
-            # NDJSON error BEFORE the close (#1222 review); cancellation
-            # (lifecycle/explicit stop) closes silently. Reraise so the
-            # task still ends as failed/cancelled for the done-callback.
-            # The endpoint's tail reports the error from the TAP STATE
-            # when it drains (see ``q=`` above) - the initiating queue
-            # must not also carry a queued copy it would yield first.
-            _fan_out_close(token, error=e, q=pre_attached)
-            _drop_run_taps(token)
+            # An unexpected driver failure reaches every subscriber as a
+            # normal error event (the mirror's terminal branch settles on
+            # it; `fatal` marks a driver-level failure, not a turn-body
+            # error the turn already delivered). Cancellation
+            # (lifecycle/explicit stop) is NOT an error and stays quiet.
+            if not isinstance(e, asyncio.CancelledError):
+                hub_mod.fanout_line(hub_key, {
+                    "type": "error",
+                    "message": f"{type(e).__name__}: {e}",
+                    "fatal": True,
+                })
             raise
-        else:
-            # End ONLY this run's tails, then drop ONLY this run's list.
-            _fan_out_close(token)
-            _drop_run_taps(token)
+        finally:
+            # Settle the qualified buffer: events stay readable for
+            # catch-up, the running flag clears (the next run re-arms).
+            scheduler_mod.settle_interactive_tape(hub_key)
 
     task = loop.create_task(_drive())
     # #1223 review (Major): record the driver on the claim so shutdown
@@ -699,8 +395,11 @@ def start_remote_server_turn(
         # caller's admit() and here (publish_driver re-checks the gate
         # under its lock, pops the claim and cancels the not-yet-
         # started task, so nothing else releases the claim). Refuse:
-        # no driver, no stream. The caller detaches its tap and
-        # answers the shutdown status.
+        # no driver, no run started. The caller answers the shutdown
+        # status; a pre-armed tape buffer is retired so it never reads
+        # as a live run.
+        if pre_armed is not None:
+            scheduler_mod.settle_interactive_tape(hub_key)
         return None
     # Surface driver failures once (a failed turn already yields its own
     # error event; this only keeps an unexpected exception from logging

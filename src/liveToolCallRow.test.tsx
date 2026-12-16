@@ -7,12 +7,15 @@
 // model's plain-text narration of "saved to ai-images/…" remained). Reload
 // from history still worked, which is why the #401 DOM tests kept passing.
 //
-// Drives the REAL NDJSON stream (sayNdjsonSeam pattern) and asserts the
-// finished generate_image call renders inline in the live buffer.
+// #1203: the run's events arrive on the hub (the POST returns
+// immediately), so the runs are scripted through the hub's test feed
+// (sayNdjsonSeam pattern) and the finished generate_image call is
+// asserted to render inline in the live buffer.
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { render, fireEvent, waitFor, cleanup } from '@testing-library/react'
 import { useAgent } from './store'
 import { Composer, MessageView } from './components'
+import { hubResetForTests, hubDeliverForTests } from './runHub'
 import { typeIntoComposer } from './composer/testUtils'
 
 const { getConfig, createConversation, listConversations, getMessages, getAgentTape } =
@@ -33,15 +36,13 @@ vi.mock('./api', async (importOriginal) => ({
   getAgentTape,
 }))
 
-function ndjsonResponse(chunks: string[]): Response {
-  const encoder = new TextEncoder()
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const c of chunks) controller.enqueue(encoder.encode(c))
-      controller.close()
-    },
-  })
-  return new Response(stream, { status: 200 })
+/** Deliver one run's hub frames for conversation 77, one macrotask apart
+ *  (the send subscribes after the POST resolves; the frames land after). */
+const scriptRun = async (events: Array<Record<string, unknown>>) => {
+  for (const ev of events) {
+    await new Promise((r) => setTimeout(r, 0))
+    hubDeliverForTests({ type: 'run_event', conversation_id: 77, event: ev })
+  }
 }
 
 const genResult = {
@@ -55,11 +56,11 @@ const genResult = {
 
 describe('live tool_start creates the call row (b1f4629 regression)', () => {
   let fetchMock: ReturnType<typeof vi.spyOn>
-  let currentScript = ''
 
   beforeEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    hubResetForTests()
     getConfig.mockResolvedValue({})
     createConversation.mockResolvedValue({ id: 77 })
     listConversations.mockResolvedValue([])
@@ -75,22 +76,30 @@ describe('live tool_start creates the call row (b1f4629 regression)', () => {
     })
     fetchMock = vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
       const u = String(input)
-      if (u.includes('/api/agent/')) return ndjsonResponse([currentScript])
+      if (u.includes('/api/agent/')) {
+        // #1203: the turn POST answers immediately; the run's events
+        // arrive on the hub (scripted per test).
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
       return new Response(JSON.stringify([]), { status: 200 })
     })
   })
 
   it('a generate_image result lands on a live call and renders inline', async () => {
-    currentScript =
-      '{"type":"text","text":"Rendering your image."}\n' +
-      '{"type":"tool_start","name":"generate_image","call_id":"call_gen1","args":{"prompt":"test card"}}\n' +
-      `{"type":"tool_result","name":"generate_image","call_id":"call_gen1","result":${JSON.stringify(genResult)}}\n` +
-      '{"type":"text","text":"Here it is."}\n' +
-      '{"type":"done"}\n'
     render(<Composer />)
     const box = document.querySelector('[role="textbox"]') as unknown as HTMLElement
     await typeIntoComposer(box, 'make an image')
     fireEvent.keyDown(box, { key: 'Enter' })
+    void scriptRun([
+      { type: 'text', text: 'Rendering your image.' },
+      { type: 'tool_start', name: 'generate_image', call_id: 'call_gen1', args: { prompt: 'test card' } },
+      { type: 'tool_result', name: 'generate_image', call_id: 'call_gen1', result: genResult },
+      { type: 'text', text: 'Here it is.' },
+      { type: 'done' },
+    ])
 
     // The result must attach to the live call row (finishToolCall matches
     // by call id — no started row, no result).
@@ -119,14 +128,15 @@ describe('live tool_start creates the call row (b1f4629 regression)', () => {
     // agent type, empty prompt): the call row never grows a subAgent, and
     // the message-level anchor branch used to fall through to
     // QuestionAnchor — rendering the error as an "answered question" card.
-    currentScript =
-      '{"type":"tool_start","name":"spawn_agent","call_id":"call_sp1","args":{"agent_type":"bogus","prompt":""}}\n' +
-      '{"type":"tool_result","name":"spawn_agent","call_id":"call_sp1","result":{"error":"unknown agent type: bogus"}}\n' +
-      '{"type":"done"}\n'
     render(<Composer />)
     const box = document.querySelector('[role="textbox"]') as unknown as HTMLElement
     await typeIntoComposer(box, 'delegate nothing')
     fireEvent.keyDown(box, { key: 'Enter' })
+    void scriptRun([
+      { type: 'tool_start', name: 'spawn_agent', call_id: 'call_sp1', args: { agent_type: 'bogus', prompt: '' } },
+      { type: 'tool_result', name: 'spawn_agent', call_id: 'call_sp1', result: { error: 'unknown agent type: bogus' } },
+      { type: 'done' },
+    ])
 
     await waitFor(() => {
       const msgs = useAgent.getState().messagesByConv['77'] ?? []

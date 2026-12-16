@@ -134,6 +134,39 @@ async def _join_extraction_tasks():
     _loop._extract_tasks.clear()
     _extract._reset_state()
 
+@pytest.fixture(autouse=True)
+async def _join_server_runs():
+    """#1203: the turn POST returns immediately and a server-task driver
+    owns the run. A test that POSTs and asserts without waiting leaves the
+    driver task running when pytest-asyncio closes the loop: the task dies
+    mid-run ('Event loop is closed' unraisable, escalated to an error by
+    pytest.ini) and can poison a sibling test whose loop simply happened to
+    be current. Drain the registry HERE, while the test's loop is still
+    alive - the same per-test isolation _join_extraction_tasks promises for
+    the extraction tasks. Pending drivers get a short window to complete
+    (stubbed models finish in milliseconds); stragglers are cancelled and
+    awaited so their finallys release the claim."""
+    yield
+    import asyncio
+
+    from backend.agent import loop as _loop
+
+    tasks = [
+        entry["task"] for entry in list(_loop._server_runs.values())
+        if not entry["task"].done()
+    ]
+    _loop._server_runs.clear()
+    for task in tasks:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=2)
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2)
+            except Exception:
+                pass
+
+
 # The suite's loop tests exercise tool MECHANICS (bash, file writes) with no
 # user present to answer approval prompts; under the product default ("ask")
 # the access-mode gate would block them forever. Run the suite with the gate

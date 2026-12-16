@@ -1,14 +1,17 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RemoteDevice, WorkspaceRow } from './api'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { DeviceGroups, RemoteTranscriptDialog } from './components'
 import { useAgent } from './store'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 
-const { getRemoteDeviceMessages, listRemoteDeviceConversations, streamRemoteTurn, cancelRemoteDeviceTurn } = vi.hoisted(() => ({
+// #1203: the remote turn POST answers immediately; the run's events
+// arrive on the hub under the owner-qualified key. The POST itself stays
+// REAL (postRemoteTurn); a scripted fetch spy records it and can reject
+// to simulate an admission failure.
+const { getRemoteDeviceMessages, listRemoteDeviceConversations, cancelRemoteDeviceTurn } = vi.hoisted(() => ({
   getRemoteDeviceMessages: vi.fn(),
   listRemoteDeviceConversations: vi.fn(),
-  streamRemoteTurn: vi.fn(),
   cancelRemoteDeviceTurn: vi.fn(),
 }))
 
@@ -16,14 +19,23 @@ vi.mock('./api', async (importOriginal) => ({
   ...await importOriginal<typeof import('./api')>(),
   getRemoteDeviceMessages,
   listRemoteDeviceConversations,
-  streamRemoteTurn,
   cancelRemoteDeviceTurn,
 }))
 
+import { hubResetForTests, hubDeliverForTests, remoteHubKey } from './runHub'
+
+beforeEach(() => {
+  // #1203: the dialog subscribes to the hub on send; a clean feed per
+  // test (the socket layer is stubbed - no real WebSocket in jsdom).
+  hubResetForTests()
+})
+
 afterEach(() => {
   cleanup()
+  hubResetForTests()
   getRemoteDeviceMessages.mockReset()
   listRemoteDeviceConversations.mockReset()
+  vi.restoreAllMocks()
   useAgent.setState({ conversationId: 7, messagesByConv: { '7': [{ id: 'local', role: 'user', content: 'local transcript' }] } })
   useRemoteConversations.setState({ transcripts: {} })
 })
@@ -126,11 +138,17 @@ describe('remote turn composer (#110)', () => {
 
   it('offers a composer for online remote chats and streams the turn into the transcript', async () => {
     getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
-    streamRemoteTurn.mockImplementation(async (_host, _cid, message, _ws, onEvent) => {
-      onEvent({ type: 'remote_turn_started' })
-      onEvent({ type: 'text', text: 'working on it' })
-      onEvent({ type: 'remote_turn_committed' })
-      onEvent({ type: 'done' })
+    const turnPosts: Array<{ url: string; body: Record<string, unknown> }> = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push({ url: u, body: JSON.parse(String(init?.body ?? '{}')) })
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
     })
 
     renderDialog()
@@ -138,25 +156,58 @@ describe('remote turn composer (#110)', () => {
 
     const input = screen.getByLabelText('Message this device chat')
     fireEvent.change(input, { target: { value: 'run the tests' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // #1203: the send button's label flips to 'Running…' while a turn is
+    // in flight; press Enter instead (the textarea's own send gesture).
+    fireEvent.keyDown(input, { key: 'Enter' })
 
+    // #1203: the POST carries the turn and answers immediately; the
+    // events ride the hub under the owner-qualified key.
+    await waitFor(() => expect(turnPosts.length).toBe(1))
+    // The optimistic row is in the store; the DOM paint is one act
+    // boundary behind (the store write is not wrapped in act), so the
+    // DOM assertion waits via waitFor.
+    // The optimistic row is in the store; the dialog renders the viewer's
+    // transcript cache, which the send path refreshes when the run ends -
+    // so drive the run to its terminal event first, then assert both rows.
+    const key = remoteHubKey('host-a', '7')
+    for (const ev of [
+      { type: 'remote_turn_started' },
+      { type: 'text', text: 'working on it' },
+      { type: 'remote_turn_committed' },
+      { type: 'done' },
+    ]) {
+      // Each hub frame is delivered inside an act boundary: the dialog's
+      // listeners write the store outside React's event handlers.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0))
+        hubDeliverForTests({ type: 'run_event', conversation_id: key, event: ev })
+      })
+    }
     await screen.findByText('run the tests')
-    expect(streamRemoteTurn).toHaveBeenCalledWith(
-      'host-a', '7', 'run the tests', expect.any(String), expect.any(Function), expect.anything(), expect.anything(),
-    )
+    expect(turnPosts[0].url).toContain('/api/remote/devices/host-a/turns/7')
+    expect(turnPosts[0].body.message).toBe('run the tests')
     await screen.findByText('working on it')
   })
 
   it('clears the input optimistically and restores it if the turn fails to start', async () => {
     getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
-    streamRemoteTurn.mockRejectedValue(new Error('503 device offline'))
+    // #1203: the admission failure now arrives as a rejected POST.
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        throw new Error('503 device offline')
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
 
     renderDialog()
     await screen.findAllByText('earlier message')
 
     const input = screen.getByLabelText('Message this device chat')
     fireEvent.change(input, { target: { value: 'do a thing' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // #1203: the send button's label flips to 'Running…' while a turn is
+    // in flight; press Enter instead (the textarea's own send gesture).
+    fireEvent.keyDown(input, { key: 'Enter' })
 
     await waitFor(() => expect((screen.getByLabelText('Message this device chat') as HTMLTextAreaElement).value).toBe('do a thing'))
     // The objective card is also role="status"; scope to the error banner by

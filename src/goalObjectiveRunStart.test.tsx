@@ -57,13 +57,13 @@ vi.mock('./api', async (importOriginal) => {
     updateAgentModelEffort: vi.fn(async () => ({})),
     updateConversation: vi.fn(async () => ({})),
     createConversation: vi.fn(async (title: string) => ({ id: 7, title })),
-    streamAgentTurn: vi.fn(
-      (cid: number, message: string, _workspace: string, _onEvent: (ev: { type: string }) => void) => {
+    // #1203: the turn POST answers immediately; the run's events arrive
+    // on the hub. The POST itself stays deferred (the run is "in flight"
+    // until the test settles it), so assertions observe the mid-run state
+    // the bug lived in and the send finally cannot run early.
+    postAgentTurn: vi.fn(
+      (cid: number, message: string, _workspace: string) => {
         streamCalls.push({ cid, message, workspace: _workspace } as never)
-        // Deferred: the run stays IN FLIGHT until the test resolves it, so
-        // assertions observe the mid-run state the bug lived in — and the
-        // send finally (which clears runLive) cannot run early and mask the
-        // row-seed guard.
         return new Promise<void>((resolve) => {
           resolveStream = resolve
         })
@@ -74,9 +74,11 @@ vi.mock('./api', async (importOriginal) => {
 
 import { ChatPanel } from './components'
 import { useAgent } from './store'
+import { hubDeliverForTests, hubResetForTests } from './runHub'
 import { typeIntoComposer } from './composer/testUtils'
 
 beforeEach(async () => {
+  hubResetForTests()
   streamCalls.length = 0
   objectiveWrites.length = 0
   // Backstop: a test that failed BEFORE settling its deferred run leaves it
@@ -184,6 +186,10 @@ async function sendNewRun(text: string): Promise<void> {
 async function settleRun(): Promise<void> {
   resolveStream?.()
   resolveStream = null
+  // #1203: the POST resolving ends the admission; the send then follows
+  // the hub until the terminal event - deliver it so the send's finally
+  // can run (runLive clears).
+  hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' } })
   await waitFor(() => expect(useAgent.getState().runLiveByConv['9']).toBe(false), { timeout: 2000 })
 }
 

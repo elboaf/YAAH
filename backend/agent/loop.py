@@ -1312,13 +1312,20 @@ def clear_pending_question(
         _pending_question_args.pop(key, None)
 
 
-def pending_question_snapshot(conversation_id) -> dict | None:
-    """The LOCAL conversation's pending ask_user registration, or None.
-    Read by the tape snapshot for mid-run subscribers (round 14). A
-    remote-owned turn's registration is never returned: it belongs to
-    another owner's conversation with the same number."""
+def pending_question_snapshot(conversation_id, owner_id: str | None = None) -> dict | None:
+    """The conversation's pending ask_user registration, or None.
+    Read by the tape snapshot for mid-run subscribers (round 14).
+
+    #1203: the default reads ONLY the local key - a remote-owned turn's
+    registration never leaks into a local conversation's snapshot (it
+    belongs to another owner's conversation with the same number). The
+    remote tape route passes the OWNER explicitly to read its own
+    owner-qualified record."""
     rec = _pending_question_args.get(
-        _pending_question_key(conversation_id, _LOCAL_OWNER)
+        _pending_question_key(
+            conversation_id,
+            _LOCAL_OWNER if owner_id is None else owner_id,
+        )
     )
     return dict(rec) if rec is not None else None
 
@@ -1557,6 +1564,21 @@ def cancel_agent(conversation_id: int):
 _server_runs: dict[int, dict] = {}
 
 
+class _RunRefusedSentinel:
+    """The refusal signal for start_server_run's non-task verdicts."""
+    __slots__ = ("kind",)
+
+    def __init__(self, kind: str):
+        self.kind = kind
+
+    def __repr__(self):
+        return f"<RUN_{self.kind}>"
+
+
+RUN_BUSY = _RunRefusedSentinel("BUSY")
+RUN_SHUTTING_DOWN = _RunRefusedSentinel("SHUTTING_DOWN")
+
+
 def server_run_event(conversation_id: int) -> asyncio.Event | None:
     """The current driver task's cancel event, if a driver exists."""
     entry = _server_runs.get(conversation_id)
@@ -1568,9 +1590,14 @@ def server_run_task(conversation_id: int) -> asyncio.Task | None:
     return entry["task"] if entry else None
 
 
-def start_server_run(conversation_id: int, source) -> asyncio.Task:
+def start_server_run(conversation_id: int, source) -> asyncio.Task | object:
     """Own one run on the server: consume ``source`` to completion in a
     driver task and return the task.
+
+    Returns ``RUN_BUSY`` (a competing run holds the conversation) or
+    ``RUN_SHUTTING_DOWN`` (the teardown gate closed) instead of a task
+    when the run is refused - the caller answers with the matching HTTP
+    status (409 / 503); a refused verdict is never a successful start.
 
     ``source`` is an async iterator (the run generator) OR an async
     factory returning one - a factory is needed when the generator must
@@ -1591,9 +1618,10 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
     #1223 review (Major, residual): a driver published DURING shutdown
     settlement escapes it - the snapshot was already taken, so nothing
     cancels or awaits it. start_server_run now checks the teardown gate
-    BEFORE publishing: a late caller gets a never-scheduled task that
-    ends immediately (the run's own claim path refuses during teardown
-    anyway - this closes the registry window, not the claim).
+    BEFORE publishing: a late caller is REFUSED with RUN_SHUTTING_DOWN
+    and no task is created at all (a never-scheduled dummy task is
+    indistinguishable from a started run at the endpoint - the POST
+    would answer run_started for a run that never started).
     """
     loop = asyncio.get_running_loop()
     # #1223 review (Major, residual): refuse admission during shutdown
@@ -1607,25 +1635,25 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
     except Exception:  # noqa: BLE001 - gate lookup must never kill the run
         _shutting_down = False
     if _shutting_down:
-        # A refused driver: the generator chain is NEVER created and
-        # nothing is published. The task completes immediately with no
-        # result - the POST's read loop ends on its own queue's drain
-        # (the same-loop branch) or on its handoff's bounded wait, both
-        # of which treat "the driver task ended without a run" as "no
-        # stream content". Callers never iterate this task's result.
-        async def _refused() -> None:
-            return
-        return loop.create_task(_refused())
+        # Refuse WITHOUT creating a task: the generator chain is never
+        # created, nothing is published, and the endpoint's verdict
+        # checks are the only channel that can carry the refusal (the
+        # response stream is gone - #1203).
+        return RUN_SHUTTING_DOWN
     # #1223 review (Minor): the slot is RESERVED before the task is
     # scheduled. Two concurrent POSTs for one conversation can both pass
-    # the endpoint's running check; the old shape let the second
-    # start_server_run overwrite the first's registry entry, so a
-    # winner still running was invisible to shutdown settlement. A
-    # second caller now finds the live entry and adopts it instead of
-    # replacing it - one run, one driver, one entry.
+    # the endpoint's running check.
+    #
+    # #1203 (ADR-0036): the second caller is REFUSED, not adopted. The
+    # old tail shape "adopted" the live task so the loser's stream could
+    # ride the winner's run - with the response stream gone (#1203) there
+    # is nothing to ride: an adopted prompt would never be consumed and
+    # would silently vanish. RUN_BUSY is the refusal signal; the
+    # endpoint answers 409 (the same status its early running-check
+    # uses), and the winner's driver survives untouched.
     entry = _server_runs.get(conversation_id)
     if entry is not None and not entry["task"].done():
-        return entry["task"]
+        return RUN_BUSY
     event = asyncio.Event()
 
     async def _drive() -> None:
@@ -1634,6 +1662,7 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
         # (A separate name: rebinding the closure parameter would make it
         # a local for the whole function - UnboundLocalError.)
         agen = source() if (callable(source) and not hasattr(source, "__aiter__")) else source
+        _failed = False
         try:
             async for _ in agen:
                 if event.is_set():
@@ -1651,6 +1680,25 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
                     # (shutdown / explicit stop), which propagates through
                     # the generator exactly like the old break did.
                     marshal_shared(conversation_id, event.set)
+        except BaseException as e:
+            # An unexpected driver failure reaches every subscriber as a
+            # normal error event - the same shape the remote driver emits
+            # (remote_runner._drive). The run's OWN error path delivers
+            # its terminal error INSIDE the generator; this branch only
+            # catches failures the generator never got to report (a
+            # broken factory, an error raised outside the run body), so
+            # the subscribers are not left waiting on a terminal event
+            # that will never come. Cancellation (lifecycle/explicit
+            # stop) is NOT an error and stays quiet.
+            _failed = not isinstance(e, asyncio.CancelledError)
+            if _failed:
+                from backend.agent import hub as hub_mod
+                hub_mod.fanout_line(conversation_id, {
+                    "type": "error",
+                    "message": f"{type(e).__name__}: {e}",
+                    "fatal": True,
+                })
+            raise
         finally:
             # #1223 review (Major, residual): CLOSE the owned iterator
             # chain before retiring. A cancellation landing while the
@@ -1672,6 +1720,16 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
             # Drop the entry only if no newer driver replaced it.
             if _server_runs.get(conversation_id, {}).get("task") is asyncio.current_task():
                 _server_runs.pop(conversation_id, None)
+            # #1203 gap (parity with the remote driver): a driver that
+            # failed OUTSIDE the run's own event path must still settle
+            # the tape, or the buffer reads "running" forever and every
+            # catch-up poll sees a live run that no longer exists. The
+            # run's own finally already settled it on the normal path -
+            # settle_interactive_tape is idempotent (a settled buffer's
+            # owner tag is not "interactive", so it is left alone).
+            if _failed:
+                from backend.agent import scheduler as scheduler_mod
+                scheduler_mod.settle_interactive_tape(conversation_id)
 
     task = loop.create_task(_drive())
     _server_runs[conversation_id] = {"task": task, "event": event}

@@ -4,9 +4,10 @@
 //
 // The production sequence this pins:
 //  1. The user types into the DRAFT (new-chat screen) and sends. `send`
-//     creates the conversation, adopts it, and streams the turn.
+//     creates the conversation, adopts it, and POSTs the turn (#1203:
+//     the POST returns immediately; the run's events arrive on the hub).
 //  2. The run ends with items still queued; the backend emits
-//     `queued_autosend`, and send's `finally` hands them to
+//     `queued_autosend` on the hub, and send's `finally` hands them to
 //     `drainQueueOnEnd`.
 //  3. The drain re-enters `send` — but through the closure captured by the
 //     FIRST render (where `conversationId` was still null, because the
@@ -20,15 +21,22 @@
 // own row (via the convWorkspaceCache the sidebar feeds) instead of the
 // active workspace at drain time.
 //
+// #1203: the turn script is hub-driven — each POST is recorded and answered
+// immediately; the test delivers the run's events on the hub feed, ending
+// with the queued_autosend hand-off (then a done, mirroring the backend's
+// run-end order).
+//
 // Run: npx vitest run src/queueDrainTarget.test.tsx
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
-const streamCalls: Array<{ cid: number; message: string; workspace: string }> = []
+const turnCalls: Array<{ cid: number; message: string; workspace: string }> = []
 let createConversationCalls = 0
 
 vi.mock('./api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./api')>()
+  // #1203: the turn POST itself is REAL (postAgentTurn) — the fetch spy
+  // below records its body; the hub feed drives the run's events.
   return {
     ...actual,
     getConfig: vi.fn(async () => ({})),
@@ -46,36 +54,49 @@ vi.mock('./api', async (importOriginal) => {
     updateConversation: vi.fn(async () => ({})),
     createConversation: vi.fn(async (title: string) => {
       createConversationCalls += 1
-      // The queued drain must never file a new conversation. Fail loudly if
-      // it does — a thrown error here IS the regression signal.
-      if (createConversationCalls > 1) {
-        throw new Error(`#460 regression: a SECOND conversation was created ("${title}")`)
-      }
+      // The queued drain must never file a new conversation: record EVERY
+      // call and return 7. The second call IS the regression (asserted
+      // below) — #1203: the drain's send runs BEFORE the first turn's
+      // finally unsubscribes (followRunToTerminal is still waiting), so a
+      // thrown error here would be swallowed by that race; the count
+      // assertion is the honest signal.
       return { id: 7 }
     }),
-    streamAgentTurn: vi.fn(
-      async (cid: number, message: string, workspace: string, onEvent: (ev: { type: string; items?: Array<{ id: number; text: string }> }) => void) => {
-        streamCalls.push({ cid, message, workspace })
-        if (message === 'first') {
-          // The run ends with an item still queued: the backend hands it
-          // back through this event; send's finally drains it.
-          onEvent({ type: 'queued_autosend', items: [{ id: 1, text: 'follow up' }] })
-        }
-      },
-    ),
   }
 })
 
 import { getConversation } from './api'
 import { ChatPanel } from './components'
 import { convWorkspaceCache, useAgent } from './store'
+import { hubResetForTests, hubDeliverForTests } from './runHub'
 import { typeIntoComposer } from './composer/testUtils'
 
+/** Deliver one run's hub frames for conversation 7, one macrotask apart. */
+const scriptRun = async (events: Array<Record<string, unknown>>) => {
+  for (const ev of events) {
+    await new Promise((r) => setTimeout(r, 0))
+    hubDeliverForTests({ type: 'run_event', conversation_id: 7, event: ev })
+  }
+}
+
+/** Send the draft turn, then script the run that hands an item back. */
+const sendFirstTurn = async (box: HTMLElement) => {
+  await typeIntoComposer(box, 'first')
+  fireEvent.keyDown(box, { key: 'Enter' })
+  await waitFor(() => expect(turnCalls.length).toBe(1))
+  void scriptRun([
+    { type: 'queued_autosend', items: [{ id: 1, text: 'follow up' }] },
+    { type: 'done' },
+  ])
+  await waitFor(() => expect(turnCalls.length).toBe(2))
+}
+
 beforeEach(() => {
-  streamCalls.length = 0
+  turnCalls.length = 0
   createConversationCalls = 0
   convWorkspaceCache.clear()
   convWorkspaceCache.set('7', 'C:/w/a')
+  hubResetForTests()
   vi.mocked(getConversation).mockReset()
   useAgent.setState({
     conversationId: null,
@@ -89,6 +110,22 @@ beforeEach(() => {
     draftDestination: null,
     draftScope: null,
   })
+  vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = String(input)
+    if (u.includes('/api/agent/')) {
+      // #1203: record the turn's destination, answer immediately. The
+      // caller (the real postAgentTurn) only needs a 2xx.
+      const m = u.match(/\/api\/agent\/(\d+)/)
+      const cid = m ? Number(m[1]) : -1
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      turnCalls.push({ cid, message: body.message ?? '', workspace: body.workspace ?? '' })
+      return new Response(JSON.stringify({ run_started: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return new Response(JSON.stringify([]), { status: 200 })
+  })
 })
 
 afterEach(() => {
@@ -100,34 +137,27 @@ describe('end-of-run queue drain targets the conversation that ran (#460)', () =
   it('a drain from a draft-born run never opens a second chat — it continues conversation 7', async () => {
     render(<ChatPanel />)
     const box = await screen.findByLabelText('Message the agent')
-    await typeIntoComposer(box, 'first')
-    fireEvent.keyDown(box, { key: 'Enter' })
-
-    // Turn 1 streams to the newly created conversation 7; the queued item
-    // is handed back at run end and must land in the SAME conversation.
-    await waitFor(() => expect(streamCalls.length).toBe(2))
+    await sendFirstTurn(box)
 
     expect(createConversationCalls).toBe(1)
     // The draft turn uses the active workspace (historical #94 behavior);
     // in this test the store's active workspace is the '' default.
-    expect(streamCalls[0]).toEqual({ cid: 7, message: 'first', workspace: '' })
-    // The drained item: same conversation, its own workspace — not the
-    // active workspace (which the user may have switched mid-run).
-    expect(streamCalls[1].cid).toBe(7)
-    expect(streamCalls[1].message).toBe('follow up')
-    expect(streamCalls[1].workspace).toBe('C:/w/a')
+    expect(turnCalls[0]).toEqual({ cid: 7, message: 'first', workspace: '' })
+    // The drained item: same conversation, its own message and workspace —
+    // not the active workspace (which the user may have switched mid-run).
+    expect(turnCalls[1].cid).toBe(7)
+    expect(turnCalls[1].message).toBe('follow up')
+    expect(turnCalls[1].workspace).toBe('C:/w/a')
   })
 
   it('the drain resolves the workspace from the conversation row, not the active workspace', async () => {
     render(<ChatPanel />)
     const box = await screen.findByLabelText('Message the agent')
-    await typeIntoComposer(box, 'first')
-    fireEvent.keyDown(box, { key: 'Enter' })
-    await waitFor(() => expect(streamCalls.length).toBe(2))
+    await sendFirstTurn(box)
     // convWorkspaceCache holds C:/w/a for conversation 7 while the store's
     // active workspace sat elsewhere (untouched default here) — the drained
     // turn must use the conversation's own workspace.
-    expect(streamCalls[1].workspace).toBe('C:/w/a')
+    expect(turnCalls[1].workspace).toBe('C:/w/a')
   })
 
   it('a cache MISS awaits the conversation row before draining (never the active workspace)', async () => {
@@ -138,11 +168,9 @@ describe('end-of-run queue drain targets the conversation that ran (#460)', () =
     convWorkspaceCache.clear()
     render(<ChatPanel />)
     const box = await screen.findByLabelText('Message the agent')
-    await typeIntoComposer(box, 'first')
-    fireEvent.keyDown(box, { key: 'Enter' })
-    await waitFor(() => expect(streamCalls.length).toBe(2))
-    expect(streamCalls[1].cid).toBe(7)
-    expect(streamCalls[1].workspace).toBe('C:/w/a')
+    await sendFirstTurn(box)
+    expect(turnCalls[1].cid).toBe(7)
+    expect(turnCalls[1].workspace).toBe('C:/w/a')
   })
 
   it('a STALLED row lookup times out — the drain proceeds, it never hangs', async () => {
@@ -162,8 +190,13 @@ describe('end-of-run queue drain targets the conversation that ran (#460)', () =
     const box = await screen.findByLabelText('Message the agent')
     await typeIntoComposer(box, 'first')
     fireEvent.keyDown(box, { key: 'Enter' })
-    await waitFor(() => expect(streamCalls.length).toBe(2), { timeout: 8000 })
-    expect(streamCalls[1].cid).toBe(7)
-    expect(streamCalls[1].workspace).toBe('')
+    await waitFor(() => expect(turnCalls.length).toBe(1))
+    void scriptRun([
+      { type: 'queued_autosend', items: [{ id: 1, text: 'follow up' }] },
+      { type: 'done' },
+    ])
+    await waitFor(() => expect(turnCalls.length).toBe(2), { timeout: 8000 })
+    expect(turnCalls[1].cid).toBe(7)
+    expect(turnCalls[1].workspace).toBe('')
   }, 12000)
 })

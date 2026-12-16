@@ -26,6 +26,9 @@ async def _conversation() -> int:
 
 
 async def test_send_persists_structured_attachments(db):
+    import asyncio
+    from backend.agent import loop as loop_mod
+
     conv = await _conversation()
     records = [{"name": "notes.md", "size": 8, "content": "# hello\n"}]
     async with await _client() as client:
@@ -37,8 +40,16 @@ async def test_send_persists_structured_attachments(db):
                 "attachments": records,
             },
         )
-    # The endpoint streams; it may error on the model call, but the user row
-    # with the attachments must already be persisted.
+    # #1203: the POST returns immediately; the driver task consumes the
+    # run in the background. Await it so the user row is persisted before
+    # we assert (the run may error on the model call - that is fine; the
+    # user row with the attachments must still be persisted).
+    task = loop_mod.server_run_task(conv)
+    if task is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        except Exception:
+            pass
     from backend.db.database import get_messages
 
     rows = await get_messages(conv)

@@ -37,12 +37,39 @@ log = logging.getLogger(__name__)
 # restarts).
 BACKEND_EPOCH = os.environ.get("YAAH_BACKEND_EPOCH") or str(uuid.uuid4())
 
-# conversation id -> open client sessions subscribed to it (a list: a
+# conversation key -> open client sessions subscribed to it (a list: a
 # session is a dict with a "send" coroutine callable, its owning event
 # loop, and an optional "close" callable, so unhashable). Duplicates
 # are impossible: subscribe() checks. drop_session() removes a session
 # from every registration.
-_subscribers: dict[int, list] = {}
+#
+# #1203 (ADR-0036): the key namespace is INT conversation ids (local
+# chats, scheduled fires) PLUS owner-qualified STRINGS for remote-owned
+# conversations ("remote:<owner_id>:<conversation_id>"). A remote turn's
+# bare conversation id (often a plain number like "7") must NEVER enter
+# the int namespace: it would collide with LOCAL conversation 7 and leak
+# the turn's events to its subscribers (the #1182 review's cross-owner
+# leak). The remote path always publishes under the qualified string
+# (remote_hub_key), so the two namespaces cannot meet.
+_subscribers: dict[object, list] = {}
+
+
+def remote_hub_key(owner_id: str, conversation_id: str) -> str:
+    """The hub key for a remote-owned conversation, owner-qualified.
+
+    The single place the qualified shape is minted: the remote driver,
+    the WS subscribe validation, and the tape endpoint all build their
+    keys through here so the namespace cannot drift (ADR-0036 #1203).
+    """
+    return f"remote:{owner_id}:{conversation_id}"
+
+
+def is_remote_hub_key(key) -> bool:
+    """True for an owner-qualified remote hub key (the string namespace)."""
+    if not isinstance(key, str) or not key.startswith("remote:"):
+        return False
+    parts = key.split(":")
+    return len(parts) == 3 and bool(parts[1]) and bool(parts[2])
 
 # Hub state lock: guards the subscription lists and each session's
 # delivery-gate bookkeeping. fanout_line reads the subscriber list under
@@ -60,28 +87,51 @@ SEND_TIMEOUT_S = 5.0
 GATE_CHECK_INTERVAL_S = 1.0
 
 
-def subscribe(conversation_id: int, session) -> None:
+def _hub_key(conversation_id) -> object:
+    """Normalize a conversation id to its hub key.
+
+    Int ids (local conversations, scheduled fires) stay ints; an
+    owner-qualified remote string ("remote:<owner>:<conv>") passes
+    through untouched; anything else (a non-numeric id that is not a
+    qualified remote key) becomes a sentinel that no run path publishes
+    under, so the caller's fan-out/subscribe lands on an empty
+    registration instead of a cross-owner collision (#1182 review).
+    """
+    if isinstance(conversation_id, str):
+        if is_remote_hub_key(conversation_id):
+            return conversation_id
+        # A bare remote id (or any other non-numeric string) must NOT
+        # enter the int namespace and must NOT guess a qualified one.
+        return f"__unrouted__:{conversation_id}"
+    try:
+        return int(conversation_id)
+    except (TypeError, ValueError):
+        return f"__unrouted__:{conversation_id}"
+
+
+def subscribe(conversation_id, session) -> None:
+    key = _hub_key(conversation_id)
     with _state_lock:
-        subs = _subscribers.setdefault(int(conversation_id), [])
+        subs = _subscribers.setdefault(key, [])
         if session not in subs:
             subs.append(session)
         _gate_touch(session)
 
 
-def unsubscribe(conversation_id: int, session) -> None:
+def unsubscribe(conversation_id, session) -> None:
     with _state_lock:
-        _unsubscribe_locked(conversation_id, session)
+        _unsubscribe_locked(_hub_key(conversation_id), session)
 
 
-def _unsubscribe_locked(conversation_id: int, session) -> None:
-    """Caller must hold _state_lock."""
-    subs = _subscribers.get(int(conversation_id))
+def _unsubscribe_locked(key: object, session) -> None:
+    """Caller must hold _state_lock; `key` is a NORMALIZED hub key."""
+    subs = _subscribers.get(key)
     if subs is None:
         return
     if session in subs:
         subs.remove(session)
     if not subs:
-        _subscribers.pop(int(conversation_id), None)
+        _subscribers.pop(key, None)
 
 
 def drop_session(session) -> None:
@@ -162,8 +212,8 @@ def revoke_session(session) -> None:
     _close_async(session)
 
 
-def subscriber_count(conversation_id: int) -> int:
-    return len(_subscribers.get(int(conversation_id), ()))
+def subscriber_count(conversation_id) -> int:
+    return len(_subscribers.get(_hub_key(conversation_id), ()))
 
 
 # The per-conversation tape cursor (#1182 review round 10): every event
@@ -174,7 +224,7 @@ def subscriber_count(conversation_id: int) -> int:
 # a locally guessed one, so live frames and catch-up drains can never
 # overlap: everything the socket already delivered has a cursor the
 # next pull resumes from.
-_tape_seqs: dict[int, int] = {}
+_tape_seqs: dict[object, int] = {}
 
 
 def note_tape_seq(conversation_id, seq) -> None:
@@ -182,9 +232,12 @@ def note_tape_seq(conversation_id, seq) -> None:
 
     Called by the tape writers right after each append (the value the
     writer read off the buffer), so the cursor is the sequence the
-    buffer itself assigned - not a client-side guess. A non-numeric or
-    non-positive value is ignored: the cursor only ever moves forward
-    to a real tape index.
+    buffer itself assigned - not a client-side guess. A non-positive
+    value is ignored: the cursor only ever moves forward to a real
+    tape index. The key goes through the same normalization as the
+    subscription registry (#1203): int ids stay ints, owner-qualified
+    remote strings pass through, anything else lands on the unrouted
+    sentinel (a cursor nobody can ever read).
     """
     try:
         s = int(seq)
@@ -192,20 +245,18 @@ def note_tape_seq(conversation_id, seq) -> None:
         return
     if s <= 0:
         return
+    key = _hub_key(conversation_id)
     with _state_lock:
-        cur = _tape_seqs.get(int(conversation_id), 0)
+        cur = _tape_seqs.get(key, 0)
         if s > cur:
-            _tape_seqs[int(conversation_id)] = s
+            _tape_seqs[key] = s
 
 
 def tape_cursor(conversation_id) -> int:
     """The conversation's last-delivered tape sequence (0 = none)."""
-    try:
-        conv = int(conversation_id)
-    except (TypeError, ValueError):
-        return 0
+    key = _hub_key(conversation_id)
     with _state_lock:
-        return _tape_seqs.get(conv, 0)
+        return _tape_seqs.get(key, 0)
 
 
 def _parse_event(line: str) -> dict | None:
@@ -219,28 +270,30 @@ def _parse_event(line: str) -> dict | None:
 def fanout_line(conversation_id, event) -> None:
     """Publish one run event to every subscriber of the conversation.
 
-    `event` is either a dict or one NDJSON line (str); a non-numeric
-    conversation id (a remote turn's owner-qualified string) coerces to
-    no subscribers and drops quietly. Fire-and-forget per client: a dead
+    `event` is either a dict or one NDJSON line (str). The key goes
+    through the same normalization as the subscription registry
+    (#1203): int ids route to local conversations, owner-qualified
+    strings ("remote:<owner>:<conv>") route to the remote namespace,
+    anything else lands on the unrouted sentinel and drops quietly
+    (no subscribers can hold it). Fire-and-forget per client: a dead
     or slow client is dropped, never allowed to stall the run's
     generator."""
-    try:
-        conv = int(conversation_id)
-    except (TypeError, ValueError):
+    key = _hub_key(conversation_id)
+    if isinstance(key, str) and key.startswith("__unrouted__:"):
         return
     if isinstance(event, dict):
         line = json.dumps(event, ensure_ascii=False)
     else:
         line = event
-    _fanout_line(conv, line)
+    _fanout_line(key, line)
 
 
-def _fanout_line(conversation_id: int, line: str) -> None:
+def _fanout_line(key: object, line: str) -> None:
     ev = _parse_event(line)
     if ev is None:
         return
     with _state_lock:
-        subs = list(_subscribers.get(int(conversation_id)) or ())
+        subs = list(_subscribers.get(key) or ())
     if not subs:
         return
     # #1182 review round 12 (CodeRabbit, "tapeOffset does not advance"):
@@ -249,7 +302,13 @@ def _fanout_line(conversation_id: int, line: str) -> None:
     # cursor can advance past every delivered event) rides the frame
     # beside the event - the client reads frame.tape_seq, never an
     # event field.
-    frame = {"type": "run_event", "conversation_id": int(conversation_id),
+    #
+    # #1203: the frame's conversation_id echoes the hub key's OWN type -
+    # an int for local conversations, the qualified string for remote
+    # ones - so a client matches a frame against the identifier it
+    # subscribed with, and a remote frame can never masquerade as a
+    # local conversation's.
+    frame = {"type": "run_event", "conversation_id": key,
              "event": ev}
     if isinstance(ev.get("tape_seq"), int):
         frame["tape_seq"] = ev.pop("tape_seq")
@@ -260,7 +319,7 @@ def _fanout_line(conversation_id: int, line: str) -> None:
     try:
         _running = asyncio.get_running_loop()
     except RuntimeError:
-        log.debug("hub: no running loop; event dropped conv=%s", conversation_id)
+        log.debug("hub: no running loop; event dropped conv=%s", key)
         return
     for session in subs:
         if not _session_deliverable(session):

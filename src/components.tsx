@@ -17,7 +17,7 @@ import {
   getProviders,
   listAvailableModels,
   type ProviderModels,
-  streamAgentTurn,
+  postAgentTurn,
   type AgentEvent,
   type AgentTapeEvent,
   cancelAgent,
@@ -95,7 +95,7 @@ import {
   releaseRemoteDeviceLease,
   commitRemoteDeviceSnapshot,
   syncPendingRemoteDeviceCommits,
-  streamRemoteTurn,
+  postRemoteTurn,
   getSandboxStatus,
   type SandboxStatus,
   listProcesses,
@@ -110,7 +110,7 @@ import {
 } from './api'
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
-import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck } from './runHub'
+import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, remoteHubKey } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -175,7 +175,6 @@ function bufferKeyFor(conversationId: number | null): string {
 // turn's optimistic rows while its stream still writes to them. The
 // generation is captured at send time and checked before any reload
 // write: a reload from an older generation is skipped.
-const remoteSendGenerations = new Map<string, number>()
 
 export function hasProviderMarkup(title: string): boolean {
   return /^<system_\w+>/.test(title)
@@ -3116,11 +3115,6 @@ export function RemoteTranscriptDialog({
     const text = composerText.trim()
     if (!text || streamingRef.current || editing || !online) return
     streamingRef.current = true
-    // #1223 review (Minor): stamp this send's generation (module-level,
-    // survives remounts) so reloadSavedTranscript can skip a stale
-    // reload that lands after a newer send started.
-    const sendGeneration = (remoteSendGenerations.get(remoteKey) ?? 0) + 1
-    remoteSendGenerations.set(remoteKey, sendGeneration)
     setSendNote(null)
     const userId = `remote-user-${Date.now()}`
     let asstId = `remote-asst-${Date.now()}`
@@ -3256,148 +3250,98 @@ export function RemoteTranscriptDialog({
         }
       } else if (ev.type === 'error') {
         useAgent.getState().setStatus(remoteKey, 'error')
-      } else if (ev.type === 'remote_stream_overflow') {
-        // #1222 review (button-up): the driver dropped events for this
-        // saturated tail. Surface it as a system row so the lost output
-        // is visible instead of a silent gap (#1182's reconcile is the
-        // durable repair path; this row is the immediate notice).
-        useAgent.getState().appendRawMessage(remoteKey, {
-          id: `remote-overflow-${Date.now()}`,
-          role: 'system',
-          content: JSON.stringify({
-            note: 'Some live output was dropped while the transcript was saturated; the saved transcript is authoritative.',
-          }),
-        })
-        // #1223 review (Major): flag the incomplete buffer for
-        // reconciliation - the completion handler reloads the SAVED
-        // transcript instead of caching the gap-ridden stream, and the
-        // send buffer is rebuilt from it so a later send cannot
-        // restore the incomplete rows.
-        overflowSeen = true
-      } else if (ev.type === 'done' || ev.type === 'stopped'
-          // #1223 round-3 follow-up (bot): a saturated tap can drop
-          // the done/stopped event itself; the backend then reports
-          // the CONFIRMED closure on drain (remote_turn_closed, the
-          // tap's own record). Same meaning - a bare EOF still sets
-          // nothing (the retire must not fire on a truncated stream).
-          || ev.type === 'remote_turn_closed') {
-        // #1223 review round 3 (bot follow-up): the CONFIRMED turn
-        // closure marker. streamNdjson returns on EOF, and an early
-        // clean EOF (a truncated response) must NOT read as closure -
-        // a live question would be cleared for a turn still running.
-        // The retire below fires only on this marker; a bare EOF with
-        // no marker leaves the card alone (the failure path already
-        // clears it on a stream error).
+        // #308 follow-up: a question parked when the turn died can never
+        // be answered - clear it here, at the terminal event. The old
+        // shape cleared it in the stream-rejection path; with the hub
+        // transport an in-run error is a normal EVENT (not a rejected
+        // POST), so the clear rides the event itself.
+        useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
+      } else if (ev.type === 'done' || ev.type === 'stopped') {
+        // #1203: the terminal event IS the confirmed closure marker -
+        // the hub delivers every event the run emitted (there is no
+        // saturated tail to drop one), so the stale-card retire below
+        // fires on it. The tap-era remote_turn_closed / overflow
+        // markers are gone with the tap.
         turnClosedCleanly = true
       }
       setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
     }
     // Issue #308 (CodeRabbit): distinguish a rejected send from a failed
-    // stream. Once an event has been delivered the turn started; a later
-    // rejection keeps its rows and signals error instead of rolling back.
+    // turn. Once the POST is admitted the turn started; a later failure
+    // keeps its rows and signals error instead of rolling back.
     let turnStarted = false
-    // #1223 review (Major): a remote_stream_overflow event means the
-    // driver dropped live output - the streamed buffer is INCOMPLETE.
-    // The completion/error handlers below reload the saved transcript
-    // (authoritative) instead of caching the gap, and rebuild the send
-    // buffer from the reload so a later send cannot restore it.
-    let overflowSeen = false
-    // #1223 review round 3 (bot follow-up): set ONLY by the done/stopped
-    // event - the confirmed closure marker. A bare EOF without it is a
-    // truncated response, not a closure: the question retire must not
-    // fire on it (a live question would be cleared mid-turn).
+    // #1203: set ONLY by the terminal (done/stopped) event - the
+    // confirmed closure marker. The question retire below fires on it
+    // and never on a rejection (the failure path clears the card).
     let turnClosedCleanly = false
-    const reloadSavedTranscript = async (generation?: number): Promise<ChatMessage[] | null> => {
-      if (!online) return null
-      try {
-        const rows = await getRemoteDeviceMessages(hostId, conversationId)
-        // #1223 review (Minor): a newer send for this conversation has
-        // started while the reload was in flight - its optimistic rows
-        // are already in both stores. Writing this (older) snapshot now
-        // would remove them while the newer stream still writes to its
-        // assistant row. Skip BOTH stores so they stay consistent.
-        if (generation !== undefined
-            && (remoteSendGenerations.get(remoteKey) ?? 0) > generation) {
-          return null
-        }
-        const saved = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
-        // The send buffer (messagesByConv) is what a later send appends
-        // to - update it from the saved transcript too, or the next send
-        // restores the incomplete cached stream over the repair.
-        useAgent.setState((s) => ({
-          messagesByConv: { ...s.messagesByConv, [remoteKey]: saved },
-        }))
-        setTranscript(hostId, conversationId, saved)
-        return saved
-      } catch {
-        // The reload failed (offline/flaky peer): keep the streamed
-        // rows - the overflow system row already says the saved
-        // transcript is authoritative.
-        return null
+    // #1203 (ADR-0036): the turn POST returns immediately ("run
+    // started"); every event arrives on the hub under the
+    // owner-qualified key. Subscribe FIRST (the socket re-subscribes on
+    // every reconnect), then POST, then follow the hub until the
+    // terminal event - the run belongs to the server; this viewer only
+    // watches. A disconnect mid-turn cannot touch the run (#1202).
+    const hubKey = remoteHubKey(hostId, conversationId)
+    const offHub = hubOnEvent((frame) => {
+      if (frame.conversation_id !== hubKey) return
+      const ev = frame.event as {
+        type: string; text?: string; say?: string; name?: string
+        result?: unknown; args?: unknown; call_id?: string
       }
-    }
-    const onEvent = (ev: { type: string; text?: string; say?: string; name?: string; result?: unknown; args?: unknown }) => {
       turnStarted = true
       applyEvent(ev)
-    }
+    })
+    hubSubscribe(hubKey)
     try {
-      await streamRemoteTurn(
-        hostId,
-        conversationId,
-        text,
-        workspace ?? '',
-        onEvent,
-        ac.signal,
-        () => {},
-      )
+      await postRemoteTurn(hostId, conversationId, text, workspace ?? '', ac.signal)
+      turnStarted = true
+      // Follow the hub until the terminal event. The dialog closing
+      // (streamingRef released) ends the wait - the RUN keeps going on
+      // the server either way.
+      await new Promise<void>((resolve) => {
+        const check = window.setInterval(() => {
+          if (!streamingRef.current) {
+            window.clearInterval(check)
+            resolve()
+            return
+          }
+          const status = useAgent.getState().statusByConv[remoteKey]
+          if (turnClosedCleanly || status === 'error' || status === 'idle') {
+            window.clearInterval(check)
+            resolve()
+          }
+        }, 100)
+      })
       // Issue #308: through setStatus so the #25 finish signal can fire.
       if (useAgent.getState().statusByConv[remoteKey] !== 'error') {
         useAgent.getState().setStatus(remoteKey, 'idle')
       }
-      // #1223 review round 3: a CONFIRMED clean closure (the done/
-      // stopped marker - never a bare EOF, which can be a truncated
-      // response) retires ONLY this send's own ask_user cards - a
-      // saturated tap can drop the matching tool_results, so queued
-      // starts drain after the close and the cards would stay open
-      // for calls that no longer accept answers. Call-id scoped (the
-      // SET of ids this send opened): a live question of a newer turn
-      // (a different call id) survives; an answered card (deleted
-      // from the set on tool_result delivery) is a no-op.
+      // The CONFIRMED closure (the terminal event) retires ONLY this
+      // send's own ask_user cards. Call-id scoped (the SET of ids this
+      // send opened): a live question of a newer turn (a different call
+      // id) survives; an answered card (deleted from the set on
+      // tool_result delivery) is a no-op.
       if (turnClosedCleanly && openedQuestionCallIds.size > 0) {
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
       }
-      // Persist the streamed rows into the viewer's own transcript
-      // cache - UNLESS the stream overflowed: then the saved
-      // transcript is authoritative and the incomplete buffer must not
-      // be cached (#1223 review).
-      if (overflowSeen) {
-        await reloadSavedTranscript(sendGeneration)
-      } else {
-        setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
-      }
+      // Persist the streamed rows into the viewer's own transcript cache.
+      setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
     } catch (error) {
       if (turnStarted) {
-        // The stream failed mid-turn: preserve what was streamed and mark the
-        // row with an error signal instead of silently going idle.
+        // The turn failed mid-flight: preserve what was streamed and mark
+        // the row with an error signal instead of silently going idle.
         useAgent.getState().setStatus(remoteKey, 'error')
-        // A question parked when the stream died can never be answered.
+        // A question parked when the turn died can never be answered.
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
-        // #1223 review: an overflowed stream is incomplete - reload the
-        // saved transcript (and the send buffer) instead of caching it.
-        if (overflowSeen) {
-          await reloadSavedTranscript(sendGeneration)
-        } else {
-          setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
-        }
+        setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
         setSendNote(`Turn failed — ${errorMessage(error)}`)
       } else {
-        // The turn never started (offline/409): roll the optimistic rows back
-        // and restore the draft so nothing is lost.
+        // The turn never started (offline/409/503): roll the optimistic
+        // rows back and restore the draft so nothing is lost.
         useAgent.setState((s) => {
           const remaining = (s.messagesByConv[remoteKey] ?? []).filter((m) => m.id !== userId && m.id !== asstId)
           return {
             messagesByConv: { ...s.messagesByConv, [remoteKey]: remaining },
-            statusByConv: { ...s.statusByConv, [remoteKey]: 'idle' }, // abort path: no signal (the turn never started)
+            statusByConv: { ...s.statusByConv, [remoteKey]: 'idle' },
           }
         })
         setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
@@ -3405,6 +3349,10 @@ export function RemoteTranscriptDialog({
         setSendNote(`Message could not be sent — ${errorMessage(error)}`)
       }
     } finally {
+      // #1203 review: only the LISTENER leaves. The dialog's own
+      // subscription follows the dialog (its unmount unsubscribes); a
+      // send-end drop would detach the open remote chat until reconnect.
+      offHub()
       streamingRef.current = false
     }
   }
@@ -10001,7 +9949,11 @@ export function Composer({
   // before writing final status — buffered text must never land after
   // 'idle'/'error', and a Stop must not orphan a scheduled rAF.
   const streamBufferFlushers = new Map<string, () => void>()
-  const handleStreamEvent = (bufKey: string, asstId: string, _throwOnError?: boolean) => {
+  // #1203: the run-event applier. The turn POST returns immediately;
+  // every event arrives on the hub and lands here (send/resume wire the
+  // hub listener to this applier). The name keeps the historical shape
+  // (the event handler the run feeds), minus the stream-era param.
+  const handleRunEvent = (bufKey: string, asstId: string) => {
     let curId = asstId
     let awaitingPostSteerEmission = false
     // True while text is allowed to flow without an emission separator: the
@@ -10397,8 +10349,9 @@ export function Composer({
       pendingQueueAutosendRef.current[bufKey] = ev.items ?? []
     } else if (ev.type === 'model_call') {
       // Issue #43: a chat call is dispatched and nothing has come back yet.
-      // The waiting readout is driven by streamAgentTurn's onModelCall hook;
-      // this branch only keeps the status dot honest.
+      // #1203: the waiting readout rides the model_call event itself (the
+      // hub listener feeds setModelCall); this branch keeps the status dot
+      // honest.
       setStatus(bufKey, 'thinking')
     } else if (ev.type === 'usage') {
       // Exact context size of the latest model call — now emitted per call
@@ -10440,6 +10393,25 @@ export function Composer({
    *  to call when no stream is active (no-op). */
   const flushTextBufferSafe = (bufKey: string) => {
     streamBufferFlushers.get(bufKey)?.()
+  }
+
+  /** #1203: wait until the conversation's run reaches a terminal state.
+   *  The terminal event (done/stopped) is applied by the hub listener
+   *  (handleRunEvent) BEFORE this resolves - the error branch's
+   *  statusByConv check sees it. The stop path ends the wait by
+   *  aborting the caller's signal (the catch handles it); the run
+   *  itself keeps going on the server until the cancel endpoint
+   *  settles it (#1203: a client disconnect never cancels a run). */
+  const followRunToTerminal = async (bufKey: string, cid: number) => {
+    await new Promise<void>((resolve) => {
+      const check = window.setInterval(() => {
+        const status = useAgent.getState().statusByConv[bufKey]
+        if (status === 'idle' || status === 'error') {
+          window.clearInterval(check)
+          resolve()
+        }
+      }, 100)
+    })
   }
 
   const send = async (
@@ -10622,19 +10594,47 @@ export function Composer({
       // harmless and re-asserts the authoritative row.
       useAgent.getState().setRunLive(bufKey, true)
       setStatus(bufKey, 'thinking')
-      await streamAgentTurn(
-        cid,
-        displayText,
-        dest,
-        handleStreamEvent(bufKey, asstId),
-        ac.signal,
-        imageDataUrls,
-        invokedSkills,
-        false,
-        (mc) => setModelCall(bufKey, mc),
-        attachmentRecords,
-      )
-      // Stream done: a scheduled rAF may still hold buffered text — flush
+      // #1203 (ADR-0036): the turn POST returns immediately ("run
+      // started"); every event arrives on the hub. Subscribe FIRST (the
+      // socket re-subscribes on every reconnect), then POST, then follow
+      // the hub until the terminal event - the run belongs to the server;
+      // this client only watches (a disconnect cannot touch it).
+      const offHub = hubOnEvent((frame) => {
+        if (frame.conversation_id !== cid) return
+        const ev = frame.event as unknown as AgentEvent
+        if (ev.type === 'model_call') {
+          setModelCall(bufKey, {
+            provider: ev.provider ?? '',
+            model: ev.model ?? '',
+            startedAt: Date.now(),
+          })
+        } else {
+          setModelCall(bufKey, null)
+        }
+        handleRunEvent(bufKey, asstId)(ev)
+      })
+      hubSubscribe(cid)
+      try {
+        await postAgentTurn(
+          cid,
+          displayText,
+          dest,
+          ac.signal,
+          imageDataUrls,
+          invokedSkills,
+          false,
+          attachmentRecords,
+        )
+        await followRunToTerminal(bufKey, cid)
+      } finally {
+        // #1203 review: only the LISTENER leaves. The subscription is the
+        // open chat's (the mirror effect owns it) - a draft-born send
+        // adopts its conversation, so the key may differ from the
+        // render-time selection; dropping the subscription here would
+        // detach the live chat from the hub until the next reconnect.
+        offHub()
+      }
+      // Run done: a scheduled rAF may still hold buffered text — flush
       // before the terminal status write so nothing lands after 'idle'.
       flushTextBufferSafe(bufKey)
       if (useAgent.getState().statusByConv[bufKey] !== 'error') setStatus(bufKey, 'idle')
@@ -10720,17 +10720,40 @@ export function Composer({
     setAbortController(bufKey, ac)
     try {
       setStatus(bufKey, 'thinking')
-      await streamAgentTurn(
-        conversationId,
-        'resume',
-        workspace,
-        handleStreamEvent(bufKey, asstId),
-        ac.signal,
-        [],
-        [],
-        true,
-        (mc) => setModelCall(bufKey, mc),
-      )
+      // #1203: the resumed turn is a server-owned run like any other -
+      // subscribe to the hub FIRST, POST (resume flag), follow to the
+      // terminal event.
+      const offHub = hubOnEvent((frame) => {
+        if (frame.conversation_id !== conversationId) return
+        const ev = frame.event as unknown as AgentEvent
+        if (ev.type === 'model_call') {
+          setModelCall(bufKey, {
+            provider: ev.provider ?? '',
+            model: ev.model ?? '',
+            startedAt: Date.now(),
+          })
+        } else {
+          setModelCall(bufKey, null)
+        }
+        handleRunEvent(bufKey, asstId)(ev)
+      })
+      hubSubscribe(conversationId)
+      try {
+        await postAgentTurn(
+          conversationId,
+          'resume',
+          workspace,
+          ac.signal,
+          [],
+          [],
+          true,
+        )
+        await followRunToTerminal(bufKey, conversationId)
+      } finally {
+        // #1203 review: only the LISTENER leaves - the open chat's own
+        // subscription stays (the mirror effect owns it).
+        offHub()
+      }
       flushTextBufferSafe(bufKey)
       if (useAgent.getState().statusByConv[bufKey] !== 'error') setStatus(bufKey, 'idle')
     } catch (e) {
@@ -10756,12 +10779,12 @@ export function Composer({
   }
 
   const stop = () => {
-    // Cancel server-side (mid-loop) and abort the client stream — both
-    // scoped to the conversation on screen (issue #10: a background chat's
-    // run must keep running).
+    // Cancel server-side (mid-loop) - scoped to the conversation on
+    // screen (issue #10: a background chat's run must keep running).
+    // #1203: the cancel endpoint is the ONLY stop channel; the client
+    // signal no longer tears anything down (the run is server-owned -
+    // a client-side abort would only end this viewer's wait).
     if (conversationId !== null) void cancelAgent(conversationId).catch(() => {})
-    const key = useAgent.getState().bufferKey()
-    useAgent.getState().abortByConv[key]?.abort()
   }
 
   /** Queue the current composer draft into the running turn (#7): POST it

@@ -1,13 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, streamRemoteTurn, ttsTest } from './api'
+import { api, postRemoteTurn, ttsTest } from './api'
 
 const fetchMock = vi.fn()
-
-const ndjsonResponse = (events: unknown[]) =>
-  new Response(events.map((e) => JSON.stringify(e) + '\n').join(''), {
-    status: 200,
-    headers: { 'content-type': 'application/x-ndjson' },
-  })
 
 afterEach(() => { vi.unstubAllGlobals(); fetchMock.mockReset() })
 
@@ -22,42 +16,29 @@ describe('remote conversation edit API contract', () => {
   })
 })
 
-describe('remote turn stream bridging (#110)', () => {
-  it('posts to the owner-qualified device turn endpoint and parses NDJSON events', async () => {
-    fetchMock.mockResolvedValue(ndjsonResponse([
-      { type: 'remote_turn_started', owner_id: 'host-a', conversation_id: '7' },
-      { type: 'model_call', provider: 'p', model: 'm' },
-      { type: 'text', text: 'hello' },
-      { type: 'remote_turn_committed' },
-      { type: 'done' },
-    ]))
+describe('remote turn POST bridging (#110, #1203)', () => {
+  it('posts to the owner-qualified device turn endpoint and returns immediately', async () => {
+    // #1203: the endpoint answers {"run_started": true} at once; every
+    // event arrives on the hub WebSocket - there is no response stream.
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ run_started: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }))
     vi.stubGlobal('fetch', fetchMock)
 
-    const events: unknown[] = []
-    const modelCalls: unknown[] = []
-    await streamRemoteTurn('host-a', '7', 'fix the bug', 'remote:host-a:/repo', (ev) => events.push(ev), undefined, (mc) => modelCalls.push(mc))
+    await postRemoteTurn('host-a', '7', 'fix the bug', 'remote:host-a:/repo')
 
     const [calledUrl, init] = fetchMock.mock.calls[0]
     expect(calledUrl).toBe('/api/remote/devices/host-a/turns/7')
     expect(init.method).toBe('POST')
     expect(JSON.parse(init.body)).toEqual({ message: 'fix the bug', workspace: 'remote:host-a:/repo' })
     expect(JSON.stringify(init.headers)).not.toContain('passphrase')
-      expect((events as Array<{ type: string }>).map((e) => e.type)).toEqual([
-      'remote_turn_started', 'model_call', 'text', 'remote_turn_committed', 'done',
-    ])
-    // Initial clear, one "waiting" readout when model_call arrives, then a
-    // clear per subsequent event. (Chunk boundaries can reorder the final
-    // clears relative to the events, so assert the multiset, not the order.)
-    expect(modelCalls.filter(Boolean)).toEqual([
-      { provider: 'p', model: 'm', startedAt: expect.any(Number) },
-    ])
-    expect(modelCalls.filter((mc) => mc === null)).toHaveLength(modelCalls.length - 1)
   })
 
   it('surfaces HTTP failures from the turn endpoint', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ detail: 'a turn is already running in this conversation' }), { status: 409 }))
     vi.stubGlobal('fetch', fetchMock)
-    await expect(streamRemoteTurn('host-a', '7', 'go', 'remote:host-a:/repo', () => {}))
+    await expect(postRemoteTurn('host-a', '7', 'go', 'remote:host-a:/repo'))
       .rejects.toThrow(/409.*already running/s)
   })
 })

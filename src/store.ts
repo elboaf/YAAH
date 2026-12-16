@@ -731,10 +731,10 @@ export const useAgent = create<AgentState>((set, get) => ({
   modelCallByConv: {},
   setModelCall: (key, mc) =>
     set((s) => {
-      // #1107: streamNdjson calls onModelCall(null) for EVERY non-model_call
-      // event (text deltas, thinking chunks, tool progress) - the same-value
-      // guard keeps that per-delta hot path from writing the store, the same
-      // rule setStatus has since #279.
+      // #1107: the run-event feed calls onModelCall(null) for EVERY
+      // non-model_call event (text deltas, thinking chunks, tool
+      // progress) - the same-value guard keeps that per-delta hot path
+      // from writing the store, the same rule setStatus has since #279.
       const prev = s.modelCallByConv[key]
       if (prev === mc) return s
       if (

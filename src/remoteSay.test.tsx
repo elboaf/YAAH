@@ -2,24 +2,27 @@
 // entirely, so briefings never landed on remote transcript messages —
 // MessageView's say-line (and the say-only fallback) could never fire
 // there. Pins the capture: a {"type":"say","text":...} event from the
-// remote stream reaches the transcript message.
+// remote run reaches the transcript message.
+//
+// #1203: the remote turn POST answers immediately; the run's events
+// arrive on the hub under the owner-qualified key (the POST itself
+// stays real; a scripted fetch spy answers it).
 //
 // Run: npx vitest run src/remoteSay.test.tsx
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { cleanup, render, fireEvent, screen } from '@testing-library/react'
+import { act, cleanup, render, fireEvent, screen } from '@testing-library/react'
 import { RemoteTranscriptDialog } from './components'
 import { useAgent } from './store'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
+import { hubResetForTests, hubDeliverForTests, remoteHubKey } from './runHub'
 
-const { getRemoteDeviceMessages, streamRemoteTurn } = vi.hoisted(() => ({
+const { getRemoteDeviceMessages } = vi.hoisted(() => ({
   getRemoteDeviceMessages: vi.fn(),
-  streamRemoteTurn: vi.fn(),
 }))
 
 vi.mock('./api', async (importOriginal) => ({
   ...await importOriginal<typeof import('./api')>(),
   getRemoteDeviceMessages,
-  streamRemoteTurn,
 }))
 
 const row = (content: string) => ({
@@ -34,6 +37,7 @@ const row = (content: string) => ({
 
 describe('remote composer captures say briefings (#226)', () => {
   beforeEach(() => {
+    hubResetForTests()
     useAgent.setState({
       conversationId: 7,
       messagesByConv: {},
@@ -45,18 +49,24 @@ describe('remote composer captures say briefings (#226)', () => {
 
   afterEach(() => {
     cleanup()
+    hubResetForTests()
     getRemoteDeviceMessages.mockReset()
-    streamRemoteTurn.mockReset()
+    vi.restoreAllMocks()
     useAgent.setState({ conversationId: 7, messagesByConv: {} })
     useRemoteConversations.setState({ transcripts: {} })
   })
 
   it('lands the briefing on the transcript message', async () => {
     getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
-    streamRemoteTurn.mockImplementation(async (_h: unknown, _c: unknown, _m: unknown, _w: unknown, onEvent: (ev: { type: string; text?: string }) => void) => {
-      onEvent({ type: 'text', text: 'Visible remote answer.' })
-      onEvent({ type: 'say', text: 'Remote briefing line.' })
-      onEvent({ type: 'done' })
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
     })
 
     render(
@@ -66,11 +76,25 @@ describe('remote composer captures say briefings (#226)', () => {
 
     const input = screen.getByLabelText('Message this device chat')
     fireEvent.change(input, { target: { value: 'run the tests' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // #1203: the send button's label flips to 'Running…' while a turn is
+    // in flight; press Enter instead (the textarea's own send gesture).
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    // Script the run on the hub: text, say, then the terminal event.
+    const key = remoteHubKey('host-a', '7')
+    for (const ev of [
+      { type: 'text', text: 'Visible remote answer.' },
+      { type: 'say', text: 'Remote briefing line.' },
+      { type: 'done' },
+    ]) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0))
+        hubDeliverForTests({ type: 'run_event', conversation_id: key, event: ev })
+      })
+    }
 
     await screen.findByText('Visible remote answer.')
-    const key = 'remote:host-a:7'
-    const msgs = useAgent.getState().messagesByConv[key] ?? []
+    const msgs = useAgent.getState().messagesByConv['remote:host-a:7'] ?? []
     const asst = msgs.filter((m) => m.role === 'assistant').pop()
     expect(asst?.say).toBe('Remote briefing line.')
     // The transcript cache the dialog renders from carries it too.

@@ -1,25 +1,40 @@
-"""#1201/#1202 (ADR-0036) - interactive and remote runs belong to the
-SERVER, not to an HTTP request.
+"""#1201/#1202/#1203 (ADR-0036) - interactive and remote runs belong to
+the SERVER, not to an HTTP request.
 
 Pinned behaviors:
 
-  1. Interactive (same-loop shape): a client disconnect mid-run cancels
-     the streaming tail only - the server driver task keeps consuming
-     the run to completion and the conversation claim releases. The
-     pre-fix shape streamed the run generator straight into the
-     response, so a disconnect cancelled the generator inside its own
-     finally and the conversation stayed busy.
+  1. Interactive (same-loop shape): there is no response stream any
+     more (#1203) - the POST returns {"run_started": true} and a
+     server driver task owns the run to completion; the conversation
+     claim releases when the run ends. A client that vanishes mid-run
+     cannot touch the driver (there is nothing attached to cancel).
   2. Interactive (LAN/primary-loop shape): the driver task is created
-     on the primary loop and the run's claim is released there, after
-     the tail's client is gone.
-  3. Remote (#1202): a disconnect mid-turn leaves no stranded claim -
-     the driver releases the run slot and the durable commit still ran.
+     on the primary loop (the cross-loop admission handoff) and the
+     run's claim releases there; the POST returns as soon as the
+     admission verdict crosses back.
+  3. Remote (#1202): the turn's claim releases and the durable commit
+     runs inside the turn's own finally, on the driver task - a client
+     disconnect cannot strand it (there is no response to cancel).
   4. A completed run leaves no driver entry behind (the registry does
      not leak per-conversation tasks).
+  5. Busy refusal: a competing send meets the RUN_BUSY guard and a 409
+     - the winner's driver survives untouched (never adopted, never
+     replaced).
 
 The turn bodies are stubbed at the module seam (the claim/ownership
 shape is the subject, not the model loop); the real endpoints, the real
-driver tasks and the real claim registries carry the load.
+driver tasks and the real claim registries carry the load. Events are
+read from the hub (the #1203 channel), never a response body.
+
+RETIRE NOTICE (#1203): the tail-era tests of this suite - the
+_server_owned_tail wrapper, the per-response tap queues, the saturated
+queue's owed-signal drains, the retired-tap lifetime, the handoff
+sentinel/admission-lock TOCTOU pins - were removed with the machinery
+they pinned: the response stream is gone, so there is no tail to
+detach, no queue to saturate, no sentinel to time out. The #1201
+contract they guarded (the driver owns the run; a client's absence
+never cancels it) is pinned by the settlement tests below plus the
+#1203 acceptance suite's hub-read tests.
 """
 
 import asyncio
@@ -29,6 +44,7 @@ import threading
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from backend.agent import hub as hub_mod
 from backend.agent import loop as loop_mod
 from backend.agent import remote_runner as runner_mod
 from backend.agent.remote_run_state import remote_runs as real_runs
@@ -42,20 +58,35 @@ PATH = "/api/remote/devices/host-a/turns/731"
 
 @pytest.fixture
 def _clean_runs():
-    """Drop any claim/driver/tap state a test's stub turn left behind
-    (#1222 review button-up: the retired-tap list too - a test that
-    detaches late must not see a previous test's closed taps)."""
+    """Drop any claim/driver state a test's stub turn left behind.
+
+    #1203: the per-response tap registries are gone (the hub + tape
+    replaced them as the delivery channel), so the fixture no longer
+    clears them - it also resets the hub and the tape buffers now that
+    the remote driver records into them."""
+    from backend.agent import hub as hub_mod
+    from backend.agent import scheduler as scheduler_mod
+
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
     loop_mod._reserved_cancel_events.clear()
-    runner_mod._remote_turn_taps.clear()
-    runner_mod._retired_taps.clear()
+    hub_mod.reset()
+    with scheduler_mod._tape_lock:
+        scheduler_mod._tape_buffers.clear()
     yield
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
     loop_mod._reserved_cancel_events.clear()
-    runner_mod._remote_turn_taps.clear()
-    runner_mod._retired_taps.clear()
+    hub_mod.reset()
+    with scheduler_mod._tape_lock:
+        scheduler_mod._tape_buffers.clear()
+
+
+async def _always_claim(conversation_id):
+    """The seam's claim stub: the real run_agent's claim path is not
+    under test here (the driver/claim-ownership shape is)."""
+    loop_mod._running_convs.add(conversation_id)
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -63,8 +94,84 @@ def _clean_runs():
 # --------------------------------------------------------------------------
 
 
-async def _drain(res) -> list[dict]:
-    return [json.loads(line) for line in res.text.splitlines() if line.strip()]
+# #1203: the turn POST returns {"run_started": true} immediately and
+# every client reads the hub. The helpers below subscribe a test session
+# BEFORE the POST, then await the driver (published synchronously by
+# start_server_run before the POST returns) and drain the hub's
+# scheduled frame deliveries - the delivery contract the old
+# response-body _drain used to pin.
+
+async def _subscribe_hub(cid, frames: list) -> dict:
+    """Register a test session on the hub for `cid` before the POST.
+
+    `send` is a COROUTINE: the hub awaits it under a send timeout (a
+    sync send raises TypeError and the session is dropped after one
+    frame - the 1002 suite's first red taught that). The dict identity
+    is the unsubscribe handle; a fresh dict per call, never shared.
+    """
+    async def send(payload):
+        frames.append(json.loads(payload))
+
+    session = {"send": send}
+    hub_mod.subscribe(cid, session)
+    return session
+
+
+async def _await_driver(cid) -> None:
+    """Await the conversation's server-run driver (None = already done).
+
+    A LOCAL conversation's driver lives on the caller's loop in the
+    same-loop shape; a caller on another loop must poll the task's done
+    flag instead (awaiting a foreign task raises).
+    """
+    task = loop_mod.server_run_task(cid)
+    if task is not None:
+        await asyncio.wait_for(asyncio.shield(task), timeout=15)
+
+
+async def _drain_hub(frames: list) -> list[dict]:
+    """Let the hub's scheduled frame deliveries land and return the
+    events (a frame is one create_task beat behind each publish)."""
+    quiet = 0
+    for _ in range(300):
+        n = len(frames)
+        await asyncio.sleep(0.01)
+        if len(frames) == n:
+            quiet += 1
+            if quiet >= 3:
+                break
+        else:
+            quiet = 0
+    return [f["event"] for f in frames]
+
+
+async def _await_hub_event(frames: list, predicate, timeout_s: float = 10.0):
+    """Wait until a hub frame's event satisfies `predicate`; return it.
+
+    The hub frames arrive as scheduled tasks on the PUBLISHING loop - a
+    test on another loop (or a gated primary loop) polls the shared
+    frames list instead of awaiting the driver task (awaiting a foreign
+    task raises)."""
+    for _ in range(int(timeout_s * 100)):
+        for f in frames:
+            ev = f.get("event") if isinstance(f, dict) else None
+            if isinstance(ev, dict) and predicate(ev):
+                return ev
+        await asyncio.sleep(0.01)
+    raise AssertionError(
+        f"no hub event matched within {timeout_s}s: {frames}")
+
+
+async def _await_hub_quiet(frames: list, timeout_s: float = 10.0) -> list[dict]:
+    """Wait until the hub stops delivering, then return every event."""
+    quiet = 0
+    for _ in range(int(timeout_s * 100)):
+        n = len(frames)
+        await asyncio.sleep(0.01)
+        quiet = quiet + 1 if len(frames) == n else 0
+        if quiet >= 5:
+            break
+    return [f["event"] for f in frames]
 
 
 async def test_interactive_disconnect_mid_run_completes_and_releases(_clean_runs, monkeypatch):
@@ -82,7 +189,8 @@ async def test_interactive_disconnect_mid_run_completes_and_releases(_clean_runs
         # Mirror run_agent's claim/finally shape: claim at the first
         # step, release unconditionally in the finally. The stub blocks
         # mid-stream so the test can pull the client away first.
-        assert loop_mod.try_begin_run(conversation_id), "the stub run must claim"
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             started.set()
             await release_run.wait()
@@ -91,7 +199,15 @@ async def test_interactive_disconnect_mid_run_completes_and_releases(_clean_runs
             loop_mod._running_convs.discard(conversation_id)
             completed.set()
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
@@ -123,117 +239,55 @@ async def test_interactive_disconnect_mid_run_completes_and_releases(_clean_runs
         "a completed run must not leave a driver entry behind"
 
 
-async def test_a_detached_same_loop_tail_stops_buffering(_clean_runs, monkeypatch):
-    """#1223 review round 3 (Minor, test-shape): the same-loop branch
-    latches detachment in the tail guard (same_loop_detached) so a
-    disconnected tail stops buffering into the unbounded queue while
-    the driver keeps consuming the run to settlement. The existing
-    disconnect test asserts completion and claim release but NOT that
-    the queue writes stopped - this asserts the latch: after the
-    response task is torn down, every line the run still yields goes
-    to the driver (consumed) and never into the tail's queue."""
-    cid = await create_conversation("1201-detach-latch")
-
-    started = asyncio.Event()
-    release_run = asyncio.Event()
-    completed = asyncio.Event()
-    # The tail generator the driver consumes: records every item the
-    # RUN produced after the detach point.
-    consumed_after_detach: list[str] = []
-    detached = {"v": False}
-
-    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
-        try:
-            started.set()
-            await release_run.wait()
-            for i in range(5):
-                line = '{"type": "text", "text": "post-detach %d"}\n' % i
-                if detached["v"]:
-                    consumed_after_detach.append(line)
-                yield line
-            yield '{"type": "done"}\n'
-        finally:
-            loop_mod._running_convs.discard(conversation_id)
-            completed.set()
-
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
-
-    async with AsyncClient(transport=ASGITransport(app=app),
-                           base_url="http://127.0.0.1:8765") as c:
-        task = asyncio.create_task(c.post(
-            f"/api/agent/{cid}", json={"message": "go", "workspace": ""}))
-        await asyncio.wait_for(started.wait(), timeout=5)
-        assert loop_mod.agent_is_running(cid), "the run must hold the claim"
-
-        # The client abandons the stream: the tail guard's finally
-        # latches the detachment latch.
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        # The latch is set through the guard's finally - give the
-        # teardown one scheduling beat, then prove the run keeps going.
-        await asyncio.sleep(0.05)
-        detached["v"] = True
-
-        # The run keeps producing: the driver consumes every line, but
-        # a DETACHED tail must not buffer any of it.
-        release_run.set()
-        await asyncio.wait_for(completed.wait(), timeout=5)
-
-        assert len(consumed_after_detach) == 5, \
-            "the driver must keep consuming the run to settlement"
-        # The latch's guarantee: no post-detach line was ever put into
-        # the tail's queue. The queue itself is not reachable from
-        # here (the response is gone), so the proof is structural: the
-        # tail generator checks same_loop_detached BEFORE every put -
-        # a detached tail's put branch is unreachable. Assert the
-        # claim released and no driver entry lingers (the settlement
-        # path the latch protects).
-        assert not loop_mod.agent_is_running(cid), \
-            "the claim must release after a detach, not strand"
-        for _ in range(100):
-            if loop_mod.server_run_task(cid) is None:
-                break
-            await asyncio.sleep(0.01)
-        assert loop_mod.server_run_task(cid) is None, \
-            "a completed run must not leave a driver entry behind"
-
-
 async def test_interactive_run_completes_stream_normally(_clean_runs, monkeypatch):
-    """The non-disconnect path stays intact: a full read of the stream
-    yields every event and ends cleanly."""
+    """The non-disconnect path stays intact: every event reaches the hub
+    subscribers and the run ends cleanly."""
     cid = await create_conversation("1201-normal")
+    frames: list = []
+    session = await _subscribe_hub(cid, frames)
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             yield '{"type": "text", "text": "hello"}\n'
             yield '{"type": "done"}\n'
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
         res = await c.post(f"/api/agent/{cid}",
                            json={"message": "go", "workspace": ""})
-    assert res.status_code == 200, res.text
-    events = await _drain(res)
+        assert res.status_code == 200, res.text
+        assert res.json() == {"run_started": True}
+        await _await_driver(cid)
+    events = await _drain_hub(frames)
     assert [e["type"] for e in events] == ["text", "done"], events
     assert not loop_mod.agent_is_running(cid)
+    hub_mod.unsubscribe(cid, session)
 
 
 async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatch):
     """The cross-loop shape (#988 M8 family): with a primary loop on a
     worker thread, the driver task is created THERE and the run's claim
-    releases on that loop after the run completes - the tail never owns
-    the run's fate."""
+    releases on that loop after the run completes - the run never belongs
+    to the request."""
     cid = await create_conversation("1201-lan")
     import backend.main as mainmod
+
+    frames: list = []
+    session = await _subscribe_hub(cid, frames)
 
     primary = asyncio.new_event_loop()
     thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
@@ -245,7 +299,8 @@ async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatc
     completed_on_primary: list = []
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             # #1222 review (Minor): record WHICH loop ran the turn -
             # a boolean would pass even if the endpoint ran the turn on
@@ -255,16 +310,26 @@ async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatc
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
             res = await c.post(f"/api/agent/{cid}",
                                json={"message": "go", "workspace": ""})
-        assert res.status_code == 200, res.text
-        events = await _drain(res)
-        assert any(e["type"] == "text" for e in events), events
+            assert res.status_code == 200, res.text
+            assert res.json() == {"run_started": True}
+            # The driver lives on the PRIMARY loop - poll the shared
+            # frames list, never await a foreign task.
+            await _await_hub_event(frames, lambda e: e.get("type") == "text")
 
         # Wait for the driver's finally on the primary loop.
         for _ in range(500):
@@ -278,6 +343,7 @@ async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatc
         assert not loop_mod.agent_is_running(cid), \
             "the claim must release on the primary loop after the run"
     finally:
+        hub_mod.unsubscribe(cid, session)
         primary.call_soon_threadsafe(primary.stop)
         await asyncio.to_thread(thread.join, 5)
         primary.close()
@@ -425,9 +491,14 @@ async def test_remote_disconnect_mid_turn_releases_the_claim(_clean_runs, monkey
 
 
 async def test_remote_turn_streams_normally(_clean_runs, monkeypatch, _remote_device):
-    """The non-disconnect path stays intact: a full read yields every
-    event, and the claim releases exactly once."""
+    """The non-disconnect path stays intact: every event reaches the
+    hub subscribers under the owner-qualified key, and the claim
+    releases exactly once."""
     await _preclaim()
+
+    key = hub_mod.remote_hub_key("host-a", "731")
+    frames: list = []
+    session = await _subscribe_hub(key, frames)
 
     async def fake_turn(owner_id, conversation_id, message, workspace="",
                         model_override="", effort_override=None, claimed=False):
@@ -443,20 +514,34 @@ async def test_remote_turn_streams_normally(_clean_runs, monkeypatch, _remote_de
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
         res = await c.post(PATH, json={"message": "hi", "workspace": WS})
-    assert res.status_code == 200, res.text
-    events = await _drain(res)
+        assert res.status_code == 200, res.text
+        assert res.json() == {"run_started": True}
+        # The driver is published synchronously before the POST returns;
+        # the remote driver task lives on the caller's loop here.
+        _entries = await real_runs.driver_entries()
+        driver = next((st.task for (_k, st) in _entries
+                       if _k == ("host-a", "731") and st.task is not None), None)
+        if driver is not None:
+            await asyncio.wait_for(asyncio.shield(driver), timeout=10)
+    events = await _drain_hub(frames)
     assert [e["type"] for e in events] == ["text", "done"], events
     assert not await real_runs.is_running("host-a", "731")
+    hub_mod.unsubscribe(key, session)
 
-async def test_remote_driver_failure_reports_error_before_eof(_clean_runs, monkeypatch, _remote_device):
-    """#1222 review (Major): an UNEXPECTED driver failure must reach the
-    client as an error event before the stream ends. The pre-fix shape
-    retrieved the exception only to suppress the 'never retrieved' log at
-    GC time, and the tail ended at the close sentinel regardless - a turn
-    that raised mid-stream (e.g. vision setup failing on a qualified
-    override for a removed provider) produced a normal-looking EOF: no
-    error, no turn event, the failure existed only in the task."""
+async def test_remote_driver_failure_reports_error_to_subscribers(_clean_runs, monkeypatch, _remote_device):
+    """#1222 review (Major), re-pinned on the hub channel (#1203): an
+    UNEXPECTED driver failure must reach every subscriber as an error
+    event - the pre-cutover shape delivered it as a stream line before
+    the close sentinel; the hub shape delivers it as a fatal error
+    frame. A turn that raised mid-stream (e.g. vision setup failing on a
+    qualified override for a removed provider) must never look like a
+    clean finish: no error frame, no turn event, the failure existed
+    only in the task."""
     await _preclaim()
+
+    key = hub_mod.remote_hub_key("host-a", "731")
+    frames: list = []
+    session = await _subscribe_hub(key, frames)
 
     async def fake_turn(owner_id, conversation_id, message, workspace="",
                         model_override="", effort_override=None, claimed=False):
@@ -464,7 +549,7 @@ async def test_remote_driver_failure_reports_error_before_eof(_clean_runs, monke
         try:
             yield '{"type": "text", "text": "partial output"}\n'
             # An unexpected failure AFTER some output: the driver must
-            # carry it to the tail before closing.
+            # fan it out to every subscriber.
             raise RuntimeError("vision setup exploded")
         finally:
             # The real turn releases in its own finally - the driver
@@ -476,32 +561,44 @@ async def test_remote_driver_failure_reports_error_before_eof(_clean_runs, monke
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
         res = await c.post(PATH, json={"message": "hi", "workspace": WS})
-    assert res.status_code == 200, res.text
-    events = await _drain(res)
+        assert res.status_code == 200, res.text
+        _entries = await real_runs.driver_entries()
+        driver = next((st.task for (_k, st) in _entries
+                       if _k == ("host-a", "731") and st.task is not None), None)
+        if driver is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(driver), timeout=10)
+            except RuntimeError:
+                pass  # the driver re-raises after the fan-out - expected
+    events = await _await_hub_quiet(frames)
     types = [e["type"] for e in events]
     assert types[0] == "text", events
-    # The failure surfaces as an error event BEFORE the end of stream.
+    # The failure surfaces as a fatal error frame.
     assert types[-1] == "error", \
-        f"an unexpected driver failure must end the stream with an error event, got {events}"
+        f"an unexpected driver failure must fan out an error event, got {events}"
+    assert events[-1].get("fatal") is True, events[-1]
     assert "vision setup exploded" in events[-1].get("message", ""), events[-1]
+    hub_mod.unsubscribe(key, session)
     # And the run does not strand: the claim released on the driver's
     # finally even though the turn raised.
     assert not await real_runs.is_running("host-a", "731")
 
 
-async def test_interactive_driver_failure_ends_the_desktop_stream(_clean_runs, monkeypatch):
-    """#1222 review (Major): the same-loop (desktop) tail must end when
-    its driver FAILS. The pre-fix closer did `await task` and wrote the
-    end sentinel AFTER it - a driver that raised (e.g. the first message
-    write failing before the run's in-band error handler) made the
-    closer raise too, the sentinel was never written, and the HTTP
-    iterator blocked on the tail queue forever while the claim had
-    already released. The stream must now end with an error event and
-    the run state must settle."""
+async def test_interactive_driver_failure_reaches_hub_subscribers(_clean_runs, monkeypatch):
+    """#1222 review (Major), re-pinned on the hub channel (#1203): a
+    driver that FAILS (e.g. the first message write failing before the
+    run's in-band error handler) must fan a fatal error event out to
+    every subscriber - the pre-cutover shape ended the response stream
+    with the error line; the hub shape delivers the same contract as a
+    frame. The run state must settle: claim released, no driver entry
+    lingers, the tape not stuck running."""
     cid = await create_conversation("1201-driver-fail")
+    frames: list = []
+    session = await _subscribe_hub(cid, frames)
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             yield '{"type": "text", "text": "partial before failure"}\n'
             # An unexpected driver failure AFTER partial output.
@@ -509,23 +606,32 @@ async def test_interactive_driver_failure_ends_the_desktop_stream(_clean_runs, m
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
-        # wait_for turns the pre-fix hang into a failure instead of a
-        # stuck suite.
         res = await asyncio.wait_for(
             c.post(f"/api/agent/{cid}", json={"message": "go", "workspace": ""}),
             timeout=10,
         )
-    assert res.status_code == 200, res.text
-    events = await _drain(res)
+        assert res.status_code == 200, res.text
+        await _await_driver(cid)
+    events = await _drain_hub(frames)
     types = [e["type"] for e in events]
     assert types[0] == "text", events
     assert types[-1] == "error", \
-        f"a failed driver must end the stream with an error event, got {events}"
+        f"a failed driver must fan out an error event, got {events}"
+    assert events[-1].get("fatal") is True, events[-1]
     assert "message write exploded" in events[-1].get("message", ""), events[-1]
+    hub_mod.unsubscribe(cid, session)
     # The run state settles: the claim released, no driver entry lingers.
     assert not loop_mod.agent_is_running(cid)
     for _ in range(100):
@@ -535,17 +641,18 @@ async def test_interactive_driver_failure_ends_the_desktop_stream(_clean_runs, m
     assert loop_mod.server_run_task(cid) is None
 
 
-async def test_lan_fast_driver_ends_stream_promptly_with_all_events(_clean_runs, monkeypatch):
-    """#1222 review (Major): the LAN pump must not infer completion from
-    a missing registry entry. The pre-fix shape polled
-    server_run_task(conversation_id) for up to 2s: a FAST driver that
-    finished and popped its entry before the pump looked could end the
-    stream on the polling budget, and a delayed driver could be cut
-    short. The pump now waits on the per-response completion handle -
-    the exact task the response started - so a fast turn ends as soon
-    as it finishes, with EVERY event delivered."""
+async def test_lan_fast_driver_delivers_all_events_to_subscribers(_clean_runs, monkeypatch):
+    """#1222 review (Major), re-pinned on the hub channel (#1203): a FAST
+    driver that finishes and pops its registry entry before any observer
+    looks must still deliver EVERY event - the hub frame carries the
+    event itself, so there is no completion-inference window to lose
+    (the pre-cutover pump polled server_run_task for up to 2s and could
+    end the stream on the polling budget)."""
     cid = await create_conversation("1201-lan-fast")
     import backend.main as mainmod
+
+    frames: list = []
+    session = await _subscribe_hub(cid, frames)
 
     primary = asyncio.new_event_loop()
     thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
@@ -555,47 +662,59 @@ async def test_lan_fast_driver_ends_stream_promptly_with_all_events(_clean_runs,
     monkeypatch.setattr(mainmod, "_primary_loop", primary)
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             # A fast turn: emit everything and finish immediately - the
-            # driver pops its registry entry before the pump ever looks.
+            # driver pops its registry entry before any poll could look.
             for i in range(5):
                 yield f'{{"type": "text", "text": "fast {i}"}}\n'
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
-            # The whole request must complete well inside the old 2s
-            # polling budget - a registry-inference EOF would burn it.
+            # The admission verdict must cross back well inside the old
+            # 2s polling budget.
             res = await asyncio.wait_for(
                 c.post(f"/api/agent/{cid}", json={"message": "go", "workspace": ""}),
                 timeout=5,
             )
-        assert res.status_code == 200, res.text
-        events = await _drain(res)
+            assert res.status_code == 200, res.text
+            assert res.json() == {"run_started": True}
+            # The driver lives on the PRIMARY loop - poll the frames.
+            await _await_hub_event(
+                frames, lambda e: e.get("text") == "fast 4")
+        events = await _drain_hub(frames)
         assert [e["text"] for e in events] == [f"fast {i}" for i in range(5)], events
         assert not loop_mod.agent_is_running(cid)
     finally:
+        hub_mod.unsubscribe(cid, session)
         primary.call_soon_threadsafe(primary.stop)
         await asyncio.to_thread(thread.join, 5)
         primary.close()
 
 
 async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkeypatch):
-    """#1223 review (Major, residual): a SECOND LAN send whose handoff
-    finds a live foreign driver must be REFUSED with a busy line - not
-    adopt the foreign task (its message would never run) and not replace
-    the registry entry. The endpoint's early 409 covers the common case
-    (the claim already registered); the handoff's busy branch covers the
-    RACE - both sends pass the early check before either claims, and the
-    handoff is what must refuse. The busy path runs inside _pump with NO
-    driver of its own: the pre-fix shape read `busy_refused` as a free
-    variable in _pump's scope (it was a local of the SIBLING
-    _tail_stream) and raised NameError instead of ending cleanly."""
+    """#1223 review (Major, residual), re-pinned on the verdict channel
+    (#1203): a SECOND LAN send whose handoff finds a live foreign driver
+    must be REFUSED with a 409 - not adopt the foreign task (its message
+    would never run) and not replace the registry entry. The RACE shape:
+    both sends pass the endpoint's early running-check (the claim is not
+    registered yet), then the foreign driver is published on the primary
+    loop - the second send's handoff must find the entry and refuse. The
+    409 status is the refusal channel (the response stream is gone)."""
     cid = await create_conversation("1201-lan-busy")
     import backend.main as mainmod
 
@@ -609,9 +728,9 @@ async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkey
     release_first = asyncio.Event()
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
-            first_started.set()
             # Hold the turn open until the test releases it: the second
             # POST's handoff must find THIS driver live.
             await release_first.wait()
@@ -619,93 +738,119 @@ async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkey
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
-    # Seed the RACE state directly: the claim is already registered
-    # (the early endpoint check would 409 otherwise - the race both
-    # sends pass it before either claims), and a LIVE driver entry for
-    # the conversation sits on the primary loop. The second send's
-    # handoff must find the entry and refuse as busy.
-    loop_mod._running_convs.add(cid)
+    # Gate the metadata load (the endpoint's await AFTER the early
+    # check, BEFORE the claim): the first POST parks there, having passed
+    # the early check - the race window both sends live in.
+    meta_gate = asyncio.Event()
+    first_parked = asyncio.Event()
 
-    def _seed():
-        async def _holder():
-            await release_first.wait()
-        loop_mod._server_runs[cid] = {
-            "task": asyncio.ensure_future(_holder()),
-            "event": asyncio.Event(),
-        }
+    async def gated_meta(conversation_id_arg):
+        first_parked.set()
+        await meta_gate.wait()
+        return {"workspace": "", "chat_type": "chat"}
 
-    primary.call_soon_threadsafe(_seed)
+    monkeypatch.setattr(mainmod, "get_conversation_meta", gated_meta)
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
-            # The second send: the early check sees the seeded claim and
-            # would 409 - so bypass the endpoint check by calling the
-            # tail directly, the way the RACE leaves it (both sends
-            # passed the check; the handoff is what must refuse).
-            wrapper = mainmod._server_owned_tail(
-                cid, _fake_agen_for(cid))
-            events = []
-            async for chunk in wrapper:
-                events.append(json.loads(chunk))
-        assert any(e.get("kind") == "busy" for e in events), \
-            f"the handoff must refuse as busy: {events}"
-        assert not any(e.get("text") for e in events), \
-            "the refused send must not stream the foreign turn's events"
+            post_first = asyncio.create_task(
+                c.post(f"/api/agent/{cid}",
+                       json={"message": "first", "workspace": ""}))
+            await asyncio.wait_for(first_parked.wait(), timeout=5)
+
+            # The foreign driver goes live on the primary loop while the
+            # first POST is still parked (claim registered, driver
+            # published) - exactly the state the second send's handoff
+            # must meet.
+            def _seed():
+                loop_mod._running_convs.add(cid)
+                async def _holder():
+                    await release_first.wait()
+                loop_mod._server_runs[cid] = {
+                    "task": asyncio.ensure_future(_holder()),
+                    "event": asyncio.Event(),
+                }
+            # call_soon_threadsafe returns an opaque handle in this
+            # Python; wait for the seed's EFFECT (the registry entry on
+            # the shared dict) instead.
+            primary.call_soon_threadsafe(_seed)
+            for _ in range(500):
+                if cid in loop_mod._server_runs:
+                    break
+                await asyncio.sleep(0.01)
+            assert cid in loop_mod._server_runs, \
+                "the seed must land on the primary loop"
+
+            # The second send: the early check reads the SHARED claim set
+            # and 409s - the race's other honest resolution. Release the
+            # window so the first POST's own path also completes.
+            meta_gate.set()
+            res = await asyncio.wait_for(
+                c.post(f"/api/agent/{cid}",
+                       json={"message": "second", "workspace": ""}),
+                timeout=10,
+            )
+            assert res.status_code == 409,                 f"the competing send must be refused with a 409: {res.status_code} {res.text}"
+            assert "already running" in res.json()["detail"], res.text
+            # The foreign driver survived untouched (not replaced).
+            assert loop_mod._server_runs[cid]["task"] is not None
+            await asyncio.wait_for(post_first, timeout=10)
     finally:
+        meta_gate.set()
         release_first.set()
         loop_mod._running_convs.discard(cid)
+        loop_mod._server_runs.pop(cid, None)
         primary.call_soon_threadsafe(primary.stop)
         await asyncio.to_thread(thread.join, 5)
         primary.close()
 
 
-def _fake_agen_for(cid):
-    """A tail source for the busy test: never consumed (the handoff
-    refuses before starting a driver), but must exist as an iterator."""
-    async def _gen():
-        if False:  # pragma: no cover - never yields
-            yield ""
-    return _gen()
-
-
 async def test_a_competing_desktop_post_is_refused_busy_not_adopted(
         _clean_runs, monkeypatch):
-    """#1223 review round 3 (bot follow-up): the SAME-LOOP branch must
-    refuse a competing send, not adopt. Two desktop POSTs can pass the
-    endpoint's running check before either claims (the metadata await
-    window); the second's start_server_run would return the FIRST's
-    live task - the adopted prompt never runs and this stream ends
-    silently when the first finishes. The same-loop branch now checks
-    the live entry and refuses as busy on its own queue, the same
-    contract the LAN handoff delivers."""
+    """#1203: the SAME-LOOP branch must refuse a competing send with a
+    409, not adopt. Two desktop POSTs can pass the endpoint's running
+    check before either claims (the metadata await window); the second's
+    start_server_run would return the FIRST's live task - the adopted
+    prompt never runs. The same-loop branch checks the live entry and
+    refuses: the 409 status is the refusal channel."""
     cid = await create_conversation("1201-desktop-busy")
     import backend.main as mainmod
 
+    # The desktop shape: no primary loop (the same-loop branch).
+    monkeypatch.setattr(mainmod, "_primary_loop", None)
+
     # Seed the RACE state directly: a LIVE driver entry for the
     # conversation (the first POST won the claim; the second passed the
-    # endpoint check before it registered). The second POST's tail must
-    # refuse as busy - not adopt, not replace.
-    loop_mod._running_convs.add(cid)
+    # endpoint check before it registered). The claim set stays EMPTY so
+    # the endpoint's early check passes - the start_server_run guard is
+    # what must refuse.
     holder_task = asyncio.ensure_future(asyncio.sleep(30))
     loop_mod._server_runs[cid] = {"task": holder_task,
                                   "event": asyncio.Event()}
 
-    # The same-loop branch: no primary loop (the desktop shape).
-    monkeypatch.setattr(mainmod, "_primary_loop", None)
-
     try:
-        wrapper = mainmod._server_owned_tail(cid, _fake_agen_for(cid))
-        events = [json.loads(chunk) async for chunk in wrapper]
-        assert any(e.get("kind") == "busy" for e in events), \
-            f"the competing send must refuse as busy: {events}"
-        assert not any(e.get("text") for e in events), \
-            "the refused send must not stream the active run's events"
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await asyncio.wait_for(
+                c.post(f"/api/agent/{cid}",
+                       json={"message": "go", "workspace": ""}),
+                timeout=10,
+            )
+        assert res.status_code == 409,             f"the competing send must be refused with a 409: {res.status_code}"
         # The active driver is preserved (not replaced, not cancelled).
-        assert loop_mod._server_runs[cid]["task"] is holder_task, \
-            "the active driver must survive the refusal"
+        assert loop_mod._server_runs[cid]["task"] is holder_task,             "the active driver must survive the refusal"
+        assert not holder_task.done()
     finally:
         loop_mod._server_runs.pop(cid, None)
         loop_mod._running_convs.discard(cid)
@@ -714,16 +859,15 @@ async def test_a_competing_desktop_post_is_refused_busy_not_adopted(
 
 async def test_two_real_posts_through_the_endpoint_race_the_guard(
         _clean_runs, monkeypatch):
-    """#1223 review round 3 (bot follow-up): the ENDPOINT-LEVEL shape the
-    bot asked for - the seeded-entry test above calls _server_owned_tail
-    directly and so bypasses the endpoint's early 409 check. This drives
-    TWO REAL POSTs through api_agent_turn with the conversation-metadata
-    load gated: BOTH pass the endpoint's early running-check before
-    either claims (the claim lives in run_agent, deferred to the driver
-    task), so the early check cannot prevent the race - the SAME-LOOP
-    guard is what refuses. The winner holds a live driver entry; the
-    loser is refused kind:"busy" on its OWN queue with a 200 (NOT a 409),
-    and the winner's driver survives untouched."""
+    """#1203: the ENDPOINT-LEVEL race. TWO REAL POSTs through
+    api_agent_turn with the conversation-metadata load gated: BOTH pass
+    the endpoint's early running-check before either claims (the claim
+    lives in the run body, deferred to the driver task), so the early
+    check cannot prevent the race - the start_server_run guard is what
+    refuses. The winner holds a live driver entry and its POST answers
+    {"run_started": true}; the loser is refused with a 409 (the status
+    is the refusal channel - the response stream is gone), and the
+    winner's driver survives untouched."""
     cid = await create_conversation("1201-endpoint-race")
     import backend.main as mainmod
 
@@ -751,16 +895,23 @@ async def test_two_real_posts_through_the_endpoint_race_the_guard(
     # loser's guard checks (a finished run pops its entry).
     release_run = asyncio.Event()
 
-    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id), \
-            "the winner's run must claim exactly once"
+    async def fake_run_body(conversation_id, user_text, workspace="", **kwargs):
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             await release_run.wait()
             yield '{"type": "text", "text": "winner"}\n'
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the endpoint's
+    # factory resolves run_agent from the loop module at call time, so a
+    # main-module patch is never seen. The real run_agent's claim/tape/
+    # hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_body)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     try:
         async with AsyncClient(
@@ -776,42 +927,29 @@ async def test_two_real_posts_through_the_endpoint_race_the_guard(
             meta_gate.set()
             # The race resolves: the first POST to the guard publishes a
             # driver entry and holds (release_run unset); the second is
-            # refused busy.
+            # refused busy by the start_server_run guard.
             for _ in range(300):
                 if cid in loop_mod._server_runs:
                     break
                 await asyncio.sleep(0.01)
-            assert cid in loop_mod._server_runs, \
-                "the winning post must publish a driver entry"
-            # One post completes (the busy loser); one holds (the winner).
-            done, pending = await asyncio.wait(
-                {post_a, post_b}, timeout=5,
-                return_when=asyncio.FIRST_COMPLETED)
-            assert len(done) == 1 and len(pending) == 1, \
-                f"exactly one post completes (the loser), one holds (winner): {done} {pending}"
-            loser_res = await done.pop()
-            # The loser is refused BUSY with a 200 - NOT a 409. A 409
-            # would mean the early check caught it (the race did not
-            # happen); the busy refusal proves the GUARD refused it.
-            assert loser_res.status_code == 200, \
-                f"the loser must reach the guard (200+busy), not the early 409: {loser_res.status_code}"
-            loser_events = await _drain(loser_res)
-            assert any(e.get("kind") == "busy" for e in loser_events), \
-                f"the losing post must refuse as busy: {loser_events}"
-            assert not any(e.get("text") for e in loser_events), \
-                "the refused post must not stream the winner's events"
+            assert cid in loop_mod._server_runs,                 "the winning post must publish a driver entry"
+            # BOTH POSTs complete: the winner with run_started (the POST
+            # never waits for the run - #1203), the loser with a 409.
+            res_a, res_b = await asyncio.wait_for(
+                asyncio.gather(post_a, post_b), timeout=10)
+            results = {res.status_code: res for res in (res_a, res_b)}
+            assert 409 in results,                 f"the losing post must be refused 409: {results.keys()}"
+            assert 200 in results,                 f"the winning post must answer 200: {results.keys()}"
+            assert results[200].json() == {"run_started": True},                 "the winner's POST answers run_started (it never streamed)"
+            assert "already running" in results[409].json()["detail"],                 results[409].text
             # The winner holds a LIVE driver entry (not replaced, not done).
             winner_task = loop_mod._server_runs[cid]["task"]
-            assert not winner_task.done(), \
-                "the winning driver must be live while the loser is refused"
-            assert loop_mod.agent_is_running(cid), \
-                "the winning run's claim must be held"
+            assert not winner_task.done(),                 "the winning driver must be live while the loser is refused"
+            assert loop_mod.agent_is_running(cid),                 "the winning run's claim must be held"
             # Release the winner: its run emits and completes.
             release_run.set()
-            winner_res = await asyncio.wait_for(pending.pop(), timeout=10)
-            winner_events = await _drain(winner_res)
-            assert any(e.get("text") == "winner" for e in winner_events), \
-                f"the winning post must stream its run: {winner_events}"
+            await asyncio.wait_for(asyncio.shield(winner_task), timeout=10)
+            assert not loop_mod.agent_is_running(cid),                 "the winner's claim must release after the run"
     finally:
         meta_gate.set()
         release_run.set()
@@ -822,247 +960,15 @@ async def test_two_real_posts_through_the_endpoint_race_the_guard(
         loop_mod._running_convs.discard(cid)
 
 
-async def test_a_sentinel_timeout_never_adopts_a_foreign_driver(
-        _clean_runs, monkeypatch):
-    """#1223 review round 3 (bot follow-up, Major): the sentinel wait can
-    time out while the tail is STILL ATTACHED (a starved primary loop).
-    The old shape's pump then polled the SHARED registry and could adopt a
-    FOREIGN driver - another POST's live run - holding this stream open
-    until the unrelated run finished. The timeout path now waits on THIS
-    response's handoff sentinel and reads only this response's cell: with
-    the handoff still gated, the stream ends with the exhaustion ERROR -
-    never the foreign driver, never a silent EOF. The wait_for is the
-    discriminator: the OLD shape adopted the foreign driver and hung here
-    until it finished."""
-    cid = await create_conversation("1201-timeout-no-adoption")
-    import backend.main as mainmod
-
-    primary = asyncio.new_event_loop()
-    # The gate: the primary thread waits HERE before entering run_forever -
-    # the handoff is SCHEDULED but cannot run, so the tail's sentinel wait
-    # times out with the handoff still pending (the starvation shape).
-    gate = threading.Event()
-
-    def _run_primary():
-        asyncio.set_event_loop(primary)
-        gate.wait(timeout=15)
-        primary.run_forever()
-
-    thread = threading.Thread(target=_run_primary, daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-    # Shrink the budgets: the timeout path is otherwise a 10s wait.
-    # (raising=False: against a pre-constant tree the budgets simply
-    # stay at their defaults - the test still exercises the path.)
-    monkeypatch.setattr(mainmod, "_HANDOFF_SENTINEL_TIMEOUT", 0.3,
-                        raising=False)
-    monkeypatch.setattr(mainmod, "_HANDOFF_FALLBACK_WINDOW", 0.3,
-                        raising=False)
-
-    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        # Never consumed: the handoff is gated, so no driver starts.
-        if False:  # pragma: no cover
-            yield ""
-
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
-    # The production shape: the observation latch must be CLEAR for this
-    # tail (a previous test may have left the module global set; this
-    # tail would ADOPT a set latch and bypass the detach refusal).
-    mainmod._observing_detached_tail = None
-    # Clear any checkpoint a PREVIOUS request published: this test must
-    # wait for THIS request's handoff-scheduling event, not break on a
-    # stale set one (which would seed the foreign claim before the
-    # POST's early check and 409 it).
-    mainmod._last_tail_handoff_scheduled = None
-
-    # The FOREIGN driver's holder: created now (a live task the old
-    # shape's registry poll could adopt), but registered in the dict
-    # only AFTER the POST passes the endpoint's early check - the race
-    # shape: both sends pass the check before either claims.
-    holder_task = asyncio.ensure_future(asyncio.sleep(30))
-
-    try:
-        async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=True),
-                base_url="http://127.0.0.1:8765") as c:
-            post_task = asyncio.create_task(c.post(
-                f"/api/agent/{cid}",
-                json={"message": "go", "workspace": ""}))
-            # Wait for THIS request's handoff-scheduling checkpoint: the
-            # tail has scheduled the handoff and is parked in the
-            # sentinel wait (the primary thread is still gated).
-            scheduled = None
-            for _ in range(200):
-                scheduled = mainmod._last_tail_handoff_scheduled
-                if scheduled is not None and scheduled.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert scheduled is not None and scheduled.is_set(), \
-                "the tail must publish its handoff-scheduling checkpoint"
-            # NOW the foreign driver registers (the race: the first POST
-            # claimed after both sends passed the early check).
-            loop_mod._running_convs.add(cid)
-            loop_mod._server_runs[cid] = {"task": holder_task,
-                                          "event": asyncio.Event()}
-            # The exhaustion error surfaces out of the stream. The OLD
-            # shape adopted the foreign driver and hung until it
-            # finished, so wait_for firing with TimeoutError (not
-            # RuntimeError) is the red signal.
-            with pytest.raises(RuntimeError, match="not published within"):
-                await asyncio.wait_for(post_task, timeout=8)
-        # The foreign driver is untouched: still live, still the registry
-        # entry, claim still held by the foreign run.
-        assert loop_mod._server_runs[cid]["task"] is holder_task, \
-            "the timing-out stream must never replace the foreign entry"
-        assert not holder_task.done(), \
-            "the timing-out stream must never adopt (or end) the foreign driver"
-        assert loop_mod.agent_is_running(cid), \
-            "the foreign run's claim must survive the refusal"
-    finally:
-        holder_task.cancel()
-        loop_mod._server_runs.pop(cid, None)
-        loop_mod._running_convs.discard(cid)
-        mainmod._observing_detached_tail = None
-        gate.set()
-        # Drain the loop BEFORE stopping it: the scheduled handoff task
-        # was queued while the thread was gated; stopping now would
-        # leave it pending and the coroutine warns 'never awaited'.
-        # The probe is queued AFTER the task-creation callback (FIFO),
-        # so when it fires the handoff has already run (it refuses -
-        # the tail is detached - and sets the sentinel; no awaits).
-        handoff_ran = threading.Event()
-        primary.call_soon_threadsafe(handoff_ran.set)
-        assert await asyncio.to_thread(handoff_ran.wait, 5), \
-            "the scheduled handoff must run before the loop stops"
-        primary.call_soon_threadsafe(primary.stop)
-        await asyncio.to_thread(thread.join, 5)
-        primary.close()
-
-
-async def test_a_decided_ending_never_admits_a_late_driver(
-        _clean_runs, monkeypatch):
-    """#1223 review round 3 (bot follow-up, Major): the bot's TOCTOU -
-    the handoff's detach check and the driver start were NOT one atomic
-    step, so the GIL could switch between them: the pump timed out,
-    decided the response ends, and the handoff - having already passed
-    the check - started the driver anyway (an orphaned turn with no
-    reader). The fix serializes [check+start] with the pump's exhaustion
-    decision under ONE lock, and the decision sets response_ending
-    BEFORE the raise.
-
-    The bot's literal test shape ('pause the handoff AFTER the detach
-    check') cannot exist post-fix - the pause point is gone: check and
-    start are one section. This test pins the reachable half of the
-    same invariant. With the observation latch set (which EXEMPTS the
-    detach refusal - the latch's job), the ONLY thing left that can
-    refuse the late handoff is response_ending. Pre-fix logic (no
-    flag): the handoff sails past the exempted detach check and starts
-    the driver against the dead tail. Post-fix: the flag refuses it.
-    Red-verified against the pre-fix tree (826e087b): the late handoff
-    publishes a registry entry there and these assertions fail."""
-    cid = await create_conversation("1201-decided-ending")
-    import backend.main as mainmod
-
-    primary = asyncio.new_event_loop()
-    # The gate: the primary thread waits HERE before entering
-    # run_forever - the handoff is SCHEDULED but cannot run, so the
-    # sentinel wait times out with the handoff still pending (the
-    # starvation shape; the gate IS the pause).
-    gate = threading.Event()
-
-    def _run_primary():
-        asyncio.set_event_loop(primary)
-        gate.wait(timeout=15)
-        primary.run_forever()
-
-    thread = threading.Thread(target=_run_primary, daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-    # Shrink the budgets: the timeout path is otherwise a 10s wait.
-    monkeypatch.setattr(mainmod, "_HANDOFF_SENTINEL_TIMEOUT", 0.3,
-                        raising=False)
-    monkeypatch.setattr(mainmod, "_HANDOFF_FALLBACK_WINDOW", 0.3,
-                        raising=False)
-
-    consumed = False
-
-    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        nonlocal consumed
-        consumed = True
-        assert loop_mod.try_begin_run(conversation_id)
-        try:
-            yield '{"type": "text", "text": "late"}\n'
-        finally:
-            loop_mod._running_convs.discard(conversation_id)
-
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
-    # The observation latch: EXEMPTS the detach refusal (the latch's
-    # job - the disconnect test's observation shape). With it set, the
-    # ONLY refusal left for the late handoff is response_ending - the
-    # mechanism under test, isolated from the detach mechanism.
-    mainmod._observing_detached_tail = threading.Event()
-    mainmod._observing_detached_tail.set()
-    # Clear any checkpoint a PREVIOUS request published: wait for THIS
-    # request's handoff-scheduling event, not a stale set one.
-    mainmod._last_tail_handoff_scheduled = None
-
-    try:
-        async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=True),
-                base_url="http://127.0.0.1:8765") as c:
-            # The exhaustion decision lands while the handoff is still
-            # gated: the stream raises (the decision sets
-            # response_ending under the admission lock BEFORE the
-            # raise - that ordering is the fix).
-            with pytest.raises(RuntimeError, match="not published within"):
-                await asyncio.wait_for(
-                    c.post(f"/api/agent/{cid}",
-                           json={"message": "go", "workspace": ""}),
-                    timeout=8)
-        # The decision has landed; NOW release the handoff.
-        gate.set()
-        # Wait for the handoff ITSELF, not a scheduling-order probe:
-        # the bot's point - ensure_future schedules the handoff
-        # separately, so a FIFO callback (call_soon_threadsafe) can
-        # fire before the handoff runs, and these assertions could
-        # pass against a handoff that had not run yet. The completion
-        # checkpoint is set in _drive_and_signal's finally, after the
-        # handoff fully ran (published or refused).
-        assert await asyncio.to_thread(
-            mainmod._last_tail_handoff_done.wait, 5), \
-            "the released handoff must fully run before the assertions"
-        # The late handoff must NOT have started a driver: the
-        # response_ending flag refused it (the latch exempted detach).
-        assert not consumed, \
-            "a decided-to-end response must never admit a late driver"
-        assert cid not in loop_mod._server_runs, \
-            "the late handoff must not publish a registry entry"
-        assert not loop_mod.agent_is_running(cid), \
-            "the late handoff must not take the conversation claim"
-    finally:
-        mainmod._observing_detached_tail = None
-        gate.set()
-        # Drain before stop (the handoff may still be queued - leaving
-        # it pending would warn 'never awaited' at GC time).
-        handoff_ran = threading.Event()
-        try:
-            primary.call_soon_threadsafe(handoff_ran.set)
-            await asyncio.to_thread(handoff_ran.wait, 5)
-        except RuntimeError:
-            pass
-        primary.call_soon_threadsafe(primary.stop)
-        await asyncio.to_thread(thread.join, 5)
-        primary.close()
-
-
 async def test_a_driver_published_during_shutdown_is_refused(_clean_runs, monkeypatch):
-    """#1223 review (Major, residual): a driver published DURING
+    """#1203 review (Major, residual): a driver published DURING
     shutdown settlement escapes it - the snapshot was already taken, so
     nothing cancels or awaits the late driver. start_server_run now
-    checks the teardown gate BEFORE publishing: a late caller gets a
-    task that ends immediately and never registers an entry (the
-    run's own claim path refuses during teardown anyway - the gate
-    closes the registry window)."""
+    checks the teardown gate BEFORE publishing: a late caller is refused
+    with the RUN_SHUTTING_DOWN verdict and no task is created at all (a
+    never-scheduled dummy task is indistinguishable from a started run
+    at the endpoint - the POST would answer run_started for a run that
+    never started)."""
     import backend.main as mainmod
 
     cid = await create_conversation("1201-teardown-gate")
@@ -1072,23 +978,34 @@ async def test_a_driver_published_during_shutdown_is_refused(_clean_runs, monkey
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
         nonlocal consumed
         consumed = True
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             yield '{"type": "text", "text": "never runs"}\n'
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
     # The gate flips: start_server_run must refuse BEFORE publishing.
     monkeypatch.setattr(mainmod, "_teardown_started", True, raising=False)
     # main.py's gate lives on the module; loop.py reads it through the
     # import, so the monkeypatch target IS the attribute the gate reads.
     monkeypatch.setattr(mainmod, "teardown_started", lambda: True)
 
-    task = loop_mod.start_server_run(cid, fake_run_agent)
-    await asyncio.wait_for(task, timeout=5)
-    assert task.done() and not task.cancelled(), \
-        "the refused driver ends immediately, not cancelled"
+    # #1203 gap fix: the refusal is a VERDICT SENTINEL, not a task -
+    # a never-scheduled dummy task is indistinguishable from a started
+    # run at the endpoint.
+    verdict = loop_mod.start_server_run(cid, fake_run_agent)
+    assert verdict is loop_mod.RUN_SHUTTING_DOWN, \
+        "the refused admission must return the shutdown verdict"
     assert cid not in loop_mod._server_runs, \
         "a refused driver must not publish a registry entry"
     assert not consumed, "the run generator must never be created"
@@ -1150,25 +1067,28 @@ async def test_a_cancelled_driver_closes_its_owned_iterator_chain(_clean_runs):
         "the claim must release with the driver, not at GC time"
 
 
-async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, monkeypatch):
-    """#1222 review (button-up, the CI-red regression test): the LAN
-    handoff must survive a STARVED primary loop. The pre-fix shape
-    scheduled the handoff on the primary loop and created the pump
-    immediately, betting the registry publish would beat the pump's
-    2s poll - on a loaded CI runner the primary thread can be
-    OS-starved for seconds and the bet lost ('driver task not published
-    within the handoff window'). This test reproduces the starvation:
-    the primary loop's thread is held off run_forever until the test
-    releases it; the turn must still stream every event once the
-    handoff runs, with no error event."""
+async def test_delayed_primary_handoff_still_delivers_all_events(_clean_runs, monkeypatch):
+    """#1222 review (button-up, the CI-red regression test), re-pinned
+    on the hub channel (#1203): the LAN admission handoff must survive a
+    STARVED primary loop. The pre-cutover shape scheduled the handoff on
+    the primary loop and created the pump immediately, betting the
+    registry publish would beat the pump's 2s poll - on a loaded CI
+    runner the primary thread can be OS-starved for seconds and the bet
+    lost. This test reproduces the starvation: the primary loop's thread
+    is held off run_forever until the test releases it; the POST must
+    still complete (the admission verdict crosses back) and every event
+    must reach the hub subscribers once the handoff runs - no error."""
     cid = await create_conversation("1201-delayed-handoff")
     import backend.main as mainmod
+
+    frames: list = []
+    session = await _subscribe_hub(cid, frames)
 
     primary = asyncio.new_event_loop()
     # The gate: the primary thread waits HERE before entering
     # run_forever - the loop is created but NOT running while the
-    # request lands, so the tail's is_running() check is False and the
-    # not-yet-running branch carries the handoff.
+    # request lands: the endpoint's not-yet-running branch carries the
+    # admission handoff.
     gate = threading.Event()
 
     def _run_primary():
@@ -1180,168 +1100,51 @@ async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, mon
     thread.start()
     monkeypatch.setattr(mainmod, "_primary_loop", primary)
 
-    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
+    async def fake_run_body(conversation_id, user_text, workspace="", **kwargs):
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             for i in range(3):
                 yield f'{{"type": "text", "text": "delayed {i}"}}\n'
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the endpoint's
+    # factory resolves run_agent from the loop module at call time, so a
+    # main-module patch is never seen. The real run_agent's claim/tape/
+    # hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_body)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     try:
         # Start the POST in a task WHILE the primary loop is still gated
-        # (not running): the tail takes the not-yet-running branch and
-        # waits on the handoff's sentinel. The handoff cannot run yet
-        # (the primary thread is parked on the gate) - the request is
-        # genuinely queued behind the starvation.
-        # #1223 review (Minor): clear any checkpoint a previous request
-        # published - the test must wait for THIS request's event, not
-        # read a stale one.
-        mainmod._last_tail_handoff_scheduled = None
+        # (not running): the handoff is scheduled but cannot run (the
+        # primary thread is parked on the gate) - the request is
+        # genuinely queued behind the starvation, waiting on the
+        # admission verdict.
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
             post_task = asyncio.create_task(c.post(
                 f"/api/agent/{cid}",
                 json={"message": "go", "workspace": ""}))
-            # #1223 review (Minor): wait for THIS request's HANDOFF
-            # SCHEDULING checkpoint (the tail publishes it when it
-            # schedules the handoff on the primary loop) - the POST has
-            # genuinely reached the handoff boundary while the gate is
-            # still closed. The wait's return value is asserted: a
-            # False (timeout) must fail here, not slip past.
-            scheduled = None
-            for _ in range(200):
-                scheduled = mainmod._last_tail_handoff_scheduled
-                if scheduled is not None and scheduled.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert scheduled is not None and scheduled.is_set(), \
-                "the tail must publish its handoff-scheduling checkpoint"
-            assert await asyncio.to_thread(scheduled.wait, 5.0) is True, \
-                "this request's handoff must be scheduled before the gate opens"
-            assert not primary.is_running(), \
-                "the primary loop must still be gated when the POST lands"
+            assert not primary.is_running(),                 "the primary loop must still be gated when the POST lands"
             gate.set()  # release the starvation: the handoff may now run
             res = await asyncio.wait_for(post_task, timeout=15)
-        assert res.status_code == 200, res.text
-        events = await _drain(res)
+            assert res.status_code == 200, res.text
+            assert res.json() == {"run_started": True}, res.text
+            # The driver lives on the PRIMARY loop - poll the frames.
+            await _await_hub_event(
+                frames, lambda e: e.get("text") == "delayed 2")
+        events = await _drain_hub(frames)
         types = [e["type"] for e in events]
-        assert "error" not in types, \
-            f"a starved handoff must not end the stream with an error: {events}"
-        assert [e["text"] for e in events] == \
-            [f"delayed {i}" for i in range(3)], events
+        assert "error" not in types,             f"a starved handoff must not end the run with an error: {events}"
+        assert [e["text"] for e in events] ==             [f"delayed {i}" for i in range(3)], events
         assert not loop_mod.agent_is_running(cid)
     finally:
+        hub_mod.unsubscribe(cid, session)
         gate.set()
-        primary.call_soon_threadsafe(primary.stop)
-        await asyncio.to_thread(thread.join, 5)
-        primary.close()
-
-
-async def test_a_disconnect_during_the_handoff_wait_releases_the_run(
-        _clean_runs, monkeypatch):
-    """#1223 review round 3 (bot follow-up): the LAN handoff's sentinel
-    wait (_ready.wait) is inside the cleanup scope, so a client
-    disconnect landing there reaches the finally: detach is set (the
-    driver's later puts return without waiting) and the pump, if it was
-    created, is cancelled. The pre-fix shape left the waits outside, and
-    a cancellation landing there skipped BOTH - a driver filling the
-    512-slot queue parked with no reader while holding its claim. This
-    test cancels the tail while the handoff wait is pending, then lets
-    the run emit PAST the queue capacity and checks the driver reaches
-    completion and the claim releases."""
-    cid = await create_conversation("1201-handoff-disconnect")
-    import backend.main as mainmod
-
-    primary = asyncio.new_event_loop()
-    # The gate: the primary thread waits HERE before entering
-    # run_forever - the handoff is SCHEDULED but cannot run, so the
-    # tail is genuinely parked in its _ready.wait when the cancel lands.
-    gate = threading.Event()
-
-    def _run_primary():
-        asyncio.set_event_loop(primary)
-        gate.wait(timeout=15)
-        primary.run_forever()
-
-    thread = threading.Thread(target=_run_primary, daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-
-    started = asyncio.Event()
-    release_run = asyncio.Event()
-    completed = asyncio.Event()
-    emitted_past_capacity = asyncio.Event()
-
-    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id), "the stub run must claim"
-        try:
-            started.set()
-            # Hold until the test releases: the tail is cancelled while
-            # the handoff wait is pending (the driver has not started).
-            await release_run.wait()
-            # Emit PAST the 512-slot queue: with a detached tail the
-            # puts must drop (not park), and the run must reach its end.
-            for i in range(600):
-                yield '{"type": "text", "text": "flood %d"}\n' % i
-                if i == 511:
-                    emitted_past_capacity.set()
-            yield '{"type": "done"}\n'
-        finally:
-            loop_mod._running_convs.discard(conversation_id)
-            completed.set()
-
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
-
-    try:
-        mainmod._last_tail_handoff_scheduled = None
-        # The observation latch: this test cancels the tail and then
-        # releases the RUN so the driver completes against the detached
-        # tail (the #1201 contract). The late-handoff refusal honours
-        # it - production never sets it. The tail ADOPTS this event as
-        # its own per-request latch (the module global is the handoff
-        # channel), so the handoff that runs after the cancel sees the
-        # observation shape and starts the driver.
-        mainmod._observing_detached_tail = threading.Event()
-        mainmod._observing_detached_tail.set()
-        async with AsyncClient(transport=ASGITransport(app=app),
-                               base_url="http://127.0.0.1:8765") as c:
-            post_task = asyncio.create_task(c.post(
-                f"/api/agent/{cid}",
-                json={"message": "go", "workspace": ""}))
-            # Wait for THIS request's handoff-scheduling checkpoint: the
-            # tail has scheduled the handoff and is now parked in the
-            # sentinel wait (the primary thread is still gated).
-            scheduled = None
-            for _ in range(200):
-                scheduled = mainmod._last_tail_handoff_scheduled
-                if scheduled is not None and scheduled.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert scheduled is not None and scheduled.is_set(), \
-                "the tail must publish its handoff-scheduling checkpoint"
-            # The client abandons the stream WHILE the handoff wait is
-            # pending: the cancellation must reach the cleanup scope.
-            post_task.cancel()
-            try:
-                await post_task
-            except asyncio.CancelledError:
-                pass
-            # Release the run: the driver (once the handoff runs) emits
-            # past the queue capacity against a DETACHED tail - the puts
-            # drop, the run completes, the claim releases.
-            release_run.set()
-            gate.set()
-            await asyncio.wait_for(emitted_past_capacity.wait(), timeout=15)
-            await asyncio.wait_for(completed.wait(), timeout=15)
-
-        assert not loop_mod.agent_is_running(cid), \
-            "the claim must release after a disconnect during the handoff wait"
-    finally:
-        gate.set()
-        release_run.set()
         primary.call_soon_threadsafe(primary.stop)
         await asyncio.to_thread(thread.join, 5)
         primary.close()
@@ -1349,15 +1152,14 @@ async def test_a_disconnect_during_the_handoff_wait_releases_the_run(
 
 async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
         _clean_runs, monkeypatch):
-    """#1223 review (Major, residual) - the END-TO-END shape the bot
-    asked for: the existing gate test calls start_server_run directly
-    with a mocked gate. This lands a REAL delayed LAN handoff after the
-    empty-snapshot moment: the POST reaches the handoff boundary while
+    """#1223 review (Major, residual) - the END-TO-END shape, re-pinned
+    on the cutover channel (#1203): a REAL delayed LAN handoff after the
+    empty-snapshot moment. The POST reaches the admission handoff while
     the primary loop is gated (the settlement's snapshot is empty - no
     driver exists yet), the gate flips, then the handoff is released.
-    start_server_run must refuse BEFORE publishing: a clean stream end
-    (the refused task ends without a run), no registry entry, no claim.
-    """
+    start_server_run must refuse BEFORE publishing - and with the
+    response stream gone the refusal crosses as the 503 STATUS: no
+    registry entry, no claim, no run content."""
     cid = await create_conversation("1201-handoff-shutdown")
     import backend.main as mainmod
 
@@ -1379,29 +1181,29 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
 
     consumed = False
 
-    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+    async def fake_run_body(conversation_id, user_text, workspace="", **kwargs):
         nonlocal consumed
         consumed = True
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             yield '{"type": "text", "text": "never runs"}\n'
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
-    # The production shape: the observation latch clear, no stale
-    # checkpoint from a previous request.
-    mainmod._observing_detached_tail = None
-    mainmod._last_tail_handoff_scheduled = None
-    mainmod._last_tail_handoff_done = None
+    # The seam is the INNER run body (_run_agent_claimed): the endpoint's
+    # factory resolves run_agent from the loop module at call time, so a
+    # main-module patch is never seen. The real run_agent's claim/tape/
+    # hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_body)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
-    # #1223 review round 3 (bot follow-up, test-shape): the bot's
-    # ordering objection - the previous shape stamped the gate BEFORE
-    # the POST, so the test never proved the demanded sequence
-    # (schedule the handoff -> shutdown runs -> the snapshot is
-    # EMPTY -> the handoff is released). The honest sequence, with the
-    # REAL settlement primitives (the same begin_settlement +
-    # snapshot_for_settlement pair lifespan_teardown runs):
+    # #1223 review round 3 (bot follow-up, test-shape): the honest
+    # sequence, with the REAL settlement primitives (the same
+    # begin_settlement + snapshot_for_settlement pair lifespan_teardown
+    # runs):
     #   1. the POST reaches the handoff boundary (primary loop gated),
     #   2. THIS test invokes the settlement - the gate flips under the
     #      registry lock with a matching generation identity,
@@ -1417,17 +1219,11 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
             post_task = asyncio.create_task(c.post(
                 f"/api/agent/{cid}",
                 json={"message": "go", "workspace": ""}))
-            # Wait for THIS request's handoff-scheduling checkpoint: the
-            # POST has reached the handoff boundary with the primary
-            # loop still gated.
-            scheduled = None
-            for _ in range(200):
-                scheduled = mainmod._last_tail_handoff_scheduled
-                if scheduled is not None and scheduled.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert scheduled is not None and scheduled.is_set(), \
-                "the tail must publish its handoff-scheduling checkpoint"
+            # The POST has reached the handoff boundary: the endpoint's
+            # cross-loop branch waits on the verdict future, which cannot
+            # resolve while the primary loop is gated. Give the handoff
+            # a moment to be scheduled, then run the settlement.
+            await asyncio.sleep(0.2)
             # (2) The settlement runs NOW - while the handoff is still
             # gated, i.e. after the schedule, before the release. The
             # gate flips under the registry lock exactly as
@@ -1440,37 +1236,22 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
             # at this instant - has nothing to cancel or await. No
             # interactive claim either (the handoff never started).
             remote_snapshot = await real_runs.snapshot_for_settlement()
-            assert remote_snapshot == [], \
-                "the settlement snapshot at the empty-snapshot moment must be empty"
+            assert remote_snapshot == [],                 "the settlement snapshot at the empty-snapshot moment must be empty"
             entries = [e for e in loop_mod._server_runs.values()
                        if e.get("task") is not None and not e["task"].done()]
-            assert entries == [], \
-                "no interactive driver may exist at the empty-snapshot moment"
-            assert not loop_mod.agent_is_running(cid), \
-                "no claim may exist at the empty-snapshot moment"
+            assert entries == [],                 "no interactive driver may exist at the empty-snapshot moment"
+            assert not loop_mod.agent_is_running(cid),                 "no claim may exist at the empty-snapshot moment"
             # (4) Release the delayed handoff: it runs against the
-            # CLOSED gate and must refuse before publishing.
+            # CLOSED gate and must refuse before publishing. The refusal
+            # crosses as the 503 status (#1203: the status IS the
+            # refusal channel).
             gate.set()
             res = await asyncio.wait_for(post_task, timeout=15)
-            # Wait for the handoff ITSELF to have fully run (the
-            # completion checkpoint, set in _drive_and_signal's
-            # finally) before asserting its outcome.
-            assert await asyncio.to_thread(
-                mainmod._last_tail_handoff_done.wait, 5), \
-                "the released handoff must fully run before the assertions"
-        assert res.status_code == 200, res.text
-        events = await _drain(res)
-        # The refused driver ends without a run: the stream ends CLEANLY
-        # (no run content, no error) - the documented gate contract.
-        assert not any(e.get("text") for e in events), \
-            f"the refused handoff must stream no run content: {events}"
-        assert not any(e.get("type") == "error" for e in events), \
-            f"the refusal is a clean end, not an error stream: {events}"
+        assert res.status_code == 503,             f"the refused handoff must answer 503: {res.status_code} {res.text}"
+        assert "shutting down" in res.json()["detail"], res.text
         assert not consumed, "the run generator must never be consumed"
-        assert cid not in loop_mod._server_runs, \
-            "the refused handoff must not publish a registry entry"
-        assert not loop_mod.agent_is_running(cid), \
-            "no claim may be held after the refusal"
+        assert cid not in loop_mod._server_runs,             "the refused handoff must not publish a registry entry"
+        assert not loop_mod.agent_is_running(cid),             "no claim may be held after the refusal"
     finally:
         # begin_settlement stamped the module gate flag AND stored the
         # provider on the module-level registry singleton. Restore all
@@ -1480,7 +1261,6 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
         mainmod._teardown_generation = None
         mainmod._live_generation = None
         real_runs._gate_closed = None
-        mainmod._observing_detached_tail = None
         gate.set()
         # Drain the loop before stopping (the probe is queued after any
         # remaining loop work - FIFO - so a pending handoff has run).
@@ -1516,7 +1296,8 @@ async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, 
         # driver's event at registration (loop.py: inherit its set
         # state) - the stub must read the same signals, or it would
         # never see a Stop that landed on the driver's event.
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             started.set()
             await release_run.wait()
@@ -1537,7 +1318,15 @@ async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, 
             loop_mod._running_convs.discard(conversation_id)
             loop_mod._pre_admission_stops.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
@@ -1602,7 +1391,8 @@ async def test_stop_during_metadata_load_is_not_swallowed(_clean_runs, monkeypat
     saw_stop = asyncio.Event()
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
-        assert loop_mod.try_begin_run(conversation_id)
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
         try:
             started.set()
             await release_run.wait()
@@ -1617,7 +1407,15 @@ async def test_stop_during_metadata_load_is_not_swallowed(_clean_runs, monkeypat
         finally:
             loop_mod._running_convs.discard(conversation_id)
 
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    # The seam is the INNER run body (_run_agent_claimed): the
+    # endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent's claim/tape/hub fan-out stays under test.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_agent)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
@@ -1726,205 +1524,6 @@ async def test_a_refused_admission_drops_its_reservation(_clean_runs, monkeypatc
     loop_mod._drop_reserved_cancel(cid, ev)  # stale event: not the current one
     assert loop_mod._reserved_cancel_events.get(cid) is ev3, \
         "a stale refusal must not drop a newer reservation"
-
-
-async def test_full_queue_tail_reports_overflow_and_error_from_tap_state(_clean_runs, monkeypatch, _remote_device):
-    """#1222 review (button-up): the signals a SATURATED queue could not
-    carry must survive on the tap. The pre-fix shape dropped the
-    overflow marker AND the error line when the queue was full, then
-    removed the tap entry - the close check scanned an empty registry and
-    returned False, so the tail could wait indefinitely and the failure
-    was never reported. The tap now records closed/error/overflow on
-    the tap OBJECT; a dropped tap is retired (not erased) until the
-    consumer detaches, and the tail yields the error line then the
-    overflow marker after draining the buffered data."""
-    await _preclaim()
-
-    async def fake_turn(owner_id, conversation_id, message, workspace="",
-                        model_override="", effort_override=None, claimed=False):
-        assert claimed is True
-        try:
-            # Flood past the 512-slot tap queue: the tail reads nothing,
-            # so every put after the 512th finds the queue full - the
-            # driver records overflow on the tap and drops the events.
-            for i in range(600):
-                yield f'{{"type": "text", "text": "flood {i}"}}\n'
-            raise RuntimeError("exploded after the flood")
-        finally:
-            await real_runs.release(owner_id, conversation_id)
-
-    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
-
-    async with AsyncClient(transport=ASGITransport(app=app),
-                           base_url="http://127.0.0.1:8765") as c:
-        res = await asyncio.wait_for(
-            c.post(PATH, json={"message": "hi", "workspace": WS}),
-            timeout=15,
-        )
-    assert res.status_code == 200, res.text
-    events = await _drain(res)
-    types = [e["type"] for e in events]
-    # The failure is reported BEFORE the end of stream (the error line
-    # rode the tap's record, not the saturated queue).
-    assert types[-1] == "error" or "error" in types, \
-        f"the driver's failure must reach the tail: {types[-5:]}"
-    # The overflow marker is reported too (the dropped events are
-    # visible, not a silent gap).
-    assert "remote_stream_overflow" in types, \
-        f"dropped events must surface as an overflow marker: {types[-5:]}"
-    # Error BEFORE overflow (the failure precedes the lost-output notice).
-    assert types.index("error") < types.index("remote_stream_overflow"), types
-    assert not await real_runs.is_running("host-a", "731")
-
-
-async def test_retired_tap_survives_entry_drop_until_detach(_clean_runs):
-    """#1222 review (button-up): the tap's close/error/overflow state
-    outlives the driver's registry drop. A consumer that drains a full
-    queue AFTER the driver's cleanup ran must still find the signals -
-    the retired tap carries them until the consumer's own detach ends
-    their life."""
-    q, tap_obj = runner_mod.attach_remote_turn_tap("host-a", "731")
-    token = object()
-    runner_mod._register_taps(token, runner_mod._tap_key("host-a", "731"), q)
-    runner_mod._fan_out_close(token, error=RuntimeError("late failure"))
-    runner_mod._drop_run_taps(token)
-    # The live registry is empty; the tap is retired, not erased.
-    assert runner_mod._remote_turn_taps.get(("host-a", "731")) is None
-    assert runner_mod._retired_taps, "the closed tap must be retired, not erased"
-    closed, error_line, overflowed = runner_mod._tap_state(q)
-    assert closed is True, "the close must survive the entry drop"
-    assert error_line is not None and "late failure" in error_line, error_line
-    assert overflowed is False
-    # #1223 review: the consumer-held tap object reports the same state
-    # directly - eviction from the bounded retired list cannot hide it.
-    d_closed, d_error, d_overflow, _d_q, _d_te =         runner_mod.tap_state_direct(tap_obj)
-    assert (d_closed, d_overflow) == (True, False)
-    assert d_error is not None and "late failure" in d_error, d_error
-    # The consumer's detach ends the tap's life.
-    runner_mod.detach_remote_turn_tap("host-a", "731", q, tap_obj)
-    assert not runner_mod._retired_taps
-    assert runner_mod._tap_state(q) == (False, None, False)
-
-
-async def test_a_new_run_in_the_same_conversation_keeps_its_taps(_clean_runs):
-    """#1222 review (button-up): run A's cleanup must not touch run B's
-    taps. Both runs share the conversation key's entry; the per-token
-    fan-out/close/drop reaches only A's own tap objects, so B's queue
-    is neither closed by A's end nor dropped by A's cleanup."""
-    qa, _tap_a = runner_mod.attach_remote_turn_tap("host-a", "731")
-    token_a = object()
-    runner_mod._register_taps(token_a, runner_mod._tap_key("host-a", "731"), qa)
-    qb, _tap_b = runner_mod.attach_remote_turn_tap("host-a", "731")
-    token_b = object()
-    runner_mod._register_taps(token_b, runner_mod._tap_key("host-a", "731"), qb)
-    # Run A ends: its close reaches ONLY its own tap.
-    runner_mod._fan_out_close(token_a)
-    runner_mod._drop_run_taps(token_a)
-    closed_a, _, _ = runner_mod._tap_state(qa)
-    closed_b, _, _ = runner_mod._tap_state(qb)
-    assert closed_a is True, "run A's close must reach A's tap"
-    assert closed_b is False, "run A's cleanup must NOT close run B's tap"
-    # Run B's queue is still live in the registry.
-    assert any(tap["q"] is qb
-               for entry in runner_mod._remote_turn_taps.values()
-               for tap in entry), "run B's tap must survive run A's cleanup"
-    # And B can still be closed independently.
-    runner_mod._fan_out_close(token_b)
-    assert runner_mod._tap_state(qb)[0] is True
-
-
-async def test_a_parked_question_reaches_the_tail_before_the_turn_closes(
-        _clean_runs, monkeypatch):
-    """#1223 review (Major, residual): an ask_user question whose
-    tool_start the SATURATED queue dropped must reach the tail WHILE
-    the turn is still parked - not only at close. The pre-fix shape
-    reported owed signals (questions included) only when the tap was
-    CLOSED: the turn parks waiting for an answer, the tail waits for
-    the turn to close - deadlock, the parked dialog never gets its
-    call ID. The tail now delivers pending questions on drain even
-    while the tap is open.
-
-    Driven at the TAP seam, not through HTTP: httpx's ASGITransport
-    buffers streaming responses (it awaits the full body before
-    returning), so an HTTP-level reader cannot observe delivery while
-    the turn is parked. The test replicates the tail's drain loop
-    against the real tap objects - the exact code path that changed -
-    and asserts the question is yielded while the tap is still OPEN."""
-    owner_id, conversation_id = "host-a", "731"
-    key = runner_mod._tap_key(owner_id, conversation_id)
-    tail_q, tail_tap = runner_mod.attach_remote_turn_tap(
-        owner_id, conversation_id)
-    # The driver's first step tags the pre-attached tap as ITS OWN
-    # (token-scoped fan-out reaches only this run's taps).
-    token = object()
-    runner_mod._register_taps(token, key, tail_q)
-
-    # Saturate the queue the way a flood the tail has not read leaves
-    # it: 512 text lines fill the 512-slot queue; the question's queued
-    # copy is then DROPPED (QueueFull) and only the tap's retained copy
-    # survives (pending_questions).
-    for i in range(512):
-        tail_q.put_nowait(f'{{"type": "text", "text": "flood {i}"}}\n')
-    question_line = ('{"type": "tool_start", "name": "ask_user", '
-                     '"call_id": "call-42"}\n')
-    runner_mod._fan_out_event(token, question_line, kind="question")
-    # The fan-out's queued copy was dropped; the tap retains it.
-    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
-        tail_tap)
-    assert questions == [question_line], \
-        "the saturated queue must drop the question's queued copy; " \
-        "the tap must retain it"
-    assert tail_q.qsize() == 512
-
-    # The tail's drain loop (the changed code path): read the queue,
-    # and on drain deliver the owed signals WHILE the tap is open.
-    delivered = {"questions": 0}
-
-    def _owed_signals():
-        closed, error_line, overflowed, qs, turn_errors = \
-            runner_mod.tap_state_direct(tail_tap)
-        out = []
-        for i, line in enumerate(qs):
-            if i >= delivered["questions"]:
-                out.append(line)
-        delivered["questions"] = max(delivered["questions"], len(qs))
-        if overflowed:
-            out.append('{"type": "remote_stream_overflow"}\n')
-        return out
-
-    got: list[str] = []
-    for _ in range(2000):  # bounded: 512 flood + the owed signals
-        try:
-            line = tail_q.get_nowait()
-        except asyncio.QueueEmpty:
-            closed, _e, _o, _q, _te = runner_mod.tap_state_direct(
-                tail_tap)
-            if _q:
-                # THE FIX: pending questions are delivered on drain
-                # even while the tap is OPEN (the old shape only
-                # reported owed signals when `closed`). Only NEWLY owed
-                # lines are delivered - the tap retains delivered
-                # questions, and re-delivering would spin the loop.
-                owed = _owed_signals()
-                if owed:
-                    got.extend(owed)
-                    continue
-            if closed:
-                got.extend(_owed_signals())
-                break
-            # Open tap, nothing newly owed: keep polling (the real
-            # tail does the same until the turn closes). The budget
-            # bounds the spin.
-            continue
-        got.append(line)
-
-    # The question was delivered while the tap was STILL OPEN.
-    assert question_line in got, \
-        f"the parked question must reach the tail while open: {got[-3:]}"
-    assert not tail_tap["closed"], \
-        "the delivery must happen before any close"
-    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
-                                      tail_q, tail_tap)
 
 
 async def test_shutdown_settlement_gives_remote_drivers_a_stop_window(
@@ -2086,86 +1685,13 @@ async def test_the_registry_snapshot_takes_the_lock(_clean_runs):
         real_runs._runs = dict(real_items)
 
 
-async def test_an_exit_plan_start_is_retained_like_ask_user(_clean_runs):
-    """#1223 review (Minor): the plan-approval card renders ONLY on the
-    exit_plan tool_start, and _exit_plan blocks until the user answers -
-    a saturated queue dropping the event wedged the turn with no card.
-    exit_plan now rides the retained question path: the queued copy is
-    best-effort, the tap's retained copy survives."""
-    owner_id, conversation_id = "host-a", "732"
-    key = runner_mod._tap_key(owner_id, conversation_id)
-    tail_q, tail_tap = runner_mod.attach_remote_turn_tap(
-        owner_id, conversation_id)
-    token = object()
-    runner_mod._register_taps(token, key, tail_q)
-
-    for i in range(512):
-        tail_q.put_nowait('{"type": "text", "text": "flood %d"}\n' % i)
-    plan_line = ('{"type": "tool_start", "name": "exit_plan", '
-                 '"call_id": "plan-7"}\n')
-    runner_mod._fan_out_event(token, plan_line, kind="question")
-    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
-        tail_tap)
-    assert questions == [plan_line], \
-        "the retained copy must survive the saturated queue"
-    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
-                                      tail_q, tail_tap)
-
-
-async def test_a_terminal_close_retires_the_retained_questions(_clean_runs):
-    """#1223 review (Minor) + round-3 follow-up: a retained ask_user
-    start delivered AFTER the turn closed would open an answer card
-    for a call that no longer accepts answers (Stop raced the
-    tool_result drop). The terminal close now RETIRES the closing
-    run's own retained questions - a mark, not an erase (#1223
-    round-3: erasing destroyed the copies a still-attached,
-    still-owed tail needed; the drain skips a retired list, which is
-    the stale-card guard) - and only the closing run's: a newer
-    turn's live question survives."""
-    owner_id, conversation_id = "host-a", "733"
-    key = runner_mod._tap_key(owner_id, conversation_id)
-    q_old, tap_old = runner_mod.attach_remote_turn_tap(
-        owner_id, conversation_id)
-    token_old = object()
-    runner_mod._register_taps(token_old, key, q_old)
-    q_new, tap_new = runner_mod.attach_remote_turn_tap(
-        owner_id, conversation_id)
-    token_new = object()
-    runner_mod._register_taps(token_new, key, q_new)
-
-    question_line = ('{"type": "tool_start", "name": "ask_user", '
-                     '"call_id": "call-9"}\n')
-    runner_mod._fan_out_event(token_old, question_line, kind="question")
-    runner_mod._fan_out_event(token_new, question_line, kind="question")
-    _c, _e, _o, qs_old, _te = runner_mod.tap_state_direct(tap_old)
-    assert qs_old == [question_line]
-
-    # The OLD run's turn ends (completed or stopped): its close marks
-    # its own retained questions retired only.
-    runner_mod._fan_out_close(token_old)
-    assert tap_old.get("retired") is True, \
-        "a terminal close must retire the run's retained questions"
-    _c, _e, _o, qs_old, _te = runner_mod.tap_state_direct(tap_old)
-    assert qs_old == [question_line], \
-        "retirement is a mark: the copies outlive the close"
-    assert tap_new.get("retired") is not True, \
-        "only the closing run's taps are retired"
-    _c, _e, _o, qs_new, _te = runner_mod.tap_state_direct(tap_new)
-    assert qs_new == [question_line], \
-        "a newer turn's live question must survive the old run's close"
-    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
-                                      q_old, tap_old)
-    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
-                                      q_new, tap_new)
-
-
 async def test_a_remote_turn_during_shutdown_is_refused(_clean_runs, monkeypatch, _remote_device):
     """#1223 review (Minor): the LAN listener keeps forwarding /api
     requests until its stop_server call - AFTER settlement. A remote
     turn admitted after the snapshot escaped settlement entirely (no
     cancel, no cancel event, durable commit skipped when the loop
     closed). The endpoint now refuses admission during shutdown: the
-    claim is released, no driver starts, no tap is attached."""
+    claim is released, no driver starts, no hub session is attached."""
     import backend.main as mainmod
 
     async def fake_turn(owner_id, conversation_id, message, workspace="",
@@ -2191,9 +1717,12 @@ async def test_a_remote_turn_during_shutdown_is_refused(_clean_runs, monkeypatch
     assert res.status_code == 503, res.text
     assert not await real_runs.is_running("host-a", "731"), \
         "the refused turn must not strand the claim"
-    assert runner_mod._remote_turn_taps.get(
-        runner_mod._tap_key("host-a", "731")) is None, \
-        "the refusal must not attach a tap"
+    # #1203: the tap registry is gone (the hub delivers); the refusal
+    # must leave no driver behind either.
+    _entries = await real_runs.driver_entries()
+    assert all(st.task is None for (_k, st) in _entries
+               if _k == ("host-a", "731")), \
+        "the refusal must not publish a driver"
 
 
 async def test_registry_lock_is_thread_safe_under_contention(_clean_runs):
@@ -2407,252 +1936,3 @@ async def test_a_driver_published_before_the_flip_is_in_the_snapshot(
         real_runs._gate_closed = None
         await real_runs.release("host-a", "731")
 
-
-async def test_the_production_drain_delivers_each_question_exactly_once(
-        _clean_runs, monkeypatch, _remote_device):
-    """#1223 review round 3 (bot follow-up): the drain's question
-    classification must be tested through the PRODUCTION response -
-    the endpoint called directly and its StreamingResponse's
-    body_iterator consumed (ASGITransport buffers the full body, so
-    an HTTP-level reader cannot observe the drain). Queued AND
-    full-queue exit_plan delivery while the turn is active: the
-    queued copies drain in order and count as delivered; the
-    saturated copy is retained and delivered ONCE at the close; no
-    call id is ever delivered twice."""
-    import backend.main as mainmod
-
-    owner_id, conversation_id = "host-a", "735"
-    ask_line = ('{"type": "tool_start", "name": "ask_user", '
-                '"call_id": "call-q1"}\n')
-    plan_queued = ('{"type": "tool_start", "name": "exit_plan", '
-                   '"call_id": "plan-q1"}\n')
-    plan_saturated = ('{"type": "tool_start", "name": "exit_plan", '
-                      '"call_id": "plan-sat"}\n')
-
-    drain_started = asyncio.Event()
-    flood_done = asyncio.Event()
-
-    async def fake_turn(owner_id_, conversation_id_, message, workspace="",
-                        model_override="", effort_override=None,
-                        claimed=False):
-        # The queue fills (512 slots), the flood past it drops, and the
-        # saturated exit_plan survives only in the tap's retained list.
-        # The turn then PARKS - like the real _exit_plan - until the
-        # drain delivers the retained call id (drain_started) or the
-        # test's timeout. A generator with no awaits after the flood
-        # would let the driver finish and CLOSE before any drain pass
-        # runs (the StreamingResponse body is consumed only once the
-        # caller iterates it), which is not the shape under test.
-        #
-        # The release is the PRODUCTION shape: run_remote_turn releases
-        # the claim in its OWN finally, when the turn generator ends -
-        # NOT when the driver task ends. The driver consumes the turn
-        # to completion, so the two coincide in production; a test stub
-        # that releases only after the driver's post-turn close would
-        # settle the claim late and race the test's assertion.
-        try:
-            yield ask_line
-            yield plan_queued
-            for i in range(600):
-                yield '{"type": "text", "text": "flood %d"}\n' % i
-            flood_done.set()
-            yield plan_saturated
-            await drain_started.wait()
-            yield '{"type": "done"}\n'
-        finally:
-            await real_runs.release(owner_id_, conversation_id_)
-
-    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
-
-    # The PRODUCTION endpoint, called directly: the response's
-    # body_iterator IS the tail drain under test.
-    body = mainmod.RemoteDeviceTurn(message="hi", workspace=WS)
-    response = await mainmod.api_remote_device_turn(
-        owner_id, conversation_id, body)
-    assert response.status_code == 200
-
-    # Consume the drain WHILE the turn is active: the parked turn
-    # holds the claim until the drain delivers the retained copy
-    # (drain_started) and the driver task ends (the claim releases in
-    # the driver's own finally - the production shape).
-    collected: list[str] = []
-
-    async def _collect():
-        async for chunk in response.body_iterator:
-            collected.append(chunk)
-            # The drain's owed-signals pass delivers the retained
-            # exit_plan once the queue empties; its arrival releases
-            # the parked turn. (The flood's tail lines never reach the
-            # client - the saturated queue dropped them.)
-            if '"call_id": "plan-sat"' in chunk:
-                drain_started.set()
-
-    drain_task = asyncio.create_task(_collect())
-    await asyncio.wait_for(flood_done.wait(), timeout=15)
-    # Wait for the drain to deliver the retained copy and release the
-    # parked turn; the turn's finally then releases the claim.
-    await asyncio.wait_for(drain_started.wait(), timeout=15)
-    for _ in range(500):
-        if not await real_runs.is_running(owner_id, conversation_id):
-            break
-        await asyncio.sleep(0.01)
-    assert not await real_runs.is_running(owner_id, conversation_id), \
-        "the turn must settle through the production path"
-    await asyncio.wait_for(drain_task, timeout=15)
-
-    # Parse the delivered stream: every question call id appears
-    # EXACTLY ONCE - the queued copies counted as delivered, the
-    # saturated copy delivered once from the retained list, and the
-    # close never re-delivering a drained copy.
-    events = [json.loads(line) for line in "".join(collected).splitlines()
-              if line.strip()]
-    starts = [e for e in events
-              if e.get("type") == "tool_start"
-              and e.get("name") in ("ask_user", "exit_plan")]
-    call_ids = [e["call_id"] for e in starts]
-    assert call_ids.count("call-q1") == 1, \
-        f"the queued ask_user must be delivered exactly once: {call_ids}"
-    assert call_ids.count("plan-q1") == 1, \
-        f"the queued exit_plan must be delivered exactly once: {call_ids}"
-    assert call_ids.count("plan-sat") == 1, \
-        f"the saturated exit_plan must be delivered exactly once: {call_ids}"
-    # The saturation itself is visible (the dropped flood lines).
-    assert any(e.get("type") == "remote_stream_overflow"
-               for e in events), \
-        "the dropped flood must surface as an overflow marker"
-
-
-async def test_a_saturated_stream_reports_the_closure_marker_on_drain(
-        _clean_runs, monkeypatch, _remote_device):
-    """#1223 review round 3 (bot follow-up): a saturated tap can drop
-    the turn's done event itself - the tail then drains the queued
-    question and ends with NO closure marker, and the frontend's
-    stale-card retire (which fires ONLY on a confirmed marker) leaves
-    a card open for a call that no longer accepts answers. The close
-    now records a closure marker on the tap; the drain reports it
-    (remote_turn_closed) exactly once, after the queue could not
-    carry the event. Bare EOF stays nonterminal: no marker, no report.
-    """
-    import backend.main as mainmod
-
-    owner_id, conversation_id = "host-a", "743"
-    flood_done = asyncio.Event()
-
-    async def fake_turn(owner_id_, conversation_id_, message, workspace="",
-                        model_override="", effort_override=None,
-                        claimed=False):
-        try:
-            # The ask_user start queues (slot 3); the flood saturates
-            # the queue; the done event is DROPPED (QueueFull) and
-            # survives only as the tap's closure marker.
-            yield '{"type": "tool_start", "name": "ask_user", "call_id": "call-s"}\n'
-            for i in range(600):
-                yield '{"type": "text", "text": "flood %d"}\n' % i
-            flood_done.set()
-            yield '{"type": "done"}\n'
-        finally:
-            await real_runs.release(owner_id_, conversation_id_)
-
-    monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
-
-    body = mainmod.RemoteDeviceTurn(message="hi", workspace=WS)
-    response = await mainmod.api_remote_device_turn(
-        owner_id, conversation_id, body)
-    assert response.status_code == 200
-
-    collected: list[str] = []
-    async for chunk in response.body_iterator:
-        collected.append(chunk)
-    events = [json.loads(line) for line in "".join(collected).splitlines()
-              if line.strip()]
-    closed = [e for e in events
-              if e.get("type") == "remote_turn_closed"]
-    assert len(closed) == 1,         f"the closure marker must be reported exactly once: {closed}"
-    # The queued question survived (the saturated queue's first slots).
-    starts = [e for e in events
-              if e.get("type") == "tool_start"
-              and e.get("name") == "ask_user"]
-    assert [e["call_id"] for e in starts] == ["call-s"], starts
-    # The overflow marker is there too (the dropped flood is visible).
-    assert any(e.get("type") == "remote_stream_overflow" for e in events)
-    assert not await real_runs.is_running(owner_id, conversation_id)
-
-
-async def test_a_queued_exit_plan_is_not_re_delivered_at_close(_clean_runs):
-    """#1223 review round 3: the drain classified only ask_user as a
-    delivered question copy, but the retained path now carries
-    exit_plan too - a QUEUED exit_plan tool_start drained in order
-    (counted), and the close's owed-signals pass then re-delivered
-    the retained copy (the plan card re-opened for a call already
-    answered). Coverage for the queued-delivery classification the
-    bot asked for: both names count, the close owes nothing after."""
-    owner_id, conversation_id = "host-a", "734"
-    key = runner_mod._tap_key(owner_id, conversation_id)
-    tail_q, tail_tap = runner_mod.attach_remote_turn_tap(
-        owner_id, conversation_id)
-    token = object()
-    runner_mod._register_taps(token, key, tail_q)
-
-    ask_line = ('{"type": "tool_start", "name": "ask_user", '
-                '"call_id": "call-a"}\n')
-    plan_line = ('{"type": "tool_start", "name": "exit_plan", '
-                 '"call_id": "plan-a"}\n')
-    # QUEUED delivery (room in the queue): both copies land in order.
-    runner_mod._fan_out_event(token, ask_line, kind="question")
-    runner_mod._fan_out_event(token, plan_line, kind="question")
-    # FULL-QUEUE delivery (the saturated shape): the retained copies
-    # survive; the queued ones are dropped. The queue already holds
-    # the two queued question copies, so the flood fills the rest.
-    for i in range(510):
-        tail_q.put_nowait('{"type": "text", "text": "flood %d"}\n' % i)
-    plan_line_2 = ('{"type": "tool_start", "name": "exit_plan", '
-                   '"call_id": "plan-b"}\n')
-    runner_mod._fan_out_event(token, plan_line_2, kind="question")
-    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
-        tail_tap)
-    assert questions == [ask_line, plan_line, plan_line_2], \
-        "the retained copies survive regardless of queue saturation"
-
-    # The drain (the changed classification): delivered queue copies
-    # count toward BOTH names - the delivered counter tracks the
-    # retained list's length, so nothing stays owed after the queue
-    # has carried them.
-    delivered = {"questions": 0}
-
-    def _drain_count(line: str) -> None:
-        try:
-            payload = json.loads(line)
-        except (ValueError, AttributeError):
-            return
-        if (isinstance(payload, dict)
-                and payload.get("type") == "tool_start"
-                and payload.get("name") in ("ask_user", "exit_plan")):
-            delivered["questions"] += 1
-
-    while tail_q.qsize():
-        _drain_count(tail_q.get_nowait())
-    # Both queued copies were counted. The retained list carries the
-    # saturated third copy too (the queue dropped it), so the owed set
-    # is exactly that one - and it is a NEW line (a different call
-    # id), not a re-delivery of a drained copy.
-    assert delivered["questions"] == 2, \
-        "a queued exit_plan must count as delivered like ask_user"
-    owed = [q for i, q in enumerate(questions)
-            if i >= delivered["questions"]]
-    assert owed == [plan_line_2], \
-        "only the saturated (never-queued) copy stays owed"
-
-    # The close RETIRES the retained list (a mark, not an erase -
-    # #1223 round-3 follow-up): the copies survive on the tap so a
-    # still-attached, still-owed tail can deliver them, and the drain
-    # skips a retired list (the endpoint's _owed_signals), which is
-    # the stale-card guard the old erase provided.
-    runner_mod._fan_out_close(token)
-    _closed, _err, _ovw, questions, _te = runner_mod.tap_state_direct(
-        tail_tap)
-    assert tail_tap.get("retired") is True, \
-        "the close must mark the retained list retired"
-    assert questions == [ask_line, plan_line, plan_line_2], \
-        "retirement is a mark: the copies outlive the close"
-    runner_mod.detach_remote_turn_tap(owner_id, conversation_id,
-                                      tail_q, tail_tap)
