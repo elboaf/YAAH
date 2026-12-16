@@ -10476,9 +10476,47 @@ export function Composer({
     const key = bufKey
     try {
       const res = await getAgentTape(cid, useAgent.getState().tapeContiguousSeq(key))
-      // A live run on the backend: keep waiting (the status poll or a
-      // later reconnect will settle it).
-      if (res.running) return false
+      // #1229 review round 5: a LIVE run still gets tape catch-up. The
+      // mirror's reconcile skips runLiveByConv clients by design (this
+      // send OWNS the narration), so a frame missed before the
+      // subscription registered - an ask_user tool_start most of all -
+      // had no other recovery: the run parks on an answer with no card.
+      // The events drain through the same tape lane (dedup by tape_seq
+      // against the delivered cursors; the question lane syncs through
+      // tapeQuestionAction - set on the ask, cleared by the result).
+      // Text/tool ROWS stay hub-owned while live (thinking is UI-only
+      // and cannot be restored from rows); the wait keeps polling for
+      // the terminal status.
+      const stC = useAgent.getState()
+      const catchUp = (after: number) => {
+        const first = res.events[0]?.tape_seq
+        if (first !== undefined && first > after + 1) stC.advanceTapeFloor(key, first - 1)
+        drainTapeEvents(key, res.events, (seq) => stC.claimTapeSeq(key, seq))
+      }
+      if (res.running) {
+        catchUp(useAgent.getState().tapeContiguousSeq(key))
+        // The snapshot is authoritative for the question lane while the
+        // run is live: restore the card the events missed, drop one
+        // already answered (the backend clears the registration the
+        // moment the wait ends - a null here means answered/never asked,
+        // the #1182 mid-run subscriber contract).
+        const pq = res.pending_question
+        const existing = useAgent.getState().pendingQuestions[key]
+        if (pq && typeof pq.call_id === 'string' && pq.call_id) {
+          if (!existing || existing.callId !== pq.call_id) {
+            useAgent.getState().setPendingQuestion({
+              callId: pq.call_id,
+              question: pq.args?.question ?? '',
+              options: normalizeAskOptions(pq.args?.options),
+              convKey: key,
+            })
+          }
+        } else if (existing) {
+          useAgent.getState().setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+        }
+        return false
+      }
+      catchUp(useAgent.getState().tapeContiguousSeq(key))
       // The backend says the run is OVER. Reconcile BOTH buffers: the
       // persisted transcript (the terminal rows the hub frames never
       // delivered) and the status (idle, so the wait resolves and the
@@ -10490,8 +10528,14 @@ export function Composer({
       const st = useAgent.getState()
       if (st.statusByConv[key] === 'thinking') st.setStatus(key, 'idle')
       const rows = await getMessages(cid)
+      // #1229 review round 5: `releaseProtected` is the documented
+      // escape for the live-ownership guard (store.ts): the send's
+      // ownership flag is still set while this wait runs, and the run
+      // is OVER - the buffer's live rows are stale by definition, the
+      // persisted rows replace them.
       useAgent.getState().loadHistory(cid, rows, {
         preserveIds: useAgent.getState().mirroredAssistantIds,
+        releaseProtected: true,
       })
       return true
     } catch {
@@ -10732,7 +10776,12 @@ export function Composer({
       // socket re-subscribes on every reconnect), then POST, then follow
       // the hub until the terminal event - the run belongs to the server;
       // this client only watches (a disconnect cannot touch it).
-      const offHub = hubOnEvent((frame) => {
+      // #1229 review round 5: ONE applier per send - the closure's event
+    // state (emission cursor, post-steer flag, text separator, rAF text
+    // buffer) must survive across frames; calling handleRunEvent INSIDE
+    // the frame callback rebuilt it per frame and reset all of it.
+    const applyRunEvent = handleRunEvent(bufKey, asstId)
+    const offHub = hubOnEvent((frame) => {
         if (frame.conversation_id !== cid) return
         const ev = frame.event as unknown as AgentEvent
         if (ev.type === 'model_call') {
@@ -10744,7 +10793,7 @@ export function Composer({
         } else {
           setModelCall(bufKey, null)
         }
-        handleRunEvent(bufKey, asstId)(ev)
+        applyRunEvent(ev)
       })
       hubSubscribe(cid)
       try {
@@ -10856,7 +10905,10 @@ export function Composer({
       // #1203: the resumed turn is a server-owned run like any other -
       // subscribe to the hub FIRST, POST (resume flag), follow to the
       // terminal event.
-      const offHub = hubOnEvent((frame) => {
+      // #1229 review round 5: ONE applier per resume - same contract as
+    // the fresh send (see the send site above).
+    const applyRunEvent = handleRunEvent(bufKey, asstId)
+    const offHub = hubOnEvent((frame) => {
         if (frame.conversation_id !== conversationId) return
         const ev = frame.event as unknown as AgentEvent
         if (ev.type === 'model_call') {
@@ -10868,7 +10920,7 @@ export function Composer({
         } else {
           setModelCall(bufKey, null)
         }
-        handleRunEvent(bufKey, asstId)(ev)
+        applyRunEvent(ev)
       })
       hubSubscribe(conversationId)
       try {

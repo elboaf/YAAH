@@ -1731,7 +1731,23 @@ export const useAgent = create<AgentState>((set, get) => ({
       // original protection stays for every wholesale-reload caller.
       // A scheduled viewer may be active before any placeholder exists.
       // An explicit empty list allows that merge, never a local takeover.
-      if (s.runLiveByConv[key] && opts?.preserveIds !== undefined) return {}
+      // #1229 review round 5: the guards are independent, and the
+      // live-ownership guard fires on ANY merge (preserveIds present).
+      // The #1229 terminal reconcile loads while the send's ownership
+      // flag is STILL set (the send's finally lifts it only after the
+      // reconcile resolves) - without an escape the reconcile's reload
+      // would be skipped and the send would settle with the live buffer
+      // instead of the persisted rows. `releaseProtected` is that
+      // escape: the caller states the run is OVER, so the buffer's
+      // live rows are stale by definition and the persisted rows
+      // replace them (the marker prune follows).
+      if (
+        s.runLiveByConv[key] &&
+        opts?.preserveIds !== undefined &&
+        !opts?.releaseProtected
+      ) {
+        return {}
+      }
       if ((st === 'thinking' || st === 'running-tool') && opts?.preserveIds === undefined) {
         return {}
       }
