@@ -9,10 +9,11 @@ import { remoteConversationKey, useRemoteConversations } from './remoteConversat
 // arrive on the hub under the owner-qualified key. The POST itself stays
 // REAL (postRemoteTurn); a scripted fetch spy records it and can reject
 // to simulate an admission failure.
-const { getRemoteDeviceMessages, listRemoteDeviceConversations, cancelRemoteDeviceTurn } = vi.hoisted(() => ({
+const { getRemoteDeviceMessages, listRemoteDeviceConversations, cancelRemoteDeviceTurn, getRemoteDeviceTape } = vi.hoisted(() => ({
   getRemoteDeviceMessages: vi.fn(),
   listRemoteDeviceConversations: vi.fn(),
   cancelRemoteDeviceTurn: vi.fn(),
+  getRemoteDeviceTape: vi.fn(),
 }))
 
 vi.mock('./api', async (importOriginal) => ({
@@ -20,6 +21,7 @@ vi.mock('./api', async (importOriginal) => ({
   getRemoteDeviceMessages,
   listRemoteDeviceConversations,
   cancelRemoteDeviceTurn,
+  getRemoteDeviceTape,
 }))
 
 import { hubResetForTests, hubDeliverForTests, hubAckForTests, remoteHubKey } from './runHub'
@@ -35,6 +37,7 @@ afterEach(() => {
   hubResetForTests()
   getRemoteDeviceMessages.mockReset()
   listRemoteDeviceConversations.mockReset()
+  getRemoteDeviceTape.mockReset()
   vi.restoreAllMocks()
   useAgent.setState({ conversationId: 7, messagesByConv: { '7': [{ id: 'local', role: 'user', content: 'local transcript' }] } })
   useRemoteConversations.setState({ transcripts: {} })
@@ -194,6 +197,89 @@ describe('remote turn composer (#110)', () => {
     expect(turnPosts[0].url).toContain('/api/remote/devices/host-a/turns/7')
     expect(turnPosts[0].body.message).toBe('run the tests')
     await screen.findByText('working on it')
+  })
+
+  // #1229 review round 5: the recovery path reads the OWNER's tape -
+  // a missed ask_user frame hydrates the card while the run is live,
+  // and a missed terminal frame reloads the fetched transcript (the
+  // send tail must NOT overwrite it with the incomplete live buffer).
+  describe('#1229 recovery (missed frames)', () => {
+    const renderDialog = () =>
+      render(
+        <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
+      )
+
+    const startSend = async () => {
+      getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+      const turnPosts: Array<{ url: string }> = []
+      vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const u = String(input)
+        if (u.includes('/api/remote/devices/')) {
+          turnPosts.push({ url: u })
+          return new Response(JSON.stringify({ run_started: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify([]), { status: 200 })
+      })
+      renderDialog()
+      await screen.findAllByText('earlier message')
+      const input = screen.getByLabelText('Message this device chat')
+      fireEvent.change(input, { target: { value: 'run the tests' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      await act(async () => {
+        hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
+      })
+      await waitFor(() => expect(turnPosts.length).toBe(1))
+      return input
+    }
+
+    it('hydrates a missed ask_user card from the owner tape while the run is live', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      await startSend()
+      getRemoteDeviceTape.mockResolvedValue({
+        running: true,
+        offset: 0,
+        events: [],
+        pending_question: { call_id: 'rq-1', args: { question: 'Which option?', options: [] } },
+      })
+      // The recovery poll fires after the 5s window: the owner's tape
+      // says the run is LIVE and parked on a question - the card must
+      // appear WITHOUT a terminal frame, and the wait keeps polling.
+      await waitFor(() => {
+        const q = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '7')]
+        expect(q?.callId).toBe('rq-1')
+        expect(q?.question).toBe('Which option?')
+      }, { timeout: 9000 })
+      // The run is still live: no terminal settle happened.
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).not.toBe('idle')
+      vi.useRealTimers()
+    }, 30000)
+
+    it('a missed terminal frame reloads the fetched transcript and the send tail keeps it', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      await startSend()
+      // The owner's tape says the run is OVER; the persisted rows carry
+      // the terminal text the missed frames never delivered.
+      getRemoteDeviceTape.mockResolvedValue({ running: false, offset: 0, events: [], pending_question: null })
+      getRemoteDeviceMessages.mockResolvedValue([
+        row('earlier message'),
+        { ...row('terminal text from the owner'), role: 'assistant' },
+      ])
+      await waitFor(() => {
+        expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
+      }, { timeout: 9000 })
+      await screen.findByText('terminal text from the owner')
+      // The send tail ran: the cache holds the FETCHED transcript, not
+      // the incomplete live buffer (the optimistic row is gone).
+      await waitFor(() => {
+        const cached = useRemoteConversations.getState().transcripts[remoteConversationKey('host-a', '7')] ?? []
+        expect(cached.some((m) => m.content === 'terminal text from the owner')).toBe(true)
+        expect(cached.some((m) => m.content === 'run the tests')).toBe(false)
+      })
+      vi.useRealTimers()
+    }, 30000)
   })
 
   it('clears the input optimistically and restores it if the turn fails to start', async () => {

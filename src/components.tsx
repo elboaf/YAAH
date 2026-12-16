@@ -72,6 +72,7 @@ import {
   localInstanceInfo,
   listRemoteDeviceConversations,
   getRemoteDeviceMessages,
+  getRemoteDeviceTape,
   getRemoteDeviceRunning,
   listRemoteDevices,
   type RemoteRunning,
@@ -3274,6 +3275,10 @@ export function RemoteTranscriptDialog({
     // confirmed closure marker. The question retire below fires on it
     // and never on a rejection (the failure path clears the card).
     let turnClosedCleanly = false
+    // #1229 review round 5: the recovery path reloaded the transcript
+    // from the owner (terminal frame missed) - the send tail must NOT
+    // overwrite the cache with the incomplete live buffer.
+    let recoveredFromTape = false
     // #1203 (ADR-0036): the turn POST returns immediately ("run
     // started"); every event arrives on the hub under the
     // owner-qualified key. Subscribe FIRST (the socket re-subscribes on
@@ -3347,24 +3352,45 @@ export function RemoteTranscriptDialog({
           const elapsed = Date.now() - started
           if (elapsed >= RECOVER_AFTER_MS && Date.now() - lastRecover >= RECOVER_AFTER_MS) {
             lastRecover = Date.now()
-            // Reconcile against the OWNER's run state: the peer says the
-            // conversation is no longer running -> the terminal frame
-            // was missed; reload the transcript and settle.
-            void getRemoteDeviceRunning(hostId)
-              .then((res) => {
-                const active =
-                  (res.running ?? []).includes(conversationId) ||
-                  (res.pending ?? []).includes(conversationId)
-                if (active || !streamingRef.current) return
+            // #1229 review round 5: the recovery reads the OWNER's tape
+            // (the same retained buffer the hub frames come from) - it
+            // carries the events this send missed AND the pending
+            // ask_user registration. Two branches:
+            //  - still running: hydrate the missed question card (a
+            //    frame missed before the subscription registered left
+            //    the run parked on an answer with no card); keep waiting.
+            //  - run over: the terminal frame was missed; reload the
+            //    persisted transcript and settle.
+            void getRemoteDeviceTape(hostId, conversationId, 0)
+              .then((tape) => {
+                if (!streamingRef.current) return
+                if (tape.running) {
+                  const pq = tape.pending_question
+                  const existing = useAgent.getState().pendingQuestions[remoteKey]
+                  if (pq && typeof pq.call_id === 'string' && pq.call_id) {
+                    if (!existing || existing.callId !== pq.call_id) {
+                      useAgent.getState().setPendingQuestion({
+                        callId: pq.call_id,
+                        question: pq.args?.question ?? '',
+                        options: normalizeAskOptions(pq.args?.options),
+                        convKey: remoteKey,
+                      })
+                    }
+                  } else if (existing) {
+                    useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
+                  }
+                  return
+                }
                 return getRemoteDeviceMessages(hostId, conversationId)
                   .then((rows) => {
                     if (!streamingRef.current) return
-                    setTranscript(
-                      hostId,
-                      conversationId,
-                      buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId)),
-                    )
+                    const fetched = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
+                    setTranscript(hostId, conversationId, fetched)
                     useAgent.getState().setStatus(remoteKey, 'idle')
+                    // #1229 review round 5: the fetched transcript is the
+                    // truth now - the send tail must NOT overwrite it with
+                    // the (incomplete) live buffer.
+                    recoveredFromTape = true
                     turnClosedCleanly = true
                   })
                   .catch(() => {})
@@ -3386,7 +3412,11 @@ export function RemoteTranscriptDialog({
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
       }
       // Persist the streamed rows into the viewer's own transcript cache.
-      setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+      // #1229 review round 5: skipped when the recovery already reloaded
+      // the fetched transcript - the live buffer is incomplete there.
+      if (!recoveredFromTape) {
+        setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+      }
     } catch (error) {
       if (turnStarted) {
         // The turn failed mid-flight: preserve what was streamed and mark

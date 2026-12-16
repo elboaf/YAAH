@@ -1452,6 +1452,25 @@ export const getRemoteDeviceMessages = (hostId: string, conversationId: string) 
     `/api/remote/devices/${encodeURIComponent(hostId)}/conversations/${encodeURIComponent(conversationId)}/messages`,
   )
 
+/** #1229 review round 5: the owner's retained tape for a remote-owned
+ *  turn - the events catch-up + the pending ask_user registration
+ *  (the remote twin of getAgentTape; the viewer's recovery source). */
+export const getRemoteDeviceTape = (
+  hostId: string,
+  conversationId: string,
+  after = 0,
+) =>
+  api<{
+    running: boolean
+    offset: number
+    events: AgentTapeEvent[]
+    outcome?: AgentTapeEvent | null
+    pending_question?: AgentTapePendingQuestion | null
+    epoch?: string
+  }>(
+    `/api/remote/devices/${encodeURIComponent(hostId)}/tape?conversation_id=${encodeURIComponent(conversationId)}&after=${after}`,
+  )
+
 export interface RemoteSnapshot {
   conversation: { id: number; title: string; workspace: string | null }
   messages: StoredMessage[]
