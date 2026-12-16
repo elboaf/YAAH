@@ -361,6 +361,15 @@ _last_tail_eof: threading.Event | None = None
 # delayed-handoff regression test waits on it to prove the POST reached
 # the handoff boundary before the gate opens; production never reads.
 _last_tail_handoff_scheduled: threading.Event | None = None
+# #1223 review round 3 (bot follow-up, test-shape): the most recent LAN
+# tail's handoff-COMPLETION checkpoint - set in _drive_and_signal's
+# finally, after the handoff has fully run (published or refused). The
+# handoff runs via ensure_future/call_soon_threadsafe, so a FIFO probe
+# (a callback queued after it) proves at most that the handoff was
+# SCHEDULED before the probe ran - the bot's point: the assertions
+# after a release could pass before the handoff itself did. Waiting on
+# this event waits on the handoff itself. Production never reads.
+_last_tail_handoff_done: threading.Event | None = None
 
 # #1223 review round 3 (bot follow-up, test-shape): the disconnect test
 # cancels the tail and then releases the RUN so the driver can be
@@ -2396,6 +2405,13 @@ def _server_owned_tail(conversation_id: int, agen):
                 raise
             finally:
                 _ready.set()
+                # #1223 review round 3 (bot follow-up, test-shape): the
+                # handoff-completion checkpoint - set only AFTER the
+                # handoff fully ran (published or refused). A test that
+                # releases the handoff waits on THIS before asserting,
+                # instead of a FIFO probe that only proves scheduling
+                # order. Production never reads.
+                _last_tail_handoff_done.set()
 
         # #1223 review (Minor, test-shape): announce the handoff
         # SCHEDULING boundary - the delayed-handoff regression test
@@ -2408,8 +2424,13 @@ def _server_owned_tail(conversation_id: int, agen):
         # stale set from a previous tail must never exempt THIS tail's
         # handoff; production never sets it.
         global _last_tail_handoff_scheduled, _observing_detached_tail
+        global _last_tail_handoff_done
         _last_tail_handoff_scheduled = threading.Event()
         handoff_scheduled = _last_tail_handoff_scheduled
+        # The completion checkpoint is a FRESH event per tail (a stale
+        # set one from a previous request would false-positive the
+        # wait - the same discipline as the scheduled checkpoint).
+        _last_tail_handoff_done = threading.Event()
         # The test pre-sets the module latch BEFORE the POST; this tail
         # ADOPTS it (the observation shape is per-request, and the
         # handoff closure reads the module global at run time).

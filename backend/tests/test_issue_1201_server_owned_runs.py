@@ -1021,12 +1021,16 @@ async def test_a_decided_ending_never_admits_a_late_driver(
                     timeout=8)
         # The decision has landed; NOW release the handoff.
         gate.set()
-        # Drain the loop before asserting: the probe is queued AFTER
-        # the handoff (FIFO), so when it fires the handoff has run.
-        handoff_ran = threading.Event()
-        primary.call_soon_threadsafe(handoff_ran.set)
-        assert await asyncio.to_thread(handoff_ran.wait, 5), \
-            "the scheduled handoff must run before the loop stops"
+        # Wait for the handoff ITSELF, not a scheduling-order probe:
+        # the bot's point - ensure_future schedules the handoff
+        # separately, so a FIFO callback (call_soon_threadsafe) can
+        # fire before the handoff runs, and these assertions could
+        # pass against a handoff that had not run yet. The completion
+        # checkpoint is set in _drive_and_signal's finally, after the
+        # handoff fully ran (published or refused).
+        assert await asyncio.to_thread(
+            mainmod._last_tail_handoff_done.wait, 5), \
+            "the released handoff must fully run before the assertions"
         # The late handoff must NOT have started a driver: the
         # response_ending flag refused it (the latch exempted detach).
         assert not consumed, \
@@ -1389,15 +1393,24 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
     # checkpoint from a previous request.
     mainmod._observing_detached_tail = None
     mainmod._last_tail_handoff_scheduled = None
+    mainmod._last_tail_handoff_done = None
 
-    # The shutdown gate: stamped with a matching generation identity
-    # (the gate is lifespan-scoped), as the direct-call refusal test
-    # does. The empty-snapshot moment: the handoff is scheduled but has
-    # NOT run - no driver exists in the registry yet.
+    # #1223 review round 3 (bot follow-up, test-shape): the bot's
+    # ordering objection - the previous shape stamped the gate BEFORE
+    # the POST, so the test never proved the demanded sequence
+    # (schedule the handoff -> shutdown runs -> the snapshot is
+    # EMPTY -> the handoff is released). The honest sequence, with the
+    # REAL settlement primitives (the same begin_settlement +
+    # snapshot_for_settlement pair lifespan_teardown runs):
+    #   1. the POST reaches the handoff boundary (primary loop gated),
+    #   2. THIS test invokes the settlement - the gate flips under the
+    #      registry lock with a matching generation identity,
+    #   3. the snapshot is taken and OBSERVED EMPTY (no driver exists
+    #      yet - the handoff is still gated; no claim either),
+    #   4. only then is the handoff released against the closed gate.
+    # A fresh generation identity per run - no stale identity from a
+    # previous test can refuse or leak (the CI-red discipline).
     gen = object()
-    mainmod._teardown_started = True
-    mainmod._teardown_generation = gen
-    mainmod._live_generation = gen
     try:
         async with AsyncClient(transport=ASGITransport(app=app),
                                base_url="http://127.0.0.1:8765") as c:
@@ -1415,10 +1428,36 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
                 await asyncio.sleep(0.01)
             assert scheduled is not None, \
                 "the tail must publish its handoff-scheduling checkpoint"
-            # Release the delayed handoff: it runs against the CLOSED
-            # gate and must refuse before publishing.
+            # (2) The settlement runs NOW - while the handoff is still
+            # gated, i.e. after the schedule, before the release. The
+            # gate flips under the registry lock exactly as
+            # lifespan_teardown does.
+            mainmod._teardown_generation = gen
+            mainmod._live_generation = gen
+            real_runs.begin_settlement(gate_closed=mainmod.teardown_started)
+            # (3) The snapshot is OBSERVED empty: no driver exists yet
+            # (the handoff has not run), so settlement - as it stands
+            # at this instant - has nothing to cancel or await. No
+            # interactive claim either (the handoff never started).
+            remote_snapshot = await real_runs.snapshot_for_settlement()
+            assert remote_snapshot == [], \
+                "the settlement snapshot at the empty-snapshot moment must be empty"
+            entries = [e for e in loop_mod._server_runs.values()
+                       if e.get("task") is not None and not e["task"].done()]
+            assert entries == [], \
+                "no interactive driver may exist at the empty-snapshot moment"
+            assert not loop_mod.agent_is_running(cid), \
+                "no claim may exist at the empty-snapshot moment"
+            # (4) Release the delayed handoff: it runs against the
+            # CLOSED gate and must refuse before publishing.
             gate.set()
             res = await asyncio.wait_for(post_task, timeout=15)
+            # Wait for the handoff ITSELF to have fully run (the
+            # completion checkpoint, set in _drive_and_signal's
+            # finally) before asserting its outcome.
+            assert await asyncio.to_thread(
+                mainmod._last_tail_handoff_done.wait, 5), \
+                "the released handoff must fully run before the assertions"
         assert res.status_code == 200, res.text
         events = await _drain(res)
         # The refused driver ends without a run: the stream ends CLEANLY
@@ -1433,9 +1472,14 @@ async def test_a_delayed_lan_handoff_after_shutdown_is_refused_end_to_end(
         assert not loop_mod.agent_is_running(cid), \
             "no claim may be held after the refusal"
     finally:
+        # begin_settlement stamped the module gate flag AND stored the
+        # provider on the module-level registry singleton. Restore all
+        # of it so a later test's driver is not refused by this test's
+        # stale gate closure (the CI-red discipline: no leaked refusal).
         mainmod._teardown_started = False
         mainmod._teardown_generation = None
         mainmod._live_generation = None
+        real_runs._gate_closed = None
         mainmod._observing_detached_tail = None
         gate.set()
         # Drain the loop before stopping (the probe is queued after any
