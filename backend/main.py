@@ -1844,6 +1844,30 @@ def _server_owned_tail(conversation_id: int, agen):
         def _tail_factory():
             return _same_loop_tail()
 
+        # #1223 review round 3 (bot follow-up): the SAME-LOOP branch
+        # must REFUSE a competing send, not adopt. start_server_run
+        # returns the EXISTING live task for a second caller (the
+        # #1222 adoption shape) - the adopted prompt would never be
+        # consumed (its events ride the other response's queue) and this
+        # stream would end without a busy error when the first task
+        # finished. Refuse as busy on THIS response's queue: the same
+        # contract the LAN handoff's busy branch delivers.
+        from backend.agent.loop import _server_runs
+
+        entry = _server_runs.get(conversation_id)
+        if entry is not None and not entry["task"].done():
+            busy = json.dumps({
+                "type": "error",
+                "message": "a turn is already running in this conversation",
+                "fatal": False,
+                "kind": "busy",
+            }) + "\n"
+
+            async def _busy_tail():
+                yield busy
+
+            return _busy_tail()
+
         task = start_server_run(conversation_id, _tail_factory)
 
         async def _mirror_tail():

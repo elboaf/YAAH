@@ -671,6 +671,47 @@ def _fake_agen_for(cid):
     return _gen()
 
 
+async def test_a_competing_desktop_post_is_refused_busy_not_adopted(
+        _clean_runs, monkeypatch):
+    """#1223 review round 3 (bot follow-up): the SAME-LOOP branch must
+    refuse a competing send, not adopt. Two desktop POSTs can pass the
+    endpoint's running check before either claims (the metadata await
+    window); the second's start_server_run would return the FIRST's
+    live task - the adopted prompt never runs and this stream ends
+    silently when the first finishes. The same-loop branch now checks
+    the live entry and refuses as busy on its own queue, the same
+    contract the LAN handoff delivers."""
+    cid = await create_conversation("1201-desktop-busy")
+    import backend.main as mainmod
+
+    # Seed the RACE state directly: a LIVE driver entry for the
+    # conversation (the first POST won the claim; the second passed the
+    # endpoint check before it registered). The second POST's tail must
+    # refuse as busy - not adopt, not replace.
+    loop_mod._running_convs.add(cid)
+    holder_task = asyncio.ensure_future(asyncio.sleep(30))
+    loop_mod._server_runs[cid] = {"task": holder_task,
+                                  "event": asyncio.Event()}
+
+    # The same-loop branch: no primary loop (the desktop shape).
+    monkeypatch.setattr(mainmod, "_primary_loop", None)
+
+    try:
+        wrapper = mainmod._server_owned_tail(cid, _fake_agen_for(cid))
+        events = [json.loads(chunk) async for chunk in wrapper]
+        assert any(e.get("kind") == "busy" for e in events), \
+            f"the competing send must refuse as busy: {events}"
+        assert not any(e.get("text") for e in events), \
+            "the refused send must not stream the active run's events"
+        # The active driver is preserved (not replaced, not cancelled).
+        assert loop_mod._server_runs[cid]["task"] is holder_task, \
+            "the active driver must survive the refusal"
+    finally:
+        loop_mod._server_runs.pop(cid, None)
+        loop_mod._running_convs.discard(cid)
+        holder_task.cancel()
+
+
 async def test_a_driver_published_during_shutdown_is_refused(_clean_runs, monkeypatch):
     """#1223 review (Major, residual): a driver published DURING
     shutdown settlement escapes it - the snapshot was already taken, so
