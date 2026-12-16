@@ -1554,6 +1554,13 @@ export interface AgentEvent {
     | 'note'
     | 'goal'
     | 'compaction'
+    /** Driver dropped events for a saturated tail (#1222 review). */
+    | 'remote_stream_overflow'
+    /** Confirmed turn closure marker for a SATURATED tail (#1223
+     *  round-3 follow-up): the done/stopped event rode the tap state
+     *  because the queue dropped it. Same confirmed-closure meaning
+     *  as done/stopped - the stale-card retire fires on it. */
+    | 'remote_turn_closed'
   text?: string
   name?: string
   args?: unknown

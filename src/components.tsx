@@ -165,6 +165,18 @@ function bufferKeyFor(conversationId: number | null): string {
   return conversationId === null ? "draft" : String(conversationId)
 }
 
+// #1223 review (Minor): the per-conversation send generation, MODULE
+// level - the component's streamingRef resets on every remount, so a
+// dialog close/reopen cannot see that a newer send started. An
+// overflowed turn's saved-transcript reload is slow; when the user
+// reopens the dialog and sends again, the OLDER reload's response can
+// land after the new send and replace both the send buffer and the
+// transcript cache with a snapshot taken before it - wiping the new
+// turn's optimistic rows while its stream still writes to them. The
+// generation is captured at send time and checked before any reload
+// write: a reload from an older generation is skipped.
+const remoteSendGenerations = new Map<string, number>()
+
 export function hasProviderMarkup(title: string): boolean {
   return /^<system_\w+>/.test(title)
 }
@@ -3104,9 +3116,28 @@ export function RemoteTranscriptDialog({
     const text = composerText.trim()
     if (!text || streamingRef.current || editing || !online) return
     streamingRef.current = true
+    // #1223 review (Minor): stamp this send's generation (module-level,
+    // survives remounts) so reloadSavedTranscript can skip a stale
+    // reload that lands after a newer send started.
+    const sendGeneration = (remoteSendGenerations.get(remoteKey) ?? 0) + 1
+    remoteSendGenerations.set(remoteKey, sendGeneration)
     setSendNote(null)
     const userId = `remote-user-${Date.now()}`
     let asstId = `remote-asst-${Date.now()}`
+    // #1223 review round 3: the ask_user card this send OPENED (the
+    // call id of its first ask_user tool_start). A saturated tap can
+    // drop the matching tool_result, so a queued start drains AFTER
+    // the turn closed and the card would stay open for a dead call -
+    // the clean-completion path retires exactly this card below.
+    // Cleared on answer/tool_result delivery, so a live question of a
+    // NEWER turn is never touched (only this send's own card id).
+    //
+    // #1223 review round 3 (bot follow-up): a SET, not one id - one
+    // turn can ask several questions, and tracking only the first
+    // left the second card visible after completion when both
+    // results were dropped. Every ask_user start this send delivers
+    // joins the set; the completion path retires the whole set.
+    const openedQuestionCallIds = new Set<string>()
     const workspace = remoteConversationWorkspace ?? ""
     useAgent.setState((s) => ({
       messagesByConv: {
@@ -3185,6 +3216,7 @@ export function RemoteTranscriptDialog({
             question?: string
             options?: Array<{ label: string; description?: string }>
           }
+          openedQuestionCallIds.add(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion({
             callId: ev.call_id ?? '',
             question: a.question ?? '',
@@ -3219,10 +3251,44 @@ export function RemoteTranscriptDialog({
           }
         }
         if (ev.name === 'ask_user') {
+          openedQuestionCallIds.delete(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && q.callId === (ev.call_id ?? '') ? null : q))
         }
       } else if (ev.type === 'error') {
         useAgent.getState().setStatus(remoteKey, 'error')
+      } else if (ev.type === 'remote_stream_overflow') {
+        // #1222 review (button-up): the driver dropped events for this
+        // saturated tail. Surface it as a system row so the lost output
+        // is visible instead of a silent gap (#1182's reconcile is the
+        // durable repair path; this row is the immediate notice).
+        useAgent.getState().appendRawMessage(remoteKey, {
+          id: `remote-overflow-${Date.now()}`,
+          role: 'system',
+          content: JSON.stringify({
+            note: 'Some live output was dropped while the transcript was saturated; the saved transcript is authoritative.',
+          }),
+        })
+        // #1223 review (Major): flag the incomplete buffer for
+        // reconciliation - the completion handler reloads the SAVED
+        // transcript instead of caching the gap-ridden stream, and the
+        // send buffer is rebuilt from it so a later send cannot
+        // restore the incomplete rows.
+        overflowSeen = true
+      } else if (ev.type === 'done' || ev.type === 'stopped'
+          // #1223 round-3 follow-up (bot): a saturated tap can drop
+          // the done/stopped event itself; the backend then reports
+          // the CONFIRMED closure on drain (remote_turn_closed, the
+          // tap's own record). Same meaning - a bare EOF still sets
+          // nothing (the retire must not fire on a truncated stream).
+          || ev.type === 'remote_turn_closed') {
+        // #1223 review round 3 (bot follow-up): the CONFIRMED turn
+        // closure marker. streamNdjson returns on EOF, and an early
+        // clean EOF (a truncated response) must NOT read as closure -
+        // a live question would be cleared for a turn still running.
+        // The retire below fires only on this marker; a bare EOF with
+        // no marker leaves the card alone (the failure path already
+        // clears it on a stream error).
+        turnClosedCleanly = true
       }
       setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
     }
@@ -3230,6 +3296,46 @@ export function RemoteTranscriptDialog({
     // stream. Once an event has been delivered the turn started; a later
     // rejection keeps its rows and signals error instead of rolling back.
     let turnStarted = false
+    // #1223 review (Major): a remote_stream_overflow event means the
+    // driver dropped live output - the streamed buffer is INCOMPLETE.
+    // The completion/error handlers below reload the saved transcript
+    // (authoritative) instead of caching the gap, and rebuild the send
+    // buffer from the reload so a later send cannot restore it.
+    let overflowSeen = false
+    // #1223 review round 3 (bot follow-up): set ONLY by the done/stopped
+    // event - the confirmed closure marker. A bare EOF without it is a
+    // truncated response, not a closure: the question retire must not
+    // fire on it (a live question would be cleared mid-turn).
+    let turnClosedCleanly = false
+    const reloadSavedTranscript = async (generation?: number): Promise<ChatMessage[] | null> => {
+      if (!online) return null
+      try {
+        const rows = await getRemoteDeviceMessages(hostId, conversationId)
+        // #1223 review (Minor): a newer send for this conversation has
+        // started while the reload was in flight - its optimistic rows
+        // are already in both stores. Writing this (older) snapshot now
+        // would remove them while the newer stream still writes to its
+        // assistant row. Skip BOTH stores so they stay consistent.
+        if (generation !== undefined
+            && (remoteSendGenerations.get(remoteKey) ?? 0) > generation) {
+          return null
+        }
+        const saved = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
+        // The send buffer (messagesByConv) is what a later send appends
+        // to - update it from the saved transcript too, or the next send
+        // restores the incomplete cached stream over the repair.
+        useAgent.setState((s) => ({
+          messagesByConv: { ...s.messagesByConv, [remoteKey]: saved },
+        }))
+        setTranscript(hostId, conversationId, saved)
+        return saved
+      } catch {
+        // The reload failed (offline/flaky peer): keep the streamed
+        // rows - the overflow system row already says the saved
+        // transcript is authoritative.
+        return null
+      }
+    }
     const onEvent = (ev: { type: string; text?: string; say?: string; name?: string; result?: unknown; args?: unknown }) => {
       turnStarted = true
       applyEvent(ev)
@@ -3248,8 +3354,27 @@ export function RemoteTranscriptDialog({
       if (useAgent.getState().statusByConv[remoteKey] !== 'error') {
         useAgent.getState().setStatus(remoteKey, 'idle')
       }
-      // Persist the streamed rows into the viewer's own transcript cache.
-      setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+      // #1223 review round 3: a CONFIRMED clean closure (the done/
+      // stopped marker - never a bare EOF, which can be a truncated
+      // response) retires ONLY this send's own ask_user cards - a
+      // saturated tap can drop the matching tool_results, so queued
+      // starts drain after the close and the cards would stay open
+      // for calls that no longer accept answers. Call-id scoped (the
+      // SET of ids this send opened): a live question of a newer turn
+      // (a different call id) survives; an answered card (deleted
+      // from the set on tool_result delivery) is a no-op.
+      if (turnClosedCleanly && openedQuestionCallIds.size > 0) {
+        useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
+      }
+      // Persist the streamed rows into the viewer's own transcript
+      // cache - UNLESS the stream overflowed: then the saved
+      // transcript is authoritative and the incomplete buffer must not
+      // be cached (#1223 review).
+      if (overflowSeen) {
+        await reloadSavedTranscript(sendGeneration)
+      } else {
+        setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+      }
     } catch (error) {
       if (turnStarted) {
         // The stream failed mid-turn: preserve what was streamed and mark the
@@ -3257,7 +3382,13 @@ export function RemoteTranscriptDialog({
         useAgent.getState().setStatus(remoteKey, 'error')
         // A question parked when the stream died can never be answered.
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
-        setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+        // #1223 review: an overflowed stream is incomplete - reload the
+        // saved transcript (and the send buffer) instead of caching it.
+        if (overflowSeen) {
+          await reloadSavedTranscript(sendGeneration)
+        } else {
+          setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
+        }
         setSendNote(`Turn failed — ${errorMessage(error)}`)
       } else {
         // The turn never started (offline/409): roll the optimistic rows back

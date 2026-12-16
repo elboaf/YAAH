@@ -56,6 +56,14 @@ def _no_turn(monkeypatch):
 
     async def fake_turn(*args, **kwargs):  # pragma: no cover - must not run
         calls.append((args, kwargs))
+        # #1223 review round 3: the endpoint hands the claim to the
+        # driver (claimed=True) and the REAL runner releases it in its
+        # finally. This stub replaces the runner, so it must release
+        # too - otherwise the claim leaks into later tests (the
+        # registry is process-global).
+        if kwargs.get("claimed"):
+            from backend.agent.remote_run_state import remote_runs
+            await remote_runs.release(args[0], args[1])
         yield '{"type": "done"}\n'
 
     monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
@@ -131,4 +139,9 @@ async def test_saved_online_device_still_reaches_the_runner(_isolate, monkeypatc
             json={"message": "hello", "workspace": "C:/repo"}, headers=HEADERS,
         )
         assert res.status_code == 200, res.text
+        # #1223 review round 3: the endpoint starts a server-owned driver
+        # whose turn releases the claim in its finally. Drain the stream
+        # so the driver runs to settlement and the claim does not leak
+        # into later tests (the registry is process-global).
+        await res.aread()
     assert calls, "a live device's turn must reach the runner"

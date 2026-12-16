@@ -20,6 +20,7 @@ are rejected; byte comparison accepts non-ASCII passphrases.
 
 import asyncio
 import json
+import sys
 import time
 
 import pytest
@@ -622,7 +623,7 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
     import threading
 
     from backend.agent import loop as loop_mod
-    from backend.main import _bridge_run_stream
+    from backend.main import _server_owned_tail
 
     async def fake_run_agent(*_a, **_k):
         loop_mod.register_run_loop(777)
@@ -658,16 +659,59 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
             loop_mod.unregister_run_loop(777)
 
     async def _consume():
-        async for chunk in _bridge_run_stream(fake_with_registration()):
+        async for chunk in _server_owned_tail(777, fake_with_registration()):
+            chunks.append(chunk)
+
+    # #1223 review (Minor): the timeout runs INSIDE `other` - the old
+    # shape timed the AWAIT of a to_thread worker, so a missing EOF left
+    # the worker coroutine running and `other.close()` could raise
+    # 'Cannot close a running event loop' instead of reporting the
+    # timeout. The tail is closed on that loop, the worker is joined,
+    # and only then is the loop closed.
+    async def _run_with_timeout():
+        tail = _server_owned_tail(777, fake_with_registration())
+        try:
+            await aio.wait_for(_drain_tail(tail), timeout=10)
+        finally:
+            await tail.aclose()
+
+    async def _drain_tail(tail):
+        async for chunk in tail:
             chunks.append(chunk)
 
     chunks: list = []
+    worker_box: list = []
+
+    def _run_worker():
+        # The worker thread: run the scenario (timeout inside `other`),
+        # then record the outcome for the join.
+        try:
+            other.run_until_complete(_run_with_timeout())
+        except BaseException as e:  # noqa: BLE001 - reported after join
+            worker_box.append(e)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
     try:
-        await aio.to_thread(other.run_until_complete, _consume())
+        worker.start()
+        # Join the worker with a bounded wait: a scenario that hangs
+        # fails HERE (a clean timeout report), not in other.close().
+        await aio.to_thread(worker.join, 15)
+        assert not worker.is_alive(), \
+            "the worker coroutine must finish (the in-loop timeout fires)"
+        if worker_box:
+            raise worker_box[0]
     finally:
         primary.call_soon_threadsafe(primary.stop)
         await aio.to_thread(thread.join, 5)
-        other.close()
+        # Join first, close second: a still-running worker would make
+        # close() raise instead of reporting the real failure.
+        if worker.is_alive():
+            worker.join(timeout=5)
+        if not other.is_running():
+            other.close()
+        else:
+            # Still running: let the worker's own finally close it.
+            pass
         primary.close()
     assert chunks and 'done' in chunks[-1]
     assert owner_loop_seen and owner_loop_seen[0] is primary, (
@@ -1230,29 +1274,45 @@ async def test_a_peer_can_still_update_unrelated_remote_keys(_clean):
     assert res.status_code == 200
 
 
-async def test_a_full_queue_disconnect_still_releases_the_run(_clean, monkeypatch):
-    """Round-3 review (4796833151): a phone disconnect while the bridge
-    queue is FULL must not strand shutdown. The pump blocks on a bounded
-    put; cancellation exits it, the queue is marked closed, and
-    _shutdown_pump reaches agen.aclose() - the generator's finally runs
-    and the run claim would release. Under the old code this exact
-    sequence hung until the timeout."""
+async def test_a_full_queue_disconnect_detaches_the_tail_not_the_run(_clean, monkeypatch):
+    """#1201 (ADR-0036) inverts the old round-3 guarantee (4796833151):
+    a phone disconnect while the tail queue is FULL must not strand the
+    tail's shutdown (the queue is marked closed and the DONE write has a
+    bounded exit), but the RUN must survive - the driver task on the
+    primary loop keeps consuming the generator to completion, and its
+    finally runs only when the RUN ends, not when the client leaves.
+    Under the pre-#1201 shape this sequence closed the run (the old
+    test asserted exactly that); now it must complete instead."""
     import asyncio as aio
     import threading
 
-    from backend.main import _bridge_run_stream
+    from backend.main import _server_owned_tail
 
     primary = aio.new_event_loop()
-    threading.Thread(target=primary.run_forever, daemon=True).start()
+    # #1223 review: the thread is RETAINED - the finally joins it after
+    # the stop, so close() cannot race a still-running run_forever.
+    primary_thread = threading.Thread(target=primary.run_forever, daemon=True)
+    primary_thread.start()
     monkeypatch.setattr("backend.main._primary_loop", primary)
 
     finally_ran: list = []
+    completed: list = []
+    # #1222 review (Minor): the producer must OUTRUN the bounded queue
+    # (512 slots) so the disconnect genuinely happens against a FULL
+    # tail - the old 300-event source could never fill it, and the test
+    # passed even when a driver stalled only on a full queue. The
+    # producer's own counter is the checkpoint: when it reaches the
+    # capacity the queue is full and the next put parks (backpressure).
+    produced = []
+    produced_at_disconnect: list[int] = []
 
     async def fake_agen():
         try:
-            for i in range(5000):
+            for i in range(700):  # > the 512-slot handoff queue
                 yield f'{{"type": "text", "i": {i}}}' + chr(10)
+                produced.append(i)
                 await aio.sleep(0)
+            completed.append(True)
         finally:
             finally_ran.append(True)
 
@@ -1261,27 +1321,125 @@ async def test_a_full_queue_disconnect_still_releases_the_run(_clean, monkeypatc
     # loop would reject a nested run_until_complete).
     other = aio.new_event_loop()
 
-    async def _scenario():
-        wrapper = _bridge_run_stream(fake_agen())
-        first = await wrapper.__anext__()  # one event through the bridge
-        await aio.sleep(0.5)  # the pump floods the bounded queue and parks
-        await wrapper.aclose()  # the disconnect: teardown must NOT hang
-        return first
+    import backend.main as _main_mod
 
-    first = await aio.wait_for(
-        aio.to_thread(other.run_until_complete, _scenario()), timeout=10
-    )
-    assert "i" in first
-    # The bounded DONE write can take up to 0.5s before the pump unwinds;
-    # poll for the generator's finally instead of a fixed sleep.
-    for _ in range(100):
-        if finally_ran:
-            break
-        await aio.sleep(0.05)
-    assert finally_ran == [True], "the run generator must be closed"
-    primary.call_soon_threadsafe(primary.stop)
-    await aio.sleep(0.1)
-    primary.close()
+    # #1223 review (Minor): the timeout runs INSIDE `other` (the old
+    # shape timed the AWAIT of the to_thread worker - a missing EOF left
+    # the worker running and close() could raise instead of reporting
+    # the timeout), the tail is closed on that loop, and the worker is
+    # joined before the loop closes.
+    result_box: list = []
+    error_box: list = []
+
+    async def _scenario():
+        wrapper = _server_owned_tail(777, fake_agen())
+        try:
+            first = await aio.wait_for(wrapper.__anext__(), timeout=15)
+            # #1222 review (button-up, test-shape): wait for the PARK
+            # checkpoint instead of sleeping - the queue is full AND a
+            # put is genuinely in flight when the checkpoint fires. The
+            # consumer reads only `first`, so nothing drains - the park
+            # is real.
+            # #1222 review (button-up, test-shape, round 2): the
+            # checkpoint is read AFTER the first event (the tail
+            # publishes it when its first bounded put parks), and the
+            # producer-count check moves INSIDE the scenario - before
+            # aclose() - so it proves the queue was full AT DISCONNECT
+            # time, not after the producer ran on.
+            park = _main_mod._last_tail_park
+            assert park is not None, "the tail must publish its park checkpoint"
+            # #1223 review (Minor): the checkpoint result is ASSERTED,
+            # not discarded - a False return (no write parked within
+            # the window) would pass silently, and the producer count
+            # alone does not prove the NEXT write actually parked.
+            parked = await aio.wait_for(aio.to_thread(park.wait, 5.0), timeout=10)
+            assert parked, "the tail's bounded put must reach the park checkpoint"
+            # The checkpoint fired: the queue is full and a put is parked.
+            # Record the count HERE (before the disconnect), not after.
+            produced_at_disconnect.append(len(produced))
+            # #1223 review (Minor): the disconnect itself is bounded -
+            # a teardown that hangs fails as a timeout, not a hung suite.
+            await aio.wait_for(wrapper.aclose(), timeout=10)
+            result_box.append(first)
+        finally:
+            await aio.wait_for(wrapper.aclose(), timeout=10)
+
+    def _run_worker():
+        try:
+            other.run_until_complete(_scenario())
+        except BaseException as e:  # noqa: BLE001 - reported after join
+            error_box.append(e)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
+    worker.start()
+    try:
+        # #1223 review: the join budget must cover the scenario's
+        # sequential in-loop timeouts (15 + 10 + 10), or the join can
+        # expire before the scenario's own bound fires.
+        await aio.to_thread(worker.join, 45)
+        assert not worker.is_alive(), \
+            "the worker coroutine must finish (the in-loop timeout fires)"
+        if error_box:
+            raise error_box[0]
+        first = result_box[0]
+        assert "i" in first
+        # #1222 review (button-up, test-shape): the count is checked AT
+        # DISCONNECT time (recorded inside the scenario before aclose),
+        # not after the producer ran on - the old shape could reach 512
+        # after the disconnect and still pass.
+        assert produced_at_disconnect and produced_at_disconnect[0] >= 512, \
+            "the test must exercise a FULL handoff queue, not a shallow one"
+        # The run must COMPLETE on the primary loop despite the
+        # disconnect. (completed is a plain list - cross-loop safe; the
+        # primary loop is stopped only AFTER this assertion - see the
+        # finally below.)
+        for _ in range(100):
+            if completed:
+                break
+            await aio.sleep(0.05)
+        assert completed, "the driver must consume the run to completion"
+        assert finally_ran == [True], \
+            "the run's finally runs at RUN end, once"
+    finally:
+        # #1223 review: cleanup runs on EVERY path - a worker error, a
+        # join timeout, or a failed assertion below. The primary loop
+        # stays ALIVE until here: the driver task on it keeps consuming
+        # the run, and the completion assertions above must be able to
+        # observe that (a loop stopped before them wedges the driver
+        # mid-drain and reports a false failure). `other` is closed
+        # only after its worker has exited - a running worker would
+        # make close() raise and mask the real failure.
+        if worker.is_alive():
+            worker.join(timeout=5)
+        if not worker.is_alive():
+            other.close()
+        primary.call_soon_threadsafe(primary.stop)
+        # #1223 review: join the primary THREAD after the stop - the
+        # 0.1s sleep does not guarantee run_forever has returned, and
+        # close() under a still-running loop can raise and mask the
+        # original failure. A timed-out join is reported SEPARATELY:
+        # raising inside `finally` would replace an active test
+        # failure as the propagated exception, so the teardown failure
+        # is printed and the original failure (or a clean pass) still
+        # propagates.
+        await aio.to_thread(primary_thread.join, 5)
+        if primary_thread.is_alive():
+            # The loop is STILL RUNNING: close() under it raises and
+            # would mask the original failure - leave the loop open
+            # (the daemon thread dies with the process). The teardown
+            # timeout FAILS the test when no earlier failure is active
+            # (sys.exc_info() in the finally shows the in-flight
+            # exception); when one IS active, it is reported separately
+            # on stderr and the original failure still propagates.
+            if sys.exc_info()[0] is None:
+                raise RuntimeError(
+                    "the primary loop thread did not stop within 5s - "
+                    "the loop was left running (teardown failure)")
+            print("WARNING: the primary loop thread did not stop within "
+                  "5s - the loop was left running (teardown failure)",
+                  file=sys.stderr)
+        else:
+            primary.close()
 
 
 async def test_token_less_image_get_gets_a_structured_denial(_clean, monkeypatch, tmp_path):
@@ -1348,3 +1506,158 @@ def test_heartbeat_persist_throttle_is_per_session(_clean, monkeypatch, tmp_path
     for _ in range(5):
         lan_host._persist_sessions()
     assert writes == [], "an idle heartbeat must not write"
+
+
+async def test_a_slow_reader_still_gets_eof_after_a_full_queue_drains(_clean, monkeypatch):
+    """#1222 review (Major): the LAN handoff's end-of-stream signal must
+    survive a full queue. The pre-fix shape wrote the _DONE sentinel into
+    the bounded 512-slot queue with a 0.5s timeout and dropped it on
+    Full - a driver that finished while the queue was occupied, and a
+    reader paused past the timeout, lost the ONLY end signal and then
+    polled an empty queue forever. Completion is now a flag the reader
+    checks after draining the buffered data; this test reproduces the
+    wedge: flood the queue past capacity, let the run COMPLETE while the
+    reader is away, then resume - the reader must get every buffered
+    event AND a clean end (the generator returns), not a hang."""
+    import asyncio as aio
+    import threading
+
+    from backend.main import _server_owned_tail
+
+    primary = aio.new_event_loop()
+    # #1223 review: the thread is RETAINED - the finally joins it after
+    # the stop, so close() cannot race a still-running run_forever.
+    primary_thread = threading.Thread(target=primary.run_forever, daemon=True)
+    primary_thread.start()
+    monkeypatch.setattr("backend.main._primary_loop", primary)
+
+    import backend.main as _main_mod
+
+    completed: list = []
+    # #1222 review (button-up, test-shape): 513 events, not 700. With
+    # 700 the backpressure keeps the producer parked INSIDE the queue,
+    # so the driver cannot FINISH while the reader is paused - the test
+    # would exercise a different interleaving than the original case
+    # (driver completes with the queue full). 513 = one event read +
+    # 512 slots: the queue fills exactly, the driver finishes, and the
+    # EOF attempt happens while the queue is still full.
+    async def fake_agen():
+        try:
+            for i in range(513):
+                yield f'{{"type": "text", "i": {i}}}' + chr(10)
+                await aio.sleep(0)
+            completed.append(True)
+        finally:
+            pass
+
+    other = aio.new_event_loop()
+    result_box: list = []
+    error_box: list = []
+
+    async def _scenario():
+        wrapper = _server_owned_tail(778, fake_agen())
+        try:
+            # #1223 review: the first read is bounded IN-LOOP (the old
+            # shape awaited it unbounded - a tail that never produced
+            # left the worker running after the join timed out).
+            first = await aio.wait_for(wrapper.__anext__(), timeout=15)
+            # The reader goes away: no one drains the queue while the
+            # driver floods it and then FINISHES (the run completes
+            # entirely while the queue is full - the pre-fix _DONE
+            # write hits QueueFull).
+            # #1223 review (Minor): wait for the run's completion AND
+            # the pump's EOF ATTEMPT (the published checkpoint, set
+            # after the sentinel write + close flag) - NOT the
+            # generator's end, which fires BEFORE the pump tries. A
+            # sentinel-only implementation can no longer pass by
+            # freeing a slot before the attempt.
+            for _ in range(500):
+                if completed and _main_mod._last_tail_eof is not None \
+                        and _main_mod._last_tail_eof.is_set():
+                    break
+                await aio.sleep(0.01)
+            assert _main_mod._last_tail_eof is not None \
+                and _main_mod._last_tail_eof.is_set(), \
+                "the pump's EOF attempt must have happened before the resume"
+            # Resume: drain the tail to its end. The pre-fix shape
+            # blocked here forever (the sentinel was dropped); the
+            # in-loop bound turns a regression into a failure instead
+            # of a hung suite (#1223 review: the drain itself is
+            # bounded ON `other`, not by the worker join alone).
+            got = [first]
+
+            async def _drain():
+                async for item in wrapper:
+                    got.append(item)
+
+            await aio.wait_for(_drain(), timeout=20)
+            result_box.append(got)
+        finally:
+            await aio.wait_for(wrapper.aclose(), timeout=10)
+
+    def _run_worker():
+        try:
+            other.run_until_complete(_scenario())
+        except BaseException as e:  # noqa: BLE001 - reported after join
+            error_box.append(e)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
+    worker.start()
+    try:
+        # #1223 review: the join budget covers the scenario's sequential
+        # in-loop timeouts (15 first-read + 20 drain + 10 aclose).
+        await aio.to_thread(worker.join, 50)
+        assert not worker.is_alive(), \
+            "the worker coroutine must finish (the in-loop timeout fires)"
+        if error_box:
+            raise error_box[0]
+        got = result_box[0]
+        # The reader observed completion: the run finished while it was
+        # away.
+        assert completed, "the run must complete while the reader is paused"
+        # #1223 review (Minor): assert the COMPLETE event sequence -
+        # every buffered event arrived, in order - not just the length
+        # and the last item.
+        expected = [f'{{"type": "text", "i": {i}}}' + chr(10)
+                    for i in range(513)]
+        assert [g.strip() for g in got] == [e.strip() for e in expected], \
+            f"every event must arrive in order (got {len(got)})"
+        assert got[-1].strip().endswith('"i": 512}'), got[-1]
+    finally:
+        # #1223 review: cleanup runs on EVERY path - a worker error, a
+        # join timeout, or a failed assertion above. The primary loop
+        # stays ALIVE until here (the driver task on it keeps consuming
+        # the run; the assertions above must observe that). `other` is
+        # closed only after its worker has exited - a running worker
+        # would make close() raise and mask the real failure.
+        if worker.is_alive():
+            worker.join(timeout=5)
+        if not worker.is_alive():
+            other.close()
+        primary.call_soon_threadsafe(primary.stop)
+        # #1223 review: join the primary THREAD after the stop - the
+        # 0.1s sleep does not guarantee run_forever has returned, and
+        # close() under a still-running loop can raise and mask the
+        # original failure. A timed-out join is reported SEPARATELY:
+        # raising inside `finally` would replace an active test
+        # failure as the propagated exception, so the teardown failure
+        # is printed and the original failure (or a clean pass) still
+        # propagates.
+        await aio.to_thread(primary_thread.join, 5)
+        if primary_thread.is_alive():
+            # The loop is STILL RUNNING: close() under it raises and
+            # would mask the original failure - leave the loop open
+            # (the daemon thread dies with the process). The teardown
+            # timeout FAILS the test when no earlier failure is active
+            # (sys.exc_info() in the finally shows the in-flight
+            # exception); when one IS active, it is reported separately
+            # on stderr and the original failure still propagates.
+            if sys.exc_info()[0] is None:
+                raise RuntimeError(
+                    "the primary loop thread did not stop within 5s - "
+                    "the loop was left running (teardown failure)")
+            print("WARNING: the primary loop thread did not stop within "
+                  "5s - the loop was left running (teardown failure)",
+                  file=sys.stderr)
+        else:
+            primary.close()

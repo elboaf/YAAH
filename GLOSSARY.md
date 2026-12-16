@@ -378,3 +378,17 @@ _Avoid_: "mermaid block" (the fence is mermaid; the renderer is Pele); diagram c
 **Sanitize-then-insert**:
 The one documented exception to the chat markdown renderer's no-raw-HTML stance: a Pele render output is an SVG string built from untrusted mermaid text, so it is parsed in an inert document and verified (single `<svg>` root, no `<script>`, no `<foreignObject>`, no `on*` attributes, SVG-namespace-only elements) before its node is imported into the live DOM. Anything failing verification falls back to the plain code block.
 _Avoid_: "sanitizer" alone (this verifies and rejects; it does not rewrite); dangerouslySetInnerHTML (never used - the node is imported, the string never inserted)
+
+### Code review rounds
+
+**Fix contract**:
+The written specification every Live CodeRabbit finding is fixed from: finding, verified anchor, the bot's claim, the concrete edit, a runnable verification target, and an explicit non-scope. Seeded from the finding's embedded "Prompt for AI Agents" block when one exists (verified like any suggested diff), synthesized in the same shape when not. Shown in full in chat before the fix lands; the thread reply carries only a condensed gist. The close-out greps the actual fix against the contract, not against the plan in the agent's head.
+_Avoid_: "the bot's prompt" (the block is input to the contract, not the contract); TODO note (a contract is verified and audited, not a scratch note)
+
+**Partial round**:
+The close state of a CodeRabbit review round the user stopped mid-work: worked vs deferred reported, every posted verdict stays posted, and the deferred list names what a future round picks up. The full five-item exit checklist applies only to full closes; a partial close checks criteria 1-4 against every VERIFIED finding and moves unworked groups to the deferred list instead of blocking the exit.
+_Avoid_: "abandoned round" (a partial round is an artifact, not a shrug); "incomplete" (the round closed deliberately, by the user's stop)
+
+**Probe**:
+The free CodeRabbit quota check - the PR comment `@coderabbitai reviews remaining?`, which answers with the calling identity's remaining reviews without starting one. The skill's first move before any manual review trigger: the user is asked with the real number attached. Quota is per developer identity with rolling adaptive refill - never framed as a shared repo-wide slot.
+_Avoid_: "rate-limit check" (the probe asks remaining, not limits); manual trigger (the probe never triggers a review)

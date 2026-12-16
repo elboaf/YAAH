@@ -1095,6 +1095,17 @@ def _default_system_prompt(workspace: str = "") -> str:
 # Per-conversation cancellation flags checked between model/tool steps.
 _cancel_events: dict[int, asyncio.Event] = {}
 
+# #1222 review (Major): a Stop that lands BEFORE the run registers its
+# cancel event (the window between prompt save and first-step
+# registration) used to find no event - cancel_agent returned ok:true
+# while the run sailed on, and under #1201 the UI's stream abort only
+# detaches the tail, so nothing stopped the run at all. The server-run
+# driver's own event (start_server_run) covers the window from driver
+# start; this set covers the gap until the run takes over. Keyed per
+# conversation, one-way: a Stop before admission stops the run; the
+# event is never cleared here (the run's own lifecycle pops its entries).
+_pre_admission_stops: set[int] = set()
+
 # ---- owner-loop registry (#988 review M8) -----------------------------------
 # With the LAN thin client, shared agent state can be touched from TWO
 # event loops: the desktop's (primary server) and the LAN listener's
@@ -1466,11 +1477,204 @@ async def _ask_user(
     return {"answer": fut.result()}
 
 
+# #1223 review (Minor): the per-run cancel reservation. The endpoint
+# reserves a run's cancel signal BEFORE the run's first await; a Stop
+# landing in the admission window sets that exact object, and the run
+# adopts it as its own cancel signal when it registers. Keyed by
+# conversation; the reservation lives for one run and is dropped when
+# the run adopts it (its lifecycle finally pops the run's own event).
+_reserved_cancel_events: dict[int, asyncio.Event] = {}
+
+
+def cancel_event_for_run(conversation_id: int) -> asyncio.Event:
+    """Reserve (or reuse) the cancel signal for this conversation's next
+    run. Called by the endpoint BEFORE the first await of the run body:
+    a Stop between the reservation and the run's registration hits the
+    event directly instead of a marker the run might never read."""
+    ev = _reserved_cancel_events.get(conversation_id)
+    if ev is None:
+        ev = asyncio.Event()
+        _reserved_cancel_events[conversation_id] = ev
+    return ev
+
+
+def _drop_reserved_cancel(conversation_id: int,
+                          ev: "asyncio.Event | None") -> None:
+    """Drop a run's reserved cancel signal when the run NEVER STARTED
+    (#1223 round-3 follow-up): a refused admission (lease-held or busy)
+    returns before the claimed body's finally - the pop that kills the
+    reservation with a COMPLETED run never runs. IDENTITY-GUARDED: only
+    when the dict still holds THIS run's event - a concurrent caller's
+    newer reservation must survive a stale refusal's cleanup."""
+    if ev is not None and _reserved_cancel_events.get(conversation_id) is ev:
+        _reserved_cancel_events.pop(conversation_id, None)
+
+
 def cancel_agent(conversation_id: int):
-    """Request cancellation of a running agent turn for this conversation."""
+    """Request cancellation of a running agent turn for this conversation.
+
+    #1222 review (Major): a Stop with NO registered event is not a
+    no-op. Two server-owned signals cover the windows before the run's
+    own event exists: the server-run driver's event (installed by
+    start_server_run BEFORE the run's first step) and, when even the
+    driver has not started, a pre-admission stop marker the run reads at
+    its cancel-event registration. The endpoint keeps returning ok - the
+    request is honoured, not refused.
+
+    #1223 review (Minor): a RESERVED run signal (endpoint reservation,
+    before the claim) outranks the marker - the run adopts its reserved
+    event, so setting it directly closes the marker's discard window.
+    """
     ev = _cancel_events.get(conversation_id)
     if ev is not None:
         marshal_shared(conversation_id, ev.set)
+        return
+    reserved = _reserved_cancel_events.get(conversation_id)
+    if reserved is not None:
+        marshal_shared(conversation_id, reserved.set)
+        return
+    driver_ev = server_run_event(conversation_id)
+    if driver_ev is not None:
+        marshal_shared(conversation_id, driver_ev.set)
+        return
+    _pre_admission_stops.add(conversation_id)
+
+
+# ---- #1201 (ADR-0036): the server-task run driver --------------------------
+# Interactive runs belong to the SERVER, not to an HTTP request. The
+# endpoint starts a driver task that consumes the run to completion (or
+# park); the HTTP stream is a disposable tail that attaches to the run's
+# events and detaches on client disconnect WITHOUT touching the run. The
+# claim-release discipline in run_agent's nested finally is unchanged -
+# what changed is the trigger: the task ends on completion, park,
+# explicit cancel, or lifecycle (shutdown / conversation deletion), never
+# on network silence.
+#
+# The registry is keyed by conversation and holds the driver task plus
+# its cancel event. Entries survive a completed run until the next claim
+# replaces them, so a late tail attach can still resolve the event.
+_server_runs: dict[int, dict] = {}
+
+
+def server_run_event(conversation_id: int) -> asyncio.Event | None:
+    """The current driver task's cancel event, if a driver exists."""
+    entry = _server_runs.get(conversation_id)
+    return entry["event"] if entry else None
+
+
+def server_run_task(conversation_id: int) -> asyncio.Task | None:
+    entry = _server_runs.get(conversation_id)
+    return entry["task"] if entry else None
+
+
+def start_server_run(conversation_id: int, source) -> asyncio.Task:
+    """Own one run on the server: consume ``source`` to completion in a
+    driver task and return the task.
+
+    ``source`` is an async iterator (the run generator) OR an async
+    factory returning one - a factory is needed when the generator must
+    be CREATED on the driver's loop (claim/registration side effects).
+
+    The task's cancel event is installed BEFORE the first step of the run,
+    so an immediate /cancel lands on the event the run will read (the run
+    registers its own cancel event at its first step and would otherwise
+    clobber it). Cancellation of THIS task is the explicit/lifecycle
+    teardown path: it propagates into the generator, whose nested finally
+    releases the claim unconditionally (#1056 discipline).
+
+    The registry entry is published SYNCHRONOUSLY (before this returns),
+    so a cross-loop caller that starts the driver via call_soon_threadsafe
+    still holds the exact task for its completion handle - #1222 review:
+    a missing/lagging registry entry must never be read as completion.
+
+    #1223 review (Major, residual): a driver published DURING shutdown
+    settlement escapes it - the snapshot was already taken, so nothing
+    cancels or awaits it. start_server_run now checks the teardown gate
+    BEFORE publishing: a late caller gets a never-scheduled task that
+    ends immediately (the run's own claim path refuses during teardown
+    anyway - this closes the registry window, not the claim).
+    """
+    loop = asyncio.get_running_loop()
+    # #1223 review (Major, residual): refuse admission during shutdown
+    # settlement - a driver published after the snapshot is never
+    # cancelled or awaited by this shutdown pass. The gate lives in
+    # main (the shutdown owner); a missing module attribute means "not
+    # tearing down" (the pre-gate shape).
+    try:
+        from backend.main import teardown_started as _teardown_started
+        _shutting_down = _teardown_started()
+    except Exception:  # noqa: BLE001 - gate lookup must never kill the run
+        _shutting_down = False
+    if _shutting_down:
+        # A refused driver: the generator chain is NEVER created and
+        # nothing is published. The task completes immediately with no
+        # result - the POST's read loop ends on its own queue's drain
+        # (the same-loop branch) or on its handoff's bounded wait, both
+        # of which treat "the driver task ended without a run" as "no
+        # stream content". Callers never iterate this task's result.
+        async def _refused() -> None:
+            return
+        return loop.create_task(_refused())
+    # #1223 review (Minor): the slot is RESERVED before the task is
+    # scheduled. Two concurrent POSTs for one conversation can both pass
+    # the endpoint's running check; the old shape let the second
+    # start_server_run overwrite the first's registry entry, so a
+    # winner still running was invisible to shutdown settlement. A
+    # second caller now finds the live entry and adopts it instead of
+    # replacing it - one run, one driver, one entry.
+    entry = _server_runs.get(conversation_id)
+    if entry is not None and not entry["task"].done():
+        return entry["task"]
+    event = asyncio.Event()
+
+    async def _drive() -> None:
+        # A callable factory (not itself an async iterator) is CALLED on
+        # the driver's loop; a bare async generator/iterator is consumed.
+        # (A separate name: rebinding the closure parameter would make it
+        # a local for the whole function - UnboundLocalError.)
+        agen = source() if (callable(source) and not hasattr(source, "__aiter__")) else source
+        try:
+            async for _ in agen:
+                if event.is_set():
+                    # An explicit cancel arrived before the run registered
+                    # its own event. The old shape broke here: the driver
+                    # retired while the run's cleanup (claim release,
+                    # terminal event) had not happened yet, and a break
+                    # never advances or closes the source. #1223 review
+                    # (Major): keep CONSUMING - the run reads this event
+                    # at its step boundaries and unwinds on its own terms,
+                    # emitting its terminal event and running its finallys
+                    # to completion. The iteration ends on the generator's
+                    # own StopAsyncIteration; a run that never observes the
+                    # event is bounded by the driver task's cancellation
+                    # (shutdown / explicit stop), which propagates through
+                    # the generator exactly like the old break did.
+                    marshal_shared(conversation_id, event.set)
+        finally:
+            # #1223 review (Major, residual): CLOSE the owned iterator
+            # chain before retiring. A cancellation landing while the
+            # run is suspended at a yield leaves the generator chain
+            # (the tail factory's wrapper around the run generator)
+            # un-closed: its finallys - the claim release, the terminal
+            # event - run only at GC time, so the claim can release
+            # LATER than the driver's retirement. aclose() drives the
+            # chain's own finallys NOW, on the driver's own terms.
+            close = getattr(agen, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001 - teardown best-effort
+                    # Teardown is best-effort: a generator that refuses
+                    # to close (already closed, or raising in its
+                    # finally) must not replace the driver's outcome.
+                    pass
+            # Drop the entry only if no newer driver replaced it.
+            if _server_runs.get(conversation_id, {}).get("task") is asyncio.current_task():
+                _server_runs.pop(conversation_id, None)
+
+    task = loop.create_task(_drive())
+    _server_runs[conversation_id] = {"task": task, "event": event}
+    return task
 
 
 # ---- Message queue + steering (issue #7) ------------------------------------
@@ -3024,6 +3228,13 @@ async def run_agent(
     # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
     # Scheduled runs keep the tape buffer reserved by the scheduler.
     scheduled: bool = False,
+    # #1223 review (Minor): the run's cancel signal, reserved by the
+    # endpoint BEFORE the run's first await. When present, this run uses
+    # THAT event everywhere (its own cancel event, the pre-admission-stop
+    # check, the driver-event inheritance) so a Stop landing anywhere in
+    # the admission window hits the exact signal this run reads - a
+    # marker discarded mid-claim can no longer be missed.
+    cancel_event: "asyncio.Event | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -3031,6 +3242,15 @@ async def run_agent(
     except RemoteProtocolError as error:
         if error.code != "lease_held":
             raise
+        # #1223 review round 3 (bot follow-up): a REFUSED admission
+        # still owns the endpoint's reserved cancel signal - the run
+        # never started, so its lifecycle finally (the pop) never runs.
+        # The reservation is dropped HERE, identity-guarded: only when
+        # the dict still holds THIS run's event (a concurrent caller's
+        # newer reservation must survive). Without this, a Stop that
+        # set the reservation during the refusal window would be
+        # re-adopted by the next turn's reservation and stop it too.
+        _drop_reserved_cancel(conversation_id, cancel_event)
         yield _ndjson(
             {
                 "type": "error",
@@ -3044,6 +3264,9 @@ async def run_agent(
         )
         return
     if not claimed:
+        # Same discipline as the lease refusal above: this run never
+        # started, so the reservation dies here (identity-guarded).
+        _drop_reserved_cancel(conversation_id, cancel_event)
         yield _ndjson(
             {
                 "type": "error",
@@ -3058,6 +3281,22 @@ async def run_agent(
     # AFTER the claim succeeds - a lease-refused or busy attempt must not
     # leave an owner-loop entry for a run that never started, and must
     # not overwrite the live entry of the run that holds the claim.
+    #
+    # #1222 review (Major): consume a pre-admission Stop. A Stop that
+    # landed before this run registered its cancel event (the window
+    # between prompt save and first-step registration, or before the
+    # driver even started) marked the conversation; the run must stop
+    # on the same signal instead of sailing on. Checked right after the
+    # claim - a refused/busy attempt never reaches here and never
+    # consumes the marker.
+    #
+    # #1223 review (Minor): when the endpoint reserved this run's cancel
+    # event, the marker's job is done by the reservation - a Stop that
+    # landed before the reservation set the event directly. The discard
+    # stays (a marker left by a CONCURRENT unreserved caller must not
+    # leak into a later turn), but a stale marker can no longer cancel
+    # a run whose reserved signal was never set.
+    _pre_admission_stops.discard(conversation_id)
     register_run_loop(conversation_id)
     # #1105: stamp this run's generation. A detached spawn records it; when
     # the process exits, the watcher delivers a completion only if the
@@ -3105,6 +3344,7 @@ async def run_agent(
             # not the user's own words and must not reset the session goal
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
+            cancel_event=cancel_event,
         ):
             # Record before publishing so socket and catch-up share the same
             # sequence. Never modify the initiating client's NDJSON line.
@@ -3125,6 +3365,15 @@ async def run_agent(
         scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
+        # #1223 review (Minor, residual): the endpoint's reserved cancel
+        # signal dies WITH the run. A stale entry would be re-adopted by
+        # the NEXT turn's reservation (cancel_event_for_run reuses it) -
+        # a Stop that stopped THIS turn would stop the next one too.
+        _reserved_cancel_events.pop(conversation_id, None)
+        # #1222 review: the run's lifecycle ends - a pre-admission Stop
+        # marker (if any survived to here) must not leak into a later
+        # turn of the same conversation.
+        _pre_admission_stops.discard(conversation_id)
         _steer_flags.pop(conversation_id, None)
         # #1056: a run that ends with tool calls still in flight was torn
         # down mid-tool (stream death, crash, Stop) - persist the trace a
@@ -3190,6 +3439,10 @@ async def _run_agent_claimed(
     # user_text is NOT the user's own words, so it must not replace the
     # durable session goal (the completion verifier's objective).
     continuation: bool = False,
+    # #1223 review (Minor): the endpoint-reserved cancel signal - this
+    # run's cancel event IS that object, so a Stop landing anywhere in
+    # the admission window hits the exact signal registered here.
+    cancel_event: "asyncio.Event | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -3540,6 +3793,26 @@ async def _run_agent_claimed(
     # The cancel event is registered BEFORE setup awaits (issue #389):
     # Stop during setup must find the event.
     cancel_ev = asyncio.Event()
+    # #1201 (ADR-0036): a server-task driver may have installed its own
+    # cancel event before the first step (an explicit /cancel landing in
+    # that window). Inherit its set state so the run unwinds on the same
+    # signal; the registry entry keeps pointing at THIS event from here on.
+    _driver_event = server_run_event(conversation_id)
+    if _driver_event is not None and _driver_event.is_set():
+        cancel_ev.set()
+    # #1222 review (Major): a pre-admission Stop (cancel_agent fired
+    # before this run registered its event) must stop THIS run too -
+    # the driver's event covers the window from driver start; the
+    # marker covers everything before it.
+    if conversation_id in _pre_admission_stops:
+        cancel_ev.set()
+    # #1223 review (Minor): a run whose cancel signal was reserved by
+    # the endpoint uses THAT event - not a fresh one - so a Stop landing
+    # at ANY point of the admission window (before the claim, during it,
+    # or after) hits the exact signal this run reads. The inherited set
+    # states above ride along on the same object.
+    if cancel_event is not None:
+        cancel_ev = cancel_event
     _cancel_events[conversation_id] = cancel_ev
 
     # #852 follow-up (#883): pre-call compaction pass. At turn start, read the
@@ -3768,10 +4041,23 @@ async def _run_agent_claimed(
         try:
             from backend.agent import host_mcp
 
-            host_mcp.ensure_started()  # idempotent; also re-kicks a dead child
-            _host_tail = host_mcp.host_connection_tail_message()
-            if _host_tail:
-                messages.append(_host_tail)
+            # #1222 review (button-up): the teardown gate. A driver
+            # still unwinding past the shutdown's bounded settle window
+            # must not re-kick a service that lifespan_teardown is (or
+            # will be) stopping - skip the tail instead of calling a
+            # stopped service. The gate lives in main (the shutdown
+            # owner); a missing module attribute means "not tearing
+            # down" (the pre-gate shape).
+            try:
+                from backend.main import teardown_started as _teardown_started
+                _shutting_down = _teardown_started()
+            except Exception:  # noqa: BLE001 - gate lookup must never kill the turn
+                _shutting_down = False
+            if not _shutting_down:
+                host_mcp.ensure_started()  # idempotent; also re-kicks a dead child
+                _host_tail = host_mcp.host_connection_tail_message()
+                if _host_tail:
+                    messages.append(_host_tail)
         except Exception:  # noqa: BLE001 — a turn must never die here
             log.warning("host_mcp_tail_failed")
     # Static mode, invoked skills: the this-turn-only instruction bodies ride
