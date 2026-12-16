@@ -50,6 +50,15 @@ class RemoteRunRegistry:
         # thread. The methods are serialized on the GIL by construction:
         # no other coroutine can interleave between two sync statements.
         self._lock = threading.Lock()
+        # #1223 review round 3 (bot follow-up, Major): the shutdown
+        # gate provider, stored by begin_settlement() under the lock.
+        # publish_driver re-reads it under the SAME lock: a settlement
+        # that flipped the gate between admit() and the publish makes
+        # the publish refuse (pop the claim, cancel the not-yet-started
+        # task) instead of leaving a driver the snapshot missed. None
+        # until the first settlement: no shutdown coordination
+        # requested, the publish is free.
+        self._gate_closed: Callable[[], bool] | None = None
 
     async def claim(self, owner_id: str, conversation_id: str) -> bool:
         """Claim one owner-qualified chat; return false if already running."""
@@ -112,17 +121,36 @@ class RemoteRunRegistry:
         settlement's snapshot runs behind this same lock, so the
         driver either lands before the snapshot (settlement settles
         it) or never (the gate refused). Returns False when the claim
-        is gone (best-effort; settlement skips a None task anyway)."""
+        is gone (best-effort; settlement skips a None task anyway).
+
+        #1223 review round 3 (bot follow-up, Major): the gate re-check.
+        admit() released the lock before the driver task existed, so a
+        settlement could flip the gate, snapshot the still-None claim
+        and move on - then the publish lands a driver nobody settles.
+        begin_settlement() now stores the gate provider under the lock;
+        the re-check below reads it under the SAME lock. Closed gate
+        here means the settlement's snapshot already passed this claim:
+        pop the claim (nothing else releases it - the task never ran
+        its first step), cancel the not-yet-started task, and return
+        False so the caller refuses cleanly instead of stranding the
+        run outside settlement."""
         key = self._key(owner_id, conversation_id)
         with self._lock:
             state = self._runs.get(key)
             if state is None:
                 return False
+            if self._gate_closed is not None and self._gate_closed():
+                self._runs.pop(key, None)
+                try:
+                    task.cancel()
+                except Exception:  # noqa: BLE001 - refusal must never raise
+                    pass
+                return False
             state.task = task
             state.loop = loop_ref
             return True
 
-    def begin_settlement(self) -> None:
+    def begin_settlement(self, *, gate_closed: Callable[[], bool] | None = None) -> None:
         """Flip the shutdown gate INSIDE the registry lock and hand the
         lock back for the snapshot (#1223 review round 3, Major).
 
@@ -134,11 +162,22 @@ class RemoteRunRegistry:
         admit() runs after sees the closed gate and refuses. There is
         no window left where a request passed the gate, the snapshot
         missed the claim, and the driver then started.
+
+        #1223 review round 3 (bot follow-up, Major): the gate provider
+        is stored under the SAME lock as the flip. admit() released the
+        lock before the driver task existed, so a settlement could flip
+        the gate, snapshot the still-None claim, and move on - then the
+        request's publish_driver landed a driver nobody settles. The
+        stored provider lets publish_driver re-read the gate under the
+        lock and refuse (pop the claim, cancel the task) instead.
+        ``gate_closed`` is the caller's gate (main.teardown_started);
+        None keeps the pre-provider shape (no gate coordination).
         """
         with self._lock:
             from backend.main import mark_teardown_started
 
             mark_teardown_started()
+            self._gate_closed = gate_closed
 
     async def snapshot_for_settlement(self) -> list[tuple[tuple[str, str], _RunState]]:
         """The settlement's snapshot: the claims as they stand AFTER

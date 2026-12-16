@@ -184,7 +184,16 @@ async def lifespan_teardown() -> None:
     _teardown_generation = _live_generation or object()
     from backend.agent.remote_runner import remote_runs as remote_runs_settle
 
-    remote_runs_settle.begin_settlement()
+    # #1223 review round 3 (bot follow-up, Major): the settlement also
+    # stores the gate provider under the registry lock, so a publish
+    # that lands AFTER this flip (admit ran before it, the driver task
+    # did not exist at the snapshot) re-reads the gate and refuses
+    # instead of stranding a driver outside settlement. The provider is
+    # read at PUBLISH time (not here): inside a lifespan the generation
+    # matches and it reads True; a bare test call stamps a fresh
+    # identity, so it reads False and the publish stays free (the
+    # CI-red discipline - no leaked refusal).
+    remote_runs_settle.begin_settlement(gate_closed=teardown_started)
     _teardown_started = True
     entries = [e for e in loop_cleanup._server_runs.values()
                if e.get("task") is not None and not e["task"].done()]
@@ -1996,6 +2005,25 @@ def _server_owned_tail(conversation_id: int, agen):
     # the handoff published no driver - a local of _tail_stream was a
     # free variable there and raised NameError on the busy path.
     busy_refused = threading.Event()
+    # #1223 review round 3 (bot follow-up, Major): the ADMISSION lock.
+    # The handoff's detach-check + busy-check + driver-start (the
+    # primary thread) and the pump's exhaustion decision (the caller
+    # thread) are two decisions about the SAME response that must not
+    # interleave: the GIL can deschedule the primary thread between the
+    # detach check and start_server_run, letting the pump time out,
+    # raise, and detach in the gap - then the driver starts anyway, an
+    # orphaned turn with no reader. One lock makes [check+start] and
+    # [timeout-decision] mutually exclusive. Held only for the
+    # synchronous check/start (no await inside), the same discipline as
+    # the registry's threading lock.
+    admission_lock = threading.Lock()
+    # Set by the pump UNDER the lock when it decides to end this
+    # response with the exhaustion error, BEFORE the raise. The error
+    # crosses the queue and detach propagates through the cleanup chain
+    # asynchronously - a window where the tail is ending but detach is
+    # not yet set. The admission reads this flag as an absolute stop (no
+    # latch exception): once the response is decided, no driver starts.
+    response_ending = threading.Event()
     # #1222 review (button-up, test-shape): the park checkpoint. Set
     # the first time a put finds the queue FULL and starts waiting -
     # the test that proves the prompt-exit waits on THIS, not on a
@@ -2106,9 +2134,26 @@ def _server_owned_tail(conversation_id: int, agen):
                 # stream cleanly (the busy line is on the queue; the
                 # detach refusal closed it) - never read that as the
                 # exhaustion error below.
-                if busy_refused.is_set():
-                    return
-                task = task_cell[0] if task_cell else None
+                #
+                # #1223 review round 3 (bot follow-up, Major): the
+                # exhaustion DECISION runs under the tail's ADMISSION
+                # LOCK, serialized against the handoff's [check+start].
+                # The decision sets response_ending UNDER the lock,
+                # before the raise: the error crosses the queue and
+                # detach propagates through the cleanup chain
+                # asynchronously - without the flag the handoff could
+                # admit a driver in that gap (the bot's race: the GIL
+                # switches between the detach check and the driver
+                # start). The raise stays OUTSIDE the lock (the error
+                # crosses the queue; the lock is never held across an
+                # await - the sentinel wait above is deliberately
+                # outside too).
+                with admission_lock:
+                    if busy_refused.is_set():
+                        return
+                    task = task_cell[0] if task_cell else None
+                    if task is None:
+                        response_ending.set()
                 if task is None:
                     raise RuntimeError(
                         "server-run driver task not published within the handoff window")
@@ -2285,28 +2330,51 @@ def _server_owned_tail(conversation_id: int, agen):
             # ends - nothing later needs starting). The latch is the
             # MODULE global (the test pre-sets it before the POST; the
             # tail publishes a fresh one per request below).
-            if detach.is_set() and not (
-                    _observing_detached_tail is not None
-                    and _observing_detached_tail.is_set()):
-                driver_task.append(None)
-                busy_refused.set()
-                return
-            entry = _server_runs.get(conversation_id)
-            if entry is not None and not entry["task"].done():
-                busy = json.dumps({
-                    "type": "error",
-                    "message": "a turn is already running in this conversation",
-                    "fatal": False,
-                    "kind": "busy",
-                }) + "\n"
-                try:
-                    q.put_nowait(busy)
-                except queue.Full:
-                    pass
-                driver_task.append(None)
-                busy_refused.set()
-                return
-            driver_task.append(start_server_run(conversation_id, _tail_factory))
+            # #1223 review round 3 (bot follow-up): the admission
+            # decision (detach/busy check + driver start) runs under the
+            # TAIL's ADMISSION LOCK - one critical section, no await
+            # inside (the same discipline as the registry's threading
+            # lock). The bot's follow-up race: the GIL can deschedule
+            # the primary thread BETWEEN the detach check and
+            # start_server_run, letting the caller loop time the sentinel
+            # out, raise the exhaustion error and detach in the gap -
+            # then the driver starts anyway, an orphaned turn with no
+            # reader. The lock makes [check+start] mutually exclusive
+            # with the pump's exhaustion decision (which sets
+            # ``response_ending`` under the SAME lock before raising),
+            # so a decided-to-end response can never admit a driver.
+            #
+            # ``response_ending`` is the ABSOLUTE stop (no latch
+            # exception): once the pump has decided the response ends
+            # with the exhaustion error, a driver must never start -
+            # that decision post-dates any client disconnect this
+            # handoff could honour. The detach refusal itself still
+            # honours the observation latch below (the test-shape
+            # exception; production never sets it).
+            with admission_lock:
+                if (response_ending.is_set()
+                        or (detach.is_set()
+                            and not (_observing_detached_tail is not None
+                                     and _observing_detached_tail.is_set()))):
+                    driver_task.append(None)
+                    busy_refused.set()
+                    return
+                entry = _server_runs.get(conversation_id)
+                if entry is not None and not entry["task"].done():
+                    busy = json.dumps({
+                        "type": "error",
+                        "message": "a turn is already running in this conversation",
+                        "fatal": False,
+                        "kind": "busy",
+                    }) + "\n"
+                    try:
+                        q.put_nowait(busy)
+                    except queue.Full:
+                        pass
+                    driver_task.append(None)
+                    busy_refused.set()
+                    return
+                driver_task.append(start_server_run(conversation_id, _tail_factory))
 
         async def _drive_and_signal() -> None:
             # The handoff both branches schedule: run it, then wake the
@@ -5501,7 +5569,7 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     # the terminal state from this response.
     tail_q, tail_tap = attach_remote_turn_tap(owner_id, conversation_id)
 
-    start_remote_server_turn(
+    driver = start_remote_server_turn(
         owner_id, conversation_id, body.message, workspace,
         # #132: a client-supplied bare id would route ambient on the
         # owner machine — qualify it against the local config.
@@ -5512,6 +5580,18 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
         # even when the turn finishes before the pump ever looks.
         pre_attached=tail_q,
     )
+    if driver is None:
+        # #1223 review round 3 (bot follow-up, Major): the shutdown gate
+        # closed between admit() and the driver publish - publish_driver
+        # re-checked the gate under the registry lock and refused (claim
+        # popped, the not-yet-started task cancelled), so this turn would
+        # run outside settlement. Refuse cleanly: detach the tap this
+        # response was about to stream and answer the shutdown status.
+        # The refusal itself released the claim; no driver ever ran.
+        from backend.agent.remote_runner import detach_remote_turn_tap
+
+        detach_remote_turn_tap(owner_id, conversation_id, tail_q, tail_tap)
+        raise HTTPException(status_code=503, detail="server is shutting down")
 
     async def _tail_remote():
         # The initiating client's tail: read the pre-attached queue. A

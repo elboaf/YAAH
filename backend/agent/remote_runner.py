@@ -583,8 +583,14 @@ def start_remote_server_turn(
     # attribute - so module-level stubs cannot leak across tests.
     _turn_factory=None,
     pre_attached: asyncio.Queue | None = None,
-) -> asyncio.Task:
+) -> asyncio.Task | None:
     """Own one remote-owned turn on the server and return the driver task.
+
+    Returns ``None`` when the shutdown gate closed between the caller's
+    admit() and the driver publish (#1223 review round 3 bot follow-up):
+    publish_driver re-checks the gate under the registry lock and refuses
+    (claim popped, the not-yet-started task cancelled). The caller must
+    then refuse cleanly instead of streaming a driver that will not run.
 
     The caller has already claimed the slot (admit); the
     runner is invoked with claimed=True and releases exactly once in its
@@ -687,8 +693,15 @@ def start_remote_server_turn(
     # a missing method must never kill the driver (settlement skips a
     # None task anyway - the production shape is best-effort).
     _publish = getattr(remote_runs, "publish_driver", None)
-    if _publish is not None:
-        _publish(owner_id, conversation_id, task, loop)
+    if _publish is not None and not _publish(owner_id, conversation_id, task, loop):
+        # #1223 review round 3 (bot follow-up, Major): the registry
+        # refused the publish - the shutdown gate closed between the
+        # caller's admit() and here (publish_driver re-checks the gate
+        # under its lock, pops the claim and cancels the not-yet-
+        # started task, so nothing else releases the claim). Refuse:
+        # no driver, no stream. The caller detaches its tap and
+        # answers the shutdown status.
+        return None
     # Surface driver failures once (a failed turn already yields its own
     # error event; this only keeps an unexpected exception from logging
     # as "never retrieved" at GC time).
