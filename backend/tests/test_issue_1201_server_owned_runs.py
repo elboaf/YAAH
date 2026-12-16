@@ -856,6 +856,104 @@ async def test_delayed_primary_handoff_still_streams_all_events(_clean_runs, mon
         primary.close()
 
 
+async def test_a_disconnect_during_the_handoff_wait_releases_the_run(
+        _clean_runs, monkeypatch):
+    """#1223 review round 3 (bot follow-up): the LAN handoff's sentinel
+    wait (_ready.wait) is inside the cleanup scope, so a client
+    disconnect landing there reaches the finally: detach is set (the
+    driver's later puts return without waiting) and the pump, if it was
+    created, is cancelled. The pre-fix shape left the waits outside, and
+    a cancellation landing there skipped BOTH - a driver filling the
+    512-slot queue parked with no reader while holding its claim. This
+    test cancels the tail while the handoff wait is pending, then lets
+    the run emit PAST the queue capacity and checks the driver reaches
+    completion and the claim releases."""
+    cid = await create_conversation("1201-handoff-disconnect")
+    import backend.main as mainmod
+
+    primary = asyncio.new_event_loop()
+    # The gate: the primary thread waits HERE before entering
+    # run_forever - the handoff is SCHEDULED but cannot run, so the
+    # tail is genuinely parked in its _ready.wait when the cancel lands.
+    gate = threading.Event()
+
+    def _run_primary():
+        asyncio.set_event_loop(primary)
+        gate.wait(timeout=15)
+        primary.run_forever()
+
+    thread = threading.Thread(target=_run_primary, daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+
+    started = asyncio.Event()
+    release_run = asyncio.Event()
+    completed = asyncio.Event()
+    emitted_past_capacity = asyncio.Event()
+
+    async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
+        assert loop_mod.try_begin_run(conversation_id), "the stub run must claim"
+        try:
+            started.set()
+            # Hold until the test releases: the tail is cancelled while
+            # the handoff wait is pending (the driver has not started).
+            await release_run.wait()
+            # Emit PAST the 512-slot queue: with a detached tail the
+            # puts must drop (not park), and the run must reach its end.
+            for i in range(600):
+                yield '{"type": "text", "text": "flood %d"}\n' % i
+                if i == 511:
+                    emitted_past_capacity.set()
+            yield '{"type": "done"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+            completed.set()
+
+    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+
+    try:
+        mainmod._last_tail_handoff_scheduled = None
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            post_task = asyncio.create_task(c.post(
+                f"/api/agent/{cid}",
+                json={"message": "go", "workspace": ""}))
+            # Wait for THIS request's handoff-scheduling checkpoint: the
+            # tail has scheduled the handoff and is now parked in the
+            # sentinel wait (the primary thread is still gated).
+            scheduled = None
+            for _ in range(200):
+                scheduled = mainmod._last_tail_handoff_scheduled
+                if scheduled is not None and scheduled.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert scheduled is not None, \
+                "the tail must publish its handoff-scheduling checkpoint"
+            # The client abandons the stream WHILE the handoff wait is
+            # pending: the cancellation must reach the cleanup scope.
+            post_task.cancel()
+            try:
+                await post_task
+            except asyncio.CancelledError:
+                pass
+            # Release the run: the driver (once the handoff runs) emits
+            # past the queue capacity against a DETACHED tail - the puts
+            # drop, the run completes, the claim releases.
+            release_run.set()
+            gate.set()
+            await asyncio.wait_for(emitted_past_capacity.wait(), timeout=15)
+            await asyncio.wait_for(completed.wait(), timeout=15)
+
+        assert not loop_mod.agent_is_running(cid), \
+            "the claim must release after a disconnect during the handoff wait"
+    finally:
+        gate.set()
+        release_run.set()
+        primary.call_soon_threadsafe(primary.stop)
+        await asyncio.to_thread(thread.join, 5)
+        primary.close()
+
+
 async def test_stop_before_cancel_event_registration_stops_the_run(_clean_runs, monkeypatch):
     """#1222 review (Major): a Stop that lands before the run registers
     its cancel event must still stop the run. The pre-fix shape found no
