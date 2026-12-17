@@ -1695,6 +1695,23 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     from backend.agent.loop import cancel_event_for_run
 
     run_cancel = cancel_event_for_run(conversation_id)
+    # #1229 review round 16 (CodeRabbit minor, main.py:2026): the LAN
+    # admission's refusal raises below leave the run's RESERVED cancel
+    # event in place - the run never entered the driver's lifecycle,
+    # so the pop that kills the reservation never runs; the next POST
+    # reuses the event (cancel_event_for_run) and a Stop aimed at the
+    # refused request stopped that NEW turn. Identity-guarded, and
+    # skipped when a live competitor re-used the event.
+    def _drop_reservation() -> None:
+        from backend.agent.loop import (
+            _drop_reserved_cancel, agent_is_running, server_run_task,
+        )
+        if agent_is_running(conversation_id):
+            return
+        _task = server_run_task(conversation_id)
+        if _task is not None and not _task.done():
+            return
+        _drop_reserved_cancel(conversation_id, run_cancel)
     # #1229 review (Major): the claim verdict signal. The run body
     # records its claim/refusal here before its first yield; the
     # admission wait below reads it so a refused turn (a remote edit
@@ -1841,9 +1858,11 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         verdict = start_server_run(conversation_id, _run_factory,
                                    entry_out=_entry_out)
         if verdict is RUN_BUSY:
+            _drop_reservation()
             raise HTTPException(
                 status_code=409, detail="conversation already running")
         if verdict is RUN_SHUTTING_DOWN:
+            _drop_reservation()
             raise HTTPException(
                 status_code=503, detail="server is shutting down")
         # #1229 review: await the CLAIM verdict only (the claim is the
@@ -2005,6 +2024,7 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         # (shutdown): the run cannot bind there; refuse honestly.
         with admission_lock:
             admission["claimed"] = True
+        _drop_reservation()
         raise HTTPException(
             status_code=503, detail="server is shutting down")
     try:
@@ -2034,12 +2054,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             if verdict_slot:
                 verdict = verdict_slot[0]
                 if isinstance(verdict, BaseException):
+                    _drop_reservation()
                     raise HTTPException(
                         status_code=500,
                         detail=f"could not start the run: {verdict}")
             else:
                 return {"run_started": True}
         if _timeout_claims_admission():
+            _drop_reservation()
             raise HTTPException(
                 status_code=503, detail="server did not confirm the run start")
         # The decision is ALREADY claimed - a winner paused past the
@@ -2058,11 +2080,13 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
                 break
             await asyncio.sleep(_RUN_START_VERDICT_TIMEOUT / 100)
         if not verdict_slot:
+            _drop_reservation()
             raise HTTPException(
                 status_code=503,
                 detail="server did not confirm the run start")
         verdict = verdict_slot[0]
         if isinstance(verdict, BaseException):
+            _drop_reservation()
             raise HTTPException(
                 status_code=500,
                 detail=f"could not start the run: {verdict}")
@@ -2071,14 +2095,17 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     except Exception as e:  # noqa: BLE001 - the handoff failed on the primary
         with admission_lock:
             admission["claimed"] = True
+        _drop_reservation()
         raise HTTPException(
             status_code=500, detail=f"could not start the run: {e}")
     # The verdict arrived: the handoff won the decision (it only runs
     # under a claimed admission), so no further state change is needed.
     if verdict is RUN_BUSY:
+        _drop_reservation()
         raise HTTPException(
             status_code=409, detail="conversation already running")
     if verdict is RUN_SHUTTING_DOWN:
+        _drop_reservation()
         raise HTTPException(
             status_code=503, detail="server is shutting down")
     # #1229 review round 6: the cross-loop twin of the same-loop

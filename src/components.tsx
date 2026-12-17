@@ -3046,6 +3046,22 @@ export function RemoteTranscriptDialog({
   const [sendNote, setSendNote] = useState<string | null>(null)
   const streamingRef = useRef(false)
 
+  // #1229 review round 16 (CodeRabbit minor, components.tsx:3380):
+  // the dialog OWNS the live-run subscription its sends create.
+  // The send's finally leaves only the LISTENER (the run keeps going
+  // server-side); the KEY itself stayed in the hub's reconnect set
+  // otherwise - each remote chat used for a send stayed subscribed
+  // forever and was re-requested on every reconnect. One consumer
+  // seat per active send: released when the send ends or the dialog
+  // unmounts (the release is idempotent).
+  const dialogSubsRef = useRef(false)
+  useEffect(() => () => {
+    if (dialogSubsRef.current) {
+      dialogSubsRef.current = false
+      hubUnsubscribe(remoteHubKey(hostId, conversationId))
+    }
+  }, [hostId, conversationId])
+
   // ---- #1183: live-follow (poll-bridge) ----------------------------------
   // A peer-started run (phone, another desktop) has no stream into this
   // dialog - the RemoteRunWatcher deliberately skips the ON-SCREEN remote
@@ -3390,6 +3406,11 @@ export function RemoteTranscriptDialog({
           resolve()
         }
       })
+      // #1229 review round 16: the DIALOG owns this subscription
+      // (one consumer seat per active send; released on close).
+      if (!dialogSubsRef.current) {
+        dialogSubsRef.current = true
+      }
       hubSubscribe(hubKey)
     })
       // #1229 review round 16 (CodeRabbit, components.tsx:3409): a
@@ -3657,6 +3678,10 @@ export function RemoteTranscriptDialog({
       // send-end drop would detach the open remote chat until reconnect.
       offHub()
       offReconnect()
+      // #1229 review round 16: the send's seat goes with it (the
+      // dialog-owned release; the run keeps going server-side).
+      dialogSubsRef.current = false
+      hubUnsubscribe(remoteHubKey(hostId, conversationId))
       streamingRef.current = false
     }
   }
@@ -7127,6 +7152,11 @@ export function RunHubMirror() {
             // the wait ends, so a null here means answered or never
             // asked.
             const pq = tape?.pending_question
+            // #1229 review round 16: a read that began before this
+            // client's last question-lane write is stale - skip both
+            // the replace and the clear.
+            const qReadAt = Date.now()
+            const questionSnapshotStale = (useAgent.getState().questionLaneAt[key] ?? 0) > qReadAt
             if (pq === null) {
               st2.setPendingQuestion((q) => q?.convKey === key ? null : q)
             }
@@ -7136,7 +7166,7 @@ export function RunHubMirror() {
                 options?: Array<{ label: string; description?: string }>
               }
               const existing = useAgent.getState().pendingQuestions[key]
-              if (!existing || existing.callId !== pq.call_id) {
+              if ((!existing || existing.callId !== pq.call_id) && !questionSnapshotStale) {
                 st2.setPendingQuestion({
                   callId: pq.call_id,
                   question: a.question ?? '',
@@ -10855,8 +10885,15 @@ export function Composer({
         // the #1182 mid-run subscriber contract).
         const pq = res.pending_question
         const existing = useAgent.getState().pendingQuestions[key]
+        // #1229 review round 16 (bot additional comment, 3444): a
+        // snapshot read that began BEFORE this client's last question-
+        // lane write (the hub cleared A and opened B) is stale - it
+        // must not replace or clear the newer live card.
+        const qReadAt = Date.now()
+        const laneAt = useAgent.getState().questionLaneAt[key] ?? 0
+        const questionSnapshotStale = laneAt > qReadAt
         if (pq && typeof pq.call_id === 'string' && pq.call_id) {
-          if (!existing || existing.callId !== pq.call_id) {
+          if ((!existing || existing.callId !== pq.call_id) && !questionSnapshotStale) {
             useAgent.getState().setPendingQuestion({
               callId: pq.call_id,
               question: pq.args?.question ?? '',
@@ -10864,7 +10901,7 @@ export function Composer({
               convKey: key,
             })
           }
-        } else if (existing) {
+        } else if (existing && !questionSnapshotStale) {
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === key ? null : q))
         }
         // #1229 review round 16: the pending APPROVAL/PLAN gate hydrates

@@ -2351,3 +2351,54 @@ async def test_a_second_window_timeout_never_follows_with_a_late_start(
     # second-window winner lost the admission to the expired 503.)
     assert len(started_runs) == 1, started_runs
     assert loop_mod._server_runs.get(cid) is None
+
+
+@pytest.mark.asyncio
+async def test_expired_lan_admission_leaves_no_cancel_reservation(
+        _clean_runs, monkeypatch):
+    """#1229 review round 16 (CodeRabbit minor, main.py:2026): a Stop
+    pressed while the LAN POST waits for the primary loop reserves the
+    cancel event and sets it; when the admission EXPIRES (503), the
+    refused request must not leave that event in place - the next POST
+    reuses it (cancel_event_for_run) and a Stop aimed at the refused
+    request would stop the NEW turn. The refusal path drops its
+    reservation (identity-guarded, skipped when a live competitor has
+    re-used the event)."""
+    import backend.main as mainmod
+    from backend.agent.loop import _reserved_cancel_events
+
+    cid = await create_conversation("1229-lan-expiry-reservation")
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # The handoff never lands on the primary loop (a wedged primary):
+    # the admission expires and the endpoint answers 503.
+    monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.5)
+
+    # The handoff never lands on the primary loop (a wedged primary:
+    # call_soon_threadsafe dropped): the admission's first wait
+    # expires, the winner-task liveness check finds no driver, and
+    # the timeout claims the decision - the endpoint answers 503.
+    primary.call_soon_threadsafe = lambda *args, **kwargs: None
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await asyncio.wait_for(
+            c.post(f"/api/agent/{cid}",
+                   json={"message": "go", "workspace": ""}),
+            timeout=15,
+        )
+        assert res.status_code == 503, res.text
+
+    # The refusal left no reservation behind: the next POST reserves a
+    # FRESH event - a Stop aimed at the refused request cannot reach it.
+    for _ in range(200):
+        if cid not in _reserved_cancel_events:
+            break
+        await asyncio.sleep(0.01)
+    assert cid not in _reserved_cancel_events,         "the expired admission must drop its reserved cancel signal"

@@ -310,6 +310,12 @@ interface AgentState {
 
   /** Question the agent is currently waiting on, per conversation (keyed by
    *  convKey). Multiple chats can each have one waiting. */
+  /** #1229 review round 16: when THIS client last changed the
+   *  conversation's question lane (a set, an answer, or a clear -
+   *  every write through setPendingQuestion/syncTapeQuestion). A
+   *  tape read that started BEFORE this stamp is stale: it must not
+   *  replace or clear a newer live card. */
+  questionLaneAt: Record<string, number>
   pendingQuestions: Record<string, PendingQuestion>
   setPendingQuestion: (q: PendingQuestion | null | ((prev: PendingQuestion | null) => PendingQuestion | null)) => void
   /** #93: apply one tapeQuestionAction from the scheduled-run tape poll.
@@ -902,13 +908,15 @@ export const useAgent = create<AgentState>((set, get) => ({
   setPreviewPath: (previewPath) => set({ previewPath }),
   lightboxSrc: null,
   setLightboxSrc: (lightboxSrc) => set({ lightboxSrc }),
+  questionLaneAt: {},
   pendingQuestions: {},
   setPendingQuestion: (q) =>
-    set((s) => ({ pendingQuestions: applyPending(s.pendingQuestions, q) })),
+    set((s) => ({ pendingQuestions: applyPending(s.pendingQuestions, q), questionLaneAt: { ...s.questionLaneAt, [q && typeof q !== 'function' ? q.convKey : '']: Date.now() } })),
   syncTapeQuestion: (action) => {
     if (!action) return
     if (action.op === 'set') {
       set((s) => ({
+        questionLaneAt: { ...s.questionLaneAt, [action.convKey]: Date.now() },
         pendingQuestions: applyPending(s.pendingQuestions, {
           callId: action.callId,
           question: action.question,
@@ -918,6 +926,7 @@ export const useAgent = create<AgentState>((set, get) => ({
       }))
     } else {
       set((s) => ({
+        questionLaneAt: { ...s.questionLaneAt, [action.convKey]: Date.now() },
         pendingQuestions: applyPending(s.pendingQuestions, (q) =>
           q && q.convKey === action.convKey ? null : q,
         ),
