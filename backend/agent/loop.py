@@ -29,6 +29,7 @@ from typing import AsyncIterator
 
 from backend.agent import model_client
 from backend.agent import slotcache
+from backend.db import database as database
 from backend.agent import extract as extract_mod
 from backend.agent import verify
 from backend.agent import compaction as _compaction_mod
@@ -2908,7 +2909,14 @@ def _replay_rows(
                 and tcs[0].get("id")
                 and tcs[0].get("function")
             ):
-                m["tool_calls"] = tcs
+                # #1232: last line of defense at the seam where every
+                # request (and every remote turn) is built - a row persisted
+                # before #1058's persist sanitizer, or by any future
+                # persist-path gap, must not poison every resume of the
+                # conversation. Valid args are returned untouched.
+                m["tool_calls"] = [
+                    database.repair_tool_call_args(tc) for tc in tcs
+                ]
                 valid_call_ids.update(tc.get("id", "") for tc in tcs if tc.get("id"))
             out.append(m)
         elif role == "tool":
@@ -6097,6 +6105,13 @@ async def _run_agent_claimed(
                 tc for tc in spawn_calls if tc.get("id", "") in _lg_deny_calls
             ]:
                 spawn_calls.remove(_spawn_deny)
+                # #1233 review: the assistant message shares this dict -
+                # without the repair its raw (malformed or empty) args
+                # ride the follow-up request.
+                _repaired = database.repair_tool_call_args(_spawn_deny)
+                if _repaired is not _spawn_deny:
+                    _spawn_deny.clear()
+                    _spawn_deny.update(_repaired)
                 _lg_state.note_denied()
                 _sd_summary = {
                     "error": _lg_state.deny_message(_lg_act_verdict or {})
@@ -6215,9 +6230,24 @@ async def _run_agent_claimed(
                 # returned to the model. Keep a safe empty payload for the
                 # parent-tool recorder when JSON decoding fails.
                 args = {}
+                # #1233 review: repair EMPTY arguments before decoding -
+                # "" decodes fine here (execution must keep seeing {}) but
+                # the provider's ingress parser refuses it, so this repair
+                # cannot ride the decode exception. Genuinely malformed
+                # args stay on the except path below (its lenient advice +
+                # round-1 repair are unchanged).
+                if not tc["function"].get("arguments"):
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                 try:
                     args = json.loads(tc["function"]["arguments"] or "{}")
-                except json.JSONDecodeError as e:
+                except (json.JSONDecodeError, RecursionError) as e:
+                    # RecursionError: a deeply nested args string blows the
+                    # C decoder's stack (the replay seam already handles it
+                    # via the repair helper) - take the malformed path, do
+                    # not crash the turn.
                     if finish_reason == "length":
                         # The model hit its output cap mid-arguments; telling
                         # it "invalid JSON" makes it retry the identical call
@@ -6232,6 +6262,19 @@ async def _run_agent_claimed(
                         }
                     else:
                         result = {"error": f"Invalid JSON arguments: {e}"}
+                    # #1232: the cut call's RAW args are still in this
+                    # step's in-memory assistant message, and the follow-up
+                    # request embeds them - a --jinja llama.cpp parses
+                    # history tool_calls[].arguments at ingress and 500s
+                    # the whole request (~0.02s, before any generation), so
+                    # the advice above could never land. Repair THIS copy
+                    # the same way the persist sanitizer repairs the row
+                    # (#1058): the model sees the error result, not a
+                    # poisoned history.
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                 else:
                     # #445/#1088: measure once, at the source - the wall
                     # clock the tool ran under, stamped onto the result
@@ -6317,7 +6360,7 @@ async def _run_agent_claimed(
                             _n = _tc["function"]["name"]
                             try:
                                 _a = json.loads(_tc["function"]["arguments"] or "{}")
-                            except json.JSONDecodeError:
+                            except (json.JSONDecodeError, RecursionError):
                                 _a = {"error": "Invalid JSON arguments"}
                             # #1088: the execution stamp belongs HERE -
                             # immediately before this member runs, after
@@ -6362,7 +6405,11 @@ async def _run_agent_claimed(
                                 _c_args = json.loads(
                                     _c["function"]["arguments"] or "{}"
                                 )
-                            except json.JSONDecodeError:
+                            except (json.JSONDecodeError, RecursionError):
+                                # RecursionError: deep-nested args blow the
+                                # C decoder's stack - the announcement must
+                                # not crash the turn before the member's
+                                # own malformed-args path runs.
                                 _c_args = {}
                             _track_tool_start(
                                 conversation_id,
@@ -6753,8 +6800,20 @@ async def _run_agent_claimed(
                 for i, tc in enumerate(spawn_calls):
                     try:
                         args = json.loads(tc["function"]["arguments"] or "{}")
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
+                        # #1233 review: decode BEFORE repairing so spawn_batch
+                        # sees the same {} it always saw for unparseable args
+                        # (its agent-type check then rejects the delegation -
+                        # an error result, never a launch). The repair below
+                        # fixes the shared history copy either way.
                         args = {}
+                    # #1233 review: repair the history copy after decoding -
+                    # a delegation's malformed (or empty) args would
+                    # otherwise ride the follow-up request raw.
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                     calls.append(
                         {
                             "call_id": tc.get("id", ""),
