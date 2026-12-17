@@ -1512,14 +1512,34 @@ def repair_tool_call_args(tc: dict) -> dict:
     conversation can produce must carry parseable args - not just its
     stored rows. Non-string arguments repair too (the provider contract is
     a JSON *string*); the pre-#1232 persist path kept them verbatim.
+
+    #1233 review round 2: an EMPTY arguments string repairs to "{}" - a
+    streamed call whose argument deltas never arrived keeps arguments:"",
+    json.loads accepts "" (a JSON document may be empty), so the decode
+    seams treat it as valid while the provider's ingress parser refuses
+    it. RecursionError joins JSONDecodeError: a legacy row like
+    '{"x":' + '[' * 2000 blows the C decoder's stack instead of raising
+    JSONDecodeError, and the replay seam must placeholder that row, not
+    die (every resume of the conversation would die with it).
     """
     args = (tc.get("function") or {}).get("arguments")
     if isinstance(args, str):
         try:
             json.loads(args)
-            return tc
-        except json.JSONDecodeError:
+            if args:
+                return tc
+        except (json.JSONDecodeError, RecursionError):
             pass
+        if not args:
+            fn = tc.get("function") or {}
+            log.warning(
+                "tool_call_args_empty_repair_empty_object: %s id=%s",
+                fn.get("name"), tc.get("id"),
+            )
+            return {
+                **tc,
+                "function": {**fn, "arguments": "{}"},
+            }
     fn = tc.get("function") or {}
     log.warning(
         "tool_call_args_unparseable_repair_placeholder: %s id=%s",
@@ -1529,7 +1549,10 @@ def repair_tool_call_args(tc: dict) -> dict:
         **tc,
         "function": {
             **fn,
-            "arguments": "{\"error\": \"tool arguments were truncated before persist\"}",
+            "arguments": (
+                "{\"error\": \"tool arguments were unparseable or truncated "
+                "before persist\"}"
+            ),
         },
     }
 

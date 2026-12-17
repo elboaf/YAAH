@@ -6105,6 +6105,13 @@ async def _run_agent_claimed(
                 tc for tc in spawn_calls if tc.get("id", "") in _lg_deny_calls
             ]:
                 spawn_calls.remove(_spawn_deny)
+                # #1233 review: the assistant message shares this dict -
+                # without the repair its raw (malformed or empty) args
+                # ride the follow-up request.
+                _repaired = database.repair_tool_call_args(_spawn_deny)
+                if _repaired is not _spawn_deny:
+                    _spawn_deny.clear()
+                    _spawn_deny.update(_repaired)
                 _lg_state.note_denied()
                 _sd_summary = {
                     "error": _lg_state.deny_message(_lg_act_verdict or {})
@@ -6223,6 +6230,17 @@ async def _run_agent_claimed(
                 # returned to the model. Keep a safe empty payload for the
                 # parent-tool recorder when JSON decoding fails.
                 args = {}
+                # #1233 review: repair EMPTY arguments before decoding -
+                # "" decodes fine here (execution must keep seeing {}) but
+                # the provider's ingress parser refuses it, so this repair
+                # cannot ride the decode exception. Genuinely malformed
+                # args stay on the except path below (its lenient advice +
+                # round-1 repair are unchanged).
+                if not tc["function"].get("arguments"):
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                 try:
                     args = json.loads(tc["function"]["arguments"] or "{}")
                 except json.JSONDecodeError as e:
@@ -6772,6 +6790,15 @@ async def _run_agent_claimed(
                 _spawn_t0: dict = {}
                 calls = []
                 for i, tc in enumerate(spawn_calls):
+                    # #1233 review: repair the shared history copy before
+                    # decoding - a delegation's malformed (or empty) args
+                    # would otherwise ride the follow-up request raw. The
+                    # {} fallback below still yields the agent-type error,
+                    # never a launch.
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                     try:
                         args = json.loads(tc["function"]["arguments"] or "{}")
                     except json.JSONDecodeError:
