@@ -225,6 +225,17 @@ describe('remote turn composer (#110)', () => {
       })
       renderDialog()
       await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+      // #1229 round-6 CI: the #1183 live-follow loop also calls
+      // getRemoteDeviceMessages (on the 2s tick), so the initial-load
+      // assertion counts the RENDER's own pull, not "any call" (a tick
+      // can land first). The count is sampled right before the send:
+      // the send path fires no messages fetch of its own.
+      await waitFor(
+        () => expect(getRemoteDeviceMessages.mock.calls.filter((c) => String(c[0]) === 'host-a' && String(c[1]) === '7').length)
+          .toBeGreaterThanOrEqual(1),
+        { timeout: 20000 },
+      )
+      const messagesCallsAtSend = getRemoteDeviceMessages.mock.calls.length
       const input = screen.getByLabelText('Message this device chat')
       fireEvent.change(input, { target: { value: 'run the tests' } })
       fireEvent.keyDown(input, { key: 'Enter' })
@@ -232,7 +243,7 @@ describe('remote turn composer (#110)', () => {
         hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
       })
       await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
-      return input
+      return { input, messagesCallsAtSend }
     }
 
     it('hydrates a missed ask_user card from the owner tape while the run is live', async () => {
@@ -266,11 +277,12 @@ describe('remote turn composer (#110)', () => {
       }, { timeout: 25000 })
       // The run is still live: no terminal settle happened.
       expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).not.toBe('idle')
-      // #1229 review round 6: the restored card joins the send's
-      // opened set - the confirmed-closure sweep retires it (a missed
-      // tool_result must not leave the card after the run ends).
-      const qAfter = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '7')]
-      expect(qAfter?.callId).toBe('rq-1')
+      // The card is on screen while the run is live (the restored
+      // card joins the send's opened set - the confirmed-closure sweep
+      // retires it after the run ends; a missed tool_result must not
+      // leave the card behind). Observed through the DOM, the same way
+      // the sibling tests observe the hub-delivered card.
+      expect(screen.getByText('Which option?')).toBeTruthy()
       vi.useRealTimers()
     }, 40000)
 
@@ -316,17 +328,20 @@ describe('remote turn composer (#110)', () => {
         row('earlier message'),
         { ...row('terminal text from the owner'), role: 'assistant' },
       ])
-      await startSend()
+      const { messagesCallsAtSend } = await startSend()
       // The owner's tape says the run is OVER: the recovery reads it,
       // reloads the fetched transcript and settles the dialog to idle.
       await waitFor(() => {
         expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
       }, { timeout: 15000 })
       // The recovery actually read the owner's tape (the contract's
-      // trigger) and the dialog's own transcript pull followed.
+      // trigger) and a transcript pull FOLLOWED the send (the dialog's
+      // own - the #1183 live-follow loop also pulls, so the count is
+      // measured from the send boundary, not from mount).
       await waitFor(() => {
         expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
-        expect(getRemoteDeviceMessages.mock.calls.length).toBeGreaterThanOrEqual(2)
+        expect(getRemoteDeviceMessages.mock.calls.length)
+          .toBeGreaterThanOrEqual(messagesCallsAtSend + 1)
       }, { timeout: 15000 })
       // The fetched terminal row reached the viewer. NB: the DOM/cache
       // row assertions are NOT made here: the dialog's #1183 live-follow
