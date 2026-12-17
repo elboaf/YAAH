@@ -1673,7 +1673,10 @@ export async function postAgentTurn(
  *  a failed clear leaves the record for the next claim to supersede. */
 export const postAgentHandoffAccept = (conversationId: number) =>
   api<{ ok: boolean }>(
-    `/api/agents/${conversationId}/handoff-accept`,
+    // #1229 review round 8: the route is SINGULAR (`/api/agent/...`,
+    // main.py's handoff-accept) - the plural `/api/agents/...` prefix
+    // 404s and silently lost every accept.
+    `/api/agent/${conversationId}/handoff-accept`,
     { method: 'POST' },
   )
 

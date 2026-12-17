@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, postRemoteTurn, ttsTest } from './api'
+import { api, postAgentHandoffAccept, postRemoteTurn, ttsTest } from './api'
 
 const fetchMock = vi.fn()
 
@@ -71,5 +71,18 @@ describe('#205 ttsTest (Settings Test button)', () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ detail: 'text must not be empty' }), { status: 400 }))
     vi.stubGlobal('fetch', fetchMock)
     await expect(ttsTest('af_heart', 1.0)).rejects.toThrow('text must not be empty')
+  })
+})
+
+describe('handoff custody accept route (#1229 round 8)', () => {
+  it('posts to the SINGULAR /api/agent route the server registers', async () => {
+    // The client once posted to /api/agents/{id}/handoff-accept (the
+    // PLURAL prefix) - the server registers /api/agent/{id}/handoff-accept,
+    // so every accept 404'd silently (best-effort catch swallowed it).
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    await postAgentHandoffAccept(9)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/agent/9/handoff-accept')
+    expect(fetchMock.mock.calls[0][1].method).toBe('POST')
   })
 })

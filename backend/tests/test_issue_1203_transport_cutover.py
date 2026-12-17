@@ -908,3 +908,110 @@ async def test_new_claim_supersedes_a_held_handoff_record(
     detached_mod.note_run_started(cid)
     assert not loop_mod.handoff_custody_snapshot(cid), \
         "a new claim must supersede a held handoff record"
+
+
+@pytest.mark.asyncio
+async def test_missed_frame_client_recovers_handoff_from_the_snapshot(
+        _clean_hub, _clean_runs, monkeypatch):
+    """#1229 review round 8 (bot follow-up): the ws-only-drop shape -
+    NO hub subscriber at all. A client that missed the live handoff
+    frame must recover the drained prompts from the tape SNAPSHOT
+    (the `handoff_items` field) while the record is held, and the
+    accept endpoint must clear it (the real route - the client once
+    posted to the plural `/api/agents/...` prefix and 404'd silently).
+    """
+    import backend.main as mainmod
+    from backend.agent import scheduler as scheduler_mod
+
+    cid = await create_conversation("1229-handoff-missed-frame")
+
+    # The deterministic pin for the ws-only-drop window: the run body
+    # holds the record OPEN (the real driver's retirement clear is
+    # stubbed away) and signals once the tape snapshot carries the
+    # items. The window itself is the contract - a frame-missed client
+    # reads it here; the retirement clear (the driver's finally) is
+    # pinned by the round-6 test above.
+    recovery_seen: list = []
+
+    async def _inner_body_held(conversation_id, user_text, workspace="", **kwargs):
+        loop_mod._running_convs.add(conversation_id)
+        try:
+            loop_mod._message_queues[conversation_id] = [
+                {"id": 7, "text": "recovered follow up"},
+            ]
+            remaining = loop_mod._handoff_end_items(
+                conversation_id, workspace="", fire_after_release=True)
+            if remaining:
+                yield loop_mod._ndjson({"type": "queued_autosend",
+                                        "items": remaining})
+            # The recovery read happens INSIDE the held window.
+            for _ in range(400):
+                snap = scheduler_mod.tape_snapshot(conversation_id)
+                if snap.get("handoff_items"):
+                    recovery_seen.append(snap)
+                    break
+                await asyncio.sleep(0.01)
+            yield loop_mod._ndjson({"type": "done"})
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _inner_body_held)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # Stub the clear for the WINDOW assertion only (the publication
+    # site and the driver's retirement finally both resolve it through
+    # the loop module's globals, so the setattr is seen at both). The
+    # accept roundtrip below must exercise the REAL route -> the real
+    # clear, so the stub is removed right before that POST.
+    real_clear = loop_mod.clear_handoff_custody
+
+    def _no_clear(conversation_id: int) -> None:
+        return None
+
+    monkeypatch.setattr(loop_mod, "clear_handoff_custody", _no_clear)
+    # The run body must finish BEFORE the client-side assertions: the
+    # turn POST returns at admission, and the driver (the run body's
+    # consumer) races the recovery poll below.
+    run_done = asyncio.Event()
+
+    async def _inner_body_held_gated(conversation_id, user_text, workspace="", **kwargs):
+        async for line in _inner_body_held(conversation_id, user_text,
+                                           workspace=workspace, **kwargs):
+            yield line
+        run_done.set()
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _inner_body_held_gated)
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+        assert res.status_code == 200, res.text
+
+        # The run body's recovery read ran to completion before the
+        # assertions (the driver consumes the body; the POST returns
+        # at admission, not at run end).
+        for _ in range(400):
+            if run_done.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert run_done.is_set(), "the run body must complete"
+
+        assert recovery_seen, \
+            "the tape snapshot must carry the drained prompts in the drop window"
+        snap = recovery_seen[0]
+        assert snap["handoff_items"][0]["text"] == "recovered follow up", snap
+
+        # The accept roundtrip on the REAL route: the client accepts
+        # what it recovered and the record clears (no re-fire on the
+        # next catch-up read). The stub comes off first: this POST
+        # must exercise the real route -> real clear.
+        monkeypatch.setattr(loop_mod, "clear_handoff_custody", real_clear)
+        acc = await c.post(f"/api/agent/{cid}/handoff-accept")
+        assert acc.status_code == 200, \
+            f"the accept route must exist at /api/agent/{{id}}/handoff-accept: {acc.status_code}"
+        assert acc.json() == {"ok": True}
+        for _ in range(200):
+            if not loop_mod.handoff_custody_snapshot(cid):
+                break
+            await asyncio.sleep(0.01)
+        assert not loop_mod.handoff_custody_snapshot(cid), \
+            "accepting the handoff must clear the custody record"
