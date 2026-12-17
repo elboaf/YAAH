@@ -1879,7 +1879,8 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             return
         try:
             verdict_future.set_result(
-                start_server_run(conversation_id, _run_factory))
+                start_server_run(conversation_id, _run_factory,
+                                 entry_out=_entry_out))
         except BaseException as e:  # noqa: BLE001 - carried to the waiter
             verdict_future.set_exception(e)
 

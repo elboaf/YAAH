@@ -3461,8 +3461,9 @@ async def run_agent(
     # so the endpoint can answer the POST with the honest detail.
     claim_refusal_kind: "list | None" = None,
     # #1229 review round 6: the driver's registry entry channel (the
-    # endpoint's dict carrying the entry list under "list", or a bare
-    # list). Accepted and forwarded to run_agent's inner call below.
+    # endpoint's dict; start_server_run publishes the run's registry
+    # entry under "entry"). Accepted and forwarded to the inner call
+    # below.
     driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
@@ -3577,17 +3578,21 @@ async def run_agent(
 
     # #1229 review round 6: the driver's fatal-error path records on the
     # run's own tape; the buffer handle rides the driver's REGISTRY
-    # ENTRY, which start_server_run handed back through this list (the
+    # ENTRY, which start_server_run handed back through the channel (the
     # task is published before this generator body ever runs - a plain
     # dict filled here could not reach the driver's already-created
     # entry). A run that dies before this arm has no handle and stays
     # hub-only.
-    # The endpoint's channel is a dict carrying the entry list under
-    # "list" (the factory forwards it verbatim). The dict OBJECT is the
-    # channel - the driver fills it under "entry" - so the arm below
-    # always reads the same list the driver wrote into.
+    # The endpoint's channel is a dict; start_server_run publishes the
+    # run's registry entry under "entry" (the factory forwards the dict
+    # verbatim), so the arm below reads the SAME key the driver filled.
+    # #1229 review round 7 (bot follow-up): the arm reads the SAME key
+    # start_server_run writes - the entry dict under "entry". The round-6
+    # shape read a "list" key nothing ever filled, so the handle was
+    # never connected on EITHER start path (the regression test passed
+    # because its stub mirrored the wrong read).
     _channel: dict | None = driver_entry if isinstance(driver_entry, dict) else None
-    _driver_entry: list = (_channel or {}).setdefault("list", [])
+    _entry: dict | None = (_channel or {}).get("entry")
 
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled,
@@ -3596,8 +3601,7 @@ async def run_agent(
     # registry entry - identity-guarded (never a successor's entry:
     # if this run was replaced, the key holds a newer entry object and
     # this stale write must not stamp the successor's tape).
-    if _driver_entry:
-        _entry = _driver_entry[0]
+    if _entry is not None:
         if _server_runs.get(conversation_id) is _entry:
             _entry["tape"] = _own_tape
 
@@ -3750,8 +3754,9 @@ async def _run_agent_claimed(
     claim_verdict: "asyncio.Event | None" = None,
     claim_refusal_kind: "list | None" = None,
     # #1229 review round 6: the driver's registry entry channel (the
-    # endpoint's dict carrying the entry list under "list", or a bare
-    # list) - run_agent's arm writes the tape handle through it.
+    # endpoint's dict; start_server_run publishes the run's registry
+    # entry under "entry") - run_agent's arm writes the tape handle
+    # through it.
     driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.

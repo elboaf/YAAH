@@ -548,6 +548,66 @@ async def test_fatal_driver_error_lands_on_the_tape(_clean_hub, _clean_runs, mon
         "the published fatal frame rides its tape sequence"
 
 
+@pytest.mark.asyncio
+async def test_real_run_agent_arm_connects_the_tape_to_the_registry(
+        _clean_hub, _clean_runs, monkeypatch):
+    """#1229 review (bot follow-up): the driver-failure test above stubs
+    ``run_agent`` and writes through the channel itself; this test drives
+    the REAL ``run_agent`` (the arm at loop.py's driver_entry channel)
+    with the inner claimed body stubbed, and asserts the arm connects
+    the armed tape buffer to the registry entry - the production shape
+    the endpoint's factory uses on BOTH the primary and the LAN handoff
+    path (the LAN path was missing ``entry_out`` until this round)."""
+    from backend.agent import scheduler as scheduler_mod
+
+    cid = await create_conversation("1229-arm-connection")
+
+    stub_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _always_claim(conversation_id):
+        loop_mod._running_convs.add(conversation_id)
+        return True
+
+    async def parking_claimed(*args, **kwargs):
+        stub_started.set()
+        await release.wait()
+        yield loop_mod._ndjson({"type": "text", "text": "done"})
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", parking_claimed)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    scheduler_mod._tape_buffers.pop(cid, None)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app),
+                               base_url="http://127.0.0.1:8765") as c:
+            res = await asyncio.wait_for(
+                c.post(f"/api/agent/{cid}",
+                       json={"message": "go", "workspace": ""}),
+                timeout=5)
+            assert res.status_code == 200
+            # The real run_agent's arm ran: the registry entry carries
+            # the armed tape buffer (the production connection the
+            # driver's fatal branch reads at failure time).
+            await asyncio.wait_for(stub_started.wait(), timeout=5)
+            entry = loop_mod._server_runs.get(cid)
+            assert entry is not None, "the registry entry must exist"
+            assert entry["tape"] is not None, \
+                "the arm must connect the tape to the registry entry"
+            release.set()
+            for _ in range(100):
+                if not loop_mod.agent_is_running(cid):
+                    break
+                await asyncio.sleep(0.01)
+    finally:
+        release.set()
+
+    assert not loop_mod.agent_is_running(cid), "the claim must release"
+
+
 def test_settle_identity_guard_spares_a_successors_buffer():
     """#1229 review (Minor): the driver releases its claim BEFORE it
     settles the tape; a successor that claimed and re-armed in that gap
