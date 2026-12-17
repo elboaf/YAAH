@@ -475,20 +475,53 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await typeIntoComposer(box, 'do the thing')
     fireEvent.keyDown(box, { key: 'Enter' })
 
-    // The catch-up fires and delivers the event (the lane claims seq 1,
-    // the chunk lands on the tape).
+    // #1229 review round 15 (bot follow-up): the FULL scenario up front
+    // - the catch-up delivers the held events and the tape carries
+    // every chunk. The held frames are then asserted as the complete
+    // contract: the live effect AND the telemetry count (the old shape
+    // counted only the thinking text and delivered a DIFFERENT event
+    // at the held sequence - the bot's point).
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [
+        { type: 'thinking', text: 'delivered by catch-up', tape_seq: 1 },
+        {
+          type: 'tool_start',
+          name: 'bash',
+          call_id: 'late-call',
+          args: { command: 'echo late' },
+          tape_seq: 2,
+        },
+        { type: 'say', text: 'catch-up briefing', tape_seq: 3 },
+        { type: 'done', tape_seq: 4 },
+      ],
+      outcome: { type: 'done' },
+      pending_question: null,
+    })
+
+    // The catch-up fires and delivers the events (the lane claims each
+    // sequence, every chunk lands on the tape).
     await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
       return tape.includes('delivered by catch-up')
     }, 8000)
+    await until(() => {
+      const tape = useAgent.getState().tapeByConv['9'] ?? ''
+      return tape.includes('bash echo late')
+    }, 8000)
+    await until(() => {
+      const tape = useAgent.getState().tapeByConv['9'] ?? ''
+      return tape.includes('catch-up briefing')
+    }, 8000)
     const afterCatchUp = useAgent.getState().tapeByConv['9'] ?? ''
     expect(afterCatchUp.split('delivered by catch-up').length - 1).toBe(1)
 
-    // The SAME event's frame lands LATE through the listener (the wire
+    // The SAME events' frames land LATE through the listener (the wire
     // shape: the sequence rides the frame beside the event). The lane
-    // holds seq 1 and the event writes telemetry - the listener drops
-    // it: still exactly ONE copy on the tape.
+    // holds the sequences and the events write telemetry - the
+    // listener suppresses the appends: still exactly ONE copy each.
     await act(async () => {
       hubDeliverForTests({
         type: 'run_event',
@@ -500,11 +533,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     const tape = useAgent.getState().tapeByConv['9'] ?? ''
     expect(tape.split('delivered by catch-up').length - 1).toBe(1)
 
-    // A held TELEMETRY event keeps its live effects: a tool_start the
-    // catch-up already claimed still creates its live tool row (and an
-    // exit_plan would still open its approval card) - only the
-    // telemetry append is suppressed. (The bot's finding: dropping the
-    // whole event lost the row; the tape drain does not create it.)
+    // A held tool_start keeps its live effect: the catch-up already
+    // claimed its sequence, so the listener suppresses ONLY the
+    // telemetry append (skipTape) - the live tool row still applies
+    // (the tape drain does not create it; dropping the whole event
+    // would lose the row).
     await act(async () => {
       hubDeliverForTests({
         type: 'run_event',
@@ -515,24 +548,40 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
           call_id: 'late-call',
           args: { command: 'echo late' },
         },
-        tape_seq: 1,
+        tape_seq: 2,
       })
     })
     const msgsT = useAgent.getState().messagesByConv['9'] ?? []
     expect(msgsT.some((m: any) => (m.toolCalls ?? []).some((t: any) => t.id === 'late-call'))).toBe(true)
-    // The telemetry chunk stayed single (the suppressed append).
-    const tape2 = useAgent.getState().tapeByConv['9'] ?? ''
-    expect(tape2.split('delivered by catch-up').length - 1).toBe(1)
+    // The held tool_start's telemetry landed EXACTLY ONCE (the
+    // catch-up's append; the listener's skipTape suppressed the twin).
+    const tapeT = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(tapeT.split('bash echo late').length - 1).toBe(1)
+
+    // The same contract for a held SAY frame: the briefing chunk is on
+    // the tape exactly once and the earlier chunks stayed single.
+    await act(async () => {
+      hubDeliverForTests({
+        type: 'run_event',
+        conversation_id: 9,
+        event: { type: 'say', text: 'catch-up briefing' },
+        tape_seq: 3,
+      })
+    })
+    const tapeS = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(tapeS.split('catch-up briefing').length - 1).toBe(1)
+    expect(tapeS.split('delivered by catch-up').length - 1).toBe(1)
 
     // A NON-telemetry event for a held sequence still applies in full:
-    // a text frame at the catch-up's terminal sequence (2) lands its
-    // row.
+    // a text frame at the catch-up's claimed sequence (1) lands its
+    // row (a text frame can never be telemetry, so the claim's
+    // suppression never gates it).
     await act(async () => {
       hubDeliverForTests({
         type: 'run_event',
         conversation_id: 9,
         event: { type: 'text', text: 'late row' },
-        tape_seq: 2,
+        tape_seq: 1,
       })
     })
     // The text delta is coalesced behind a rAF buffer (#279) - flush
@@ -656,6 +705,117 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // Ownership released only after the rows landed.
     await until(() => useAgent.getState().runLiveByConv['9'] !== true, 12000)
   }, 40000)
+
+  // #1229 review round 15 (bot follow-up): the held-frame contract
+  // through the RESUME path. resumeTurn's listener is the twin of the
+  // send's (same claim + skipTape seam) but had no test over it. The
+  // real resume path: the first turn fails (error frame), the banner
+  // latches, the user clicks Resume turn - then a held tool_start frame
+  // (a tape_seq the catch-up already claimed) must keep its live effect
+  // (the tool row) with its telemetry appended exactly once.
+  it('a held tool_start through resume keeps its row with single telemetry', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // The first turn fails mid-run: the error event latches the banner.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [],
+      outcome: { type: 'done' },
+      pending_question: null,
+    })
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await act(async () => {
+      hubDeliverForTests({
+        type: 'run_event',
+        conversation_id: 9,
+        event: { type: 'text', text: 'partial work before the failure' },
+        tape_seq: 1,
+      })
+    })
+    await act(async () => {
+      hubDeliverForTests({
+        type: 'run_event',
+        conversation_id: 9,
+        event: { type: 'error', message: 'stream died', fatal: true },
+        tape_seq: 2,
+      })
+    })
+    await until(() => useAgent.getState().statusByConv['9'] === 'error', 8000)
+    await until(() => document.body.textContent?.includes('The turn failed mid-stream') ?? false, 8000)
+    // #1203: the error event is a HUB event - the send's wait is still
+    // in flight (the cadence holds it open) and `sending` is still set,
+    // so the banner's button stays disabled until the send's finally
+    // lands. Wait for the enable (the real user clicks after it).
+    await until(() => {
+      const b = [...document.querySelectorAll('button')].find((x) => x.textContent?.includes('Resume turn'))
+      return Boolean(b && !(b as HTMLButtonElement).disabled)
+    }, 8000)
+
+    // The resume: the REAL resumeTurn path (the banner's button).
+    const resumeBtn = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('Resume turn'),
+    )
+    expect(resumeBtn).toBeDefined()
+
+    // The resumed turn's tape: LIVE (the run keeps going) - the
+    // catch-up claims the held tool_start's sequence (2) and its chunk
+    // lands on the tape exactly once, while the wait stays open.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [
+        {
+          type: 'tool_start',
+          name: 'bash',
+          call_id: 'resume-held-call',
+          args: { command: 'echo resumed' },
+          tape_seq: 2,
+        },
+      ],
+      outcome: null,
+      pending_question: null,
+    })
+    // The first turn's frames claimed their sequences in the shared
+    // lane and left their chunks on the tape - the resumed turn's tape
+    // starts clean (a fresh run's sequences start at 1).
+    useAgent.setState({ tapeDeliveredSeqs: {}, tapeByConv: {} })
+    fireEvent.click(resumeBtn as Element)
+    // The catch-up fires and claims seq 2 (the chunk lands on the
+    // tape) - a LIVE run's catch-up rides the 5s recovery window's
+    // cadence, so the wait outlasts it.
+    await until(() => {
+      const tape = useAgent.getState().tapeByConv['9'] ?? ''
+      return tape.includes('bash echo resumed')
+    }, 12000)
+    // The resume is still IN FLIGHT (the tape says the run is live, the
+    // wait keeps polling): the listener is registered. The frame lands
+    // LATE through it: the lane holds seq 2 and the event writes
+    // telemetry - skipTape suppresses the append, the live tool row
+    // still applies.
+    expect(useAgent.getState().statusByConv['9']).toBe('thinking')
+    expect(useAgent.getState().runLiveByConv['9']).toBe(true)
+    await act(async () => {
+      hubDeliverForTests({
+        type: 'run_event',
+        conversation_id: 9,
+        event: {
+          type: 'tool_start',
+          name: 'bash',
+          call_id: 'resume-held-call',
+          args: { command: 'echo resumed' },
+        },
+        tape_seq: 2,
+      })
+    })
+    const msgs = useAgent.getState().messagesByConv['9'] ?? []
+    expect(msgs.some((m: any) => (m.toolCalls ?? []).some((t: any) => t.id === 'resume-held-call'))).toBe(true)
+    const tape = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(tape.split('bash echo resumed').length - 1).toBe(1)
+  }, 30000)
 
   it('a tool_result in the catch-up clears the card (tapeQuestionAction contract)', () => {
     act(() => {
