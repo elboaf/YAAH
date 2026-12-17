@@ -2047,6 +2047,77 @@ async def test_cross_loop_busy_refusal_reaches_the_posting_client(
 
 
 @pytest.mark.asyncio
+async def test_cross_loop_busy_refusal_wakes_a_parked_waiter_promptly(
+        _clean_runs, monkeypatch):
+    """#1229 review round 8 (bot follow-up): the claim refuses busy on
+    the primary loop while the LAN-side waiter is ALREADY parked on
+    the verdict Event (the busy-claim stub returns before the wait
+    starts otherwise). The verdict crosses back through the thread-
+    safe marshal and the POST answers 409 PROMPTLY - the raw cross-
+    loop set() gave no guaranteed wake-up (asyncio debug mode can
+    raise); the marshal routes the set through the waiter's own loop.
+    """
+    import backend.main as mainmod
+
+    cid = await create_conversation("1229-crossloop-wakeup")
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    # The claim refuses busy, but only AFTER the waiter is parked: the
+    # stub waits on a gate the test releases once the POST's claim
+    # wait has started (the waiter is armed by then - the endpoint
+    # reaches the wait only after the driver is handed to the primary
+    # loop, and the driver's first await is the claim).
+    claim_started = threading.Event()
+    release_claim = threading.Event()
+
+    async def gated_busy_claim(conversation_id):
+        claim_started.set()
+        # Cross-thread wait: the test releases from its own loop.
+        while not release_claim.is_set():
+            await asyncio.sleep(0.01)
+        return False
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        gated_busy_claim)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        post = asyncio.create_task(
+            c.post(f"/api/agent/{cid}",
+                   json={"message": "go", "workspace": ""}))
+        # The claim is running on the primary loop; the endpoint's
+        # waiter is about to park (the handoff already ran - the POST
+        # is inside the claim-verdict wait).
+        for _ in range(500):
+            if claim_started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert claim_started.is_set(), "the claim must run on the primary loop"
+        # Let the endpoint's waiter park, then refuse.
+        await asyncio.sleep(0.1)
+        release_claim.set()
+        # The refusal must reach the POST PROMPTLY: the verdict crossed
+        # the LAN hop through the marshal and woke the parked waiter.
+        res = await asyncio.wait_for(post, timeout=5)
+        assert res.status_code == 409, res.text
+        assert "already running" in res.json()["detail"], res.text
+
+    for _ in range(200):
+        if cid not in loop_mod._server_runs:
+            break
+        await asyncio.sleep(0.01)
+    assert cid not in loop_mod._server_runs
+    assert not loop_mod.agent_is_running(cid)
+
+
+@pytest.mark.asyncio
 async def test_handoff_after_verdict_timeout_does_not_admit(
         _clean_runs, monkeypatch):
     """The race the review flagged, deterministically: the verdict

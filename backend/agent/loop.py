@@ -25,7 +25,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from backend.agent import model_client
 from backend.agent import slotcache
@@ -1135,6 +1135,25 @@ def register_run_loop(conversation_id: int) -> None:
 
 def unregister_run_loop(conversation_id: int) -> None:
     _run_loops.pop(conversation_id, None)
+
+
+def _signal_claim_verdict(claim_verdict, claim_verdict_set) -> None:
+    """#1229 review round 8 (bot follow-up): release the endpoint's
+    claim-verdict signal SAFELY from the run's loop.
+
+    The Event belongs to the REQUEST's loop (the endpoint created it
+    there); a LAN-served request's run executes on the PRIMARY loop.
+    A raw ``claim_verdict.set()`` from the foreign loop touches the
+    waiter futures without the owning loop's thread-safe door - no
+    guaranteed prompt wake-up, and asyncio debug mode can raise. When
+    the endpoint supplied the marshal (``claim_verdict_set``, built
+    with the request loop), the set crosses through it
+    (call_soon_threadsafe on the owning loop); same-loop callers leave
+    it None and the direct set stays."""
+    if claim_verdict_set is not None:
+        claim_verdict_set()
+    else:
+        claim_verdict.set()
 
 
 def marshal_shared(conversation_id: int, fn, *args) -> None:
@@ -3456,6 +3475,16 @@ async def run_agent(
     # never run - the verdict recorder does that cleanup on the refusal
     # path instead.
     claim_verdict: "asyncio.Event | None" = None,
+    # #1229 review round 8 (bot follow-up): the claim verdict may be
+    # set from a FOREIGN loop - a LAN-served request's Event belongs to
+    # the request's loop while the run (and its claim) executes on the
+    # primary loop. A raw ``set()`` across loops touches the waiter
+    # futures without the owning loop's thread-safe door: no guaranteed
+    # prompt wake-up, and asyncio debug mode can raise. When set, the
+    # run body records the verdict THROUGH this marshal (the endpoint
+    # constructs it with the request loop; same-loop callers leave it
+    # None and the direct set stays).
+    claim_verdict_set: "Callable[[], None] | None" = None,
     # #1229 review: when set, the run body records the refusal REASON
     # ("busy" or "lease_held") on it before yielding its refusal event,
     # so the endpoint can answer the POST with the honest detail.
@@ -3490,7 +3519,7 @@ async def run_agent(
             # the claim below) need their refusal-path twins here.
             if claim_refusal_kind is not None:
                 claim_refusal_kind.append("lease_held")
-            claim_verdict.set()
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
             _pre_admission_stops.discard(conversation_id)
             unregister_run_loop(conversation_id)
             _cancel_events.pop(conversation_id, None)
@@ -3515,7 +3544,7 @@ async def run_agent(
             # (same refusal-path cleanup as the lease branch above).
             if claim_refusal_kind is not None:
                 claim_refusal_kind.append("busy")
-            claim_verdict.set()
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
             _pre_admission_stops.discard(conversation_id)
             unregister_run_loop(conversation_id)
             _cancel_events.pop(conversation_id, None)
@@ -3536,7 +3565,7 @@ async def run_agent(
         # then would misread a completed run as a refusal).
         if claim_refusal_kind is not None:
             claim_refusal_kind.append("claimed")
-        claim_verdict.set()
+        _signal_claim_verdict(claim_verdict, claim_verdict_set)
 
     # S10 (round-2 review, id 4796198612): registration happens only
     # AFTER the claim succeeds - a lease-refused or busy attempt must not
@@ -3634,6 +3663,10 @@ async def run_agent(
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
             claim_verdict=claim_verdict,
+            # #1229 review round 8: the cross-loop-safe set marshal
+            # (None on the same-loop path - the inner body only needs
+            # to accept it; the refusal sites live in run_agent above).
+            claim_verdict_set=claim_verdict_set,
             claim_refusal_kind=claim_refusal_kind,
             # #1229 review round 6: the driver's registry entry
             # (through the endpoint's channel object) - a stubbed
@@ -3752,6 +3785,7 @@ async def _run_agent_claimed(
     # generator never refuses - the claim already happened - so it only
     # needs to accept them.
     claim_verdict: "asyncio.Event | None" = None,
+    claim_verdict_set: "Callable[[], None] | None" = None,
     claim_refusal_kind: "list | None" = None,
     # #1229 review round 6: the driver's registry entry channel (the
     # endpoint's dict; start_server_run publishes the run's registry

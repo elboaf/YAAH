@@ -1694,6 +1694,27 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # metadata wait) answers the requester instead of discarding its
     # refusal inside the driver.
     claim_verdict = asyncio.Event()
+    # #1229 review round 8 (bot follow-up): the cross-loop-safe set.
+    # A LAN-served request's handler runs on the LAN listener's loop
+    # while the run (and its claim) executes on the PRIMARY loop - the
+    # Event belongs to the REQUEST's loop. The run body records the
+    # verdict THROUGH this marshal (call_soon_threadsafe onto this
+    # loop) instead of a raw set() from a foreign loop: no guaranteed
+    # prompt wake-up and asyncio debug mode can raise on the raw shape.
+    # The same-loop path passes None (the direct set stays).
+    _verdict_loop = asyncio.get_running_loop()
+
+    def _claim_verdict_set() -> None:
+        if _verdict_loop is asyncio.get_running_loop():
+            claim_verdict.set()
+        else:
+            try:
+                _verdict_loop.call_soon_threadsafe(claim_verdict.set)
+            except RuntimeError:
+                # The request's loop closed under us (shutdown): the
+                # waiter is gone with it - nothing to wake.
+                pass
+
     claim_refusal: list = []
     # Working directory for this turn (issue #8): the conversation row's
     # workspace — the same column the sidebar groups by, so a moved chat's
@@ -1776,6 +1797,10 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
                         # or busy) answers the POST instead of hiding
                         # its refusal in a discarded driver yield.
                         claim_verdict=claim_verdict,
+                        # #1229 review round 8: the cross-loop-safe set
+                        # marshal (the request loop owns the Event; the
+                        # run's claim executes on the driver's loop).
+                        claim_verdict_set=_claim_verdict_set,
                         claim_refusal_kind=claim_refusal,
                         # #1229 review round 6: the entry channel the
                         # run's tape handle rides - start_server_run
