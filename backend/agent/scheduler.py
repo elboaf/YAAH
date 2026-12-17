@@ -170,6 +170,13 @@ def tape_snapshot(conv_id, after: int = 0) -> dict:
             snap["pending_question"] = None
     else:
         snap["pending_question"] = pending_question_snapshot(conv_id)
+    # #1229 review round 6: the drained queued_autosend items' custody
+    # record rides the snapshot - a client that missed the live handoff
+    # frame (ws-only drop) recovers the prompts here. Local int keys
+    # only (the remote-qualified keys have no local claim surface).
+    if isinstance(conv_id, int):
+        from backend.agent.loop import handoff_custody_snapshot
+        snap["handoff_items"] = handoff_custody_snapshot(conv_id)
     snap["epoch"] = BACKEND_EPOCH
     return snap
 

@@ -44,6 +44,7 @@ import {
   deleteAgent,
   runAgentNow,
   getAgentTape,
+  postAgentHandoffAccept,
   syncAgentMode,
   setAgentRetry,
   addAgentInstruction,
@@ -10438,7 +10439,13 @@ export function Composer({
     } else if (ev.type === 'queued_autosend') {
       // The run ended (naturally or on error) with messages still queued
       // (#7): the backend hands them back - fire them as fresh turns.
+      // #1229 review round 6: accepting the handoff clears the
+      // server-side custody record (a catch-up drain must not re-fire
+      // what the live path already delivered).
       pendingQueueAutosendRef.current[bufKey] = ev.items ?? []
+      if (Number.isInteger(Number(bufKey))) {
+        void postAgentHandoffAccept(Number(bufKey)).catch(() => {})
+      }
     } else if (ev.type === 'model_call') {
       // Issue #43: a chat call is dispatched and nothing has come back yet.
       // #1203: the waiting readout rides the model_call event itself (the
@@ -10543,6 +10550,15 @@ export function Composer({
           }
         } else if (existing) {
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+        }
+        // #1229 review round 6: the drained queued_autosend custody
+        // record - a handoff frame missed before the subscription
+        // registered is recovered here (the same lane the events drain
+        // through). Accepting it clears the server record so a later
+        // catch-up cannot re-fire the prompts.
+        if (res.handoff_items && res.handoff_items.length > 0) {
+          pendingQueueAutosendRef.current[key] = res.handoff_items
+          void postAgentHandoffAccept(cid).catch(() => {})
         }
         return false
       }

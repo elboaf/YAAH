@@ -1979,3 +1979,194 @@ async def test_a_driver_published_before_the_flip_is_in_the_snapshot(
         real_runs._gate_closed = None
         await real_runs.release("host-a", "731")
 
+
+# --------------------------------------------------------------------------
+# #1229 review round 6: the cross-loop admission decision is ATOMIC.
+#
+#   a. A claim verdict that crosses the LAN hop reaches the POST: a
+#      busy refusal answered cross-loop is a 409, not a run_started
+#      whose refusal the driver discards.
+#   b. Expiry vs the queued handoff is ONE decision: a handoff that
+#      runs AFTER the verdict timeout must NOT admit the run (the
+#      503 already answered), and a published verdict survives a late
+#      timeout instead of being discarded.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_busy_refusal_reaches_the_posting_client(
+        _clean_runs, monkeypatch):
+    """The LAN shape's twin of the same-loop refusal tests: the claim
+    is refused busy on the primary loop; the verdict crosses back and
+    the POST answers 409 - the cross-loop branch waits for the claim
+    verdict exactly like the same-loop one."""
+    import backend.main as mainmod
+    from backend.agent import scheduler as scheduler_mod
+
+    cid = await create_conversation("1229-crossloop-busy")
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    # The claim refuses busy (the scheduled-run shape) - on the primary
+    # loop, inside the real run_agent wrapper (the seam is the inner
+    # body, so the claim-verdict record and its cleanup are real).
+    async def busy_claim(conversation_id):
+        return False
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        busy_claim)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await asyncio.wait_for(
+            c.post(f"/api/agent/{cid}",
+                   json={"message": "go", "workspace": ""}),
+            timeout=15,
+        )
+        assert res.status_code == 409, res.text
+        assert "already running" in res.json()["detail"], res.text
+
+    # No driver entry, no claim held: the refusal left no residue.
+    for _ in range(200):
+        if cid not in loop_mod._server_runs:
+            break
+        await asyncio.sleep(0.01)
+    assert cid not in loop_mod._server_runs
+    assert not loop_mod.agent_is_running(cid)
+
+
+@pytest.mark.asyncio
+async def test_handoff_after_verdict_timeout_does_not_admit(
+        _clean_runs, monkeypatch):
+    """The race the review flagged, deterministically: the verdict
+    timeout expires while the handoff callback has not run yet; when
+    the primary loop finally processes it, the decision is already
+    claimed - the run must NOT start (the POST answered 503) and the
+    future must never be touched."""
+    import backend.main as mainmod
+
+    cid = await create_conversation("1229-late-handoff")
+
+    # A primary loop whose callbacks are PARKED: the real
+    # call_soon_threadsafe still queues the handoff, but the loop's
+    # wake pipe is closed until the test releases it - the callback
+    # then runs only after the verdict timeout has answered 503.
+    started = threading.Event()
+
+    def _run():
+        asyncio.set_event_loop(primary)
+        primary.call_soon_threadsafe = lambda fn, *a: real_queue.append((fn, a))
+        started.set()
+        primary.run_forever()
+
+    real_queue: list = []
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    started.wait(timeout=5)
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.2)
+
+    admits: list = []
+
+    def _recording_start(conversation_id, source, entry_out=None):
+        admits.append(conversation_id)
+        return None
+
+    monkeypatch.setattr(loop_mod, "start_server_run", _recording_start)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await asyncio.wait_for(
+            c.post(f"/api/agent/{cid}",
+                   json={"message": "go", "workspace": ""}),
+            timeout=15,
+        )
+        # The timeout answered 503 while the handoff was still queued.
+        assert res.status_code == 503, res.text
+
+        # Now release the loop: the queued handoff runs, sees the
+        # claimed decision, and must drop its admission.
+        for fn, args in list(real_queue):
+            primary.call_soon(fn, *args)
+        for _ in range(500):
+            if admits:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+
+    assert not admits, \
+        "a handoff executing after the verdict timeout must never admit"
+    assert cid not in loop_mod._server_runs, \
+        "no run may be published after the POST answered 503"
+
+
+@pytest.mark.asyncio
+async def test_published_verdict_survives_a_late_timeout(
+        _clean_runs, monkeypatch):
+    """The other outcome, deterministically: the handoff publishes its
+    verdict BEFORE the waiter's timeout fires; the timeout must not
+    discard the published verdict - the POST answers run_started and
+    the run is registered."""
+    import backend.main as mainmod
+
+    cid = await create_conversation("1229-published-verdict")
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # The claim wait is short and the stub never signals it - the
+    # honest-wedged shape. What this test pins is the ADMISSION: the
+    # handoff published its verdict in time (no start-timeout 503) and
+    # the run was admitted on the primary loop.
+    monkeypatch.setattr(mainmod, "_RUN_CLAIM_VERDICT_TIMEOUT", 0.05)
+
+    # The seam is the INNER run body (as the suite's other tests use):
+    # the endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent wrapper - claim, entry channel, hub fan-out - stays
+    # under test.
+    async def quiet_run(conversation_id, user_text, workspace="", **kwargs):
+        # The real run_agent claimed (the seam's claim path is
+        # _always_claim): no re-claim here.
+        loop_mod._running_convs.add(conversation_id)
+        try:
+            yield '{"type": "text", "text": "ok"}\n'
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", quiet_run)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await asyncio.wait_for(
+            c.post(f"/api/agent/{cid}",
+                   json={"message": "go", "workspace": ""}),
+            timeout=15,
+        )
+        # The cross-loop branch published the verdict in time: the
+        # admission decision was claimed by the handoff, so the POST
+        # answers 200 - NOT a start-timeout 503 that would have to
+        # discard a published, admitted run.
+        assert res.status_code == 200, res.text
+        assert res.json() == {"run_started": True}
+        # The run was published on the primary loop and completed.
+        for _ in range(500):
+            if cid not in loop_mod._server_runs:
+                break
+            await asyncio.sleep(0.01)
+        assert cid not in loop_mod._server_runs, \
+            "the admitted run must complete and retire its entry"

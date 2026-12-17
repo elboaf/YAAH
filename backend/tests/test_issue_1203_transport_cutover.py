@@ -42,13 +42,16 @@ def _clean_hub():
 @pytest.fixture
 def _clean_runs():
     """Drop any claim/driver state a test's stub turn left behind."""
+    from backend.agent.loop import _handoff_custody
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
     loop_mod._reserved_cancel_events.clear()
+    _handoff_custody.clear()
     yield
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
     loop_mod._reserved_cancel_events.clear()
+    _handoff_custody.clear()
 
 
 # --------------------------------------------------------------------------
@@ -486,21 +489,28 @@ async def test_fatal_driver_error_lands_on_the_tape(_clean_hub, _clean_runs, mon
         pass
 
     async def _exploding_run(conversation_id, user_text, workspace="", **kwargs):
-        """Arms the run's tape (the real run_agent does), emits one
-        text event, then raises - the failure shape the review flagged:
-        a connected subscriber sees text + fatal error; a catch-up
-        reader must see BOTH on the tape."""
+        """Arms the run's tape and connects it to the driver's registry
+        entry THROUGH THE driver_entry channel the real run_agent uses
+        (kwarg from the factory) - #1229 review round 6: an earlier
+        version of this stub wrote the buffer into the registry dict
+        DIRECTLY, masking the gap it was supposed to prove closed. A
+        stub that receives no entry (the unconnected shape) leaves the
+        tape empty and this test fails."""
+        channel = kwargs.get("driver_entry")
+        assert channel, "run_agent must pass the driver's entry channel"
+        entry = channel.get("entry")
+        assert entry, "the channel must carry the driver's registry entry"
         own = scheduler_mod.rearm_interactive_tape(conversation_id)
+        # The identity guard mirrors run_agent's own arm: never write
+        # into a successor's entry.
+        if loop_mod._server_runs.get(conversation_id) is entry:
+            entry["tape"] = own
         # The event is ALSO recorded on the tape by the run's own tap
         # (run_agent's inner loop) in production; the stub replaces that
         # seam, so record it here the same way (identity-guarded).
         scheduler_mod._tape_append(conversation_id,
                                    {"type": "text", "text": "working"},
                                    expected=own)
-        # The real run_agent publishes its armed buffer to the driver's
-        # registry entry; the stub must do the same or the driver's
-        # fatal-error path has no tape handle to record into.
-        loop_mod._server_runs[conversation_id]["tape"] = own
         yield loop_mod._ndjson({"type": "text", "text": "working"})
         raise BoomError("driver died mid-run")
 
@@ -732,3 +742,109 @@ async def test_successful_claim_still_answers_run_started(
         if not loop_mod.agent_is_running(cid):
             break
         await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_drained_handoff_items_recover_from_the_tape(
+        _clean_hub, _clean_runs, monkeypatch):
+    """#1229 review round 6 (Major): the queued_autosend handoff drains
+    the queue and rides ONLY the hub frame - a client that misses that
+    frame (ws-only drop) had no way to recover the prompts. The drained
+    items now ride the tape snapshot's handoff field until a client
+    accepts them (the accept endpoint clears the record)."""
+    import backend.main as mainmod
+    from backend.agent import scheduler as scheduler_mod
+
+    cid = await create_conversation("1229-handoff-custody")
+
+    async def _queued_run(conversation_id, user_text, workspace="", **kwargs):
+        # The run's end drains the queue into the handoff: seed one
+        # queued message, then let the real drain path produce the
+        # queued_autosend event through the stub's own yield.
+        loop_mod._message_queues[conversation_id] = [
+            {"id": 1, "text": "follow up"},
+        ]
+        remaining = loop_mod._handoff_end_items(
+            conversation_id, workspace="", fire_after_release=True)
+        if remaining:
+            yield loop_mod._ndjson({"type": "queued_autosend",
+                                    "items": remaining})
+        yield loop_mod._ndjson({"type": "done"})
+
+    # The seam is the INNER run body (the suite's established shape):
+    # the endpoint's factory resolves run_agent from the loop module at
+    # call time, so a main-module patch is never seen. The real
+    # run_agent wrapper - claim, entry channel, tape tap, hub fan-out -
+    # stays under test.
+    seen_custody: list = []
+
+    async def _inner_body(conversation_id, user_text, workspace="", **kwargs):
+        loop_mod._running_convs.add(conversation_id)
+        try:
+            loop_mod._message_queues[conversation_id] = [
+                {"id": 1, "text": "follow up"},
+            ]
+            remaining = loop_mod._handoff_end_items(
+                conversation_id, workspace="", fire_after_release=True)
+            # The record's window: written at the drain, readable
+            # through the tape snapshot until the frame is published.
+            seen_custody.extend(loop_mod.handoff_custody_snapshot(cid))
+            if remaining:
+                yield loop_mod._ndjson({"type": "queued_autosend",
+                                        "items": remaining})
+            yield loop_mod._ndjson({"type": "done"})
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _inner_body)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    frames: list = []
+
+    hub_mod.subscribe(cid, {"send": lambda p: frames.append(json.loads(p)),
+                            "close": None})
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+        assert res.status_code == 200, res.text
+        for _ in range(200):
+            if frames:
+                break
+            await asyncio.sleep(0.01)
+
+    assert frames, "the run's events must fan out to the hub"
+    assert seen_custody and seen_custody[0]["text"] == "follow up", \
+        f"the drained handoff items must be held in custody at the drain: {seen_custody}"
+    # The record's lifetime ends with the run (the driver's finally
+    # clears it): a stale record must never re-fire prompts into the
+    # next turn.
+    for _ in range(200):
+        if not loop_mod.handoff_custody_snapshot(cid):
+            break
+        await asyncio.sleep(0.01)
+    assert not loop_mod.handoff_custody_snapshot(cid), \
+        "the retired run must release its custody record"
+    snap = scheduler_mod.tape_snapshot(cid)
+    types = [e.get("type") for e in snap["events"]]
+    assert types == ["queued_autosend", "done"], \
+        f"the handoff must ride the tape: {snap}"
+
+
+@pytest.mark.asyncio
+async def test_new_claim_supersedes_a_held_handoff_record(
+        _clean_hub, _clean_runs, monkeypatch):
+    """A new run claiming the conversation supersedes any retained
+    handoff record - a catch-up client must never re-fire prompts the
+    new run already owns."""
+    from backend.agent import loop as loop_mod
+
+    cid = await create_conversation("1229-handoff-superseded")
+    loop_mod.retain_handoff_items(cid, [{"id": 1, "text": "stale"}])
+    assert loop_mod.handoff_custody_snapshot(cid)
+    # note_run_started (the claim stamp) clears the record.
+    from backend.agent import detached as detached_mod
+    detached_mod.note_run_started(cid)
+    assert not loop_mod.handoff_custody_snapshot(cid), \
+        "a new claim must supersede a held handoff record"

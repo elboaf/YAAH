@@ -1590,9 +1590,18 @@ def server_run_task(conversation_id: int) -> asyncio.Task | None:
     return entry["task"] if entry else None
 
 
-def start_server_run(conversation_id: int, source) -> asyncio.Task | object:
+def start_server_run(conversation_id: int, source,
+                     entry_out: dict | None = None) -> asyncio.Task | object:
     """Own one run on the server: consume ``source`` to completion in a
     driver task and return the task.
+
+    ``entry_out`` (optional, #1229 review round 6): the run's OWN
+    registry entry dict, handed back SYNCHRONOUSLY before this returns.
+    The run body (run_agent) fills the entry's ``tape`` handle with its
+    armed buffer through THIS dict, so the connection survives the
+    registry's own re-publishes - a previous shape read the buffer out
+    of a per-invocation dict the driver never saw, so the handle stayed
+    None and the fatal branch stayed hub-only.
 
     Returns ``RUN_BUSY`` (a competing run holds the conversation) or
     ``RUN_SHUTTING_DOWN`` (the teardown gate closed) instead of a task
@@ -1710,6 +1719,10 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task | object:
                 # buffer - the run may have died before the tape was
                 # armed, or been replaced after it was).
                 from backend.agent import scheduler as _sched_err
+                # The registry entry is re-read at failure time: the
+                # run's arm (run_agent's first steps) filled its tape
+                # handle through the entry OBJECT start_server_run
+                # handed back - the re-publish keeps the same object.
                 _own = _server_runs.get(conversation_id, {}).get("tape")
                 if _own is not None and _sched_err._tape_append(
                     conversation_id, _err, expected=_own
@@ -1750,14 +1763,35 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task | object:
             if _failed:
                 from backend.agent import scheduler as scheduler_mod
                 scheduler_mod.settle_interactive_tape(conversation_id)
+            # #1229 review round 6: the driver is retiring - the
+            # conversation is free again, so any handoff custody record
+            # still held was NOT accepted by its client (it missed the
+            # frame and never caught up). Drop it: a stale record must
+            # never re-fire prompts into the next turn.
+            clear_handoff_custody(conversation_id)
 
+    # #1229 review round 6: the entry is created and published BEFORE
+    # the task is scheduled - the factory (run_agent's arm) reads the
+    # channel synchronously when the driver task first runs, so the
+    # handle is in place before the first step. run_agent's arm writes
+    # its buffer into THIS dict, so the handle survives the registry's
+    # own re-publishes (a replacement run overwrites the key with a
+    # fresh entry; the old run's entry object is no longer reachable
+    # and its late write cannot touch the successor).
+    entry: dict = {}
+    task = None
+    if entry_out is not None:
+        entry = entry_out.setdefault("entry", {})
+        entry["task"] = None
+        entry["event"] = event
+        entry["tape"] = None
+        _server_runs[conversation_id] = entry
     task = loop.create_task(_drive())
-    # #1229 review: the driver's fatal-error path records on the run's
-    # own tape; the buffer handle rides the registry entry so the
-    # identity guard can check it (a run that died before run_agent
-    # armed its tape has no handle and stays hub-only).
-    _server_runs[conversation_id] = {"task": task, "event": event,
-                                     "tape": _tape_ref.get("buf")}
+    if entry:
+        entry["task"] = task
+    else:
+        _server_runs[conversation_id] = {"task": task, "event": event,
+                                         "tape": None}
     return task
 
 
@@ -1949,7 +1983,44 @@ def _handoff_end_items(
                 # them (the client sends them as a fresh turn AND the next
                 # boundary drain persists the re-queued copy).
                 _detached._requeue_items(conversation_id, stamped)
+    # #1229 review round 6: server-side custody for the plain hand-off.
+    # The queue is drained and the items ride ONLY the hub frame - a
+    # client that misses that frame (ws-only drop) can no longer
+    # reconstruct them from anything. The drained items are retained per
+    # conversation and ride the tape snapshot's handoff field until the
+    # client accepts them (the accept endpoint clears the record) or a
+    # new run claims the conversation (note_run_started - the handoff
+    # is stale then). The driver's finally clears whatever is left when
+    # the run retires: a record that outlived its run must never re-fire
+    # prompts into the next turn.
+    if plain:
+        retain_handoff_items(conversation_id, plain)
     return plain
+
+
+# #1229 review round 6: the drained queued_autosend items' server-side
+# custody record. Keyed by conversation; a single slot per conversation
+# (a new drain replaces the record - the older handoff was superseded by
+# the run that produced this one). The client clears the record when it
+# accepts the handoff (live frame OR tape catch-up); note_run_started
+# clears it when a new run claims the conversation.
+_handoff_custody: dict[int, list[dict]] = {}
+
+
+def retain_handoff_items(conversation_id: int, items: list[dict]) -> None:
+    """Record the drained handoff items for catch-up recovery."""
+    _handoff_custody[int(conversation_id)] = list(items)
+
+
+def clear_handoff_custody(conversation_id: int) -> None:
+    """Drop the conversation's retained handoff record (accepted by a
+    client, or superseded by a new claim)."""
+    _handoff_custody.pop(int(conversation_id), None)
+
+
+def handoff_custody_snapshot(conversation_id: int) -> list[dict]:
+    """The retained handoff items, or [] when none are held."""
+    return list(_handoff_custody.get(int(conversation_id), []))
 
 
 # Review round (#1133): generation-stamped notices drained at a run end
@@ -3361,6 +3432,10 @@ async def run_agent(
     # ("busy" or "lease_held") on it before yielding its refusal event,
     # so the endpoint can answer the POST with the honest detail.
     claim_refusal_kind: "list | None" = None,
+    # #1229 review round 6: the driver's registry entry channel (the
+    # endpoint's dict carrying the entry list under "list", or a bare
+    # list). Accepted and forwarded to run_agent's inner call below.
+    driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -3472,18 +3547,31 @@ async def run_agent(
     from backend.agent import scheduler as scheduler_mod
     from backend.agent import hub as hub_mod
 
-    # #1229 review: the driver's fatal-error path records on the run's
-    # own tape; the buffer handle rides the registry entry so its
-    # identity guard can check it (a run that dies before this arm has
-    # no handle and stays hub-only).
-    _tape_ref: dict = {}
+    # #1229 review round 6: the driver's fatal-error path records on the
+    # run's own tape; the buffer handle rides the driver's REGISTRY
+    # ENTRY, which start_server_run handed back through this list (the
+    # task is published before this generator body ever runs - a plain
+    # dict filled here could not reach the driver's already-created
+    # entry). A run that dies before this arm has no handle and stays
+    # hub-only.
+    # The endpoint's channel is a dict carrying the entry list under
+    # "list" (the factory forwards it verbatim). The dict OBJECT is the
+    # channel - the driver fills it under "entry" - so the arm below
+    # always reads the same list the driver wrote into.
+    _channel: dict | None = driver_entry if isinstance(driver_entry, dict) else None
+    _driver_entry: list = (_channel or {}).setdefault("list", [])
 
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled,
     )
-    # #1229 review: hand the armed buffer to the driver's registry entry
-    # so its fatal-error path can record the failure on THIS run's tape.
-    _tape_ref["buf"] = _own_tape
+    # #1229 review round 6: hand the armed buffer to the driver's
+    # registry entry - identity-guarded (never a successor's entry:
+    # if this run was replaced, the key holds a newer entry object and
+    # this stale write must not stamp the successor's tape).
+    if _driver_entry:
+        _entry = _driver_entry[0]
+        if _server_runs.get(conversation_id) is _entry:
+            _entry["tape"] = _own_tape
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
@@ -3515,6 +3603,12 @@ async def run_agent(
             # a refusal inside the claimed body reaches the POST.
             claim_verdict=claim_verdict,
             claim_refusal_kind=claim_refusal_kind,
+            # #1229 review round 6: the driver's registry entry
+            # (through the endpoint's channel object) - a stubbed
+            # source never receives it, which is exactly the real-shape
+            # gap the review flagged (the stub must fail without the
+            # connection).
+            driver_entry=_channel,
         ):
             # Record before publishing so socket and catch-up share the same
             # sequence. Never modify the initiating client's NDJSON line.
@@ -3528,6 +3622,14 @@ async def run_agent(
                 hub_mod.fanout_line(conversation_id, {**payload, "tape_seq": _own_tape["seq"]})
             else:
                 hub_mod.fanout_line(conversation_id, event)
+            # #1229 review round 6: the handoff frame is PUBLISHED and
+            # this client has taken it - release the custody record so
+            # it cannot outlive the run and re-fire into the next turn
+            # (a client that MISSED the frame still recovers from the
+            # tape snapshot before this yield lands: the delivery and
+            # the catch-up read share the same record).
+            if isinstance(payload, dict) and payload.get("type") == "queued_autosend":
+                clear_handoff_custody(conversation_id)
             yield event
     finally:
         # The scheduler settles its own reservation; only interactive
@@ -3619,6 +3721,10 @@ async def _run_agent_claimed(
     # needs to accept them.
     claim_verdict: "asyncio.Event | None" = None,
     claim_refusal_kind: "list | None" = None,
+    # #1229 review round 6: the driver's registry entry channel (the
+    # endpoint's dict carrying the entry list under "list", or a bare
+    # list) - run_agent's arm writes the tape handle through it.
+    driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 

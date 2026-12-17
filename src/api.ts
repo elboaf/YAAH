@@ -996,6 +996,10 @@ export const getAgentTape = (
     /** #1182 round 14: the run's pending ask_user registration, when one
      *  is waiting - the mid-run subscriber's hydration source. */
     pending_question?: AgentTapePendingQuestion | null
+    /** #1229 review round 6: the drained queued_autosend items held in
+     *  server-side custody - a client that missed the live handoff frame
+     *  recovers the prompts here (cleared on acceptance). */
+    handoff_items?: Array<{ id: number; text: string; skills?: string[]; images?: string[] }> | null
     /** #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
      *  to a backend instance"): the backend instance's epoch. The tape
      *  sequences are process-memory, so a restart starts them at 0 - a
@@ -1658,4 +1662,14 @@ export async function postAgentTurn(
     throw new Error(`Agent error ${res.status}: ${await res.text()}`)
   }
 }
+
+/** #1229 review round 6: accept the server-held queued_autosend custody
+ *  record - the client has taken the handoff (live frame or tape
+ *  catch-up) and the record must not re-fire the prompts. Best-effort:
+ *  a failed clear leaves the record for the next claim to supersede. */
+export const postAgentHandoffAccept = (conversationId: number) =>
+  api<{ ok: boolean }>(
+    `/api/agents/${conversationId}/handoff-accept`,
+    { method: 'POST' },
+  )
 

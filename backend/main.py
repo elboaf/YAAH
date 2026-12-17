@@ -1755,6 +1755,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # the server; a client disconnect cannot touch the run.
     from backend.agent.loop import start_server_run
 
+    # #1229 review round 6: the run's OWN registry entry, handed back
+    # by start_server_run (entry_out) so run_agent's arm can write its
+    # tape handle through it - the driver's fatal branch reads the
+    # entry, not a per-invocation dict. The factory forwards the list
+    # the driver fills synchronously (the entry is published before the
+    # task is scheduled, so the factory always sees it by run time).
+    _entry_out: dict = {}
+
     def _run_factory():
         return run_agent(conversation_id, body.message, turn_workspace,
                         image_paths=image_paths, skill_names=body.skills,
@@ -1768,7 +1776,12 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
                         # or busy) answers the POST instead of hiding
                         # its refusal in a discarded driver yield.
                         claim_verdict=claim_verdict,
-                        claim_refusal_kind=claim_refusal)
+                        claim_refusal_kind=claim_refusal,
+                        # #1229 review round 6: the entry channel the
+                        # run's tape handle rides - start_server_run
+                        # fills this dict's "list" with the registry
+                        # entry synchronously (before the task runs).
+                        driver_entry=_entry_out)
 
     # Cross-loop safety (#988 M8, preserved through the cutover): the
     # agent loop's primitives (cancel/steer events, ask-user futures)
@@ -1792,7 +1805,8 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     this_loop = asyncio.get_running_loop()
     primary = _primary_loop
     if primary is None or primary is this_loop or primary.is_closed():
-        verdict = start_server_run(conversation_id, _run_factory)
+        verdict = start_server_run(conversation_id, _run_factory,
+                                   entry_out=_entry_out)
         if verdict is RUN_BUSY:
             raise HTTPException(
                 status_code=409, detail="conversation already running")
@@ -1836,24 +1850,32 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # and the client's retry meets the busy 409.
     from concurrent.futures import Future as _CFuture
 
-    # #1229 review (Major): expiry and the handoff are ONE decision on
-    # shared admission state - both may "win" otherwise. The waiter
-    # claims the decision under this lock: whoever gets it first owns
-    # the outcome, the other backs off.
+    # #1229 review (Major, round 6): expiry and the handoff are ONE
+    # atomic decision. A single read-modify-write under the lock: the
+    # handoff ADMITS only when it claims the decision; the timeout
+    # branch claims it only while nobody has - a published verdict is
+    # preserved for the waiter, and a late handoff (queued before the
+    # timeout, executed after) sees the decision claimed and drops its
+    # admission instead of starting a turn after the 503.
     admission_lock = threading.Lock()
-    admission: dict = {"decided": False, "expired": False}
+    admission: dict = {"claimed": False, "expired": False}
 
-    def _admission_expired() -> bool:
+    def _claim_admission() -> bool:
+        """True when THIS caller won the admission decision."""
         with admission_lock:
-            return admission["expired"] and not admission["decided"]
+            if admission["claimed"]:
+                return False
+            admission["claimed"] = True
+            return True
 
     verdict_future: _CFuture = _CFuture()
 
     def _handoff() -> None:
-        # The expiry may have won while this callback sat queued: the
-        # POST already answered 503, so admitting the run now would
-        # start a turn nobody asked for. Drop it instead.
-        if _admission_expired():
+        # The expiry (or a closed-loop refusal) may have claimed the
+        # decision while this callback sat queued: the POST already
+        # answered 503, so admitting the run now would start a turn
+        # nobody asked for. Drop it instead.
+        if not _claim_admission():
             return
         try:
             verdict_future.set_result(
@@ -1867,7 +1889,7 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         # The primary loop closed between the check and the call
         # (shutdown): the run cannot bind there; refuse honestly.
         with admission_lock:
-            admission["decided"] = True
+            admission["claimed"] = True
         raise HTTPException(
             status_code=503, detail="server is shutting down")
     try:
@@ -1876,11 +1898,15 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             timeout=_RUN_START_VERDICT_TIMEOUT,
         )
     except asyncio.TimeoutError:
+        # The timeout claims the decision ONLY while nobody has - a
+        # handoff that already won keeps its verdict (the waiter's
+        # future already carries it); a handoff queued BEFORE this
+        # timeout finds the decision claimed and drops its admission.
+        # ``expired`` records WHY the decision was claimed (a late
+        # handoff drops on ``claimed`` alone; the flag documents the
+        # timeout for diagnostics).
         with admission_lock:
-            # Expiry claims the decision; a handoff that already won
-            # (decided) keeps its verdict - this request is refused by
-            # timeout either way, but a LATE handoff must never admit.
-            admission["decided"] = True
+            admission["claimed"] = True
             admission["expired"] = True
         raise HTTPException(
             status_code=503, detail="server did not confirm the run start")
@@ -1888,20 +1914,36 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         raise
     except Exception as e:  # noqa: BLE001 - the handoff failed on the primary
         with admission_lock:
-            admission["decided"] = True
+            admission["claimed"] = True
         raise HTTPException(
             status_code=500, detail=f"could not start the run: {e}")
-    with admission_lock:
-        # Publication won the race: the decision is final, a queued
-        # expiry can no longer discard it.
-        admission["decided"] = True
+    # The verdict arrived: the handoff won the decision (it only runs
+    # under a claimed admission), so no further state change is needed.
     if verdict is RUN_BUSY:
         raise HTTPException(
             status_code=409, detail="conversation already running")
     if verdict is RUN_SHUTTING_DOWN:
         raise HTTPException(
             status_code=503, detail="server is shutting down")
-    return {"run_started": True}
+    # #1229 review round 6: the cross-loop twin of the same-loop
+    # claim-verdict wait - the claim runs on the PRIMARY loop and the
+    # verdict record belongs to this request, so the refusal crosses
+    # back here instead of dying in a discarded driver yield.
+    try:
+        await asyncio.wait_for(claim_verdict.wait(),
+                               timeout=_RUN_CLAIM_VERDICT_TIMEOUT)
+    except asyncio.TimeoutError:
+        # Same honest-refusal shape as the same-loop branch: the run
+        # may still start; the client's retry meets the busy 409.
+        return {"run_started": True}
+    _reason = (claim_refusal[0] if claim_refusal else "busy")
+    if _reason == "claimed":
+        return {"run_started": True}
+    raise HTTPException(
+        status_code=409,
+        detail=("a remote edit lease is active in this conversation"
+                if _reason == "lease_held"
+                else "a turn is already running in this conversation"))
 
 
 @app.get("/api/images/{rel:path}")
@@ -1967,6 +2009,18 @@ async def api_agent_cancel(conversation_id: int):
     from backend.agent.loop import cancel_agent
 
     cancel_agent(conversation_id)
+    return {"ok": True}
+
+
+@app.post("/api/agent/{conversation_id}/handoff-accept")
+async def api_agent_handoff_accept(conversation_id: int):
+    """#1229 review round 6: accept the server-held queued_autosend
+    custody record - the client has taken the handoff (live frame or
+    tape catch-up) and the record must not re-fire the prompts. A new
+    claim supersedes the record on its own; this is the prompt clear."""
+    from backend.agent.loop import clear_handoff_custody
+
+    clear_handoff_custody(conversation_id)
     return {"ok": True}
 
 
