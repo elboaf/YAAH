@@ -24,7 +24,7 @@ vi.mock('./api', async (importOriginal) => ({
   getRemoteDeviceTape,
 }))
 
-import { hubResetForTests, hubDeliverForTests, hubAckForTests, hubReconnectForTests, remoteHubKey } from './runHub'
+import { hubResetForTests, hubDeliverForTests, hubAckForTests, hubReconnectForTests, remoteHubKey, consumerSeatsForTests, wantedForTests, unsubscribeFramesForTests } from './runHub'
 
 beforeEach(() => {
   // #1203: the dialog subscribes to the hub on send; a clean feed per
@@ -501,4 +501,87 @@ describe('remote turn composer (#110)', () => {
       ?.some((m) => m.content === 'terminal text from the owner')).toBe(true)
   }, 30000)
 
+
+  // #1229 review round 18 (CodeRabbit major, components.tsx:3684):
+  // the subscription release is IDEMPOTENT PER SEND. The old boolean
+  // let the dialog unmount and the send's finally each release the same
+  // key: close the dialog mid-send and reopen + send again before the
+  // old wait finishes, and the old finally's release took the NEW
+  // send's seat to zero - the wire unsubscribe fired and the new run's
+  // live frames stopped. This send retires only after the remounted
+  // dialog's second send holds its seat: the second release must be a
+  // no-op (the seat stays, no wire unsubscribe, `wanted` intact).
+  it("a send retiring after a remount never releases the reopened send's seat", async () => {
+    const renderDialog = () =>
+      render(
+        <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
+      )
+    const turnPosts: Array<{ url: string }> = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push({ url: u })
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const key = remoteHubKey('host-a', '7')
+
+    // SEND 1: subscribed and POSTed; the wait loop is live (no terminal
+    // event arrives - the run keeps going server-side).
+    const first = renderDialog()
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    let input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: key })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    expect(consumerSeatsForTests(key)).toBe(1)
+
+    // CLOSE mid-send and REOPEN: the unmount releases send 1's seat
+    // (the key leaves `wanted` - a wire unsubscribe fires), the new
+    // dialog instance starts clean.
+    first.unmount()
+    expect(consumerSeatsForTests(key)).toBe(0)
+    expect(wantedForTests().has(key)).toBe(false)
+
+    // SEND 2 in the reopened dialog: its own seat.
+    renderDialog()
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run again' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: key })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(2), { timeout: 20000 })
+    expect(consumerSeatsForTests(key)).toBe(1)
+    const unsubscribesBefore = unsubscribeFramesForTests().length
+
+    // SEND 1 finally RETIRES (its wait ended when the unmount ended the
+    // send). Its cleanup is a NO-OP: send 2's seat stays, no wire
+    // unsubscribe, the key stays in `wanted`.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300))
+    })
+    expect(consumerSeatsForTests(key)).toBe(1)
+    expect(unsubscribeFramesForTests()).toHaveLength(unsubscribesBefore)
+    expect(wantedForTests().has(key)).toBe(true)
+
+    // The seat survives until the REAL last release: send 2's terminal
+    // event retires its own wait and releases exactly once.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key, event: { type: 'done' } })
+      await new Promise((r) => setTimeout(r, 300))
+    })
+    expect(consumerSeatsForTests(key)).toBe(0)
+    expect(unsubscribeFramesForTests()).toHaveLength(unsubscribesBefore + 1)
+    expect(wantedForTests().has(key)).toBe(false)
+  }, 30000)
 })

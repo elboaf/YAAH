@@ -128,6 +128,12 @@ export function wantedForTests(): Set<HubKey> {
   return wanted
 }
 
+/** Test seam: how many consumer seats hold this key (the idempotent
+ *  release test pins the count, not just `wanted`). */
+export function consumerSeatsForTests(conversationId: HubKey): number {
+  return consumers.get(conversationId) ?? 0
+}
+
 // Reconcile hook: the mirror registers a callback fired after a
 // (re)connect that followed a DROP - it re-pulls the open conversation's
 // state from REST so a run that ended while the socket was down does

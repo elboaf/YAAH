@@ -3053,14 +3053,26 @@ export function RemoteTranscriptDialog({
   // otherwise - each remote chat used for a send stayed subscribed
   // forever and was re-requested on every reconnect. One consumer
   // seat per active send: released when the send ends or the dialog
-  // unmounts (the release is idempotent).
-  const dialogSubsRef = useRef(false)
-  useEffect(() => () => {
-    if (dialogSubsRef.current) {
-      dialogSubsRef.current = false
-      hubUnsubscribe(remoteHubKey(hostId, conversationId))
-    }
-  }, [hostId, conversationId])
+  // unmounts.
+  // #1229 review round 18 (CodeRabbit major, components.tsx:3684):
+  // the release must be IDEMPOTENT PER SEND. The old boolean let the
+  // dialog unmount and the send's finally each release the same key:
+  // close the dialog mid-send and reopen + send again before the old
+  // wait finishes, and the old finally's release took the NEW send's
+  // seat to zero - the wire unsubscribe fired and the new run's live
+  // frames stopped. Each send now installs ONE cleanup (invalidate
+  // its listeners + release its seat at most once); both the unmount
+  // and the finally run it through this ref, and only a send's OWN
+  // cleanup releases (a stale check before install leaves a newer
+  // send's seat untouched). The admitted server run keeps going.
+  const sendCleanupRef = useRef<(() => void) | null>(null)
+  const releaseSendSeat = () => {
+    const cleanup = sendCleanupRef.current
+    if (!cleanup) return
+    sendCleanupRef.current = null
+    cleanup()
+  }
+  useEffect(() => () => releaseSendSeat(), [])
 
   // ---- #1183: live-follow (poll-bridge) ----------------------------------
   // A peer-started run (phone, another desktop) has no stream into this
@@ -3408,9 +3420,6 @@ export function RemoteTranscriptDialog({
       })
       // #1229 review round 16: the DIALOG owns this subscription
       // (one consumer seat per active send; released on close).
-      if (!dialogSubsRef.current) {
-        dialogSubsRef.current = true
-      }
       hubSubscribe(hubKey)
     })
       // #1229 review round 16 (CodeRabbit, components.tsx:3409): a
@@ -3420,6 +3429,18 @@ export function RemoteTranscriptDialog({
       // overwrites the owner's transcript.
       let hubDroppedDuringSend = false
       const offReconnect = hubOnReconnect(() => { hubDroppedDuringSend = true })
+    // #1229 review round 18 (CodeRabbit major): this send's ONE
+    // cleanup - invalidate its listeners, release its seat at most
+    // once. The unmount and the finally both route through
+    // releaseSendSeat; the ref is only nulled by THIS send's cleanup
+    // (installed after the listeners, checked before any release), so
+    // an unmount ending this send's wait can never release a newer
+    // send's seat.
+    sendCleanupRef.current = () => {
+      offHub()
+      offReconnect()
+      hubUnsubscribe(hubKey)
+    }
     try {
       await postRemoteTurn(hostId, conversationId, text, workspace ?? '', ac.signal)
       turnStarted = true
@@ -3673,15 +3694,11 @@ export function RemoteTranscriptDialog({
         setSendNote(`Message could not be sent — ${errorMessage(error)}`)
       }
     } finally {
-      // #1203 review: only the LISTENER leaves. The dialog's own
-      // subscription follows the dialog (its unmount unsubscribes); a
-      // send-end drop would detach the open remote chat until reconnect.
-      offHub()
-      offReconnect()
-      // #1229 review round 16: the send's seat goes with it (the
-      // dialog-owned release; the run keeps going server-side).
-      dialogSubsRef.current = false
-      hubUnsubscribe(remoteHubKey(hostId, conversationId))
+      // #1229 review round 18: ONE cleanup per send - this finally
+      // releases this send's seat exactly once (the unmount takes the
+      // same path through the ref; whoever arrives second is a no-op).
+      // The admitted server run keeps going either way.
+      releaseSendSeat()
       streamingRef.current = false
     }
   }
