@@ -3392,6 +3392,13 @@ export function RemoteTranscriptDialog({
       })
       hubSubscribe(hubKey)
     })
+      // #1229 review round 16 (CodeRabbit, components.tsx:3409): a
+      // socket drop-and-reconnect during this send means frames may
+      // have been missed - the terminal exit must RECONCILE before it
+      // releases the send (finding #3), or the incomplete live buffer
+      // overwrites the owner's transcript.
+      let hubDroppedDuringSend = false
+      const offReconnect = hubOnReconnect(() => { hubDroppedDuringSend = true })
     try {
       await postRemoteTurn(hostId, conversationId, text, workspace ?? '', ac.signal)
       turnStarted = true
@@ -3408,6 +3415,7 @@ export function RemoteTranscriptDialog({
       const RECOVER_AFTER_MS = 5000
       const started = Date.now()
       let lastRecover = 0
+      let reconciling = false
       await new Promise<void>((resolve) => {
         const check = window.setInterval(() => {
           if (!streamingRef.current) {
@@ -3417,8 +3425,51 @@ export function RemoteTranscriptDialog({
           }
           const status = useAgent.getState().statusByConv[remoteKey]
           if (turnClosedCleanly || status === 'error' || status === 'idle') {
-            window.clearInterval(check)
-            resolve()
+            // #1229 review round 16 (finding #3): a CLEAN delivery
+            // (no drop during this send) releases immediately. After
+            // a drop, the terminal exit RECONCILES first - the send
+            // must not save an incomplete live buffer over the
+            // owner's transcript. A failed read keeps the wait alive
+            // (the next cadence tick retries); a tape that still
+            // reports a running run (a successor owns the
+            // conversation now) releases this send - its live frames
+            // drive the dialog from here.
+            if (!hubDroppedDuringSend) {
+              window.clearInterval(check)
+              offReconnect()
+              resolve()
+              return
+            }
+            if (reconciling) return
+            reconciling = true
+            void (async () => {
+              try {
+                const tape = await getRemoteDeviceTape(hostId, conversationId, 0)
+                if (!streamingRef.current) { reconciling = false; return }
+                if (tape.running) {
+                  reconciling = false
+                  hubDroppedDuringSend = false
+                  window.clearInterval(check)
+                  offReconnect()
+                  resolve()
+                  return
+                }
+                const rows = await getRemoteDeviceMessages(hostId, conversationId)
+                if (!streamingRef.current) { reconciling = false; return }
+                const fetched = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
+                setTranscript(hostId, conversationId, fetched)
+                useAgent.getState().setStatus(remoteKey, 'idle')
+                recoveredFromTape = true
+                turnClosedCleanly = true
+                reconciling = false
+                hubDroppedDuringSend = false
+                window.clearInterval(check)
+                offReconnect()
+                resolve()
+              } catch {
+                reconciling = false
+              }
+            })()
             return
           }
           const elapsed = Date.now() - started
@@ -3605,6 +3656,7 @@ export function RemoteTranscriptDialog({
       // subscription follows the dialog (its unmount unsubscribes); a
       // send-end drop would detach the open remote chat until reconnect.
       offHub()
+      offReconnect()
       streamingRef.current = false
     }
   }

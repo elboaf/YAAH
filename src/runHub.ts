@@ -250,6 +250,13 @@ export function hubDeliverForTests(frame: RunHubFrame) {
   deliverRunEvent(frame)
 }
 
+/** Test seam: fire every reconnect callback - the socket layer is
+ *  stubbed in tests, so a drop-and-reconnect (the reconcile trigger)
+ *  has no real onclose/onopen to ride. */
+export function hubReconnectForTests() {
+  fireReconcile()
+}
+
 /** Test seam: deliver one ACK frame (subscribe/unsubscribe) to every
  *  registered ack listener - the socket's own onmessage routes these
  *  frames there, never through the run-event feed. */

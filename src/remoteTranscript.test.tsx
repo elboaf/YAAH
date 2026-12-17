@@ -24,7 +24,7 @@ vi.mock('./api', async (importOriginal) => ({
   getRemoteDeviceTape,
 }))
 
-import { hubResetForTests, hubDeliverForTests, hubAckForTests, remoteHubKey } from './runHub'
+import { hubResetForTests, hubDeliverForTests, hubAckForTests, hubReconnectForTests, remoteHubKey } from './runHub'
 
 beforeEach(() => {
   // #1203: the dialog subscribes to the hub on send; a clean feed per
@@ -422,4 +422,83 @@ describe('remote turn composer (#110)', () => {
     // its unique text so the objective card doesn't count as a match.
     expect(screen.getByText(/could not be sent/).textContent).toContain('could not be sent')
   })
+
+  // #1229 review round 16 (CodeRabbit, components.tsx:3409, finding #3):
+  // a socket drop-and-reconnect DURING the send means the terminal exit
+  // must RECONCILE before releasing - the send must not save the
+  // incomplete live buffer over the owner's transcript. A failed read
+  // keeps the wait alive (retry on the cadence), and the run settling
+  // with the owner's rows lands them in the cache.
+  it('reconciles the owner transcript before releasing on a dropped-then-reconnected send', async () => {
+    const renderDialog = () =>
+      render(
+        <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
+      )
+    const turnPosts: Array<{ url: string; body: string }> = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        let body = ''
+        try { body = String((input as RequestInit).body ?? '') } catch { /* GET */ }
+        turnPosts.push({ url: u, body })
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    renderDialog()
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+
+    // The run streams, then the socket drops and reconnects BEFORE the
+    // terminal frame: the send has missed frames and must reconcile.
+    for (const ev of [{ type: 'text', text: 'working' }]) {
+      await act(async () => {
+        hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: ev })
+      })
+    }
+    await screen.findByText('working')
+    await act(async () => {
+      hubReconnectForTests()
+    })
+
+    // Arm the reconcile's reads BEFORE the terminal frame: the tape
+    // read (is the run really over?) and the transcript fetch (the
+    // rows the send missed).
+    getRemoteDeviceTape.mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [{ type: 'done' }],
+      outcome: { type: 'done' },
+    })
+    getRemoteDeviceMessages.mockResolvedValue([
+      row('earlier message'),
+      { id: 2, role: 'assistant', content: 'terminal text from the owner', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ])
+    // The terminal status arrives via the dialog's own live listener.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: { type: 'done' } })
+    })
+
+    // The terminal exit must reconcile FIRST: the owner's transcript
+    // (terminal rows) replaces the incomplete live buffer, and the cache
+    // holds the OWNER's row - not the partial live tail.
+    getRemoteDeviceMessages.mockResolvedValue([
+      row('earlier message'),
+      { id: 2, role: 'assistant', content: 'terminal text from the owner', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ])
+    await screen.findByText('terminal text from the owner', {}, { timeout: 20000 })
+    expect(useRemoteConversations.getState().transcripts[remoteConversationKey('host-a', '7')]
+      ?.some((m) => m.content === 'terminal text from the owner')).toBe(true)
+  }, 30000)
+
 })
