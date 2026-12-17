@@ -40,6 +40,20 @@ afterEach(() => {
   getRemoteDeviceTape.mockReset()
   vi.restoreAllMocks()
   useAgent.setState({ conversationId: 7, messagesByConv: { '7': [{ id: 'local', role: 'user', content: 'local transcript' }] } })
+  // #1229 round-7 CI: the status/question slices are MODULE-level store
+  // state shared across tests in this file. A test that ends with a send
+  // whose wait loop is still ticking (the streaming test ends on the DOM
+  // paint, before the run's terminal frame) leaves that loop alive: its
+  // finally settles the shared remote status key to 'idle' - landing
+  // AFTER the NEXT test's send set 'thinking' kills the next test's
+  // recovery wait before its 5s window opens (the CI flake: zero tape
+  // reads in 25s). Resetting the slices makes each test's starting state
+  // deterministic regardless of when the previous test's loops retire.
+  useAgent.setState({
+    statusByConv: {},
+    pendingQuestions: {},
+    runLiveByConv: {},
+  })
   useRemoteConversations.setState({ transcripts: {} })
 })
 
