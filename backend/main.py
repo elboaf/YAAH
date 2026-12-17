@@ -1874,6 +1874,7 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # (wedged/closing) - honest refusal, the run may still start later
     # and the client's retry meets the busy 409.
     from concurrent.futures import Future as _CFuture
+    from concurrent.futures import InvalidStateError as _CFutureInvalidState
 
     # #1229 review (Major, round 6): expiry and the handoff are ONE
     # atomic decision. A single read-modify-write under the lock: the
@@ -1893,7 +1894,31 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             admission["claimed"] = True
             return True
 
+    # #1229 review round 8 (bot follow-up): the timeout's claim is
+    # CONDITIONAL - it claims only while nobody has. A handoff that
+    # won the decision BEFORE the deadline (claimed, then paused past
+    # it) keeps its verdict: its future already carries the result and
+    # the waiter reads it; an unconditional second claim would mark a
+    # won decision as expired and the resumed winner would have to
+    # second-guess the flag. The timeout drops its 503 instead when
+    # the decision is already claimed.
+    def _timeout_claims_admission() -> bool:
+        with admission_lock:
+            if admission["claimed"]:
+                return False
+            admission["claimed"] = True
+            admission["expired"] = True
+            return True
+
     verdict_future: _CFuture = _CFuture()
+    # #1229 review round 8 (bot follow-up): the verdict SLOT. The
+    # winner records its verdict HERE before touching the future -
+    # the future is a one-shot wake-up channel that the waiter's
+    # timeout may have already cancelled (a cancelled concurrent
+    # future rejects set_result/set_exception), so the slot is the
+    # durable record the timeout branch reads when it finds the
+    # decision already won.
+    verdict_slot: list = []
 
     def _handoff() -> None:
         # The expiry (or a closed-loop refusal) may have claimed the
@@ -1903,11 +1928,23 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         if not _claim_admission():
             return
         try:
-            verdict_future.set_result(
-                start_server_run(conversation_id, _run_factory,
-                                 entry_out=_entry_out))
+            verdict = start_server_run(conversation_id, _run_factory,
+                                       entry_out=_entry_out)
         except BaseException as e:  # noqa: BLE001 - carried to the waiter
-            verdict_future.set_exception(e)
+            verdict_slot.append(e)
+            try:
+                verdict_future.set_exception(e)
+            except _CFutureInvalidState:
+                pass
+            return
+        verdict_slot.append(verdict)
+        try:
+            verdict_future.set_result(verdict)
+        except _CFutureInvalidState:
+            # The waiter's timeout already cancelled the future: the
+            # slot carries the verdict for the timeout branch's
+            # conditional re-read.
+            pass
 
     try:
         primary.call_soon_threadsafe(_handoff)
@@ -1928,14 +1965,36 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         # handoff that already won keeps its verdict (the waiter's
         # future already carries it); a handoff queued BEFORE this
         # timeout finds the decision claimed and drops its admission.
-        # ``expired`` records WHY the decision was claimed (a late
-        # handoff drops on ``claimed`` alone; the flag documents the
-        # timeout for diagnostics).
-        with admission_lock:
-            admission["claimed"] = True
-            admission["expired"] = True
-        raise HTTPException(
-            status_code=503, detail="server did not confirm the run start")
+        # #1229 review round 8 (bot follow-up): the claim is the
+        # conditional one. When the decision is ALREADY claimed at
+        # timeout - a winner that won the race between the deadline
+        # firing and this handler, or a paused winner whose verdict
+        # is in flight - a 503 would clobber a won admission, so the
+        # handler waits once more (bounded) for the verdict instead;
+        # only a still-silent second wait answers 503.
+        if _timeout_claims_admission():
+            raise HTTPException(
+                status_code=503, detail="server did not confirm the run start")
+        # The decision is ALREADY claimed - a winner paused past the
+        # deadline (or one that won the race between the deadline and
+        # this handler). The first wait's timeout cancelled the
+        # future, so the verdict is read from the winner's SLOT: a
+        # published verdict is the truth (fall through to its
+        # handling); a still-parking winner gets one bounded wait on
+        # the slot; only a still-silent second window answers 503.
+        for _ in range(100):
+            if verdict_slot:
+                break
+            await asyncio.sleep(_RUN_START_VERDICT_TIMEOUT / 100)
+        if not verdict_slot:
+            raise HTTPException(
+                status_code=503,
+                detail="server did not confirm the run start")
+        verdict = verdict_slot[0]
+        if isinstance(verdict, BaseException):
+            raise HTTPException(
+                status_code=500,
+                detail=f"could not start the run: {verdict}")
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001 - the handoff failed on the primary

@@ -2183,17 +2183,27 @@ async def test_handoff_after_verdict_timeout_does_not_admit(
     assert cid not in loop_mod._server_runs, \
         "no run may be published after the POST answered 503"
 
-
 @pytest.mark.asyncio
-async def test_published_verdict_survives_a_late_timeout(
+async def test_a_winner_paused_past_the_deadline_keeps_its_verdict(
         _clean_runs, monkeypatch):
-    """The other outcome, deterministically: the handoff publishes its
-    verdict BEFORE the waiter's timeout fires; the timeout must not
-    discard the published verdict - the POST answers run_started and
-    the run is registered."""
+    """#1229 review round 8 (bot follow-up, FNzNc): the ordering the
+    existing tests do not cover. The handoff WINS the admission
+    decision (it claimed), then start_server_run itself blocks PAST the
+    verdict deadline - the waiter's timeout fires while the winner is
+    still inside the stub. The old shape answered 503 unconditionally,
+    clobbering a WON admission: the POST said "did not confirm" while
+    the run was starting. The fixed shape claims conditionally - the
+    decision is already claimed, so the handler waits once more for
+    the verdict the in-flight winner is about to publish, and the POST
+    answers the truth (run_started).
+
+    The park is INSIDE the start stub (not the loop): the winner must
+    have claimed and entered start_server_run before the deadline
+    passes - that is the exact interleaving the review flagged.
+    """
     import backend.main as mainmod
 
-    cid = await create_conversation("1229-published-verdict")
+    cid = await create_conversation("1229-winner-paused")
 
     primary = asyncio.new_event_loop()
     thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
@@ -2202,47 +2212,49 @@ async def test_published_verdict_survives_a_late_timeout(
     thread.start()
     monkeypatch.setattr(mainmod, "_primary_loop", primary)
     monkeypatch.setattr(mainmod, "_teardown_started", False)
-    # The claim wait is short and the stub never signals it - the
-    # honest-wedged shape. What this test pins is the ADMISSION: the
-    # handoff published its verdict in time (no start-timeout 503) and
-    # the run was admitted on the primary loop.
-    monkeypatch.setattr(mainmod, "_RUN_CLAIM_VERDICT_TIMEOUT", 0.05)
+    # Short deadline: the stub parks well past it.
+    monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.3)
 
-    # The seam is the INNER run body (as the suite's other tests use):
-    # the endpoint's factory resolves run_agent from the loop module at
-    # call time, so a main-module patch is never seen. The real
-    # run_agent wrapper - claim, entry channel, hub fan-out - stays
-    # under test.
-    async def quiet_run(conversation_id, user_text, workspace="", **kwargs):
-        # The real run_agent claimed (the seam's claim path is
-        # _always_claim): no re-claim here.
-        loop_mod._running_convs.add(conversation_id)
-        try:
-            yield '{"type": "text", "text": "ok"}\n'
-        finally:
-            loop_mod._running_convs.discard(conversation_id)
+    started = threading.Event()
+    release = threading.Event()
 
-    monkeypatch.setattr(loop_mod, "_run_agent_claimed", quiet_run)
-    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
-                        _always_claim)
+    def _parking_start(conversation_id, source, entry_out=None):
+        # The winner is HERE - decision claimed, start in flight -
+        # when the deadline passes. Park until the test releases.
+        # The park runs in the PRIMARY loop's thread: the test's own
+        # loop is the request loop, and blocking it would freeze the
+        # ASGI transport (the client sees EndOfStream). The release
+        # crosses from the test's thread through the event.
+        started.set()
+        deadline = __import__("time").monotonic() + 10
+        while not release.is_set():
+            if __import__("time").monotonic() > deadline:
+                break
+            __import__("time").sleep(0.01)
+        return None
+
+    monkeypatch.setattr(loop_mod, "start_server_run", _parking_start)
 
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://127.0.0.1:8765") as c:
-        res = await asyncio.wait_for(
+        post = asyncio.create_task(
             c.post(f"/api/agent/{cid}",
-                   json={"message": "go", "workspace": ""}),
-            timeout=15,
-        )
-        # The cross-loop branch published the verdict in time: the
-        # admission decision was claimed by the handoff, so the POST
-        # answers 200 - NOT a start-timeout 503 that would have to
-        # discard a published, admitted run.
-        assert res.status_code == 200, res.text
-        assert res.json() == {"run_started": True}
-        # The run was published on the primary loop and completed.
+                   json={"message": "go", "workspace": ""}))
+        # Wait until the winner is parked inside start_server_run.
         for _ in range(500):
-            if cid not in loop_mod._server_runs:
+            if started.is_set():
                 break
             await asyncio.sleep(0.01)
-        assert cid not in loop_mod._server_runs, \
-            "the admitted run must complete and retire its entry"
+        assert started.is_set(), "the handoff must reach start_server_run"
+        # Let the deadline pass with the winner still parked: the old
+        # shape answered 503 HERE. Then release the winner.
+        await asyncio.sleep(0.5)
+        release.set()
+        res = await asyncio.wait_for(post, timeout=15)
+
+    # The fixed contract: the decision was WON before the deadline,
+    # so the timeout must not clobber it - the POST answers the
+    # verdict the in-flight winner publishes (run_started), never a
+    # 503 that contradicts a run that is starting.
+    assert res.status_code == 200, res.text
+    assert res.json() == {"run_started": True}
