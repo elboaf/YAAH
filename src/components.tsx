@@ -3224,6 +3224,7 @@ export function RemoteTranscriptDialog({
             tapeSeq: typeof (ev as { tape_seq?: number }).tape_seq === 'number'
               ? (ev as { tape_seq?: number }).tape_seq
               : undefined,
+            openedAt: Date.now(),
           })
         }
       } else if (ev.type === 'tool_result') {
@@ -3298,13 +3299,25 @@ export function RemoteTranscriptDialog({
     const applyFrame = (ev: {
       type: string; text?: string; say?: string; name?: string
       result?: unknown; args?: unknown; call_id?: string
+      /** #1229 review round 6: the hub frame's tape sequence (the hub
+       *  stamps it BESIDE the event) - an ask_user frame's sequence
+       *  rides onto the card so a delayed tape recovery can never
+       *  regress it to an older question. */
+      tape_seq?: number
     }) => {
       turnStarted = true
       applyEvent(ev)
     }
     const offHub = hubOnEvent((frame) => {
       if (frame.conversation_id !== hubKey) return
-      applyFrame(frame.event as Parameters<typeof applyFrame>[0])
+      // #1229 review round 6: the frame's tape_seq rides through to the
+      // applier (the hub puts it on the FRAME, not the event).
+      applyFrame({
+        ...(frame.event as Parameters<typeof applyFrame>[0]),
+        tape_seq: typeof (frame as { tape_seq?: number }).tape_seq === 'number'
+          ? (frame as { tape_seq?: number }).tape_seq
+          : undefined,
+      })
     })
     // #1229 review (Major): wait for the server's subscription ACK
     // before POSTing - the hub is a live tail and never replays what a
@@ -3367,6 +3380,11 @@ export function RemoteTranscriptDialog({
             //    the run parked on an answer with no card); keep waiting.
             //  - run over: the terminal frame was missed; reload the
             //    persisted transcript and settle.
+            // #1229 review round 6 (bot follow-up): the read's start
+            // time - a card the hub delivered AFTER this read began is
+            // newer than anything the read can carry (a null
+            // registration carries no sequence of its own).
+            const readStartedAt = Date.now()
             void getRemoteDeviceTape(hostId, conversationId, 0)
               .then((tape) => {
                 if (!streamingRef.current) return
@@ -3393,6 +3411,7 @@ export function RemoteTranscriptDialog({
                         options: normalizeAskOptions(pq.args?.options),
                         convKey: remoteKey,
                         tapeSeq: typeof tapeSeq === 'number' ? tapeSeq : undefined,
+                        openedAt: Date.now(),
                       })
                       // #1229 review round 6: a question RESTORED from
                       // tape joins this send's opened set - the
@@ -3402,7 +3421,25 @@ export function RemoteTranscriptDialog({
                       openedQuestionCallIds.add(pq.call_id)
                     }
                   } else if (existing) {
-                    useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
+                    // #1229 review round 6 (bot follow-up): a null
+                    // registration clears the card ONLY when the tape
+                    // read is not stale - a DELAYED response (the hub
+                    // delivered a newer question while this read was in
+                    // flight) must not clear the newer card. A null
+                    // registration carries no sequence of its own, so
+                    // the guard is the card's own recency: a card the
+                    // hub delivered AFTER this read started is newer by
+                    // definition - keep it; the next recovery poll
+                    // re-reads the current state. A card WITHOUT a
+                    // recency (set before openedAt existed - every
+                    // current set site stamps it) is treated as newer:
+                    // clearing it is exactly the stale behavior this
+                    // guard exists to stop.
+                    if ((existing.openedAt ?? Infinity) >= readStartedAt) {
+                      // The card is newer than this read: keep it.
+                    } else {
+                      useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
+                    }
                   }
                   return
                 }

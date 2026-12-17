@@ -1340,6 +1340,63 @@ async def test_wait_answer_registers_a_remote_question_under_its_owner():
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
+@pytest.mark.asyncio
+async def test_wait_answer_registration_carries_the_remote_tape_sequence():
+    """#1229 review round 6 (CodeRabbit follow-up): the registration's
+    tape_seq lookup reads the RUN's OWN tape buffer - a remote-owned
+    turn's buffer lives under the owner-qualified hub key, not the bare
+    conversation id. A lookup on the bare key finds nothing (or a
+    LOCAL run's buffer) and the registration would carry no sequence,
+    defeating the client's stale-response guard."""
+    from backend.agent import hub as hub_mod
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    remote_key = hub_mod.remote_hub_key("phone-a", CONV)
+    # The remote run's buffer is armed under the QUALIFIED key (the
+    # remote driver's rearm site); a LOCAL buffer sits under the bare
+    # id with a DIFFERENT sequence - the lookup must not read it.
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 3, "running": True, "events": [], "owner": "interactive",
+    }
+    scheduler_mod._tape_buffers[remote_key] = {
+        "seq": 9, "running": True, "events": [], "owner": "interactive",
+    }
+    remote_started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def remote_wait():
+        cancel_ev = asyncio.Event()
+        remote_started.set()
+        try:
+            await agent_loop._wait_answer(
+                CONV, "r-call", cancel_ev, owner_id="phone-a",
+                args={"question": "From the phone"},
+            )
+        except asyncio.CancelledError:
+            pass
+        finally:
+            finished.set()
+
+    task = asyncio.create_task(remote_wait())
+    try:
+        await remote_started.wait()
+        await asyncio.sleep(0)   # let _wait_answer register
+        # The registration carries the QUALIFIED buffer's sequence (9),
+        # not the local buffer's (3) - the guard compares like with
+        # like (the hub frame's tape_seq is the same sequence).
+        rec = agent_loop._pending_question_args[("phone-a", CONV)]
+        assert rec["tape_seq"] == 9, rec
+    finally:
+        if not task.done():
+            task.cancel()
+        agent_loop.clear_pending_question(CONV, owner_id="phone-a")
+        agent_loop._pending_answers.pop(f"{CONV}:r-call", None)
+        agent_loop._remote_pending_answers.discard(("phone-a", str(CONV)))
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        scheduler_mod._tape_buffers.pop(remote_key, None)
+
+
 # ---- 11. review round 11: tape atomicity + the refused fire ----------
 
 def test_run_outcome_survives_handoff_and_empty_resume_slice():

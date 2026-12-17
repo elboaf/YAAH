@@ -1434,11 +1434,19 @@ async def _wait_answer(
         # sequence of the ask frame (the run's tap stamps it before the
         # hub fan-out; the snapshot's cursor is the same sequence) so a
         # delayed recovery read can never regress the card to an older
-        # question.
+        # question. #1229 review round 6 (bot follow-up): the lookup is
+        # on the RUN's own tape key - a remote-owned turn's buffer lives
+        # under the owner-qualified hub key, not the bare conversation
+        # id (the same key the snapshot reads for pending_question).
         try:
             from backend.agent import scheduler as _sched_pq
+            if owner_id is not None:
+                from backend.agent import hub as _hub_pq
+                _tape_key = _hub_pq.remote_hub_key(owner_id, conversation_id)
+            else:
+                _tape_key = conversation_id
             with _sched_pq._tape_lock:
-                _buf = _sched_pq._tape_buffers.get(conversation_id)
+                _buf = _sched_pq._tape_buffers.get(_tape_key)
                 _pq_seq = _buf["seq"] if _buf is not None else None
         except Exception:  # noqa: BLE001 - the seq is a guard, never fatal
             _pq_seq = None

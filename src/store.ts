@@ -160,6 +160,11 @@ export interface PendingQuestion {
    *  read landing later must never regress the card to an OLDER
    *  question than this one. */
   tapeSeq?: number
+  /** #1229 review round 6: when this card was set (hub delivery or
+   *  tape restore). A DELAYED tape read whose registration is null
+   *  carries no sequence - the card's own recency is the guard: a
+   *  card opened after the read started is newer by definition. */
+  openedAt?: number
 }
 
 /** Access modes for the global tool-approval gate (PLAN-access-modes.md). */
