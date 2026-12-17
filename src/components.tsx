@@ -948,10 +948,20 @@ export function drainTapeEvents(
   /** Return false for a sequence already delivered by another path. */
   onSeq?: (seq: number) => boolean,
   syncQuestions = true,
+  /** #1229 review round 10: sequences AT OR BELOW this watermark were
+   *  already delivered by the live path - claim them in the shared lane
+   *  (the cursor must advance past them) WITHOUT re-draining. */
+  liveDeliveredThrough?: () => number,
+  onClaimOnly?: (seq: number) => void,
 ): void {
   const st = useAgent.getState()
   for (const ev of events) {
-    if (typeof ev.tape_seq === 'number' && onSeq && !onSeq(ev.tape_seq)) {
+    const seq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
+    if (seq !== undefined && liveDeliveredThrough && seq <= liveDeliveredThrough()) {
+      onClaimOnly?.(seq)
+      continue
+    }
+    if (seq !== undefined && onSeq && !onSeq(seq)) {
       continue
     }
     const chunk = tapeChunkForEvent(ev as AgentEvent)
@@ -10569,6 +10579,21 @@ export function Composer({
     streamBufferFlushers.get(bufKey)?.()
   }
 
+  /** #1229 review round 10 (CodeRabbit, terminal-recovery failure): the
+   *  tape response's terminal event is independent of the resume cursor -
+   *  an event published while this chat was unsubscribed can be the
+   *  outcome even when the tail read is empty. A done/stopped here means
+   *  the run is over (the live `running` flag lags the outcome write), so
+   *  the recovery must treat it as a terminal read instead of draining an
+   *  empty tail off a finished run. */
+  const tapeResponseIsTerminal = (
+    res: { running?: boolean; outcome?: { type?: string } | null },
+  ): boolean =>
+    res.running === false ||
+    res.outcome?.type === 'done' ||
+    res.outcome?.type === 'stopped' ||
+    res.outcome?.type === 'error'
+
   /** #1203: wait until the conversation's run reaches a terminal state.
    *  The terminal event (done/stopped) is applied by the hub listener
    *  (handleRunEvent) BEFORE this resolves - the error branch's
@@ -10584,7 +10609,11 @@ export function Composer({
    *  when the terminal status never lands, reconcile against BACKEND
    *  truth (the tape's running flag + the persisted transcript) instead
    *  of waiting forever on an event that may already be history. */
-  const reconcileTerminalFromTape = async (bufKey: string, cid: number) => {
+  const reconcileTerminalFromTape = async (
+    bufKey: string,
+    cid: number,
+    optsDeliveredSeq?: () => number,
+  ) => {
     const key = bufKey
     try {
       const res = await getAgentTape(cid, useAgent.getState().tapeContiguousSeq(key))
@@ -10603,9 +10632,44 @@ export function Composer({
       const catchUp = (after: number) => {
         const first = res.events[0]?.tape_seq
         if (first !== undefined && first > after + 1) stC.advanceTapeFloor(key, first - 1)
-        drainTapeEvents(key, res.events, (seq) => stC.claimTapeSeq(key, seq))
+        // #1229 review round 10: a LIVE frame already delivered is
+        // claimed in the shared lane here too (the #1182 round-14
+        // contract: a late socket frame for the same event must not
+        // append it a second time). The send's delivery watermark is
+        // the only thing the live path knows - without the claim a
+        // drain re-appended every live thinking/tool event.
+        const delivered = optsDeliveredSeq?.() ?? 0
+        // #1229 review round 10: the tape's terminal frame (when the
+        // read carries one) clears the question lane - a clear that
+        // landed AFTER the missed telemetry would wipe the tape with
+        // it. The terminal frame drains WITH the sync; anything behind
+        // it drains WITHOUT (the events are still telemetry - the run
+        // is over, nothing re-opens).
+        const drain = (events: AgentTapeEvent[], syncQuestions: boolean) => {
+          drainTapeEvents(
+            key,
+            events,
+            (seq) => stC.claimTapeSeq(key, seq),
+            syncQuestions,
+            () => delivered,
+            (seq) => {
+              // Claimed WITHOUT re-draining: the cursor must still
+              // advance past it, but the chunk was delivered live.
+              stC.claimTapeSeq(key, seq)
+            },
+          )
+        }
+        const terminalIdx = res.events.findIndex(
+          (e) => e.type === 'done' || e.type === 'stopped' || e.type === 'error',
+        )
+        if (terminalIdx === -1) {
+          drain(res.events, true)
+        } else {
+          drain(res.events.slice(0, terminalIdx + 1), true)
+          drain(res.events.slice(terminalIdx + 1), false)
+        }
       }
-      if (res.running) {
+      if (res.running && !tapeResponseIsTerminal(res)) {
         catchUp(useAgent.getState().tapeContiguousSeq(key))
         // The snapshot is authoritative for the question lane while the
         // run is live: restore the card the events missed, drop one
@@ -10698,15 +10762,29 @@ export function Composer({
     const RECOVER_AFTER_MS = 5000
     const started = Date.now()
     let lastRecover = 0
+    // Returns true when the catch-up is done and the wait may resolve:
+    // no gap (nothing missed), or the backend-truth reconcile SETTLED the
+    // run (transcript reloaded, status idle/error). A gap whose reconcile
+    // came back unsettled - the tape or the transcript fetch FAILED, or
+    // the tape still reports the run live - keeps the wait ALIVE (same
+    // contract as the periodic recovery: a failed fetch retries on the
+    // cadence; it never settles on incomplete rows).
     const terminalCatchUp = async (): Promise<boolean> => {
       const delivered = opts?.deliveredSeq?.() ?? 0
       const cursor = useAgent.getState().tapeContiguousSeq(bufKey)
-      if (!delivered || delivered <= cursor + 1) return false
-      // The OVER branch reloads the transcript and settles the status;
-      // the LIVE branch drains the events and keeps waiting - either
-      // way the drain is the catch-up.
-      await reconcileTerminalFromTape(bufKey, cid)
-      return true
+      if (!delivered || delivered <= cursor + 1) return true
+      const statusNow = () => {
+        const s = useAgent.getState().statusByConv[bufKey]
+        return s === 'idle' || s === 'error'
+      }
+      const settled = await reconcileTerminalFromTape(bufKey, cid, opts?.deliveredSeq)
+      // Settled (transcript reloaded, status idle/error): the catch-up
+      // closed the gap - resolve. Failed (fetch threw, or the tape still
+      // reports the run live) and STILL terminal: retry on the cadence -
+      // the wait must not release ownership on incomplete rows. Failed
+      // and no longer terminal (a steer started a new run): resolve - the
+      // NEW run's own wait owns this conversation from here.
+      return settled || !statusNow()
     }
     await new Promise<void>((resolve) => {
       let settling = false
@@ -10717,23 +10795,35 @@ export function Composer({
           settling = true
           // Terminal: catch up any frames published while this chat
           // was unsubscribed BEFORE resolving on the partial buffer.
-          void terminalCatchUp().then(() => {
-            window.clearInterval(check)
-            resolve()
-          })
+          // An unsettled catch-up (failed fetch, tape still live) keeps
+          // the wait alive - the cadence retries. Bounded: the periodic
+          // recovery's cadence takes over after RECOVER_AFTER_MS so an
+          // unreachable backend can never strand the wait forever.
+          void Promise.resolve()
+            .then(terminalCatchUp)
+            .then((done) => {
+              if (!done && Date.now() - started < RECOVER_AFTER_MS) {
+                settling = false
+                return
+              }
+              window.clearInterval(check)
+              resolve()
+            })
           return
         }
         const elapsed = Date.now() - started
         if (elapsed >= RECOVER_AFTER_MS && Date.now() - lastRecover >= RECOVER_AFTER_MS) {
           lastRecover = Date.now()
           settling = true
-          void reconcileTerminalFromTape(bufKey, cid).then((settled) => {
-            settling = false
-            if (settled) {
-              window.clearInterval(check)
-              resolve()
-            }
-          })
+          void Promise.resolve()
+            .then(() => reconcileTerminalFromTape(bufKey, cid, opts?.deliveredSeq))
+            .then((settled) => {
+              settling = false
+              if (settled) {
+                window.clearInterval(check)
+                resolve()
+              }
+            })
         }
       }, POLL_MS)
     })
@@ -10972,8 +11062,13 @@ export function Composer({
         // so comparing the delivered tracker against the cursor can
         // never see the gap this catch-up exists for. The tracker is
         // this send's own delivery watermark, full stop.
-        if (typeof frame.tape_seq === 'number' && frame.tape_seq > lastDeliveredSeq) {
-          lastDeliveredSeq = frame.tape_seq
+        // #1229 review round 10: the frame's tape sequence rides BESIDE
+        // the event (hub.py pops it out of the payload) - read it from
+        // the FRAME; reading the event never saw a sequence, so the
+        // gap check never fired.
+        const frameSeq = (frame as { tape_seq?: number }).tape_seq
+        if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
+          lastDeliveredSeq = frameSeq
         }
         applyRunEvent(ev)
       })
@@ -11105,8 +11200,11 @@ export function Composer({
         } else {
           setModelCall(bufKey, null)
         }
-        if (typeof frame.tape_seq === 'number' && frame.tape_seq > lastDeliveredSeq) {
-          lastDeliveredSeq = frame.tape_seq
+        // #1229 review round 10: the sequence rides the FRAME, not the
+        // event (same contract as the fresh-send listener above).
+        const frameSeq = (frame as { tape_seq?: number }).tape_seq
+        if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
+          lastDeliveredSeq = frameSeq
         }
         applyRunEvent(ev)
       })
