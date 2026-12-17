@@ -69,6 +69,20 @@ _COMPACT_SYSTEM = (
     "any text outside the two blocks.\n"
 )
 
+# #1230 review: the aligned shape folds the conversation already present in
+# the request (prefix_rows), so the appended contract message carries only
+# the instructions and the residual #966 blocks - the rounds are NOT
+# embedded a second time (an uncached request would otherwise carry them
+# twice). This note replaces the standalone shape's "transcript below"
+# framing with the aligned one.
+_COMPACT_ALIGNED_NOTE = (
+    "The ENTIRE conversation above is the transcript to compress. Compress "
+    "it into a single handoff document so the model can keep working without "
+    "the original turns. This is CONTEXT, not a request to act. Never answer "
+    "the transcript, never refuse it, never address the user. Do not call "
+    "any tool this request carries. Produce ONLY the two blocks below.\n\n"
+)
+
 # Heuristic: a line that looks like a user-given guard rail. Kept deliberately
 # small; the summary call is the higher-fidelity path, this just makes sure a
 # common guard rail is copied verbatim even if the model drops it.
@@ -84,6 +98,11 @@ _SECURITY_HINTS = (
     "never edit",
     "no external",
 )
+
+# #1230: above this many tool schemas the fold request goes out tool-less
+# (YCode's COMPACT_TOOL_KEEP_MAX_COUNT = 100, compact-active.ts:73) - a
+# huge tools block would blow the very window the fold is trying to free.
+_MAX_SUMMARY_TOOLS = 100
 
 # Progressive-trim retries when the summary request itself is too large.
 # #1209: with provider-truth excess and the shared estimator, each retry's
@@ -581,26 +600,76 @@ class FoldPlan:
             t for t in (_round_text(list(r)) for r in self.rounds) if t
         )
 
-    def render(self) -> list[dict]:
-        """The tool-free summary call prompt. Byte-identical to the
-        pre-#966 ``build_summary_prompt`` output."""
-        fold_text = self.fold_text()
-        if self.prior_summary:
-            fold_text = (
-                "PREVIOUSLY COMPACTED HISTORY (already summarized; summarize "
-                "again only if it grows):\n\n\"\"\"\n" + self.prior_summary + "\n\"\"\"\n\n"
-            ) + fold_text
+    def _residual_blocks(self) -> str:
+        """The #966 structurally undroppable blocks WITHOUT the transcript
+        rounds: security header, then prior summary — the legacy
+        ``render(None)`` order (security wraps prior, prior wraps the
+        transcript), preserved so the standalone document stays
+        byte-identical. In the aligned shape these ride in the contract
+        message (the rounds themselves are the prefix's job)."""
+        out = ""
         if self.security:
-            fold_text = (
+            out += (
                 "SECURITY-RELEVANT INSTRUCTIONS (copy verbatim into the summary):\n"
                 + "\n".join(f"- {s}" for s in self.security)
                 + "\n\n"
-                + fold_text
             )
-        return [
-            {"role": "system", "content": _COMPACT_SYSTEM},
-            {"role": "user", "content": f"Transcript to compress:\n\n\"\"\"\n{fold_text}\n\"\"\""},
-        ]
+        if self.prior_summary:
+            out += (
+                "PREVIOUSLY COMPACTED HISTORY (already summarized; summarize "
+                "again only if it grows):\n\n\"\"\"\n" + self.prior_summary + "\n\"\"\"\n\n"
+            )
+        return out
+
+    def _contract_body(self) -> str:
+        """The standalone contract's text: prior summary, security header,
+        then the transcript rounds. #966's one-builder rule for the
+        standalone (``prefix_rows=None``) render."""
+        return self._residual_blocks() + self.fold_text()
+
+    def render(self, prefix_rows: list[dict] | None = None) -> list[dict]:
+        """The summary call prompt.
+
+        #1230 (cache-aligned fold, YCode's ``buildCompactSummaryRequestMessages``
+        shape): with ``prefix_rows`` (a list, possibly empty) the prompt is
+        those rows replayed as themselves — the byte-identical prefix of the
+        live call whose KV cache the fold should reuse — plus ONE appended user
+        message carrying the fold contract. #1230 review: the prefix already
+        carries the folded conversation, so the contract message embeds NO
+        rounds — only the full compaction instructions (the standalone
+        shape's system message) re-framed for "the conversation above", plus
+        the residual undroppable blocks (prior summary + security header).
+        With ``None`` (no live prompt to align with: turn start, tests) it is
+        the pre-#1230 standalone two-message document, byte-for-byte
+        unchanged. In every shape the undroppable blocks ride inside the
+        contract message, so trim retries can never remove them."""
+        contract_user = {
+            "role": "user",
+            "content": f"Transcript to compress:\n\n\"\"\"\n{self._contract_body()}\n\"\"\"",
+        }
+        if prefix_rows is None:
+            return [
+                {"role": "system", "content": _COMPACT_SYSTEM},
+                contract_user,
+            ]
+        # Full-field shallow copy (#1230 review): dropping tool_calls /
+        # tool_call_id here would break prefix identity AND produce protocol
+        # -invalid tool messages on strict providers. dict(m) keeps every
+        # field the replay built.
+        prompt: list[dict] = [dict(m) for m in prefix_rows]
+        # The format sections + security rule of the standalone system
+        # message, reused verbatim (drift-proof: derived from the constant).
+        _sections = _COMPACT_SYSTEM.split("\n\n", 1)[1]
+        prompt.append({
+            "role": "user",
+            "content": (
+                f"{_COMPACT_ALIGNED_NOTE}{_sections}\n\n"
+                f"{self._residual_blocks()}"
+                "Respond by compressing the conversation above into the two blocks. "
+                "Begin your reply with <analysis>."
+            ),
+        })
+        return prompt
 
 
 def build_summary_prompt(
@@ -621,16 +690,29 @@ def build_summary_prompt(
 
 
 async def _summary_call(
-    model_client, prompt: list[dict], model_override: str | None, cancel_ev=None
+    model_client,
+    prompt: list[dict],
+    model_override: str | None,
+    cancel_ev=None,
+    tools: list | None = None,
 ) -> str:
-    """One non-streaming, tool-free summary request; returns the summary text.
+    """One non-streaming summary request; returns the summary text.
+
+    #1230: ``tools`` carries the live turn's schemas so the request keeps
+    the same prompt HEAD as the calls whose KV cache the fold reuses (chat
+    templates render the tools block at the head of the prompt - a
+    tools-less request diverges at token ~0 and re-prefills everything;
+    slotcache's ROUND-6 lesson measured 0/1448 tokens matched with a
+    mismatched head). ``None`` (legacy callers/tests) keeps the old
+    tools-less request; the >100-tools escape hatch is applied by the
+    caller (run_compaction).
 
     #884: the request is raced against the turn's cancel event so a user Stop
     during compaction tears the request down (via _race_model_call) and raises
     ModelCancelled rather than running to completion and persisting a stale
     fold. cancel_ev=None is a no-op race (call runs to completion).
     """
-    kwargs: dict = {"tools": None, "stream": False, "max_tokens": 2048}
+    kwargs: dict = {"tools": tools, "stream": False, "max_tokens": 2048}
     if model_override:
         kwargs["model"] = model_override
     kwargs["effort"] = None  # deterministic summary, no reasoning loop
@@ -661,6 +743,9 @@ async def run_compaction(
     phase: str = "pre_request",
     force_keep_rounds: int | None = None,
     history_estimate: int | None = None,
+    live_tools: list | None = None,
+    live_prompt_prefix: list[dict] | None = None,
+    prefix_history_from: int = 0,
 ) -> tuple[str | None, int | None]:
     """Run the pre-call compaction pass for one turn.
 
@@ -677,6 +762,21 @@ async def run_compaction(
     keeps NO round - every row goes into the summary, and the prompt is the
     fixed prompt cost plus the summary. Never raises: a broken summarizer is
     recorded on the circuit breaker and the turn proceeds with the full history.
+
+    #1230 (cache-aligned fold): ``live_prompt_prefix`` - when the caller has
+    the byte-identical prefix of the LAST LIVE model call (loop.py's
+    ``messages[:_fold_tails_from]`` mid-run), the summary request extends that
+    prompt with the contract message (YCode's appended-turn shape), so the
+    provider's prefix cache absorbs the resent conversation instead of
+    re-prefilling it as embedded transcript text. ``None`` (turn start: the
+    prompt does not exist yet) renders the standalone document, which shares
+    no prefix with anything and re-prefills - today's cost, never worse.
+    ``live_tools`` is the turn's live tool schemas, sent on the summary call
+    so the request's head matches the live calls' (same reasoning); the
+    >100-tools escape hatch sends none (YCode's COMPACT_TOOL_KEEP_MAX_COUNT).
+    ``prefix_history_from`` is the replayed-history boundary WITHIN the
+    prefix (the loop's ``_fold_tails_from``): the aligned trim drops
+    replayed-history rows oldest-first before touching head rows.
     """
     conv = await get_conversation(conversation_id) or {}
     if measured_tokens is None:
@@ -955,6 +1055,17 @@ async def run_compaction(
     summary = await _summarize_with_degradation(
         model_client, plan, model_override, cancel_ev,
         on_progress=_on_progress,
+        tools=(
+            None
+            if live_tools is not None and len(live_tools) > _MAX_SUMMARY_TOOLS
+            else (live_tools or None)
+        ),
+        prefix_rows=(
+            [p for p in (live_prompt_prefix or []) if isinstance(p, dict)]
+            if live_prompt_prefix is not None
+            else None
+        ),
+        prefix_history_from=max(0, int(prefix_history_from or 0)),
     )
     # #884: an empty or whitespace-only summary is a summarizer failure —
     # persisting it would let load_history drop the folded rows without
@@ -1093,6 +1204,9 @@ async def _summarize_with_degradation(
     model_override: str | None,
     cancel_ev,
     on_progress=None,
+    tools: list | None = None,
+    prefix_rows: list[dict] | None = None,
+    prefix_history_from: int = 0,
 ) -> str | None:
     """Summarize with progressive trimming if the request is too large.
 
@@ -1105,6 +1219,12 @@ async def _summarize_with_degradation(
     propagates ModelCancelled (not a summarizer failure), so the turn can end
     cleanly.
 
+    #1230: ``prefix_rows`` (aligned shape) re-renders the cache-aligned
+    request on every retry; overflow there shrinks the PREFIX itself
+    (oldest first, ``prefix_history_from`` = the replayed-history boundary
+    within the prefix), never the plan's rounds. ``None`` keeps every
+    attempt on the standalone document with the legacy plan-trim.
+
     #1212: ``on_progress`` (a sync ``str -> None`` callback or None) reports
     every trim retry, so the UI's compaction chip can show the retry loop
     instead of going silent through it.
@@ -1113,13 +1233,61 @@ async def _summarize_with_degradation(
     for _attempt in range(_MAX_TRIM_RETRIES):
         try:
             return await _summary_call(
-                model_client, base.render(), model_override, cancel_ev
+                model_client,
+                base.render(prefix_rows),
+                model_override,
+                cancel_ev,
+                tools=tools,
             )
         except ModelCancelled:
             # User hit Stop during the summary: propagate, do not record a
             # summarizer failure or persist a cancelled result.
             raise
         except ModelError as e:
+            if prefix_rows is not None:
+                # #1230 review (aligned shape): trimming the plan cannot
+                # shrink this request - the prefix carries the transcript.
+                # Overflow shrinks the PREFIX itself (oldest groups first,
+                # via _prefix_trimmed_by), ending at a contract-only
+                # request; the plan's rounds are NEVER dropped (they are
+                # needed for the watermark the fold commits, not just the
+                # prompt). Owner ruling on the review round: no standalone
+                # fallback - the aligned shape IS the fold request (pure
+                # YCode parity, cache hit assumed).
+                _typed_limit = getattr(e, "limit", None)
+                _typed_request = getattr(e, "request_tokens", None)
+                ceiling = (
+                    int(_typed_limit)
+                    if _typed_limit
+                    else _parse_token_gap(str(e) or "")
+                )
+                if not ceiling:
+                    return None  # non-token failure: let the breaker handle it
+                if _typed_request:
+                    excess = max(1, int(_typed_request) - ceiling)
+                else:
+                    # #1230: estimate the request in the shape it will be
+                    # sent - aligned (prefix + contract), so the prefix is
+                    # credited against the ceiling.
+                    excess = _excess_tokens(base.render(prefix_rows), ceiling)
+                _rounds_before = base.transcript_rounds
+                _next_prefix = _prefix_trimmed_by(
+                    prefix_rows, excess, prefix_history_from
+                )
+                if on_progress:
+                    _removed = len(prefix_rows) - len(_next_prefix) if _next_prefix else len(prefix_rows)
+                    on_progress(
+                        f"summary too large ({_typed_request or '?'} > "
+                        f"{ceiling}) - dropped {_removed} prefix row"
+                        f"{'' if _removed == 1 else 's'}, "
+                        f"retry {_attempt + 1}/{_MAX_TRIM_RETRIES}…"
+                    )
+                if _next_prefix is None:
+                    # The prefix is already empty and STILL overflowed: the
+                    # contract message alone exceeds the ceiling.
+                    return None
+                prefix_rows = _next_prefix
+                continue
             # #1208 review: the typed limit is authoritative when the
             # error IS a classified overflow - read it before the text
             # parser (a llama.cpp "exceeds the available context size"
@@ -1149,7 +1317,10 @@ async def _summarize_with_degradation(
             if _typed_request:
                 excess = max(1, int(_typed_request) - ceiling)
             else:
-                excess = _excess_tokens(base.render(), ceiling)
+                # #1230: estimate the request in the shape it will be sent -
+                # aligned (prefix + contract) when the fold is aligned, so a
+                # large prefix is not under-credited against the ceiling.
+                excess = _excess_tokens(base.render(prefix_rows), ceiling)
             # #1212: report the trim before applying it - the retry loop is
             # the moment the UI chip would otherwise go silent. The trimmed
             # plan is computed ONCE (the old shape called
@@ -1214,6 +1385,58 @@ def _plan_trimmed_by(plan: FoldPlan, gap: int) -> FoldPlan | None:
         )
         dropped += max(1, before - after)
     return plan
+
+
+def _group_size_at(rows: list[dict], idx: int) -> int:
+    """One row plus any tool-result rows directly following it.
+
+    #1230 review: dropping a lone assistant row that carries tool_calls (or a
+    lone tool row) would leave the prefix protocol-invalid on strict
+    providers - a prefix group is an assistant row and its results."""
+    size = 1
+    while idx + size < len(rows) and rows[idx + size].get("role") == "tool":
+        size += 1
+    return size
+
+
+def _prefix_trimmed_by(
+    prefix_rows: list[dict],
+    gap: int,
+    prefix_history_from: int,
+) -> list[dict] | None:
+    """Shrink the aligned request's PREFIX by at least ``gap`` estimated
+    tokens (#1230 review: trimming the plan cannot shrink an oversized
+    prefix - when the replayed history alone overflows the ceiling, every
+    retry would re-send it).
+
+    Oldest first, whole groups: replayed-history rows (from
+    ``prefix_history_from``, the replayed-history boundary the caller
+    captured) drop as assistant+results groups, then head rows (system +
+    skill tail) one at a time. An EMPTY prefix is a legitimate end state -
+    the request is then the contract message alone, which fits any sane
+    ceiling (#1039's rule) - so None is returned only when the prefix was
+    ALREADY empty (nothing left to drop). The #966 undroppable blocks
+    survive every drop: they live in the contract message, not the prefix.
+    """
+    rows = list(prefix_rows)
+    if not rows:
+        return None
+    dropped = 0
+    while dropped < gap and rows:
+        before = _estimate_tokens(
+            "".join(str(m.get("content") or "") for m in rows)
+        )
+        hist_start = max(0, min(prefix_history_from, len(rows)))
+        if hist_start < len(rows):
+            size = _group_size_at(rows, hist_start)
+            del rows[hist_start:hist_start + size]
+        else:
+            rows.pop(0)
+        after = _estimate_tokens(
+            "".join(str(m.get("content") or "") for m in rows)
+        )
+        dropped += max(1, before - after)
+    return rows
 
 
 def _excess_tokens(prompt: list[dict], ceiling: int) -> int:
