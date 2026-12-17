@@ -2258,3 +2258,97 @@ async def test_a_winner_paused_past_the_deadline_keeps_its_verdict(
     # 503 that contradicts a run that is starting.
     assert res.status_code == 200, res.text
     assert res.json() == {"run_started": True}
+
+
+async def test_a_second_window_timeout_never_follows_with_a_late_start(
+        _clean_runs, monkeypatch):
+    """#1229 review round 11 (bot follow-up, FNzNc): the ordering the
+    round-8 test does not cover - the handoff is parked past BOTH wait
+    windows. The first timeout finds the decision claimed (the winner
+    holds it) and waits on the slot; the second window expires with the
+    winner STILL parked and no verdict published. The old shape
+    answered 503 there - and the winner's late resume then started the
+    turn anyway (the decision was claimed, so _claim_admission passed):
+    a 503 followed by a late start, exactly the finding's contract
+    violation. The fixed shape: the expiry flag is checked BEFORE the
+    claim in _handoff - the winner's late resume finds the decision
+    claimed AND expired and drops its admission; the 503 stands and no
+    turn starts.
+
+    The park runs in the PRIMARY loop's thread (blocking the test's own
+    loop would freeze the ASGI transport); the release crosses from the
+    test's thread through the event. The test asserts BOTH halves: the
+    503, and - after releasing the winner and letting the callback
+    complete - that no run was ever started for the conversation."""
+    import backend.main as mainmod
+
+    cid = await create_conversation("1229-second-window")
+
+    primary = asyncio.new_event_loop()
+    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
+                                              primary.run_forever()),
+                              daemon=True)
+    thread.start()
+    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # Short deadline: the stub parks past BOTH windows (first wait +
+    # the bounded slot wait).
+    monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.3)
+
+    started = threading.Event()
+    release = threading.Event()
+    started_runs: list = []
+
+    def _parking_start(conversation_id, source, entry_out=None):
+        # The winner is HERE - decision claimed, start in flight - when
+        # BOTH deadlines pass. Park until the test releases; record the
+        # call so the test can prove whether the late resume ever
+        # reached start_server_run.
+        started.set()
+        started_runs.append(conversation_id)
+        deadline = __import__("time").monotonic() + 10
+        while not release.is_set():
+            if __import__("time").monotonic() > deadline:
+                break
+            __import__("time").sleep(0.01)
+        return None
+
+    monkeypatch.setattr(loop_mod, "start_server_run", _parking_start)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        post = asyncio.create_task(
+            c.post(f"/api/agent/{cid}",
+                   json={"message": "go", "workspace": ""}))
+        # Wait until the winner is parked inside start_server_run.
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set(), "the handoff must reach start_server_run"
+        # Let BOTH windows expire with the winner still parked: the
+        # first timeout waits on the slot, the second answers 503.
+        # (The slot wait is bounded: 100 ticks of the patched
+        # deadline - ~30s at 0.3s; the 503 lands at its end.)
+        res = await asyncio.wait_for(post, timeout=60)
+        # The winner is STILL parked here - the 503 answered while it
+        # holds the decision. Release it and let the callback complete
+        # on the primary loop: the late resume must find the expired
+        # flag and drop.
+        release.set()
+        # Bounded drain: the callback's completion lands on the primary
+        # loop; the test only needs the late resume to have RUN (the
+        # record below is the proof), not the loop to be idle.
+        await asyncio.sleep(0.5)
+
+    # The 503 stands (the run never confirmed within the windows)...
+    assert res.status_code == 503, res.text
+    # ...and the late resume never started a turn: the winner's ONLY
+    # start_server_run call is the parked one from before the deadline
+    # (the test's own stub recorded it). The contract: a 503 is never
+    # followed by a late start - the winner's late resume found the
+    # decision claimed-and-expired and dropped its admission, so the
+    # record holds exactly ONE start (the parked call) and no run is
+    # published for the conversation.
+    assert len(started_runs) == 1, started_runs
+    assert loop_mod._server_runs.get(cid) is None

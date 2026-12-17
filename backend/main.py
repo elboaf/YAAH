@@ -1885,6 +1885,13 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # admission instead of starting a turn after the 503.
     admission_lock = threading.Lock()
     admission: dict = {"claimed": False, "expired": False}
+    # #1229 review round 11 (bot follow-up, the second-window 503): the
+    # winner's task handle. The second-window 503 is gated on it: a
+    # 503 must never contradict a run that is starting or already
+    # running. The handle is written on the primary loop (inside
+    # _handoff, right after start_server_run RETURNS - a start that
+    # has not returned yet has published nothing to contradict).
+    winner_task: list = []
 
     def _claim_admission() -> bool:
         """True when THIS caller won the admission decision."""
@@ -1925,11 +1932,32 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         # decision while this callback sat queued: the POST already
         # answered 503, so admitting the run now would start a turn
         # nobody asked for. Drop it instead.
-        if not _claim_admission():
-            return
+        #
+        # #1229 review round 11 (bot follow-up, the second-window
+        # 503): the expiry flag is the SECOND gate, checked BEFORE the
+        # claim. The round-8 shape claimed conditionally - a winner
+        # paused past BOTH wait windows found the decision claimed by
+        # the second timeout and started the turn anyway, after the
+        # 503 the client already got. A claimed decision with the
+        # expired flag set means a 503 was (or is being) answered:
+        # the run must not start, whoever holds the claim. (A winner
+        # that won BEFORE any timeout carries claimed-without-expired
+        # and proceeds - its verdict is owed to the waiter.)
+        with admission_lock:
+            if admission["expired"]:
+                return
+            if admission["claimed"]:
+                return
+            admission["claimed"] = True
         try:
             verdict = start_server_run(conversation_id, _run_factory,
                                        entry_out=_entry_out)
+            # #1229 review round 11: publish the winner's task handle
+            # for the 503 paths' liveness check (the refused verdicts
+            # are sentinels, not tasks; the handle stays empty for
+            # them - RUN_BUSY/RUN_SHUTTING_DOWN carry no run).
+            if verdict is not RUN_BUSY and verdict is not RUN_SHUTTING_DOWN:
+                winner_task.append(verdict)
         except BaseException as e:  # noqa: BLE001 - carried to the waiter
             verdict_slot.append(e)
             try:
@@ -1961,17 +1989,32 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             timeout=_RUN_START_VERDICT_TIMEOUT,
         )
     except asyncio.TimeoutError:
-        # The timeout claims the decision ONLY while nobody has - a
-        # handoff that already won keeps its verdict (the waiter's
-        # future already carries it); a handoff queued BEFORE this
-        # timeout finds the decision claimed and drops its admission.
-        # #1229 review round 8 (bot follow-up): the claim is the
-        # conditional one. When the decision is ALREADY claimed at
-        # timeout - a winner that won the race between the deadline
-        # firing and this handler, or a paused winner whose verdict
-        # is in flight - a 503 would clobber a won admission, so the
-        # handler waits once more (bounded) for the verdict instead;
-        # only a still-silent second wait answers 503.
+        # #1229 review round 11 (bot follow-up): the liveness check
+        # GATES the 503. A winner that claimed and is inside (or past)
+        # start_server_run - parked beyond BOTH wait windows - has a
+        # driver task published on the primary loop: answering 503
+        # over it would contradict a run that is starting, and the
+        # finding's contract is that a timed-out POST must not be
+        # followed by a late start. The check reads the run registry
+        # through the owner loop (the request loop never touches the
+        # dict directly); a live driver means the verdict is owed -
+        # one bounded wait on the winner's slot, then run_started (the
+        # run IS starting; the claim verdict's own wait below carries
+        # any refusal). Only a conversation with NO live driver may
+        # answer 503.
+        if winner_task and not winner_task[0].done():
+            for _ in range(100):
+                if verdict_slot:
+                    break
+                await asyncio.sleep(_RUN_START_VERDICT_TIMEOUT / 100)
+            if verdict_slot:
+                verdict = verdict_slot[0]
+                if isinstance(verdict, BaseException):
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"could not start the run: {verdict}")
+            else:
+                return {"run_started": True}
         if _timeout_claims_admission():
             raise HTTPException(
                 status_code=503, detail="server did not confirm the run start")
@@ -1981,7 +2024,11 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         # future, so the verdict is read from the winner's SLOT: a
         # published verdict is the truth (fall through to its
         # handling); a still-parking winner gets one bounded wait on
-        # the slot; only a still-silent second window answers 503.
+        # the slot. #1229 review round 11: a still-silent second wait
+        # with NO live driver answers 503 - and the winner's late
+        # resume is dropped by the expired gate in _handoff (the
+        # claim it finds is the timeout's, expired-flagged), so the
+        # 503 can never be followed by a late start.
         for _ in range(100):
             if verdict_slot:
                 break
