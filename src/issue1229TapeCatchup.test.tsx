@@ -16,6 +16,7 @@ import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react
 import { useAgent, tapeQuestionAction, type ChatMessage } from './store'
 import { getAgentTape, getMessages } from './api'
 import { ChatPanel, drainTapeEvents } from './components'
+import { hubDeliverForTests, hubResetForTests } from './runHub'
 
 vi.mock('./api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./api')>()
@@ -76,6 +77,9 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       errorByConv: {},
       runLiveByConv: {},
       tapeByConv: {},
+      // The dedup cursors are store state - a previous test's claims
+      // would otherwise leak into the next test's gap arithmetic.
+      tapeDeliveredSeqs: {},
       mirroredAssistantIds: [],
       mirroredOwnerByConv: {},
     })
@@ -93,6 +97,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
 
   afterEach(() => {
     cleanup()
+    hubResetForTests()
     vi.useRealTimers()
     vi.mocked(getAgentTape).mockReset()
     vi.mocked(getMessages).mockReset()
@@ -191,6 +196,57 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // Ownership survives the reconcile (the send's finally lifts it).
     expect(useAgent.getState().runLiveByConv['9']).toBe(true)
   })
+
+  // #1229 review round 8 (bot follow-up): the terminal catch-up. The
+  // hub is a live tail - frames published while the mirror had this
+  // chat unsubscribed (a chat switch mid-send) are gone. When the
+  // terminal frame lands INSIDE the 5s recovery window, the wait used
+  // to resolve on the partial live buffer (the poll sees idle and
+  // returns before the recovery ever fires). The contract: on
+  // terminal, a delivered-sequence gap drains the tape ONCE before
+  // resolving.
+  it('a done frame with a tape-seq gap drains the tape before the wait resolves', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // The tape the terminal catch-up will drain: sequences 3..4 are
+    // the frames published while the chat was unsubscribed (the live
+    // path delivered only 1-2 before the switch).
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [
+        { type: 'say', text: 'missed line one', tape_seq: 3 },
+        { type: 'say', text: 'missed line two', tape_seq: 4 },
+      ],
+      pending_question: null,
+    })
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // The live path delivers the first frames (seq 1-2), then the run
+    // ends - the done frame carries seq 2 while the tape holds 3-4:
+    // the gap the terminal catch-up must close. All inside the 5s
+    // recovery window (the old shape resolved here on the partial set).
+    // The live path claims NOTHING: the shared cursor stays 0 and the
+    // delivered watermark reads 2 - the gap the catch-up must see.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'text', text: 'seen ' }, tape_seq: 1 })
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 2 })
+    })
+
+    // The catch-up fired (the tape was read) and the missed lines
+    // reached the tape lane through the shared drain.
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+    await until(() => {
+      const tape = useAgent.getState().tapeByConv['9'] ?? ''
+      return tape.includes('missed line one') && tape.includes('missed line two')
+    }, 8000)
+    // The cursor advanced past the drained sequences (dedup contract).
+    expect(useAgent.getState().tapeContiguousSeq('9')).toBeGreaterThanOrEqual(4)
+  }, 30000)
 
   it('a tool_result in the catch-up clears the card (tapeQuestionAction contract)', () => {
     act(() => {

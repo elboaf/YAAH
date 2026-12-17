@@ -10672,27 +10672,63 @@ export function Composer({
     return false
   }
 
-  const followRunToTerminal = async (bufKey: string, cid: number) => {
+  const followRunToTerminal = async (
+    bufKey: string,
+    cid: number,
+    opts?: { deliveredSeq?: () => number },
+  ) => {
     // #1229 review: bounded status poll with backend-truth recovery -
     // a missed terminal event (socket drop, fast run finishing before
     // the subscription registered) reconciles from the tape + transcript
     // instead of stranding the send at "thinking" forever.
+    //
+    // #1229 review round 8: the terminal catch-up. The hub is a live
+    // tail - a frame published while the mirror had this chat
+    // unsubscribed (a chat switch mid-send) is gone, and when the
+    // terminal frame lands INSIDE the 5s recovery window the wait
+    // resolves on the partial live buffer: the poll sees idle/error
+    // and returns before the recovery ever fires. On terminal, when
+    // the caller's delivered-sequence tracker shows a gap (the last
+    // delivered frame's tape_seq > the contiguous cursor + 1), drain
+    // the tape ONCE through the same lane (tape_seq dedup against the
+    // delivered cursors; the OVER branch's transcript reload covers
+    // the rows) before resolving. No tracker (or no gap): the existing
+    // shapes are untouched.
     const POLL_MS = 100
     const RECOVER_AFTER_MS = 5000
     const started = Date.now()
     let lastRecover = 0
+    const terminalCatchUp = async (): Promise<boolean> => {
+      const delivered = opts?.deliveredSeq?.() ?? 0
+      const cursor = useAgent.getState().tapeContiguousSeq(bufKey)
+      if (!delivered || delivered <= cursor + 1) return false
+      // The OVER branch reloads the transcript and settles the status;
+      // the LIVE branch drains the events and keeps waiting - either
+      // way the drain is the catch-up.
+      await reconcileTerminalFromTape(bufKey, cid)
+      return true
+    }
     await new Promise<void>((resolve) => {
+      let settling = false
       const check = window.setInterval(() => {
+        if (settling) return
         const status = useAgent.getState().statusByConv[bufKey]
         if (status === 'idle' || status === 'error') {
-          window.clearInterval(check)
-          resolve()
+          settling = true
+          // Terminal: catch up any frames published while this chat
+          // was unsubscribed BEFORE resolving on the partial buffer.
+          void terminalCatchUp().then(() => {
+            window.clearInterval(check)
+            resolve()
+          })
           return
         }
         const elapsed = Date.now() - started
         if (elapsed >= RECOVER_AFTER_MS && Date.now() - lastRecover >= RECOVER_AFTER_MS) {
           lastRecover = Date.now()
+          settling = true
           void reconcileTerminalFromTape(bufKey, cid).then((settled) => {
+            settling = false
             if (settled) {
               window.clearInterval(check)
               resolve()
@@ -10908,6 +10944,14 @@ export function Composer({
     // buffer) must survive across frames; calling handleRunEvent INSIDE
     // the frame callback rebuilt it per frame and reset all of it.
     const applyRunEvent = handleRunEvent(bufKey, asstId)
+    // #1229 review round 8: the delivered tape sequences. The hub is a
+    // live tail - a frame published while the mirror had this chat
+    // unsubscribed (a chat switch mid-send) is gone, and the 5s-gated
+    // recovery never fires when the terminal frame lands inside the
+    // window: the send would settle on the partial live buffer. The
+    // wait's terminal path checks the gap (first delivered seq >
+    // contiguous + 1) and drains the tape once before resolving.
+    let lastDeliveredSeq = 0
     const offHub = hubOnEvent((frame) => {
         if (frame.conversation_id !== cid) return
         const ev = frame.event as unknown as AgentEvent
@@ -10919,6 +10963,17 @@ export function Composer({
           })
         } else {
           setModelCall(bufKey, null)
+        }
+        // #1229 review round 8 (fix): the delivered sequence is tracked
+        // INDEPENDENTLY of the shared dedup cursor. The cursor is a
+        // tape-lane concept the mirror and the fallback drain claim
+        // against - a frame the live path delivered is claimed there
+        // too (or the cursor advanced past it through another drain),
+        // so comparing the delivered tracker against the cursor can
+        // never see the gap this catch-up exists for. The tracker is
+        // this send's own delivery watermark, full stop.
+        if (typeof frame.tape_seq === 'number' && frame.tape_seq > lastDeliveredSeq) {
+          lastDeliveredSeq = frame.tape_seq
         }
         applyRunEvent(ev)
       })
@@ -10934,7 +10989,7 @@ export function Composer({
           false,
           attachmentRecords,
         )
-        await followRunToTerminal(bufKey, cid)
+        await followRunToTerminal(bufKey, cid, { deliveredSeq: () => lastDeliveredSeq })
       } finally {
         // #1203 review: only the LISTENER leaves. The subscription is the
         // open chat's (the mirror effect owns it) - a draft-born send
@@ -11035,6 +11090,9 @@ export function Composer({
       // #1229 review round 5: ONE applier per resume - same contract as
     // the fresh send (see the send site above).
     const applyRunEvent = handleRunEvent(bufKey, asstId)
+    // #1229 review round 8: the resume wait carries the same terminal
+    // catch-up as the fresh send (the delivered-sequence gap check).
+    let lastDeliveredSeq = 0
     const offHub = hubOnEvent((frame) => {
         if (frame.conversation_id !== conversationId) return
         const ev = frame.event as unknown as AgentEvent
@@ -11046,6 +11104,9 @@ export function Composer({
           })
         } else {
           setModelCall(bufKey, null)
+        }
+        if (typeof frame.tape_seq === 'number' && frame.tape_seq > lastDeliveredSeq) {
+          lastDeliveredSeq = frame.tape_seq
         }
         applyRunEvent(ev)
       })
@@ -11060,7 +11121,7 @@ export function Composer({
           [],
           true,
         )
-        await followRunToTerminal(bufKey, conversationId)
+        await followRunToTerminal(bufKey, conversationId, { deliveredSeq: () => lastDeliveredSeq })
       } finally {
         // #1203 review: only the LISTENER leaves - the open chat's own
         // subscription stays (the mirror effect owns it).
