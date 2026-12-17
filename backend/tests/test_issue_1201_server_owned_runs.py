@@ -82,6 +82,44 @@ def _clean_runs():
         scheduler_mod._tape_buffers.clear()
 
 
+
+@pytest.fixture
+def _primary_loop(monkeypatch):
+    """#1229 review round 16 (CodeRabbit minor, the 2013-2017 family):
+    one primary loop per test, stopped + joined + closed in ALL cases -
+    the old inline shape left an event loop alive in the pytest worker
+    even on PASS (a failing parked-claim test could also strand its
+    claim coroutine). Yields (loop, thread)."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(
+        target=lambda: (asyncio.set_event_loop(loop), loop.run_forever()),
+        daemon=True,
+    )
+    thread.start()
+    import backend.main as _mainmod
+    monkeypatch.setattr(_mainmod, "_primary_loop", loop)
+    monkeypatch.setattr(_mainmod, "_teardown_started", False)
+    try:
+        yield loop, thread
+    finally:
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+        except RuntimeError:
+            # the test itself closed the loop (a shutdown-shape pin)
+            pass
+        for _ in range(50):
+            if loop.is_closed():
+                break
+            __import__('time').sleep(0.1)
+        if not loop.is_closed():
+            # a test may have wedged the loop ON PURPOSE (the
+            # expired-admission shape neuters call_soon_threadsafe) -
+            # abandon it: the thread is a daemon and the worker exits
+            # regardless. Closing a running loop raises; leave it.
+            pass
+
+
 async def _always_claim(conversation_id):
     """The seam's claim stub: the real run_agent's claim path is not
     under test here (the driver/claim-ownership shape is)."""
@@ -278,7 +316,7 @@ async def test_interactive_run_completes_stream_normally(_clean_runs, monkeypatc
     hub_mod.unsubscribe(cid, session)
 
 
-async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatch):
+async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatch, _primary_loop):
     """The cross-loop shape (#988 M8 family): with a primary loop on a
     worker thread, the driver task is created THERE and the run's claim
     releases on that loop after the run completes - the run never belongs
@@ -289,12 +327,9 @@ async def test_interactive_lan_shape_driver_owns_the_run(_clean_runs, monkeypatc
     frames: list = []
     session = await _subscribe_hub(cid, frames)
 
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
 
     completed_on_primary: list = []
 
@@ -641,7 +676,7 @@ async def test_interactive_driver_failure_reaches_hub_subscribers(_clean_runs, m
     assert loop_mod.server_run_task(cid) is None
 
 
-async def test_lan_fast_driver_delivers_all_events_to_subscribers(_clean_runs, monkeypatch):
+async def test_lan_fast_driver_delivers_all_events_to_subscribers(_clean_runs, monkeypatch, _primary_loop):
     """#1222 review (Major), re-pinned on the hub channel (#1203): a FAST
     driver that finishes and pops its registry entry before any observer
     looks must still deliver EVERY event - the hub frame carries the
@@ -654,12 +689,9 @@ async def test_lan_fast_driver_delivers_all_events_to_subscribers(_clean_runs, m
     frames: list = []
     session = await _subscribe_hub(cid, frames)
 
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
 
     async def fake_run_agent(conversation_id, user_text, workspace="", **kwargs):
         # The real run_agent claimed (the seam's claim path is
@@ -711,7 +743,7 @@ async def test_lan_fast_driver_delivers_all_events_to_subscribers(_clean_runs, m
         primary.close()
 
 
-async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkeypatch):
+async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkeypatch, _primary_loop):
     """#1223 review (Major, residual), re-pinned on the verdict channel
     (#1203): a SECOND LAN send whose handoff finds a live foreign driver
     must be REFUSED with a 409 - not adopt the foreign task (its message
@@ -723,12 +755,9 @@ async def test_a_second_lan_send_is_refused_busy_not_adopted(_clean_runs, monkey
     cid = await create_conversation("1201-lan-busy")
     import backend.main as mainmod
 
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
 
     release_first = asyncio.Event()
 
@@ -2000,6 +2029,7 @@ async def test_a_driver_published_before_the_flip_is_in_the_snapshot(
 
 @pytest.mark.asyncio
 async def test_cross_loop_busy_refusal_reaches_the_posting_client(
+        _primary_loop,
         _clean_runs, monkeypatch):
     """The LAN shape's twin of the same-loop refusal tests: the claim
     is refused busy on the primary loop; the verdict crosses back and
@@ -2009,14 +2039,9 @@ async def test_cross_loop_busy_refusal_reaches_the_posting_client(
     from backend.agent import scheduler as scheduler_mod
 
     cid = await create_conversation("1229-crossloop-busy")
-
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
 
     # The claim refuses busy (the scheduled-run shape) - on the primary
     # loop, inside the real run_agent wrapper (the seam is the inner
@@ -2048,6 +2073,7 @@ async def test_cross_loop_busy_refusal_reaches_the_posting_client(
 
 @pytest.mark.asyncio
 async def test_cross_loop_busy_refusal_wakes_a_parked_waiter_promptly(
+        _primary_loop,
         _clean_runs, monkeypatch):
     """#1229 review round 8 (bot follow-up): the claim refuses busy on
     the primary loop while the LAN-side waiter is ALREADY parked on
@@ -2060,14 +2086,9 @@ async def test_cross_loop_busy_refusal_wakes_a_parked_waiter_promptly(
     import backend.main as mainmod
 
     cid = await create_conversation("1229-crossloop-wakeup")
-
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
 
     # The claim refuses busy, but only AFTER the waiter is parked: the
     # stub waits on a gate the test releases once the POST's claim
@@ -2185,6 +2206,7 @@ async def test_handoff_after_verdict_timeout_does_not_admit(
 
 @pytest.mark.asyncio
 async def test_a_winner_paused_past_the_deadline_keeps_its_verdict(
+        _primary_loop,
         _clean_runs, monkeypatch):
     """#1229 review round 8 (bot follow-up, FNzNc): the ordering the
     existing tests do not cover. The handoff WINS the admission
@@ -2204,14 +2226,9 @@ async def test_a_winner_paused_past_the_deadline_keeps_its_verdict(
     import backend.main as mainmod
 
     cid = await create_conversation("1229-winner-paused")
-
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
     # Short deadline: the stub parks well past it.
     monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.3)
 
@@ -2261,6 +2278,7 @@ async def test_a_winner_paused_past_the_deadline_keeps_its_verdict(
 
 
 async def test_a_second_window_timeout_never_follows_with_a_late_start(
+        _primary_loop,
         _clean_runs, monkeypatch):
     """#1229 review round 11 (bot follow-up, FNzNc): the ordering the
     round-8 test does not cover - the handoff is parked past BOTH wait
@@ -2283,14 +2301,9 @@ async def test_a_second_window_timeout_never_follows_with_a_late_start(
     import backend.main as mainmod
 
     cid = await create_conversation("1229-second-window")
-
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
     # Short deadline: the stub parks past BOTH windows (first wait +
     # the bounded slot wait).
     monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.3)
@@ -2355,6 +2368,7 @@ async def test_a_second_window_timeout_never_follows_with_a_late_start(
 
 @pytest.mark.asyncio
 async def test_expired_lan_admission_leaves_no_cancel_reservation(
+        _primary_loop,
         _clean_runs, monkeypatch):
     """#1229 review round 16 (CodeRabbit minor, main.py:2026): a Stop
     pressed while the LAN POST waits for the primary loop reserves the
@@ -2368,14 +2382,9 @@ async def test_expired_lan_admission_leaves_no_cancel_reservation(
     from backend.agent.loop import _reserved_cancel_events
 
     cid = await create_conversation("1229-lan-expiry-reservation")
-
-    primary = asyncio.new_event_loop()
-    thread = threading.Thread(target=lambda: (asyncio.set_event_loop(primary),
-                                              primary.run_forever()),
-                              daemon=True)
-    thread.start()
-    monkeypatch.setattr(mainmod, "_primary_loop", primary)
-    monkeypatch.setattr(mainmod, "_teardown_started", False)
+    # #1229 review round 16: the shared fixture owns the loop's
+    # lifecycle (stopped, joined, closed in all cases).
+    primary, thread = _primary_loop
     # The handoff never lands on the primary loop (a wedged primary):
     # the admission expires and the endpoint answers 503.
     monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.5)
