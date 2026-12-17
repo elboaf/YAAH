@@ -10966,6 +10966,23 @@ export function Composer({
       // settling on incomplete rows.
       // preserveIds carries this client's own rows across the rebuild
       // (an empty list is a valid merge, never a local takeover).
+      // #1229 review round 16 (CodeRabbit minor): the terminal reload
+      // carries the row's durable fold metadata (the conversation-open
+      // path's shape) - a live compaction event inserted a marker the
+      // reload supplies no metadata for, and loadHistory dropped it
+      // (the user saw the fold during the turn, then lost it at the
+      // settle). Best-effort: an old row (or a failed read) loads
+      // without metadata, as before.
+      let compactionMeta: { watermark?: number | null; summary?: string | null } | undefined
+      try {
+        const conv = await getConversation(cid)
+        if (conv.compaction_watermark !== undefined && conv.compaction_watermark !== null) {
+          compactionMeta = { watermark: conv.compaction_watermark, summary: conv.compaction_summary }
+        }
+      } catch {
+        // the fold marker survives only if the row read succeeds
+      }
+      if (optsCancelled?.()) return false
       const rows = await getMessages(cid)
       if (optsCancelled?.()) return false
       // #1229 review round 5: `releaseProtected` is the documented
@@ -10976,6 +10993,7 @@ export function Composer({
       useAgent.getState().loadHistory(cid, rows, {
         preserveIds: useAgent.getState().mirroredAssistantIds,
         releaseProtected: true,
+        ...(compactionMeta ? { compaction: compactionMeta } : {}),
       })
       // #1229 review round 16 (CodeRabbit, components.tsx:10738): the
       // custody record SURVIVES the run's retirement, so a handoff
