@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import AsyncIterator, Callable
@@ -2099,22 +2100,48 @@ def _handoff_end_items(
 # accepts the handoff (live frame OR tape catch-up); note_run_started
 # clears it when a new run claims the conversation.
 _handoff_custody: dict[int, list[dict]] = {}
+# #1229 review round 17 (CodeRabbit, main.py:2235): one lock guards the
+# custody record for BOTH mutation and the batch-matched accept. The
+# accept's compare-then-clear used to run as two unguarded steps, and
+# LAN handlers execute on a separate loop thread - a successor's
+# replacement landing between the snapshot and the clear made the
+# accept delete the NEWER batch. Every writer takes the lock; the
+# accept takes it around the whole compare-and-clear so an acceptance
+# for batch A can never remove successor batch B.
+_handoff_custody_lock = threading.Lock()
 
 
 def retain_handoff_items(conversation_id: int, items: list[dict]) -> None:
     """Record the drained handoff items for catch-up recovery."""
-    _handoff_custody[int(conversation_id)] = list(items)
+    with _handoff_custody_lock:
+        _handoff_custody[int(conversation_id)] = list(items)
 
 
 def clear_handoff_custody(conversation_id: int) -> None:
     """Drop the conversation's retained handoff record (accepted by a
     client, or superseded by a new claim)."""
-    _handoff_custody.pop(int(conversation_id), None)
+    with _handoff_custody_lock:
+        _handoff_custody.pop(int(conversation_id), None)
 
 
 def handoff_custody_snapshot(conversation_id: int) -> list[dict]:
     """The retained handoff items, or [] when none are held."""
-    return list(_handoff_custody.get(int(conversation_id), []))
+    with _handoff_custody_lock:
+        return list(_handoff_custody.get(int(conversation_id), []))
+
+
+def clear_handoff_custody_if_matches(conversation_id: int,
+                                     expected: list[dict]) -> bool:
+    """Atomic batch-matched accept (#1229 review round 17): clear the
+    record ONLY while it still holds exactly ``expected``. The compare
+    and the clear happen under the same lock, so a successor's
+    replacement landing after the snapshot can no longer be erased by
+    a stale accept. Returns True when the record was cleared."""
+    with _handoff_custody_lock:
+        if _handoff_custody.get(int(conversation_id)) == expected:
+            _handoff_custody.pop(int(conversation_id), None)
+            return True
+        return False
 
 
 # Review round (#1133): generation-stamped notices drained at a run end

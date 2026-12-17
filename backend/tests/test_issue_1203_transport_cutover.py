@@ -1151,3 +1151,22 @@ async def test_batch_matched_accept_spares_a_foreign_record(_clean_hub, _clean_r
         res = await c.post(f"/api/agent/{cid}/handoff-accept")
         assert res.status_code == 200, res.text
         assert handoff_custody_snapshot(cid) == []
+
+    # #1229 review round 17 (CodeRabbit, main.py:2235): the compare and
+    # the clear are atomic (one lock in loop.clear_handoff_custody_if_
+    # matches), so a successor replacement racing the accept can no
+    # longer be erased. A stale accept of batch A against a held batch
+    # B is a no-op; the matching accept clears.
+    from backend.agent.loop import clear_handoff_custody_if_matches
+
+    batch_a = [{"id": 1, "text": "old handoff"}]
+    batch_b = [{"id": 2, "text": "successor handoff"}]
+    retain_handoff_items(cid, batch_a)
+    # Simulate the successor's replacement landing AFTER this client's
+    # snapshot: the accept's compare now sees B, not the A it captured.
+    retain_handoff_items(cid, batch_b)
+    assert clear_handoff_custody_if_matches(cid, batch_a) is False
+    assert handoff_custody_snapshot(cid) == batch_b,             "a stale accept must not erase a successor's record"
+    # The matching batch clears under the same lock.
+    assert clear_handoff_custody_if_matches(cid, batch_b) is True
+    assert handoff_custody_snapshot(cid) == []

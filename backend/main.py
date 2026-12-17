@@ -2227,13 +2227,17 @@ async def api_agent_handoff_accept_batch(conversation_id: int,
     """#1229 review round 16: accept the custody record ONLY when it
     still holds the batch this client received - a stale accept (a
     client answering an OLD handoff) can never erase a successor
-    run's record. Batch-mismatch is a no-op success."""
-    from backend.agent.loop import handoff_custody_snapshot, clear_handoff_custody
+    run's record. Batch-mismatch is a no-op success.
 
-    held = handoff_custody_snapshot(conversation_id)
+    #1229 review round 17: the compare and the clear run under ONE
+    lock (clear_handoff_custody_if_matches) - a successor's custody
+    replacement landing between two unguarded steps used to let the
+    stale accept delete the NEWER batch."""
+    from backend.agent.loop import clear_handoff_custody_if_matches
+
     got = [dict(it) for it in (body.items or [])]
-    if held and got and held == got:
-        clear_handoff_custody(conversation_id)
+    if got:
+        clear_handoff_custody_if_matches(conversation_id, got)
     return {"ok": True}
 
 
