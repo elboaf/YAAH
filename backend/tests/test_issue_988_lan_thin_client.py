@@ -673,10 +673,16 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
                 base_url="http://127.0.0.1:8765") as c:
             # The caller's loop is `other` - NOT the primary: the
             # endpoint's cross-loop branch carries the admission.
+            # The budget is generous: #1229 round 6 added the
+            # claim-verdict wait AFTER the handoff publishes (bounded,
+            # request-scoped), and a loaded CI worker can push the
+            # cross-loop round trip past a tight budget - the contract
+            # is the verdict, not its latency (the lan-fast suite's
+            # budget was widened for the same reason).
             res = await aio.wait_for(
                 c.post(f"/api/agent/{cid}",
                        json={"message": "go", "workspace": ""}),
-                timeout=10)
+                timeout=20)
             assert res.status_code == 200, res.text
             assert res.json() == {"run_started": True}, res.text
             # The driver lives on the PRIMARY loop - poll the frames.
