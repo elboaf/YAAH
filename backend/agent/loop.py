@@ -29,6 +29,7 @@ from typing import AsyncIterator
 
 from backend.agent import model_client
 from backend.agent import slotcache
+from backend.db import database as database
 from backend.agent import extract as extract_mod
 from backend.agent import verify
 from backend.agent import compaction as _compaction_mod
@@ -2908,7 +2909,14 @@ def _replay_rows(
                 and tcs[0].get("id")
                 and tcs[0].get("function")
             ):
-                m["tool_calls"] = tcs
+                # #1232: last line of defense at the seam where every
+                # request (and every remote turn) is built - a row persisted
+                # before #1058's persist sanitizer, or by any future
+                # persist-path gap, must not poison every resume of the
+                # conversation. Valid args are returned untouched.
+                m["tool_calls"] = [
+                    database.repair_tool_call_args(tc) for tc in tcs
+                ]
                 valid_call_ids.update(tc.get("id", "") for tc in tcs if tc.get("id"))
             out.append(m)
         elif role == "tool":
@@ -6232,6 +6240,19 @@ async def _run_agent_claimed(
                         }
                     else:
                         result = {"error": f"Invalid JSON arguments: {e}"}
+                    # #1232: the cut call's RAW args are still in this
+                    # step's in-memory assistant message, and the follow-up
+                    # request embeds them - a --jinja llama.cpp parses
+                    # history tool_calls[].arguments at ingress and 500s
+                    # the whole request (~0.02s, before any generation), so
+                    # the advice above could never land. Repair THIS copy
+                    # the same way the persist sanitizer repairs the row
+                    # (#1058): the model sees the error result, not a
+                    # poisoned history.
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                 else:
                     # #445/#1088: measure once, at the source - the wall
                     # clock the tool ran under, stamped onto the result

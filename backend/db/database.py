@@ -1501,6 +1501,39 @@ async def add_message(
     return await _retry_on_busy(_write)
 
 
+def repair_tool_call_args(tc: dict) -> dict:
+    """Return `tc` with parseable arguments (#1232).
+
+    Unparseable arguments come back as the #1058 placeholder string; valid
+    ones come back untouched (the same object). This is THE one repair
+    shape, shared by the persist sanitizer, the live loop's malformed-args
+    branch, and the history replay: a --jinja llama.cpp parses history
+    tool_calls[].arguments at request INGRESS, so every request a
+    conversation can produce must carry parseable args - not just its
+    stored rows. Non-string arguments repair too (the provider contract is
+    a JSON *string*); the pre-#1232 persist path kept them verbatim.
+    """
+    args = (tc.get("function") or {}).get("arguments")
+    if isinstance(args, str):
+        try:
+            json.loads(args)
+            return tc
+        except json.JSONDecodeError:
+            pass
+    fn = tc.get("function") or {}
+    log.warning(
+        "tool_call_args_unparseable_repair_placeholder: %s id=%s",
+        fn.get("name"), tc.get("id"),
+    )
+    return {
+        **tc,
+        "function": {
+            **fn,
+            "arguments": "{\"error\": \"tool arguments were truncated before persist\"}",
+        },
+    }
+
+
 def _sanitize_tool_calls(raw: list) -> list:
     """Drop tool calls whose arguments are not valid JSON (#1058).
 
@@ -1513,24 +1546,11 @@ def _sanitize_tool_calls(raw: list) -> list:
     placeholder instead; the live loop is unaffected (it reads the in-memory
     tool_calls, not the row), and replay stays valid: the assistant call is
     answered by its tool-result row exactly as before.
+
+    #1232: the per-call repair lives in repair_tool_call_args, so the live
+    loop and the history replay share the exact same repaired shape.
     """
-    out = []
-    for tc in raw:
-        args = (tc.get("function") or {}).get("arguments")
-        try:
-            json.loads(args) if isinstance(args, str) else None
-            out.append(tc)
-        except (json.JSONDecodeError, TypeError, AttributeError):
-            fn = tc.get("function") or {}
-            log.warning(
-                "tool_call_args_unparseable_persist_placeholder: %s id=%s",
-                fn.get("name"), tc.get("id"),
-            )
-            out.append({
-                **tc,
-                "function": {**fn, "arguments": "{\"error\": \"tool arguments were truncated before persist\"}"},
-            })
-    return out
+    return [repair_tool_call_args(tc) for tc in raw]
 
 
 async def _refill_remote_messages(db, host_id: str, conversation_id: str, messages: list[dict]) -> None:
