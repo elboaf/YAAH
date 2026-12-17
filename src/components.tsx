@@ -10181,7 +10181,14 @@ export function Composer({
       textSinceTool = true
       return nextId !== null
     }
-    return (ev: AgentEvent) => {
+    return (ev: AgentEvent, opts?: { skipTape?: boolean }) => {
+    // #1229 review round 13 (bot follow-up): a LATE frame whose
+    // sequence the catch-up already delivered must not append its
+    // telemetry a second time - but its LIVE effects (tool row,
+    // approval card, say briefing) still apply. The listener passes
+    // skipTape for that frame; every telemetry write below gates on
+    // it. The default (no opts) is the normal path, untouched.
+    const skipTape = opts?.skipTape === true
     if (ev.type === 'skill_not_found') {
       // The user invoked a skill the backend registry doesn't know (the chip
       // renders from the UI list, which can drift from the backend cache):
@@ -10276,7 +10283,7 @@ export function Composer({
       setStatus(bufKey, 'thinking')
       // Model reasoning flows onto the tape (UI-only; never stored).
       const chunk = tapeChunkForEvent(ev)
-      if (chunk) appendTape(bufKey, chunk)
+      if (chunk && !skipTape) appendTape(bufKey, chunk)
     } else if (ev.type === 'tool_start') {
       startPostSteerEmission()
       setStatus(bufKey, 'running-tool')
@@ -10292,7 +10299,7 @@ export function Composer({
       startToolCall(bufKey, curId, ev.call_id ?? '', ev.name ?? 'tool', ev.args)
       // Telemetry tape: every tool event of the turn flows into one
       // per-conversation line that survives gaps and turn boundaries.
-      appendTape(bufKey, tapeChunkForEvent(ev) ?? '')
+      if (!skipTape) appendTape(bufKey, tapeChunkForEvent(ev) ?? '')
       if (ev.name === 'ask_user') {
         const a = (ev.args ?? {}) as {
           question?: string
@@ -10329,7 +10336,7 @@ export function Composer({
     } else if (ev.type === 'tool_progress') {
       if (ev.chunk) {
         appendToolOutput(bufKey, curId, ev.call_id ?? '', ev.chunk)
-        appendTape(bufKey, tapeChunkForEvent(ev) ?? '')
+        if (!skipTape) appendTape(bufKey, tapeChunkForEvent(ev) ?? '')
       }
     } else if (ev.type === 'tool_result') {
       finishToolCall(bufKey, curId, ev.call_id ?? '', ev.result, ev.duration_ms)
@@ -10349,7 +10356,7 @@ export function Composer({
             : clientMs !== undefined
               ? formatElapsed(clientMs)
               : undefined
-        appendTape(bufKey, tapeChunkForEvent(ev, elapsed) ?? '')
+        if (!skipTape) appendTape(bufKey, tapeChunkForEvent(ev, elapsed) ?? '')
       }
       if (ev.name === 'ask_user') {
         setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
@@ -10405,7 +10412,7 @@ export function Composer({
         ev.agent_type ?? 'sub-agent',
         ev.prompt ?? '',
       )
-      appendTape(bufKey, `\n▸ spawned ${ev.agent_type ?? 'sub-agent'}    `)
+      if (!skipTape) appendTape(bufKey, `\n▸ spawned ${ev.agent_type ?? 'sub-agent'}    `)
 
     } else if (ev.type === 'sub_agent_progress') {
       const spawnCallId = ev.call_id ?? ''
@@ -11122,19 +11129,23 @@ export function Composer({
         // transcript reload, never from a duplicate frame.
         if (typeof frameSeq === 'number') {
           const held = !useAgent.getState().claimTapeSeq(bufKey, frameSeq)
-          // The lane already holds this sequence. Drop ONLY the
-          // telemetry duplicate (the catch-up delivered the chunk;
-          // a second append is the finding). Every other event
-          // applies: the mirror's own claim for THIS frame's delivery
-          // must never drop a live row/status event, and the
-          // catch-up's claim-only path means the chunk is already on
-          // the tape - re-applying the event would duplicate it.
-          if (held && tapeChunkForEvent(ev)) return
+          // #1229 review round 13 (bot follow-up): the lane already
+          // holds this sequence AND the event writes telemetry - the
+          // catch-up delivered the chunk; a second append is the
+          // finding. Suppress ONLY the telemetry write (skipTape): the
+          // live effects - tool row, approval card, say briefing -
+          // still apply, because the tape drain does not create those.
+          if (held && tapeChunkForEvent(ev)) {
+            applyRunEvent(ev, { skipTape: true })
+          } else {
+            applyRunEvent(ev)
+          }
+        } else {
+          applyRunEvent(ev)
         }
         if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
           lastDeliveredSeq = frameSeq
         }
-        applyRunEvent(ev)
       })
       hubSubscribe(cid)
       try {
@@ -11274,14 +11285,20 @@ export function Composer({
         // (same contract as the fresh-send listener above).
         if (typeof frameSeq === 'number') {
           const held = !useAgent.getState().claimTapeSeq(bufKey, frameSeq)
-          // Same tight gate as the fresh-send listener: drop ONLY the
-          // telemetry duplicate; every other event applies.
-          if (held && tapeChunkForEvent(ev)) return
+          // Same telemetry-only suppression as the fresh-send listener:
+          // a held sequence with a telemetry chunk skips the append
+          // (skipTape), the live effects still apply.
+          if (held && tapeChunkForEvent(ev)) {
+            applyRunEvent(ev, { skipTape: true })
+          } else {
+            applyRunEvent(ev)
+          }
+        } else {
+          applyRunEvent(ev)
         }
         if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
           lastDeliveredSeq = frameSeq
         }
-        applyRunEvent(ev)
       })
       hubSubscribe(conversationId)
       try {

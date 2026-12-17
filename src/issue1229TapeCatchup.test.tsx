@@ -500,10 +500,33 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     const tape = useAgent.getState().tapeByConv['9'] ?? ''
     expect(tape.split('delivered by catch-up').length - 1).toBe(1)
 
-    // A NON-telemetry event for a held sequence still applies: a text
-    // frame at the catch-up's terminal sequence (2) is not telemetry -
-    // the listener claims (held) but does NOT drop (no chunk) - the
-    // row lands. (The done frame's own row effect is the pin.)
+    // A held TELEMETRY event keeps its live effects: a tool_start the
+    // catch-up already claimed still creates its live tool row (and an
+    // exit_plan would still open its approval card) - only the
+    // telemetry append is suppressed. (The bot's finding: dropping the
+    // whole event lost the row; the tape drain does not create it.)
+    await act(async () => {
+      hubDeliverForTests({
+        type: 'run_event',
+        conversation_id: 9,
+        event: {
+          type: 'tool_start',
+          name: 'bash',
+          call_id: 'late-call',
+          args: { command: 'echo late' },
+        },
+        tape_seq: 1,
+      })
+    })
+    const msgsT = useAgent.getState().messagesByConv['9'] ?? []
+    expect(msgsT.some((m: any) => (m.toolCalls ?? []).some((t: any) => t.id === 'late-call'))).toBe(true)
+    // The telemetry chunk stayed single (the suppressed append).
+    const tape2 = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(tape2.split('delivered by catch-up').length - 1).toBe(1)
+
+    // A NON-telemetry event for a held sequence still applies in full:
+    // a text frame at the catch-up's terminal sequence (2) lands its
+    // row.
     await act(async () => {
       hubDeliverForTests({
         type: 'run_event',
@@ -616,9 +639,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // FAILING - the wait must still be alive (ownership intact, the
     // send has not returned). The retry past 6s lands and settles.
     await until(() => tapeCalls >= 3, 15000)
-    // The wait is STILL alive past the 5s mark with failures on the
-    // board: ownership has not been released (runLive still set - the
-    // send's finally has not run).
+    // The elapsed-time check the bot asked for: the wait SURVIVES past
+    // the 5s mark with failures on the board - ownership has not been
+    // released (runLive still set - the send's finally has not run).
+    // (The fake clock advances with the cadence; wait for the 5s mark.)
+    await until(() => Date.now() - start >= 5000, 15000)
     expect(useAgent.getState().runLiveByConv['9']).toBe(true)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
