@@ -558,8 +558,10 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     const tapeT = useAgent.getState().tapeByConv['9'] ?? ''
     expect(tapeT.split('bash echo late').length - 1).toBe(1)
 
-    // The same contract for a held SAY frame: the briefing chunk is on
-    // the tape exactly once and the earlier chunks stayed single.
+    // The same contract for a held SAY frame: the live effect (the
+    // briefing lands on its message for read-aloud) AND the tape count
+    // - the chunk is on the tape exactly once, the earlier chunks
+    // stayed single.
     await act(async () => {
       hubDeliverForTests({
         type: 'run_event',
@@ -568,6 +570,8 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         tape_seq: 3,
       })
     })
+    const sayMsgs = useAgent.getState().messagesByConv['9'] ?? []
+    expect(sayMsgs.some((m: any) => m.say === 'catch-up briefing')).toBe(true)
     const tapeS = useAgent.getState().tapeByConv['9'] ?? ''
     expect(tapeS.split('catch-up briefing').length - 1).toBe(1)
     expect(tapeS.split('delivered by catch-up').length - 1).toBe(1)
@@ -775,6 +779,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
           args: { command: 'echo resumed' },
           tape_seq: 2,
         },
+        { type: 'say', text: 'resumed briefing', tape_seq: 3 },
       ],
       outcome: null,
       pending_question: null,
@@ -784,18 +789,18 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // starts clean (a fresh run's sequences start at 1).
     useAgent.setState({ tapeDeliveredSeqs: {}, tapeByConv: {} })
     fireEvent.click(resumeBtn as Element)
-    // The catch-up fires and claims seq 2 (the chunk lands on the
-    // tape) - a LIVE run's catch-up rides the 5s recovery window's
-    // cadence, so the wait outlasts it.
+    // The catch-up fires and claims the held sequences (the chunks land
+    // on the tape) - a LIVE run's catch-up rides the 5s recovery
+    // window's cadence, so the wait outlasts it.
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
-      return tape.includes('bash echo resumed')
+      return tape.includes('bash echo resumed') && tape.includes('resumed briefing')
     }, 12000)
     // The resume is still IN FLIGHT (the tape says the run is live, the
-    // wait keeps polling): the listener is registered. The frame lands
-    // LATE through it: the lane holds seq 2 and the event writes
-    // telemetry - skipTape suppresses the append, the live tool row
-    // still applies.
+    // wait keeps polling): the listener is registered. The frames land
+    // LATE through it: the lane holds the sequences and the events
+    // write telemetry - skipTape suppresses the appends, the live
+    // effects (the tool row, the briefing on its message) still apply.
     expect(useAgent.getState().statusByConv['9']).toBe('thinking')
     expect(useAgent.getState().runLiveByConv['9']).toBe(true)
     await act(async () => {
@@ -810,11 +815,19 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         },
         tape_seq: 2,
       })
+      hubDeliverForTests({
+        type: 'run_event',
+        conversation_id: 9,
+        event: { type: 'say', text: 'resumed briefing' },
+        tape_seq: 3,
+      })
     })
     const msgs = useAgent.getState().messagesByConv['9'] ?? []
     expect(msgs.some((m: any) => (m.toolCalls ?? []).some((t: any) => t.id === 'resume-held-call'))).toBe(true)
+    expect(msgs.some((m: any) => m.say === 'resumed briefing')).toBe(true)
     const tape = useAgent.getState().tapeByConv['9'] ?? ''
     expect(tape.split('bash echo resumed').length - 1).toBe(1)
+    expect(tape.split('resumed briefing').length - 1).toBe(1)
   }, 30000)
 
   it('a tool_result in the catch-up clears the card (tapeQuestionAction contract)', () => {
