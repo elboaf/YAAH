@@ -841,3 +841,56 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     expect(useAgent.getState().pendingQuestions['9']).toBeUndefined()
   })
 })
+
+
+  // #1229 review round 16 (CodeRabbit, components.tsx:10738): the custody
+  // record SURVIVES the run's retirement, so the SETTLED reconcile also
+  // recovers a handoff frame the hub dropped - the old shape read
+  // handoff_items only while the tape reported a live run, and a ws-only
+  // drop across the terminal frames lost the batch forever. Installed
+  // EXACTLY ONCE: the accept is batch-matched and deduped, so a later
+  // snapshot that still carries the same batch must not re-fire it.
+  it('recovers a drained handoff from the SETTLED snapshot exactly once', async () => {
+    const fetchMock = vi.spyOn(window, 'fetch')
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [{ type: 'done', tape_seq: 2 } as never],
+      outcome: { type: 'done' },
+      handoff_items: [{ id: 11, text: 'survivor follow up' }],
+    } as never)
+    // The settle path reloads the persisted transcript BEFORE the
+    // custody install - an unmocked history read throws and the
+    // reconcile never reaches the handoff lane.
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // The settle path reloads history, then installs the custody batch
+    // exactly once and POSTs the batch-matched accept.
+    await until(() => {
+      const msgs = useAgent.getState().messagesByConv['9'] ?? []
+      return msgs.some((m) => m.content === 'terminal text')
+    }, 8000)
+    await until(() => {
+      const calls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('handoff-accept-batch'))
+      return calls.length >= 1
+    }, 8000)
+    // The drain fired the follow-up turn (a second turn POST) and the run
+    // settled again. Every settled reconcile re-reads the same snapshot -
+    // the batch accept must still have fired EXACTLY once.
+    await until(() => {
+      const turnPosts = fetchMock.mock.calls.filter((c) => {
+        const u = String(c[0])
+        return u.endsWith('/api/agent/9')
+      })
+      return turnPosts.length >= 2
+    }, 8000)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+    await new Promise((r) => setTimeout(r, 150))
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes('handoff-accept-batch')).length).toBe(1)
+  }, 30000)

@@ -1810,12 +1810,15 @@ def start_server_run(conversation_id: int, source,
             if _failed:
                 from backend.agent import scheduler as scheduler_mod
                 scheduler_mod.settle_interactive_tape(conversation_id)
-            # #1229 review round 6: the driver is retiring - the
-            # conversation is free again, so any handoff custody record
-            # still held was NOT accepted by its client (it missed the
-            # frame and never caught up). Drop it: a stale record must
-            # never re-fire prompts into the next turn.
-            clear_handoff_custody(conversation_id)
+            # #1229 review round 16 (CodeRabbit, components.tsx:10738):
+            # the custody record SURVIVES retirement. The driver has only
+            # finished CONSUMING: the client's accept for the last-published
+            # frame is an async POST that can still be in flight, and a
+            # client that missed the handoff frame entirely recovers the
+            # record from the settled snapshot. Clears belong to (a) the
+            # client's accept - batch-matched, so a stale accept cannot
+            # erase a successor's record - and (b) claim-time supersession
+            # (note_run_started). No driver-side clear.
 
     # #1229 review round 6: the entry is created and published BEFORE
     # the task is scheduled - the factory (run_agent's arm) reads the
@@ -3535,6 +3538,35 @@ async def run_agent(
             }
         )
         return
+    # #1229 review round 16 (CodeRabbit, main.py:1856): an UNEXPECTED
+    # claim failure (SQLite raising inside the claim transaction) never
+    # signals the endpoint's verdict event - the POST's wait times out
+    # and answers run_started for a driver that is already dead. Record
+    # the failure as this request's verdict (distinct from "busy" and
+    # from a still-PENDING claim) and release the wait; the endpoint
+    # answers 500 with the honest detail. Same refusal-path cleanup as
+    # the lease/busy branches: the run never started.
+    except RemoteProtocolError:
+        # a non-lease protocol error keeps its original semantics
+        raise
+    except Exception as _claim_error:
+        _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append(f"claim_error: {_claim_error}")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
+        yield _ndjson(
+            {
+                "type": "error",
+                "message": f"the run failed to start: {_claim_error}",
+                "fatal": True,
+                "kind": "claim_error",
+            }
+        )
+        return
     if not claimed:
         # Same discipline as the lease refusal above: this run never
         # started, so the reservation dies here (identity-guarded).
@@ -3693,10 +3725,23 @@ async def run_agent(
             # (a client that MISSED the frame still recovers from the
             # tape snapshot before this yield lands: the delivery and
             # the catch-up read share the same record).
-            if isinstance(payload, dict) and payload.get("type") == "queued_autosend":
-                clear_handoff_custody(conversation_id)
+            # #1229 review round 16 (CodeRabbit): the clear is DEFERRED
+            # to the consumer's exit (the finally below) - clearing here,
+            # before the yield, wiped the record while the client's
+            # accept for THIS frame was still in flight and a concurrent
+            # snapshot read could see an empty record for a handoff whose
+            # items never reached anyone. The record lives until every
+            # consumer has taken the stream.
             yield event
     finally:
+        # #1229 review round 16 (CodeRabbit, components.tsx:10738): no
+        # custody clear here either - the record survives the run's
+        # retirement. The dead-session draft's guard (clear unless a
+        # successor rearmed) was INVERTED: in the normal single-run case
+        # the entry's tape IS the run's own, the guard fell through, and
+        # the record was wiped exactly where the finding says it raced
+        # the client's async accept. Survivors are cleared by the
+        # batch-matched accept or by claim-time supersession.
         # The scheduler settles its own reservation; only interactive
         # buffers are retired here.
         scheduler_mod.settle_interactive_tape(conversation_id)

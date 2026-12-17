@@ -877,15 +877,23 @@ async def test_drained_handoff_items_recover_from_the_tape(
     assert frames, "the run's events must fan out to the hub"
     assert seen_custody and seen_custody[0]["text"] == "follow up", \
         f"the drained handoff items must be held in custody at the drain: {seen_custody}"
-    # The record's lifetime ends with the run (the driver's finally
-    # clears it): a stale record must never re-fire prompts into the
-    # next turn.
+    # #1229 review round 16: the record SURVIVES the run's retirement -
+    # a client that missed the live frame recovers it from the settled
+    # snapshot, and the accept (the live-frame route) clears it. The
+    # OLD contract ("the retired run releases the record") is the shape
+    # the round-16 finding removed: the clear raced the client's async
+    # accept and dropped the batch for any frame-missed client.
+    await asyncio.sleep(0.05)
+    assert loop_mod.handoff_custody_snapshot(cid),         "the custody record must outlive the run until an accept"
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c2:
+        acc = await c2.post(f"/api/agent/{cid}/handoff-accept")
+        assert acc.status_code == 200, acc.text
     for _ in range(200):
         if not loop_mod.handoff_custody_snapshot(cid):
             break
         await asyncio.sleep(0.01)
-    assert not loop_mod.handoff_custody_snapshot(cid), \
-        "the retired run must release its custody record"
+    assert not loop_mod.handoff_custody_snapshot(cid),         "accepting the handoff must clear the custody record"
     snap = scheduler_mod.tape_snapshot(cid)
     types = [e.get("type") for e in snap["events"]]
     assert types == ["queued_autosend", "done"], \
@@ -1015,3 +1023,131 @@ async def test_missed_frame_client_recovers_handoff_from_the_snapshot(
             await asyncio.sleep(0.01)
         assert not loop_mod.handoff_custody_snapshot(cid), \
             "accepting the handoff must clear the custody record"
+
+
+@pytest.mark.asyncio
+async def test_custody_record_survives_the_run_until_a_client_accepts(
+        _clean_hub, _clean_runs, monkeypatch):
+    """#1229 review round 16 (CodeRabbit, 4966932744): the custody
+    record's clear used to fire at the handoff frame's publication -
+    before the client's async accept POST landed and before a concurrent
+    snapshot read could see it. The record now survives the run's own
+    retirement and clears on the client's accept (or a new claim's
+    supersession, pinned by the test above). The ws-only-drop shape:
+    NO hub subscriber - the only delivery path is the snapshot."""
+    import backend.main as mainmod
+
+    cid = await create_conversation("1229-handoff-survives-run")
+
+    async def _inner_body(conversation_id, user_text, workspace="", **kwargs):
+        loop_mod._running_convs.add(conversation_id)
+        try:
+            loop_mod._message_queues[conversation_id] = [
+                {"id": 11, "text": "survivor follow up"},
+            ]
+            remaining = loop_mod._handoff_end_items(
+                conversation_id, workspace="", fire_after_release=True)
+            if remaining:
+                yield loop_mod._ndjson({"type": "queued_autosend",
+                                        "items": remaining})
+            yield loop_mod._ndjson({"type": "done"})
+        finally:
+            loop_mod._running_convs.discard(conversation_id)
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _inner_body)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+        assert res.status_code == 200, res.text
+        # The run fully retires (the driver's task is done): the OLD
+        # shape's clear fired here and the record was gone before any
+        # client could read it.
+        for _ in range(400):
+            entry = loop_mod._server_runs.get(cid)
+            if entry is None or entry.get("task") is None or entry["task"].done():
+                break
+            await asyncio.sleep(0.01)
+        # The record SURVIVED the retirement.
+        held = loop_mod.handoff_custody_snapshot(cid)
+        assert held and held[0]["text"] == "survivor follow up", \
+            f"the custody record must outlive the run until an accept: {held}"
+        # The accept clears it (the real route).
+        acc = await c.post(f"/api/agent/{cid}/handoff-accept")
+        assert acc.status_code == 200, acc.text
+        for _ in range(200):
+            if not loop_mod.handoff_custody_snapshot(cid):
+                break
+            await asyncio.sleep(0.01)
+        assert not loop_mod.handoff_custody_snapshot(cid), \
+            "accepting the handoff must clear the custody record"
+
+
+@pytest.mark.asyncio
+async def test_claim_failure_reaches_the_posting_client(
+        _clean_hub, _clean_runs, monkeypatch):
+    """#1229 review round 16 (CodeRabbit, main.py:1856): an UNEXPECTED
+    claim failure (the claim transaction raising) must reach the POST
+    as a 500 - the old shape never signalled the verdict event, the
+    wait timed out, and the POST answered run_started for a driver
+    already dead. Pending stays distinct from failed: a wedged claim
+    (timeout, no verdict at all) still answers run_started - pinned by
+    test_successful_claim_still_answers_run_started's timeout twin."""
+    import backend.main as mainmod
+
+    cid = await create_conversation("1203-claim-failure-verdict")
+
+    async def broken_claim(conversation_id):
+        raise RuntimeError("sqlite exploded mid-claim")
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        broken_claim)
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        res = await c.post(f"/api/agent/{cid}",
+                           json={"message": "go", "workspace": ""})
+        assert res.status_code == 500, res.text
+        assert "sqlite exploded mid-claim" in res.json()["detail"], res.text
+
+    # The failed-admission cleanup left no residue for the next turn.
+    assert cid not in loop_mod._server_runs
+    assert not loop_mod.agent_is_running(cid)
+    assert cid not in loop_mod._reserved_cancel_events
+
+
+@pytest.mark.asyncio
+async def test_batch_matched_accept_spares_a_foreign_record(_clean_hub, _clean_runs):
+    """#1229 review round 16 (CodeRabbit, main.py:2078 arch context): the
+    accept must not let a client that received ONE handoff erase a
+    DIFFERENT (successor run's) custody record. The batch-matched route
+    clears only the exact batch the client received; the blanket route
+    stays for the live-frame path."""
+    from backend.agent.loop import retain_handoff_items, handoff_custody_snapshot
+
+    cid = await create_conversation("1229-batch-accept")
+    held = [{"id": 11, "text": "survivor follow up"}]
+    retain_handoff_items(cid, held)
+
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as c:
+        # A STALE accept (a different batch) must NOT clear the record.
+        res = await c.post(f"/api/agent/{cid}/handoff-accept-batch",
+                           json={"items": [{"id": 99, "text": "another run's batch"}]})
+        assert res.status_code == 200, res.text
+        assert handoff_custody_snapshot(cid) == held,             "a mismatched batch must not erase the held record"
+
+        # The EXACT batch clears it.
+        res = await c.post(f"/api/agent/{cid}/handoff-accept-batch",
+                           json={"items": held})
+        assert res.status_code == 200, res.text
+        assert handoff_custody_snapshot(cid) == [],             "the matching accept must clear the record"
+
+        # The blanket route still clears whatever is held (live-frame path).
+        retain_handoff_items(cid, held)
+        res = await c.post(f"/api/agent/{cid}/handoff-accept")
+        assert res.status_code == 200, res.text
+        assert handoff_custody_snapshot(cid) == []

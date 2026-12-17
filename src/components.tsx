@@ -9500,6 +9500,12 @@ export function Composer({
   const markQueuedAsNormal = useAgent((s) => s.markQueuedAsNormal)
   const setSteerFlag = useAgent((s) => s.setSteer)
   const pendingQueueAutosendRef = useRef<Record<string, Array<{ id: number; text: string; skills?: string[]; images?: string[] }>>>({})
+  // #1229 review round 16: batch signatures this session already
+  // accepted. The drain ref is single-shot (the send's finally deletes
+  // it before firing), so a later snapshot that still carries the same
+  // batch - the accept POST still in flight, or a poll racing the
+  // server clear - must not reinstall and re-fire the prompts.
+  const acceptedHandoffBatchesRef = useRef<Set<string>>(new Set())
   // Re-read the context endpoint and apply it only if no newer update
   // landed while the request was in flight.
   const refreshContext = (convId: number) => {
@@ -10561,9 +10567,16 @@ export function Composer({
       // #1229 review round 6: accepting the handoff clears the
       // server-side custody record (a catch-up drain must not re-fire
       // what the live path already delivered).
-      pendingQueueAutosendRef.current[bufKey] = ev.items ?? []
-      if (Number.isInteger(Number(bufKey))) {
-        void postAgentHandoffAccept(Number(bufKey)).catch(() => {})
+      const handoffBatch = ev.items ?? []
+      const handoffSig = `${bufKey}:${JSON.stringify(handoffBatch)}`
+      if (!acceptedHandoffBatchesRef.current.has(handoffSig)) {
+        acceptedHandoffBatchesRef.current.add(handoffSig)
+        pendingQueueAutosendRef.current[bufKey] = handoffBatch
+        if (Number.isInteger(Number(bufKey))) {
+          // #1229 review round 16: the accept is BATCH-MATCHED - a
+          // stale accept can never erase a successor run's record.
+          void postAgentHandoffAccept(Number(bufKey), handoffBatch).catch(() => {})
+        }
       }
     } else if (ev.type === 'model_call') {
       // Issue #43: a chat call is dispatched and nothing has come back yet.
@@ -10730,8 +10743,14 @@ export function Composer({
         // through). Accepting it clears the server record so a later
         // catch-up cannot re-fire the prompts.
         if (res.handoff_items && res.handoff_items.length > 0) {
-          pendingQueueAutosendRef.current[key] = res.handoff_items
-          void postAgentHandoffAccept(cid).catch(() => {})
+          // #1229 review round 16: batch-matched accept, deduped
+          // against a batch this session already accepted.
+          const handoffSig = `${key}:${JSON.stringify(res.handoff_items)}`
+          if (!acceptedHandoffBatchesRef.current.has(handoffSig)) {
+            acceptedHandoffBatchesRef.current.add(handoffSig)
+            pendingQueueAutosendRef.current[key] = res.handoff_items
+            void postAgentHandoffAccept(cid, res.handoff_items).catch(() => {})
+          }
         }
         return false
       }
@@ -10760,6 +10779,26 @@ export function Composer({
         preserveIds: useAgent.getState().mirroredAssistantIds,
         releaseProtected: true,
       })
+      // #1229 review round 16 (CodeRabbit, components.tsx:10738): the
+      // custody record SURVIVES the run's retirement, so a handoff
+      // frame the hub dropped is recoverable from the SETTLED snapshot
+      // too - the old shape read handoff_items only while the tape
+      // reported a live run, and a ws-only drop across the terminal
+      // frames lost the batch forever. Dedupe against a batch the live
+      // path already delivered: install only when none is held (a
+      // newer live delivery wins; the drain fires once either way).
+      if (res.handoff_items && res.handoff_items.length > 0) {
+        // #1229 review round 16: batch-matched accept, deduped
+        // against a batch this session already accepted (the drain
+        // ref is single-shot - a later settled snapshot must not
+        // re-install and re-fire the prompts).
+        const handoffSig = `${key}:${JSON.stringify(res.handoff_items)}`
+        if (!acceptedHandoffBatchesRef.current.has(handoffSig)) {
+          acceptedHandoffBatchesRef.current.add(handoffSig)
+          pendingQueueAutosendRef.current[key] = res.handoff_items
+          void postAgentHandoffAccept(cid, res.handoff_items).catch(() => {})
+        }
+      }
       const st = useAgent.getState()
       if (st.statusByConv[key] === 'thinking') st.setStatus(key, 'idle')
       return true

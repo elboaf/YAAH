@@ -1671,12 +1671,25 @@ export async function postAgentTurn(
  *  record - the client has taken the handoff (live frame or tape
  *  catch-up) and the record must not re-fire the prompts. Best-effort:
  *  a failed clear leaves the record for the next claim to supersede. */
-export const postAgentHandoffAccept = (conversationId: number) =>
+export const postAgentHandoffAccept = (
+  conversationId: number,
+  // #1229 review round 16: when the batch is known (snapshot
+  // recovery), the accept is BATCH-MATCHED - the server clears its
+  // custody record only when it still holds exactly these items, so
+  // a stale accept can never erase a successor run's record. No
+  // batch (the live-frame path) keeps the blanket accept.
+  items?: Array<{ id: number; text: string; skills?: string[]; images?: string[] }>,
+) =>
   api<{ ok: boolean }>(
     // #1229 review round 8: the route is SINGULAR (`/api/agent/...`,
     // main.py's handoff-accept) - the plural `/api/agents/...` prefix
     // 404s and silently lost every accept.
-    `/api/agent/${conversationId}/handoff-accept`,
-    { method: 'POST' },
+    items && items.length > 0
+      ? `/api/agent/${conversationId}/handoff-accept-batch`
+      : `/api/agent/${conversationId}/handoff-accept`,
+    {
+      method: 'POST',
+      ...(items && items.length > 0 ? { body: JSON.stringify({ items }) } : {}),
+    },
   )
 

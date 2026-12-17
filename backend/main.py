@@ -1553,6 +1553,14 @@ class AgentTurn(BaseModel):
     resume: bool = False
 
 
+class HandoffAcceptBody(BaseModel):
+    """#1229 review round 16: the batch a client received for a
+    drained queued_autosend handoff. The batch-matched accept route
+    clears the custody record ONLY when it still holds exactly this
+    batch - a stale accept cannot erase a successor run's record."""
+    items: list[dict] = []
+
+
 def _resolve_turn_scope(
     conv: dict | None, agent: dict | None = None
 ) -> tuple[str, str | None, str]:
@@ -1848,11 +1856,11 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             await asyncio.wait_for(claim_verdict.wait(),
                                    timeout=_RUN_CLAIM_VERDICT_TIMEOUT)
         except asyncio.TimeoutError:
-            # The driver has not claimed yet (wedged claim path): the
-            # run may still start - the client's retry meets the busy
-            # 409 (the same honest-refusal shape the cross-loop timeout
-            # uses). The driver task is untouched; its refusal (if any)
-            # stays visible to hub subscribers.
+            # #1229 review round 16: PENDING stays distinct from FAILED.
+            # A failed claim now records a "claim_error: ..." verdict
+            # (run_agent catches the unexpected raise), so an empty
+            # record here really is a wedged claim path - the run may
+            # still start; the client's retry meets the busy 409.
             return {"run_started": True}
         # The verdict record is the source of truth - NOT the live
         # claim set: a fast run may claim, finish and release before
@@ -1860,6 +1868,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         # COMPLETED run as a refusal. The run body recorded "claimed"
         # or the refusal kind on this request's own list.
         _reason = (claim_refusal[0] if claim_refusal else "busy")
+        # #1229 review round 16: an unexpected claim failure rides the
+        # same request-scoped record as a refusal - answer 500 with the
+        # honest detail instead of a run_started the driver can never
+        # honor. lease_held/busy stay 409; claimed stays run_started.
+        if isinstance(_reason, str) and _reason.startswith("claim_error:"):
+            raise HTTPException(
+                status_code=500,
+                detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
         if _reason == "claimed":
             return {"run_started": True}
         raise HTTPException(
@@ -2077,6 +2093,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         # may still start; the client's retry meets the busy 409.
         return {"run_started": True}
     _reason = (claim_refusal[0] if claim_refusal else "busy")
+    # #1229 review round 16: an unexpected claim failure rides the
+    # same request-scoped record as a refusal - answer 500 with the
+    # honest detail instead of a run_started the driver can never
+    # honor. lease_held/busy stay 409; claimed stays run_started.
+    if isinstance(_reason, str) and _reason.startswith("claim_error:"):
+        raise HTTPException(
+            status_code=500,
+            detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
     if _reason == "claimed":
         return {"run_started": True}
     raise HTTPException(
@@ -2160,7 +2184,29 @@ async def api_agent_handoff_accept(conversation_id: int):
     claim supersedes the record on its own; this is the prompt clear."""
     from backend.agent.loop import clear_handoff_custody
 
+    # #1229 review round 16: the route has no body - a blanket accept.
+    # Finding #7's architecture context: a client that received ONE
+    # handoff must not erase a DIFFERENT (successor run's) record.
+    # Blanket accept stays for the live-frame path (the frame names its
+    # own conversation's items); the batch-matched variant below is
+    # what snapshot recovery uses.
     clear_handoff_custody(conversation_id)
+    return {"ok": True}
+
+
+@app.post("/api/agent/{conversation_id}/handoff-accept-batch")
+async def api_agent_handoff_accept_batch(conversation_id: int,
+                                          body: HandoffAcceptBody):
+    """#1229 review round 16: accept the custody record ONLY when it
+    still holds the batch this client received - a stale accept (a
+    client answering an OLD handoff) can never erase a successor
+    run's record. Batch-mismatch is a no-op success."""
+    from backend.agent.loop import handoff_custody_snapshot, clear_handoff_custody
+
+    held = handoff_custody_snapshot(conversation_id)
+    got = [dict(it) for it in (body.items or [])]
+    if held and got and held == got:
+        clear_handoff_custody(conversation_id)
     return {"ok": True}
 
 
