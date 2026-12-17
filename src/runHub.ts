@@ -67,6 +67,16 @@ let droppedSinceOpen = false
 // remote path's bare conversation id must never enter the int namespace
 // - the backend's key normalization is the single minting point.
 export type HubKey = number | string
+// #1229 review round 16 (CodeRabbit, runHub.ts:225): per-key CONSUMER
+// refcounts. Composer's listener and RunHubMirror subscribe to the same
+// conversation; the FIRST cleanup must not delete the shared
+// subscription - the server unsubscribe fires (and the key leaves
+// `wanted`) only when the LAST consumer releases it. Without this, a
+// chat switch mid-turn (the mirror's cleanup) deleted the key out from
+// under the open send: the server stopped sending that conversation's
+// frames and a reconnect did not restore it (the key was gone from
+// `wanted`) - the live tail was lost until something re-subscribed.
+const consumers = new Map<HubKey, number>()
 const wanted = new Set<HubKey>()
 const subscribed = new Set<HubKey>()
 export const hubIsSubscribed = (id: HubKey) => subscribed.has(id)
@@ -94,10 +104,28 @@ function wsUrl(): string {
   return url.toString()
 }
 
+// #1229 review round 16: every frame the client TRIED to send. The
+// socket layer is stubbed in tests (jsdom), so the refcount test
+// pins the wire unsubscribe through this seam instead of a live
+// socket's send log.
+const sentFramesForTests: Array<Record<string, unknown>> = []
+
 function sendFrame(obj: Record<string, unknown>) {
+  sentFramesForTests.push(obj)
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj))
   }
+}
+
+/** Test seam: the unsubscribe frames the hub sent (wire-level pins). */
+export function unsubscribeFramesForTests() {
+  return sentFramesForTests.filter((f) => f.type === 'unsubscribe')
+}
+
+/** Test seam: the keys the hub currently wants (reconnect restores
+ *  these). */
+export function wantedForTests(): Set<HubKey> {
+  return wanted
 }
 
 // Reconcile hook: the mirror registers a callback fired after a
@@ -213,6 +241,10 @@ export function remoteHubKey(ownerId: string, conversationId: string): string {
 /** Subscribe to a conversation's run events (idempotent). The key is an
  *  int conversation id or an owner-qualified remote hub key (#1203). */
 export function hubSubscribe(conversationId: HubKey) {
+  // #1229 review round 16: one more consumer of this key. The wire
+  // subscribe stays idempotent (sendFrame on every call - the server
+  // answers 'subscribed' either way).
+  consumers.set(conversationId, (consumers.get(conversationId) ?? 0) + 1)
   wanted.add(conversationId)
   connect()
   sendFrame({ type: 'subscribe', conversation_id: conversationId })
@@ -220,6 +252,16 @@ export function hubSubscribe(conversationId: HubKey) {
 
 /** Unsubscribe from a conversation's run events (idempotent). */
 export function hubUnsubscribe(conversationId: HubKey) {
+  // #1229 review round 16: release ONE consumer's seat. The server
+  // unsubscribe (and the key's removal from `wanted`) fires only on
+  // the LAST release - another consumer's live feed (an in-flight send
+  // following its run) keeps the subscription alive.
+  const remaining = (consumers.get(conversationId) ?? 1) - 1
+  if (remaining > 0) {
+    consumers.set(conversationId, remaining)
+    return
+  }
+  consumers.delete(conversationId)
   subscribed.delete(conversationId)
   wanted.delete(conversationId)
   sendFrame({ type: 'unsubscribe', conversation_id: conversationId })
@@ -283,6 +325,8 @@ export function hubResetForTests() {
   ws = null
   connecting = false
   subscribed.clear()
+  consumers.clear()
+  sentFramesForTests.length = 0
   wanted.clear()
   listeners.clear()
   ackListeners.clear()

@@ -1,9 +1,17 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+// #1229 review round 16: the refcount test drives the REAL hub module
+// (jsdom's WebSocket is stubbed - connect() gives up quietly and
+// sendFrame buffers offline frames per key).
+import { hubSubscribe, hubUnsubscribe, hubIsSubscribed, hubResetForTests, wantedForTests, unsubscribeFramesForTests } from './runHub'
 import { api, postAgentHandoffAccept, postRemoteTurn, ttsTest } from './api'
 
 const fetchMock = vi.fn()
 
 afterEach(() => { vi.unstubAllGlobals(); fetchMock.mockReset() })
+
+beforeEach(() => {
+  hubResetForTests()
+})
 
 describe('remote conversation edit API contract', () => {
   it('uses owner-scoped local routes for edits, never exposing remote credentials', async () => {
@@ -84,5 +92,39 @@ describe('handoff custody accept route (#1229 round 8)', () => {
     await postAgentHandoffAccept(9)
     expect(fetchMock.mock.calls[0][0]).toBe('/api/agent/9/handoff-accept')
     expect(fetchMock.mock.calls[0][1].method).toBe('POST')
+  })
+})
+
+describe('#1229 review round 16: the hub subscription refcount', () => {
+  it('keeps the shared subscription alive until the LAST consumer releases', async () => {
+    // finding #8 (runHub.ts:225): composer and RunHubMirror subscribe to
+    // the same conversation; the mirror's cleanup (a chat switch
+    // mid-turn) must NOT delete the shared subscription - the send's
+    // live feed keeps the key, and the wire unsubscribe fires only on
+    // the last release (reconnect re-subscribes from `wanted`).
+    // jsdom has no live socket: the wire subscribe never gets its ACK,
+    // so `subscribed` stays empty until a subscribed-ack frame lands -
+    // the pins ride `wanted` (what reconnect restores) and the wire
+    // unsubscribe frames.
+    const key = 4242
+    hubSubscribe(key)
+    hubSubscribe(key)
+    // Two consumers hold the key.
+    expect(wantedForTests().has(key)).toBe(true)
+    // The FIRST release (a chat switch mid-turn): the send's live feed
+    // keeps the subscription - no wire unsubscribe, `wanted` intact.
+    hubUnsubscribe(key)
+    expect(wantedForTests().has(key)).toBe(true)
+    expect(unsubscribeFramesForTests()).toHaveLength(0)
+    // The LAST release: the key leaves `wanted` and the wire
+    // unsubscribe fires (reconnect would no longer restore it).
+    hubUnsubscribe(key)
+    expect(wantedForTests().has(key)).toBe(false)
+    expect(unsubscribeFramesForTests()).toEqual([
+      { type: 'unsubscribe', conversation_id: key },
+    ])
+    // A re-subscribe works normally afterwards (the refcount restarts).
+    hubSubscribe(key)
+    expect(wantedForTests().has(key)).toBe(true)
   })
 })
