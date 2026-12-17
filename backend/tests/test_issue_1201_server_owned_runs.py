@@ -2170,6 +2170,24 @@ async def test_handoff_after_verdict_timeout_does_not_admit(
     monkeypatch.setattr(mainmod, "_primary_loop", primary)
     monkeypatch.setattr(mainmod, "_teardown_started", False)
     monkeypatch.setattr(mainmod, "_RUN_START_VERDICT_TIMEOUT", 0.2)
+    # #1229 review round 16 (CodeRabbit minor): releasing the queued
+    # callback through the loop's REAL call_soon_threadsafe (saved
+    # before the park) - a raw call_soon from a foreign thread does
+    # not wake an idle loop, so admits could stay empty even with a
+    # broken admission guard. The completion signal is set AFTER the
+    # callback returns (the wrapper below), so the test waits for the
+    # callback to have RUN, not merely to have been scheduled.
+    # The GENUINE method, off the CLASS: the instance attribute is    # already the parking lambda (the loop thread replaced it before    # this line runs).
+    real_csts = type(primary).call_soon_threadsafe
+    handoff_done = threading.Event()
+
+    def _release_queued():
+        def _run_one(f, a):
+            f(*a)
+            handoff_done.set()
+        for fn, args in list(real_queue):
+            real_csts(primary, _run_one, fn, args)
+
 
     admits: list = []
 
@@ -2191,12 +2209,13 @@ async def test_handoff_after_verdict_timeout_does_not_admit(
 
         # Now release the loop: the queued handoff runs, sees the
         # claimed decision, and must drop its admission.
-        for fn, args in list(real_queue):
-            primary.call_soon(fn, *args)
+        _release_queued()
         for _ in range(500):
-            if admits:
+            if handoff_done.is_set():
                 break
             await asyncio.sleep(0.01)
+        assert handoff_done.is_set(), \
+            "the released handoff must actually run (call_soon_threadsafe wakes the loop)"
         await asyncio.sleep(0.2)
 
     assert not admits, \

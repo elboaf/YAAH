@@ -237,5 +237,12 @@ describe('end-of-run queue drain targets the conversation that ran (#460)', () =
     await waitFor(() => expect(turnCalls.length).toBe(2), { timeout: 8000 })
     expect(turnCalls[1].cid).toBe(7)
     expect(turnCalls[1].workspace).toBe('')
+    // #1229 review round 16 (CodeRabbit minor): the drain is
+    // SINGLE-cUSTODY - the batch accept + the drain ref's
+    // delete-then-fire mean a second batch install (a snapshot still
+    // carrying the same items) cannot re-fire the prompts. After a
+    // quiet period past the stall cap, the count must still be 2.
+    await new Promise((r) => setTimeout(r, 300))
+    expect(turnCalls.length).toBe(2)
   }, 12000)
 })

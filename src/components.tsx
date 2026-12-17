@@ -10975,8 +10975,14 @@ export function Composer({
       // without metadata, as before.
       let compactionMeta: { watermark?: number | null; summary?: string | null } | undefined
       try {
-        const conv = await getConversation(cid)
-        if (conv.compaction_watermark !== undefined && conv.compaction_watermark !== null) {
+        // BOUNDED: a hung row read must not stall the settle (the
+        // marker is cosmetic; the rows are the contract). 2s races the
+        // read against a timer.
+        const conv = await Promise.race([
+          getConversation(cid),
+          new Promise<null>((r) => setTimeout(() => r(null), 2000)),
+        ])
+        if (conv && conv.compaction_watermark !== undefined && conv.compaction_watermark !== null) {
           compactionMeta = { watermark: conv.compaction_watermark, summary: conv.compaction_summary }
         }
       } catch {
