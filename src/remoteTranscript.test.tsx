@@ -257,6 +257,41 @@ describe('remote turn composer (#110)', () => {
       }, { timeout: 25000 })
       // The run is still live: no terminal settle happened.
       expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).not.toBe('idle')
+      // #1229 review round 6: the restored card joins the send's
+      // opened set - the confirmed-closure sweep retires it (a missed
+      // tool_result must not leave the card after the run ends).
+      const qAfter = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '7')]
+      expect(qAfter?.callId).toBe('rq-1')
+      vi.useRealTimers()
+    }, 40000)
+
+    it('a delayed tape response never regresses a newer hub question', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      // The hub delivers a NEWER question first (with its tape_seq);
+      // the recovery's tape read lands AFTER it with an OLDER
+      // registration - the card must keep the newer one.
+      const remoteKey = remoteConversationKey('host-a', '7')
+      useAgent.getState().setPendingQuestion({
+        callId: 'rq-new',
+        question: 'Newer question',
+        options: [],
+        convKey: remoteKey,
+        tapeSeq: 9,
+      })
+      getRemoteDeviceTape.mockResolvedValue({
+        running: true,
+        offset: 0,
+        events: [],
+        pending_question: { call_id: 'rq-old', tape_seq: 3, args: { question: 'Older question', options: [] } },
+      })
+      await startSend()
+      // Let the recovery cadence fire at least once.
+      await waitFor(() => {
+        expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
+      }, { timeout: 25000 })
+      const q = useAgent.getState().pendingQuestions[remoteKey]
+      expect(q?.callId).toBe('rq-new')
+      expect(q?.question).toBe('Newer question')
       vi.useRealTimers()
     }, 40000)
 

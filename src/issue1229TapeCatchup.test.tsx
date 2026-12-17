@@ -150,8 +150,10 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
   it('the terminal reconcile reloads the transcript while runLiveByConv is still set', async () => {
     // The store guards are independent: the live-ownership guard only
     // fires on a merge (preserveIds present); the status guard only on a
-    // bare reload. The reconcile's ordering (status idle FIRST, then the
-    // merge) is the contract - this pins it against the REAL store.
+    // bare reload. #1229 review round 6: the reconcile's ordering is
+    // transcript FIRST, status idle AFTER the merge - a slow or failed
+    // fetch must never settle the send on incomplete rows (the wait
+    // stays alive and the retry cadence fires again).
     const st0 = useAgent.getState()
     useAgent.setState({
       conversationId: 9,
@@ -162,15 +164,15 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       mirroredOwnerByConv: st0.mirroredOwnerByConv,
     })
     await act(async () => {
-      // The reconcile's own order: clear the status FIRST (the run is
-      // over), then the merge (releaseProtected: the run is over, the
-      // live buffer's rows are stale by definition).
-      const st = useAgent.getState()
-      if (st.statusByConv['9'] === 'thinking') st.setStatus('9', 'idle')
+      // The reconcile's own order: fetch + merge FIRST (releaseProtected:
+      // the run is over, the live buffer's rows are stale by definition),
+      // then the status clears - the wait resolves only on complete rows.
       useAgent.getState().loadHistory(9, TERMINAL_ROWS as never, {
         preserveIds: useAgent.getState().mirroredAssistantIds,
         releaseProtected: true,
       })
+      const st = useAgent.getState()
+      if (st.statusByConv['9'] === 'thinking') st.setStatus('9', 'idle')
     })
     const msgs = useAgent.getState().messagesByConv['9'] ?? []
     expect(msgs.some((m) => m.content === 'terminal text')).toBe(true)

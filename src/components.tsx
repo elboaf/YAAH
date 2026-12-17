@@ -3219,6 +3219,11 @@ export function RemoteTranscriptDialog({
             // #564: normalize the model-owned payload (see askOptions.ts).
             options: normalizeAskOptions(a.options),
             convKey: remoteKey,
+            // #1229 review round 6: the hub frame's tape sequence rides
+            // the card - a later tape recovery must never regress it.
+            tapeSeq: typeof (ev as { tape_seq?: number }).tape_seq === 'number'
+              ? (ev as { tape_seq?: number }).tape_seq
+              : undefined,
           })
         }
       } else if (ev.type === 'tool_result') {
@@ -3369,13 +3374,32 @@ export function RemoteTranscriptDialog({
                   const pq = tape.pending_question
                   const existing = useAgent.getState().pendingQuestions[remoteKey]
                   if (pq && typeof pq.call_id === 'string' && pq.call_id) {
-                    if (!existing || existing.callId !== pq.call_id) {
+                    // #1229 review round 6: a DELAYED tape response must
+                    // never regress the card to an OLDER question than
+                    // the one the hub already delivered - the tape read
+                    // can land after a newer ask_user frame. The store
+                    // carries the hub frame's tape_seq on the card
+                    // (PendingQuestion.tapeSeq); the tape snapshot's
+                    // pending_question carries its own tape_seq.
+                    const tapeSeq = (pq as { tape_seq?: number }).tape_seq
+                    const existingSeq = existing?.tapeSeq
+                    if (existing && typeof tapeSeq === 'number' && typeof existingSeq === 'number'
+                        && tapeSeq <= existingSeq) {
+                      // The hub's question is newer: keep it.
+                    } else if (!existing || existing.callId !== pq.call_id) {
                       useAgent.getState().setPendingQuestion({
                         callId: pq.call_id,
                         question: pq.args?.question ?? '',
                         options: normalizeAskOptions(pq.args?.options),
                         convKey: remoteKey,
+                        tapeSeq: typeof tapeSeq === 'number' ? tapeSeq : undefined,
                       })
+                      // #1229 review round 6: a question RESTORED from
+                      // tape joins this send's opened set - the
+                      // confirmed-closure sweep retires it (a missed
+                      // tool_result must not leave the card after the
+                      // run ends).
+                      openedQuestionCallIds.add(pq.call_id)
                     }
                   } else if (existing) {
                     useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
@@ -3387,6 +3411,10 @@ export function RemoteTranscriptDialog({
                     if (!streamingRef.current) return
                     const fetched = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
                     setTranscript(hostId, conversationId, fetched)
+                    // #1229 review round 6: the status settles only
+                    // AFTER the fetched rows land (the old order let the
+                    // 100ms poll resolve the wait on a possibly-empty
+                    // transcript when this fetch was slow).
                     useAgent.getState().setStatus(remoteKey, 'idle')
                     // #1229 review round 5: the fetched transcript is the
                     // truth now - the send tail must NOT overwrite it with
@@ -3394,6 +3422,9 @@ export function RemoteTranscriptDialog({
                     recoveredFromTape = true
                     turnClosedCleanly = true
                   })
+                  // #1229 review round 6: a failed fetch keeps the wait
+                  // alive - the recovery cadence fires again instead of
+                  // the send settling on incomplete rows.
                   .catch(() => {})
               })
               .catch(() => {})
@@ -10566,13 +10597,17 @@ export function Composer({
       // The backend says the run is OVER. Reconcile BOTH buffers: the
       // persisted transcript (the terminal rows the hub frames never
       // delivered) and the status (idle, so the wait resolves and the
-      // composer reopens). The status clears FIRST: a live run's
-      // loadHistory guard skips a wholesale reload while the buffer
-      // reads thinking - the run is over, the guard must not fire.
+      // composer reopens).
+      // #1229 review round 6: the transcript is fetched FIRST and the
+      // status settles only AFTER the rows merge. Setting idle first
+      // let the 100ms poll resolve the wait and release ownership
+      // before the rows landed - a slow or failed fetch settled the
+      // send on a possibly-empty transcript, and a LATE success could
+      // replace a newer run's rows. A failed fetch keeps the wait
+      // alive (the retry cadence above fires again) instead of
+      // settling on incomplete rows.
       // preserveIds carries this client's own rows across the rebuild
       // (an empty list is a valid merge, never a local takeover).
-      const st = useAgent.getState()
-      if (st.statusByConv[key] === 'thinking') st.setStatus(key, 'idle')
       const rows = await getMessages(cid)
       // #1229 review round 5: `releaseProtected` is the documented
       // escape for the live-ownership guard (store.ts): the send's
@@ -10583,6 +10618,8 @@ export function Composer({
         preserveIds: useAgent.getState().mirroredAssistantIds,
         releaseProtected: true,
       })
+      const st = useAgent.getState()
+      if (st.statusByConv[key] === 'thinking') st.setStatus(key, 'idle')
       return true
     } catch {
       // The backend is unreachable: stay in the wait (the mirror's

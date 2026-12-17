@@ -945,6 +945,10 @@ export interface AgentTapePendingQuestion {
     options?: Array<{ label: string; description?: string }>
     [k: string]: unknown
   }
+  /** #1229 review round 6: the tape sequence of the ask frame that
+   *  registered this question - a recovery read landing later must
+   *  never regress the card to an OLDER question. */
+  tape_seq?: number
 }
 
 export interface AgentTapeEvent {

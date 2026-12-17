@@ -155,6 +155,11 @@ export interface PendingQuestion {
   /** Buffer the asking turn streams into; the card renders only when that
    *  conversation is on screen (a hidden turn's question must not leak). */
   convKey: string
+  /** #1229 review round 6: the tape sequence of the ask frame that
+   *  opened this card (hub-delivered or tape-restored). A recovery
+   *  read landing later must never regress the card to an OLDER
+   *  question than this one. */
+  tapeSeq?: number
 }
 
 /** Access modes for the global tool-approval gate (PLAN-access-modes.md). */

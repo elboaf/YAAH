@@ -1287,11 +1287,18 @@ def _pending_question_key(conversation_id, owner_id) -> tuple:
 
 def note_pending_question(
     conversation_id, call_id: str, args: dict, owner_id: str | None = None,
+    tape_seq: int | None = None,
 ) -> None:
-    """Record a run's pending ask_user registration for mid-run hydration."""
-    _pending_question_args[_pending_question_key(conversation_id, owner_id)] = {
-        "call_id": call_id, "args": args,
-    }
+    """Record a run's pending ask_user registration for mid-run hydration.
+
+    #1229 review round 6: `tape_seq` is the sequence of the ask frame
+    that registered this question - a recovery read landing later must
+    never regress the card to an OLDER question than the hub already
+    delivered (the client compares the two)."""
+    rec = {"call_id": call_id, "args": args}
+    if tape_seq is not None:
+        rec["tape_seq"] = tape_seq
+    _pending_question_args[_pending_question_key(conversation_id, owner_id)] = rec
 
 
 def clear_pending_question(
@@ -1423,7 +1430,20 @@ async def _wait_answer(
     # a remote question never surfaces as the local conversation's (the
     # remote live-follow itself is deferred to #1183).
     if args:
-        note_pending_question(conversation_id, call_id, args, owner_id)
+        # #1229 review round 6: the registration carries the tape
+        # sequence of the ask frame (the run's tap stamps it before the
+        # hub fan-out; the snapshot's cursor is the same sequence) so a
+        # delayed recovery read can never regress the card to an older
+        # question.
+        try:
+            from backend.agent import scheduler as _sched_pq
+            with _sched_pq._tape_lock:
+                _buf = _sched_pq._tape_buffers.get(conversation_id)
+                _pq_seq = _buf["seq"] if _buf is not None else None
+        except Exception:  # noqa: BLE001 - the seq is a guard, never fatal
+            _pq_seq = None
+        note_pending_question(conversation_id, call_id, args, owner_id,
+                              tape_seq=_pq_seq)
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
     if parked is not None:
         _remote_pending_answers.add(parked)
