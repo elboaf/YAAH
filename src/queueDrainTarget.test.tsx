@@ -112,9 +112,12 @@ beforeEach(() => {
   })
   vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const u = String(input)
-    if (u.includes('/api/agent/')) {
+    if (u.includes('/api/agent/') && !u.includes('handoff-accept')) {
       // #1203: record the turn's destination, answer immediately. The
-      // caller (the real postAgentTurn) only needs a 2xx.
+      // caller (the real postAgentTurn) only needs a 2xx. The custody
+      // accept (#1229) rides the same prefix but is NOT a turn - the
+      // round-8 singular route fix made it match this spy, and its
+      // empty-body record masqueraded as a drained turn.
       const m = u.match(/\/api\/agent\/(\d+)/)
       const cid = m ? Number(m[1]) : -1
       const body = JSON.parse(String(init?.body ?? '{}'))
