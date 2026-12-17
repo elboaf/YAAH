@@ -3065,13 +3065,18 @@ export function RemoteTranscriptDialog({
   // and the finally run it through this ref, and only a send's OWN
   // cleanup releases (a stale check before install leaves a newer
   // send's seat untouched). The admitted server run keeps going.
-  const sendCleanupRef = useRef<(() => void) | null>(null)
+  const sendSeatRef = useRef<(() => void) | null>(null)
+  const sendInvalidateRef = useRef<(() => void) | null>(null)
   const releaseSendSeat = () => {
-    const cleanup = sendCleanupRef.current
-    if (!cleanup) return
-    sendCleanupRef.current = null
-    cleanup()
+    const release = sendSeatRef.current
+    if (!release) return
+    sendSeatRef.current = null
+    release()
   }
+  // #1229 review round 18: the unmount releases the SEAT only - the
+  // send's LISTENER stays until the send's own terminal/cleanup, so a
+  // terminal event landing after the dialog closed still settles the
+  // status (the #308 finished-signal rule keys on it).
   useEffect(() => () => releaseSendSeat(), [])
 
   // ---- #1183: live-follow (poll-bridge) ----------------------------------
@@ -3352,6 +3357,13 @@ export function RemoteTranscriptDialog({
         // fires on it. The tap-era remote_turn_closed / overflow
         // markers are gone with the tap.
         turnClosedCleanly = true
+        // #1229 review round 18 (CodeRabbit major): the CONFIRMED terminal event
+        // releases this send's seat directly and settles the status - with the
+        // dialog unmounted the wait loop is gone; the store must not strand at
+        // 'thinking' (the #308 finished-signal rule keys on it).
+        useAgent.getState().setStatus(remoteKey, 'idle')
+        releaseSendSeat()
+        sendInvalidateRef.current?.()
       }
       setTranscript(hostId, conversationId, useAgent.getState().messagesByConv[remoteKey] ?? [])
     }
@@ -3436,10 +3448,10 @@ export function RemoteTranscriptDialog({
     // (installed after the listeners, checked before any release), so
     // an unmount ending this send's wait can never release a newer
     // send's seat.
-    sendCleanupRef.current = () => {
+    sendSeatRef.current = () => hubUnsubscribe(hubKey)
+    sendInvalidateRef.current = () => {
       offHub()
       offReconnect()
-      hubUnsubscribe(hubKey)
     }
     try {
       await postRemoteTurn(hostId, conversationId, text, workspace ?? '', ac.signal)
@@ -3699,6 +3711,8 @@ export function RemoteTranscriptDialog({
       // same path through the ref; whoever arrives second is a no-op).
       // The admitted server run keeps going either way.
       releaseSendSeat()
+      sendInvalidateRef.current?.()
+      sendInvalidateRef.current = null
       streamingRef.current = false
     }
   }
