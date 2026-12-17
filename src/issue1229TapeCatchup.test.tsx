@@ -216,13 +216,20 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // client the run ended (the tapeResponseIsTerminal contract), and a
     // terminal event's question-clear is the correct lane write. 3-4
     // are the frames published while the chat was unsubscribed.
+    // #1229 review round 12 (bot follow-up): the REAL event order the
+    // bot demanded - the tape holds the missed events AT OR BELOW the
+    // live done frame (the old fixtures parked them above it, which no
+    // real run produces: the terminal frame is published last). The
+    // live path delivered 1 and 3; the tape carries 2 (missed), 3
+    // (delivered live - claimed without re-draining) and the terminal
+    // frame at 4.
     vi.mocked(getAgentTape).mockImplementation(async () => ({
       running: false,
       offset: 0,
       events: [
-        { type: 'say', text: 'missed line one', tape_seq: 3 },
-        { type: 'say', text: 'missed line two', tape_seq: 4 },
-        { type: 'done', tape_seq: 5 },
+        { type: 'say', text: 'missed line one', tape_seq: 2 },
+        { type: 'say', text: 'delivered live line', tape_seq: 3 },
+        { type: 'done', tape_seq: 4 },
       ],
       outcome: { type: 'done' },
       pending_question: null,
@@ -233,32 +240,38 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await typeIntoComposer(box, 'do the thing')
     fireEvent.keyDown(box, { key: 'Enter' })
 
-    // The live path delivers the first frames (seq 1-2), then the run
-    // ends - the done frame carries seq 2 while the tape holds 3-4:
-    // the gap the terminal catch-up must close. All inside the 5s
-    // recovery window (the old shape resolved here on the partial set).
-    // The live path claims NOTHING: the shared cursor stays 0 and the
-    // delivered watermark reads 2 - the gap the catch-up must see.
+    // The live path delivers the first frames (seq 1, then 3 - seq 2 is
+    // the frame published while the chat was unsubscribed), then the run
+    // ends with the done frame at 4: the gap the terminal catch-up must
+    // close. All inside the 5s recovery window (the old shape resolved
+    // here on the partial set).
     // #1229 review round 10: the frames carry their sequence BESIDE the
     // event (hub.py pops it out of the payload) - the wire shape.
     await act(async () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'text', text: 'seen ' }, tape_seq: 1 })
-      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 2 })
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'thinking', text: 'live considered it' }, tape_seq: 3 })
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 4 })
     })
 
-    // The catch-up fired (the tape was read) and the missed lines
+    // The catch-up fired (the tape was read) and the missed line
     // reached the tape lane through the shared drain.
     // The catch-up fired (the tape was read) and the missed lines
     // reached the tape lane through the shared drain.
     await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
-      return tape.includes('missed line one') && tape.includes('missed line two')
+      return tape.includes('missed line one')
     }, 8000)
     // The cursor advanced past every drained sequence (dedup contract):
-    // the live-delivered frames (1-2) were CLAIMED without re-draining,
+    // the live-delivered frames (1, 3) were CLAIMED without re-draining,
     // so the contiguous run covers 1 through the tape's terminal frame.
-    expect(useAgent.getState().tapeContiguousSeq('9')).toBeGreaterThanOrEqual(5)
+    expect(useAgent.getState().tapeContiguousSeq('9')).toBeGreaterThanOrEqual(4)
+    // The live-delivered thinking event was NOT re-appended by the
+    // catch-up drain (claim-only contract), and the missed line landed
+    // exactly once.
+    const tape = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(tape.split('live considered it').length - 1).toBe(1)
+    expect(tape.split('missed line one').length - 1).toBe(1)
   }, 30000)
 
   // #1229 review round 10 (CodeRabbit, terminal-recovery failure): the
@@ -272,7 +285,10 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     vi.mocked(getAgentTape).mockResolvedValue({
       running: false,
       offset: 0,
-      events: [{ type: 'say', text: 'missed line one', tape_seq: 3 }],
+      events: [
+        { type: 'say', text: 'missed line one', tape_seq: 2 },
+        { type: 'done', tape_seq: 3 },
+      ],
       outcome: { type: 'done' },
       pending_question: null,
     })
@@ -282,7 +298,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     fireEvent.keyDown(box, { key: 'Enter' })
     await act(async () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'text', text: 'seen ' }, tape_seq: 1 })
-      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 2 })
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 3 })
     })
 
     // The first catch-up fires and the TAPE fetch fails: the wait must
@@ -358,8 +374,8 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       running: false,
       offset: 0,
       events: [
-        { type: 'say', text: 'missed resume line', tape_seq: 3 },
-        { type: 'done', tape_seq: 4 },
+        { type: 'say', text: 'missed resume line', tape_seq: 2 },
+        { type: 'done', tape_seq: 3 },
       ],
       outcome: { type: 'done' },
       pending_question: null,
@@ -367,13 +383,13 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
     fireEvent.click(resumeBtn as Element)
 
-    // The live path delivers text (seq 1) then the done frame (seq 2)
-    // while the tape holds 3: the gap the resume's catch-up must close.
+    // The live path delivers text (seq 1) then the done frame (seq 3)
+    // while the tape holds 2: the gap the resume's catch-up must close.
     // (The FIRST turn's error frame above carries no sequence - the
     // watermark only ever advances on stamped frames.)
     await act(async () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'text', text: 'resumed ' }, tape_seq: 1 })
-      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 2 })
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 3 })
     })
     await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
     await until(() => {
@@ -387,6 +403,165 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       return msgs.some((m) => m.content === 'terminal text')
     }, 8000)
   }, 30000)
+
+  // #1229 review round 12 (bot follow-up, watermark honesty): the
+  // watermark claimed every sequence at or below the highest LIVE frame
+  // as delivered - a missed frame below the watermark could never be
+  // restored (no row path for thinking). The contract: the cursor rides
+  // ONLY the contiguous claim lane; a drain with a watermark re-appends
+  // a missed event below it.
+  it('a missed event below the live watermark is re-appended by a drain, never silently claimed', () => {
+    const missedThinking = { type: 'thinking', text: 'the missed thought', tape_seq: 1 }
+    const liveThinking = { type: 'thinking', text: 'the delivered thought', tape_seq: 2 }
+    act(() => {
+      // The live path delivered seq 2 (claimed in the lane) - the
+      // watermark reads 2 while seq 1 was never delivered.
+      useAgent.getState().claimTapeSeq('9', 2)
+    })
+    act(() => {
+      // The catch-up drain reads the watermark: seq 2 is claim-only
+      // (no re-append), seq 1 is BELOW it but NOT delivered - the drain
+      // must still append it (the old shape silently claimed it).
+      drainTapeEvents('9', [missedThinking, liveThinking], (seq) =>
+        useAgent.getState().claimTapeSeq('9', seq),
+        true,
+        () => 2,
+        () => {},
+      )
+    })
+    const tape = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(tape.includes('the missed thought')).toBe(true)
+    expect(tape.split('the delivered thought').length - 1).toBe(0)
+    // The cursor is honest: seq 2 claimed, seq 1 parked ahead - the
+    // contiguous run stops at 1 only after the drain claims it... the
+    // drain DID claim 1, so the run covers 1-2.
+    expect(useAgent.getState().tapeContiguousSeq('9')).toBe(2)
+  })
+
+  // #1229 review round 12 (bot follow-up, late live frame): a tape
+  // catch-up delivered an event (claimed in the lane); the SAME event's
+  // frame lands late from the hub. The live path claims the frame's
+  // sequence in the shared lane - the drain's claim-only copy is not
+  // re-appended (the #1182 round-14 contract, on the live listener).
+  it('a late live frame for a catch-up-claimed event is claim-only, not re-appended', () => {
+    const ev = { type: 'thinking', text: 'delivered by catch-up', tape_seq: 1 }
+    act(() => {
+      // The catch-up drain delivered and claimed the event.
+      drainTapeEvents('9', [ev as never], (seq) => useAgent.getState().claimTapeSeq('9', seq))
+    })
+    const afterCatchUp = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(afterCatchUp.split('delivered by catch-up').length - 1).toBe(1)
+    // The lane already holds the claim; the live listener's claim is a
+    // no-op and the drain never re-runs - one copy, full stop.
+    act(() => {
+      useAgent.getState().claimTapeSeq('9', 1)
+      // A later overlapping drain (e.g. the reconnect reconcile) sees
+      // the claim and skips the event.
+      drainTapeEvents('9', [ev as never], (seq) => useAgent.getState().claimTapeSeq('9', seq))
+    })
+    const tape = useAgent.getState().tapeByConv['9'] ?? ''
+    expect(tape.split('delivered by catch-up').length - 1).toBe(1)
+  })
+
+  // #1229 review round 12 (bot follow-up, the failed history fetch):
+  // the OVER branch drains the tape and advances the cursor BEFORE
+  // fetching the transcript - a failed getMessages used to leave the
+  // next attempt with no visible gap (the watermark said "delivered",
+  // the cursor had advanced) and the wait could resolve on rows that
+  // never landed. The contract: the catch-up is complete only when the
+  // transcript landed AND the lane is whole - a failed fetch keeps the
+  // wait alive and the cadence retries.
+  it('a failed history fetch keeps the wait alive until the rows land', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    vi.mocked(getAgentTape).mockImplementation(async () => ({
+      running: false,
+      offset: 0,
+      events: [
+        { type: 'say', text: 'missed line one', tape_seq: 2 },
+        { type: 'done', tape_seq: 3 },
+      ],
+      outcome: { type: 'done' },
+      pending_question: null,
+    }))
+    // The first getMessages FAILS (the rows never land); the retry
+    // succeeds.
+    vi.mocked(getMessages)
+      .mockRejectedValueOnce(new Error('history fetch down'))
+      .mockResolvedValue(TERMINAL_ROWS as never)
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'text', text: 'seen ' }, tape_seq: 1 })
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 3 })
+    })
+
+    // The tape drain fired (the missed line is on the tape) but the
+    // wait did NOT resolve on the failed fetch: the cadence retried and
+    // the rows eventually landed. (The pin: the old shape's first
+    // attempt could resolve here with no rows and no retry - the tape
+    // drain alone advanced the lane past the gap.)
+    await until(() => {
+      const tape = useAgent.getState().tapeByConv['9'] ?? ''
+      return tape.includes('missed line one')
+    }, 8000)
+    await until(() => {
+      const msgs = useAgent.getState().messagesByConv['9'] ?? []
+      return msgs.some((m) => m.content === 'terminal text')
+    }, 12000)
+    expect(vi.mocked(getMessages).mock.calls.length).toBeGreaterThanOrEqual(2)
+  }, 30000)
+
+  // #1229 review round 12 (bot follow-up, repeated failure): the
+  // bounded window must not release ownership while the catch-up keeps
+  // failing - the wait stays alive past the 5s mark and settles only
+  // when a retry lands.
+  it('repeated failed recoveries past the 5s window keep the wait alive', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    let tapeCalls = 0
+    vi.mocked(getAgentTape).mockImplementation(async () => {
+      tapeCalls += 1
+      if (tapeCalls < 3) {
+        // The first two attempts fail outright (unreachable backend).
+        throw new Error('backend unreachable')
+      }
+      return {
+        running: false,
+        offset: 0,
+        events: [
+          { type: 'say', text: 'missed line one', tape_seq: 2 },
+          { type: 'done', tape_seq: 3 },
+        ],
+        outcome: { type: 'done' },
+        pending_question: null,
+      }
+    })
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'text', text: 'seen ' }, tape_seq: 1 })
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 3 })
+    })
+
+    // Past the 5s recovery window the periodic cadence fired and
+    // FAILED twice - the wait must still be alive (status not idle via
+    // resolution). The third attempt lands and settles the wait.
+    await until(() => tapeCalls >= 3, 15000)
+    await until(() => {
+      const tape = useAgent.getState().tapeByConv['9'] ?? ''
+      return tape.includes('missed line one')
+    }, 12000)
+    await until(() => {
+      const msgs = useAgent.getState().messagesByConv['9'] ?? []
+      return msgs.some((m) => m.content === 'terminal text')
+    }, 12000)
+  }, 40000)
 
   it('a tool_result in the catch-up clears the card (tapeQuestionAction contract)', () => {
     act(() => {

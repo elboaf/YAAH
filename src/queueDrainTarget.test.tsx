@@ -109,10 +109,16 @@ beforeEach(() => {
     errorByConv: {},
     draftDestination: null,
     draftScope: null,
+    // #1229 review round 12: the live listener claims each frame's
+    // sequence in the shared tape lane - a stale lane from a previous
+    // test would make the gap check fire on this test's unstamped
+    // frames (the catch-up would wait on a tape that never arrives).
+    tapeDeliveredSeqs: {},
+    runLiveByConv: {},
   })
   vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const u = String(input)
-    if (u.includes('/api/agent/') && !u.includes('handoff-accept')) {
+    if (u.includes('/api/agent/') && !u.includes('handoff-accept') && !u.includes('/agents/tape')) {
       // #1203: record the turn's destination, answer immediately. The
       // caller (the real postAgentTurn) only needs a 2xx. The custody
       // accept (#1229) rides the same prefix but is NOT a turn - the
@@ -123,6 +129,28 @@ beforeEach(() => {
       const body = JSON.parse(String(init?.body ?? '{}'))
       turnCalls.push({ cid, message: body.message ?? '', workspace: body.workspace ?? '' })
       return new Response(JSON.stringify({ run_started: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.includes('/agents/tape')) {
+      // #1229 review round 12: the terminal catch-up polls the tape;
+      // an unmocked answer fails the shape check and the reconcile
+      // retries forever (the wait never resolves, the drain never
+      // fires). Answer the settled shape the backend returns for a
+      // finished run with nothing retained. The turn POST answers
+      // run_started - the wait then resolves on the first poll.
+      return new Response(JSON.stringify({
+        running: false, offset: 0, events: [], outcome: { type: 'done' },
+        pending_question: null, handoff_items: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (u.includes('/api/conversations/')) {
+      // #1229 review round 12: the terminal catch-up's reconcile reads
+      // the persisted rows; an unmocked answer fails the JSON check and
+      // the reconcile retries for the full 5s window (the drain fires
+      // late). Answer the empty-row shape.
+      return new Response(JSON.stringify([]), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       })

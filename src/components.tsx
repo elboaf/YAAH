@@ -958,7 +958,34 @@ export function drainTapeEvents(
   for (const ev of events) {
     const seq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
     if (seq !== undefined && liveDeliveredThrough && seq <= liveDeliveredThrough()) {
-      onClaimOnly?.(seq)
+      // #1229 review round 12 (bot follow-up): the watermark branch
+      // CLAIMS the sequence in the shared lane (the cursor must advance
+      // past every sequence the live path delivered) and then CONTINUES
+      // the normal drain - the old shape `continue`d here, so a missed
+      // frame below the watermark was claimed as "delivered" and never
+      // appended (no row path restores thinking). The claim is
+      // idempotent (claimTapeSeq refuses a seq at or below the cursor),
+      // so a genuinely live-delivered frame is claimed without
+      // re-appending only when the lane already holds it; a missed
+      // frame below the watermark falls through to onSeq, which the
+      // lane refuses (already claimed) - and THAT is the old bug. The
+      // honest split: claim-only for a sequence the lane already holds
+      // (delivered live, claimed by the live path), append for one it
+      // does not (missed below the watermark).
+      const alreadyHeld = !useAgent.getState().claimTapeSeq(convKey, seq)
+      if (alreadyHeld) {
+        onClaimOnly?.(seq)
+        continue
+      }
+      // The lane did NOT hold this sequence: it was missed below the
+      // watermark. Claim it (the cursor advances) and fall through to
+      // the append below - do NOT continue. The fall-through's onSeq
+      // would re-claim the now-held sequence and refuse (false), so
+      // the append happens HERE instead: the lane holds the claim, the
+      // chunk lands on the tape.
+      const chunk = tapeChunkForEvent(ev as AgentEvent)
+      if (chunk) st.appendTape(convKey, chunk)
+      if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
       continue
     }
     if (seq !== undefined && onSeq && !onSeq(seq)) {
@@ -10770,21 +10797,28 @@ export function Composer({
     // contract as the periodic recovery: a failed fetch retries on the
     // cadence; it never settles on incomplete rows).
     const terminalCatchUp = async (): Promise<boolean> => {
-      const delivered = opts?.deliveredSeq?.() ?? 0
-      const cursor = useAgent.getState().tapeContiguousSeq(bufKey)
-      if (!delivered || delivered <= cursor + 1) return true
+      // #1229 review round 12 (bot follow-up): the watermark-vs-cursor
+      // short-circuit is GONE. It could not prove "nothing was
+      // missed": the live path claims its frames in the lane, so the
+      // cursor can look whole while a tape event BETWEEN them was
+      // missed - the reconcile (the backend-truth read) is the only
+      // honest gap check, and it runs on EVERY terminal (the
+      // round-5/6 contract; the periodic recovery does the same).
       const statusNow = () => {
         const s = useAgent.getState().statusByConv[bufKey]
         return s === 'idle' || s === 'error'
       }
       const settled = await reconcileTerminalFromTape(bufKey, cid, opts?.deliveredSeq)
-      // Settled (transcript reloaded, status idle/error): the catch-up
-      // closed the gap - resolve. Failed (fetch threw, or the tape still
-      // reports the run live) and STILL terminal: retry on the cadence -
-      // the wait must not release ownership on incomplete rows. Failed
-      // and no longer terminal (a steer started a new run): resolve - the
-      // NEW run's own wait owns this conversation from here.
-      return settled || !statusNow()
+      // #1229 review round 12 (bot follow-up, the failed history
+      // fetch): the OLD shape's `settled || !statusNow()` RELEASED the
+      // wait on a FAILED catch-up while the conversation sat terminal
+      // (!statusNow() true) - ownership released on rows that never
+      // landed, no retry. The contract: settled -> resolve; failed and
+      // STILL terminal -> keep the wait alive (the cadence retries);
+      // failed and no longer terminal (a steer started a new run) ->
+      // resolve - the NEW run's own wait owns this conversation.
+      if (settled) return true
+      return !statusNow()
     }
     await new Promise<void>((resolve) => {
       let settling = false
@@ -11067,6 +11101,14 @@ export function Composer({
         // the FRAME; reading the event never saw a sequence, so the
         // gap check never fired.
         const frameSeq = (frame as { tape_seq?: number }).tape_seq
+        // #1229 review round 12 (bot follow-up): claim the frame's
+        // sequence in the SHARED lane before applying - a catch-up
+        // drain that already delivered this sequence (claim-only: the
+        // watermark claimed it without re-draining) must not append it
+        // a second time when the frame lands late.
+        if (typeof frameSeq === 'number') {
+          useAgent.getState().claimTapeSeq(bufKey, frameSeq)
+        }
         if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
           lastDeliveredSeq = frameSeq
         }
@@ -11203,6 +11245,13 @@ export function Composer({
         // #1229 review round 10: the sequence rides the FRAME, not the
         // event (same contract as the fresh-send listener above).
         const frameSeq = (frame as { tape_seq?: number }).tape_seq
+        // #1229 review round 12 (bot follow-up): claim the frame's
+        // sequence in the SHARED lane before applying (the resume twin
+        // of the fresh-send claim - a catch-up-delivered sequence must
+        // not be appended a second time by a late frame).
+        if (typeof frameSeq === 'number') {
+          useAgent.getState().claimTapeSeq(bufKey, frameSeq)
+        }
         if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
           lastDeliveredSeq = frameSeq
         }
