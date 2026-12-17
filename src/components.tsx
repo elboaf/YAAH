@@ -10859,11 +10859,6 @@ export function Composer({
             (seq) => stC.claimTapeSeq(key, seq),
             syncQuestions,
             () => delivered,
-            (seq) => {
-              // Claimed WITHOUT re-draining: the cursor must still
-              // advance past it, but the chunk was delivered live.
-              stC.claimTapeSeq(key, seq)
-            },
           )
         }
         const terminalIdx = res.events.findIndex(
