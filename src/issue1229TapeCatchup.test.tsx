@@ -691,12 +691,12 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // Past the 5s recovery window the periodic cadence keeps firing and
     // FAILING - the wait must still be alive (ownership intact, the
     // send has not returned). The retry past 6s lands and settles.
-    await until(() => tapeCalls >= 3, 15000)
-    // The elapsed-time check the bot asked for: the wait SURVIVES past
-    // the 5s mark with failures on the board - ownership has not been
-    // released (runLive still set - the send's finally has not run).
-    // (The fake clock advances with the cadence; wait for the 5s mark.)
+    // #1229 review round 16: failed terminal attempts retry on the 5s
+    // cadence, NOT every 100ms tick - by the 5s mark only ~2 attempts
+    // can have fired (the old shape racked up ~50). The wait SURVIVES
+    // past the 5s mark with failures on the board (ownership intact).
     await until(() => Date.now() - start >= 5000, 15000)
+    expect(tapeCalls).toBeLessThanOrEqual(4)
     expect(useAgent.getState().runLiveByConv['9']).toBe(true)
     await until(() => {
       const tape = useAgent.getState().tapeByConv['9'] ?? ''
@@ -947,4 +947,68 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
     await until(() => useAgent.getState().pendingApprovals['9'] === undefined, 8000)
     expect(useAgent.getState().pendingApprovals['9']).toBeUndefined()
+  }, 30000)
+
+
+  // #1229 review round 16 (CodeRabbit, components.tsx:10765): a fatal
+  // error frame missed live must still restore the stored error AND the
+  // Resume action after the history merge - matching handleRunEvent's
+  // live error branch. The old shape reloaded rows and settled idle.
+  it('restores the error and Resume action from the tape outcome', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [{ type: 'error', message: 'provider exploded mid-run', fatal: true, tape_seq: 1 } as never],
+      outcome: { type: 'error', message: 'provider exploded mid-run' },
+    } as never)
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    await until(() => {
+      const msgs = useAgent.getState().messagesByConv['9'] ?? []
+      return msgs.some((m) => m.content === 'terminal text')
+    }, 8000)
+    // The stored error is restored (the strip) and the status reads
+    // error (the Resume banner derives from it).
+    await until(() => useAgent.getState().errorByConv['9'] === 'provider exploded mid-run', 8000)
+    expect(useAgent.getState().statusByConv['9']).toBe('error')
+  }, 30000)
+
+  // #1229 review round 16 (CodeRabbit, components.tsx:10836): Stop ends a
+  // stalled client recovery. The send's AbortController probe releases
+  // the wait even when the backend never answers - the send's cleanup
+  // runs, and the composer is usable again.
+  it('releases a stalled recovery wait when the send is aborted', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // The reconcile's reads hang FOREVER: the terminal catch-up can
+    // never settle on its own.
+    vi.mocked(getAgentTape).mockImplementation(() => new Promise(() => {}))
+    vi.mocked(getMessages).mockImplementation(() => new Promise(() => {}))
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await waitFor(() => {
+      const ac = useAgent.getState().abortByConv['9']
+      expect(ac).toBeTruthy()
+    }, { timeout: 8000 })
+
+    // The user presses Stop (the client half - the same abort the
+    // composer's stop button now triggers beside the server cancel).
+    await act(async () => {
+      useAgent.getState().abortByConv['9']?.abort()
+    })
+    // The wait released: the send's finally lifted ownership and the
+    // status settled.
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000)
+    await until(() => {
+      const s = useAgent.getState().statusByConv['9']
+      return s === 'idle' || s === 'error'
+    }, 8000)
   }, 30000)

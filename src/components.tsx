@@ -10784,6 +10784,7 @@ export function Composer({
     bufKey: string,
     cid: number,
     optsDeliveredSeq?: () => number,
+    optsCancelled?: () => boolean,
   ) => {
     const key = bufKey
       // #1229 review round 16: when THIS read began. A gate card a
@@ -10792,6 +10793,7 @@ export function Composer({
       const resReadAt = Date.now()
     try {
       const res = await getAgentTape(cid, useAgent.getState().tapeContiguousSeq(key))
+      if (optsCancelled?.()) return false
       // #1229 review round 5: a LIVE run still gets tape catch-up. The
       // mirror's reconcile skips runLiveByConv clients by design (this
       // send OWNS the narration), so a frame missed before the
@@ -10933,6 +10935,7 @@ export function Composer({
       // preserveIds carries this client's own rows across the rebuild
       // (an empty list is a valid merge, never a local takeover).
       const rows = await getMessages(cid)
+      if (optsCancelled?.()) return false
       // #1229 review round 5: `releaseProtected` is the documented
       // escape for the live-ownership guard (store.ts): the send's
       // ownership flag is still set while this wait runs, and the run
@@ -10969,7 +10972,20 @@ export function Composer({
       const st = useAgent.getState()
       st.setPendingApproval((a) => (a && a.convKey === key && (a.openedAt ?? Infinity) <= resReadAt ? null : a))
       st.setPendingPlanApproval((pl) => (pl && pl.convKey === key && (pl.openedAt ?? Infinity) <= resReadAt ? null : pl))
-      if (st.statusByConv[key] === 'thinking') st.setStatus(key, 'idle')
+      // #1229 review round 16 (CodeRabbit, components.tsx:10765): apply
+      // the terminal OUTCOME the missed frames carried - a fatal error
+      // missed live still restores its message and the Resume action
+      // (matching handleRunEvent's live error branch); a successful
+      // outcome settles normally and clears any stale strip (the
+      // round-14 contract).
+      if (res.outcome?.type === 'error') {
+        st.setError(key, (res.outcome as { message?: string }).message ?? 'Unknown agent error')
+        setTurnError(key, (res.outcome as { message?: string }).message ?? 'Unknown agent error')
+        st.setStatus(key, 'error')
+      } else {
+        st.setError(key, null)
+      }
+      if (useAgent.getState().statusByConv[key] === 'thinking') useAgent.getState().setStatus(key, 'idle')
       return true
     } catch {
       // The backend is unreachable: stay in the wait (the mirror's
@@ -10981,7 +10997,7 @@ export function Composer({
   const followRunToTerminal = async (
     bufKey: string,
     cid: number,
-    opts?: { deliveredSeq?: () => number },
+    opts?: { deliveredSeq?: () => number; cancelled?: () => boolean },
   ) => {
     // #1229 review: bounded status poll with backend-truth recovery -
     // a missed terminal event (socket drop, fast run finishing before
@@ -11023,7 +11039,7 @@ export function Composer({
         const s = useAgent.getState().statusByConv[bufKey]
         return s === 'idle' || s === 'error'
       }
-      const settled = await reconcileTerminalFromTape(bufKey, cid, opts?.deliveredSeq)
+      const settled = await reconcileTerminalFromTape(bufKey, cid, opts?.deliveredSeq, opts?.cancelled)
       // #1229 review round 12 (bot follow-up, the failed history
       // fetch): the OLD shape's `settled || !statusNow()` RELEASED the
       // wait on a FAILED catch-up while the conversation sat terminal
@@ -11036,11 +11052,30 @@ export function Composer({
       return !statusNow()
     }
     await new Promise<void>((resolve) => {
+      // #1229 review round 16 (finding #8/Stop): when this probe says
+      // cancelled (Stop aborted the client controller), the wait
+      // releases - reconciliation hands back to the mirror's reconnect
+      // reconcile, and the send's own cleanup runs.
+      const cancelled = () => opts?.cancelled?.() === true
+      // #1229 review round 16: a FAILED terminal catch-up retries on
+      // the 5s recovery cadence, not on every 100ms tick - the old
+      // shape re-fired the tape+history pair ten times a second while
+      // the backend was unreachable.
+      let lastTerminalAttempt = 0
       let settling = false
       const check = window.setInterval(() => {
         if (settling) return
+        if (cancelled()) {
+          window.clearInterval(check)
+          resolve()
+          return
+        }
         const status = useAgent.getState().statusByConv[bufKey]
         if (status === 'idle' || status === 'error') {
+          const nowTs = Date.now()
+          if (nowTs - lastTerminalAttempt < RECOVER_AFTER_MS) return
+          settling = true
+          lastTerminalAttempt = nowTs
           settling = true
           // Terminal: catch up any frames published while this chat
           // was unsubscribed BEFORE resolving on the partial buffer.
@@ -11073,7 +11108,7 @@ export function Composer({
           lastRecover = Date.now()
           settling = true
           void Promise.resolve()
-            .then(() => reconcileTerminalFromTape(bufKey, cid, opts?.deliveredSeq))
+            .then(() => reconcileTerminalFromTape(bufKey, cid, opts?.deliveredSeq, opts?.cancelled))
             .then((settled) => {
               settling = false
               if (settled) {
@@ -11367,7 +11402,7 @@ export function Composer({
           false,
           attachmentRecords,
         )
-        await followRunToTerminal(bufKey, cid, { deliveredSeq: () => lastDeliveredSeq })
+        await followRunToTerminal(bufKey, cid, { deliveredSeq: () => lastDeliveredSeq, cancelled: () => ac.signal.aborted })
       } finally {
         // #1203 review: only the LISTENER leaves. The subscription is the
         // open chat's (the mirror effect owns it) - a draft-born send
@@ -11519,7 +11554,7 @@ export function Composer({
           [],
           true,
         )
-        await followRunToTerminal(bufKey, conversationId, { deliveredSeq: () => lastDeliveredSeq })
+        await followRunToTerminal(bufKey, conversationId, { deliveredSeq: () => lastDeliveredSeq, cancelled: () => ac.signal.aborted })
       } finally {
         // #1203 review: only the LISTENER leaves - the open chat's own
         // subscription stays (the mirror effect owns it).
@@ -11563,6 +11598,11 @@ export function Composer({
     // a client-side abort would only end this viewer's wait).
     if (conversationId !== null) {
       void cancelAgent(conversationId).catch(() => {})
+    // #1229 review round 16 (finding #8/Stop): the server cancel is
+    // the RUN's stop channel; this abort releases THIS window's own
+    // wait - a stalled recovery loop can no longer hold the composer
+    // past Stop. The send resolves its wait and runs its cleanup.
+    useAgent.getState().abortByConv[String(conversationId)]?.abort()
       return
     }
     // #1229 review: pre-admission Stop - the draft's conversation does
