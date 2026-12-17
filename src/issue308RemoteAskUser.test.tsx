@@ -156,6 +156,10 @@ describe('remote ask_user (#308 follow-up)', () => {
       question: 'which?',
       options: [],
       convKey: KEY,
+      // #1229 review round 6: the card carries its delivery recency
+      // (the stale-response guard's clock); the pin is on the card's
+      // CONTENT, not the absence of the guard field.
+      openedAt: expect.any(Number),
     }))
     // Fail the run mid-flight now (the error event); the parked question
     // can never be answered.

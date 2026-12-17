@@ -3221,9 +3221,12 @@ export function RemoteTranscriptDialog({
             convKey: remoteKey,
             // #1229 review round 6: the hub frame's tape sequence rides
             // the card - a later tape recovery must never regress it.
-            tapeSeq: typeof (ev as { tape_seq?: number }).tape_seq === 'number'
-              ? (ev as { tape_seq?: number }).tape_seq
-              : undefined,
+            // (undefined when the frame carries none - the store field
+            // is optional and a deep-equal pin on the card must not
+            // depend on a field that is ABSENT, not undefined.)
+            ...(typeof (ev as { tape_seq?: number }).tape_seq === 'number'
+              ? { tapeSeq: (ev as { tape_seq?: number }).tape_seq }
+              : {}),
             openedAt: Date.now(),
           })
         }
@@ -3410,7 +3413,11 @@ export function RemoteTranscriptDialog({
                         question: pq.args?.question ?? '',
                         options: normalizeAskOptions(pq.args?.options),
                         convKey: remoteKey,
-                        tapeSeq: typeof tapeSeq === 'number' ? tapeSeq : undefined,
+                        // (omitted, not undefined, when the tape
+                        // registration carries no sequence - a
+                        // deep-equal pin must not depend on an absent
+                        // field.)
+                        ...(typeof tapeSeq === 'number' ? { tapeSeq } : {}),
                         openedAt: Date.now(),
                       })
                       // #1229 review round 6: a question RESTORED from
