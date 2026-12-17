@@ -6360,7 +6360,7 @@ async def _run_agent_claimed(
                             _n = _tc["function"]["name"]
                             try:
                                 _a = json.loads(_tc["function"]["arguments"] or "{}")
-                            except json.JSONDecodeError:
+                            except (json.JSONDecodeError, RecursionError):
                                 _a = {"error": "Invalid JSON arguments"}
                             # #1088: the execution stamp belongs HERE -
                             # immediately before this member runs, after
@@ -6405,7 +6405,11 @@ async def _run_agent_claimed(
                                 _c_args = json.loads(
                                     _c["function"]["arguments"] or "{}"
                                 )
-                            except json.JSONDecodeError:
+                            except (json.JSONDecodeError, RecursionError):
+                                # RecursionError: deep-nested args blow the
+                                # C decoder's stack - the announcement must
+                                # not crash the turn before the member's
+                                # own malformed-args path runs.
                                 _c_args = {}
                             _track_tool_start(
                                 conversation_id,

@@ -528,3 +528,49 @@ def test_replay_rows_repairs_deep_nested_and_empty_args():
     assert json.loads(deep["function"]["arguments"]) == {
         "error": "tool arguments were unparseable or truncated before persist"}
     assert json.loads(empty["function"]["arguments"]) == {}
+
+@pytest.mark.asyncio
+async def test_deep_nested_batch_member_does_not_crash_the_turn(monkeypatch):
+    """A valid read followed by a deeply nested read in ONE batch: the
+    batch announcement's decode (tool_start) runs before any member
+    executes - a RecursionError there ended the turn before the
+    malformed-args path could record anything. The valid member must
+    still run with its real args; the poisoned member must take the
+    member-level malformed contract ({"error": "Invalid JSON
+    arguments"}), and the follow-up request must stay parseable."""
+    exec_args: list = []
+
+    async def fake_execute(name, args, ws, **kw):
+        exec_args.append(dict(args))
+        return {"output": "probe", "exit_code": 0}
+
+    monkeypatch.setattr(agent_loop, "execute_tool", fake_execute)
+    poison = '{"path":' + "[" * 100_000
+    fake, out = await run_turn(
+        monkeypatch,
+        [
+            [
+                {"type": "tool_calls", "tool_calls": [
+                    tool_call('{"path": "f.txt"}', name="read_file", id="call_ok"),
+                    tool_call(poison, name="read_file", id="call_deep"),
+                ]},
+                {"type": "finish", "reason": "stop"},
+            ],
+            [{"type": "content", "text": "ok"}, {"type": "finish", "reason": "stop"}],
+        ],
+    )
+    assert any(e["type"] == "done" for e in out), (
+        "the batch announcement must not crash the turn")
+    starts = [e for e in out if e["type"] == "tool_start"]
+    assert len(starts) == 2, "both members must be announced"
+    assert exec_args[0] == {"path": "f.txt"}, (
+        "the valid member must execute with its real args")
+    assert exec_args[1] == {"error": "Invalid JSON arguments"}, (
+        "the poisoned member must take the member-level malformed contract")
+    assert len(fake.calls) == 2
+    roles = [m.get("role") for m in fake.calls[1]]
+    assistants = [m for m in fake.calls[1] if m.get("role") == "assistant"]
+    followup_tc = assistants[0].get("tool_calls")
+    assert followup_tc and len(followup_tc) == 2, f"roles={roles}"
+    for tc in followup_tc:
+        json.loads(tc["function"]["arguments"])  # provider parses at ingress
