@@ -185,6 +185,10 @@ export interface PendingApproval {
   args: Record<string, unknown>
   /** Buffer of the turn that asked; only rendered when on screen. */
   convKey: string
+  /** #1229 review round 16: install recency (Date.now()). A tape read
+   *  that began before a live frame landed must not replace or clear
+   *  the newer live card - the question lane's guard, mirrored. */
+  openedAt?: number
 }
 
 /** The agent's exit_plan call waiting for approval under plan mode. The run
@@ -194,6 +198,9 @@ export interface PendingPlanApproval {
   plan: string
   /** Buffer of the turn that asked; only rendered when on screen. */
   convKey: string
+  /** #1229 review round 16: install recency (Date.now()). Same
+   *  stale-read guard as PendingApproval.openedAt. */
+  openedAt?: number
 }
 
 interface AgentState {
@@ -308,6 +315,10 @@ interface AgentState {
   /** #93: apply one tapeQuestionAction from the scheduled-run tape poll.
    *  Null is a no-op so the poll can feed every event through unchecked. */
   syncTapeQuestion: (action: TapeQuestionAction | null) => void
+  /** #1229 review round 16: the approval/plan recovery lane - installs
+   *  or clears the gate cards from tape frames, mirroring
+   *  syncTapeQuestion. */
+  syncTapeGate: (action: TapeGateAction | null) => void
 
   /** Tool call awaiting approve/deny under the access-mode gate, per conv. */
   pendingApprovals: Record<string, PendingApproval>
@@ -607,6 +618,16 @@ export type TapeQuestionAction =
   | { op: 'set'; callId: string; question: string; options: Array<{ label: string; description?: string }>; convKey: string }
   | { op: 'clear'; convKey: string }
 
+/** #1229 review round 16: the tape event a missed approval or plan gate
+ *  translates to (null = ignore). The recovery lane mirrors
+ *  tapeQuestionAction: 'set' installs the card (by call_id), 'clear'
+ *  retires the conversation's card (the decision frame, a tool_result,
+ *  or a terminal event). */
+export type TapeGateAction =
+  | { op: 'set-approval'; callId: string; tool: string; args: Record<string, unknown>; convKey: string }
+  | { op: 'set-plan'; callId: string; plan: string; convKey: string }
+  | { op: 'clear'; convKey: string }
+
 export function tapeQuestionAction(
   ev: {
     type?: string
@@ -642,6 +663,44 @@ export function tapeQuestionAction(
     }
   }
   if (ev.type === 'tool_result') return { op: 'clear', convKey }
+  return null
+}
+
+/** #1229 review round 16: the tape event a missed APPROVAL or PLAN
+ *  gate translates to (null = ignore). The recovery lane mirrors
+ *  tapeQuestionAction: a terminal event clears the card, an
+ *  approval_request/exit_plan tool_start installs it by call_id, and
+ *  the decision frame (or the exit_plan tool_result) retires it.
+ *  Kept SEPARATE from tapeQuestionAction so a gate action can never
+ *  fall into the question reducer's clear branch. */
+export function gateActionForEvent(
+  ev: {
+    type?: string
+    name?: string
+    call_id?: string
+    args?: unknown
+  },
+  convKey: string,
+): TapeGateAction | null {
+  if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+    return { op: 'clear', convKey }
+  }
+  if (ev.type === 'tool_start' && ev.name === 'exit_plan') {
+    const a = (ev.args ?? {}) as { plan?: string }
+    return { op: 'set-plan', callId: ev.call_id ?? '', plan: a.plan ?? '', convKey }
+  }
+  if (ev.type === 'approval_request') {
+    return {
+      op: 'set-approval',
+      callId: ev.call_id ?? '',
+      tool: ev.name ?? 'tool',
+      args: (ev.args ?? {}) as Record<string, unknown>,
+      convKey,
+    }
+  }
+  if (ev.type === 'approval_decision' || (ev.type === 'tool_result' && ev.name === 'exit_plan')) {
+    return { op: 'clear', convKey }
+  }
   return null
 }
 
@@ -868,6 +927,38 @@ export const useAgent = create<AgentState>((set, get) => ({
   pendingApprovals: {},
   setPendingApproval: (a) =>
     set((s) => ({ pendingApprovals: applyPending(s.pendingApprovals, a) })),
+  // #1229 review round 16: the gate recovery lane. 'set' is
+  // call-id-guarded like the question lane (a newer live card keeps
+  // its seat); 'clear' retires only this conversation's card.
+  syncTapeGate: (action) => {
+    if (!action) return
+    if (action.op === 'set-approval') {
+      set((s) => {
+        const existing = s.pendingApprovals[action.convKey]
+        if (existing?.callId === action.callId) return {}
+        return { pendingApprovals: applyPending(s.pendingApprovals, {
+          callId: action.callId, tool: action.tool, args: action.args, convKey: action.convKey,
+        }) }
+      })
+    } else if (action.op === 'set-plan') {
+      set((s) => {
+        const existing = s.pendingPlanApprovals[action.convKey]
+        if (existing?.callId === action.callId) return {}
+        return { pendingPlanApprovals: applyPending(s.pendingPlanApprovals, {
+          callId: action.callId, plan: action.plan, convKey: action.convKey,
+        }) }
+      })
+    } else {
+      set((s) => ({
+        pendingApprovals: applyPending(s.pendingApprovals, (a) =>
+          a && a.convKey === action.convKey ? null : a,
+        ),
+        pendingPlanApprovals: applyPending(s.pendingPlanApprovals, (p) =>
+          p && p.convKey === action.convKey ? null : p,
+        ),
+      }))
+    }
+  },
   pendingPlanApprovals: {},
   setPendingPlanApproval: (p) =>
     set((s) => ({ pendingPlanApprovals: applyPending(s.pendingPlanApprovals, p) })),

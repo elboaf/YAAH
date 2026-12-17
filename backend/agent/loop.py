@@ -1307,14 +1307,31 @@ def _pending_question_key(conversation_id, owner_id) -> tuple:
 def note_pending_question(
     conversation_id, call_id: str, args: dict, owner_id: str | None = None,
     tape_seq: int | None = None,
+    kind: str = "ask_user",
+    tool: str | None = None,
 ) -> None:
-    """Record a run's pending ask_user registration for mid-run hydration.
+    """Record a run's pending gate registration for mid-run hydration.
+
+    `kind` names the lane: "ask_user" (the default, unchanged),
+    "approval" (an ask-mode tool approval, `tool` = the tool name), or
+    "plan" (an exit_plan plan approval). #1229 review round 16
+    (CodeRabbit, main.py:1775): the approval gates never carried a
+    hydration record, so a client that missed the approval_request
+    frame recovered no card and the run parked with nothing to
+    answer.
 
     #1229 review round 6: `tape_seq` is the sequence of the ask frame
     that registered this question - a recovery read landing later must
     never regress the card to an OLDER question than the hub already
     delivered (the client compares the two)."""
     rec = {"call_id": call_id, "args": args}
+    # The default lane omits the field: the wire shape of an ask_user
+    # record stays byte-identical to the pre-round-16 contract (the
+    # 1182 hydration suite pins it by exact equality).
+    if kind != "ask_user":
+        rec["kind"] = kind
+    if tool is not None:
+        rec["tool"] = tool
     if tape_seq is not None:
         rec["tape_seq"] = tape_seq
     _pending_question_args[_pending_question_key(conversation_id, owner_id)] = rec
@@ -1353,7 +1370,33 @@ def pending_question_snapshot(conversation_id, owner_id: str | None = None) -> d
             _LOCAL_OWNER if owner_id is None else owner_id,
         )
     )
-    return dict(rec) if rec is not None else None
+    if rec is None:
+        return None
+    # #1229 review round 16: approval/plan registrations share this
+    # dict but ride the snapshot's OWN field - a question card must
+    # never hydrate from an approval record (and vice versa).
+    if rec.get("kind", "ask_user") != "ask_user":
+        return None
+    return dict(rec)
+
+
+def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | None:
+    """#1229 review round 16: the conversation's pending APPROVAL or
+    PLAN gate registration (kind "approval" or "plan"), or None when
+    no approval gate is held (or the held record is an ask_user
+    question). Same owner-qualified key discipline as
+    pending_question_snapshot."""
+    rec = _pending_question_args.get(
+        _pending_question_key(
+            conversation_id,
+            _LOCAL_OWNER if owner_id is None else owner_id,
+        )
+    )
+    if rec is None:
+        return None
+    if rec.get("kind", "ask_user") == "ask_user":
+        return None
+    return dict(rec)
 
 # Owner-qualified ask_user waits: (owner_id, conversation_id) pairs currently
 # parked on a future awaiting the user's answer. Kept SEPARATE from
@@ -1428,6 +1471,7 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
 async def _wait_answer(
     conversation_id: int, call_id: str, cancel_ev: asyncio.Event,
     owner_id: str | None = None, args: dict | None = None,
+    kind: str = "ask_user", tool: str | None = None,
 ) -> asyncio.Future:
     """Register a pending-answer future and block until the user resolves it
     (POST /answer) or the run is cancelled. The stream stays open and other
@@ -1470,7 +1514,7 @@ async def _wait_answer(
         except Exception:  # noqa: BLE001 - the seq is a guard, never fatal
             _pq_seq = None
         note_pending_question(conversation_id, call_id, args, owner_id,
-                              tape_seq=_pq_seq)
+                              tape_seq=_pq_seq, kind=kind, tool=tool)
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
     if parked is not None:
         _remote_pending_answers.add(parked)
@@ -2409,7 +2453,10 @@ async def _exit_plan(
     if not plan:
         return {"error": "exit_plan requires a non-empty `plan` argument"}
     try:
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev)
+        # #1229 review round 16: the plan gate hydrates like the others
+        # (kind "plan"; args.plan is the payload the card renders).
+        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
+                                 args={"plan": plan}, kind="plan")
     except asyncio.CancelledError as exc:
         if cancel_ev.is_set():
             return {"decision": "cancelled", "note": "user did not answer (run stopped)"}
@@ -2427,13 +2474,19 @@ async def _exit_plan(
 
 
 async def _await_approval(
-    conversation_id: int, call_id: str, name: str, cancel_ev: asyncio.Event
+    conversation_id: int, call_id: str, name: str, cancel_ev: asyncio.Event,
+    args: dict | None = None,
 ) -> dict | None:
     """Ask mode: block until the user approves or denies this tool call
     (same future machinery as ask_user; the frontend renders an approval
     card). None = approved; dict = denial error result for the model."""
     try:
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev)
+        # #1229 review round 16: the registration is what makes the
+        # approval recoverable - without it a missed approval_request
+        # frame left the run parked with no card to answer.
+        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
+                                 args=args, kind="approval",
+                                 tool=name)
     except asyncio.CancelledError as exc:
         if cancel_ev.is_set():
             return {"error": "user did not answer the approval request (run stopped)"}
@@ -2495,7 +2548,10 @@ async def run_gate(
                 "call_id": call_id,
             }
         )
-    result = await _await_approval(conversation_id, call_id, name, cancel_ev)
+    # #1229 review round 16: the real call args ride the hydration
+    # record (the card renders them).
+    result = await _await_approval(conversation_id, call_id, name,
+                                   cancel_ev, args=args)
     if emit:
         emit(
             {

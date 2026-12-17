@@ -894,3 +894,57 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await new Promise((r) => setTimeout(r, 150))
     expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes('handoff-accept-batch')).length).toBe(1)
   }, 30000)
+
+
+  // #1229 review round 16 (CodeRabbit, main.py:1775 + components.tsx:10726):
+  // an approval gate missed during a hub gap hydrates from the snapshot's
+  // pending_gate - the old shape restored only ask_user cards, so the run
+  // parked in run_gate with no card to answer. The card retires with the
+  // run's terminal reconcile (the decision frame drains through the same
+  // lane; the settle-time retire is the backstop).
+  it('hydrates a missed approval gate from the tape snapshot and retires it at the settle', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [
+        { type: 'approval_request', name: 'bash', call_id: 'gate-1', args: { command: 'deploy.sh' }, tape_seq: 1 },
+      ],
+      pending_question: null,
+      pending_gate: { call_id: 'gate-1', kind: 'approval', tool: 'bash', args: { command: 'deploy.sh' } },
+    } as never)
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // The recovery poll hydrates the approval card WITHOUT a done event -
+    // the drained approval_request installs through the same gate lane,
+    // and the store's call-id guard keeps ONE seat.
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+    await until(() => {
+      const a = useAgent.getState().pendingApprovals['9']
+      return a?.callId === 'gate-1' && a.tool === 'bash'
+    }, 8000)
+    expect(useAgent.getState().statusByConv['9']).not.toBe('idle')
+
+    // The run settles: the decision + done drain through the lane, and
+    // the settled reconcile retires any gate card the read can prove
+    // over. No card may survive the run.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 1,
+      events: [
+        { type: 'approval_decision', name: 'bash', call_id: 'gate-1', approved: true, tape_seq: 2 },
+        { type: 'done', tape_seq: 3 },
+      ],
+      outcome: { type: 'done' },
+      pending_question: null,
+      pending_gate: null,
+    } as never)
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+    await until(() => useAgent.getState().pendingApprovals['9'] === undefined, 8000)
+    expect(useAgent.getState().pendingApprovals['9']).toBeUndefined()
+  }, 30000)

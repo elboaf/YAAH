@@ -951,6 +951,17 @@ export interface AgentTapePendingQuestion {
   tape_seq?: number
 }
 
+/** #1229 review round 16: the run's pending APPROVAL or PLAN gate
+ *  registration (kind 'approval' or 'plan') - the recovery lane's
+ *  hydration source, mirroring pending_question. */
+export interface AgentTapeGate {
+  call_id: string
+  kind?: 'approval' | 'plan'
+  tool?: string
+  args?: Record<string, unknown>
+  tape_seq?: number
+}
+
 export interface AgentTapeEvent {
   type: string
   call_id?: string
@@ -1000,6 +1011,9 @@ export const getAgentTape = (
     /** #1182 round 14: the run's pending ask_user registration, when one
      *  is waiting - the mid-run subscriber's hydration source. */
     pending_question?: AgentTapePendingQuestion | null
+    /** #1229 review round 16: the run's pending approval/plan gate
+     *  registration - the recovery lane hydrates the card from it. */
+    pending_gate?: AgentTapeGate | null
     /** #1229 review round 6: the drained queued_autosend items held in
      *  server-side custody - a client that missed the live handoff frame
      *  recovers the prompts here (cleared on acceptance). */
@@ -1474,6 +1488,8 @@ export const getRemoteDeviceTape = (
     events: AgentTapeEvent[]
     outcome?: AgentTapeEvent | null
     pending_question?: AgentTapePendingQuestion | null
+    /** #1229 review round 16: the run's pending approval/plan gate. */
+    pending_gate?: AgentTapeGate | null
     epoch?: string
   }>(
     `/api/remote/devices/${encodeURIComponent(hostId)}/tape?conversation_id=${encodeURIComponent(conversationId)}&after=${after}`,

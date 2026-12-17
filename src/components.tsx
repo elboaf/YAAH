@@ -115,7 +115,7 @@ import { IS_LAN_PAGE } from './lanPairGate'
 import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, remoteHubKey } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
-import { buildMessages, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
+import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 import { useTts, splitSentences, liveProse, spokenLine, setKokoroShaping } from './speech'
@@ -986,6 +986,7 @@ export function drainTapeEvents(
       const chunk = tapeChunkForEvent(ev as AgentEvent)
       if (chunk) st.appendTape(convKey, chunk)
       if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+      if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
       continue
     }
     if (seq !== undefined && onSeq && !onSeq(seq)) {
@@ -994,6 +995,7 @@ export function drainTapeEvents(
     const chunk = tapeChunkForEvent(ev as AgentEvent)
     if (chunk) st.appendTape(convKey, chunk)
     if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+    if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
   }
 }
 
@@ -3170,6 +3172,12 @@ export function RemoteTranscriptDialog({
     // left the second card visible after completion when both
     // results were dropped. Every ask_user start this send delivers
     // joins the set; the completion path retires the whole set.
+    // #1229 review round 16: the gate card (approval/plan) the
+    // dialog's tape RECOVERY installed - the confirmed-closure retire
+    // stays id-scoped to it (the dialog never opens gate cards live;
+    // a card another surface installed for the same conversation
+    // keeps its seat).
+    let recoveredGateCallId: string | null = null
     const openedQuestionCallIds = new Set<string>()
     const workspace = remoteConversationWorkspace ?? ""
     useAgent.setState((s) => ({
@@ -3304,6 +3312,11 @@ export function RemoteTranscriptDialog({
         // transport an in-run error is a normal EVENT (not a rejected
         // POST), so the clear rides the event itself.
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
+        // #1229 review round 16: a gate card parked when the turn
+        // died can never be answered - same terminal-clear discipline
+        // as the question card above.
+        useAgent.getState().setPendingApproval((a) => (a && a.convKey === remoteKey ? null : a))
+        useAgent.getState().setPendingPlanApproval((pl) => (pl && pl.convKey === remoteKey ? null : pl))
       } else if (ev.type === 'done' || ev.type === 'stopped') {
         // #1203: the terminal event IS the confirmed closure marker -
         // the hub delivers every event the run emitted (there is no
@@ -3485,6 +3498,33 @@ export function RemoteTranscriptDialog({
                       useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey ? null : q))
                     }
                   }
+                  // #1229 review round 16: the remote tape snapshot
+                  // hydrates the approval/plan gate the same way - the
+                  // dialog's recovery must not stop at questions. Installs
+                  // carry openedAt; a newer LIVE card is never regressed.
+                  const gate = tape.pending_gate
+                  const gateReadStartedAt = Date.now()
+                  const stg = useAgent.getState()
+                  const liveGateNewer = (stg.pendingApprovals[remoteKey] ? (stg.pendingApprovals[remoteKey].openedAt ?? Infinity) : 0) > gateReadStartedAt || (stg.pendingPlanApprovals[remoteKey] ? (stg.pendingPlanApprovals[remoteKey].openedAt ?? Infinity) : 0) > gateReadStartedAt
+                  if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
+                    recoveredGateCallId = gate.call_id
+                    if (gate.kind === 'plan') {
+                      if (stg.pendingPlanApprovals[remoteKey]?.callId !== gate.call_id) {
+                        stg.setPendingPlanApproval({
+                          callId: gate.call_id,
+                          plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
+                          convKey: remoteKey,
+                        })
+                      }
+                    } else if (stg.pendingApprovals[remoteKey]?.callId !== gate.call_id) {
+                      stg.setPendingApproval({
+                        callId: gate.call_id,
+                        tool: gate.tool ?? 'tool',
+                        args: (gate.args ?? {}) as Record<string, unknown>,
+                        convKey: remoteKey,
+                      })
+                    }
+                  }
                   return
                 }
                 return getRemoteDeviceMessages(hostId, conversationId)
@@ -3523,6 +3563,13 @@ export function RemoteTranscriptDialog({
       // tool_result delivery) is a no-op.
       if (turnClosedCleanly && openedQuestionCallIds.size > 0) {
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
+      // #1229 review round 16: a gate card the recovery installed
+      // retires with the run's confirmed closure (id-scoped).
+      if (turnClosedCleanly && recoveredGateCallId !== null) {
+        useAgent.getState().setPendingApproval((a) => (a && a.convKey === remoteKey && a.callId === recoveredGateCallId ? null : a))
+        useAgent.getState().setPendingPlanApproval((pl) => (pl && pl.convKey === remoteKey && pl.callId === recoveredGateCallId ? null : pl))
+        recoveredGateCallId = null
+      }
       }
       // Persist the streamed rows into the viewer's own transcript cache.
       // #1229 review round 5: skipped when the recovery already reloaded
@@ -6969,6 +7016,31 @@ export function RunHubMirror() {
             drainSharedTape(key, events, after, false)
             // Only restore the unpersisted live tail. A finished turn's
             // transcript comes from history, never a replay of old cards.
+            // #1229 review round 16: the approval/plan gate hydrates for a
+            // mid-run subscriber exactly like the question card.
+            const gate = tape?.pending_gate
+            const gateReadStartedAt = Date.now()
+            const liveGateNewer = (st2.pendingApprovals[key] ? (st2.pendingApprovals[key].openedAt ?? Infinity) : 0) > gateReadStartedAt || (st2.pendingPlanApprovals[key] ? (st2.pendingPlanApprovals[key].openedAt ?? Infinity) : 0) > gateReadStartedAt
+            if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
+              if (gate.kind === 'plan') {
+                if (st2.pendingPlanApprovals[key]?.callId !== gate.call_id) {
+                  st2.setPendingPlanApproval({
+                    callId: gate.call_id,
+                    plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
+                    convKey: key,
+                    openedAt: gateReadStartedAt,
+                  })
+                }
+              } else if (st2.pendingApprovals[key]?.callId !== gate.call_id) {
+                st2.setPendingApproval({
+                  callId: gate.call_id,
+                  tool: gate.tool ?? 'tool',
+                  args: (gate.args ?? {}) as Record<string, unknown>,
+                  convKey: key,
+                  openedAt: gateReadStartedAt,
+                })
+              }
+            }
             if (stillRunning) {
               const saved = tape?.persisted_text
               const committed = saved && rows.some((row) => row.id === saved.row_id) ? saved.seq : 0
@@ -10662,6 +10734,10 @@ export function Composer({
     optsDeliveredSeq?: () => number,
   ) => {
     const key = bufKey
+      // #1229 review round 16: when THIS read began. A gate card a
+      // later poll hydrated from a newer read is not this read's to
+      // retire (a successor run's live card survives).
+      const resReadAt = Date.now()
     try {
       const res = await getAgentTape(cid, useAgent.getState().tapeContiguousSeq(key))
       // #1229 review round 5: a LIVE run still gets tape catch-up. The
@@ -10737,6 +10813,41 @@ export function Composer({
         } else if (existing) {
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === key ? null : q))
         }
+        // #1229 review round 16: the pending APPROVAL/PLAN gate hydrates
+        // its own lane - a missed approval_request left the run parked
+        // with no card to answer (the finding's scenario). Installs carry
+        // openedAt so a newer LIVE card is never regressed by an older
+        // tape read (the question lane's stale-read guard, mirrored).
+        const gate = res.pending_gate
+        const gateReadStartedAt = Date.now()
+        const existingGate = stC.pendingApprovals[key]
+        const existingPlan = stC.pendingPlanApprovals[key]
+        const liveGateNewer = (existingGate ? (existingGate.openedAt ?? Infinity) : 0) > gateReadStartedAt || (existingPlan ? (existingPlan.openedAt ?? Infinity) : 0) > gateReadStartedAt
+        if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
+          if (gate.kind === 'plan') {
+            stC.setPendingPlanApproval({
+              callId: gate.call_id,
+              plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
+              convKey: key,
+              openedAt: gateReadStartedAt,
+            })
+          } else {
+            stC.setPendingApproval({
+              callId: gate.call_id,
+              tool: gate.tool ?? 'tool',
+              args: (gate.args ?? {}) as Record<string, unknown>,
+              convKey: key,
+              openedAt: gateReadStartedAt,
+            })
+          }
+        // (A null registration deliberately does NOT clear a held
+        // card here: a tape read that started BEFORE the hub delivered
+        // a newer approval would wipe the live card - the same stale-
+        // read race the question lane guards with openedAt. Clears ride
+        // the drain lane: the decision/tool_result frame, or the
+        // terminal event. The terminal-time clear lands with the
+        // reconcile-before-release change.)
+        }
         // #1229 review round 6: the drained queued_autosend custody
         // record - a handoff frame missed before the subscription
         // registered is recovered here (the same lane the events drain
@@ -10799,7 +10910,13 @@ export function Composer({
           void postAgentHandoffAccept(cid, res.handoff_items).catch(() => {})
         }
       }
+      // #1229 review round 16: the run is OVER (backend truth) - a
+      // gate card recovered for it retires with it. Recency-scoped:
+      // a card installed AFTER this read began belongs to a successor
+      // run and survives (a live card without a stamp counts newer).
       const st = useAgent.getState()
+      st.setPendingApproval((a) => (a && a.convKey === key && (a.openedAt ?? Infinity) <= resReadAt ? null : a))
+      st.setPendingPlanApproval((pl) => (pl && pl.convKey === key && (pl.openedAt ?? Infinity) <= resReadAt ? null : pl))
       if (st.statusByConv[key] === 'thinking') st.setStatus(key, 'idle')
       return true
     } catch {

@@ -1884,3 +1884,51 @@ def test_rearm_does_not_steal_a_settled_scheduled_buffer():
         assert buf["running"] is True
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_tape_snapshot_carries_the_pending_approval_and_plan_gates():
+    """#1229 review round 16 (CodeRabbit, main.py:1775): an ask-mode tool
+    approval and an exit_plan plan approval hydrate from the snapshot's
+    OWN field (pending_gate) - a client that missed the approval_request
+    frame recovered no card and the run parked with nothing to answer.
+    The lanes never leak into each other: an approval record never rides
+    pending_question, a question record never rides pending_gate."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 2, "running": True, "events": [], "owner": "interactive",
+    }
+    try:
+        # Nothing pending: both fields present and null.
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_question"] is None
+        assert snap["pending_gate"] is None
+        # An approval registration rides pending_gate with the tool + args.
+        agent_loop.note_pending_question(
+            CONV, "tc1", {"command": "rm -rf /tmp/x"},
+            kind="approval", tool="bash",
+        )
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_gate"] == {
+            "call_id": "tc1",
+            "args": {"command": "rm -rf /tmp/x"},
+            "kind": "approval",
+            "tool": "bash",
+        }
+        assert snap["pending_question"] is None,             "an approval record must never hydrate a question card"
+        # A plan registration rides the same field with kind "plan".
+        agent_loop.note_pending_question(
+            CONV, "tc2", {"plan": "1. do it"}, kind="plan",
+        )
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_gate"]["kind"] == "plan"
+        assert snap["pending_gate"]["call_id"] == "tc2"
+        # The gate clears: the field goes null (the wait's finally owns it).
+        agent_loop.clear_pending_question(CONV, "tc2")
+        agent_loop.clear_pending_question(CONV, "tc1")
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_gate"] is None
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        agent_loop.clear_pending_question(CONV)
