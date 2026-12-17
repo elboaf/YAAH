@@ -1947,6 +1947,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             if admission["expired"]:
                 return
             if admission["claimed"]:
+                # #1229 review round 12 (bot follow-up): the claim is
+                # ALREADY held - by the second timeout, which answers
+                # 503 the moment its slot wait ends. This callback
+                # must not start the run: the POST is being (or is
+                # about to be) answered with a refusal, and a start
+                # after it is exactly the finding's contract violation.
+                # (A winner that won the decision BEFORE any timeout
+                # never reaches this branch - its own claim succeeded.)
                 return
             admission["claimed"] = True
         try:

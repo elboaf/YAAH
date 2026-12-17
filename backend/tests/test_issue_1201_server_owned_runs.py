@@ -2341,14 +2341,13 @@ async def test_a_second_window_timeout_never_follows_with_a_late_start(
         # record below is the proof), not the loop to be idle.
         await asyncio.sleep(0.5)
 
-    # The 503 stands (the run never confirmed within the windows)...
+    # The 503 stands (the run never confirmed within the windows) -
     assert res.status_code == 503, res.text
-    # ...and the late resume never started a turn: the winner's ONLY
-    # start_server_run call is the parked one from before the deadline
-    # (the test's own stub recorded it). The contract: a 503 is never
-    # followed by a late start - the winner's late resume found the
-    # decision claimed-and-expired and dropped its admission, so the
-    # record holds exactly ONE start (the parked call) and no run is
-    # published for the conversation.
+    # the late-resume gate in _handoff held: the winner's resume
+    # found the decision claimed-and-expired and DROPPED, so the
+    # record holds exactly ONE start attempt (the parked stub call)
+    # and NO published run. (A winner that won BEFORE any timeout -
+    # the round-8 case - keeps its verdict and publishes; this
+    # second-window winner lost the admission to the expired 503.)
     assert len(started_runs) == 1, started_runs
     assert loop_mod._server_runs.get(cid) is None
