@@ -262,6 +262,28 @@ describe('remote turn composer (#110)', () => {
 
     it('hydrates a missed ask_user card from the owner tape while the run is live', async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true })
+      // #1229 round-10 CI (the zero-tape-reads flake, third occurrence):
+      // the live-follow loop's REAL getRemoteDeviceRunning is NOT mocked
+      // in this file - its /running fetch falls through to the dialog's
+      // own fetch spy, which answers `[]` for it, and the follow loop
+      // treats a malformed answer as "the peer's run ended" and writes
+      // idle onto the shared remote status key. Landing after startSend
+      // set 'thinking' it ended the send's wait BEFORE the 5s recovery
+      // window opened - zero tape reads, every time (the local runs
+      // always pass; CI only). The send's own wait must not depend on
+      // the follow loop's verdict: mock the route to a well-formed
+      // "peer has nothing running" answer so the loop cannot idle the
+      // key out from under the send.
+      vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+        const u = String(input)
+        if (u.includes('/running')) {
+          return new Response(JSON.stringify({ status: 'online', running: [], pending: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify([]), { status: 200 })
+      })
       // Arm BEFORE the ACK (the sibling tests' shape): startSend's ACK
       // wait can take up to 3s under CI load, and the send's recovery
       // window opens 5s after the POST - arming AFTER startSend races a
