@@ -237,16 +237,19 @@ describe('remote turn composer (#110)', () => {
 
     it('hydrates a missed ask_user card from the owner tape while the run is live', async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true })
-      await startSend()
-      // Arm BEFORE the ACK: the send's wait only starts its recovery
-      // after the 5s window; arming after would race a slow CI worker
-      // past the first poll.
+      // Arm BEFORE the ACK (the sibling tests' shape): startSend's ACK
+      // wait can take up to 3s under CI load, and the send's recovery
+      // window opens 5s after the POST - arming AFTER startSend races a
+      // slow worker past the first read. An un-armed read returns
+      // undefined, which the recovery reads as run-over and settles the
+      // dialog to idle, ending the wait before the card can appear.
       getRemoteDeviceTape.mockResolvedValue({
         running: true,
         offset: 0,
         events: [],
         pending_question: { call_id: 'rq-1', args: { question: 'Which option?', options: [] } },
       })
+      await startSend()
       // The recovery poll fires after the 5s window: the owner's tape
       // says the run is LIVE and parked on a question - the card must
       // appear WITHOUT a terminal frame, and the wait keeps polling.
