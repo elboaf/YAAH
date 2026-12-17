@@ -253,6 +253,12 @@ describe('remote turn composer (#110)', () => {
       // The recovery poll fires after the 5s window: the owner's tape
       // says the run is LIVE and parked on a question - the card must
       // appear WITHOUT a terminal frame, and the wait keeps polling.
+      // The tape READ is the deterministic observables (the sibling
+      // tests pin it the same way): the cadence fired and the owner
+      // answered. The card assertion follows.
+      await waitFor(() => {
+        expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
+      }, { timeout: 25000 })
       await waitFor(() => {
         const q = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '7')]
         expect(q?.callId).toBe('rq-1')
