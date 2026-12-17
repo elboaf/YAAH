@@ -406,8 +406,9 @@ def test_replay_rows_leaves_valid_args_untouched():
 # ---------------------------------------------------------------------------
 # #1233 review round: three gaps around the same repair helper.
 #   1. a streamed call with id+name but NO argument delta keeps arguments:""
-#      - json.loads accepts it, so the malformed-args branch never runs and
-#      "" rides the follow-up request (provider ingress parsers refuse it);
+#      - the seams' `or "{}"` fallback decodes it to {} (json.loads itself
+#      REJECTS ""), so the malformed-args branch never runs and "" rides
+#      the follow-up request (provider ingress parsers refuse it);
 #   2. spawn_agent delegations (batch build + guard-denied) never reached
 #      the repair - a garbage args string went back to the model raw;
 #   3. a deep-nested legacy args string raises RecursionError, not
@@ -458,8 +459,10 @@ async def test_malformed_spawn_args_are_repaired_in_the_followup_request(monkeyp
     the raw string. The delegation still executes - with agent_type None
     it gets the agent-type error, never a launch."""
     ran: list = []
+    seen_calls: list = []
 
     async def fake_spawn_batch(calls, ws, cancel_ev, **kw):
+        seen_calls.extend(calls)
         ran.extend(c["call_id"] for c in calls)
         return {
             c["call_id"]: {
@@ -482,6 +485,10 @@ async def test_malformed_spawn_args_are_repaired_in_the_followup_request(monkeyp
         ],
     )
     assert ran, "the delegation must still execute (agent-type error path)"
+    # the decode contract is unchanged: spawn_batch receives {} for
+    # unparseable args (its agent-type check rejects, never launches) -
+    # only the history copy is repaired
+    assert seen_calls[0]["args"] == {}
     assert len(fake.calls) == 2
     followup_tc = fake.calls[1][-2].get("tool_calls")
     assert followup_tc

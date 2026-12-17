@@ -6243,7 +6243,11 @@ async def _run_agent_claimed(
                         tc.update(_repaired)
                 try:
                     args = json.loads(tc["function"]["arguments"] or "{}")
-                except json.JSONDecodeError as e:
+                except (json.JSONDecodeError, RecursionError) as e:
+                    # RecursionError: a deeply nested args string blows the
+                    # C decoder's stack (the replay seam already handles it
+                    # via the repair helper) - take the malformed path, do
+                    # not crash the turn.
                     if finish_reason == "length":
                         # The model hit its output cap mid-arguments; telling
                         # it "invalid JSON" makes it retry the identical call
@@ -6790,19 +6794,22 @@ async def _run_agent_claimed(
                 _spawn_t0: dict = {}
                 calls = []
                 for i, tc in enumerate(spawn_calls):
-                    # #1233 review: repair the shared history copy before
-                    # decoding - a delegation's malformed (or empty) args
-                    # would otherwise ride the follow-up request raw. The
-                    # {} fallback below still yields the agent-type error,
-                    # never a launch.
+                    try:
+                        args = json.loads(tc["function"]["arguments"] or "{}")
+                    except (json.JSONDecodeError, RecursionError):
+                        # #1233 review: decode BEFORE repairing so spawn_batch
+                        # sees the same {} it always saw for unparseable args
+                        # (its agent-type check then rejects the delegation -
+                        # an error result, never a launch). The repair below
+                        # fixes the shared history copy either way.
+                        args = {}
+                    # #1233 review: repair the history copy after decoding -
+                    # a delegation's malformed (or empty) args would
+                    # otherwise ride the follow-up request raw.
                     _repaired = database.repair_tool_call_args(tc)
                     if _repaired is not tc:
                         tc.clear()
                         tc.update(_repaired)
-                    try:
-                        args = json.loads(tc["function"]["arguments"] or "{}")
-                    except json.JSONDecodeError:
-                        args = {}
                     calls.append(
                         {
                             "call_id": tc.get("id", ""),

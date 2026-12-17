@@ -1515,9 +1515,13 @@ def repair_tool_call_args(tc: dict) -> dict:
 
     #1233 review round 2: an EMPTY arguments string repairs to "{}" - a
     streamed call whose argument deltas never arrived keeps arguments:"",
-    json.loads accepts "" (a JSON document may be empty), so the decode
-    seams treat it as valid while the provider's ingress parser refuses
-    it. RecursionError joins JSONDecodeError: a legacy row like
+    and json.loads("") raises like any other malformed string, so without
+    a dedicated empty branch the repair would send the truncated
+    placeholder for a call that merely carried no arguments. The decode
+    seams only ever accepted "" through their `or "{}"` fallback (which
+    also feeds execution), so the provider's ingress parser - which sees
+    the raw string in history - still refuses it. RecursionError joins
+    JSONDecodeError: a legacy row like
     '{"x":' + '[' * 2000 blows the C decoder's stack instead of raising
     JSONDecodeError, and the replay seam must placeholder that row, not
     die (every resume of the conversation would die with it).
