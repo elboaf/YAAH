@@ -10836,7 +10836,15 @@ export function Composer({
           void Promise.resolve()
             .then(terminalCatchUp)
             .then((done) => {
-              if (!done && Date.now() - started < RECOVER_AFTER_MS) {
+              // #1229 review round 12 (bot follow-up): the 5s bound no
+              // longer releases the wait on a FAILED catch-up. An
+              // unsettled catch-up (failed fetch, tape still live)
+              // keeps the wait alive PAST the window - the periodic
+              // cadence below takes over and resolves only when the
+              // reconcile SETTLES (the rows landed). Ownership is
+              // never released on incomplete rows; the stop path
+              // (abort) still ends the wait.
+              if (!done) {
                 settling = false
                 return
               }
@@ -11102,12 +11110,26 @@ export function Composer({
         // gap check never fired.
         const frameSeq = (frame as { tape_seq?: number }).tape_seq
         // #1229 review round 12 (bot follow-up): claim the frame's
-        // sequence in the SHARED lane before applying - a catch-up
-        // drain that already delivered this sequence (claim-only: the
-        // watermark claimed it without re-draining) must not append it
-        // a second time when the frame lands late.
+        // sequence in the SHARED lane before applying. A frame whose
+        // sequence the lane ALREADY holds (the catch-up delivered it
+        // first) must not apply twice - the claim returns false and
+        // the frame is dropped. An unstamped frame (no sequence) and a
+        // first-delivery stamped frame both apply (the claim succeeds
+        // or there is nothing to claim against). The drop is
+        // telemetry-only by construction: the catch-up that claimed
+        // the sequence already drained the event's chunk; the rows
+        // and status the live path would have written come from the
+        // transcript reload, never from a duplicate frame.
         if (typeof frameSeq === 'number') {
-          useAgent.getState().claimTapeSeq(bufKey, frameSeq)
+          const held = !useAgent.getState().claimTapeSeq(bufKey, frameSeq)
+          // The lane already holds this sequence. Drop ONLY the
+          // telemetry duplicate (the catch-up delivered the chunk;
+          // a second append is the finding). Every other event
+          // applies: the mirror's own claim for THIS frame's delivery
+          // must never drop a live row/status event, and the
+          // catch-up's claim-only path means the chunk is already on
+          // the tape - re-applying the event would duplicate it.
+          if (held && tapeChunkForEvent(ev)) return
         }
         if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
           lastDeliveredSeq = frameSeq
@@ -11247,10 +11269,14 @@ export function Composer({
         const frameSeq = (frame as { tape_seq?: number }).tape_seq
         // #1229 review round 12 (bot follow-up): claim the frame's
         // sequence in the SHARED lane before applying (the resume twin
-        // of the fresh-send claim - a catch-up-delivered sequence must
-        // not be appended a second time by a late frame).
+        // of the fresh-send claim). A frame whose sequence the lane
+        // already holds is dropped - the catch-up delivered it first
+        // (same contract as the fresh-send listener above).
         if (typeof frameSeq === 'number') {
-          useAgent.getState().claimTapeSeq(bufKey, frameSeq)
+          const held = !useAgent.getState().claimTapeSeq(bufKey, frameSeq)
+          // Same tight gate as the fresh-send listener: drop ONLY the
+          // telemetry duplicate; every other event applies.
+          if (held && tapeChunkForEvent(ev)) return
         }
         if (typeof frameSeq === 'number' && frameSeq > lastDeliveredSeq) {
           lastDeliveredSeq = frameSeq
