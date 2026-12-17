@@ -703,7 +703,12 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
     worker = threading.Thread(target=_run_worker, daemon=True)
     try:
         worker.start()
-        await aio.to_thread(worker.join, 15)
+        # #1229 review round 16 (CodeRabbit minor): the parent's
+        # budget must exceed the worker's INNER waits (20s POST + 5s
+        # frames), or the widened POST timeout cannot protect this
+        # test under load - the parent would fail while the worker
+        # was still inside its own budget.
+        await aio.to_thread(worker.join, 30)
         assert not worker.is_alive(),             "the worker coroutine must finish (the in-loop timeout fires)"
         if worker_box:
             raise worker_box[0]

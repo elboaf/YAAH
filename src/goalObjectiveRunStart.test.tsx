@@ -22,7 +22,7 @@
 //
 // Run: npx vitest run src/goalObjectiveRunStart.test.tsx
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 const streamCalls: Array<{ cid: number; message: string }> = []
 const objectiveWrites: Array<{ key: string; text: string }> = []
@@ -151,12 +151,25 @@ beforeEach(async () => {
     })
 })
 
-afterEach(() => {
+afterEach(async () => {
   // Unstick this test's deferred stream so the (aborted) send finally can
   // run. A test that asserted mid-run leaves it hanging on purpose — the
   // NEXT beforeEach resolves it, before that test's run can start.
-  resolveStream?.()
+  // #1229 review round 16 (CodeRabbit minor): the unstick is not
+  // enough on an assertion failure - the send enters
+  // followRunToTerminal during cleanup and keeps using the shared
+  // store. Deliver the terminal frame and WAIT for the run's
+  // ownership to clear before unmounting/restoring mocks.
+  const settled = resolveStream
   resolveStream = null
+  settled?.()
+  if (settled) {
+    await act(async () => {
+      for (let i = 0; i < 200 && useAgent.getState().runLiveByConv['9']; i++) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+    })
+  }
   cleanup()
   setObjectiveSpy.mockRestore()
   vi.restoreAllMocks()

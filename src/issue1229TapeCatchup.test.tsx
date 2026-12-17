@@ -381,6 +381,19 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       pending_question: null,
     }))
     vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    // #1229 review round 16 (CodeRabbit minor): the click must land
+    // on an ENABLED button - the first send's cleanup (its stalled
+    // terminal catch-up, now settleable against the mocks above)
+    // clears 'sending'; a disabled click does nothing and the later
+    // frames would satisfy the assertions through the ORIGINAL send,
+    // never exercising resumeTurn. Re-query INSIDE the predicate:
+    // React's re-render replaces the node.
+    await until(() => {
+      const btn = [...document.querySelectorAll('button')].find(
+        (b) => b.textContent?.includes('Resume turn'),
+      ) as HTMLButtonElement | undefined
+      return btn !== undefined && !btn.disabled
+    }, 15000)
     fireEvent.click(resumeBtn as Element)
 
     // The live path delivers text (seq 1) then the done frame (seq 3)
@@ -618,6 +631,12 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       outcome: { type: 'done' },
       pending_question: null,
     }))
+    // #1229 review round 16 (CodeRabbit minor): the history read is
+    // ARMED - the old shape left it unmocked, buildMessages threw,
+    // and the reconcile failed silently while the status pin passed
+    // (done had already set idle). Recovery completion, not just the
+    // terminal status, is the contract.
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
     // The first getMessages FAILS (the rows never land); the retry
     // succeeds.
     vi.mocked(getMessages)

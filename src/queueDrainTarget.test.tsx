@@ -118,6 +118,14 @@ beforeEach(() => {
   })
   vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
     const u = String(input)
+    // #1229 review round 16 (CodeRabbit minor): the custody-accept
+    // guard below covers BOTH accept routes - the blanket
+    // handoff-accept AND the round-16 batch-matched
+    // handoff-accept-batch (its body carries the drained items;
+    // recording it as a turn would masquerade a drained follow-up as
+    // this test's own send). 'handoff-accept' is a PREFIX of
+    // 'handoff-accept-batch', so the single includes() already
+    // excludes both.
     if (u.includes('/api/agent/') && !u.includes('handoff-accept') && !u.includes('/agents/tape')) {
       // #1203: record the turn's destination, answer immediately. The
       // caller (the real postAgentTurn) only needs a 2xx. The custody

@@ -155,7 +155,13 @@ async def _join_server_runs():
         entry["task"] for entry in list(_loop._server_runs.values())
         if not entry["task"].done()
     ]
-    _loop._server_runs.clear()
+    # #1229 review round 16 (CodeRabbit minor, conftest.py:158): the
+    # registry is NOT cleared before the waits - a teardown that
+    # started before a driver armed its tape made run_agent's
+    # identity check skip attaching the buffer, and a driver failing
+    # during the grace period found no entry and published its error
+    # without recording it on tape. Each entry retires its own task;
+    # what is LEFT after the waits below is swept.
     for task in tasks:
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=2)
