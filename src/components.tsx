@@ -3494,7 +3494,16 @@ export function RemoteTranscriptDialog({
               resolve()
               return
             }
+            // #1229 review round 19 (CodeRabbit minor, 4969709059): a
+            // FAILED terminal read must not reset the retry cadence -
+            // the old shape cleared `reconciling` in its catch and the
+            // next 100ms tick fired another tape request immediately,
+            // hammering a down peer while the 5s recovery lane honored
+            // its deadline. The first terminal attempt stays immediate;
+            // every retry rides the SHARED `lastRecover` deadline the
+            // recovery lane below uses (one clock for both paths).
             if (reconciling) return
+            if (lastRecover !== 0 && Date.now() - lastRecover < RECOVER_AFTER_MS) return
             reconciling = true
             void (async () => {
               try {
@@ -3528,7 +3537,24 @@ export function RemoteTranscriptDialog({
                 if (!streamingRef.current) { reconciling = false; return }
                 const fetched = buildMessages(rows).map((message) => scopeRemoteMedia(message, hostId))
                 setTranscript(hostId, conversationId, fetched)
-                useAgent.getState().setStatus(remoteKey, 'idle')
+                // #1229 review round 19 (CodeRabbit minor, 4969709077):
+                // a SUCCESSFUL history read does not make the run
+                // successful. A known `error` status (a live error frame
+                // this send delivered before the drop) survives the
+                // reload; a tape outcome of error/stopped - the hub
+                // MISSED the frame, the tape did not - restores it the
+                // same way the local lane restores it from the outcome.
+                // Only a non-failure read settles to idle.
+                if (useAgent.getState().statusByConv[remoteKey] === 'error'
+                    || tape.outcome?.type === 'error') {
+                  // Keep/restore the failure. NB: the live error frame
+                  // (the one that carries the message) already fired the
+                  // #308 finish signal when it landed - a restored error
+                  // here must NOT re-signal.
+                  useAgent.getState().setStatus(remoteKey, 'error')
+                } else {
+                  useAgent.getState().setStatus(remoteKey, 'idle')
+                }
                 recoveredFromTape = true
                 turnClosedCleanly = true
                 reconciling = false
@@ -3538,6 +3564,10 @@ export function RemoteTranscriptDialog({
                 resolve()
               } catch {
                 reconciling = false
+                // The failed attempt counts against the shared deadline:
+                // the next retry waits out the same window as the
+                // recovery lane's.
+                lastRecover = Date.now()
               }
             })()
             return

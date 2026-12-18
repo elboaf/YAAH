@@ -662,4 +662,127 @@ describe('remote turn composer (#110)', () => {
       expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
     }, { timeout: 20000 })
   }, 40000)
+
+  // #1229 review round 19 (CodeRabbit minor, 4969709077): a SUCCESSFUL
+  // history read does not make the run successful. After a drop, the
+  // tape outcome of `error` (the hub MISSED the error frame) must
+  // restore the error status through the reconcile - the reload must
+  // not settle the run to idle.
+  it('a tape outcome of error restores the error status through the reconcile', async () => {
+    getRemoteDeviceTape.mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [{ type: 'error', message: 'peer died' }],
+      outcome: { type: 'error', message: 'peer died' },
+      pending_question: null,
+    })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    // The error frame is MISSED on the hub; the socket drops and
+    // reconnects, so only the terminal-exit reconcile can see the
+    // outcome. Drive the exit with a done frame (the terminal-exit
+    // lane reconciles after a drop).
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: { type: 'text', text: 'working' } })
+    })
+    await act(async () => {
+      hubReconnectForTests()
+    })
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: { type: 'done' } })
+    })
+    // The reconcile reads the committed rows AND restores the failure:
+    // the status settles to 'error', not 'idle'.
+    await waitFor(() => {
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('error')
+    }, { timeout: 30000 })
+  }, 40000)
+
+  // #1229 review round 19 (CodeRabbit minor, 4969709059): a FAILED
+  // terminal read must not reset the retry cadence - the old shape
+  // cleared `reconciling` in its catch and the next 100ms tick fired
+  // another tape request immediately. Both recovery lanes now share
+  // one retry deadline: a rejected read is followed by a five-second
+  // quiet, then exactly one retry.
+  it('a rejected terminal read retries on the shared five-second deadline, not the next tick', async () => {
+    let tapeCalls = 0
+    getRemoteDeviceTape.mockImplementation(async () => {
+      tapeCalls += 1
+      if (tapeCalls === 1) throw new Error('peer down')
+      return { running: false, offset: 0, events: [], pending_question: null }
+    })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    // The drop arms the terminal-exit lane; the done frame fires it.
+    // The FIRST tape read is immediate (the finding keeps this) and
+    // FAILS.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: { type: 'text', text: 'working' } })
+    })
+    await act(async () => {
+      hubReconnectForTests()
+    })
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: { type: 'done' } })
+    })
+    // The failure landed and the retry clock started.
+    await waitFor(() => expect(tapeCalls).toBe(1), { timeout: 20000 })
+    // A full second passes: the OLD shape fired retry #2 within 100ms
+    // (many more calls); the shared deadline keeps the lane quiet.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 1000))
+    })
+    expect(tapeCalls).toBe(1)
+    // After the five-second window the retry fires ONCE and the
+    // (now healthy) read reconciles the send.
+    await waitFor(() => expect(tapeCalls).toBe(2), { timeout: 20000 })
+    await waitFor(() => {
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
+    }, { timeout: 20000 })
+    expect(tapeCalls).toBe(2)
+  }, 40000)
 })
