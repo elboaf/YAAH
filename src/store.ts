@@ -910,8 +910,24 @@ export const useAgent = create<AgentState>((set, get) => ({
   setLightboxSrc: (lightboxSrc) => set({ lightboxSrc }),
   questionLaneAt: {},
   pendingQuestions: {},
+  // #1245 review round 1 (CodeRabbit minor): the stamp rides EVERY
+  // conversation key whose pending-question value actually CHANGED -
+  // including a key the functional update REMOVED (the answer handler
+  // clears through the functional form, and an unstamped clear let a
+  // stale tape read restore the answered question; the stale-read
+  // guards read questionLaneAt[convKey], never ''). Unchanged keys
+  // keep their timestamps.
   setPendingQuestion: (q) =>
-    set((s) => ({ pendingQuestions: applyPending(s.pendingQuestions, q), questionLaneAt: { ...s.questionLaneAt, [q && typeof q !== 'function' ? q.convKey : '']: Date.now() } })),
+    set((s) => {
+      const next = applyPending(s.pendingQuestions, q)
+      const now = Date.now()
+      const laneAt = { ...s.questionLaneAt }
+      const keys = new Set([...Object.keys(s.pendingQuestions), ...Object.keys(next)])
+      for (const k of keys) {
+        if (s.pendingQuestions[k] !== next[k]) laneAt[k] = now
+      }
+      return { pendingQuestions: next, questionLaneAt: laneAt }
+    }),
   syncTapeQuestion: (action) => {
     if (!action) return
     if (action.op === 'set') {
