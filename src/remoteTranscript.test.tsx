@@ -866,4 +866,135 @@ describe('remote turn composer (#110)', () => {
     expect(getRemoteDeviceTape.mock.calls.length).toBe(tapeReads)
     expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '17')]).toBe('idle')
   }, 40000)
+
+
+  // #1245 round 21 (CodeRabbit major, the PERIODIC twin of the terminal
+  // reconcile's outcome handling above): the periodic recovery's
+  // run-over branch used to write 'idle' UNCONDITIONALLY after a
+  // successful history read - a tape whose outcome is error (the hub
+  // MISSED the frame) settled the send as a success. Contract: the
+  // periodic branch restores the failure (or keeps the known error);
+  // only a non-failure read settles to idle. Shape mirrors the
+  // sibling 'a successful periodic read before the terminal frame'
+  // test - conversation 17 keeps this case free of the suite's leaked
+  // wait loops keyed on 7 - with the tape carrying the error outcome.
+  it('the periodic recovery restores an error outcome instead of settling idle', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    getRemoteDeviceTape.mockResolvedValue({
+      running: false,
+      offset: 0,
+      events: [],
+      outcome: { type: 'error', message: 'peer died' },
+      pending_question: null,
+    })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    const key17 = remoteHubKey('host-a', '17')
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="17" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: key17 })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    // The drop arms the terminal-exit lane; NO terminal frame ever
+    // lands - the run's only evidence is the PERIODIC recovery's tape
+    // read, and that tape records the error outcome the hub missed.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key17, event: { type: 'text', text: 'working' } })
+    })
+    await act(async () => {
+      hubReconnectForTests()
+    })
+    // The periodic branch restores the failure: the status settles to
+    // 'error', NOT 'idle' (the pin - the old shape wrote idle here).
+    await waitFor(() => {
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '17')]).toBe('error')
+    }, { timeout: 30000 })
+    expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
+    expect(getRemoteDeviceMessages.mock.calls.length).toBeGreaterThanOrEqual(1)
+  }, 40000)
+
+  // #1245 round 21 (CodeRabbit minor): a GATE-ONLY recovered run - an
+  // approval gate hydrated from the live tape, no ask_user question
+  // lane EVER opened - used to strand its recovered card: the retire
+  // sat inside the `openedQuestionCallIds.size > 0` block, so with no
+  // question the closure sweep never ran. Contract: the retire fires
+  // on the confirmed closure whenever a recovered gate exists. The
+  // retire must come from the send's own closure block - NOT from a
+  // later tape read (the reconcile's gate retire is recency-scoped and
+  // cannot retire a card stamped after its read began), so the tape
+  // STAYS on the live gate-only snapshot for the whole test.
+  it('a gate-only recovered run retires the gate card at the clean closure', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    // Live tape with the approval gate parked: the recovery hydrates
+    // the card; the question lane never opens (pending_question null).
+    getRemoteDeviceTape.mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [],
+      pending_question: null,
+      pending_gate: { call_id: 'gate-only-1', kind: 'approval', tool: 'bash', args: { command: 'deploy.sh' } },
+    })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    const key18 = remoteHubKey('host-a', '18')
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="18" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: key18 })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    // The recovery hydrates the gate card while the run is live.
+    await waitFor(() => {
+      expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
+    }, { timeout: 25000 })
+    await waitFor(() => {
+      const a = useAgent.getState().pendingApprovals[remoteConversationKey('host-a', '18')]
+      expect(a?.callId).toBe('gate-only-1')
+    }, { timeout: 25000 })
+    expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '18')]).not.toBe('idle')
+    // The confirmed closure lands with NO question ever opened: the
+    // gate-only run must not strand the recovered card behind the
+    // question-set block.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key18, event: { type: 'done' } })
+    })
+    await waitFor(() => {
+      expect(useAgent.getState().pendingApprovals[remoteConversationKey('host-a', '18')]).toBeUndefined()
+    }, { timeout: 25000 })
+    expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '18')]).toBe('idle')
+    vi.useRealTimers()
+  }, 40000)
 })

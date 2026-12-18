@@ -1029,4 +1029,131 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       return s === 'idle' || s === 'error'
     }, 8000)
   }, 30000)
+
+
+  // #1245 round 21 (CodeRabbit): the question lane's stale-read guard
+  // compares against the REQUEST-START stamp (resReadAt, taken before
+  // the tape request went out) - the old post-response Date.now()
+  // capture could never see a mid-flight live write as newer, so a
+  // stale read cleared the card the hub had just opened. Scenario:
+  // the tape fetch is held open (deferred); a LIVE question-lane write
+  // lands while the request is in flight; the read then lands wanting
+  // to CLEAR (pending_question null). laneAt > resReadAt, so the read
+  // is stale and the clear is skipped - the live card survives.
+  it('a question written while the tape request is in flight survives a stale clearing read', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // The tape fetch HELD: the send's 5s recovery read parks here and
+    // the wait stays alive (a failed/never-settling catch-up keeps it).
+    let releaseTape: (v: unknown) => void = () => {}
+    vi.mocked(getAgentTape).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseTape = resolve
+        }) as never,
+    )
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // Wait until the recovery read has actually gone out (the request
+    // STARTED - resReadAt is already behind us).
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+
+    // The LIVE write lands while the request is in flight (the hub
+    // opened a question the held snapshot cannot know about).
+    act(() => {
+      useAgent.getState().setPendingQuestion({
+        callId: 'live-1',
+        question: 'Which option?',
+        options: [],
+        convKey: '9',
+      })
+    })
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('live-1')
+
+    // The held read resolves with a snapshot that wants to CLEAR the
+    // lane (pending_question null), LIVE. The live write stamped
+    // AFTER this request went out: laneAt > resReadAt, the read is
+    // stale - both the replace and the clear are skipped.
+    act(() => {
+      releaseTape({
+        running: true,
+        offset: 0,
+        events: [],
+        pending_question: null,
+        pending_gate: null,
+      })
+    })
+    // The response WAS processed: the run is still live (a processed
+    // live-branch read never settles the send) and the lane stamp is
+    // the live write's (nothing re-stamped it).
+    // The response WAS processed: the run is still live (a processed
+    // live-branch read never settles the send).
+    expect(useAgent.getState().runLiveByConv['9']).toBe(true)
+    // The card SURVIVED because the read was stale, not because the
+    // response never landed.
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('live-1')
+    expect(useAgent.getState().statusByConv['9']).not.toBe('idle')
+
+    // Settle the run so the test does not leave the wait ticking: the
+    // next read is fresh (the lane write predates its request start).
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 1,
+      events: [],
+      outcome: { type: 'done' },
+    } as never)
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+  }, 30000)
+
+  // #1245 round 21 (CodeRabbit): cancellation WINS over the settling
+  // guard - a Stop pressed WHILE a settle is in flight releases the
+  // wait immediately (the old shape returned on the settling flag and
+  // stayed stuck until the in-flight reconcile finally answered).
+  // Scenario: the run goes terminal (idle) and the tape read is held
+  // open - the terminal branch set `settling = true` and parked in the
+  // reconcile. Stop (the send's AbortController) aborts; the next
+  // 100ms tick must release the wait NOW: the send's cleanup runs,
+  // ownership lifts, status settles, composer usable - even though
+  // the held read has still not answered.
+  it('Stop during an in-flight settle releases the terminal wait immediately', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // The tape read HELD: the settle branch fires (status idle,
+    // settling = true) and parks inside the reconcile forever.
+    vi.mocked(getAgentTape).mockImplementation(
+      () => new Promise(() => {}),
+    )
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // The run goes terminal without any tape ever answering: the
+    // poll's terminal branch fires the settle attempt (the tape read
+    // parks; settling stays true).
+    act(() => {
+      useAgent.getState().setStatus('9', 'idle')
+    })
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+    // The settle is genuinely in flight: nothing has settled the send.
+    expect(useAgent.getState().runLiveByConv['9']).toBe(true)
+
+    // Stop pressed mid-settle.
+    await act(async () => {
+      useAgent.getState().abortByConv['9']?.abort()
+    })
+    // The wait released DESPITE settling being true (the pin: the old
+    // shape's `if (settling) return` blocked the cancel check until
+    // the held read answered - which never happens).
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000)
+    await until(() => {
+      const s = useAgent.getState().statusByConv['9']
+      return s === 'idle' || s === 'error'
+    }, 8000)
+  }, 30000)
 })
+

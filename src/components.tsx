@@ -3667,7 +3667,11 @@ export function RemoteTranscriptDialog({
                   // dialog's recovery must not stop at questions. Installs
                   // carry openedAt; a newer LIVE card is never regressed.
                   const gate = tape.pending_gate
-                  const gateReadStartedAt = Date.now()
+                  // #1245 round 21 (CodeRabbit): the read's OWN start
+                  // time - a card a later poll hydrates is not this
+                  // read's to regress (the question lane's readStartedAt,
+                  // the same read).
+                  const gateReadStartedAt = readStartedAt
                   const stg = useAgent.getState()
                   const liveGateNewer = (stg.pendingApprovals[remoteKey] ? (stg.pendingApprovals[remoteKey].openedAt ?? Infinity) : 0) > gateReadStartedAt || (stg.pendingPlanApprovals[remoteKey] ? (stg.pendingPlanApprovals[remoteKey].openedAt ?? Infinity) : 0) > gateReadStartedAt
                   if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
@@ -3710,7 +3714,22 @@ export function RemoteTranscriptDialog({
                     // AFTER the fetched rows land (the old order let the
                     // 100ms poll resolve the wait on a possibly-empty
                     // transcript when this fetch was slow).
-                    useAgent.getState().setStatus(remoteKey, 'idle')
+                    // #1245 round 21 (CodeRabbit major, periodic twin of
+                    // the reconcile exit above): a successful history read
+                    // does not make the run successful - a tape outcome of
+                    // error (the hub MISSED the frame) restores the
+                    // failure the same way the terminal reconcile does;
+                    // only a non-failure read settles to idle.
+                    if (useAgent.getState().statusByConv[remoteKey] === 'error'
+                        || tape.outcome?.type === 'error') {
+                      // Keep/restore the failure. NB: the live error frame
+                      // (the one that carries the message) already fired
+                      // the #308 finish signal when it landed - a restored
+                      // error here must NOT re-signal.
+                      useAgent.getState().setStatus(remoteKey, 'error')
+                    } else {
+                      useAgent.getState().setStatus(remoteKey, 'idle')
+                    }
                     // #1229 review round 5: the fetched transcript is the
                     // truth now - the send tail must NOT overwrite it with
                     // the (incomplete) live buffer.
@@ -3737,13 +3756,16 @@ export function RemoteTranscriptDialog({
       // tool_result delivery) is a no-op.
       if (turnClosedCleanly && openedQuestionCallIds.size > 0) {
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
+      }
       // #1229 review round 16: a gate card the recovery installed
       // retires with the run's confirmed closure (id-scoped).
+      // #1245 round 21 (CodeRabbit minor): the retire runs whenever a
+      // recovered card exists - a gate-only run (no question lanes
+      // opened) must not strand it behind the question-set block.
       if (turnClosedCleanly && recoveredGateCallId !== null) {
         useAgent.getState().setPendingApproval((a) => (a && a.convKey === remoteKey && a.callId === recoveredGateCallId ? null : a))
         useAgent.getState().setPendingPlanApproval((pl) => (pl && pl.convKey === remoteKey && pl.callId === recoveredGateCallId ? null : pl))
         recoveredGateCallId = null
-      }
       }
       // Persist the streamed rows into the viewer's own transcript cache.
       // #1229 review round 5: skipped when the recovery already reloaded
@@ -7172,6 +7194,11 @@ export function RunHubMirror() {
         // `after` is the last consumed sequence, not the next one.
         catchingUp = true
         const after = useAgent.getState().tapeContiguousSeq(key)
+        // #1245 round 21 (CodeRabbit): the read's OWN start - the
+        // question lane's stale-read guard below compares against it
+        // (a stamp taken AFTER the response could never see a live
+        // write as newer).
+        const readStartedAt = Date.now()
         const pull = getAgentTape(conversationId, after)
 
         Promise.all([
@@ -7209,7 +7236,10 @@ export function RunHubMirror() {
             // #1229 review round 16: the approval/plan gate hydrates for a
             // mid-run subscriber exactly like the question card.
             const gate = tape?.pending_gate
-            const gateReadStartedAt = Date.now()
+            // #1245 round 21 (CodeRabbit): the READ's start time - the
+            // pull began before the request went out; a post-response
+            // stamp could never see a mid-flight install as newer.
+            const gateReadStartedAt = readStartedAt
             const liveGateNewer = (st2.pendingApprovals[key] ? (st2.pendingApprovals[key].openedAt ?? Infinity) : 0) > gateReadStartedAt || (st2.pendingPlanApprovals[key] ? (st2.pendingPlanApprovals[key].openedAt ?? Infinity) : 0) > gateReadStartedAt
             if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
               // #1245 re-review: the registration's tape sequence rides
@@ -7279,8 +7309,10 @@ export function RunHubMirror() {
             const pq = tape?.pending_question
             // #1229 review round 16: a read that began before this
             // client's last question-lane write is stale - skip both
-            // the replace and the clear.
-            const qReadAt = Date.now()
+            // the replace and the clear. #1245 round 21 (CodeRabbit):
+            // the threshold is the READ's start, not this response's
+            // landing time.
+            const qReadAt = readStartedAt
             const questionSnapshotStale = (useAgent.getState().questionLaneAt[key] ?? 0) > qReadAt
             if (pq === null) {
               st2.setPendingQuestion((q) => q?.convKey === key ? null : q)
@@ -11009,7 +11041,11 @@ export function Composer({
         // snapshot read that began BEFORE this client's last question-
         // lane write (the hub cleared A and opened B) is stale - it
         // must not replace or clear the newer live card.
-        const qReadAt = Date.now()
+        // #1245 round 21 (CodeRabbit): the REQUEST-START stamp - the
+        // old post-response capture could never see a mid-flight live
+        // write as newer (the remote lane's pre-request readStartedAt
+        // is the reference shape).
+        const qReadAt = resReadAt
         const laneAt = useAgent.getState().questionLaneAt[key] ?? 0
         const questionSnapshotStale = laneAt > qReadAt
         if (pq && typeof pq.call_id === 'string' && pq.call_id) {
@@ -11030,7 +11066,10 @@ export function Composer({
         // openedAt so a newer LIVE card is never regressed by an older
         // tape read (the question lane's stale-read guard, mirrored).
         const gate = res.pending_gate
-        const gateReadStartedAt = Date.now()
+        // #1245 round 21 (CodeRabbit): the request-start stamp - a
+        // post-response capture could never see a mid-flight live
+        // install as newer.
+        const gateReadStartedAt = resReadAt
         const existingGate = stC.pendingApprovals[key]
         const existingPlan = stC.pendingPlanApprovals[key]
         const liveGateNewer = (existingGate ? (existingGate.openedAt ?? Infinity) : 0) > gateReadStartedAt || (existingPlan ? (existingPlan.openedAt ?? Infinity) : 0) > gateReadStartedAt
@@ -11258,12 +11297,16 @@ export function Composer({
       let lastTerminalAttempt = 0
       let settling = false
       const check = window.setInterval(() => {
-        if (settling) return
+        // #1245 round 21 (CodeRabbit): cancellation WINS over the
+        // settling guard - a Stop pressed while a settle is in flight
+        // releases the wait immediately (the in-flight catch-up's own
+        // cancelled checks keep it from settling on stale rows).
         if (cancelled()) {
           window.clearInterval(check)
           resolve()
           return
         }
+        if (settling) return
         const status = useAgent.getState().statusByConv[bufKey]
         if (status === 'idle' || status === 'error') {
           const nowTs = Date.now()
@@ -11598,12 +11641,16 @@ export function Composer({
         )
         await followRunToTerminal(bufKey, cid, { deliveredSeq: () => lastDeliveredSeq, cancelled: () => ac.signal.aborted })
       } finally {
-        // #1203 review: only the LISTENER leaves. The subscription is the
-        // open chat's (the mirror effect owns it) - a draft-born send
-        // adopts its conversation, so the key may differ from the
-        // render-time selection; dropping the subscription here would
-        // detach the live chat from the hub until the next reconnect.
+        // #1203 review: the LISTENER leaves; the hubUnsubscribe below
+        // releases THIS send's OWN consumer seat only (hubSubscribe took
+        // one above) - the wire subscription itself stays while another
+        // consumer (the mirror's) holds the key.
         offHub()
+        // #1245 round 21 (CodeRabbit): the seat leak - this send's
+        // hubSubscribe incremented the key's consumer count and the
+        // finally never released it; the count grew one per send and
+        // the wire unsubscribe could never fire for the send's seat.
+        hubUnsubscribe(cid)
       }
       // Run done: a scheduled rAF may still hold buffered text — flush
       // before the terminal status write so nothing lands after 'idle'.
@@ -11750,9 +11797,14 @@ export function Composer({
         )
         await followRunToTerminal(bufKey, conversationId, { deliveredSeq: () => lastDeliveredSeq, cancelled: () => ac.signal.aborted })
       } finally {
-        // #1203 review: only the LISTENER leaves - the open chat's own
-        // subscription stays (the mirror effect owns it).
+        // #1203 review: the LISTENER leaves - the hubUnsubscribe below
+        // releases THIS resume's own consumer seat only (hubSubscribe
+        // took one above); the wire subscription stays while another
+        // consumer (the mirror's) holds the key.
         offHub()
+        // #1245 round 21 (CodeRabbit): the send path's twin - release
+        // the seat this resume took.
+        hubUnsubscribe(conversationId)
       }
       flushTextBufferSafe(bufKey)
       if (useAgent.getState().statusByConv[bufKey] !== 'error') setStatus(bufKey, 'idle')
