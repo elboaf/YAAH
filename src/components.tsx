@@ -6946,6 +6946,10 @@ export function RunHubMirror() {
             callId: ev.call_id ?? '',
             plan: a.plan ?? '',
             convKey: key,
+            // #1245: stamp the frame's tape sequence so a later tape
+            // drain replaying an older set cannot overwrite this live
+            // card (syncTapeGate's both-known rejection).
+            ...(typeof seq === 'number' ? { tapeSeq: seq } : {}),
           })
         }
       } else if (ev.type === 'tool_progress') {
@@ -6998,6 +7002,10 @@ export function RunHubMirror() {
           tool: ev.name ?? 'tool',
           args: (ev.args ?? {}) as Record<string, unknown>,
           convKey: key,
+          // #1245: stamp the frame's tape sequence (same guard as the
+          // plan-lane install above) so a replayed older tape set
+          // cannot overwrite this live card.
+          ...(typeof seq === 'number' ? { tapeSeq: seq } : {}),
         })
       } else if (ev.type === 'approval_decision') {
         if (ev.call_id) answeredCalls.add(ev.call_id)
