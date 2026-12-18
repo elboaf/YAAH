@@ -238,6 +238,52 @@ def test_pending_action_never_touches_repairs_or_mutations():
     assert g2.pending_action() is None
 
 
+def test_pending_action_period2_nudges_once_and_denies_full():
+    # a period-2 loop: two DIFFERENT non-mutating calls ping-ponging
+    # (A,B,A,B). The identical tier never sees it (its calls differ),
+    # so period2_after is the floor for that shape - the fix for the
+    # audited 926-call silent A,B,A,B loop that fired zero enforcement
+    # at the default level.
+    A = bash("sed -n 11050,11050p && grep const gateReadStartedAt")
+    B = bash("sed -n 11050,11106p | grep gateReadStartedAt")
+
+    # narrate level: ONE nudge at the crossing, then a one-shot.
+    g = mk()  # default level, period2_after=4
+    for i in range(6):
+        g.observe_step([A if i % 2 == 0 else B], "")
+    act = g.pending_action()
+    assert act is not None and act["action"] == "narrate"
+    assert act["verdict"]["shape"] == "period2"
+    g.note_nudged("period2")
+    # the nudge is a one-shot per run: _alt keeps growing but the next
+    # crossing does NOT re-fire narrate at narrate level.
+    for i in range(6, 12):
+        g.observe_step([A if i % 2 == 0 else B], "")
+    assert g.pending_action() is None
+
+    # full level: a second crossing after the nudge denies the recurring
+    # call - the model ignored the nudge and kept alternating.
+    g2 = mk(level="full")
+    for i in range(6):
+        g2.observe_step([A if i % 2 == 0 else B], "")
+    assert g2.pending_action()["action"] == "narrate"
+    g2.note_nudged("period2")
+    for i in range(6, 12):
+        g2.observe_step([A if i % 2 == 0 else B], "")
+    act = g2.pending_action()
+    assert act is not None and act["action"] == "deny"
+    assert act["verdict"]["shape"] == "period2"
+
+
+def test_config_period2_after_default_and_clamp():
+    base = resolve_loop_guard_config("")
+    assert base["period2_after"] == 4
+    clamped = resolve_loop_guard_config(
+        "", cfg={"loop_guard": {"period2_after": 0}}
+    )
+    assert clamped["period2_after"] == 1
+
+
 def test_nudge_recovery_is_metered():
     g = mk()
     for _ in range(3):
@@ -311,6 +357,117 @@ async def test_tier1_nudge_injected_in_memory_only(tmp_path, monkeypatch):
     diff = meter_delta(meter_before, after)
     assert diff.get("actions.narrate_steps") == 1
     assert diff.get("actions.recovered_after_nudge") == 1
+
+
+def silent_period2_scripts(n):
+    """n silent period-2 steps: two DIFFERENT non-mutating calls
+    ping-ponging (A,B,A,B) - the audited loop shape the identical
+    tier never sees."""
+    A = "sed -n 11050,11050p && grep const gateReadStartedAt"
+    B = "sed -n 11050,11106p | grep gateReadStartedAt"
+    return [
+        [{"type": "tool_calls", "tool_calls": [{
+            "id": f"call_p{i}", "type": "function",
+            "function": {"name": "bash",
+                         "arguments": json.dumps({"command": A if i % 2 == 0 else B})},
+        }]}]
+        for i in range(n)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_period2_loop_nudges_once_in_memory_only(tmp_path, monkeypatch):
+    # the audited 926-call silent A,B,A,B loop fired ZERO enforcement at
+    # the default level; this asserts the fix: a single period-2 nudge
+    # reaches the next model call, in memory only.
+    from backend.db.database import get_messages
+
+    scripts = silent_period2_scripts(6) + [
+        [{"type": "content",
+          "text": "concluded: nothing new, moving on"},
+         {"type": "tool_calls", "tool_calls": [{
+             "id": "call_after_nudge", "type": "function",
+             "function": {"name": "bash",
+                          "arguments": json.dumps({"command": "echo done2"})},
+         }]}],
+        [{"type": "content", "text": "Done."}],
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="period2 narrate"
+    )
+
+    # the loop_guard event carries the period2 shape
+    assert any(
+        e["type"] == "loop_guard" and e["action"] == "narrate"
+        and e.get("shape") == "period2"
+        for e in events
+    )
+    assert any(e["type"] == "done" for e in events)
+
+    # the nudge row reached the NEXT model call (call index 6), in memory
+    nudged = calls[6]
+    assert any(
+        m.get("role") == "user"
+        and "harness notice" in (m.get("content") or "")
+        for m in nudged
+    )
+    # the DB transcript has NO such row (in-memory only)
+    rows = await get_messages(cid)
+    assert not any(
+        "harness notice" in (r["content"] or "")
+        for r in rows if r["role"] == "user"
+    )
+
+    # meter: exactly one narrate step (one-shot per period-2 run)
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.narrate_steps") == 1
+    assert diff.get("actions.period2_nudges") == 1
+
+
+@pytest.mark.asyncio
+async def test_period2_full_denies_after_nudge(tmp_path, monkeypatch):
+    # at level=full the model ignored the nudge and kept alternating -
+    # the recurring call is denied on the next cross.
+    from backend.db.database import get_messages
+
+    force_level(monkeypatch, "full")
+    exec_calls = probe_exec_counter(monkeypatch)
+
+    A = "sed -n 11050,11050p && grep const gateReadStartedAt"
+    B = "sed -n 11050,11106p | grep gateReadStartedAt"
+
+    # 6 period-2 steps (calls 0-5): the nudge fires on call 5. Then the
+    # model keeps alternating (calls 6-8), so the deny attaches to the
+    # recurring alternating call on the next cross.
+    scripts = silent_period2_scripts(6) + [
+        [{"type": "tool_calls", "tool_calls": [{
+            "id": "call_6", "type": "function",
+            "function": {"name": "bash",
+                         "arguments": json.dumps({"command": A})},
+        }]}],
+        [{"type": "tool_calls", "tool_calls": [{
+            "id": "call_7", "type": "function",
+            "function": {"name": "bash",
+                         "arguments": json.dumps({"command": B})},
+        }]}],
+        [{"type": "content", "text": "Done."}],
+    ]
+    meter_before = await loop_guard.read_meter()
+    cid, calls, events = await run_guarded_turn(
+        monkeypatch, tmp_path, scripts, title="period2 full deny"
+    )
+
+    # the model SAW the synthetic denial on the next model call
+    assert any(
+        "Blocked by loop guard" in json.dumps(c) for c in calls[6:]
+    )
+    # meter: one narrate + one deny step
+    after = await loop_guard.read_meter()
+    diff = meter_delta(meter_before, after)
+    assert diff.get("actions.narrate_steps") == 1
+    assert diff.get("actions.deny_steps") >= 1
 
 
 @pytest.mark.asyncio

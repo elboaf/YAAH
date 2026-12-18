@@ -6159,7 +6159,9 @@ async def _run_agent_claimed(
                 _lg_act = _lg_state.pending_action()
                 if _lg_act is not None:
                     if _lg_act["action"] == "narrate":
-                        _lg_note = _lg_state.note_nudged()
+                        _lg_note = _lg_state.note_nudged(
+                            _lg_act["verdict"].get("shape", "identical")
+                        )
                         await _loop_guard.record_action(
                             _lg_act["action"],
                             _lg_act["verdict"],
@@ -7493,8 +7495,15 @@ async def _run_agent_claimed(
                     {
                         "type": "loop_guard",
                         "action": "narrate",
-                        "shape": (_lg_verdict or {}).get("shape", ""),
-                        "streak": (_lg_verdict or {}).get("streak", 0),
+                        # carry the ENFORCEMENT verdict's shape (the
+                        # detection verdict is None on the enforcement
+                        # step, since detection is a crossing detector)
+                        "shape": (_lg_act or {}).get("verdict", {}).get(
+                            "shape", ""
+                        ),
+                        "streak": (_lg_act or {}).get("verdict", {}).get(
+                            "streak", 0
+                        ),
                     }
                 )
 

@@ -76,6 +76,7 @@ _CFG_KEYS = (
     "level",
     "deny_after",
     "stop_after",
+    "period2_after",
     "disabled_providers",
 )
 
@@ -108,6 +109,14 @@ _CFG_DEFAULTS: dict = {
     # identical silent repeats before the TURN is stopped (level=full
     # only). Budgets the token-burn ceiling for an unresponsive model.
     "stop_after": 8,
+    # period-2 ping-pong (A,B,A,B of two non-mutating calls) silent
+    # repeats before the FIRST nudge fires. The identical tier's
+    # `narrate_after` only counts byte-identical calls, so a two-call
+    # alternation never trips it - this is the floor for that shape.
+    # Fires one nudge at the crossing (narrate level); deny/stop need
+    # level=full. Kept below the silent-drift floor so a real period-2
+    # loop is caught by name before the generic drift floor.
+    "period2_after": 4,
     # provider prefixes ("ollama", "llamacpp", ...) with the guard off.
     "disabled_providers": [],
 }
@@ -149,6 +158,7 @@ def resolve_loop_guard_config(model: str = "", cfg: dict | None = None) -> dict:
         ("repair_allowance", 0),
         ("deny_after", 1),
         ("stop_after", 1),
+        ("period2_after", 1),
     )
     for _key, _floor in _clamp_spec:
         try:
@@ -215,6 +225,10 @@ class LoopGuardState:
         self._prev: "deque[tuple[str, str]]" = deque(maxlen=2)
         self._streak = 0          # identical repeats beyond the first
         self._alt = 0             # period-2 alternation repeats
+        self._period2_sig = None  # signature of the CURRENT alternating
+        #                           call, so the period-2 deny matcher
+        #                           can identify which tool call to deny
+        #                           (the verdict carries no per-call sig)
         self._silent_steps = 0    # consecutive steps with empty narration
         self._silent_steps_total = 0
         self._mutated = False     # a mutating call landed since the
@@ -238,6 +252,7 @@ class LoopGuardState:
         self.events: list[dict] = []  # in-turn detections (tests/meter)
         # --- phase 2 (#1226) enforcement bookkeeping ---
         self._nudges_this_turn = 0   # tier 1 cap (per turn)
+        self._period2_nudged = False  # period-2 nudge cap (per run)
         self._consec_denied = 0      # consecutive denied identical calls
         self._denied_this_turn = 0
         self._recovered_after_nudge = 0
@@ -268,6 +283,7 @@ class LoopGuardState:
             # whole classification, not just the silence counter.
             self._streak = 0
             self._alt = 0
+            self._period2_sig = None
             self._silent_steps = 0
             self._sig_results.clear()
             self._sig_repair.clear()
@@ -331,18 +347,52 @@ class LoopGuardState:
         and stop exist only under ``level="full"``, and only AFTER a
         nudge already fired for the run (narration gets its chance
         first). A repair step (#985-instructed identical retry) and
-        edit-family calls are never denied."""
+        edit-family calls are never denied.
+
+        Two independent shapes drive the ladder:
+
+        - identical: byte-identical calls (the classic tier).
+        - period-2: two non-mutating calls ping-ponging (A,B,A,B).
+          The identical tier never sees it (its calls differ), so
+          ``period2_after`` is the floor for that shape. A period-2
+          nudge is a one-shot per run (fires once at the crossing,
+          then ``_alt`` keeps resetting each step); at ``level="full"``
+          a SECOND crossing after the nudge denies the recurring call.
+          This is the fix for the audited 926-call silent A,B,A,B loop
+          that fired zero enforcement at the default level.
+        """
         if self._stopped:
             return None
         level = self.cfg.get("level", "narrate")
-        if (
-            self._last_identical is None
-            or self._silent_steps == 0
-        ):
-            # narrators are never enforced; the ladder only arms on a
-            # silent identical run. A repair step shields only its own
-            # signature (checked below against the tracked call).
+        if self._silent_steps == 0:
+            # A narrated step resets _silent_steps to 0 in
+            # observe_step, so this keeps narrators never enforced.
             return None
+
+        period2 = self._alt >= int(self.cfg["period2_after"])
+        if period2:
+            verdict = {
+                "shape": "period2",
+                "streak": self._alt,
+                "signature": self._period2_sig or "",
+            }
+        elif self._last_identical is not None:
+            verdict = dict(self._last_identical)
+        else:
+            return None
+
+        if period2:
+            # Repair exemption is identical-only.
+            if not self._period2_nudged:
+                # tier-1 nudge, once per period-2 run.
+                return {"action": "narrate", "verdict": verdict}
+            # full ladder: the model ignored the nudge and kept
+            # alternating - deny the recurring call.
+            if level == "full" and self._alt >= int(self.cfg["deny_after"]):
+                return {"action": "deny", "verdict": verdict}
+            return None
+
+        # identical ladder
         if self._repair_sig == self._last_identical.get("signature"):
             # the #985-instructed identical retry of the TRACKED call:
             # never deny/stop a repair
@@ -364,26 +414,30 @@ class LoopGuardState:
             and nudged
             and streak >= int(self.cfg["stop_after"])
         ):
-            return {"action": "stop", "verdict": dict(self._last_identical)}
+            return {"action": "stop", "verdict": verdict}
         if (
             level == "full"
             and nudged
             and streak >= int(self.cfg["deny_after"])
         ):
-            return {"action": "deny", "verdict": dict(self._last_identical)}
+            return {"action": "deny", "verdict": verdict}
         if (
             self._nudges_this_turn < 1
             and streak >= int(self.cfg["narrate_after"])
         ):
-            return {"action": "narrate", "verdict": dict(self._last_identical)}
+            return {"action": "narrate", "verdict": verdict}
         return None
 
-    def note_nudged(self) -> str:
+    def note_nudged(self, shape: str = "identical") -> str:
         """Arm tier 1: returns the injected narration demand. Fires
-        once per turn per identical run."""
+        once per turn per identical run, or once per run per period-2
+        run. The period-2 flag is set only for a period-2 nudge, so an
+        identical-shape nudge never consumes the period-2 one-shot."""
         self._nudges_this_turn += 1
         self._awaiting_recovery = True
         self._silent_steps = 0
+        if shape == "period2":
+            self._period2_nudged = True
         return (
             "[harness notice] Loop guard: your last tool calls repeated "
             "the same call on an unchanged result, with no narration. In "
@@ -438,6 +492,7 @@ class LoopGuardState:
             # appended to it).
             self._streak = 0
             self._alt = 0
+            self._period2_sig = None
             self._mutated = False
             self._sig_repair.clear()
             self._consec_denied = 0
@@ -458,6 +513,7 @@ class LoopGuardState:
             # AFTER the mutation starts clean too.
             self._streak = 0
             self._alt = 0
+            self._period2_sig = None
             self._silent_steps = 0
             self._mutated = True
             self._sig_repair.clear()
@@ -514,6 +570,7 @@ class LoopGuardState:
             # signature history, so the next call diverges into the
             # reset branch instead - read -> edit -> read never counts.)
             self._alt += 1
+            self._period2_sig = _sig_str(sig)
             if self._alt == narrate_after:
                 verdict = {
                     "shape": "alternation",
@@ -526,6 +583,7 @@ class LoopGuardState:
         else:
             self._streak = 0
             self._alt = 0
+            self._period2_sig = None
             self._last_identical = None
 
         self._prev.append(sig)
@@ -607,6 +665,7 @@ class LoopGuardState:
                 # progress, not a loop).
                 self._streak = 0
                 self._alt = 0
+                self._period2_sig = None
                 self._last_identical = None
 
     # -- meter flush ----------------------------------------------------
@@ -620,6 +679,9 @@ class LoopGuardState:
             "silent_steps_total": self._silent_steps_total,
             "actions": {
                 "nudges": self._nudges_this_turn,
+                "period2_nudges": (
+                    1 if self._period2_nudged else 0
+                ),
                 "denied_calls": self._denied_this_turn,
                 "recovered_after_nudge": self._recovered_after_nudge,
             },
