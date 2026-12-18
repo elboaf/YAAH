@@ -155,6 +155,18 @@ function fireReconcile() {
   }
 }
 
+/** #1204 (ADR-0036): force the reconnect reconcilers WITHOUT touching
+ *  the socket. The drop path only reconciles when onclose fired - a
+ *  suspended webview (mobile sleep) keeps its socket "open" from the
+ *  JS side, so nothing ever fires on the wake. The visibility/focus
+ *  hook in App.tsx calls this through the same entry point: fire the
+ *  mirror's reconcilers so the open conversation reattaches to backend
+ *  truth (tape catch-up for a live run, terminal state for an ended
+ *  one). No-op when no reconciler is registered. */
+export function hubForceReconcile(): void {
+  fireReconcile()
+}
+
 function connect() {
   // Reuse a LIVE socket: a conversation change (or a re-subscribe) must
   // never open a second connection while one is open or opening - the
