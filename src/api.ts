@@ -70,61 +70,27 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /**
- * Stream one owner-qualified remote turn: same NDJSON event shapes as
- * `streamAgentTurn`, but pointed at the device turn endpoint on the OWNER's
- * own backend (#110). The local UI talks to its loopback backend, which
- * resolves owner/lease state and dispatches workspace tools to the host —
- * so no credentials or headers are sent here (mirrors the edit-API contract
- * test above: the browser never holds the host passphrase).
+ * POST one owner-qualified remote turn (#1203, ADR-0036): the endpoint
+ * answers immediately ("run started") and every event arrives on the
+ * hub WebSocket under the owner-qualified key (remoteHubKey) - there is
+ * no response stream to read any more. The local UI talks to its
+ * loopback backend, which resolves owner/lease state and dispatches
+ * workspace tools to the host - so no credentials or headers are sent
+ * here (mirrors the edit-API contract test above: the browser never
+ * holds the host passphrase).
+ *
+ * Throws on a non-OK response (409 busy / 503 shutdown) - the caller
+ * rolls its optimistic rows back. The signal is kept for the caller's
+ * own bookkeeping; an abort no longer cancels the run (the run is
+ * server-owned - the cancel endpoint is the only stop channel).
  */
-// Shared NDJSON stream reader: parse lines from a Response body, dispatch
-// events, and track the currently-running model call for UI readout. Used
-// by both streamRemoteTurn and streamAgentTurn.
-export async function streamNdjson(
-  res: Response,
-  onEvent: AgentEventHandler,
-  onModelCall?: (mc: { provider: string; model: string; startedAt: number } | null) => void,
-) {
-  if (!res.body) {
-    throw new Error('Response body is null')
-  }
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buf = ''
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    let idx: number
-    while ((idx = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, idx).trim()
-      buf = buf.slice(idx + 1)
-      if (!line) continue
-      const ev = JSON.parse(line) as AgentEvent
-      if (ev.type === 'model_call') {
-        onModelCall?.({
-          provider: ev.provider ?? '',
-          model: ev.model ?? '',
-          startedAt: Date.now(),
-        })
-      } else {
-        onModelCall?.(null)
-      }
-      onEvent(ev)
-    }
-  }
-}
-
-export async function streamRemoteTurn(
+export async function postRemoteTurn(
   hostId: string,
   conversationId: string,
   message: string,
   workspace: string,
-  onEvent: AgentEventHandler,
   signal?: AbortSignal,
-  onModelCall?: (mc: { provider: string; model: string; startedAt: number } | null) => void,
 ): Promise<void> {
-  onModelCall?.(null)
   let res: Response
   try {
     res = await fetch(
@@ -141,10 +107,9 @@ export async function streamRemoteTurn(
     signalBackendDown()
     throw e
   }
-  if (!res.ok || !res.body) {
+  if (!res.ok) {
     throw new Error(`Remote turn error ${res.status}: ${await res.text()}`)
   }
-  await streamNdjson(res, onEvent, onModelCall)
 }
 
 export const cancelRemoteDeviceTurn = (hostId: string, conversationId: string) =>
@@ -980,6 +945,21 @@ export interface AgentTapePendingQuestion {
     options?: Array<{ label: string; description?: string }>
     [k: string]: unknown
   }
+  /** #1229 review round 6: the tape sequence of the ask frame that
+   *  registered this question - a recovery read landing later must
+   *  never regress the card to an OLDER question. */
+  tape_seq?: number
+}
+
+/** #1229 review round 16: the run's pending APPROVAL or PLAN gate
+ *  registration (kind 'approval' or 'plan') - the recovery lane's
+ *  hydration source, mirroring pending_question. */
+export interface AgentTapeGate {
+  call_id: string
+  kind?: 'approval' | 'plan'
+  tool?: string
+  args?: Record<string, unknown>
+  tape_seq?: number
 }
 
 export interface AgentTapeEvent {
@@ -1031,6 +1011,13 @@ export const getAgentTape = (
     /** #1182 round 14: the run's pending ask_user registration, when one
      *  is waiting - the mid-run subscriber's hydration source. */
     pending_question?: AgentTapePendingQuestion | null
+    /** #1229 review round 16: the run's pending approval/plan gate
+     *  registration - the recovery lane hydrates the card from it. */
+    pending_gate?: AgentTapeGate | null
+    /** #1229 review round 6: the drained queued_autosend items held in
+     *  server-side custody - a client that missed the live handoff frame
+     *  recovers the prompts here (cleared on acceptance). */
+    handoff_items?: Array<{ id: number; text: string; skills?: string[]; images?: string[] }> | null
     /** #1182 review round 14 (CodeRabbit, "Keep tape sequence IDs scoped
      *  to a backend instance"): the backend instance's epoch. The tape
      *  sequences are process-memory, so a restart starts them at 0 - a
@@ -1487,6 +1474,27 @@ export const getRemoteDeviceMessages = (hostId: string, conversationId: string) 
     `/api/remote/devices/${encodeURIComponent(hostId)}/conversations/${encodeURIComponent(conversationId)}/messages`,
   )
 
+/** #1229 review round 5: the owner's retained tape for a remote-owned
+ *  turn - the events catch-up + the pending ask_user registration
+ *  (the remote twin of getAgentTape; the viewer's recovery source). */
+export const getRemoteDeviceTape = (
+  hostId: string,
+  conversationId: string,
+  after = 0,
+) =>
+  api<{
+    running: boolean
+    offset: number
+    events: AgentTapeEvent[]
+    outcome?: AgentTapeEvent | null
+    pending_question?: AgentTapePendingQuestion | null
+    /** #1229 review round 16: the run's pending approval/plan gate. */
+    pending_gate?: AgentTapeGate | null
+    epoch?: string
+  }>(
+    `/api/remote/devices/${encodeURIComponent(hostId)}/tape?conversation_id=${encodeURIComponent(conversationId)}&after=${after}`,
+  )
+
 export interface RemoteSnapshot {
   conversation: { id: number; title: string; workspace: string | null }
   messages: StoredMessage[]
@@ -1633,27 +1641,30 @@ export interface AgentEvent {
   fold_phase?: string
 }
 
-export type AgentEventHandler = (ev: AgentEvent) => void
-
-/** POST to the agent endpoint and parse the NDJSON event stream. */
-export async function streamAgentTurn(
+/**
+ * POST one turn to the agent endpoint (#1203, ADR-0036): the endpoint
+ * answers immediately ("run started") and every event arrives on the
+ * hub WebSocket - there is no response stream to read any more. The
+ * caller subscribes to the hub BEFORE posting and follows the run to
+ * its terminal event.
+ *
+ * Throws on a non-OK response (409 busy / 503 shutdown) - the caller
+ * rolls its optimistic rows back. The signal is kept for the caller's
+ * own bookkeeping; an abort no longer cancels the run (the run is
+ * server-owned - the cancel endpoint is the only stop channel).
+ */
+export async function postAgentTurn(
   conversationId: number,
   message: string,
   workspace: string,
-  onEvent: AgentEventHandler,
   signal?: AbortSignal,
   images: string[] = [],
   skills: string[] = [],
   resume = false,
-  /** Fires as soon as the POST is dispatched and each time a model_call
-   *  event arrives — feeds the "waiting for <provider>" elapsed readout,
-   *  which must tick between events, not just on them. */
-  onModelCall?: (mc: { provider: string; model: string; startedAt: number } | null) => void,
   /** Structured text attachments (#142): travel as data alongside the
    *  message; the model context is rebuilt server-side. */
   attachments: Array<Record<string, unknown>> = [],
 ): Promise<void> {
-  onModelCall?.(null)
   let res: Response
   try {
     res = await fetch(url(`/api/agent/${conversationId}`), {
@@ -1667,9 +1678,34 @@ export async function streamAgentTurn(
     signalBackendDown()
     throw e
   }
-  if (!res.ok || !res.body) {
+  if (!res.ok) {
     throw new Error(`Agent error ${res.status}: ${await res.text()}`)
   }
-  await streamNdjson(res, onEvent, onModelCall)
 }
+
+/** #1229 review round 6: accept the server-held queued_autosend custody
+ *  record - the client has taken the handoff (live frame or tape
+ *  catch-up) and the record must not re-fire the prompts. Best-effort:
+ *  a failed clear leaves the record for the next claim to supersede. */
+export const postAgentHandoffAccept = (
+  conversationId: number,
+  // #1229 review round 16: when the batch is known (snapshot
+  // recovery), the accept is BATCH-MATCHED - the server clears its
+  // custody record only when it still holds exactly these items, so
+  // a stale accept can never erase a successor run's record. No
+  // batch (the live-frame path) keeps the blanket accept.
+  items?: Array<{ id: number; text: string; skills?: string[]; images?: string[] }>,
+) =>
+  api<{ ok: boolean }>(
+    // #1229 review round 8: the route is SINGULAR (`/api/agent/...`,
+    // main.py's handoff-accept) - the plural `/api/agents/...` prefix
+    // 404s and silently lost every accept.
+    items && items.length > 0
+      ? `/api/agent/${conversationId}/handoff-accept-batch`
+      : `/api/agent/${conversationId}/handoff-accept`,
+    {
+      method: 'POST',
+      ...(items && items.length > 0 ? { body: JSON.stringify({ items }) } : {}),
+    },
+  )
 

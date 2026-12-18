@@ -22,7 +22,7 @@
 //
 // Run: npx vitest run src/goalObjectiveRunStart.test.tsx
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 const streamCalls: Array<{ cid: number; message: string }> = []
 const objectiveWrites: Array<{ key: string; text: string }> = []
@@ -57,13 +57,13 @@ vi.mock('./api', async (importOriginal) => {
     updateAgentModelEffort: vi.fn(async () => ({})),
     updateConversation: vi.fn(async () => ({})),
     createConversation: vi.fn(async (title: string) => ({ id: 7, title })),
-    streamAgentTurn: vi.fn(
-      (cid: number, message: string, _workspace: string, _onEvent: (ev: { type: string }) => void) => {
+    // #1203: the turn POST answers immediately; the run's events arrive
+    // on the hub. The POST itself stays deferred (the run is "in flight"
+    // until the test settles it), so assertions observe the mid-run state
+    // the bug lived in and the send finally cannot run early.
+    postAgentTurn: vi.fn(
+      (cid: number, message: string, _workspace: string) => {
         streamCalls.push({ cid, message, workspace: _workspace } as never)
-        // Deferred: the run stays IN FLIGHT until the test resolves it, so
-        // assertions observe the mid-run state the bug lived in — and the
-        // send finally (which clears runLive) cannot run early and mask the
-        // row-seed guard.
         return new Promise<void>((resolve) => {
           resolveStream = resolve
         })
@@ -74,9 +74,11 @@ vi.mock('./api', async (importOriginal) => {
 
 import { ChatPanel } from './components'
 import { useAgent } from './store'
+import { hubDeliverForTests, hubResetForTests } from './runHub'
 import { typeIntoComposer } from './composer/testUtils'
 
 beforeEach(async () => {
+  hubResetForTests()
   streamCalls.length = 0
   objectiveWrites.length = 0
   // Backstop: a test that failed BEFORE settling its deferred run leaves it
@@ -99,6 +101,27 @@ beforeEach(async () => {
     const u = String(input)
     if (u.includes('skills')) return new Response(JSON.stringify({ skills: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
     if (u.includes('processes')) return new Response(JSON.stringify({ processes: [], known: 0 }), { status: 200, headers: { 'content-type': 'application/json' } })
+    if (u.includes('/agents/tape')) {
+      // #1229 review round 12: the terminal catch-up polls the tape;
+      // an unmocked answer fails the shape check and the reconcile
+      // retries forever (the wait never resolves). Answer the settled
+      // shape the backend returns for a finished run with nothing
+      // retained.
+      return new Response(JSON.stringify({
+        running: false, offset: 0, events: [], outcome: { type: 'done' },
+        pending_question: null, handoff_items: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (u.includes('/api/conversations/')) {
+      // #1229 review round 12: the terminal catch-up's reconcile reads
+      // the persisted rows; answer the empty-row shape (an unmocked
+      // answer fails the JSON check and the reconcile retries for the
+      // full 5s window).
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
     return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
   })
   useAgent.setState({
@@ -115,6 +138,10 @@ beforeEach(async () => {
     errorByConv: {},
     draftDestination: null,
     draftScope: null,
+    // #1229 review round 12: the live listener claims each frame's
+    // sequence in the shared tape lane - a stale lane would make the
+    // gap check fire on this test's unstamped frames.
+    tapeDeliveredSeqs: {},
   })
   setObjectiveSpy = vi
     .spyOn(useAgent.getState(), 'setObjective')
@@ -124,12 +151,32 @@ beforeEach(async () => {
     })
 })
 
-afterEach(() => {
+afterEach(async () => {
   // Unstick this test's deferred stream so the (aborted) send finally can
   // run. A test that asserted mid-run leaves it hanging on purpose — the
   // NEXT beforeEach resolves it, before that test's run can start.
-  resolveStream?.()
+  // #1229 review round 16 (CodeRabbit minor): the unstick is not
+  // enough on an assertion failure - the send enters
+  // followRunToTerminal during cleanup and keeps using the shared
+  // store. Deliver the terminal frame and WAIT for the run's
+  // ownership to clear before unmounting/restoring mocks.
+  const settled = resolveStream
   resolveStream = null
+  settled?.()
+  if (settled) {
+    // #1245 review round 1 (CodeRabbit minor): resolving the stream
+    // only settles the POST - the send then follows the hub until the
+    // TERMINAL event (settleRun delivers it; this path never did), so
+    // the 2s wait expired with the run still live and the 5s recovery
+    // window never opened. Deliver the terminal frame HERE too, then
+    // wait for ownership to clear before unmounting/restoring mocks.
+    hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' } })
+    await act(async () => {
+      for (let i = 0; i < 200 && useAgent.getState().runLiveByConv['9']; i++) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+    })
+  }
   cleanup()
   setObjectiveSpy.mockRestore()
   vi.restoreAllMocks()
@@ -184,6 +231,10 @@ async function sendNewRun(text: string): Promise<void> {
 async function settleRun(): Promise<void> {
   resolveStream?.()
   resolveStream = null
+  // #1203: the POST resolving ends the admission; the send then follows
+  // the hub until the terminal event - deliver it so the send's finally
+  // can run (runLive clears).
+  hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' } })
   await waitFor(() => expect(useAgent.getState().runLiveByConv['9']).toBe(false), { timeout: 2000 })
 }
 

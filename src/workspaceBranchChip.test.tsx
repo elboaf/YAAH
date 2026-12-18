@@ -63,8 +63,11 @@ describe('workspace branch chip (#363 direct world)', () => {
     selectConversationBranch.mockResolvedValue({ ok: true, branch: 'feature', created: false })
     mountCluster()
     fireEvent.click(screen.getByRole('button', { name: /workspace branch/i }))
-    await waitFor(() => expect(getGitBranches).toHaveBeenCalledTimes(1))
-    const featureItem = screen.getByRole('button', { name: /feature/ })
+    // The branch list arrives asynchronously: wait for the ITEM, not just
+    // for the fetch to have been CALLED (a CI worker can land the fetch
+    // call and assert before the resolved list renders - the dropdown is
+    // momentarily 'loading…', the shape CI showed).
+    const featureItem = await screen.findByRole('button', { name: /feature/ })
     expect(featureItem, 'feature item in the dropdown').toBeTruthy()
     fireEvent.click(featureItem)
     await waitFor(() => expect(selectConversationBranch).toHaveBeenCalledTimes(1))
@@ -79,8 +82,8 @@ describe('workspace branch chip (#363 direct world)', () => {
     getGitBranches.mockResolvedValue({ branches: ['feature', 'master'] })
     mountCluster()
     fireEvent.click(screen.getByRole('button', { name: /workspace branch/i }))
-    await waitFor(() => expect(getGitBranches).toHaveBeenCalledTimes(1))
-    const item = screen.getByRole('button', { name: /master/ })
+    // Same async-landing shape as the checkout test: wait for the ITEM.
+    const item = await screen.findByRole('button', { name: /master/ })
     const checkmark = item.querySelector('span')
     expect(checkmark).toBeTruthy()
     expect(item.textContent).toContain('master')

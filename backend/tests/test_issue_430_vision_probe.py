@@ -427,21 +427,57 @@ def _install_loop_transport(monkeypatch, handler, cfg):
 
 
 async def _run_turn(cid: int, message: str, images: list[str]) -> list[dict]:
+    """POST the turn and collect its events the way #1203's cutover
+    describes: the POST returns immediately and every client reads the
+    hub, so the test subscribes BEFORE the POST, awaits the driver task
+    (published synchronously by start_server_run before the POST
+    returns) so the run is FULLY consumed, then drains the hub's
+    scheduled frame deliveries."""
+    import asyncio
+
+    from backend.agent import hub as hub_mod
+    from backend.agent import loop as loop_mod
     from backend.main import app
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport,
-                                 base_url="http://t") as client:
-        async with client.stream(
-            "POST", "/api/agent/" + str(cid),
-            json={"message": message, "workspace": ".", "images": images},
-        ) as r:
-            assert r.status_code == 200, await r.aread()
-            events = []
-            async for line in r.aiter_lines():
-                if line.strip():
-                    events.append(json.loads(line))
-            return events
+    frames: list[dict] = []
+
+    async def send(payload):
+        frames.append(json.loads(payload))
+
+    hub_mod.subscribe(cid, {"send": send})
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://t") as client:
+            res = await client.post(
+                "/api/agent/" + str(cid),
+                json={"message": message, "workspace": ".", "images": images},
+            )
+            assert res.status_code == 200, res.text
+        # The driver entry is published synchronously before the POST
+        # returns; awaiting the task consumes the run to settlement
+        # (claim release + tape settle). A fast run may have popped its
+        # entry already - None means "already done", the drain below
+        # still covers the frames.
+        task = loop_mod.server_run_task(cid)
+        if task is not None:
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        # Drain the hub's scheduled frame deliveries (a frame is one
+        # create_task beat behind the publish).
+        quiet = 0
+        for _ in range(200):
+            n = len(frames)
+            await asyncio.sleep(0.01)
+            if len(frames) == n:
+                quiet += 1
+                if quiet >= 3:
+                    break
+            else:
+                quiet = 0
+    finally:
+        hub_mod.unsubscribe(cid, {"send": send})
+
+    return [f["event"] for f in frames if isinstance(f, dict) and "event" in f]
 
 
 @pytest.mark.asyncio

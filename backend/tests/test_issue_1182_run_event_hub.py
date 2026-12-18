@@ -1340,6 +1340,63 @@ async def test_wait_answer_registers_a_remote_question_under_its_owner():
         scheduler_mod._tape_buffers.pop(CONV, None)
 
 
+@pytest.mark.asyncio
+async def test_wait_answer_registration_carries_the_remote_tape_sequence():
+    """#1229 review round 6 (CodeRabbit follow-up): the registration's
+    tape_seq lookup reads the RUN's OWN tape buffer - a remote-owned
+    turn's buffer lives under the owner-qualified hub key, not the bare
+    conversation id. A lookup on the bare key finds nothing (or a
+    LOCAL run's buffer) and the registration would carry no sequence,
+    defeating the client's stale-response guard."""
+    from backend.agent import hub as hub_mod
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    remote_key = hub_mod.remote_hub_key("phone-a", CONV)
+    # The remote run's buffer is armed under the QUALIFIED key (the
+    # remote driver's rearm site); a LOCAL buffer sits under the bare
+    # id with a DIFFERENT sequence - the lookup must not read it.
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 3, "running": True, "events": [], "owner": "interactive",
+    }
+    scheduler_mod._tape_buffers[remote_key] = {
+        "seq": 9, "running": True, "events": [], "owner": "interactive",
+    }
+    remote_started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def remote_wait():
+        cancel_ev = asyncio.Event()
+        remote_started.set()
+        try:
+            await agent_loop._wait_answer(
+                CONV, "r-call", cancel_ev, owner_id="phone-a",
+                args={"question": "From the phone"},
+            )
+        except asyncio.CancelledError:
+            pass
+        finally:
+            finished.set()
+
+    task = asyncio.create_task(remote_wait())
+    try:
+        await remote_started.wait()
+        await asyncio.sleep(0)   # let _wait_answer register
+        # The registration carries the QUALIFIED buffer's sequence (9),
+        # not the local buffer's (3) - the guard compares like with
+        # like (the hub frame's tape_seq is the same sequence).
+        rec = agent_loop._pending_question_args[("phone-a", CONV)]
+        assert rec["tape_seq"] == 9, rec
+    finally:
+        if not task.done():
+            task.cancel()
+        agent_loop.clear_pending_question(CONV, owner_id="phone-a")
+        agent_loop._pending_answers.pop(f"{CONV}:r-call", None)
+        agent_loop._remote_pending_answers.discard(("phone-a", str(CONV)))
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        scheduler_mod._tape_buffers.pop(remote_key, None)
+
+
 # ---- 11. review round 11: tape atomicity + the refused fire ----------
 
 def test_run_outcome_survives_handoff_and_empty_resume_slice():
@@ -1827,3 +1884,51 @@ def test_rearm_does_not_steal_a_settled_scheduled_buffer():
         assert buf["running"] is True
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
+
+
+def test_tape_snapshot_carries_the_pending_approval_and_plan_gates():
+    """#1229 review round 16 (CodeRabbit, main.py:1775): an ask-mode tool
+    approval and an exit_plan plan approval hydrate from the snapshot's
+    OWN field (pending_gate) - a client that missed the approval_request
+    frame recovered no card and the run parked with nothing to answer.
+    The lanes never leak into each other: an approval record never rides
+    pending_question, a question record never rides pending_gate."""
+    from backend.agent import loop as agent_loop
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers[CONV] = {
+        "seq": 2, "running": True, "events": [], "owner": "interactive",
+    }
+    try:
+        # Nothing pending: both fields present and null.
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_question"] is None
+        assert snap["pending_gate"] is None
+        # An approval registration rides pending_gate with the tool + args.
+        agent_loop.note_pending_question(
+            CONV, "tc1", {"command": "rm -rf /tmp/x"},
+            kind="approval", tool="bash",
+        )
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_gate"] == {
+            "call_id": "tc1",
+            "args": {"command": "rm -rf /tmp/x"},
+            "kind": "approval",
+            "tool": "bash",
+        }
+        assert snap["pending_question"] is None,             "an approval record must never hydrate a question card"
+        # A plan registration rides the same field with kind "plan".
+        agent_loop.note_pending_question(
+            CONV, "tc2", {"plan": "1. do it"}, kind="plan",
+        )
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_gate"]["kind"] == "plan"
+        assert snap["pending_gate"]["call_id"] == "tc2"
+        # The gate clears: the field goes null (the wait's finally owns it).
+        agent_loop.clear_pending_question(CONV, "tc2")
+        agent_loop.clear_pending_question(CONV, "tc1")
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["pending_gate"] is None
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
+        agent_loop.clear_pending_question(CONV)
