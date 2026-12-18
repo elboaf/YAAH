@@ -32,8 +32,15 @@ beforeEach(() => {
   hubResetForTests()
 })
 
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  // #1245 review round 1 (CodeRabbit minor): the reset below does not
+  // wait for a send wait left ticking by the previous test - its poll
+  // is 100ms and its finally writes 'idle' AFTER this afterEach runs.
+  // Flush past one poll interval BEFORE resetting the shared slices, so
+  // the leftover write lands before the next test's send sets 'thinking'
+  // (the late-write kill the reset alone cannot fence).
+  await new Promise((r) => setTimeout(r, 250))
   hubResetForTests()
   getRemoteDeviceMessages.mockReset()
   listRemoteDeviceConversations.mockReset()

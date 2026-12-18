@@ -164,6 +164,13 @@ afterEach(async () => {
   resolveStream = null
   settled?.()
   if (settled) {
+    // #1245 review round 1 (CodeRabbit minor): resolving the stream
+    // only settles the POST - the send then follows the hub until the
+    // TERMINAL event (settleRun delivers it; this path never did), so
+    // the 2s wait expired with the run still live and the 5s recovery
+    // window never opened. Deliver the terminal frame HERE too, then
+    // wait for ownership to clear before unmounting/restoring mocks.
+    hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' } })
     await act(async () => {
       for (let i = 0; i < 200 && useAgent.getState().runLiveByConv['9']; i++) {
         await new Promise((r) => setTimeout(r, 10))

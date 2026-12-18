@@ -859,8 +859,6 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     })
     expect(useAgent.getState().pendingQuestions['9']).toBeUndefined()
   })
-})
-
 
   // #1229 review round 16 (CodeRabbit, components.tsx:10738): the custody
   // record SURVIVES the run's retirement, so the SETTLED reconcile also
@@ -1031,3 +1029,4 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       return s === 'idle' || s === 'error'
     }, 8000)
   }, 30000)
+})
