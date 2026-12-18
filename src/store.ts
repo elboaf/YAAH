@@ -192,6 +192,10 @@ export interface PendingApproval {
   /** #1245 re-review: the tape sequence of the gate's frame - a
    *  replayed older set must not overwrite a newer installed card. */
   tapeSeq?: number
+  /** #1245 re-review (epoch scoping): the backend epoch the gate's tape
+   *  sequence came from - the sequence comparison only applies WITHIN
+   *  one epoch (a new backend restarts the sequences at 0). */
+  tapeEpoch?: string
 }
 
 /** The agent's exit_plan call waiting for approval under plan mode. The run
@@ -207,6 +211,9 @@ export interface PendingPlanApproval {
   /** #1245 re-review: the tape sequence of the gate's frame (mirrors
    *  PendingApproval.tapeSeq). */
   tapeSeq?: number
+  /** #1245 re-review (epoch scoping): the backend epoch the tape
+   *  sequence came from (mirrors PendingApproval.tapeEpoch). */
+  tapeEpoch?: string
 }
 
 interface AgentState {
@@ -636,8 +643,8 @@ export type TapeQuestionAction =
  *  retires the conversation's card (the decision frame, a tool_result,
  *  or a terminal event). */
 export type TapeGateAction =
-  | { op: 'set-approval'; callId: string; tool: string; args: Record<string, unknown>; convKey: string; tapeSeq?: number }
-  | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number }
+  | { op: 'set-approval'; callId: string; tool: string; args: Record<string, unknown>; convKey: string; tapeSeq?: number; epoch?: string }
+  | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number; epoch?: string }
   | { op: 'clear'; convKey: string }
 
 export function tapeQuestionAction(
@@ -692,6 +699,7 @@ export function gateActionForEvent(
     call_id?: string
     args?: unknown
     tape_seq?: number
+    epoch?: string
   },
   convKey: string,
 ): TapeGateAction | null {
@@ -699,13 +707,21 @@ export function gateActionForEvent(
   // sequence rides through so syncTapeGate can reject a REPLAYED older
   // gate install over a newer live card (the call-id guard alone lets
   // an older frame with a different callId overwrite the newer one).
+  // #1245 re-review (epoch scoping): the backend epoch rides too - the
+  // sequences restart in a new backend process, so the comparison is
+  // only valid within one epoch. No producer currently carries it: the
+  // hub frame's epoch lives on the ENVELOPE (RunHubFrame.epoch, stripped
+  // before the event reaches here), and the tape snapshot's epoch is
+  // snapshot-level (backend scheduler.py tape_snapshot), not per event -
+  // the field is accepted so a future producer can stamp it.
   const tapeSeq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
+  const epoch = typeof ev.epoch === 'string' && ev.epoch ? ev.epoch : undefined
   if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
     return { op: 'clear', convKey }
   }
   if (ev.type === 'tool_start' && ev.name === 'exit_plan') {
     const a = (ev.args ?? {}) as { plan?: string }
-    return { op: 'set-plan', callId: ev.call_id ?? '', plan: a.plan ?? '', convKey, ...(tapeSeq !== undefined ? { tapeSeq } : {}) }
+    return { op: 'set-plan', callId: ev.call_id ?? '', plan: a.plan ?? '', convKey, ...(tapeSeq !== undefined ? { tapeSeq } : {}), ...(epoch !== undefined ? { epoch } : {}) }
   }
   if (ev.type === 'approval_request') {
     return {
@@ -715,6 +731,7 @@ export function gateActionForEvent(
       args: (ev.args ?? {}) as Record<string, unknown>,
       convKey,
       ...(tapeSeq !== undefined ? { tapeSeq } : {}),
+      ...(epoch !== undefined ? { epoch } : {}),
     }
   }
   if (ev.type === 'approval_decision' || (ev.type === 'tool_result' && ev.name === 'exit_plan')) {
@@ -979,35 +996,51 @@ export const useAgent = create<AgentState>((set, get) => ({
         // the call-id guard alone lets an older frame with a different
         // callId replace the newer one. Compare the frames' tape
         // sequences when both are known; a sequence-less install (no
-        // tape_seq on the frame) keeps the old behavior.
+        // tape_seq on the frame) keeps the old behavior. #1245
+        // re-review (epoch scoping, this re-review's finding): the
+        // comparison is scoped to ONE backend epoch - the sequences
+        // restart at 0 in a new backend process, so a defined-and-
+        // different epoch always allows the install (the new epoch's
+        // gate replaces the stale card); both-undefined keeps today's
+        // behavior (legacy cards stay protected).
         if (
           existing &&
           typeof action.tapeSeq === 'number' &&
           typeof existing.tapeSeq === 'number' &&
-          action.tapeSeq <= existing.tapeSeq
+          action.tapeSeq <= existing.tapeSeq &&
+          !(typeof action.epoch === 'string' && action.epoch &&
+            typeof existing.tapeEpoch === 'string' && existing.tapeEpoch &&
+            action.epoch !== existing.tapeEpoch)
         ) {
           return {}
         }
         return { pendingApprovals: applyPending(s.pendingApprovals, {
           callId: action.callId, tool: action.tool, args: action.args, convKey: action.convKey,
           ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
+          ...(typeof action.epoch === 'string' && action.epoch ? { tapeEpoch: action.epoch } : {}),
         }) }
       })
     } else if (action.op === 'set-plan') {
       set((s) => {
         const existing = s.pendingPlanApprovals[action.convKey]
         if (existing?.callId === action.callId) return {}
+        // Same-epoch-scoped sequence guard as the approval lane above
+        // (#1245 re-review): reject only within one backend epoch.
         if (
           existing &&
           typeof action.tapeSeq === 'number' &&
           typeof existing.tapeSeq === 'number' &&
-          action.tapeSeq <= existing.tapeSeq
+          action.tapeSeq <= existing.tapeSeq &&
+          !(typeof action.epoch === 'string' && action.epoch &&
+            typeof existing.tapeEpoch === 'string' && existing.tapeEpoch &&
+            action.epoch !== existing.tapeEpoch)
         ) {
           return {}
         }
         return { pendingPlanApprovals: applyPending(s.pendingPlanApprovals, {
           callId: action.callId, plan: action.plan, convKey: action.convKey,
           ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
+          ...(typeof action.epoch === 'string' && action.epoch ? { tapeEpoch: action.epoch } : {}),
         }) }
       })
     } else {

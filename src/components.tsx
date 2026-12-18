@@ -3677,6 +3677,9 @@ export function RemoteTranscriptDialog({
                     // not stamp the recovered card as the newest one.
                     const gateTapeSeq = (gate as { tape_seq?: number }).tape_seq
                     const seqField = typeof gateTapeSeq === 'number' ? { tapeSeq: gateTapeSeq } : {}
+                    // #1245 epoch scoping: the registration carries no epoch,
+                    // so an epoch-less recovered card rejects epoch-less live
+                    // cards on sequence but LOSES against epoch-stamped ones.
                     if (gate.kind === 'plan') {
                       if (stg.pendingPlanApprovals[remoteKey]?.callId !== gate.call_id) {
                         stg.setPendingPlanApproval({
@@ -6948,8 +6951,11 @@ export function RunHubMirror() {
             convKey: key,
             // #1245: stamp the frame's tape sequence so a later tape
             // drain replaying an older set cannot overwrite this live
-            // card (syncTapeGate's both-known rejection).
+            // card (syncTapeGate's both-known rejection), plus the
+            // frame's backend epoch - the sequence guard is only
+            // valid within one epoch (epoch scoping, #1245).
             ...(typeof seq === 'number' ? { tapeSeq: seq } : {}),
+            ...(liveEpoch ? { tapeEpoch: liveEpoch } : {}),
           })
         }
       } else if (ev.type === 'tool_progress') {
@@ -7004,8 +7010,10 @@ export function RunHubMirror() {
           convKey: key,
           // #1245: stamp the frame's tape sequence (same guard as the
           // plan-lane install above) so a replayed older tape set
-          // cannot overwrite this live card.
+          // cannot overwrite this live card, plus the frame's backend
+          // epoch (epoch scoping, #1245).
           ...(typeof seq === 'number' ? { tapeSeq: seq } : {}),
+          ...(liveEpoch ? { tapeEpoch: liveEpoch } : {}),
         })
       } else if (ev.type === 'approval_decision') {
         if (ev.call_id) answeredCalls.add(ev.call_id)
@@ -7208,6 +7216,10 @@ export function RunHubMirror() {
               // the card (mirrors the other two recovery lanes).
               const gateTapeSeq = (gate as { tape_seq?: number }).tape_seq
               const seqField = typeof gateTapeSeq === 'number' ? { tapeSeq: gateTapeSeq } : {}
+              // #1245 epoch scoping: the snapshot carries the backend
+              // epoch - the recovered card rides it so the sequence
+              // guard stays epoch-scoped.
+              const epochField = tape?.epoch ? { tapeEpoch: tape.epoch } : {}
               if (gate.kind === 'plan') {
                 if (st2.pendingPlanApprovals[key]?.callId !== gate.call_id) {
                   st2.setPendingPlanApproval({
@@ -7216,6 +7228,7 @@ export function RunHubMirror() {
                     convKey: key,
                     openedAt: gateReadStartedAt,
                     ...seqField,
+                    ...epochField,
                   })
                 }
               } else if (st2.pendingApprovals[key]?.callId !== gate.call_id) {
@@ -7226,6 +7239,7 @@ export function RunHubMirror() {
                   convKey: key,
                   openedAt: gateReadStartedAt,
                   ...seqField,
+                  ...epochField,
                 })
               }
             }
@@ -11026,6 +11040,10 @@ export function Composer({
           // newest install (mirrors the remote recovery lane).
           const gateTapeSeq = (gate as { tape_seq?: number }).tape_seq
           const seqField = typeof gateTapeSeq === 'number' ? { tapeSeq: gateTapeSeq } : {}
+          // #1245 epoch scoping: the snapshot carries the backend
+          // epoch - the recovered card rides it so the sequence
+          // guard stays epoch-scoped.
+          const epochField = res.epoch ? { tapeEpoch: res.epoch } : {}
           if (gate.kind === 'plan') {
             stC.setPendingPlanApproval({
               callId: gate.call_id,
@@ -11033,6 +11051,7 @@ export function Composer({
               convKey: key,
               openedAt: gateReadStartedAt,
               ...seqField,
+              ...epochField,
             })
           } else {
             stC.setPendingApproval({
@@ -11042,6 +11061,7 @@ export function Composer({
               convKey: key,
               openedAt: gateReadStartedAt,
               ...seqField,
+              ...epochField,
             })
           }
         // (A null registration deliberately does NOT clear a held

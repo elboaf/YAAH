@@ -982,6 +982,79 @@ describe('gate replay rejection (#1245)', () => {
     expect(p.tapeSeq).toBe(12)
   })
 
+  it('same-epoch older-seq replays stay rejected - the epoch stamp never widens the guard', () => {
+    const st = useAgent.getState()
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'approval_request', name: 'bash', call_id: 'call-a', args: { cmd: 'rm -rf /tmp/a' }, tape_seq: 10, epoch: 'e1' }, '5'))
+    st.syncTapeGate(gateActionForEvent({ type: 'approval_decision', call_id: 'call-a' }, '5'))
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'approval_request', name: 'write_file', call_id: 'call-b', args: { path: 'b.txt' }, tape_seq: 12, epoch: 'e1' }, '5'))
+    expect(useAgent.getState().pendingApprovals['5']?.callId).toBe('call-b')
+
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'approval_request', name: 'bash', call_id: 'call-a', args: { cmd: 'rm -rf /tmp/a' }, tape_seq: 10, epoch: 'e1' }, '5'))
+    // Same epoch, older sequence: still rejected - B's card is untouched.
+    const b = useAgent.getState().pendingApprovals['5']
+    expect(b.callId).toBe('call-b')
+    expect(b.tapeSeq).toBe(12)
+    expect(b.tapeEpoch).toBe('e1')
+  })
+
+  it('cross-epoch older-seq replays install - a new backend epoch replaces the stale card', () => {
+    const st = useAgent.getState()
+    // The stale card came from the OLD backend instance (epoch 'e1',
+    // seq 12). The backend restarted - sequences start over - and the
+    // new instance's gate (epoch 'e2', seq 3) must install even though
+    // its sequence is OLDER: the sequence guard is scoped to one epoch.
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'approval_request', name: 'write_file', call_id: 'call-b', args: { path: 'b.txt' }, tape_seq: 12, epoch: 'e1' }, '5'))
+    st.syncTapeGate(gateActionForEvent({ type: 'approval_decision', call_id: 'call-b' }, '5'))
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'approval_request', name: 'bash', call_id: 'call-a', args: { cmd: 'rm -rf /tmp/a' }, tape_seq: 3, epoch: 'e2' }, '5'))
+    expect(useAgent.getState().pendingApprovals['5']?.callId).toBe('call-a')
+
+    // A DEFINED-and-different epoch always allows the install - even in
+    // the reverse direction (an 'e1' frame arriving while an 'e2' card
+    // holds the seat still replaces it: one epoch defined on one side
+    // is not a same-epoch comparison).
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'approval_request', name: 'write_file', call_id: 'call-b', args: { path: 'b.txt' }, tape_seq: 12, epoch: 'e1' }, '5'))
+    expect(useAgent.getState().pendingApprovals['5']?.callId).toBe('call-b')
+
+    // The new epoch's card installs again, and the card carries the
+    // epoch stamp (tapeEpoch) alongside the sequence.
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'approval_request', name: 'bash', call_id: 'call-a', args: { cmd: 'rm -rf /tmp/a' }, tape_seq: 3, epoch: 'e2' }, '5'))
+    const a = useAgent.getState().pendingApprovals['5']
+    expect(a.callId).toBe('call-a')
+    expect(a.args).toEqual({ cmd: 'rm -rf /tmp/a' })
+    expect(a.tapeSeq).toBe(3)
+    expect(a.tapeEpoch).toBe('e2')
+  })
+
+  it('cross-epoch older-seq replays install on the plan lane too', () => {
+    const st = useAgent.getState()
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'tool_start', name: 'exit_plan', call_id: 'plan-b', args: { plan: 'new plan' }, tape_seq: 12, epoch: 'e1' }, '5'))
+    st.syncTapeGate(gateActionForEvent({ type: 'tool_result', name: 'exit_plan', call_id: 'plan-b' }, '5'))
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'tool_start', name: 'exit_plan', call_id: 'plan-a', args: { plan: 'old plan' }, tape_seq: 3, epoch: 'e2' }, '5'))
+    expect(useAgent.getState().pendingPlanApprovals['5']?.callId).toBe('plan-a')
+
+    // Same rule on the plan lane: a defined-and-different epoch always
+    // installs, in both directions.
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'tool_start', name: 'exit_plan', call_id: 'plan-b', args: { plan: 'new plan' }, tape_seq: 12, epoch: 'e1' }, '5'))
+    expect(useAgent.getState().pendingPlanApprovals['5']?.callId).toBe('plan-b')
+    st.syncTapeGate(gateActionForEvent(
+      { type: 'tool_start', name: 'exit_plan', call_id: 'plan-a', args: { plan: 'old plan' }, tape_seq: 3, epoch: 'e2' }, '5'))
+    const a = useAgent.getState().pendingPlanApprovals['5']
+    expect(a.callId).toBe('plan-a')
+    expect(a.plan).toBe('old plan')
+    expect(a.tapeSeq).toBe(3)
+    expect(a.tapeEpoch).toBe('e2')
+  })
+
   it('clear ops stay unconditional - a replayed decision still clears', () => {
     const st = useAgent.getState()
     st.syncTapeGate(gateActionForEvent(
