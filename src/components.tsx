@@ -3440,7 +3440,7 @@ export function RemoteTranscriptDialog({
       // releases the send (finding #3), or the incomplete live buffer
       // overwrites the owner's transcript.
       let hubDroppedDuringSend = false
-      const offReconnect = hubOnReconnect(() => { hubDroppedDuringSend = true })
+      const offReconnect = hubOnReconnect(() => { hubDroppedDuringSend = true }, { onWake: false })
     // #1229 review round 18 (CodeRabbit major): this send's ONE
     // cleanup - invalidate its listeners, release its seat at most
     // once. The unmount and the finally both route through

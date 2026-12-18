@@ -138,15 +138,20 @@ export function consumerSeatsForTests(conversationId: HubKey): number {
 // (re)connect that followed a DROP - it re-pulls the open conversation's
 // state from REST so a run that ended while the socket was down does
 // not leave a stale thinking status or a half-rendered placeholder.
-const reconcileCallbacks = new Set<() => void>()
+// #1204 (F4): a subscriber can opt OUT of waking - a wake is not a drop,
+// so a listener that reads a wake as a drop (the remote-send seat) must
+// not ride hubForceReconcile. Existing subscribers default to onWake.
+type ReconcileEntry = { fn: () => void; wake: boolean }
+const reconcileCallbacks = new Map<() => void, ReconcileEntry>()
 
-export function hubOnReconnect(fn: () => void): () => void {
-  reconcileCallbacks.add(fn)
+export function hubOnReconnect(fn: () => void, opts?: { onWake?: boolean }): () => void {
+  reconcileCallbacks.set(fn, { fn, wake: opts?.onWake ?? true })
   return () => reconcileCallbacks.delete(fn)
 }
 
-function fireReconcile() {
-  for (const fn of [...reconcileCallbacks]) {
+function fireReconcile(reason: 'drop' | 'wake' = 'drop') {
+  for (const { fn, wake } of [...reconcileCallbacks.values()]) {
+    if (reason === 'wake' && !wake) continue
     try {
       fn()
     } catch {
@@ -162,9 +167,46 @@ function fireReconcile() {
  *  hook in App.tsx calls this through the same entry point: fire the
  *  mirror's reconcilers so the open conversation reattaches to backend
  *  truth (tape catch-up for a live run, terminal state for an ended
- *  one). No-op when no reconciler is registered. */
+ *  one). No-op when no reconciler is registered.
+ *  #1204 (F2/F3 liveness): a wake on an open-but-SILENT socket must not
+ *  rely on a single fire - re-fire on a 2s interval up to 5 attempts,
+ *  stopping early once a frame has been delivered since the wake. The
+ *  reason is 'wake': drop-only subscribers (the remote-send seat, F4)
+ *  never ride it. */
+const WAKE_RECONCILE_INTERVAL_MS = 2000
+const WAKE_RECONCILE_MAX_ATTEMPTS = 5
+let wakeTimer: number | null = null
+/** Liveness marker: when the last run_event frame was delivered. A wake
+ *  loop re-fires until a frame lands after the wake, then stops. */
+let lastFrameAt = 0
+
 export function hubForceReconcile(): void {
-  fireReconcile()
+  const wakeAt = lastFrameAt
+  // A repeated wake resets the window: any prior loop is cleared first.
+  if (wakeTimer !== null) {
+    window.clearInterval(wakeTimer)
+    wakeTimer = null
+  }
+  fireReconcile('wake')
+  let attempts = 1
+  if (lastFrameAt > wakeAt) return
+  wakeTimer = window.setInterval(() => {
+    if (lastFrameAt > wakeAt || attempts >= WAKE_RECONCILE_MAX_ATTEMPTS) {
+      if (wakeTimer !== null) {
+        window.clearInterval(wakeTimer)
+        wakeTimer = null
+      }
+      return
+    }
+    attempts += 1
+    fireReconcile('wake')
+    if (lastFrameAt > wakeAt) {
+      if (wakeTimer !== null) {
+        window.clearInterval(wakeTimer)
+        wakeTimer = null
+      }
+    }
+  }, WAKE_RECONCILE_INTERVAL_MS)
 }
 
 function connect() {
@@ -197,7 +239,7 @@ function connect() {
     // live tail; it never replays what the socket missed).
     if (droppedSinceOpen) {
       droppedSinceOpen = false
-      fireReconcile()
+      fireReconcile('drop')
     }
   }
   socket.onmessage = (ev) => {
@@ -296,6 +338,9 @@ export function hubOnEvent(listener: RunHubListener): () => void {
  *  seam below (the socket layer is stubbed in tests - no real
  *  WebSocket). */
 function deliverRunEvent(frame: RunHubFrame) {
+  // #1204 (F2): every delivered frame stamps liveness - a wake loop
+  // re-firing behind a silent socket stops as soon as a frame lands.
+  lastFrameAt = Date.now()
   for (const listener of [...listeners]) {
     try {
       listener(frame)
@@ -314,7 +359,9 @@ export function hubDeliverForTests(frame: RunHubFrame) {
  *  stubbed in tests, so a drop-and-reconnect (the reconcile trigger)
  *  has no real onclose/onopen to ride. */
 export function hubReconnectForTests() {
-  fireReconcile()
+  // 'drop' semantics: a test-driven reconnect stands in for the real
+  // onclose/onopen drop path - every subscriber rides it.
+  fireReconcile('drop')
 }
 
 /** Test seam: deliver one ACK frame (subscribe/unsubscribe) to every
@@ -344,6 +391,12 @@ export function hubResetForTests() {
   connecting = false
   subscribed.clear()
   consumers.clear()
+  // #1204 (F2): a reset also ends any in-flight wake re-fire window -
+  // the module-level interval must not outlive the test that opened it.
+  if (wakeTimer !== null) {
+    window.clearInterval(wakeTimer)
+    wakeTimer = null
+  }
   sentFramesForTests.length = 0
   wanted.clear()
   listeners.clear()

@@ -331,4 +331,63 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
     document.dispatchEvent(new Event('visibilitychange'))
   })
+
+  it('f. F2 liveness pin: an open-but-silent socket still re-pulls the tape after a wake (bounded re-fire)', async () => {
+    const useAgent = await mountMirror()
+    const key = '42'
+    tapeSnapshot = { running: true, offset: 1, epoch: 'silent-run', events: [thinking(1, ' silent-tail')] }
+
+    const { hubForceReconcile } = await import('./runHub')
+    hubForceReconcile()
+
+    // The wake fires immediately: the first pull resumes from the cursor.
+    await until(() => tapeCalls.length >= 1)
+    const firstPulls = tapeCalls.length
+    // A frame delivered DURING the first reconcile would end the window
+    // legitimately - none is: the socket stays silent for this test.
+    // The bounded liveness loop must re-fire (2s interval) until the
+    // window closes - MORE pulls than the single fire alone produce.
+    // 5 attempts × 2s bound the wait; 7s comfortably covers attempt 2.
+    await until(() => tapeCalls.length > firstPulls, 7000)
+    expect(tapeCalls.length).toBeGreaterThan(firstPulls)
+  })
+
+  it('f2. F2 stop pin: a delivered frame ends the wake window - the pull count stabilizes', async () => {
+    const useAgent = await mountMirror()
+    const key = '42'
+    tapeSnapshot = { running: true, offset: 1, epoch: 'stop-run', events: [thinking(1, ' stop-tail')] }
+
+    const { hubForceReconcile, hubDeliverForTests } = await import('./runHub')
+    hubForceReconcile()
+
+    // The first pull lands, then a frame is delivered - liveness stamps
+    // and the window must close: no further re-fire pulls.
+    await until(() => tapeCalls.length >= 1)
+    hubDeliverForTests({ type: 'run_event', conversation_id: 42, event: { type: 'text', text: ' liveness-frame' }, tape_seq: 2 })
+    await new Promise((r) => setTimeout(r, 50))
+    const settled = tapeCalls.length
+    // Across more than one 2s interval window: nothing new re-fires.
+    await new Promise((r) => setTimeout(r, 2500))
+    expect(tapeCalls.length).toBe(settled)
+  })
+
+  it('f3. F4 pin: {onWake:false} listeners ride drops/reconnects but never wakes; default listeners ride both', async () => {
+    const { hubOnReconnect, hubForceReconcile, hubReconnectForTests } = await import('./runHub')
+    let wakeBlindCalls = 0
+    let defaultCalls = 0
+    hubOnReconnect(() => { wakeBlindCalls += 1 }, { onWake: false })
+    hubOnReconnect(() => { defaultCalls += 1 })
+
+    // A wake (hubForceReconcile): the drop-only listener stays silent,
+    // the default subscriber reconciles.
+    hubForceReconcile()
+    expect(wakeBlindCalls).toBe(0)
+    expect(defaultCalls).toBe(1)
+
+    // A drop-driven reconnect (hubReconnectForTests): BOTH ride it -
+    // the reason parameter never weakens the drop path.
+    hubReconnectForTests()
+    expect(wakeBlindCalls).toBe(1)
+    expect(defaultCalls).toBe(2)
+  })
 })
