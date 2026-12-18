@@ -1109,10 +1109,12 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     } as never)
     vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
-    // Re-check once the run has SETTLED: the card must still be what
-    // the earlier assertion pinned - a later read or drain clearing it
-    // would otherwise slip past a point-in-time check.
-    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('live-1')
+    // Re-check once the run has SETTLED: the terminal retire (#1245,
+    // the terminal branch's post-drain question-lane clear) retires the
+    // card with the run - the round-21 pin is the MID-FLIGHT survival
+    // assertions above (the stale live read never cleared it); at the
+    // settle the run is over and no card may survive it.
+    expect(useAgent.getState().pendingQuestions['9']).toBeUndefined()
   }, 30000)
 
   // #1245 round 21 (CodeRabbit): cancellation WINS over the settling
@@ -1201,6 +1203,11 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
 
     // The recovery read has gone out (resReadAt is behind the card).
     await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+    // #1245 (CodeRabbit): advance the clock before releasing the held
+    // read - if the drain-time lane clear and resReadAt land in the
+    // same millisecond the strict '>' comparison cannot see the
+    // regression the test pins.
+    vi.advanceTimersByTime(10)
 
     // The snapshot carries A's DECISION frame (the drain clears the
     // lane) and B's registration. The clear lands during the catch-up
@@ -1228,6 +1235,94 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     } as never)
     vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+  }, 30000)
+
+  // #1245 (CodeRabbit): the terminal branch's question-lane clear must
+  // run AFTER the catch-up drain - a missed ask drained while the run is
+  // still LIVE installs a card (syncTapeQuestion), the card survives into
+  // the terminal read (its tail is empty - the events already drained, so
+  // nothing in the drain clears the lane), and the settle's post-drain
+  // clear is the only thing that retires it. (A replayed ask INSIDE a
+  // terminal read cannot strand a card either: the terminal branch drains
+  // only the events AFTER the terminal frame, so that replay never
+  // re-syncs.)
+  it('the terminal drain cannot strand a replayed ask_user card', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // Each tape read HELD until the test releases it - a QUEUE of
+    // resolvers (the pendingMsgReleases shape): read #1 answers the
+    // recovery poll's first read while the run is LIVE, read #2 the
+    // next read with the terminal snapshot.
+    const tapeReleases: Array<(v: unknown) => void> = []
+    vi.mocked(getAgentTape).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          tapeReleases.push(resolve)
+        }) as never,
+    )
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // The live path delivered the done frame FIRST - the send is in the
+    // recovery poll with its first tape read still held.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 1 })
+    })
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+
+    // A live question-lane write lands DURING the read's flight (the
+    // request-start stamp reads newer than resReadAt), so the read's null
+    // pending_question snapshot cannot clear the lane - the drain's own
+    // install owns the card (the stale-read contract, components.tsx).
+    vi.advanceTimersByTime(10)
+    act(() => {
+      useAgent.getState().setPendingQuestion({
+        callId: 'live-probe',
+        question: 'in flight',
+        options: [],
+        convKey: '9',
+      })
+    })
+
+    // Read #1 answers while the tape still reports the run LIVE: its
+    // drain replays the missed ask frame and syncTapeQuestion INSTALLS
+    // the card - the drain-installed pin (no outcome, no terminal).
+    await act(async () => {
+      tapeReleases.shift()!({
+        running: true,
+        offset: 0,
+        events: [askStart(2, 'missed-ask', 'Which option?')],
+        pending_question: null,
+        pending_gate: null,
+      })
+    })
+    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'missed-ask', 8000)
+
+    // Read #2 answers with the TERMINAL snapshot: an EMPTY tail (the
+    // events already drained), so nothing the drain syncs clears the
+    // lane - the settle's post-drain question-lane clear must retire
+    // the card. The poll's cadence fires the second read after 5s.
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.advanceTimersByTime(5100)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 2, 8000)
+    await act(async () => {
+      tapeReleases.shift()!({
+        running: false,
+        offset: 0,
+        events: [],
+        outcome: { type: 'done' },
+        pending_question: null,
+        pending_gate: null,
+      })
+    })
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000)
+
+    // The run settled through the terminal branch, and the question lane
+    // for the key ends EMPTY: the clear runs AFTER the drain, so the
+    // drain-installed card cannot survive the run.
+    expect(useAgent.getState().pendingQuestions['9']).toBeUndefined()
   }, 30000)
 })
 

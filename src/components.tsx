@@ -11209,6 +11209,12 @@ export function Composer({
       const st = useAgent.getState()
       st.setPendingApproval((a) => (a && a.convKey === key && (a.openedAt ?? Infinity) <= resReadAt ? null : a))
       st.setPendingPlanApproval((pl) => (pl && pl.convKey === key && (pl.openedAt ?? Infinity) <= resReadAt ? null : pl))
+      // #1245 (CodeRabbit): the question-lane clear runs AFTER the
+      // drain - the drain can replay a missed ask frame and
+      // syncTapeQuestion would reinstall a card the live done
+      // already cleared; running after the drain, the replay cannot
+      // strand a card for a run that is over.
+      st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
       // #1229 review round 16 (CodeRabbit, components.tsx:10765): apply
       // the terminal OUTCOME the missed frames carried - a fatal error
       // missed live still restores its message and the Resume action
