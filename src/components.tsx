@@ -3500,7 +3500,23 @@ export function RemoteTranscriptDialog({
               try {
                 const tape = await getRemoteDeviceTape(hostId, conversationId, 0)
                 if (!streamingRef.current) { reconciling = false; return }
-                if (tape.running) {
+                // #1229 review round 19 (CodeRabbit major): `running:`
+                // true` ALONE is not proof of a successor. The driver
+                // records the terminal outcome BEFORE its finally
+                // settles the tape, so a client that reads the tape
+                // inside that window sees running:true WITH the
+                // outcome recorded. A successor cannot exist yet
+                // either: the claim registry holds the key until the
+                // driver's finally released it (admit refuses while
+                // the claim lives), and the rearm replaces the buffer
+                // object - clearing the recorded outcome - only after
+                // that. A recorded outcome therefore belongs to THIS
+                // send's run: reconcile the committed transcript
+                // instead of taking the early exit and saving the
+                // partial live buffer. Only a running tape WITHOUT an
+                // outcome (a confirmed successor re-arming the key)
+                // releases.
+                if (tape.running && !tape.outcome) {
                   reconciling = false
                   hubDroppedDuringSend = false
                   window.clearInterval(check)

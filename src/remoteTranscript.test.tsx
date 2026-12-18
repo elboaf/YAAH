@@ -584,4 +584,84 @@ describe('remote turn composer (#110)', () => {
     expect(unsubscribeFramesForTests()).toHaveLength(unsubscribesBefore + 1)
     expect(wantedForTests().has(key)).toBe(false)
   }, 30000)
+
+  // #1229 review round 19 (CodeRabbit major, components.tsx reconcile
+  // exit): `running: true` AFTER the done is NOT proof of a successor.
+  // The driver records the terminal outcome before its finally settles
+  // the tape, and a successor cannot exist yet (the claim registry
+  // holds the key until that finally released it). A tape read inside
+  // that window carries running:true WITH the outcome - the old early
+  // exit released the send there and saved the partial live buffer
+  // over the owner's transcript. The reconcile must reload the
+  // committed rows instead; only a running tape WITHOUT an outcome
+  // releases.
+  // Harness note: this case runs under fake timers like the suite's
+  // other recovery tests - the recovery window is a REAL 5s wall-clock
+  // gate that the wait loop's Date.now() reads, and a real-timer test
+  // loses the race against waitFor's own polling (observed red).
+  it('a running tape that already records the terminal outcome reconciles instead of early-exiting', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    getRemoteDeviceTape.mockResolvedValue({ running: true, offset: 0, events: [], pending_question: null })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+
+    // The socket drops and reconnects BEFORE the terminal frame, and
+    // the terminal frame itself is missed: the wait's terminal exit
+    // never fires - only the 5s recovery reads the tape.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: { type: 'text', text: 'working' } })
+    })
+    await screen.findByText('working')
+    await act(async () => {
+      hubReconnectForTests()
+    })
+
+    // The owner's tape is read in the driver's settle window: still
+    // running, but the terminal outcome is already recorded.
+    getRemoteDeviceTape.mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [{ type: 'done' }],
+      outcome: { type: 'done' },
+    })
+    getRemoteDeviceMessages.mockResolvedValue([
+      row('earlier message'),
+      { ...row('terminal text from the owner'), role: 'assistant' },
+    ])
+
+    // The recovery reconciles: the committed rows land and the send
+    // settles - it did NOT release on `running: true` alone.
+    await waitFor(() => {
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
+    }, { timeout: 20000 })
+    await waitFor(() => {
+      expect(getRemoteDeviceMessages.mock.calls.filter((c) => String(c[0]) === 'host-a' && String(c[1]) === '7').length)
+        .toBeGreaterThanOrEqual(2)
+    }, { timeout: 20000 })
+    expect(useRemoteConversations.getState().transcripts[remoteConversationKey('host-a', '7')]
+      ?.some((m) => m.content === 'terminal text from the owner')).toBe(true)
+    vi.useRealTimers()
+  }, 40000)
 })
