@@ -785,4 +785,78 @@ describe('remote turn composer (#110)', () => {
     }, { timeout: 20000 })
     expect(tapeCalls).toBe(2)
   }, 40000)
+
+  // #1229 review round 19 (CodeRabbit minor, 4969709059, bot follow-up):
+  // a SUCCESSFUL periodic read before the terminal `done` frame - the
+  // periodic lane settles the send on its own, and the late `done` is
+  // inert (the wait resolved, the loop is gone). The immediate first
+  // terminal attempt is pinned by the rejected-read test above (it
+  // fires on the frame, not on the next tick); this case pins the
+  // periodic side of the shared clock. Conversation 17 (not 7): the
+  // suite's earlier tests can leave a live wait loop keyed on 7 - a
+  // separate conversation key keeps this case free of that leak.
+  it('a successful periodic read before the terminal frame settles the send and the late done is inert', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    getRemoteDeviceTape.mockResolvedValue({ running: false, offset: 0, events: [], pending_question: null })
+    getRemoteDeviceMessages.mockResolvedValue([
+      row('earlier message'),
+      { ...row('terminal text from the owner'), role: 'assistant' },
+    ])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    const key17 = remoteHubKey('host-a', '17')
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="17" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: key17 })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    // The drop arms the terminal-exit lane; NO terminal frame yet - the
+    // periodic recovery's 5s window opens and its read SUCCEEDS.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key17, event: { type: 'text', text: 'working' } })
+    })
+    await act(async () => {
+      hubReconnectForTests()
+    })
+    // The periodic reconcile settles the send WITHOUT any terminal
+    // frame: the owner's rows land and the status goes idle. The
+    // messages count is measured from the send boundary (the dialog's
+    // initial load also reads the rows), so the recovery's reload is
+    // the +1 over the mount-time read.
+    const msgsAtSend = getRemoteDeviceMessages.mock.calls.length
+    await waitFor(() => {
+      expect(getRemoteDeviceMessages.mock.calls.length).toBeGreaterThan(msgsAtSend)
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '17')]).toBe('idle')
+    }, { timeout: 30000 })
+    // The tape was read by the PERIODIC lane.
+    const tapeReads = getRemoteDeviceTape.mock.calls.length
+    expect(tapeReads).toBeGreaterThanOrEqual(1)
+    // The terminal `done` lands LATE - the wait already resolved and
+    // the loop is gone. It must not re-open anything, re-reconcile, or
+    // flip the status; the reads stay at the periodic lane's.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key17, event: { type: 'done' } })
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 500))
+    })
+    expect(getRemoteDeviceTape.mock.calls.length).toBe(tapeReads)
+    expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '17')]).toBe('idle')
+  }, 40000)
 })
