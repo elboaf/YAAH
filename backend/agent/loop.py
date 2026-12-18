@@ -6933,7 +6933,18 @@ async def _run_agent_claimed(
                         # becomes the model's imitation template (it
                         # names the correct next move explicitly).
                         _lg_state.note_denied()
-                        result = {"error": _lg_state.deny_message(_lg_verdict or {})}
+                        # #1245 re-review (CodeRabbit minor): the
+                        # ENFORCEMENT verdict describes the denial (a
+                        # period-2 denial's detection verdict is None
+                        # on the firing step - the old shape gave the
+                        # model identical-call wording with a "?"
+                        # count). The spawn path already passes the
+                        # enforcement verdict; this is its twin.
+                        result = {
+                            "error": _lg_state.deny_message(
+                                _lg_act_verdict or _lg_verdict or {}
+                            )
+                        }
                         duration_ms = 0
                     elif name == "ask_user":
                         if policy is not None and not allow_ask_user:

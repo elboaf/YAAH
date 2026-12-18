@@ -189,6 +189,9 @@ export interface PendingApproval {
    *  that began before a live frame landed must not replace or clear
    *  the newer live card - the question lane's guard, mirrored. */
   openedAt?: number
+  /** #1245 re-review: the tape sequence of the gate's frame - a
+   *  replayed older set must not overwrite a newer installed card. */
+  tapeSeq?: number
 }
 
 /** The agent's exit_plan call waiting for approval under plan mode. The run
@@ -201,6 +204,9 @@ export interface PendingPlanApproval {
   /** #1229 review round 16: install recency (Date.now()). Same
    *  stale-read guard as PendingApproval.openedAt. */
   openedAt?: number
+  /** #1245 re-review: the tape sequence of the gate's frame (mirrors
+   *  PendingApproval.tapeSeq). */
+  tapeSeq?: number
 }
 
 interface AgentState {
@@ -630,8 +636,8 @@ export type TapeQuestionAction =
  *  retires the conversation's card (the decision frame, a tool_result,
  *  or a terminal event). */
 export type TapeGateAction =
-  | { op: 'set-approval'; callId: string; tool: string; args: Record<string, unknown>; convKey: string }
-  | { op: 'set-plan'; callId: string; plan: string; convKey: string }
+  | { op: 'set-approval'; callId: string; tool: string; args: Record<string, unknown>; convKey: string; tapeSeq?: number }
+  | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number }
   | { op: 'clear'; convKey: string }
 
 export function tapeQuestionAction(
@@ -685,15 +691,21 @@ export function gateActionForEvent(
     name?: string
     call_id?: string
     args?: unknown
+    tape_seq?: number
   },
   convKey: string,
 ): TapeGateAction | null {
+  // #1245 re-review (CodeRabbit, unverified finding): the frame's tape
+  // sequence rides through so syncTapeGate can reject a REPLAYED older
+  // gate install over a newer live card (the call-id guard alone lets
+  // an older frame with a different callId overwrite the newer one).
+  const tapeSeq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
   if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
     return { op: 'clear', convKey }
   }
   if (ev.type === 'tool_start' && ev.name === 'exit_plan') {
     const a = (ev.args ?? {}) as { plan?: string }
-    return { op: 'set-plan', callId: ev.call_id ?? '', plan: a.plan ?? '', convKey }
+    return { op: 'set-plan', callId: ev.call_id ?? '', plan: a.plan ?? '', convKey, ...(tapeSeq !== undefined ? { tapeSeq } : {}) }
   }
   if (ev.type === 'approval_request') {
     return {
@@ -702,6 +714,7 @@ export function gateActionForEvent(
       tool: ev.name ?? 'tool',
       args: (ev.args ?? {}) as Record<string, unknown>,
       convKey,
+      ...(tapeSeq !== undefined ? { tapeSeq } : {}),
     }
   }
   if (ev.type === 'approval_decision' || (ev.type === 'tool_result' && ev.name === 'exit_plan')) {
@@ -961,16 +974,40 @@ export const useAgent = create<AgentState>((set, get) => ({
       set((s) => {
         const existing = s.pendingApprovals[action.convKey]
         if (existing?.callId === action.callId) return {}
+        // #1245 re-review (CodeRabbit, unverified finding): a REPLAYED
+        // older gate frame must not overwrite a newer installed card -
+        // the call-id guard alone lets an older frame with a different
+        // callId replace the newer one. Compare the frames' tape
+        // sequences when both are known; a sequence-less install (no
+        // tape_seq on the frame) keeps the old behavior.
+        if (
+          existing &&
+          typeof action.tapeSeq === 'number' &&
+          typeof existing.tapeSeq === 'number' &&
+          action.tapeSeq <= existing.tapeSeq
+        ) {
+          return {}
+        }
         return { pendingApprovals: applyPending(s.pendingApprovals, {
           callId: action.callId, tool: action.tool, args: action.args, convKey: action.convKey,
+          ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
         }) }
       })
     } else if (action.op === 'set-plan') {
       set((s) => {
         const existing = s.pendingPlanApprovals[action.convKey]
         if (existing?.callId === action.callId) return {}
+        if (
+          existing &&
+          typeof action.tapeSeq === 'number' &&
+          typeof existing.tapeSeq === 'number' &&
+          action.tapeSeq <= existing.tapeSeq
+        ) {
+          return {}
+        }
         return { pendingPlanApprovals: applyPending(s.pendingPlanApprovals, {
           callId: action.callId, plan: action.plan, convKey: action.convKey,
+          ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
         }) }
       })
     } else {

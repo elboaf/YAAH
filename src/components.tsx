@@ -3672,12 +3672,18 @@ export function RemoteTranscriptDialog({
                   const liveGateNewer = (stg.pendingApprovals[remoteKey] ? (stg.pendingApprovals[remoteKey].openedAt ?? Infinity) : 0) > gateReadStartedAt || (stg.pendingPlanApprovals[remoteKey] ? (stg.pendingPlanApprovals[remoteKey].openedAt ?? Infinity) : 0) > gateReadStartedAt
                   if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
                     recoveredGateCallId = gate.call_id
+                    // #1245 re-review: the registration's tape sequence
+                    // rides the card - a replayed older snapshot must
+                    // not stamp the recovered card as the newest one.
+                    const gateTapeSeq = (gate as { tape_seq?: number }).tape_seq
+                    const seqField = typeof gateTapeSeq === 'number' ? { tapeSeq: gateTapeSeq } : {}
                     if (gate.kind === 'plan') {
                       if (stg.pendingPlanApprovals[remoteKey]?.callId !== gate.call_id) {
                         stg.setPendingPlanApproval({
                           callId: gate.call_id,
                           plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
                           convKey: remoteKey,
+                          ...seqField,
                         })
                       }
                     } else if (stg.pendingApprovals[remoteKey]?.callId !== gate.call_id) {
@@ -3686,6 +3692,7 @@ export function RemoteTranscriptDialog({
                         tool: gate.tool ?? 'tool',
                         args: (gate.args ?? {}) as Record<string, unknown>,
                         convKey: remoteKey,
+                        ...seqField,
                       })
                     }
                   }
@@ -7189,6 +7196,10 @@ export function RunHubMirror() {
             const gateReadStartedAt = Date.now()
             const liveGateNewer = (st2.pendingApprovals[key] ? (st2.pendingApprovals[key].openedAt ?? Infinity) : 0) > gateReadStartedAt || (st2.pendingPlanApprovals[key] ? (st2.pendingPlanApprovals[key].openedAt ?? Infinity) : 0) > gateReadStartedAt
             if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
+              // #1245 re-review: the registration's tape sequence rides
+              // the card (mirrors the other two recovery lanes).
+              const gateTapeSeq = (gate as { tape_seq?: number }).tape_seq
+              const seqField = typeof gateTapeSeq === 'number' ? { tapeSeq: gateTapeSeq } : {}
               if (gate.kind === 'plan') {
                 if (st2.pendingPlanApprovals[key]?.callId !== gate.call_id) {
                   st2.setPendingPlanApproval({
@@ -7196,6 +7207,7 @@ export function RunHubMirror() {
                     plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
                     convKey: key,
                     openedAt: gateReadStartedAt,
+                    ...seqField,
                   })
                 }
               } else if (st2.pendingApprovals[key]?.callId !== gate.call_id) {
@@ -7205,6 +7217,7 @@ export function RunHubMirror() {
                   args: (gate.args ?? {}) as Record<string, unknown>,
                   convKey: key,
                   openedAt: gateReadStartedAt,
+                  ...seqField,
                 })
               }
             }
@@ -11000,12 +11013,18 @@ export function Composer({
         const existingPlan = stC.pendingPlanApprovals[key]
         const liveGateNewer = (existingGate ? (existingGate.openedAt ?? Infinity) : 0) > gateReadStartedAt || (existingPlan ? (existingPlan.openedAt ?? Infinity) : 0) > gateReadStartedAt
         if (gate && typeof gate.call_id === 'string' && gate.call_id && !liveGateNewer) {
+          // #1245 re-review: the registration's tape sequence rides the
+          // card so a replayed older snapshot cannot masquerade as the
+          // newest install (mirrors the remote recovery lane).
+          const gateTapeSeq = (gate as { tape_seq?: number }).tape_seq
+          const seqField = typeof gateTapeSeq === 'number' ? { tapeSeq: gateTapeSeq } : {}
           if (gate.kind === 'plan') {
             stC.setPendingPlanApproval({
               callId: gate.call_id,
               plan: ((gate.args ?? {}) as { plan?: string }).plan ?? '',
               convKey: key,
               openedAt: gateReadStartedAt,
+              ...seqField,
             })
           } else {
             stC.setPendingApproval({
@@ -11014,6 +11033,7 @@ export function Composer({
               args: (gate.args ?? {}) as Record<string, unknown>,
               convKey: key,
               openedAt: gateReadStartedAt,
+              ...seqField,
             })
           }
         // (A null registration deliberately does NOT clear a held

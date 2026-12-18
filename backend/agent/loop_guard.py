@@ -253,6 +253,11 @@ class LoopGuardState:
         # --- phase 2 (#1226) enforcement bookkeeping ---
         self._nudges_this_turn = 0   # tier 1 cap (per turn, ALL shapes)
         self._period2_nudged = False  # period-2 nudge cap (per run)
+        # #1245 re-review: the flag is reset when a run ENDS (narration,
+        # exemption, mutation, divergence, identical repeat) so a new
+        # run earns its own nudge - the meter still needs to know this
+        # turn fired one, so the counter carries the flush.
+        self._period2_nudged_this_turn = False
         # #1245 round 1 (CodeRabbit minor): the identical tier's narrate
         # chance is its OWN one-shot, not the shared turn counter - a
         # period-2 nudge must not consume it (the docstring's promise:
@@ -292,6 +297,12 @@ class LoopGuardState:
             self._streak = 0
             self._alt = 0
             self._period2_sig = None
+            # #1245 re-review (CodeRabbit minor): the period-2 nudge is
+            # a one-shot per RUN - narration ends the run, so a NEW
+            # alternation must earn its own nudge before any denial
+            # authorizes (the old shape let an earlier run's nudge
+            # deny an unnudged run at its first crossing).
+            self._period2_nudged = False
             self._silent_steps = 0
             self._sig_results.clear()
             self._sig_repair.clear()
@@ -446,6 +457,7 @@ class LoopGuardState:
         self._silent_steps = 0
         if shape == "period2":
             self._period2_nudged = True
+            self._period2_nudged_this_turn = True
         else:
             # #1245 round 1: the identical tier's own one-shot - a
             # period-2 nudge never consumes it.
@@ -514,10 +526,12 @@ class LoopGuardState:
             # ANSWER is new information, so whatever identical call
             # follows it is legitimate. Reset the shape counters; the
             # signature deque is left alone (exempt calls are never
-            # appended to it).
+            # appended to it). #1245 re-review: the period-2 nudge is
+            # per RUN - the exemption ends the run too.
             self._streak = 0
             self._alt = 0
             self._period2_sig = None
+            self._period2_nudged = False
             self._mutated = False
             self._sig_repair.clear()
             self._consec_denied = 0
@@ -535,10 +549,12 @@ class LoopGuardState:
         if name in MUTATING_TOOLS:
             # World changed: every counter resets (fix-and-verify
             # rhythm), and the signature history is dropped so the call
-            # AFTER the mutation starts clean too.
+            # AFTER the mutation starts clean too. #1245 re-review: the
+            # period-2 nudge is per RUN - a mutation ends it too.
             self._streak = 0
             self._alt = 0
             self._period2_sig = None
+            self._period2_nudged = False
             self._silent_steps = 0
             self._mutated = True
             self._sig_repair.clear()
@@ -560,9 +576,11 @@ class LoopGuardState:
             # branch BEFORE the identical ladder, denying the
             # #985-instructed repair retry and keeping the stop tier
             # unreachable. A true alternation never makes sig == prev1,
-            # so A,B,A,B is untouched.
+            # so A,B,A,B is untouched. #1245 re-review: the run ends
+            # here too - a later alternation earns its own nudge.
             self._alt = 0
             self._period2_sig = None
+            self._period2_nudged = False
             if (
                 sig in self._sig_repair
                 and self._sig_repair[sig] < int(self.cfg["repair_allowance"])
@@ -616,9 +634,12 @@ class LoopGuardState:
                     ),
                 }
         else:
+            # Divergent call: the alternation ended - #1245 re-review:
+            # a later one must earn its own nudge.
             self._streak = 0
             self._alt = 0
             self._period2_sig = None
+            self._period2_nudged = False
             self._last_identical = None
 
         self._prev.append(sig)
@@ -715,7 +736,7 @@ class LoopGuardState:
             "actions": {
                 "nudges": self._nudges_this_turn,
                 "period2_nudges": (
-                    1 if self._period2_nudged else 0
+                    1 if self._period2_nudged_this_turn else 0
                 ),
                 "denied_calls": self._denied_this_turn,
                 "recovered_after_nudge": self._recovered_after_nudge,

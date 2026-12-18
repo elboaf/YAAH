@@ -338,6 +338,36 @@ def test_deny_message_matches_the_period2_state():
     assert "unchanged result" in msg and "alternating" not in msg
 
 
+def test_period2_nudge_is_per_run_not_per_turn():
+    # #1245 re-review (CodeRabbit minor): narration ends the period-2
+    # run, so a NEW silent alternation must earn its OWN nudge before
+    # any denial authorizes - the old shape let an earlier run's nudge
+    # deny an unnudged run at its first crossing.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    C = bash("cat other.txt")
+    D = bash("grep -n todo TODO")
+    g = mk(level="full")
+    for i in range(6):
+        g.observe_step([A if i % 2 == 0 else B], "")
+    g.note_nudged("period2")
+    # The model narrates: classification AND the run's nudge reset.
+    g.observe_step([], "let me try a different approach")
+    assert g._period2_nudged is False
+    # A new silent C,D alternation: the FIRST crossing is a nudge,
+    # never a deny.
+    saw_nudge = False
+    for i in range(6):
+        g.observe_step([C if i % 2 == 0 else D], "")
+        act = g.pending_action()
+        if act is not None:
+            assert act["action"] == "narrate"
+            assert act["verdict"]["shape"] == "period2"
+            saw_nudge = True
+            g.note_nudged("period2")
+    assert saw_nudge
+
+
 def test_period2_nudge_does_not_consume_the_identical_nudge():
     # #1245 round 1 (CodeRabbit minor): the identical tier's narrate
     # chance is its own one-shot - a period-2 nudge must not eat it
@@ -548,6 +578,15 @@ async def test_period2_full_denies_after_nudge(tmp_path, monkeypatch):
     assert any(
         "Blocked by loop guard" in json.dumps(c) for c in calls[6:]
     )
+    # #1245 re-review (CodeRabbit minor): the denial text must carry
+    # the period-2 SHAPE through the real tool-loop deny path - the
+    # serial site passes the ENFORCEMENT verdict, not the (None)
+    # detection verdict, so no "?" count and no identical-call wording.
+    denied_text = next(
+        json.dumps(c) for c in calls[6:] if "Blocked by loop guard" in json.dumps(c)
+    )
+    assert "alternating" in denied_text, denied_text
+    assert "?" not in denied_text.split("Blocked by loop guard")[1][:120]
     # meter: one narrate + one deny step
     after = await loop_guard.read_meter()
     diff = meter_delta(meter_before, after)
