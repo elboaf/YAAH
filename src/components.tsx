@@ -3562,7 +3562,20 @@ export function RemoteTranscriptDialog({
             void getRemoteDeviceTape(hostId, conversationId, 0)
               .then((tape) => {
                 if (!streamingRef.current) return
-                if (tape.running) {
+                // #1229 review round 19 (CodeRabbit major, the reconcile
+                // exit's twin): the 5s recovery read has the same blind
+                // spot - `running: true` alone. The driver records the
+                // terminal outcome before its finally settles the tape,
+                // and a successor cannot exist in that window (the claim
+                // registry holds the key until the finally released it;
+                // the rearm that replaces the buffer - clearing the
+                // outcome - follows the release). A recorded outcome is
+                // this send's terminal: reload the committed transcript
+                // and settle instead of treating the read as "still
+                // running" and waiting for a frame that already
+                // happened. Only a running tape WITHOUT an outcome (a
+                // confirmed successor) keeps the wait alive.
+                if (tape.running && !tape.outcome) {
                   const pq = tape.pending_question
                   const existing = useAgent.getState().pendingQuestions[remoteKey]
                   if (pq && typeof pq.call_id === 'string' && pq.call_id) {

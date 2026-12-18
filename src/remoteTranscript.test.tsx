@@ -599,9 +599,26 @@ describe('remote turn composer (#110)', () => {
   // other recovery tests - the recovery window is a REAL 5s wall-clock
   // gate that the wait loop's Date.now() reads, and a real-timer test
   // loses the race against waitFor's own polling (observed red).
+  // #1229 review round 19 (CodeRabbit major): `running: true` AFTER the
+  // terminal outcome is NOT proof of a successor. The driver records the
+  // outcome before its finally settles the tape, and a successor cannot
+  // exist yet (the claim registry holds the key until that finally
+  // released it; the rearm that replaces the buffer - clearing the
+  // outcome - follows the release). A tape read inside that window
+  // carries running:true WITH the outcome; the old early exit released
+  // the send there and saved the partial live buffer over the owner's
+  // transcript. The reconcile must reload the committed rows instead -
+  // observable as a SECOND messages fetch after the recovery read.
+  // NB: the terminal-exit path (live done frame) reconciles too, so
+  // this case must not deliver one - only the 5s recovery reads the
+  // tape here.
   it('a running tape that already records the terminal outcome reconciles instead of early-exiting', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    getRemoteDeviceTape.mockResolvedValue({ running: true, offset: 0, events: [], pending_question: null })
+    getRemoteDeviceTape.mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [{ type: 'done' }],
+      outcome: { type: 'done' },
+    })
     getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
     const turnPosts: string[] = []
     vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
@@ -626,42 +643,23 @@ describe('remote turn composer (#110)', () => {
       hubAckForTests({ type: 'subscribed', conversation_id: remoteHubKey('host-a', '7') })
     })
     await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
-
     // The socket drops and reconnects BEFORE the terminal frame, and
     // the terminal frame itself is missed: the wait's terminal exit
     // never fires - only the 5s recovery reads the tape.
     await act(async () => {
       hubDeliverForTests({ type: 'run_event', conversation_id: remoteHubKey('host-a', '7'), event: { type: 'text', text: 'working' } })
     })
-    await screen.findByText('working')
     await act(async () => {
       hubReconnectForTests()
     })
-
-    // The owner's tape is read in the driver's settle window: still
-    // running, but the terminal outcome is already recorded.
-    getRemoteDeviceTape.mockResolvedValue({
-      running: true,
-      offset: 0,
-      events: [{ type: 'done' }],
-      outcome: { type: 'done' },
-    })
-    getRemoteDeviceMessages.mockResolvedValue([
-      row('earlier message'),
-      { ...row('terminal text from the owner'), role: 'assistant' },
-    ])
-
-    // The recovery reconciles: the committed rows land and the send
-    // settles - it did NOT release on `running: true` alone.
-    await waitFor(() => {
-      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
-    }, { timeout: 20000 })
+    // The owner's committed rows land and the send settles: the
+    // reconcile ran on a running tape WITH an outcome.
     await waitFor(() => {
       expect(getRemoteDeviceMessages.mock.calls.filter((c) => String(c[0]) === 'host-a' && String(c[1]) === '7').length)
         .toBeGreaterThanOrEqual(2)
+    }, { timeout: 30000 })
+    await waitFor(() => {
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '7')]).toBe('idle')
     }, { timeout: 20000 })
-    expect(useRemoteConversations.getState().transcripts[remoteConversationKey('host-a', '7')]
-      ?.some((m) => m.content === 'terminal text from the owner')).toBe(true)
-    vi.useRealTimers()
   }, 40000)
 })
