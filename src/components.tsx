@@ -11029,6 +11029,17 @@ export function Composer({
         }
       }
       if (res.running && !tapeResponseIsTerminal(res)) {
+        // Stale only when a live question-lane write landed during the
+        // request flight. Computed BEFORE the catch-up drain: the drain
+        // clears the lane when a missed decision event answers the
+        // question, and that clear would otherwise stamp AFTER
+        // resReadAt - the snapshot's own card (opened before the
+        // request) would read as stale and be skipped (CodeRabbit
+        // review of 1dad2906). The threshold is the REQUEST-START stamp
+        // (#1245 round 21): the old post-response capture could never
+        // see a mid-flight live write as newer (the remote lane's
+        // pre-request readStartedAt is the reference shape).
+        const questionSnapshotStale = (useAgent.getState().questionLaneAt[key] ?? 0) > resReadAt
         catchUp(useAgent.getState().tapeContiguousSeq(key))
         // The snapshot is authoritative for the question lane while the
         // run is live: restore the card the events missed, drop one
@@ -11038,16 +11049,9 @@ export function Composer({
         const pq = res.pending_question
         const existing = useAgent.getState().pendingQuestions[key]
         // #1229 review round 16 (bot additional comment, 3444): a
-        // snapshot read that began BEFORE this client's last question-
-        // lane write (the hub cleared A and opened B) is stale - it
-        // must not replace or clear the newer live card.
-        // #1245 round 21 (CodeRabbit): the REQUEST-START stamp - the
-        // old post-response capture could never see a mid-flight live
-        // write as newer (the remote lane's pre-request readStartedAt
-        // is the reference shape).
-        const qReadAt = resReadAt
-        const laneAt = useAgent.getState().questionLaneAt[key] ?? 0
-        const questionSnapshotStale = laneAt > qReadAt
+        // snapshot read that began BEFORE this client's last
+        // question-lane write is stale - it must not replace or clear
+        // the newer live card (see the pre-drain guard above).
         if (pq && typeof pq.call_id === 'string' && pq.call_id) {
           if ((!existing || existing.callId !== pq.call_id) && !questionSnapshotStale) {
             useAgent.getState().setPendingQuestion({

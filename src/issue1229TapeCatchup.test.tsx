@@ -1077,7 +1077,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // lane (pending_question null), LIVE. The live write stamped
     // AFTER this request went out: laneAt > resReadAt, the read is
     // stale - both the replace and the clear are skipped.
-    act(() => {
+    await act(async () => {
       releaseTape({
         running: true,
         offset: 0,
@@ -1086,11 +1086,13 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
         pending_gate: null,
       })
     })
-    // The response WAS processed: the run is still live (a processed
-    // live-branch read never settles the send) and the lane stamp is
-    // the live write's (nothing re-stamped it).
-    // The response WAS processed: the run is still live (a processed
-    // live-branch read never settles the send).
+    // The response WAS PROCESSED - not merely delivered: the async
+    // consumer resumes in microtasks a sync act would not flush, so
+    // the wait is a real processing signal. The run is still live (a
+    // processed live-branch read never settles the send); a vacuous
+    // read of the pre-processing state would pass even against the old
+    // post-response implementation.
+    await until(() => useAgent.getState().runLiveByConv['9'] === true, 8000)
     expect(useAgent.getState().runLiveByConv['9']).toBe(true)
     // The card SURVIVED because the read was stale, not because the
     // response never landed.
@@ -1107,6 +1109,10 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     } as never)
     vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+    // Re-check once the run has SETTLED: the card must still be what
+    // the earlier assertion pinned - a later read or drain clearing it
+    // would otherwise slip past a point-in-time check.
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('live-1')
   }, 30000)
 
   // #1245 round 21 (CodeRabbit): cancellation WINS over the settling
@@ -1154,6 +1160,74 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
       const s = useAgent.getState().statusByConv['9']
       return s === 'idle' || s === 'error'
     }, 8000)
+  }, 30000)
+
+  // CodeRabbit review of 1dad2906 (FIX B): the stale-read flag is
+  // computed BEFORE the catch-up drain - the drain's own question-lane
+  // clear (a missed decision event answers the question) stamps the
+  // lane AFTER the request started, so the drain's clear must never
+  // read as 'live write during the flight' and skip the snapshot's
+  // install. Scenario: a LIVE card A is open when the read goes out;
+  // the held tape carries A's decision frame (the drain clears the
+  // lane) AND B's pending_question snapshot. B must install.
+  it('a drain-time lane clear does not make the snapshot stale', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // The tape fetch HELD until the test releases it.
+    let releaseTape: (v: unknown) => void = () => {}
+    vi.mocked(getAgentTape).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseTape = resolve
+        }) as never,
+    )
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // A LIVE card A is open BEFORE the read goes out: installed right
+    // after the send, well inside the 5s window - its lane stamp
+    // predates resReadAt.
+    act(() => {
+      useAgent.getState().setPendingQuestion({
+        callId: 'live-A',
+        question: 'Which option?',
+        options: [],
+        convKey: '9',
+      })
+    })
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('live-A')
+
+    // The recovery read has gone out (resReadAt is behind the card).
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+
+    // The snapshot carries A's DECISION frame (the drain clears the
+    // lane) and B's registration. The clear lands during the catch-up
+    // - AFTER the request started - and must not count as a mid-flight
+    // live write: B installs from the snapshot.
+    await act(async () => {
+      releaseTape({
+        running: true,
+        offset: 0,
+        events: [askResult(1, 'live-A')],
+        pending_question: { call_id: 'snap-B', args: { question: 'Next option?' } },
+        pending_gate: null,
+      })
+    })
+    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'snap-B', 8000)
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('snap-B')
+    expect(useAgent.getState().pendingQuestions['9']?.question).toBe('Next option?')
+
+    // Settle the run so the test does not leave the wait ticking.
+    vi.mocked(getAgentTape).mockResolvedValue({
+      running: false,
+      offset: 2,
+      events: [],
+      outcome: { type: 'done' },
+    } as never)
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
   }, 30000)
 })
 
