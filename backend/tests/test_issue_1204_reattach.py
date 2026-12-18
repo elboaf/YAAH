@@ -73,6 +73,11 @@ from backend.main import app
 
 CONV = 4255  # distinct from the #1182 suite's CONV (4242)
 
+# Every started _RunDriver, so the _clean_runs fixture can stop+join
+# drivers the test leaked (an assertion failure between driver start and
+# the drain would otherwise park the thread on a gate forever).
+_ACTIVE_DRIVERS = []
+
 
 def _seqs(events):
     return [ev["tape_seq"] for ev in events]
@@ -137,6 +142,18 @@ def _clean_runs():
     with scheduler_mod._tape_lock:
         scheduler_mod._tape_buffers.clear()
     yield
+    # Stop every driver the test leaked BEFORE the state clears: a parked
+    # driver would otherwise strand the run claim in _running_convs, keep
+    # a stale _run_loops entry, and let a late gate release resurrect the
+    # tape buffer we are about to drop. Individual failures are swallowed
+    # (reported) so one wedged driver cannot skip the rest.
+    for driver in list(_ACTIVE_DRIVERS):
+        try:
+            driver.shutdown()
+        except Exception as exc:  # noqa: BLE001 - teardown best effort
+            print(f"[1204] driver shutdown failed for cid={driver.cid}: "
+                  f"{exc!r}")
+    _ACTIVE_DRIVERS.clear()
     hub_mod.reset()
     loop_mod._running_convs.clear()
     loop_mod._server_runs.clear()
@@ -190,7 +207,9 @@ class _RunDriver:
         monkeypatch.setattr(loop_mod, "_run_agent_claimed", _body)
         monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
                             _always_claim)
+        self._task = None
         self._thread.start()
+        _ACTIVE_DRIVERS.append(self)
         self._parked.wait(timeout=10)
 
     def _serve(self):
@@ -199,8 +218,12 @@ class _RunDriver:
         self._loop = loop
         self._parked.set()  # the loop exists; gates can be marshalled now
         try:
-            loop.run_until_complete(self._run())
+            self._task = loop.create_task(self._run())
+            loop.run_until_complete(self._task)
         finally:
+            # Also covers the shutdown-cancel path: the cancellation is
+            # delivered inside _run(), which swallows BaseException, so
+            # run_until_complete returns and this finally still fires.
             self.finished.set()
 
     async def _run(self):
@@ -233,6 +256,45 @@ class _RunDriver:
         done = self.finished.wait(timeout)
         assert done, "the driver never finished"
         return True
+
+    def shutdown(self, timeout=10):
+        """Unconditional, idempotent teardown of this driver.
+
+        Safe to call on a finished or half-dead driver; never raises.
+        Removes itself from _ACTIVE_DRIVERS up front, so the
+        _clean_runs fixture never double-stops it.
+        """
+        try:
+            _ACTIVE_DRIVERS.remove(self)
+        except (ValueError, TypeError):
+            pass
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            # Marshal the cancellation onto the OWNING loop: never
+            # task.cancel() cross-thread. The run task's cancellation is
+            # swallowed inside _run(), so the driver settles on its own.
+            def _cancel_run():
+                task = self._task
+                if task is not None and not task.done():
+                    task.cancel()
+            try:
+                loop.call_soon_threadsafe(_cancel_run)
+            except RuntimeError:
+                # The loop just stopped: fall back to stopping it so the
+                # parked thread cannot wedge the fixture join.
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except RuntimeError:
+                    pass
+        try:
+            self._thread.join(timeout)
+        except RuntimeError:
+            pass  # join on our own thread - ignore
+        try:
+            if loop is not None and not loop.is_closed():
+                loop.close()
+        except RuntimeError:
+            pass  # best-effort close
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +581,12 @@ def test_tape_catch_up_after_cap_respects_the_window(_clean_runs,
         assert hub_mod.tape_cursor(CONV) == 13
         assert scheduler_mod.tape_snapshot(CONV, after=13)["events"] == []
     finally:
-        driver.release_all()
+        try:
+            driver.release_all()
+        except Exception:  # noqa: BLE001 - drain is best-effort teardown;
+            pass          # an over-release assert must not mask the
+                          # original failure (the fixture shuts the
+                          # driver down unconditionally anyway)
 
 
 # ---------------------------------------------------------------------------
