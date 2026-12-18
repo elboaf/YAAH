@@ -275,6 +275,91 @@ def test_pending_action_period2_nudges_once_and_denies_full():
     assert act["verdict"]["shape"] == "period2"
 
 
+def test_pending_action_identical_repeat_ends_the_period2_run():
+    # #1245 round 1 (CodeRabbit major): after a nudged period-2 run, a
+    # tool error arms the repair allowance and the model issues the
+    # #985-instructed identical retry. The identical repeat ends the
+    # alternation, so the period-2 state must be cleared - otherwise
+    # pending_action takes the period-2 branch (deny) BEFORE the
+    # identical ladder's repair exemption, denying the instructed
+    # retry and keeping the stop tier unreachable forever.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    sigB = None
+    g = mk(level="full")
+    for i in range(6):
+        g.observe_step([A if i % 2 == 0 else B], "")
+    act = g.pending_action()
+    assert act is not None and act["action"] == "narrate"
+    g.note_nudged("period2")
+    assert g._alt >= int(g.cfg["deny_after"])
+
+    # B errored -> the repair allowance is armed for B.
+    sigB = g.call_sig("bash", {"command": "sed -n 11050,11106p | grep gate"})
+    g.record_result({"error": "exit 1"}, sig=sigB)
+
+    # The instructed identical retry: the identical branch clears the
+    # period-2 state, the repair exemption holds, the call executes.
+    g.observe_step([B], "")
+    assert g._alt == 0 and g._period2_sig is None
+    assert g.pending_action() is None  # never denied - repair runs
+
+    # And the identical ladder now owns the shape: it narrates once
+    # (the period-2 nudge does NOT consume it) and denies/stop from
+    # its own streak.
+    g2 = mk(level="full")
+    for i in range(6):
+        g2.observe_step([A if i % 2 == 0 else B], "")
+    g2.pending_action() and g2.note_nudged("period2")
+    sig = bash("sed -n 11050,11106p | grep gate")
+    for _ in range(3):
+        g2.observe_step([sig], "")
+    act = g2.pending_action()
+    assert act is not None and act["action"] == "narrate"
+    g2.note_nudged("identical")
+    for _ in range(2):
+        g2.observe_step([sig], "")
+    act = g2.pending_action()
+    assert act is not None and act["action"] == "deny"
+    for _ in range(4):
+        g2.observe_step([sig], "")
+    act = g2.pending_action()
+    assert act is not None and act["action"] == "stop"
+
+
+def test_deny_message_matches_the_period2_state():
+    # #1245 round 1 (CodeRabbit minor): a period-2 denial fires on an
+    # ALTERNATION whose results may change - the message must not
+    # claim "unchanged result".
+    g = mk()
+    msg = g.deny_message({"shape": "period2", "streak": 6})
+    assert "alternating" in msg and "unchanged result" not in msg
+    msg = g.deny_message({"shape": "identical", "streak": 3})
+    assert "unchanged result" in msg and "alternating" not in msg
+
+
+def test_period2_nudge_does_not_consume_the_identical_nudge():
+    # #1245 round 1 (CodeRabbit minor): the identical tier's narrate
+    # chance is its own one-shot - a period-2 nudge must not eat it
+    # (note_nudged's docstring: once per turn PER IDENTICAL RUN).
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    g = mk(level="full")
+    for i in range(6):
+        g.observe_step([A if i % 2 == 0 else B], "")
+    g.note_nudged("period2")
+    # an identical run now crosses its narrate threshold: it must
+    # still get ITS nudge despite the period-2 one having fired.
+    sig = B
+    for _ in range(3):
+        g.observe_step([sig], "")
+    act = g.pending_action()
+    assert act is not None and act["action"] == "narrate"
+    # the identical ladder's verdict carries no shape key - anything
+    # but "period2" means the identical tier fired.
+    assert act["verdict"].get("shape") != "period2"
+
+
 def test_config_period2_after_default_and_clamp():
     base = resolve_loop_guard_config("")
     assert base["period2_after"] == 4

@@ -251,8 +251,16 @@ class LoopGuardState:
         #   suppressed both)
         self.events: list[dict] = []  # in-turn detections (tests/meter)
         # --- phase 2 (#1226) enforcement bookkeeping ---
-        self._nudges_this_turn = 0   # tier 1 cap (per turn)
+        self._nudges_this_turn = 0   # tier 1 cap (per turn, ALL shapes)
         self._period2_nudged = False  # period-2 nudge cap (per run)
+        # #1245 round 1 (CodeRabbit minor): the identical tier's narrate
+        # chance is its OWN one-shot, not the shared turn counter - a
+        # period-2 nudge must not consume it (the docstring's promise:
+        # once per turn PER IDENTICAL RUN). The turn-level total still
+        # meters every nudge; the cap is deliberately two injected rows
+        # per turn worst case (one shape each), the price of the tiers
+        # never stealing each other's narration chance.
+        self._identical_nudged = False
         self._consec_denied = 0      # consecutive denied identical calls
         self._denied_this_turn = 0
         self._recovered_after_nudge = 0
@@ -408,7 +416,7 @@ class LoopGuardState:
         # thresholds can never stop the turn before the model was ever
         # asked to explain itself. The shipped 2,3,8 sequence is
         # untouched (narrate fires well before deny there).
-        nudged = self._nudges_this_turn >= 1
+        nudged = self._identical_nudged
         if (
             level == "full"
             and nudged
@@ -422,7 +430,7 @@ class LoopGuardState:
         ):
             return {"action": "deny", "verdict": verdict}
         if (
-            self._nudges_this_turn < 1
+            not self._identical_nudged
             and streak >= int(self.cfg["narrate_after"])
         ):
             return {"action": "narrate", "verdict": verdict}
@@ -438,6 +446,10 @@ class LoopGuardState:
         self._silent_steps = 0
         if shape == "period2":
             self._period2_nudged = True
+        else:
+            # #1245 round 1: the identical tier's own one-shot - a
+            # period-2 nudge never consumes it.
+            self._identical_nudged = True
         return (
             "[harness notice] Loop guard: your last tool calls repeated "
             "the same call on an unchanged result, with no narration. In "
@@ -462,7 +474,20 @@ class LoopGuardState:
         """The synthetic tool result for a denied call. Names the next
         move explicitly: the repo's own precedent (the finish_reason=
         'length' malformed-args comment) is that a vague error makes a
-        small model retry the identical call."""
+        small model retry the identical call. The message must match
+        the state that triggered it (#1245 round 1, CodeRabbit minor):
+        a period-2 denial fires on an ALTERNATION whose results may
+        change every call - it must not claim "unchanged result"."""
+        if verdict.get("shape") == "period2":
+            return (
+                "Blocked by loop guard: your last tool calls have been "
+                f"alternating between two calls ({verdict.get('streak', '?')} "
+                "repeats) with no narration. This alternation was NOT "
+                "executed again. Do not continue the ping-pong. Make "
+                "progress with a different call (different file, wider "
+                "range, different tool), or end the turn with a "
+                "text-only summary of what you have concluded so far."
+            )
         return (
             "Blocked by loop guard: this exact call has already run "
             f"{verdict.get('streak', '?')} times on an unchanged result "
@@ -528,6 +553,16 @@ class LoopGuardState:
         verdict = None
 
         if sig == prev1:
+            # #1245 review round 1 (CodeRabbit major): the alternation
+            # has ENDED - an identical repeat is not a ping-pong step,
+            # so the period-2 state must not outlive it. Leaving _alt
+            # at/above deny_after made pending_action take the period-2
+            # branch BEFORE the identical ladder, denying the
+            # #985-instructed repair retry and keeping the stop tier
+            # unreachable. A true alternation never makes sig == prev1,
+            # so A,B,A,B is untouched.
+            self._alt = 0
+            self._period2_sig = None
             if (
                 sig in self._sig_repair
                 and self._sig_repair[sig] < int(self.cfg["repair_allowance"])
