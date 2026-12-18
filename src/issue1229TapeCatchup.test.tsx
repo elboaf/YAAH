@@ -1324,5 +1324,83 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // drain-installed card cannot survive the run.
     expect(useAgent.getState().pendingQuestions['9']).toBeUndefined()
   }, 30000)
+
+  // #1245 (CodeRabbit review): the terminal branch's question-lane clear
+  // runs AFTER the getConversation/getMessages awaits - a successor run
+  // admitted during that window installs its ask_user card by LIVE frame
+  // (a DIFFERENT callId), and the conversation-wide clear used to delete
+  // it. The clear is identity-scoped to the card the drain left behind
+  // (drainedQuestionCallId), so the successor's card survives.
+  it("a successor's question survives the terminal reconcile", async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // The single tape read is HELD until the test releases it; the
+    // history read is held too (the pendingMsgReleases shape) so the
+    // successor's card can be installed INSIDE the reads window.
+    let releaseTape: (v: unknown) => void = () => {}
+    vi.mocked(getAgentTape).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseTape = resolve
+        }) as never,
+    )
+    const msgReleases: Array<(v: unknown) => void> = []
+    vi.mocked(getMessages).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          msgReleases.push(resolve)
+        }) as never,
+    )
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    // The live path delivered the done frame FIRST - the send is in the
+    // recovery poll with its terminal tape read still held.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: { type: 'done' }, tape_seq: 1 })
+    })
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+
+    // The terminal snapshot: an EMPTY tail (the drain finds an empty
+    // lane - the capture records undefined, matching nothing).
+    await act(async () => {
+      releaseTape({
+        running: false,
+        offset: 0,
+        events: [],
+        outcome: { type: 'done' },
+        pending_question: null,
+        pending_gate: null,
+      })
+    })
+
+    // The history reads went out - the successor's ask_user card lands
+    // LIVE by conversation while they are in flight (the live-frame
+    // equivalent: another client admitted a new run and its card is
+    // installed with a DIFFERENT callId).
+    await until(() => vi.mocked(getMessages).mock.calls.length >= 1, 8000)
+    act(() => {
+      useAgent.getState().setPendingQuestion({
+        callId: 'successor-1',
+        question: 'Next?',
+        options: [],
+        convKey: '9',
+      })
+    })
+
+    // Release the reads; the terminal branch settles.
+    await act(async () => {
+      msgReleases.shift()!(TERMINAL_ROWS)
+    })
+    await until(() => useAgent.getState().runLiveByConv['9'] !== true, 8000)
+
+    // The successor's card SURVIVES the terminal reconcile: the clear
+    // retires only the identity captured at drain time (undefined here -
+    // the lane was empty), not the conversation's whole lane. Without
+    // the identity scoping the conversation-wide clear deletes this card.
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('successor-1')
+  }, 30000)
 })
 

@@ -11133,6 +11133,10 @@ export function Composer({
         return false
       }
       catchUp(useAgent.getState().tapeContiguousSeq(key))
+      // #1245 (CodeRabbit): the replayed card's identity at drain time -
+      // a successor's ask_user arriving during the history reads below
+      // carries a DIFFERENT callId and must survive the clear.
+      const drainedQuestionCallId = useAgent.getState().pendingQuestions[key]?.callId
       // The backend says the run is OVER. Reconcile BOTH buffers: the
       // persisted transcript (the terminal rows the hub frames never
       // delivered) and the status (idle, so the wait resolves and the
@@ -11214,7 +11218,10 @@ export function Composer({
       // syncTapeQuestion would reinstall a card the live done
       // already cleared; running after the drain, the replay cannot
       // strand a card for a run that is over.
-      st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+      // #1245 (CodeRabbit review): identity-scoped - the clear retires
+      // only the identity the drain left behind (drainedQuestionCallId);
+      // a successor's card installed during the history reads survives.
+      st.setPendingQuestion((q) => (q && q.convKey === key && q.callId === drainedQuestionCallId ? null : q))
       // #1229 review round 16 (CodeRabbit, components.tsx:10765): apply
       // the terminal OUTCOME the missed frames carried - a fatal error
       // missed live still restores its message and the Resume action
