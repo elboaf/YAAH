@@ -338,6 +338,28 @@ def test_deny_message_matches_the_period2_state():
     assert "unchanged result" in msg and "alternating" not in msg
 
 
+def _silent_alternation(g, x, y, n=6, *, deny_ok=False):
+    """Feed n silent alternating x,y steps, answering each action the
+    way the real loop does (nudge -> note_nudged, deny -> note_denied).
+    Returns the number of nudges the run earned; asserts NO deny fired
+    unless deny_ok."""
+    nudges = 0
+    for i in range(n):
+        g.observe_step([x if i % 2 == 0 else y], "")
+        act = g.pending_action()
+        if act is None:
+            continue
+        assert act["action"] in ("narrate", "deny"), act["action"]
+        if act["action"] == "narrate":
+            assert act["verdict"]["shape"] == "period2", act["verdict"]
+            nudges += 1
+            g.note_nudged("period2")
+        else:
+            assert deny_ok, "deny before the run's own nudge"
+            g.note_denied()
+    return nudges
+
+
 def test_period2_nudge_is_per_run_not_per_turn():
     # #1245 re-review (CodeRabbit minor): narration ends the period-2
     # run, so a NEW silent alternation must earn its OWN nudge before
@@ -366,6 +388,11 @@ def test_period2_nudge_is_per_run_not_per_turn():
             saw_nudge = True
             g.note_nudged("period2")
     assert saw_nudge
+    # #1245 round 2: the reset is the per-run ONE-SHOT, not a permanent
+    # exemption - a THIRD run keeps alternating and earns its SECOND
+    # nudge of the turn.
+    g.observe_step([], "trying yet another angle")
+    assert _silent_alternation(g, C, D) == 1
 
 
 def test_period2_nudge_does_not_consume_the_identical_nudge():
@@ -388,6 +415,168 @@ def test_period2_nudge_does_not_consume_the_identical_nudge():
     # the identical ladder's verdict carries no shape key - anything
     # but "period2" means the identical tier fired.
     assert act["verdict"].get("shape") != "period2"
+
+
+def test_period2_nudge_resets_after_an_exempt_call():
+    # #1245 round 2: an exempt call (a question to the human) ends the
+    # period-2 run - a fresh silent alternation must narrate at its
+    # first crossing at level=full, never deny on a stale one-shot.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    C = bash("cat other.txt")
+    D = bash("grep -n todo TODO")
+    ask = {
+        "id": "call_ask", "type": "function",
+        "function": {"name": "ask_user", "arguments": json.dumps({"q": "which file?"})},
+    }
+    g = mk(level="full")
+    assert _silent_alternation(g, A, B) == 1
+    g.observe_step([ask], "")
+    assert g._period2_nudged is False
+    assert _silent_alternation(g, C, D) == 1
+
+
+def test_period2_nudge_resets_after_a_mutating_call():
+    # #1245 round 2: a MUTATING_TOOLS call between runs (the world
+    # changed) ends the run the same way - the fresh alternation earns
+    # its own nudge before any deny.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    C = bash("cat other.txt")
+    D = bash("grep -n todo TODO")
+    g = mk(level="full")
+    assert _silent_alternation(g, A, B) == 1
+    g.observe_step([edit()], "")
+    assert g._period2_nudged is False
+    assert _silent_alternation(g, C, D) == 1
+
+
+def test_period2_nudge_resets_after_a_divergent_call():
+    # #1245 round 2: a third DISTINCT call ends the A,B run - the next
+    # alternation must earn its own nudge, not inherit the old one.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    C = bash("cat other.txt")
+    D = bash("grep -n todo TODO")
+    g = mk(level="full")
+    assert _silent_alternation(g, A, B) == 1
+    g.observe_step([C], "")  # divergent: ends the A,B run
+    assert g._period2_nudged is False
+    assert _silent_alternation(g, C, D) == 1
+
+
+def test_period2_nudge_resets_after_an_identical_repeat():
+    # #1245 round 2: a repeated identical call (sig == prev1) ends the
+    # period-2 run; a fresh alternation after it earns its own nudge.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    C = bash("cat other.txt")
+    D = bash("grep -n todo TODO")
+    g = mk(level="full")
+    # Stop the helper at the nudge (n=6: the crossing - _alt reaches
+    # period2_after=4 on the 6th step - is answered by note_nudged
+    # before any deny can fire, since _alt never climbs again) so the
+    # run stays silent - no narration resets _prev. The run ends on B,
+    # so a follow-up B is sig == prev1: the IDENTICAL-repeat branch.
+    assert _silent_alternation(g, A, B, n=6) == 1
+    g.observe_step([B], "")  # B == prev1: identical repeat ends the run
+    assert g._period2_nudged is False
+    # The fresh C,D alternation must NARRATE at its first crossing -
+    # stop at the crossing (a longer run would also deny once _alt
+    # passes deny_after, which is the ladder working, not a stale
+    # one-shot; the contract's assertion is the nudge itself).
+    saw_nudge = False
+    for i in range(6):
+        g.observe_step([C if i % 2 == 0 else D], "")
+        act = g.pending_action()
+        if act is not None:
+            assert act["action"] == "narrate", act
+            assert act["verdict"]["shape"] == "period2"
+            saw_nudge = True
+            break
+    assert saw_nudge
+
+
+def test_period2_nudge_resets_after_f7_divergence():
+    # #1245 round 2: F7 (#1227) - a CHANGED result digest for the
+    # tracked identical signature also ends the run (the world moved),
+    # so the F7 branch must reset the run's nudge flag itself. Without
+    # that reset, a stale _period2_nudged DENIES a fresh alternation at
+    # its first crossing at level=full: pending_action takes the
+    # period-2 branch before the identical ladder, and the unnudged run
+    # never gets its nudge.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    C = bash("cat other.txt")
+    D = bash("grep -n todo TODO")
+    g = mk(level="full")
+    assert _silent_alternation(g, A, B) == 1
+    # The 6-call A,B run ends on B, so prev1 is B: feeding B's result
+    # and repeating it arms _last_identical on B (the repair-construction
+    # shape from the ladder tests), and the first feed seeds the digest.
+    sigB = g.call_sig("bash", {"command": "sed -n 11050,11106p | grep gate"})
+    g.record_result({"output": "v1"}, sig=sigB)
+    g.observe_step([B], "")  # sig == prev1 -> _last_identical tracks B
+    assert g._last_identical is not None
+    # The state machine's identical branch already clears the flag when
+    # it arms _last_identical, so arm the stale one-shot directly: this
+    # pins the F7 branch's OWN reset - the hazard the contract names -
+    # rather than a state no public call sequence can currently reach.
+    g._period2_nudged = True
+    g.record_result({"output": "now different"}, sig=sigB)  # F7: CHANGED
+    assert g._last_identical is None
+    assert g._period2_nudged is False
+    # A fresh silent alternation earns its own nudge before any deny.
+    assert _silent_alternation(g, C, D) == 1
+
+
+def test_identical_nudge_first_then_period2_earns_its_own():
+    # #1245 round 2: the identical tier's narrate chance is consumed by
+    # its OWN run's nudge; the period-2 one-shot is untouched - a silent
+    # A,B alternation built AFTER an identical nudge must still narrate
+    # at its first crossing, never deny before its own period-2 nudge.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    g = mk(level="full")
+    # identical run: first A diverges into a fresh count, the next two
+    # repeats cross narrate_after=2 - the identical one-shot fires and
+    # is consumed
+    for _ in range(3):
+        g.observe_step([A], "")
+    act = g.pending_action()
+    assert act is not None and act["action"] == "narrate"
+    g.note_nudged("identical")
+    assert g._identical_nudged is True and g._period2_nudged is False
+    # the model narrates once (ends the identical run) ...
+    g.observe_step([], "ok, switching to a two-call probe")
+    # ... then builds a silent A,B alternation: FIRST crossing is a
+    # period-2 nudge, never a deny.
+    nudges = 0
+    for i in range(6):
+        g.observe_step([A if i % 2 == 0 else B], "")
+        act = g.pending_action()
+        if act is None:
+            continue
+        assert act["action"] == "narrate", act
+        assert act["verdict"]["shape"] == "period2"
+        nudges += 1
+        g.note_nudged("period2")
+    assert nudges == 1
+
+
+def test_period2_turn_meter_counts_cumulative_nudges():
+    # #1245 round 2: the turn meter's period2_nudges is a CUMULATIVE
+    # count - two period-2 runs in one turn (separated by narration)
+    # each earning their nudge must report 2, not a capped-at-1 flag.
+    A = bash("sed -n 11050,11050p && grep const")
+    B = bash("sed -n 11050,11106p | grep gate")
+    C = bash("cat other.txt")
+    D = bash("grep -n todo TODO")
+    g = mk(level="full")
+    assert _silent_alternation(g, A, B) == 1
+    g.observe_step([], "different files this time")
+    assert _silent_alternation(g, C, D) == 1
+    assert g.turn_summary()["actions"]["period2_nudges"] == 2
 
 
 def test_config_period2_after_default_and_clamp():

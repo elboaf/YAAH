@@ -256,8 +256,10 @@ class LoopGuardState:
         # #1245 re-review: the flag is reset when a run ENDS (narration,
         # exemption, mutation, divergence, identical repeat) so a new
         # run earns its own nudge - the meter still needs to know this
-        # turn fired one, so the counter carries the flush.
-        self._period2_nudged_this_turn = False
+        # turn fired one, so the counter carries the flush (#1245 round 2:
+        # a cumulative count, not a boolean - two runs in one turn must
+        # report two nudges).
+        self._period2_nudges_this_turn = 0
         # #1245 round 1 (CodeRabbit minor): the identical tier's narrate
         # chance is its OWN one-shot, not the shared turn counter - a
         # period-2 nudge must not consume it (the docstring's promise:
@@ -457,7 +459,22 @@ class LoopGuardState:
         self._silent_steps = 0
         if shape == "period2":
             self._period2_nudged = True
-            self._period2_nudged_this_turn = True
+            self._period2_nudges_this_turn += 1
+            # #1245 round 2 (CodeRabbit): the wording must match the
+            # state that triggered it - period-2 enforcement is
+            # intentionally result-blind and the two calls alternate,
+            # so their results MAY change: the nudge must not claim
+            # "unchanged result" (the deny_message precedent).
+            return (
+                "[harness notice] Loop guard: your last tool calls have "
+                "been alternating between two calls with no narration. In "
+                "one sentence, state what you expect THIS call to return "
+                "that the previous alternating calls did not. If the "
+                "honest answer is 'nothing', change the approach - widen "
+                "the range, pick a different file or a different tool - "
+                "or end the turn with a text-only summary of what you "
+                "have concluded so far."
+            )
         else:
             # #1245 round 1: the identical tier's own one-shot - a
             # period-2 nudge never consumes it.
@@ -718,11 +735,13 @@ class LoopGuardState:
                 # F7: a fresh execution of the tracked identical call
                 # returned DIFFERENT content - the world moved, the
                 # identical streak resets (polling a growing log is
-                # progress, not a loop).
+                # progress, not a loop). The run ends here too - a
+                # later alternation earns its own nudge.
                 self._streak = 0
                 self._alt = 0
                 self._period2_sig = None
                 self._last_identical = None
+                self._period2_nudged = False
 
     # -- meter flush ----------------------------------------------------
 
@@ -735,9 +754,7 @@ class LoopGuardState:
             "silent_steps_total": self._silent_steps_total,
             "actions": {
                 "nudges": self._nudges_this_turn,
-                "period2_nudges": (
-                    1 if self._period2_nudged_this_turn else 0
-                ),
+                "period2_nudges": self._period2_nudges_this_turn,
                 "denied_calls": self._denied_this_turn,
                 "recovered_after_nudge": self._recovered_after_nudge,
             },
