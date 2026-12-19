@@ -67,11 +67,20 @@ def _verify(insecure: bool):
     return not insecure
 
 
-def _provider_cert_error(e: Exception) -> str:
+def _provider_cert_error(e: Exception, binding_stale: bool = False) -> str:
     """#1247: name a TLS verification failure in provider listings, so the
-    Settings error surface says what to do about it."""
+    Settings error surface says what to do about it. #1256: when the
+    provider's waiver was bound to a DIFFERENT endpoint (the api_base
+    changed without re-approval), say that instead - re-enabling is the
+    re-approval that re-binds the grant."""
     text = str(e)
     if "certificate" in text.lower():
+        if binding_stale:
+            return (
+                "TLS certificate verification failed - the self-signed "
+                "waiver for this provider was approved for a different API "
+                f"base URL ({text})"
+            )
         return (
             "TLS certificate verification failed - if this endpoint uses a "
             "self-signed certificate, enable \"allow self-signed certificate\" "
@@ -202,7 +211,8 @@ async def list_all_models(providers: dict) -> dict:
     """
     import asyncio
 
-    async def one(api_base: str, api_key: str, insecure: bool = False) -> dict:
+    async def one(api_base: str, api_key: str, insecure: bool = False,
+                  binding_stale: bool = False) -> dict:
         try:
             async with httpx.AsyncClient(timeout=LIST_TIMEOUT, verify=_verify(insecure)) as client:
                 r = await client.get(
@@ -221,7 +231,7 @@ async def list_all_models(providers: dict) -> dict:
             models = sorted(item["id"] for item in model_info)
             return {"models": models, "model_info": sorted(model_info, key=lambda item: item["id"])}
         except (httpx.HTTPError, ValueError) as e:
-            return {"models": [], "error": _provider_cert_error(e)}
+            return {"models": [], "error": _provider_cert_error(e, binding_stale)}
 
     results = await asyncio.gather(
         *(
@@ -233,7 +243,20 @@ async def list_all_models(providers: dict) -> dict:
                 # storing a truthy non-bool ("false") must NOT disable
                 # verification and send the provider key over unverified
                 # TLS (CodeRabbit review, #1255 round 1).
-                p.get("allow_self_signed") is True,
+                # #1256: the grant is endpoint-bound - it applies only to
+                # the api_base it was approved for (self_signed_api_base).
+                # A binding record that differs from this provider's
+                # stored api_base means the endpoint changed and nobody
+                # re-approved it: verification stays on. A grant WITHOUT
+                # a binding record (hand-edited config) fails closed the
+                # same way - the load seam already drops those.
+                p.get("allow_self_signed") is True
+                and p.get("self_signed_api_base") == p.get("api_base"),
+                binding_stale=(
+                    p.get("allow_self_signed") is True
+                    and isinstance(p.get("self_signed_api_base"), str)
+                    and p.get("self_signed_api_base") != p.get("api_base")
+                ),
             )
             for p in providers.values()
         )

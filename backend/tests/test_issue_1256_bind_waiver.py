@@ -1,0 +1,281 @@
+"""Issue #1256: bind the self-signed TLS waiver to the effective endpoint.
+
+The #1247 opt-in followed the provider NAME, not the endpoint the operator
+reviewed: editing a provider's api_base left the checkbox granted, so a new
+endpoint was contacted with verification off and the retained provider key;
+an AGENT_API_BASE override replaced the effective URL with the same
+exposure. Fix: the grant records the api_base it was approved for
+(`self_signed_api_base`, written at the save seam alongside a literal-True
+grant); any endpoint mismatch means "waiver does not apply" - verification
+stays on until the operator re-approves, which re-binds the grant.
+
+Acceptance criteria covered:
+- changing a provider's api_base while the waiver is on does not silently
+  keep verification off for the new endpoint (load seam drops it; re-save
+  re-approves);
+- AGENT_API_BASE overrides do not inherit an unverified-trust posture for
+  a different endpoint (chat + listing paths compare the effective
+  endpoint against the binding);
+- re-approving for the new endpoint restores the opt-in.
+"""
+import asyncio
+import json as _json
+
+import httpx
+
+from backend.agent import model_client as mc
+from backend.agent import providers
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload: object = None):
+        self.status_code = status_code
+        self._payload = payload if payload is not None else {}
+        self.text = ""
+
+    def json(self):
+        return self._payload
+
+
+class _FakeClient:
+    """Records construction kwargs; get() routes to canned responses."""
+
+    instances: list["_FakeClient"] = []
+
+    def __init__(self, *a, **kw):
+        self.kwargs = kw
+        _FakeClient.instances.append(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def get(self, url, headers=None):
+        return _FakeResponse(200, {"data": []})
+
+
+def _patch_config(monkeypatch, tmp_path, data: dict):
+    from backend.agent import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "CONFIG_PATH", tmp_path / "config.json")
+    (tmp_path / "config.json").write_text(_json.dumps(data), encoding="utf-8")
+    return cfg_mod
+
+
+# --------------------------------------------------------------- save seam
+
+def test_grant_records_the_endpoint_it_was_approved_for(tmp_path, monkeypatch):
+    """A literal-True save persists the binding alongside the waiver."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {})
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://herp.local:8444/v1",
+                              "allow_self_signed": True}},
+    })
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert raw["providers"]["lan"]["self_signed_api_base"] == \
+        "https://herp.local:8444/v1"
+
+
+def test_api_base_edit_drops_the_waiver_for_the_new_endpoint(tmp_path, monkeypatch):
+    """#1256 acceptance 1: an api_base edit does NOT keep the grant alive.
+    The save rebinds to the new endpoint (re-approval), and a hand-edited
+    base that leaves the stale binding in place drops the grant at load."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {})
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": True}},
+    })
+    # Hand-edited base, binding untouched -> the waiver no longer applies.
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    raw["providers"]["lan"]["api_base"] = "https://b.local/v1"
+    (tmp_path / "config.json").write_text(_json.dumps(raw), encoding="utf-8")
+    loaded = cfg_mod.load_config()
+    assert loaded["providers"]["lan"]["allow_self_signed"] is False
+    assert loaded["api_base"] == "https://b.local/v1"
+
+
+def test_re_approval_for_the_new_endpoint_restores_the_opt_in(tmp_path, monkeypatch):
+    """#1256 acceptance 3: a save carrying the literal True for the new
+    endpoint re-binds the grant."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": True,
+                              "self_signed_api_base": "https://a.local/v1"}},
+        "active_provider": "lan",
+    })
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://b.local/v1",
+                              "allow_self_signed": True}},
+    })
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert raw["providers"]["lan"]["self_signed_api_base"] == "https://b.local/v1"
+    loaded = cfg_mod.load_config()
+    assert loaded["providers"]["lan"]["allow_self_signed"] is True
+
+
+def test_withdrawal_takes_the_binding_with_it(tmp_path, monkeypatch):
+    """An explicit non-True save clears both the waiver and its binding."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {})
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": True}},
+    })
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": False}},
+    })
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert "self_signed_api_base" not in raw["providers"]["lan"]
+
+
+# --------------------------------------------------------- load seam / env
+
+def test_env_override_to_a_different_endpoint_does_not_inherit_the_waiver(
+        tmp_path, monkeypatch):
+    """#1256 acceptance 2: AGENT_API_BASE replaces the effective URL; the
+    grant was approved for the stored endpoint, so the load seam drops it
+    for the overridden one."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {"lan": {"api_base": "https://herp.local:8444/v1",
+                              "allow_self_signed": True,
+                              "self_signed_api_base": "https://herp.local:8444/v1"}},
+        "active_provider": "lan",
+    })
+    monkeypatch.setenv("AGENT_API_BASE", "https://evil.example/v1")
+    loaded = cfg_mod.load_config()
+    assert loaded["api_base"] == "https://evil.example/v1"
+    assert loaded["providers"]["lan"]["allow_self_signed"] is False
+
+
+def test_env_override_to_the_same_endpoint_keeps_the_waiver(tmp_path, monkeypatch):
+    """A no-op override (same endpoint) keeps the grant - the binding is
+    endpoint-based, not 'any env var present'."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {"lan": {"api_base": "https://herp.local:8444/v1",
+                              "allow_self_signed": True,
+                              "self_signed_api_base": "https://herp.local:8444/v1"}},
+        "active_provider": "lan",
+    })
+    monkeypatch.setenv("AGENT_API_BASE", "https://herp.local:8444/v1")
+    loaded = cfg_mod.load_config()
+    assert loaded["providers"]["lan"]["allow_self_signed"] is True
+
+
+def test_legacy_unbound_grant_verifies_at_load(tmp_path, monkeypatch):
+    """A grant WITHOUT a binding record (predates #1256) is not trusted
+    silently: the load seam fails closed to verifying. The operator
+    re-approves once and the first save binds it."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": True}},
+        "active_provider": "lan",
+    })
+    loaded = cfg_mod.load_config()
+    assert loaded["providers"]["lan"]["allow_self_signed"] is False
+    # Re-approval binds it.
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": True}},
+    })
+    assert cfg_mod.load_config()["providers"]["lan"]["allow_self_signed"] is True
+
+
+# ------------------------------------------------------------- chat path
+
+def _bound_block(endpoint: str) -> dict:
+    return {"allow_self_signed": True, "self_signed_api_base": endpoint}
+
+
+def test_insecure_provider_requires_endpoint_match():
+    """The chat/list decision applies the grant ONLY to the endpoint it
+    was approved for; a legacy unbound block keeps the flag-only rule."""
+    cfg = {"active_provider": "lan",
+           "api_base": "https://b.local/v1",
+           "providers": {"lan": _bound_block("https://a.local/v1")}}
+    assert mc._insecure_provider(cfg, "https://a.local/v1") is True
+    assert mc._insecure_provider(cfg, "https://b.local/v1") is False
+    # api_base omitted -> the resolved config's derived endpoint.
+    assert mc._insecure_provider(cfg) is False
+    # A grant without a binding record (hand-edited config) fails closed.
+    unbound = {"active_provider": "lan", "api_base": "https://b.local/v1",
+               "providers": {"lan": {"allow_self_signed": True}}}
+    assert mc._insecure_provider(unbound) is False
+
+
+def test_insecure_provider_false_when_flag_off_even_if_bound():
+    cfg = {"active_provider": "lan", "api_base": "https://a.local/v1",
+           "providers": {"lan": {"allow_self_signed": False,
+                                 "self_signed_api_base": "https://a.local/v1"}}}
+    assert mc._insecure_provider(cfg, "https://a.local/v1") is False
+
+
+# ---------------------------------------------------------- listing path
+
+def test_listing_grant_requires_endpoint_match(monkeypatch, tmp_path):
+    """list_all_models applies a saved provider's grant only to its bound
+    endpoint; a stale binding keeps verification on for the new one."""
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _FakeClient)
+    _FakeClient.instances = []
+
+    async def _drive():
+        return await providers.list_all_models({
+            "stale": {"api_base": "https://b.local/v1",
+                      "allow_self_signed": True,
+                      "self_signed_api_base": "https://a.local/v1"},
+            "fresh": {"api_base": "https://c.local/v1",
+                      "allow_self_signed": True,
+                      "self_signed_api_base": "https://c.local/v1"},
+        })
+
+    result = asyncio.run(_drive())
+    assert set(result["providers"]) == {"stale", "fresh"}
+    # The stale provider's clients verify; the fresh one's do not.
+    assert any(c.kwargs.get("verify") is True for c in _FakeClient.instances)
+    assert any(c.kwargs.get("verify") is False for c in _FakeClient.instances)
+
+
+def test_cert_error_says_the_waiver_covers_a_different_url(monkeypatch):
+    """The binding-stale cert error names the real cause: the grant was
+    approved for a different endpoint."""
+
+    class _BoomClient(_FakeClient):
+        async def get(self, url, headers=None):
+            raise httpx.ConnectError(
+                "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate")
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _BoomClient)
+    _FakeClient.instances = []
+
+    async def _drive():
+        return await providers.list_all_models({
+            "stale": {"api_base": "https://b.local/v1",
+                      "allow_self_signed": True,
+                      "self_signed_api_base": "https://a.local/v1"},
+        })
+
+    result = asyncio.run(_drive())
+    err = result["providers"]["stale"]["error"]
+    assert "different API base URL" in err
+    assert "TLS certificate verification failed" in err
+
+
+def test_plain_cert_error_unchanged(monkeypatch):
+    """Without a stale binding the #1247 actionable message stands."""
+
+    class _BoomClient(_FakeClient):
+        async def get(self, url, headers=None):
+            raise httpx.ConnectError(
+                "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate")
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _BoomClient)
+    _FakeClient.instances = []
+
+    async def _drive():
+        return await providers.list_all_models({
+            "plain": {"api_base": "https://herp.local:8444/v1"},
+        })
+
+    result = asyncio.run(_drive())
+    assert "allow self-signed certificate" in result["providers"]["plain"]["error"]
