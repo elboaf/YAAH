@@ -228,7 +228,12 @@ async def list_all_models(providers: dict) -> dict:
             one(
                 p["api_base"],
                 p.get("api_key") or "",
-                bool(p.get("allow_self_signed")),
+                # Literal-True check, matching the chat path
+                # (model_client._insecure_provider): a hand-edited config
+                # storing a truthy non-bool ("false") must NOT disable
+                # verification and send the provider key over unverified
+                # TLS (CodeRabbit review, #1255 round 1).
+                p.get("allow_self_signed") is True,
             )
             for p in providers.values()
         )

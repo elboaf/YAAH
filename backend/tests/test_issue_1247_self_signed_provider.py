@@ -171,3 +171,22 @@ def test_config_defaults_verify():
     from backend.agent.config import DEFAULT_PROVIDER
 
     assert DEFAULT_PROVIDER["allow_self_signed"] is False
+
+
+def test_truthy_non_bool_flag_does_not_skip_verification(_fake_providers_client):
+    """CodeRabbit #1255 round 1: only the literal True opts out. A
+    hand-edited config storing the string "false" (truthy in Python) must
+    NOT build the listing clients with verify=False and send the provider
+    key over unverified TLS - the listing paths use the same
+    ``is True`` rule as the chat path."""
+
+    async def _drive():
+        return await providers.list_all_models({
+            "weird": {"api_base": "https://herp.local:8444/v1",
+                      "allow_self_signed": "false"},
+        })
+
+    result = asyncio.run(_drive())
+    assert result["providers"]["weird"]["models"] == []
+    assert all(c.kwargs.get("verify") is True for c in _FakeClient.instances), \
+        "a truthy non-bool flag disabled verification"
