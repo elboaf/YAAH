@@ -104,6 +104,7 @@ import {
   stopProcess,
   type DetachedProcess,
   probeImageProvider,
+  saveImageFromUrl,
   getLoraCatalog,
   getInterceptorStatus,
   installInterceptor,
@@ -2379,6 +2380,10 @@ export function PreviewModal() {
 /** Zoom factors cycled by the +/- buttons (1x = fit). */
 const LIGHTBOX_ZOOMS = [1, 2, 4]
 
+/** Toolbar button chrome shared by the close, save and zoom controls. */
+const LIGHTBOX_BTN =
+  'rounded px-1.5 text-sm leading-6 text-zinc-300 hover:bg-[#2e2e2e]'
+
 /** Clamp a pan offset to ±max so a zoomed image can't be dragged clean out
  *  of view (max 0 = no overflow on that axis = no panning there). */
 const clampPan = (v: number, max: number) => Math.min(max, Math.max(-max, v))
@@ -2391,6 +2396,12 @@ const clampPan = (v: number, max: number) => Math.min(max, Math.max(-max, v))
  *  - any tool-result image rendered in the audit trail (screenshot /
  *    observe-crop / view_image / fetch_image / MCP images)
  * One shared instance is mounted in App, exactly like PreviewModal.
+ *
+ * Save (#50 follow-up, the dad-session gap): the webview's native context
+ * menu had no usable save/open affordance on the Linux webview, so the
+ * lightbox carries an explicit Save button and a right-click menu with the
+ * same action. The bytes come back through the same image URL the <img>
+ * renders, so the LAN token is handled by imageUrl/remoteDeviceImageUrl.
  */
 export function ImageLightbox() {
   // #1107: field selectors, same rule as PreviewModal.
@@ -2398,14 +2409,35 @@ export function ImageLightbox() {
   const setLightboxSrc = useAgent((s) => s.setLightboxSrc)
   const [zoom, setZoom] = useState(0) // index into LIGHTBOX_ZOOMS; 0 = fit-to-screen
   const [pan, setPan] = useState({ x: 0, y: 0 })
-  const drag = useRef<{ sx: number; sy: number; ox: number; oy: number; maxX: number; maxY: number } | null>(null)
+  const drag = useRef<{ sx: number; sy: number; ox: number; oy: number; maxX: number; maxY: number; moved: boolean } | null>(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuAt, setMenuAt] = useState({ x: 0, y: 0 })
+  const [saveNote, setSaveNote] = useState<string | null>(null)
+  const saveNoteTimer = useRef<number | null>(null)
+  // Late save results belong to the image they started on: bumped on image
+  // switch and unmount so an in-flight save can never write its note under
+  // a different image (CodeRabbit #1266 round).
+  const saveGeneration = useRef(0)
 
   // Any (re)open resets to fit — a stale zoom from a previous image must not
-  // carry into the next one.
+  // carry into the next one. The menu and save note are per-image state too.
   useEffect(() => {
     setZoom(0)
     setPan({ x: 0, y: 0 })
+    setMenuOpen(false)
+    if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
+    setSaveNote(null)
+    saveGeneration.current++
   }, [lightboxSrc])
+
+  // Unmount cleanup for the save-note auto-clear timer.
+  useEffect(
+    () => () => {
+      saveGeneration.current++
+      if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
+    },
+    [],
+  )
 
   // Back at fit there is no overflow, so a stale pan offset from a previous
   // zoom level would visibly re-apply on the next zoom-in. Zero it here —
@@ -2414,58 +2446,98 @@ export function ImageLightbox() {
     if (zoom === 0) setPan({ x: 0, y: 0 })
   }, [zoom])
 
-  // Esc closes, matching PreviewModal and the dialog shells.
-  useEscClose(!!lightboxSrc, () => setLightboxSrc(null))
+  // Esc closes (menu first if it is open), matching PreviewModal and the
+  // dialog shells. The callback lives above the early return so hook order
+  // stays constant between open and closed renders.
+  const closeOrDismissMenu = useCallback(() => {
+    if (menuOpen) {
+      setMenuOpen(false)
+      return
+    }
+    setLightboxSrc(null)
+  }, [menuOpen, setLightboxSrc])
+  useEscClose(!!lightboxSrc, closeOrDismissMenu)
   if (!lightboxSrc) return null
   const src = imageSrc(lightboxSrc)
   const zoomed = zoom > 0
+
+  // Save: fetch the bytes the <img> already renders and re-save them from a
+  // blob URL — the `download` attribute is ignored cross-origin under Tauri
+  // (same story as exportConversationMarkdown), so a plain <a download> link
+  // would not work. Remote-device refs resolve through remoteDeviceImageUrl.
+  const save = async () => {
+    setMenuOpen(false)
+    const gen = ++saveGeneration.current
+    try {
+      let saveSrc = src
+      if (!src.startsWith('data:')) {
+        const m = lightboxSrc.startsWith('remote-image:')
+          ? lightboxSrc.split(':')
+          : null
+        saveSrc = m
+          ? remoteDeviceImageUrl(m[1], m.slice(2).join(':'))
+          : imageUrl(lightboxSrc)
+      }
+      // A data URL carries no usable basename (the split would land mid
+      // base64) - fall back to a plain name for those only.
+      const name = src.startsWith('data:') ? 'image.png' : lightboxSrc
+      await saveImageFromUrl(saveSrc, name)
+      if (gen !== saveGeneration.current) return
+      if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
+      setSaveNote('saved to your downloads')
+      saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 2500)
+    } catch (e) {
+      if (gen !== saveGeneration.current) return
+      if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
+      setSaveNote(`save failed — ${(e as Error).message}`)
+      saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 5000)
+    }
+  }
+
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center overflow-hidden bg-black/90 p-6"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center overflow-hidden bg-[#1e1e1e]/95 p-6"
       onPointerDown={(e) => {
+        if (menuOpen) {
+          setMenuOpen(false)
+          return
+        }
+        // A right-click's button-down must not close the lightbox - the
+        // contextmenu that follows it should open the menu.
+        if (e.button !== 0) return
         if (e.target === e.currentTarget) setLightboxSrc(null)
         else e.stopPropagation()
       }}
+      // The scrim owns the whole viewport; right-click anywhere on it opens
+      // the save menu instead of the (often empty) native webview menu.
+      // contextmenu bubbles from the image, so one handler covers both.
+      onContextMenu={(e) => {
+        e.preventDefault()
+        setMenuAt({ x: e.clientX, y: e.clientY })
+        setMenuOpen(true)
+      }}
     >
-      <div className="absolute right-3 top-3 z-10 flex items-center gap-1 rounded   bg-zinc-900/90 px-1 py-0.5">
-        <button
-          title="Zoom in (at max, cycles back to fit)"
-          className="rounded px-1.5 text-sm leading-6 text-zinc-300 hover:bg-zinc-800"
-          onClick={() => setZoom((z) => (z + 1) % LIGHTBOX_ZOOMS.length)}
-        >
-          +
-        </button>
-        <span className="min-w-10 text-center font-mono text-[11px] text-zinc-400">
-          {LIGHTBOX_ZOOMS[zoom]}x
-        </span>
-        <button
-          title="Zoom out"
-          className="rounded px-1.5 text-sm leading-6 text-zinc-300 hover:bg-zinc-800"
-          onClick={() => setZoom((z) => (z > 0 ? z - 1 : z))}
-        >
-          −
-        </button>
-        <button
-          title="Reset"
-          className="ml-1 rounded px-1.5 font-mono text-[11px] leading-6 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-          onClick={() => {
-            setZoom(0)
-            setPan({ x: 0, y: 0 })
-          }}
-        >
-          reset
-        </button>
-      </div>
-      {/* The zoom viewport: a definite-size flex box (flex-1 + min-h-0 inside
-          the fixed-height column) that the image overflows when zoomed. Pan
-          clamping measures against THIS box, and the caption below stays put
-          because the oversized image never joins the column layout. */}
-      <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+      {/* Spotlight staging: the image is the floating artifact - console-toned
+          scrim, hairline frame, the modal shadow (#1260 variants, V3). */}
+      <div
+        className="flex min-h-0 w-full flex-1 items-center justify-center"
+        onPointerDown={(e) => {
+          if (e.button !== 0) return
+          // The wrapper fills the viewport above the pill, so empty space
+          // here is backdrop - the scrim's target check alone would miss
+          // it. With the menu open, the first press only dismisses it.
+          if (menuOpen) {
+            setMenuOpen(false)
+            return
+          }
+          if (e.target === e.currentTarget) setLightboxSrc(null)
+        }}
+      >
         <img
           src={src}
           alt="full-size image"
           draggable={false}
-          className={`max-h-full max-w-full select-none rounded ${zoomed ? 'max-w-none cursor-grab' : 'cursor-zoom-in'}`}
+          className={`max-h-full max-w-full select-none rounded-lg border border-[#444444] shadow-[0_25px_50px_-12px_rgba(0,0,0,0.25)] ${zoomed ? 'max-w-none cursor-grab' : 'cursor-zoom-in'}`}
           style={
             zoomed
               ? { transform: `translate(${pan.x}px, ${pan.y}px) scale(${LIGHTBOX_ZOOMS[zoom]})` }
@@ -2480,14 +2552,14 @@ export function ImageLightbox() {
             // Pan range: how far the scaled image may translate before its
             // far edge meets the viewport edge (the flex centers it, so each
             // direction gets half the total overflow). translate() runs
-            // POST-scale in screen pixels — its argument needs no /factor.
+            // POST-scale in screen pixels - its argument needs no /factor.
             const factor = LIGHTBOX_ZOOMS[zoom]
             const el = e.currentTarget
             const box = el.parentElement
             const overflow = (axis: 'clientWidth' | 'clientHeight') =>
               box ? Math.max(0, el[axis] * factor - box[axis]) / 2 : 0
             // Pointer capture keeps the drag tracking even when the cursor
-            // outruns the image — no janky mid-pan tracking loss. Guarded:
+            // outruns the image - no janky mid-pan tracking loss. Guarded:
             // jsdom and older webviews may not implement it.
             try {
               el.setPointerCapture(e.pointerId)
@@ -2501,23 +2573,148 @@ export function ImageLightbox() {
               oy: pan.y,
               maxX: overflow('clientWidth'),
               maxY: overflow('clientHeight'),
+              moved: false,
             }
           }}
           onPointerMove={(e) => {
             const d = drag.current
             if (!d) return
+            // Latch once the gesture is a real drag: a release that lands
+            // near its own start after a drag must not toggle to fit.
+            if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) >= 4) d.moved = true
             setPan({
               x: clampPan(d.ox + (e.clientX - d.sx), d.maxX),
               y: clampPan(d.oy + (e.clientY - d.sy), d.maxY),
             })
           }}
-          onPointerUp={() => (drag.current = null)}
+          onPointerUp={(e) => {
+            const d = drag.current
+            drag.current = null
+            // A click that never dragged toggles back to fit - the zoom-in
+            // click's inverse (#1260 follow-up). Primary button only, so a
+            // right-click's release never resets the zoom.
+            if (d && e.button === 0 && !d.moved) {
+              setZoom(0)
+              setPan({ x: 0, y: 0 })
+            }
+          }}
           onPointerCancel={() => (drag.current = null)}
         />
       </div>
-      <p className="mt-2 shrink-0 text-center font-mono text-[10px] text-zinc-500">
-        {zoomed ? 'drag to pan · esc to close' : 'click to zoom · esc to close'}
-      </p>
+      {/* One control pill, docked under the artifact. */}
+      {/* relative z-10: the zoomed image is a transformed element with its own stacking context - unlayered chrome would paint under it. */}
+      <div className="relative z-10 mt-3 flex items-center gap-0.5 rounded-lg border border-zinc-700 bg-zinc-800/95 px-2 py-1 shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)]">
+        <button
+          title="Zoom in (at max, cycles back to fit)"
+          aria-label="Zoom in"
+          className={LIGHTBOX_BTN}
+          onClick={() => setZoom((z) => (z + 1) % LIGHTBOX_ZOOMS.length)}
+        >
+          +
+        </button>
+        <span className="min-w-10 text-center font-mono text-[11px] text-zinc-400">
+          {LIGHTBOX_ZOOMS[zoom]}x
+        </span>
+        <button
+          title="Zoom out"
+          aria-label="Zoom out"
+          className={LIGHTBOX_BTN}
+          onClick={() => setZoom((z) => (z > 0 ? z - 1 : z))}
+        >
+          −
+        </button>
+        <button
+          title="Reset zoom and pan"
+          className="ml-1 rounded px-1.5 font-mono text-[11px] leading-6 text-zinc-400 hover:bg-[#2e2e2e] hover:text-zinc-200"
+          onClick={() => {
+            setZoom(0)
+            setPan({ x: 0, y: 0 })
+          }}
+        >
+          reset
+        </button>
+        <span className="mx-0.5 h-4 w-px bg-zinc-700" aria-hidden="true" />
+        <button
+          title="Save a copy to your downloads (or right-click the image)"
+          aria-label="Save image"
+          className="rounded bg-blue-600 px-2.5 text-sm leading-6 text-white hover:bg-blue-500 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-500"
+          onClick={() => void save()}
+        >
+          save
+        </button>
+        <button
+          title="Close (esc)"
+          aria-label="Close"
+          className={LIGHTBOX_BTN}
+          onClick={() => setLightboxSrc(null)}
+        >
+          ✕
+        </button>
+      </div>
+      {saveNote ? (
+        <p
+          className={`relative z-10 mt-2 shrink-0 text-center text-[11px] ${saveNote.startsWith('save failed') ? 'text-red-400' : 'text-amber-300'}`}
+          role="status"
+        >
+          {saveNote}
+        </p>
+      ) : (
+        <p className="relative z-10 mt-2 shrink-0 text-center font-mono text-[10px] text-zinc-400">
+          {zoomed
+            ? 'click to fit · drag to pan · right-click to save · esc to close'
+            : 'click to zoom · right-click to save · esc to close'}
+        </p>
+      )}
+      {menuOpen &&
+        createPortal(
+          <>
+            {/* #282 (search-menu precedent): inside #root the UiScale CSS zoom
+                makes left/top resolve in zoomed units, so an at-cursor menu
+                drifts by (zoom-1) x cursor and its clamp misses. As a body
+                child it shares the viewport space clientX/clientY report. */}
+            <div
+              className="fixed inset-0 z-40"
+              onPointerDown={() => setMenuOpen(false)}
+              onContextMenu={(e) => {
+                // Right-click elsewhere moves the menu to the new cursor
+                // instead of dismissing it (native context-menu behavior).
+                e.preventDefault()
+                setMenuAt({ x: e.clientX, y: e.clientY })
+                setMenuOpen(true)
+              }}
+            />
+            <div
+              role="menu"
+              aria-label="Image actions"
+              className="fixed z-50 min-w-32 rounded border border-zinc-700 bg-zinc-800 py-1 shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)]"
+              style={{
+                left: Math.min(menuAt.x, (typeof window !== 'undefined' ? window.innerWidth : 1024) - 160),
+                top: Math.min(menuAt.y, (typeof window !== 'undefined' ? window.innerHeight : 768) - 80),
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#2e2e2e]"
+                onClick={() => void save()}
+              >
+                Save image…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-400 hover:bg-[#2e2e2e]"
+                onClick={() => {
+                  setMenuOpen(false)
+                  setLightboxSrc(null)
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   )
 }

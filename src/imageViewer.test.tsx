@@ -6,10 +6,11 @@
 //     rel path) used to fall through to a raw JSON dump in the audit trail —
 //     now they render the actual picture, clickable into the same viewer.
 
-import { describe, expect, it, beforeEach, afterEach } from 'vitest'
-import { render, screen, cleanup, fireEvent } from '@testing-library/react'
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
+import { render, screen, cleanup, fireEvent, act } from '@testing-library/react'
 import { MessageView, ImageLightbox } from './components'
 import { useAgent, type ChatMessage, type ToolCall } from './store'
+import * as api from './api'
 
 const PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
@@ -223,8 +224,379 @@ describe('the lightbox itself (#50)', () => {
     expect(useAgent.getState().lightboxSrc).toBe('screenshots/zoom.png')
   })
 
+  it('clicking the zoomed image snaps back to fit (the toggle)', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/toggle.png' })
+    const { container } = render(<ImageLightbox />)
+    const img = container.querySelector('img[alt="full-size image"]') as HTMLElement
+    fireEvent.pointerDown(img, { target: img })
+    expect(container.textContent).toContain('2x')
+    // Second press-and-release without dragging: back to fit (1x).
+    fireEvent.pointerDown(img, { target: img })
+    fireEvent.pointerUp(img, { button: 0, clientX: 0, clientY: 0 })
+    expect(container.textContent).toContain('1x')
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/toggle.png')
+  })
+
+  it('a data-URL image saves as image.png, not mid-base64 garbage', async () => {
+    useAgent.setState({ lightboxSrc: PNG_DATA_URL })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([1]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const clicked: string[] = []
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        clicked.push(this.download)
+      })
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      expect(clicked).toEqual(['image.png'])
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('a save finishing after the image switched writes no note under the new image', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/1/slow.png' })
+    let resolveFetch: (r: Response) => void = () => {}
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValue(
+      new Promise<Response>((r) => {
+        resolveFetch = r
+      }),
+    )
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      // The user moves on to another image while the save is still in flight.
+      await act(async () => {
+        useAgent.setState({ lightboxSrc: 'screenshots/1/next.png' })
+      })
+      resolveFetch(new Response(new Uint8Array([1]), {
+        headers: { 'content-type': 'image/png' },
+      }))
+      await act(async () => {})
+      // The late completion must not paint its note under the new image.
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/1/next.png')
+      expect(screen.queryByRole('status')).toBeNull()
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('a right-click press does not close; the menu it opens dismisses first', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/rightclick.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // The button-down of a right-click must not close the lightbox.
+    fireEvent.pointerDown(scrim, { target: scrim, button: 2 })
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/rightclick.png')
+    // The contextmenu that follows opens the save menu.
+    fireEvent.contextMenu(scrim)
+    expect(screen.getByRole('menu')).toBeTruthy()
+    // A primary press while the menu is open dismisses only the menu.
+    fireEvent.pointerDown(scrim, { target: scrim, button: 0 })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/rightclick.png')
+  })
+
+  it('a primary press on the stage empty space closes it as a backdrop click', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/stage.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // The stage wrapper is the scrim's first child (pill and caption follow).
+    const stage = scrim.children[0] as HTMLElement
+    fireEvent.pointerDown(stage, { target: stage, button: 0 })
+    expect(useAgent.getState().lightboxSrc).toBeNull()
+  })
+
+  it('a drag that returns to its start does not toggle back to fit', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/drag-return.png' })
+    const { container } = render(<ImageLightbox />)
+    const img = container.querySelector('img[alt="full-size image"]') as HTMLElement
+    fireEvent.pointerDown(img, { target: img })
+    expect(container.textContent).toContain('2x')
+    // Press, drag away, return near the start, release: still a drag.
+    fireEvent.pointerMove(img, { clientX: 60, clientY: 0 })
+    fireEvent.pointerMove(img, { clientX: 1, clientY: 0 })
+    fireEvent.pointerUp(img, { button: 0, clientX: 1, clientY: 0 })
+    expect(container.textContent).toContain('2x')
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/drag-return.png')
+  })
+
+  it('the pill and caption carry a layer above the zoomed image', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/layer.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // The zoomed image is a transformed element (own stacking context);
+    // the pill and the caption must carry relative z-10 to sit above it.
+    const pill = scrim.querySelector('.relative.z-10.mt-3') as HTMLElement
+    expect(pill).toBeTruthy()
+    expect(scrim.querySelector('p.relative.z-10')).toBeTruthy()
+  })
+
+  it('the save menu portals to document.body, outside the scrim', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/portal.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    fireEvent.contextMenu(scrim)
+    const menu = screen.getByRole('menu')
+    // Portal target: the menu is NOT a descendant of the lightbox scrim -
+    // it must live in the viewport coordinate space (#282 UiScale drift).
+    expect(scrim.contains(menu)).toBe(false)
+    expect(document.body.contains(menu)).toBe(true)
+  })
+
   it('renders nothing when no image is open', () => {
     const { container } = render(<ImageLightbox />)
     expect(container.firstElementChild).toBeNull()
+  })
+
+  // ---- save + menu usability (#50 follow-up, the dad-session gap) ----
+  // The Linux webview's native context menu had no usable save/open item,
+  // so the lightbox grew an explicit Save button and a right-click menu.
+
+  it('the toolbar has a save button and a close button', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/save.png' })
+    render(<ImageLightbox />)
+    expect(screen.getByRole('button', { name: 'Save image' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy()
+    expect(screen.getByText(/right-click to save/)).toBeTruthy()
+  })
+
+  it('the close button closes it', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/close-btn.png' })
+    render(<ImageLightbox />)
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(useAgent.getState().lightboxSrc).toBeNull()
+  })
+
+  it('save fetches the image bytes and triggers a blob download', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/1/abc.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([1, 2, 3]), {
+      headers: { 'content-type': 'image/png' },
+    }),
+    )
+    const clicked: string[] = []
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        clicked.push(this.download)
+      })
+    const createSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining('/api/images/screenshots/1/abc.png'),
+      )
+      expect(clicked).toEqual(['abc.png'])
+      expect(revokeSpy).toHaveBeenCalled()
+      expect(screen.getByRole('status').textContent).toContain('saved')
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('a data-URL image saves without a backend fetch round-trip', async () => {
+    useAgent.setState({ lightboxSrc: PNG_DATA_URL })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([1]), {
+      headers: { 'content-type': 'image/png' },
+    }),
+    )
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      // fetch still runs (data URLs go through fetch), but the anchor name
+      // falls back to image.png — the data URL carries no filename.
+      expect(clickSpy).toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('a remote-image ref saves through the device image endpoint', async () => {
+    useAgent.setState({ lightboxSrc: 'remote-image:devbox:shots/2026/x.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([1]), {
+      headers: { 'content-type': 'image/png' },
+    }),
+    )
+    const clicked: string[] = []
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        clicked.push(this.download)
+      })
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining('/api/remote/devices/devbox/images/shots/2026/x.png'),
+      )
+      expect(clicked).toEqual(['x.png'])
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('a failed image fetch reports the failure instead of saving junk', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/1/gone.png' })
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('nope', { status: 404 }))
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      const note = screen.getByRole('status').textContent || ''
+      expect(note).toContain('save failed')
+      expect(note).toContain('404')
+      expect(clickSpy).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('right-click opens the menu; picking Save image… saves and closes it', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/ctx.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+      headers: { 'content-type': 'image/png' },
+    }),
+    )
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      const menu = screen.getByRole('menu', { name: 'Image actions' })
+      expect(menu).toBeTruthy()
+      expect(screen.getByRole('menuitem', { name: 'Save image…' })).toBeTruthy()
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Save image…' }))
+      })
+      expect(fetchSpy).toHaveBeenCalled()
+      expect(clickSpy).toHaveBeenCalled()
+      // The menu closed; the lightbox stays open (save is not a close).
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/ctx.png')
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('the menu Close item closes the lightbox', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/menu-close.png' })
+    const { container } = render(<ImageLightbox />)
+    fireEvent.contextMenu(container.firstElementChild as HTMLElement)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Close' }))
+    expect(useAgent.getState().lightboxSrc).toBeNull()
+  })
+
+  it('esc dismisses the menu first, a second esc closes the lightbox', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/menu-esc.png' })
+    const { container } = render(<ImageLightbox />)
+    fireEvent.contextMenu(container.firstElementChild as HTMLElement)
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/menu-esc.png')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(useAgent.getState().lightboxSrc).toBeNull()
+  })
+
+  it('a save failure surfaces in the status line instead of dying silently', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/broken.png' })
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('boom'))
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      expect(screen.getByRole('status').textContent).toContain('save failed')
+      // The lightbox stays open after a failed save.
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/broken.png')
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('saveImageFromUrl names the file after the rel path basename', async () => {
+    const fetchSpy = vi.spyOn(api, 'saveImageFromUrl')
+    try {
+      useAgent.setState({ lightboxSrc: 'screenshots/1/abc.png' })
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining('/api/images/screenshots/1/abc.png'),
+        'screenshots/1/abc.png',
+      )
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 })
