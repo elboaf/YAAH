@@ -658,6 +658,11 @@ async def test_fired_run_builds_fresh_context_and_still_appends_its_output(
 
     monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+    # The fresh CONFIG_PATH starts from DEFAULTS: memory is ON by default
+    # (#1254), which fires the background extraction writer on this fire.
+    # Pin it off so the writer cannot consume a script pop or pollute the
+    # message spy (the extraction hook reads this same redirected config).
+    cfgmod.save_config({"memory": {"enabled": False}})
 
     conv = await create_conversation("agent chat", chat_type="agent")
     await add_message(conv, "user", "earlier fire output")
