@@ -252,9 +252,17 @@ async def list_all_models(providers: dict) -> dict:
                 # same way - the load seam already drops those.
                 p.get("allow_self_signed") is True
                 and p.get("self_signed_api_base") == p.get("api_base"),
+                # #1256 review: computed from the STORED BINDING alone. The
+                # flag conjunct was wrong exactly where it matters: for the
+                # ACTIVE provider, load_config already cleared a stale grant
+                # to False (config.py) while keeping the stored binding, so
+                # requiring `allow_self_signed is True` here would send that
+                # provider's cert failure down the generic message instead
+                # of the different-base one. Non-active providers keep the
+                # flag either way, so dropping the conjunct changes nothing
+                # there.
                 binding_stale=(
-                    p.get("allow_self_signed") is True
-                    and isinstance(p.get("self_signed_api_base"), str)
+                    isinstance(p.get("self_signed_api_base"), str)
                     and p.get("self_signed_api_base") != p.get("api_base")
                 ),
             )

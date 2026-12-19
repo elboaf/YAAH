@@ -279,3 +279,34 @@ def test_plain_cert_error_unchanged(monkeypatch):
 
     result = asyncio.run(_drive())
     assert "allow self-signed certificate" in result["providers"]["plain"]["error"]
+
+def test_active_provider_stale_binding_still_gets_the_stale_message(
+    monkeypatch,
+):
+    """#1256 review (CodeRabbit): the listing's binding_stale must be
+    computed from the STORED binding alone. load_config clears the ACTIVE
+    provider's stale grant to False while keeping its binding record, so
+    a flag conjunct would route that provider's cert failure to the
+    generic message - exactly the case the stale message exists for."""
+
+    class _BoomClient(_FakeClient):
+        async def get(self, url, headers=None):
+            raise httpx.ConnectError(
+                "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate")
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _BoomClient)
+    _FakeClient.instances = []
+
+    async def _drive():
+        # The dict shape load_config produces for the ACTIVE provider after
+        # dropping a stale grant: flag False, binding kept, api_base is the
+        # (overridden) effective endpoint.
+        return await providers.list_all_models({
+            "active": {"api_base": "https://b.local/v1",
+                       "allow_self_signed": False,
+                       "self_signed_api_base": "https://a.local/v1"},
+        })
+
+    result = asyncio.run(_drive())
+    err = result["providers"]["active"]["error"]
+    assert "different API base URL" in err
