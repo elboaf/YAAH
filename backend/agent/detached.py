@@ -100,6 +100,11 @@ def note_run_started(conversation_id: int | None) -> None:
     if not conversation_id:
         return
     _convs[int(conversation_id)] = _convs.get(int(conversation_id), 0) + 1
+    # #1229 review round 6: a new claim supersedes any retained
+    # queued_autosend handoff for this conversation - the client's
+    # catch-up must not re-fire prompts the new run already owns.
+    from backend.agent import loop as _loop_mod
+    _loop_mod.clear_handoff_custody(int(conversation_id))
 
 
 def _generation_of(conversation_id: int) -> int:

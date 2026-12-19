@@ -10,6 +10,7 @@ const SettingsView = lazy(() => import('./SettingsView').then((m) => ({ default:
 import { NativeMenuGate } from './nativeMenu'
 import { useAgent, persistConversationId } from './store'
 import { NotificationSounds } from './NotificationSounds'
+import { hubForceReconcile } from './runHub'
 
 /* #1111 review round: a rejected lazy-chunk import escapes Suspense and
    reaches the ROOT ErrorBoundary in main.tsx, whose fallback replaces the
@@ -268,6 +269,40 @@ export function AccessModeSync() {
 }
 
 /**
+ * #1204 (ADR-0036): the wake/reattach trigger. The hub's reconcile hook
+ * fires when the socket's onclose fired and it reopened - but a
+ * suspended webview (mobile sleep, a backgrounded tab frozen by the OS)
+ * often keeps the socket "open" from the JS side: no close, no
+ * reconnect, no reconcile, and a stale view on wake. On visibility/focus
+ * regain this re-runs the SAME reconcilers the drop-reconnect path uses
+ * (hubForceReconcile → RunHubMirror.startReconcile), so the open
+ * conversation reattaches to backend truth - tape catch-up for a live
+ * run, terminal state for an ended one - with no choice dialog anywhere.
+ * Harmless when idle (no reconcilers registered → no-op). Hidden→visible
+ * only: a hide never fires it, and the guard skips a visibilitychange
+ * whose document is still hidden.
+ */
+export function RunReattachSync() {
+  useEffect(() => {
+    const onVisible = () => {
+      // Guard: visibilitychange can fire for OTHER reasons (a prerender,
+      // an emulation) - reconcile only when the document actually became
+      // visible.
+      if (document.visibilityState !== 'visible') return
+      hubForceReconcile()
+    }
+    const onFocus = () => hubForceReconcile()
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [])
+  return null
+}
+
+/**
  * #207: hydrate the "show <say> emissions in chat" flag from the saved
  * voice config at startup, and follow live changes (Settings saved in this
  * or another window) via the providers-changed event — the same shape as
@@ -429,6 +464,9 @@ function MainApp() {
       <UiScale />
       <AccessModeSync />
       <SayInChatSync />
+      {/* #1204: wake/focus → hub reconcile (the suspended-webview reattach
+          the socket's onclose path can never see). */}
+      <RunReattachSync />
       <BackendRecoveryBanner />
       <RestoreSession />
       <NotificationSounds />

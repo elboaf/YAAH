@@ -85,6 +85,11 @@ vi.mock('./runHub', () => ({
       ackListeners = ackListeners.filter((f) => f !== fn)
     }
   }),
+  // #1204 round 2: the mirror imports this wake-settle hook - the stub
+  // must carry the FULL runHub surface the component graph pulls in
+  // (a missing export surfaces as a throw inside startReconcile, not
+  // as an import error).
+  hubWakeSettled: vi.fn(),
   hubResetForTests: vi.fn(),
 }))
 

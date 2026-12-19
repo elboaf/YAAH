@@ -84,7 +84,12 @@ _fire_tasks: set[asyncio.Task] = set()
 # offset asked for `after=<old seq>` and the fresh run's events - all
 # indexed from 0 - fell before it and were silently dropped.
 TAPE_EVENT_CAP = 400
-_tape_buffers: dict[int, dict] = {}
+# #1203 (ADR-0036): the buffer map is keyed by the hub's key namespace -
+# INT ids for local conversations (interactive + scheduled) and
+# owner-qualified strings ("remote:<owner>:<conv>") for remote-owned
+# turns. The remote driver arms/settles/appends through the same three
+# functions below; nothing else about the buffer shape changes.
+_tape_buffers: dict[object, dict] = {}
 
 # #1182 review round 11 (CodeRabbit): guards every read-modify-write of
 # the tape buffers. The interactive writer (loop.py's tap) and the REST
@@ -105,6 +110,9 @@ _TAPE_FIELDS = (
     # #93: ask_user's payload — without args the open chat cannot render the
     # question card, without call_id the answer cannot be routed back.
     "args", "call_id",
+    # #1229 review: a fatal driver error must read as fatal on the tape
+    # too - a catch-up reader settles its running state on the flag.
+    "fatal",
     # #1182 review round 14: tool_result's duration feeds the chip's
     # elapsed readout, and the mirror's catch-up drain renders tape
     # events through tapeChunkForEvent - without the field the drained
@@ -114,7 +122,7 @@ _TAPE_FIELDS = (
 _TAPE_VALUE_CAP = 2000
 
 
-def tape_snapshot(conv_id: int, after: int = 0) -> dict:
+def tape_snapshot(conv_id, after: int = 0) -> dict:
     """Events appended to conv_id's buffer after index `after`, plus the
     run state. `offset` lets the caller resume without re-fetching.
 
@@ -140,7 +148,9 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     A client whose cursors came from a DIFFERENT instance (a restart:
     the sequences start at 0 again) resets both cursors on this signal
     instead of discarding the new run's frames."""
-    from backend.agent.loop import agent_is_running, pending_question_snapshot
+    from backend.agent.loop import (
+        agent_is_running, pending_gate_record, pending_question_snapshot,
+    )
     from backend.agent.hub import BACKEND_EPOCH
 
     # #1182 review round 11 (CodeRabbit): the events slice and the offset
@@ -150,20 +160,53 @@ def tape_snapshot(conv_id: int, after: int = 0) -> dict:
     # appendTape, which concatenates without dedup, would double it).
     with _tape_lock:
         snap = _tape_snapshot_locked(conv_id, after)
-    snap["pending_question"] = pending_question_snapshot(conv_id)
+    # #1203: a qualified remote key reads its OWN owner's pending
+    # question (the registration is keyed (owner, conv)); the local
+    # snapshot keeps reading the local record only.
+    if isinstance(conv_id, str) and conv_id.startswith("remote:"):
+        parts = conv_id.split(":")
+        if len(parts) == 3:
+            snap["pending_question"] = pending_question_snapshot(
+                parts[2], owner_id=parts[1])
+        else:
+            snap["pending_question"] = None
+    else:
+        snap["pending_question"] = pending_question_snapshot(conv_id)
+    # #1229 review round 16: the pending APPROVAL/PLAN gate rides its
+    # own snapshot field (the question lane never hydrates from an
+    # approval record and vice versa). Owner-qualified remote keys
+    # read their own owner's record, same discipline as above.
+    if isinstance(conv_id, str) and conv_id.startswith("remote:"):
+        parts = conv_id.split(":")
+        snap["pending_gate"] = pending_gate_record(
+            parts[2], owner_id=parts[1]) if len(parts) == 3 else None
+    else:
+        snap["pending_gate"] = pending_gate_record(conv_id)
+    # #1229 review round 6: the drained queued_autosend items' custody
+    # record rides the snapshot - a client that missed the live handoff
+    # frame (ws-only drop) recovers the prompts here. Local int keys
+    # only (the remote-qualified keys have no local claim surface).
+    if isinstance(conv_id, int):
+        from backend.agent.loop import handoff_custody_snapshot
+        snap["handoff_items"] = handoff_custody_snapshot(conv_id)
     snap["epoch"] = BACKEND_EPOCH
     return snap
 
 
-def _tape_snapshot_locked(conv_id: int, after: int) -> dict:
+def _tape_snapshot_locked(conv_id, after: int) -> dict:
     """The buffer read of tape_snapshot - caller must hold _tape_lock."""
     from backend.agent.loop import agent_is_running
 
     buf = _tape_buffers.get(conv_id)
+    # #1203: the live-claim set is the LOCAL conversation surface (an int
+    # id); a remote-qualified key has no entry there, so its running
+    # truth comes from the buffer flag alone (the remote driver arms and
+    # settles its own buffer).
+    locally_claimed = isinstance(conv_id, int) and agent_is_running(conv_id)
     if buf is None:
         # No buffer: only a claimed run (interactive or a fire about to
         # stamp) can be running.
-        return {"running": agent_is_running(conv_id), "offset": after, "events": []}
+        return {"running": locally_claimed, "offset": after, "events": []}
     return {
         # The buffer flag is authoritative while its owner runs (the
         # scheduler finally clears it); the live claim set catches the
@@ -173,7 +216,7 @@ def _tape_snapshot_locked(conv_id: int, after: int) -> dict:
         # settle_interactive_tape) never reports running: the claim set
         # catches a new interactive run in flight.
         "running": (buf["running"] and not buf.get("settled"))
-        or agent_is_running(conv_id),
+        or locally_claimed,
         "offset": buf["seq"],
         # The resume slice may contain only a handoff, or be empty.
         "outcome": buf.get("outcome"),
@@ -188,7 +231,7 @@ def _tape_snapshot_locked(conv_id: int, after: int) -> dict:
     }
 
 
-def rearm_interactive_tape(conv_id: int, scheduled: bool = False) -> dict:
+def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
     """Arm the tape for the run that just claimed `conv_id`; returns the
     buffer object this run owns (the writer passes it back as
     `_tape_append(..., expected=...)` so its ownership check and its
@@ -257,7 +300,7 @@ def rearm_interactive_tape(conv_id: int, scheduled: bool = False) -> dict:
         return armed
 
 
-def mark_persisted_text(conv_id: int, row_id: int) -> None:
+def mark_persisted_text(conv_id, row_id: int) -> None:
     """The claimed generator has just committed an assistant emission."""
     with _tape_lock:
         buf = _tape_buffers.get(conv_id)
@@ -265,8 +308,15 @@ def mark_persisted_text(conv_id: int, row_id: int) -> None:
             buf["persisted_text"] = {"row_id": row_id, "seq": buf["seq"]}
 
 
-def settle_interactive_tape(conv_id: int) -> None:
+def settle_interactive_tape(conv_id, expected: dict | None = None) -> None:
     """Settle and RETIRE the conversation's interactive tape buffer.
+
+    #1229 review: with `expected` (the exact buffer object the run
+    stamped or pre-armed) the settlement is identity-guarded the same
+    way `_tape_append` guards its writes: a driver that releases its
+    claim BEFORE settling can be overtaken by a successor's rearm, and
+    must never retire the successor's fresh buffer. `expected=None`
+    keeps the key-only settlement the pre-existing callers rely on.
 
     The buffer stays in place (the reconnect catch-up poll still serves
     its events), but its running flag clears and the owner tag leaves
@@ -283,6 +333,12 @@ def settle_interactive_tape(conv_id: int) -> None:
         buf = _tape_buffers.get(conv_id)
         if buf is None:
             return
+        if expected is not None and buf is not expected:
+            # The caller's buffer was REPLACED after it stamped: a
+            # successor run owns this key now and settles its own
+            # buffer. Retiring it here would make the live successor
+            # read as running:false to every catch-up reader.
+            return
         if buf.get("owner") == "interactive":
             buf["running"] = False
             # A settled buffer is no longer a live writer: the next
@@ -291,7 +347,7 @@ def settle_interactive_tape(conv_id: int) -> None:
             buf["owner"] = "settled"
 
 
-def _tape_append(conv_id: int, event: dict, expected: dict | None = None) -> bool:
+def _tape_append(conv_id, event: dict, expected: dict | None = None) -> bool:
     """Append one event to the conversation's tape; True if it landed.
 
     #1182 review round 14 (independent verification, "keep the ownership

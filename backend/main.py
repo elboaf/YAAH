@@ -11,7 +11,6 @@ import httpx
 import json
 import logging
 import os
-import queue
 import re
 import threading
 
@@ -348,43 +347,20 @@ async def lifespan_teardown() -> None:
 _teardown_started = False
 _teardown_generation: object | None = None
 _live_generation: object | None = None
-# #1222 review (button-up, test-shape): the most recent LAN tail's park
-# checkpoint (a threading.Event set when a put first finds the queue
-# full). Tests wait on it instead of sleeping; production never reads.
-_last_tail_park: threading.Event | None = None
-# #1223 review (Minor, test-shape): the most recent LAN tail's EOF
-# checkpoint (set after the pump's EOF attempt - sentinel write + close
-# flag). Tests wait on it before their next read; production never reads.
-_last_tail_eof: threading.Event | None = None
-# #1223 review (Minor, test-shape): set when a LAN handoff is SCHEDULED
-# on the primary loop but has not run yet (the loop is gated). The
-# delayed-handoff regression test waits on it to prove the POST reached
-# the handoff boundary before the gate opens; production never reads.
-_last_tail_handoff_scheduled: threading.Event | None = None
-# #1223 review round 3 (bot follow-up, test-shape): the most recent LAN
-# tail's handoff-COMPLETION checkpoint - set in _drive_and_signal's
-# finally, after the handoff has fully run (published or refused). The
-# handoff runs via ensure_future/call_soon_threadsafe, so a FIFO probe
-# (a callback queued after it) proves at most that the handoff was
-# SCHEDULED before the probe ran - the bot's point: the assertions
-# after a release could pass before the handoff itself did. Waiting on
-# this event waits on the handoff itself. Production never reads.
-_last_tail_handoff_done: threading.Event | None = None
 
-# #1223 review round 3 (bot follow-up, test-shape): the disconnect test
-# cancels the tail and then releases the RUN so the driver can be
-# observed completing against the detached tail (the #1201 contract).
-# The late-handoff refusal below honours this latch; production never
-# sets it (a detached tail ends its response - nothing later needs
-# starting). Published on the module for the test's reach.
-_observing_detached_tail: threading.Event | None = None
-
-# #1223 review round 3 (bot follow-up, Major): the handoff's sentinel-
-# wait budget and the pump's fallback window, as module constants so a
-# regression test can shrink them (the timeout path is otherwise a
-# 10-second wait). Production shapes unchanged.
-_HANDOFF_SENTINEL_TIMEOUT = 10.0
-_HANDOFF_FALLBACK_WINDOW = 2.0
+# #1203: the budget for the cross-loop ADMISSION VERDICT wait (LAN
+# thread -> primary loop). The wait is for the verdict only (busy /
+# started), never for the run: in practice the handoff runs in
+# milliseconds. The timeout means the primary loop did not process the
+# handoff at all (wedged or closing) - an honest refusal; the run may
+# still start later and the client's retry meets the busy 409. A
+# module constant so a regression test can shrink it.
+_RUN_START_VERDICT_TIMEOUT = 10.0
+# #1229 review: the claim verdict is the run's FIRST awaits (the claim
+# transaction) - milliseconds in practice. A timeout here means the
+# claim path is wedged, not that the run failed: the honest answer is
+# run_started (the retry meets the busy 409), never a false refusal.
+_RUN_CLAIM_VERDICT_TIMEOUT = 10.0
 
 
 def teardown_started() -> bool:
@@ -1577,6 +1553,14 @@ class AgentTurn(BaseModel):
     resume: bool = False
 
 
+class HandoffAcceptBody(BaseModel):
+    """#1229 review round 16: the batch a client received for a
+    drained queued_autosend handoff. The batch-matched accept route
+    clears the custody record ONLY when it still holds exactly this
+    batch - a stale accept cannot erase a successor run's record."""
+    items: list[dict] = []
+
+
 def _resolve_turn_scope(
     conv: dict | None, agent: dict | None = None
 ) -> tuple[str, str | None, str]:
@@ -1711,6 +1695,52 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     from backend.agent.loop import cancel_event_for_run
 
     run_cancel = cancel_event_for_run(conversation_id)
+    # #1229 review round 16 (CodeRabbit minor, main.py:2026): the LAN
+    # admission's refusal raises below leave the run's RESERVED cancel
+    # event in place - the run never entered the driver's lifecycle,
+    # so the pop that kills the reservation never runs; the next POST
+    # reuses the event (cancel_event_for_run) and a Stop aimed at the
+    # refused request stopped that NEW turn. Identity-guarded, and
+    # skipped when a live competitor re-used the event.
+    def _drop_reservation() -> None:
+        from backend.agent.loop import (
+            _drop_reserved_cancel, agent_is_running, server_run_task,
+        )
+        if agent_is_running(conversation_id):
+            return
+        _task = server_run_task(conversation_id)
+        if _task is not None and not _task.done():
+            return
+        _drop_reserved_cancel(conversation_id, run_cancel)
+    # #1229 review (Major): the claim verdict signal. The run body
+    # records its claim/refusal here before its first yield; the
+    # admission wait below reads it so a refused turn (a remote edit
+    # lease, or a scheduled run that won the claim during this POST's
+    # metadata wait) answers the requester instead of discarding its
+    # refusal inside the driver.
+    claim_verdict = asyncio.Event()
+    # #1229 review round 8 (bot follow-up): the cross-loop-safe set.
+    # A LAN-served request's handler runs on the LAN listener's loop
+    # while the run (and its claim) executes on the PRIMARY loop - the
+    # Event belongs to the REQUEST's loop. The run body records the
+    # verdict THROUGH this marshal (call_soon_threadsafe onto this
+    # loop) instead of a raw set() from a foreign loop: no guaranteed
+    # prompt wake-up and asyncio debug mode can raise on the raw shape.
+    # The same-loop path passes None (the direct set stays).
+    _verdict_loop = asyncio.get_running_loop()
+
+    def _claim_verdict_set() -> None:
+        if _verdict_loop is asyncio.get_running_loop():
+            claim_verdict.set()
+        else:
+            try:
+                _verdict_loop.call_soon_threadsafe(claim_verdict.set)
+            except RuntimeError:
+                # The request's loop closed under us (shutdown): the
+                # waiter is gone with it - nothing to wake.
+                pass
+
+    claim_refusal: list = []
     # Working directory for this turn (issue #8): the conversation row's
     # workspace — the same column the sidebar groups by, so a moved chat's
     # next message runs inside the workspace it was moved TO, and a stale
@@ -1764,804 +1794,347 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             pass
     # (The run's cancel signal was reserved above, BEFORE the first
     # await - #1223 review residual.)
-    return StreamingResponse(
-        _server_owned_tail(
-            conversation_id,
-            run_agent(conversation_id, body.message, turn_workspace,
-                      image_paths=image_paths, skill_names=body.skills,
-                      attachments=body.attachments,
-                      persist_user=not body.resume,
-                      model_override=turn_model, effort_override=turn_effort,
-                      subagent_scope=subagent_scope,
-                      cancel_event=run_cancel),
-        ),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    #
+    # #1203 (ADR-0036 decision 3): the turn POST returns immediately;
+    # all clients (initiating or mirroring) read the hub WebSocket plus
+    # tape catch-up. The driver task consumes the run to completion on
+    # the server; a client disconnect cannot touch the run.
+    from backend.agent.loop import start_server_run
 
+    # #1229 review round 6: the run's OWN registry entry, handed back
+    # by start_server_run (entry_out) so run_agent's arm can write its
+    # tape handle through it - the driver's fatal branch reads the
+    # entry, not a per-invocation dict. The factory forwards the list
+    # the driver fills synchronously (the entry is published before the
+    # task is scheduled, so the factory always sees it by run time).
+    _entry_out: dict = {}
 
-def _server_owned_tail(conversation_id: int, agen):
-    """#1201 (ADR-0036): the interactive turn endpoint's stream wrapper.
+    def _run_factory():
+        return run_agent(conversation_id, body.message, turn_workspace,
+                        image_paths=image_paths, skill_names=body.skills,
+                        attachments=body.attachments,
+                        persist_user=not body.resume,
+                        model_override=turn_model, effort_override=turn_effort,
+                        subagent_scope=subagent_scope,
+                        cancel_event=run_cancel,
+                        # #1229 review: the claim verdict the admission
+                        # wait below reads - a refused turn (lease-held
+                        # or busy) answers the POST instead of hiding
+                        # its refusal in a discarded driver yield.
+                        claim_verdict=claim_verdict,
+                        # #1229 review round 8: the cross-loop-safe set
+                        # marshal (the request loop owns the Event; the
+                        # run's claim executes on the driver's loop).
+                        claim_verdict_set=_claim_verdict_set,
+                        claim_refusal_kind=claim_refusal,
+                        # #1229 review round 6: the entry channel the
+                        # run's tape handle rides - start_server_run
+                        # fills this dict's "list" with the registry
+                        # entry synchronously (before the task runs).
+                        driver_entry=_entry_out)
 
-    The run is owned by a server task (start_server_run); this generator
-    is the initiating client's disposable TAIL. A client disconnect
-    cancels this generator only - the driver task consumes the run to
-    completion (or park) regardless, and the run's claim releases on
-    completion/cancel/lifecycle, never on network silence.
+    # Cross-loop safety (#988 M8, preserved through the cutover): the
+    # agent loop's primitives (cancel/steer events, ask-user futures)
+    # belong to the loop that first iterates the generator. A LAN-served
+    # request's handler runs on the LAN listener's loop, so the driver is
+    # STARTED on the PRIMARY loop (its task is created there; the factory
+    # runs there, so the run's first-step side effects bind there). The
+    # old tail's handoff crossed EVENTS to the caller's loop; there are
+    # no events to cross any more - the hub delivers to every subscriber
+    # from the driver's own loop (a foreign socket's frames are scheduled
+    # onto their owner loop by the hub itself).
+    #
+    # #1203: the admission verdict crosses the same way. A competing
+    # caller gets RUN_BUSY (the response stream is gone, so there is no
+    # busy line to carry - the 409 status is the refusal channel, the
+    # same one the endpoint's early running-check uses). The cross-loop
+    # wait is for the VERDICT only (milliseconds in practice), never for
+    # the run: the POST still returns as soon as the run is admitted.
+    from backend.agent.loop import RUN_BUSY, RUN_SHUTTING_DOWN
 
-    Cross-loop safety (#988 M8): the agent loop's primitives (cancel/
-    steer events, ask-user futures) belong to the loop that first
-    iterates the generator. A LAN-served request's StreamingResponse
-    lives on the LAN listener's loop, so the tail pumps the generator on
-    the PRIMARY loop and crosses events to this loop through the SAME
-    bounded handoff the old bridge used - the wrapper no longer owns the
-    pump's fate: a disconnect tears down THIS tail, not the run.
-    """
-    try:
-        this_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        this_loop = None
+    this_loop = asyncio.get_running_loop()
     primary = _primary_loop
     if primary is None or primary is this_loop or primary.is_closed():
-        # Same loop (or no listener yet): start the driver here and tail
-        # the generator directly - disconnect cancels the tail only. The
-        # driver consumes the run generator ITSELF (it is the sole
-        # consumer); this tail is a queue-fed mirror so StreamingResponse
-        # never iterates the run generator from two places.
-        from backend.agent.loop import start_server_run
+        verdict = start_server_run(conversation_id, _run_factory,
+                                   entry_out=_entry_out)
+        if verdict is RUN_BUSY:
+            _drop_reservation()
+            raise HTTPException(
+                status_code=409, detail="conversation already running")
+        if verdict is RUN_SHUTTING_DOWN:
+            _drop_reservation()
+            raise HTTPException(
+                status_code=503, detail="server is shutting down")
+        # #1229 review: await the CLAIM verdict only (the claim is the
+        # run's first awaits - milliseconds; never the model work). The
+        # driver consumes the generator, so the verdict yield would
+        # otherwise be discarded and the refusal never reaches the
+        # requester. Request-scoped: the refusal is this POST's answer,
+        # not a conversation-wide terminal event.
+        try:
+            await asyncio.wait_for(claim_verdict.wait(),
+                                   timeout=_RUN_CLAIM_VERDICT_TIMEOUT)
+        except asyncio.TimeoutError:
+            # #1229 review round 16: PENDING stays distinct from FAILED.
+            # A failed claim now records a "claim_error: ..." verdict
+            # (run_agent catches the unexpected raise), so an empty
+            # record here really is a wedged claim path - the run may
+            # still start; the client's retry meets the busy 409.
+            return {"run_started": True}
+        # The verdict record is the source of truth - NOT the live
+        # claim set: a fast run may claim, finish and release before
+        # this wait resumes, and reading the set then would misread a
+        # COMPLETED run as a refusal. The run body recorded "claimed"
+        # or the refusal kind on this request's own list.
+        _reason = (claim_refusal[0] if claim_refusal else "busy")
+        # #1229 review round 16: an unexpected claim failure rides the
+        # same request-scoped record as a refusal - answer 500 with the
+        # honest detail instead of a run_started the driver can never
+        # honor. lease_held/busy stay 409; claimed stays run_started.
+        if isinstance(_reason, str) and _reason.startswith("claim_error:"):
+            raise HTTPException(
+                status_code=500,
+                detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
+        if _reason == "claimed":
+            return {"run_started": True}
+        raise HTTPException(
+            status_code=409,
+            detail=("a remote edit lease is active in this conversation"
+                    if _reason == "lease_held"
+                    else "a turn is already running in this conversation"))
 
-        tail_q: asyncio.Queue = asyncio.Queue()
-        # #1222 review (Major): completion is a FLAG plus a one-way
-        # CLOSED latch (same discipline as the LAN branch's done_flag).
-        # The old closer did `await task` and put(None) AFTER it: a
-        # driver that RAISED (e.g. the first message write failing
-        # before the run's in-band error handler) made the closer raise
-        # too, the sentinel was never written, and the HTTP iterator
-        # blocked on tail_q.get() forever while the claim had already
-        # released. The latch keeps the three closers (driver-end,
-        # mirror teardown, closer task) from double-closing; the flag
-        # is the guarantee the mirror checks when its queue drains.
-        done_flag = threading.Event()
-        closed = False
-        # #1223 review (Minor): the same-loop branch's detach latch. The
-        # LAN branch has its own `detach` event far below; this branch
-        # needs one too - the tail's guard sets it on teardown and the
-        # tail generator checks it before buffering (a detached tail has
-        # no reader; the run is still consumed to settlement).
-        same_loop_detached = threading.Event()
+    # LAN thread -> primary loop: the verdict crosses back through a
+    # concurrent future (set on the primary loop, awaited here). A
+    # timeout means the primary loop did not process the handoff at all
+    # (wedged/closing) - honest refusal, the run may still start later
+    # and the client's retry meets the busy 409.
+    from concurrent.futures import Future as _CFuture
+    from concurrent.futures import InvalidStateError as _CFutureInvalidState
 
-        def _write_done() -> None:
-            """Close the tail exactly once, on ANY driver outcome
-            (success, failure, cancellation). Idempotent: the closer
-            and the tail's own teardown may both reach it."""
-            nonlocal closed
-            if closed:
-                return
-            closed = True
-            try:
-                tail_q.put_nowait(None)
-            except Exception:  # noqa: BLE001 - teardown must never raise
-                pass
-            done_flag.set()
-
-        async def _same_loop_tail():
-            # An async GENERATOR (yield required): the factory's call
-            # result must be an async iterator - a yield-less async def
-            # is a coroutine and would fail the driver's async-for.
-            #
-            # NOTE: no finally-close here. The run generator raising
-            # must surface through the DRIVER task (the closer's await
-            # turns it into the client's error event); closing the tail
-            # at generator-end would let a disconnect-cancelled
-            # generator's own finally end the stream silently while the
-            # run lives on - and a silent end is exactly the wedge this
-            # fix removes. The closer task owns the single close.
-            async for item in agen:
-                # #1223 review (Minor): stop buffering after the tail
-                # detaches. The client is gone - no reader will take
-                # another item - but the run must STILL be consumed to
-                # settlement (claim release + durable commit live in
-                # the generator's finallys). Skipping the put keeps a
-                # long tool's post-disconnect output from piling into
-                # the unbounded queue the driver holds until it ends.
-                if not same_loop_detached.is_set():
-                    await tail_q.put(item)
-                yield item
-
-        # start_server_run receives a FACTORY (a plain callable, not an
-        # async generator function): it is invoked on the driver's loop
-        # and the RETURNED async generator is consumed. Passing the
-        # generator function itself would take the iterator branch and
-        # the run's first step would happen on the CALLER's iteration
-        # timing, not the driver's.
-        def _tail_factory():
-            return _same_loop_tail()
-
-        # #1223 review round 3 (bot follow-up): the SAME-LOOP branch
-        # must REFUSE a competing send, not adopt. start_server_run
-        # returns the EXISTING live task for a second caller (the
-        # #1222 adoption shape) - the adopted prompt would never be
-        # consumed (its events ride the other response's queue) and this
-        # stream would end without a busy error when the first task
-        # finished. Refuse as busy on THIS response's queue: the same
-        # contract the LAN handoff's busy branch delivers.
-        from backend.agent.loop import _server_runs
-
-        entry = _server_runs.get(conversation_id)
-        if entry is not None and not entry["task"].done():
-            busy = json.dumps({
-                "type": "error",
-                "message": "a turn is already running in this conversation",
-                "fatal": False,
-                "kind": "busy",
-            }) + "\n"
-
-            async def _busy_tail():
-                yield busy
-
-            return _busy_tail()
-
-        task = start_server_run(conversation_id, _tail_factory)
-
-        async def _mirror_tail():
-            while True:
-                try:
-                    item = tail_q.get_nowait()
-                except asyncio.QueueEmpty:
-                    # Drained: end only on the flag - never wait on a
-                    # sentinel a failed closer could not write.
-                    if done_flag.is_set():
-                        return
-                    await asyncio.sleep(0.01)
-                    continue
-                if item is None:
-                    return
-                yield item
-
-        # Signal the mirror's end on EVERY outcome of the exact task
-        # start_server_run returned: success ends the stream silently,
-        # an unexpected failure crosses as an NDJSON error event (the
-        # remote driver's discipline, #1222 review), cancellation - the
-        # lifecycle/explicit-stop path - ends silently.
-        async def _close_mirror() -> None:
-            try:
-                # #1223 review (Major): the await is SHIELDED. A client
-                # disconnect cancels this closer task with the tail
-                # (mirror guard's finally); an unshielded `await task`
-                # propagates that cancellation INTO the driver - the
-                # driver is cancelled by a network event, the one thing
-                # #1201 forbids. The shield keeps the closer's own
-                # cancellation local; explicit lifecycle cancellation
-                # still targets the driver task directly.
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # THIS closer task was cancelled (tail teardown) - the
-                # driver keeps its fate. If the DRIVER was cancelled
-                # (lifecycle/explicit stop, raised through the shield),
-                # that arrives here too: end the stream silently.
-                _write_done()
-                return
-            except BaseException as e:  # noqa: BLE001 - the error travels to the client
-                try:
-                    tail_q.put_nowait(json.dumps({
-                        "type": "error",
-                        "message": f"{type(e).__name__}: {e}",
-                        "fatal": True,
-                    }) + "\n")
-                except Exception:  # noqa: BLE001 - teardown must never raise
-                    pass
-                _write_done()
-                return
-            _write_done()
-
-        closer = asyncio.get_running_loop().create_task(_close_mirror())
-
-        async def _mirror_tail_guarded():
-            try:
-                async for item in _mirror_tail():
-                    yield item
-            finally:
-                # A client disconnect tears down THIS tail only: the
-                # driver keeps consuming the run. The closer task is
-                # cancelled with the tail so it cannot linger.
-                # #1223 review (Minor): latch the detachment so the
-                # tail generator stops buffering into the unbounded
-                # queue (the driver keeps consuming to settlement).
-                same_loop_detached.set()
-                _write_done()
-                closer.cancel()
-
-        return _mirror_tail_guarded()
-    # Bounded handoff: the pump waits on put while the buffer is full
-    # (bounded backpressure for a CONNECTED, consuming client). The wait
-    # is cancellable - a disconnect against a FULL queue must exit the
-    # put immediately (CancelledError is a BaseException; without the
-    # dedicated except the pump would block inside q.put forever and the
-    # tail would never finish unwinding).
-    q: queue.Queue = queue.Queue(maxsize=512)
-    _QUEUE_STATE_OPEN = 0
-    _QUEUE_STATE_CLOSED = 1
-    q.state = _QUEUE_STATE_OPEN
-    _DONE = object()
-    # #1223 review (Minor, test-shape): set after the pump's EOF attempt
-    # (the sentinel write + close flag) - a regression test can wait for
-    # the EOF attempt to have HAPPENED before its next read, instead of
-    # betting on the generator's end ordering. Production never reads.
-    eof_attempted = threading.Event()
-    global _last_tail_eof
-    _last_tail_eof = eof_attempted
-    pump_task: list = []
-    # #1222 review (Major): completion is a FLAG, not a queue slot. The
-    # old shape wrote the _DONE sentinel into the bounded queue with a
-    # 0.5s timeout and dropped it on Full - a driver that finished with
-    # the queue occupied and a reader paused past the timeout lost the
-    # ONLY end-of-stream signal and polled an empty queue forever. Both
-    # sides (pump end, tail teardown) set this flag; the reader checks
-    # it whenever the queue drains empty, AFTER the buffered data.
-    done_flag = threading.Event()
-    # #1222 review (button-up, Major): a put already PARKED on a full
-    # queue must wake the moment the tail detaches - not pay its full
-    # timeout per parked item. The tail's finally sets `detach` (a
-    # threading.Event, settable from any thread); the parked put waits
-    # on it INSTEAD of the blind 0.5s timeout, so detachment ends the
-    # wait immediately. The timeout stays only as the safety net for a
-    # put that was already inside q.put when detach fired.
-    detach = threading.Event()
-    # #1223 review (Major, residual): the BUSY refusal flag, set when
-    # the handoff finds a foreign live driver. It lives at the TAIL's
-    # scope, NOT inside _tail_stream: _pump is a SIBLING function (its
-    # scope chain is _server_owned_tail only) and reads this flag when
-    # the handoff published no driver - a local of _tail_stream was a
-    # free variable there and raised NameError on the busy path.
-    busy_refused = threading.Event()
-    # #1223 review round 3 (bot follow-up, Major): the ADMISSION lock.
-    # The handoff's detach-check + busy-check + driver-start (the
-    # primary thread) and the pump's exhaustion decision (the caller
-    # thread) are two decisions about the SAME response that must not
-    # interleave: the GIL can deschedule the primary thread between the
-    # detach check and start_server_run, letting the pump time out,
-    # raise, and detach in the gap - then the driver starts anyway, an
-    # orphaned turn with no reader. One lock makes [check+start] and
-    # [timeout-decision] mutually exclusive. Held only for the
-    # synchronous check/start (no await inside), the same discipline as
-    # the registry's threading lock.
+    # #1229 review (Major, round 6): expiry and the handoff are ONE
+    # atomic decision. A single read-modify-write under the lock: the
+    # handoff ADMITS only when it claims the decision; the timeout
+    # branch claims it only while nobody has - a published verdict is
+    # preserved for the waiter, and a late handoff (queued before the
+    # timeout, executed after) sees the decision claimed and drops its
+    # admission instead of starting a turn after the 503.
     admission_lock = threading.Lock()
-    # Set by the pump UNDER the lock when it decides to end this
-    # response with the exhaustion error, BEFORE the raise. The error
-    # crosses the queue and detach propagates through the cleanup chain
-    # asynchronously - a window where the tail is ending but detach is
-    # not yet set. The admission reads this flag as an absolute stop (no
-    # latch exception): once the response is decided, no driver starts.
-    response_ending = threading.Event()
-    # #1222 review (button-up, test-shape): the park checkpoint. Set
-    # the first time a put finds the queue FULL and starts waiting -
-    # the test that proves the prompt-exit waits on THIS, not on a
-    # sleep, so the disconnect genuinely lands against a parked put.
-    # Published on the module for the test's reach (a leaked reference
-    # is one event object, bounded).
-    park_observed = threading.Event()
-    global _last_tail_park
-    _last_tail_park = park_observed
+    admission: dict = {"claimed": False, "expired": False}
+    # #1229 review round 11 (bot follow-up, the second-window 503): the
+    # winner's task handle. The second-window 503 is gated on it: a
+    # 503 must never contradict a run that is starting or already
+    # running. The handle is written on the primary loop (inside
+    # _handoff, right after start_server_run RETURNS - a start that
+    # has not returned yet has published nothing to contradict).
+    winner_task: list = []
 
-    def _park_put(item) -> None:
-        """Run ON the executor thread: wait for a queue slot OR for the
-        tail's detachment, whichever comes first. A detached tail has no
-        reader - the item is dropped, not parked (#1222 review
-        button-up: the prompt-exit path for a put already in flight)."""
-        while not detach.is_set():
-            try:
-                q.put(item, timeout=0.05)
+    def _claim_admission() -> bool:
+        """True when THIS caller won the admission decision."""
+        with admission_lock:
+            if admission["claimed"]:
+                return False
+            admission["claimed"] = True
+            return True
+
+    # #1229 review round 8 (bot follow-up): the timeout's claim is
+    # CONDITIONAL - it claims only while nobody has. A handoff that
+    # won the decision BEFORE the deadline (claimed, then paused past
+    # it) keeps its verdict: its future already carries the result and
+    # the waiter reads it; an unconditional second claim would mark a
+    # won decision as expired and the resumed winner would have to
+    # second-guess the flag. The timeout drops its 503 instead when
+    # the decision is already claimed.
+    def _timeout_claims_admission() -> bool:
+        with admission_lock:
+            if admission["claimed"]:
+                return False
+            admission["claimed"] = True
+            admission["expired"] = True
+            return True
+
+    verdict_future: _CFuture = _CFuture()
+    # #1229 review round 8 (bot follow-up): the verdict SLOT. The
+    # winner records its verdict HERE before touching the future -
+    # the future is a one-shot wake-up channel that the waiter's
+    # timeout may have already cancelled (a cancelled concurrent
+    # future rejects set_result/set_exception), so the slot is the
+    # durable record the timeout branch reads when it finds the
+    # decision already won.
+    verdict_slot: list = []
+
+    def _handoff() -> None:
+        # The expiry (or a closed-loop refusal) may have claimed the
+        # decision while this callback sat queued: the POST already
+        # answered 503, so admitting the run now would start a turn
+        # nobody asked for. Drop it instead.
+        #
+        # #1229 review round 11 (bot follow-up, the second-window
+        # 503): the expiry flag is the SECOND gate, checked BEFORE the
+        # claim. The round-8 shape claimed conditionally - a winner
+        # paused past BOTH wait windows found the decision claimed by
+        # the second timeout and started the turn anyway, after the
+        # 503 the client already got. A claimed decision with the
+        # expired flag set means a 503 was (or is being) answered:
+        # the run must not start, whoever holds the claim. (A winner
+        # that won BEFORE any timeout carries claimed-without-expired
+        # and proceeds - its verdict is owed to the waiter.)
+        with admission_lock:
+            if admission["expired"]:
                 return
-            except queue.Full:
-                park_observed.set()
-                continue
-
-    async def _put_bounded(item) -> None:
-        while True:
-            # #1222 review (Minor): check CLOSED/DETACH BEFORE the put -
-            # after a disconnect there is no reader to free a slot, and
-            # every put on a full queue would otherwise pay the full
-            # timeout before the state check could drop it.
-            if q.state > _QUEUE_STATE_OPEN or detach.is_set():
+            if admission["claimed"]:
+                # #1229 review round 12 (bot follow-up): the claim is
+                # ALREADY held - by the second timeout, which answers
+                # 503 the moment its slot wait ends. This callback
+                # must not start the run: the POST is being (or is
+                # about to be) answered with a refusal, and a start
+                # after it is exactly the finding's contract violation.
+                # (A winner that won the decision BEFORE any timeout
+                # never reaches this branch - its own claim succeeded.)
                 return
-            try:
-                # Park on the detach event, not on a blind timeout: the
-                # executor thread waits for a slot OR detachment, and
-                # the tail's finally sets `detach` so the wait ends the
-                # instant the client is gone (#1222 review button-up).
-                # The 0.5s timeout remains as the safety net for the
-                # window between the state check and the park.
-                await asyncio.to_thread(_park_put, item)
-                return
-            except queue.Full:
-                if q.state > _QUEUE_STATE_OPEN or detach.is_set():
-                    return
-            except RuntimeError:
-                # The default executor shut down (test teardown): the
-                # queue can never drain again - drop the item and exit
-                # instead of looping on a dead executor.
-                return
-
-    async def _pump(task_cell, handoff_ready) -> None:
-        """Wait for the driver's end and close the queue. The driver task
-        owns the run; this pump only learns when it finished. The task
-        lives on the PRIMARY loop, so its done-future is awaited from
-        THIS (caller's) loop through a threadsafe handoff - never by
-        awaiting the foreign task directly (cross-loop RuntimeError).
-
-        #1222 review (Major): completion comes from the PER-RESPONSE
-        completion handle - the exact task this response started - NOT
-        from a registry lookup. The old shape polled
-        ``server_run_task(conversation_id)`` for up to 2s and read a
-        missing entry as completion: a fast driver that had already
-        popped its entry ended the stream on the polling budget, and a
-        delayed driver (entry not yet published) could be cut short
-        before the run emitted anything. ``start_server_run`` now
-        publishes the entry SYNCHRONOUSLY, so the handle is the task
-        itself from the first moment.
-
-        #1223 review round 3 (bot follow-up, Major): the bounded
-        fallback no longer polls the SHARED registry either - it waits
-        on THIS response's handoff sentinel (``_ready``, set by the
-        handoff's finally AFTER it published or refused into the
-        ``driver_task`` cell) and then reads the cell. The registry
-        read was the adoption vector: a sentinel timeout with a
-        FOREIGN driver live (another POST's run) let the poll select
-        that driver and hold this stream open until the unrelated run
-        finished. The cell can only ever hold THIS response's handoff
-        result; exhaustion stays an error, never a silent EOF."""
+            admission["claimed"] = True
         try:
-            task = task_cell[0] if task_cell else None
-            if task is None:
-                # #1223 review (Major): a BUSY refusal or a cancelled
-                # handoff - this response started no driver (the busy
-                # line is already on the queue, or detach was set).
-                # End the stream here: the busy reader exits on the
-                # queue's close; the cancelled handoff must never fall
-                # into the fallback below and adopt a FOREIGN driver's
-                # task.
-                if busy_refused.is_set():
-                    return
-                # #1223 review round 3 (bot follow-up, Major): the
-                # sentinel timed out while the tail is STILL ATTACHED -
-                # the handoff has not run (or ran without publishing).
-                # Wait for THIS response's handoff outcome on the
-                # per-response sentinel (set by the handoff's finally
-                # AFTER it published or refused into the cell), then
-                # read the CELL - never the shared registry. The old
-                # registry poll was the adoption vector: a FOREIGN
-                # driver (another POST's live run) got selected here and
-                # this stream stayed open until the unrelated run
-                # finished. The cell can only ever hold THIS response's
-                # handoff result: None after the sentinel = the handoff
-                # refused or published nothing. Exhaustion stays an
-                # ERROR, never a silent EOF.
-                await asyncio.to_thread(handoff_ready.wait,
-                                        _HANDOFF_FALLBACK_WINDOW)
-                # A handoff that ran DURING the fallback window may
-                # have refused (busy or detach): its refusal ends the
-                # stream cleanly (the busy line is on the queue; the
-                # detach refusal closed it) - never read that as the
-                # exhaustion error below.
-                #
-                # #1223 review round 3 (bot follow-up, Major): the
-                # exhaustion DECISION runs under the tail's ADMISSION
-                # LOCK, serialized against the handoff's [check+start].
-                # The decision sets response_ending UNDER the lock,
-                # before the raise: the error crosses the queue and
-                # detach propagates through the cleanup chain
-                # asynchronously - without the flag the handoff could
-                # admit a driver in that gap (the bot's race: the GIL
-                # switches between the detach check and the driver
-                # start). The raise stays OUTSIDE the lock (the error
-                # crosses the queue; the lock is never held across an
-                # await - the sentinel wait above is deliberately
-                # outside too).
-                with admission_lock:
-                    if busy_refused.is_set():
-                        return
-                    task = task_cell[0] if task_cell else None
-                    if task is None:
-                        response_ending.set()
-                if task is None:
-                    raise RuntimeError(
-                        "server-run driver task not published within the handoff window")
-            # #1222 review (Minor): the callback must be REGISTERED
-            # and SETTLE on their owning loops. The driver task lives
-            # on the PRIMARY loop; `done` is a future of THIS (LAN)
-            # loop. The old shape registered the callback from the
-            # LAN loop and set `done` directly from the primary
-            # loop's callback - a cross-loop future set (RuntimeError
-            # under debug mode; the waiter could stay pending after
-            # the future was marked done). Register on the primary
-            # loop, marshal the settlement onto THIS loop.
-            done = asyncio.Future()
-
-            def _settle() -> None:
-                if done.done():
-                    return
-                try:
-                    if task.cancelled():
-                        done.set_exception(asyncio.CancelledError())
-                    elif task.exception() is not None:
-                        done.set_exception(task.exception())
-                    else:
-                        done.set_result(None)
-                except RuntimeError:
-                    # This loop is closing (teardown): the tail ends
-                    # by its own cancellation, nothing more.
-                    pass
-
-            def _on_primary_done(_t) -> None:
-                # Runs ON the primary loop (the task's own loop):
-                # cross the settlement to the LAN loop threadsafe.
-                try:
-                    this_loop.call_soon_threadsafe(_settle)
-                except RuntimeError:
-                    # The LAN loop is closing: nothing left to wake.
-                    pass
-
-            if primary is asyncio.get_running_loop():
-                task.add_done_callback(_on_primary_done)
-            else:
-                # The driver task may not be done YET when the
-                # callback is registered - add_done_callback fires it
-                # immediately for a finished task, ON THIS (caller's)
-                # loop, where call_soon_threadsafe back to the LAN
-                # loop would be a no-op cross. Handle both from the
-                # primary loop instead.
-                def _register() -> None:
-                    task.add_done_callback(_on_primary_done)
-
-                try:
-                    primary.call_soon_threadsafe(_register)
-                except RuntimeError:
-                    # The primary loop is closing (teardown): the
-                    # pump's finally still ends the stream.
-                    pass
+            verdict = start_server_run(conversation_id, _run_factory,
+                                       entry_out=_entry_out)
+            # #1229 review round 11: publish the winner's task handle
+            # for the 503 paths' liveness check (the refused verdicts
+            # are sentinels, not tasks; the handle stays empty for
+            # them - RUN_BUSY/RUN_SHUTTING_DOWN carry no run).
+            if verdict is not RUN_BUSY and verdict is not RUN_SHUTTING_DOWN:
+                winner_task.append(verdict)
+        except BaseException as e:  # noqa: BLE001 - carried to the waiter
+            verdict_slot.append(e)
             try:
-                await asyncio.shield(done)
-            except asyncio.CancelledError:
-                # The tail is being torn down (client gone); the
-                # driver keeps running - that is the whole point.
-                return
-        except BaseException as e:  # noqa: BLE001 - the error travels to the client
-            await _put_bounded(e)
-        finally:
-            # Mark closed FIRST: the tail's own finally sets the same
-            # flag; a concurrent set from both sides could otherwise
-            # write _DONE twice, and the tail would then block in
-            # q.get until a later run writes _DONE - flaky hangs.
-            q.state = _QUEUE_STATE_CLOSED
-            # Wake any put parked on the full queue: the pump is ending,
-            # a parked item would otherwise pay its timeout (#1222
-            # review button-up).
-            detach.set()
-            try:
-                # Best-effort sentinel for the fast path (queue-ordered
-                # after the buffered data). The GUARANTEE is done_flag:
-                # a full queue can no longer drop the end-of-stream
-                # signal (#1222 review).
-                q.put_nowait(_DONE)
-            except queue.Full:
+                verdict_future.set_exception(e)
+            except _CFutureInvalidState:
                 pass
-            done_flag.set()
-            # #1223 review: the EOF attempt has HAPPENED (sentinel write
-            # attempted, close flag set) - regression tests wait here
-            # before their next read, instead of betting on the
-            # generator's end ordering.
-            eof_attempted.set()
-
-    async def _tail_stream():
-        # The driver task is created on the PRIMARY loop (the run's
-        # events, cancel event and ask-user futures must live there);
-        # the pump below only waits and crosses events back to this loop.
-        from backend.agent.loop import start_server_run
-
-        def _tail_factory():
-            # A factory: the tail generator is CREATED on the driver's
-            # loop, so its first-step side effects bind there. The body
-            # YIELDS (an async def without yield is a coroutine function -
-            # that was the bug this comment replaced).
-            async def _tail():
-                async for item in agen:
-                    await _put_bounded(item)
-                    yield item
-
-            return _tail()
-
-        # The per-response completion handle (#1222 review): the exact
-        # task THIS response started, captured the moment the handoff
-        # runs on the primary loop. The pump waits on THIS - never on a
-        # registry lookup whose missing entry could be misread.
-        # LIST, not a bare name: a cross-thread nonlocal write has no
-        # visibility guarantee on the reader thread (CPython got away
-        # with it for years, but the handoff's publish and this
-        # function's read are separate threads with no happens-before
-        # edge between them - the flaky 'handoff window' reads of None
-        # came from exactly that). A list cell read through the same
-        # call_soon_threadsafe channel as the write is ordered.
-        driver_task: list = []
-
-        _ready = threading.Event()
-        # `busy_refused` lives at the tail's scope (next to `detach`),
-        # NOT here: _pump reads it and is NOT nested in this function.
-
-        def _detach_tail() -> None:
-            """#1223 review (Major): the tail's teardown, callable from
-            ANY scope that can fail before the read loop's own finally
-            runs (a disconnect during the handoff's sentinel wait). The
-            driver keeps its fate; its later puts return without
-            waiting."""
-            q.state = _QUEUE_STATE_CLOSED
-            detach.set()
-            try:
-                q.put_nowait(_DONE)
-            except queue.Full:
-                pass
-            done_flag.set()
-
-        async def _drive_on_primary() -> None:
-            # start_server_run takes the FACTORY (not its call result):
-            # it invokes it on the driver's loop and consumes the
-            # returned async iterator. The task is published SYNCHRONOUSLY
-            # into the registry (loop.py), so the pump's registry lookup
-            # finds it the moment the driver coroutine first runs - a
-            # missing entry is never read as completion (#1222 review).
-            #
-            # #1223 review (Major): a live entry for this conversation
-            # belongs to a DIFFERENT POST's run. The old shape adopted
-            # it as this response's handle: the adopted prompt never ran
-            # (its events ride the OTHER response's queue) and this
-            # stream ended with a clean EOF when the foreign turn
-            # finished. Restore the pre-#1201 contract: refuse as busy -
-            # the busy line goes on THIS response's queue, the pump ends
-            # right after it, and no driver is started or replaced.
-            from backend.agent.loop import _server_runs
-
-            # #1223 review round 3 (bot follow-up): a LATE handoff must
-            # not start a turn after this response ended. The sentinel
-            # wait can time out (a starved primary loop) with the
-            # handoff still pending; the pump ends on the timeout with
-            # no driver of its own, and the tail's finally has already
-            # detached. When the handoff finally runs, it must refuse:
-            # a late driver with no reader would park against a dead
-            # queue, and the conversation's claim belongs to whoever
-            # won it. The detach check rides AHEAD of the busy check -
-            # a detached tail never starts anything, timeout or not.
-            #
-            # The test-shape exception: a disconnect test cancels the
-            # tail and then releases the RUN so the driver can be
-            # observed completing against the detached tail (the
-            # #1201 contract - the driver keeps its fate). The latch
-            # below marks that observation shape; production never
-            # sets it (the tail's finally detaches and the response
-            # ends - nothing later needs starting). The latch is the
-            # MODULE global (the test pre-sets it before the POST; the
-            # tail publishes a fresh one per request below).
-            # #1223 review round 3 (bot follow-up): the admission
-            # decision (detach/busy check + driver start) runs under the
-            # TAIL's ADMISSION LOCK - one critical section, no await
-            # inside (the same discipline as the registry's threading
-            # lock). The bot's follow-up race: the GIL can deschedule
-            # the primary thread BETWEEN the detach check and
-            # start_server_run, letting the caller loop time the sentinel
-            # out, raise the exhaustion error and detach in the gap -
-            # then the driver starts anyway, an orphaned turn with no
-            # reader. The lock makes [check+start] mutually exclusive
-            # with the pump's exhaustion decision (which sets
-            # ``response_ending`` under the SAME lock before raising),
-            # so a decided-to-end response can never admit a driver.
-            #
-            # ``response_ending`` is the ABSOLUTE stop (no latch
-            # exception): once the pump has decided the response ends
-            # with the exhaustion error, a driver must never start -
-            # that decision post-dates any client disconnect this
-            # handoff could honour. The detach refusal itself still
-            # honours the observation latch below (the test-shape
-            # exception; production never sets it).
-            with admission_lock:
-                if (response_ending.is_set()
-                        or (detach.is_set()
-                            and not (_observing_detached_tail is not None
-                                     and _observing_detached_tail.is_set()))):
-                    driver_task.append(None)
-                    busy_refused.set()
-                    return
-                entry = _server_runs.get(conversation_id)
-                if entry is not None and not entry["task"].done():
-                    busy = json.dumps({
-                        "type": "error",
-                        "message": "a turn is already running in this conversation",
-                        "fatal": False,
-                        "kind": "busy",
-                    }) + "\n"
-                    try:
-                        q.put_nowait(busy)
-                    except queue.Full:
-                        pass
-                    driver_task.append(None)
-                    busy_refused.set()
-                    return
-                driver_task.append(start_server_run(conversation_id, _tail_factory))
-
-        async def _drive_and_signal() -> None:
-            # The handoff both branches schedule: run it, then wake the
-            # waiter (a THREAD wait - see the branches below).
-            #
-            # #1223 review (Major): the handoff runs under its own
-            # cleanup scope. The old shape let a client disconnect
-            # during the _ready.wait below skip the pump AND the tail's
-            # finally - detach was never set, so a driver filling the
-            # 512-slot queue parked with no reader while holding its
-            # claim. A cancelled handoff now detaches (the driver's
-            # later puts return without waiting) and still refuses to
-            # start a second driver.
-            try:
-                await _drive_on_primary()
-            except asyncio.CancelledError:
-                _detach_tail()
-                busy_refused.set()
-                raise
-            finally:
-                _ready.set()
-                # #1223 review round 3 (bot follow-up, test-shape): the
-                # handoff-completion checkpoint - set only AFTER the
-                # handoff fully ran (published or refused). A test that
-                # releases the handoff waits on THIS before asserting,
-                # instead of a FIFO probe that only proves scheduling
-                # order. Production never reads.
-                _last_tail_handoff_done.set()
-
-        # #1223 review (Minor, test-shape): announce the handoff
-        # SCHEDULING boundary - the delayed-handoff regression test
-        # waits on this to prove the POST reached the handoff before it
-        # opens the gate. Production never reads.
-        # The observation latch is a PER-REQUEST flag, published on the
-        # module for the test's reach (the same channel as the handoff
-        # checkpoint): the test sets it BEFORE the POST, and THIS tail
-        # reads it when its handoff runs. A fresh Event per tail - a
-        # stale set from a previous tail must never exempt THIS tail's
-        # handoff; production never sets it.
-        global _last_tail_handoff_scheduled, _observing_detached_tail
-        global _last_tail_handoff_done
-        _last_tail_handoff_scheduled = threading.Event()
-        handoff_scheduled = _last_tail_handoff_scheduled
-        # The completion checkpoint is a FRESH event per tail (a stale
-        # set one from a previous request would false-positive the
-        # wait - the same discipline as the scheduled checkpoint).
-        _last_tail_handoff_done = threading.Event()
-        # The test pre-sets the module latch BEFORE the POST; this tail
-        # ADOPTS it (the observation shape is per-request, and the
-        # handoff closure reads the module global at run time).
-        if _observing_detached_tail is None or not _observing_detached_tail.is_set():
-            _observing_detached_tail = threading.Event()
-
-        # #1223 review (Major, residual): the handoff schedule AND the
-        # sentinel wait now run INSIDE the cleanup scope below - a
-        # disconnect landing during either _ready.wait reaches the
-        # scope's finally (detach + pump cancel) instead of skipping
-        # both. The old shape left the waits above the try.
-        pump = None
+            return
+        verdict_slot.append(verdict)
         try:
-            if primary.is_running():
-                # Production shape: the primary loop runs in its own thread;
-                # schedule the driver across from this (caller's) loop.
-                #
-                # WAIT for the handoff's sentinel before creating the pump
-                # (#1222 review CI flake): the old shape scheduled the
-                # handoff and created the pump immediately, betting the
-                # handoff's synchronous registry publish would beat the
-                # pump's defensive poll. On a loaded runner the primary
-                # thread can be OS-starved for seconds (2-vCPU CI boxes
-                # run 2 xdist workers + this thread + the caller's loop),
-                # and the bet lost: the poll exhausted and the tail died
-                # with 'driver task not published within the handoff
-                # window' while the run was fine. The wait is a THREAD
-                # wait (to_thread), immune to the caller loop's schedule;
-                # a generous budget turns extreme-load slowness into a
-                # slow start instead of a false error. The pump's poll
-                # stays as the last-resort fallback.
-                try:
-                    primary.call_soon_threadsafe(asyncio.ensure_future,
-                                                 _drive_and_signal())
-                except RuntimeError:
-                    # The primary loop closed between the check and the
-                    # call: the pump's poll is the only path left.
-                    pass
-                else:
-                    # #1223 review (Minor, test-shape): the handoff is now
-                    # SCHEDULED on the primary loop - announce it (the
-                    # delayed-handoff test waits here before opening the
-                    # gate).
-                    handoff_scheduled.set()
-                    await asyncio.to_thread(_ready.wait, _HANDOFF_SENTINEL_TIMEOUT)
-            else:
-                # Tests hand over a not-yet-running loop: the primary thread
-                # is blocked in run_forever, so hand the driver over with
-                # call_soon_threadsafe (the primary thread wakes and runs
-                # it) and wait for the sentinel THIS handoff sets before
-                # starting the pump.
-                #
-                # Wait for a sentinel THIS handoff sets - not for the
-                # registry entry: a previous response's driver on this
-                # conversation can still occupy the entry when this
-                # handoff has not run yet, so "entry exists" captures the
-                # WRONG task (or None, when the previous driver pops its
-                # entry inside the wait) and the pump falls into its
-                # defensive poll against the same race - the flaky
-                # 'not published within the handoff window' red this
-                # replaces. _drive_on_primary is identity-guarded, so the
-                # task the sentinel waits on is THIS response's driver,
-                # never a predecessor's.
-                try:
-                    primary.call_soon_threadsafe(asyncio.ensure_future,
-                                                 _drive_and_signal())
-                except RuntimeError:
-                    pass
-                else:
-                    # #1223 review (Minor, test-shape): same scheduling
-                    # announcement as the running-loop branch above.
-                    handoff_scheduled.set()
-                    await asyncio.to_thread(_ready.wait, _HANDOFF_SENTINEL_TIMEOUT)
-            # The handle: whatever the handoff published (the sentinel
-            # wait above guarantees it ran in the not-yet-running
-            # branch; the pump's defensive poll covers a delayed handoff
-            # otherwise).
-            #
-            # #1223 review (Major): the handoff AND the read loop share
-            # one cleanup scope - the scope starts ABOVE the schedule,
-            # so a disconnect during either _ready.wait reaches the
-            # finally: detach is set (the driver's later puts return
-            # without waiting) and the pump, if it was created, is
-            # cancelled. The old shape left the waits outside, and a
-            # cancellation landing there skipped BOTH the pump and the
-            # read loop's finally - a driver filling the queue parked
-            # with no reader while holding its claim. The handoff task's
-            # own cleanup (_drive_and_signal) detaches when IT is
-            # cancelled.
-            pump = asyncio.create_task(_pump(driver_task, _ready))
-            pump_task.append(pump)
-            while True:
-                try:
-                    item = q.get_nowait()
-                except queue.Empty:
-                    # Queue drained: completion is the FLAG, checked
-                    # AFTER the buffered data - a sentinel the full
-                    # queue could not carry no longer strands the
-                    # reader (#1222 review).
-                    if done_flag.is_set():
-                        return
-                    # Bounded poll: a to_thread get with a timeout lets
-                    # a disconnect cancel the wait promptly; a plain
-                    # sleep(0.5) between drains cannot.
-                    try:
-                        item = await asyncio.to_thread(q.get, True, 0.5)
-                    except queue.Empty:
-                        continue
-                if item is _DONE:
-                    return
-                if isinstance(item, BaseException):
-                    # #1222 review (Minor): the pump crosses driver
-                    # failures on the queue as ITEMS; yielding the
-                    # exception object as NDJSON body content is not a
-                    # valid chunk. Raise it instead (the old bridge's
-                    # behavior) - the finally below tears down this tail
-                    # only; the driver keeps its fate.
-                    raise item
-                yield item
-        finally:
-            # A client disconnect (or a normal end) tears down THIS tail
-            # only: the pump's queue is abandoned and the driver task on
-            # the primary loop keeps consuming the run to completion.
-            # `pump` may be unbound (cancellation landed before its
-            # creation - inside the schedule/wait this scope now covers):
-            # cancel only what exists.
-            _detach_tail()
-            if pump is not None:
-                pump.cancel()
+            verdict_future.set_result(verdict)
+        except _CFutureInvalidState:
+            # The waiter's timeout already cancelled the future: the
+            # slot carries the verdict for the timeout branch's
+            # conditional re-read.
+            pass
 
-    return _tail_stream()
+    try:
+        primary.call_soon_threadsafe(_handoff)
+    except RuntimeError:
+        # The primary loop closed between the check and the call
+        # (shutdown): the run cannot bind there; refuse honestly.
+        with admission_lock:
+            admission["claimed"] = True
+        _drop_reservation()
+        raise HTTPException(
+            status_code=503, detail="server is shutting down")
+    try:
+        verdict = await asyncio.wait_for(
+            asyncio.wrap_future(verdict_future),
+            timeout=_RUN_START_VERDICT_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        # #1229 review round 11 (bot follow-up): the liveness check
+        # GATES the 503. A winner that claimed and is inside (or past)
+        # start_server_run - parked beyond BOTH wait windows - has a
+        # driver task published on the primary loop: answering 503
+        # over it would contradict a run that is starting, and the
+        # finding's contract is that a timed-out POST must not be
+        # followed by a late start. The check reads the run registry
+        # through the owner loop (the request loop never touches the
+        # dict directly); a live driver means the verdict is owed -
+        # one bounded wait on the winner's slot, then run_started (the
+        # run IS starting; the claim verdict's own wait below carries
+        # any refusal). Only a conversation with NO live driver may
+        # answer 503.
+        if winner_task and not winner_task[0].done():
+            for _ in range(100):
+                if verdict_slot:
+                    break
+                await asyncio.sleep(_RUN_START_VERDICT_TIMEOUT / 100)
+            if verdict_slot:
+                verdict = verdict_slot[0]
+                if isinstance(verdict, BaseException):
+                    _drop_reservation()
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"could not start the run: {verdict}")
+            else:
+                return {"run_started": True}
+        if _timeout_claims_admission():
+            _drop_reservation()
+            raise HTTPException(
+                status_code=503, detail="server did not confirm the run start")
+        # The decision is ALREADY claimed - a winner paused past the
+        # deadline (or one that won the race between the deadline and
+        # this handler). The first wait's timeout cancelled the
+        # future, so the verdict is read from the winner's SLOT: a
+        # published verdict is the truth (fall through to its
+        # handling); a still-parking winner gets one bounded wait on
+        # the slot. #1229 review round 11: a still-silent second wait
+        # with NO live driver answers 503 - and the winner's late
+        # resume is dropped by the expired gate in _handoff (the
+        # claim it finds is the timeout's, expired-flagged), so the
+        # 503 can never be followed by a late start.
+        for _ in range(100):
+            if verdict_slot:
+                break
+            await asyncio.sleep(_RUN_START_VERDICT_TIMEOUT / 100)
+        if not verdict_slot:
+            _drop_reservation()
+            raise HTTPException(
+                status_code=503,
+                detail="server did not confirm the run start")
+        verdict = verdict_slot[0]
+        if isinstance(verdict, BaseException):
+            _drop_reservation()
+            raise HTTPException(
+                status_code=500,
+                detail=f"could not start the run: {verdict}")
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 - the handoff failed on the primary
+        with admission_lock:
+            admission["claimed"] = True
+        _drop_reservation()
+        raise HTTPException(
+            status_code=500, detail=f"could not start the run: {e}")
+    # The verdict arrived: the handoff won the decision (it only runs
+    # under a claimed admission), so no further state change is needed.
+    if verdict is RUN_BUSY:
+        _drop_reservation()
+        raise HTTPException(
+            status_code=409, detail="conversation already running")
+    if verdict is RUN_SHUTTING_DOWN:
+        _drop_reservation()
+        raise HTTPException(
+            status_code=503, detail="server is shutting down")
+    # #1229 review round 6: the cross-loop twin of the same-loop
+    # claim-verdict wait - the claim runs on the PRIMARY loop and the
+    # verdict record belongs to this request, so the refusal crosses
+    # back here instead of dying in a discarded driver yield.
+    try:
+        await asyncio.wait_for(claim_verdict.wait(),
+                               timeout=_RUN_CLAIM_VERDICT_TIMEOUT)
+    except asyncio.TimeoutError:
+        # Same honest-refusal shape as the same-loop branch: the run
+        # may still start; the client's retry meets the busy 409.
+        return {"run_started": True}
+    _reason = (claim_refusal[0] if claim_refusal else "busy")
+    # #1229 review round 16: an unexpected claim failure rides the
+    # same request-scoped record as a refusal - answer 500 with the
+    # honest detail instead of a run_started the driver can never
+    # honor. lease_held/busy stay 409; claimed stays run_started.
+    if isinstance(_reason, str) and _reason.startswith("claim_error:"):
+        raise HTTPException(
+            status_code=500,
+            detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
+    if _reason == "claimed":
+        return {"run_started": True}
+    raise HTTPException(
+        status_code=409,
+        detail=("a remote edit lease is active in this conversation"
+                if _reason == "lease_held"
+                else "a turn is already running in this conversation"))
 
 
 @app.get("/api/images/{rel:path}")
@@ -2627,6 +2200,44 @@ async def api_agent_cancel(conversation_id: int):
     from backend.agent.loop import cancel_agent
 
     cancel_agent(conversation_id)
+    return {"ok": True}
+
+
+@app.post("/api/agent/{conversation_id}/handoff-accept")
+async def api_agent_handoff_accept(conversation_id: int):
+    """#1229 review round 6: accept the server-held queued_autosend
+    custody record - the client has taken the handoff (live frame or
+    tape catch-up) and the record must not re-fire the prompts. A new
+    claim supersedes the record on its own; this is the prompt clear."""
+    from backend.agent.loop import clear_handoff_custody
+
+    # #1229 review round 16: the route has no body - a blanket accept.
+    # Finding #7's architecture context: a client that received ONE
+    # handoff must not erase a DIFFERENT (successor run's) record.
+    # Blanket accept stays for the live-frame path (the frame names its
+    # own conversation's items); the batch-matched variant below is
+    # what snapshot recovery uses.
+    clear_handoff_custody(conversation_id)
+    return {"ok": True}
+
+
+@app.post("/api/agent/{conversation_id}/handoff-accept-batch")
+async def api_agent_handoff_accept_batch(conversation_id: int,
+                                          body: HandoffAcceptBody):
+    """#1229 review round 16: accept the custody record ONLY when it
+    still holds the batch this client received - a stale accept (a
+    client answering an OLD handoff) can never erase a successor
+    run's record. Batch-mismatch is a no-op success.
+
+    #1229 review round 17: the compare and the clear run under ONE
+    lock (clear_handoff_custody_if_matches) - a successor's custody
+    replacement landing between two unguarded steps used to let the
+    stale accept delete the NEWER batch."""
+    from backend.agent.loop import clear_handoff_custody_if_matches
+
+    got = [dict(it) for it in (body.items or [])]
+    if got:
+        clear_handoff_custody_if_matches(conversation_id, got)
     return {"ok": True}
 
 
@@ -3150,15 +2761,16 @@ async def ws_run_events(websocket: WebSocket):
 
     # Conversations this socket is registered under (the route's own
     # bookkeeping; the hub's drop_session is the socket-wide cleanup).
-    subbed: set[int] = set()
+    # #1203: int ids AND owner-qualified remote keys share the set.
+    subbed: set = set()
 
-    def _subscribe(conv_id: int) -> None:
+    def _subscribe(conv_id) -> None:
         if not _session_still_valid():
             raise PermissionError("session revoked")
         hub_mod.subscribe(conv_id, session)
         subbed.add(conv_id)
 
-    def _unsubscribe(conv_id: int) -> None:
+    def _unsubscribe(conv_id) -> None:
         hub_mod.unsubscribe(conv_id, session)
         subbed.discard(conv_id)
 
@@ -3172,11 +2784,20 @@ async def ws_run_events(websocket: WebSocket):
             if not isinstance(frame, dict):
                 continue
             kind = frame.get("type")
-            try:
-                conv_id = int(frame.get("conversation_id") or 0)
-            except (TypeError, ValueError):
-                conv_id = 0
-            if kind == "subscribe" and conv_id > 0:
+            # #1203 (ADR-0036): the subscribe/unsubscribe id is an int
+            # conversation id OR an owner-qualified remote key
+            # ("remote:<owner>:<conv>") - the hub's key namespace. A bare
+            # or malformed id is dropped (conv_id = 0), as before.
+            raw_id = frame.get("conversation_id")
+            if isinstance(raw_id, str) and hub_mod.is_remote_hub_key(raw_id):
+                conv_id: object = raw_id
+            else:
+                try:
+                    conv_id = int(raw_id or 0)
+                except (TypeError, ValueError):
+                    conv_id = 0
+            valid = (isinstance(conv_id, str) or conv_id > 0)
+            if kind == "subscribe" and valid:
                 # A revoked session must not gain new subscriptions, and
                 # an open socket of a revoked session is closed here -
                 # revocation cuts an already-open feed immediately
@@ -3205,7 +2826,7 @@ async def ws_run_events(websocket: WebSocket):
                     {"type": "subscribed", "conversation_id": conv_id,
                      "tape_cursor": hub_mod.tape_cursor(conv_id),
                      "epoch": hub_mod.BACKEND_EPOCH}))
-            elif kind == "unsubscribe" and conv_id > 0:
+            elif kind == "unsubscribe" and valid:
                 _unsubscribe(conv_id)
                 await websocket.send_text(json.dumps(
                     {"type": "unsubscribed", "conversation_id": conv_id}))
@@ -5495,7 +5116,9 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
 
     The local model/provider executes; transcript persistence goes through the
     owner's lease-checked snapshot commit, never the local integer-keyed
-    tables. Streaming NDJSON, same shapes as /api/agent/{id}.
+    tables. #1203 (ADR-0036): the POST answers {run_started: true}
+    immediately - every event rides the hub under the owner-qualified key
+    plus tape catch-up, same as /api/agent/{id}.
     """
     from backend.agent.remote_runner import remote_runs, run_remote_turn
 
@@ -5569,232 +5192,50 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
             raise HTTPException(status_code=503, detail="server is shutting down")
         raise HTTPException(status_code=409, detail="a turn is already running in this conversation")
 
-    # #1201/#1202 (ADR-0036): a server task owns the remote-owned turn.
-    # The old shape streamed the generator straight into the response, so
-    # a client disconnect cancelled it mid-finally: the claim could strand
-    # (permanent 409 until backend restart) and the durable commit never
-    # ran. The driver task consumes the turn to completion; the HTTP
-    # stream is a disposable tail whose teardown touches nothing. The
-    # driver's cancel event is the turn's cancel signal (explicit cancel
-    # and lifecycle only - network silence never cancels).
-    from backend.agent.remote_runner import (
-        attach_remote_turn_tap,
-        start_remote_server_turn,
-    )
+    # #1201/#1202/#1203 (ADR-0036): a server task owns the remote-owned
+    # turn. The driver task consumes the turn to completion; the POST
+    # returns immediately and the client reads the hub WebSocket plus tape
+    # catch-up. A client disconnect cannot touch the run: the claim releases
+    # and the durable commit runs inside the turn's own finally, on the
+    # driver task (#1202), and the events keep flowing to every subscriber
+    # of the owner-qualified hub key (#1203). The driver's cancel event is
+    # the turn's cancel signal (explicit cancel and lifecycle only -
+    # network silence never cancels).
+    from backend.agent import hub as hub_mod
+    from backend.agent import scheduler as scheduler_mod
+    from backend.agent.remote_runner import start_remote_server_turn
 
-    # Attach the tail's queue BEFORE the driver starts: create_task
-    # defers the driver, but an explicit order removes the race entirely -
-    # a fast turn must never finish into an empty tap registry. The tap
-    # object is the tail's DIRECT reference to its own state (#1223
-    # review): eviction from the bounded retired list can no longer hide
-    # the terminal state from this response.
-    tail_q, tail_tap = attach_remote_turn_tap(owner_id, conversation_id)
+    # Pre-arm the tape buffer under the owner-qualified hub key BEFORE the
+    # driver starts: the closing window between the claim and the driver's
+    # first step is then invisible to a tape poll - the buffer exists and
+    # reads running from the moment of admission.
+    hub_key = hub_mod.remote_hub_key(owner_id, conversation_id)
+    pre_armed = scheduler_mod.rearm_interactive_tape(hub_key)
 
     driver = start_remote_server_turn(
         owner_id, conversation_id, body.message, workspace,
         # #132: a client-supplied bare id would route ambient on the
-        # owner machine — qualify it against the local config.
+        # owner machine - qualify it against the local config.
         model_override=qualify_model_scope(body.model_override),
         effort_override=body.effort_override,
-        # #1222 review (run-scoped taps): the driver tags this queue as
-        # ITS OWN tap on its first step, so the run's close reaches it
-        # even when the turn finishes before the pump ever looks.
-        pre_attached=tail_q,
+        # #1203: the endpoint pre-arms the tape (above); the driver uses
+        # it directly so the arm is admit-adjacent.
+        pre_armed=pre_armed,
     )
     if driver is None:
         # #1223 review round 3 (bot follow-up, Major): the shutdown gate
         # closed between admit() and the driver publish - publish_driver
         # re-checked the gate under the registry lock and refused (claim
         # popped, the not-yet-started task cancelled), so this turn would
-        # run outside settlement. Refuse cleanly: detach the tap this
-        # response was about to stream and answer the shutdown status.
-        # The refusal itself released the claim; no driver ever ran.
-        from backend.agent.remote_runner import detach_remote_turn_tap
-
-        detach_remote_turn_tap(owner_id, conversation_id, tail_q, tail_tap)
+        # run outside settlement. Refuse cleanly: retire the pre-armed tape
+        # buffer so it never reads as a live run, and answer the shutdown
+        # status. The refusal itself released the claim; no driver ran.
+        # #1229 review: identity-guarded - only retire the buffer THIS
+        # endpoint pre-armed, never a successor's rearm.
+        scheduler_mod.settle_interactive_tape(hub_key, expected=pre_armed)
         raise HTTPException(status_code=503, detail="server is shutting down")
 
-    async def _tail_remote():
-        # The initiating client's tail: read the pre-attached queue. A
-        # disconnect cancels this generator only - the driver task keeps
-        # consuming the turn to completion (claim release + durable
-        # commit included).
-        from backend.agent.remote_runner import (
-            detach_remote_turn_tap,
-            tap_state_direct,
-        )
-
-        # #1223 review (Minor): the signals each category owes the
-        # client, tracked INDEPENDENTLY - a queued turn-level error no
-        # longer suppresses the overflow marker or the driver's fatal
-        # record, and a delivered copy dedups only itself.
-        delivered = {"fatal_error": False, "turn_errors": 0,
-                     "overflow": False, "questions": 0,
-                     "closed_marker": False}
-
-        def _owed_signals() -> list[str]:
-            """The lines the tap still owes this tail, in order: the
-            undelivered turn-level errors, the driver's fatal failure
-            (deduped only when an ACTUAL queued copy was delivered -
-            a turn-level error is not that copy), the pending ask_user
-            questions the saturated queue could not carry, then the
-            overflow marker (owed on its own flag, last).
-
-            A RETIRED retained list (the close marked the turn ended -
-            #1223 round-3 follow-up) delivers nothing here: the owed
-            questions were either carried by the queue (counted) or
-            belong to a card the closed run can no longer answer. The
-            close must not erase the list instead - a tail that is
-            still attached and still owed needs the copies (a
-            saturated queue drops the exit_plan tool_start and the
-            turn parks waiting for it) - but once closed, the erase
-            guarantee returns as this skip."""
-            closed, error_line, overflowed, questions, turn_errors = \
-                tap_state_direct(tail_tap)
-            if tail_tap.get("retired"):
-                questions = []
-            out: list[str] = []
-            new_errors = [line for i, line in enumerate(turn_errors)
-                          if i >= delivered["turn_errors"]]
-            delivered["turn_errors"] = max(delivered["turn_errors"],
-                                           len(turn_errors))
-            out.extend(new_errors)
-            if error_line is not None and not delivered["fatal_error"]:
-                # The close's queued copy for THIS tail was skipped
-                # (q= pre_attached) or dropped (full queue): the tap
-                # record is the delivery. A turn-level error delivered
-                # earlier does NOT count - it was never this failure's
-                # copy (#1223 review).
-                out.append(error_line)
-                delivered["fatal_error"] = True
-            new_questions = [line for i, line in enumerate(questions)
-                             if i >= delivered["questions"]]
-            delivered["questions"] = max(delivered["questions"],
-                                         len(questions))
-            out.extend(new_questions)
-            if overflowed and not delivered["overflow"]:
-                out.append(json.dumps({
-                    "type": "remote_stream_overflow",
-                }) + "\n")
-                delivered["overflow"] = True
-            if tail_tap.get("closed_marker") and not delivered["closed_marker"]:
-                # The confirmed closure marker (done/stopped) the
-                # saturated queue dropped (#1223 round-3 follow-up):
-                # reported on drain so the frontend's retire fires on
-                # the CONFIRMED closure, never on a bare EOF. A queued
-                # copy delivered in order counts (the main loop sets
-                # the flag); this is the drained-tail's only copy.
-                # A driver FAILURE speaks for itself: the fatal error
-                # line already ended the stream, and the frontend's
-                # error path retires the card - a closure marker after
-                # it would only confuse the ordering (error LAST).
-                if error_line is None:
-                    out.append(json.dumps({
-                        "type": "remote_turn_closed",
-                    }) + "\n")
-                delivered["closed_marker"] = True
-            return out
-
-        try:
-            while True:
-                try:
-                    line = tail_q.get_nowait()
-                except asyncio.QueueEmpty:
-                    # Drain complete. #1223 review (Major, residual):
-                    # PENDING QUESTIONS ride OUTSIDE the queue - a
-                    # saturated queue drops the ask_user tool_start and
-                    # the turn PARKS waiting for an answer, while the
-                    # tail (this loop) waits for the turn to close
-                    # before reporting the owed signals. Deadlock
-                    # shape: the question must be delivered WHILE the
-                    # tap is still open. Other categories (errors,
-                    # overflow, fatal) stay close-time: none of them
-                    # parks the turn.
-                    closed, _e, _o, _q, _te = tap_state_direct(tail_tap)
-                    # #1223 review (Major, residual): pending questions
-                    # are delivered on drain EVEN WHILE the tap is open
-                    # - a saturated queue drops the ask_user tool_start
-                    # and the turn PARKS waiting for an answer, while
-                    # the tail waiting for the turn to close would
-                    # deadlock the parked dialog. The owed set decides:
-                    # deliver only what is NEWLY owed (the delivered
-                    # counters advance past every retained copy, so a
-                    # re-delivery cannot spin the loop).
-                    owed = _owed_signals()
-                    if owed:
-                        for line in owed:
-                            yield line
-                        await asyncio.sleep(0.01)
-                        continue
-                    # End only when the driver marked the tap closed -
-                    # never wait on a sentinel a full queue could not
-                    # carry (#1222 review).
-                    if closed:
-                        for owed in _owed_signals():
-                            yield owed
-                        return
-                    await asyncio.sleep(0.01)
-                    continue
-                if line is None:
-                    # The close sentinel is a best-effort ORDERING hint
-                    # (it keeps the fast path queue-ordered), NOT the
-                    # end: the driver records the failure on the tap and
-                    # retires the tap AFTER enqueuing it, so on the error
-                    # path the sentinel can land BEFORE the tap is closed
-                    # and the error recorded. Fall through to the same
-                    # drained-signals check the empty-queue branch makes;
-                    # the tap state is the guarantee (#1222 review).
-                    closed, _e, _o, _q, _te = tap_state_direct(tail_tap)
-                    if closed:
-                        for owed in _owed_signals():
-                            yield owed
-                        return
-                    continue
-                # A delivered error line: a FATAL one is the driver
-                # failure's actual queued copy (dedup the close-time
-                # record); a turn-level one only counts toward its own
-                # category - it is never the fatal record's copy
-                # (#1223 review).
-                try:
-                    payload = json.loads(line)
-                except (ValueError, AttributeError):
-                    payload = None
-                if isinstance(payload, dict):
-                    if payload.get("type") == "error" and payload.get("fatal"):
-                        # The driver failure's actual queued copy: the
-                        # close-time record is deduped.
-                        delivered["fatal_error"] = True
-                    elif payload.get("type") == "error":
-                        # A turn-level error: counts toward its own
-                        # category only - it is never the fatal
-                        # record's copy (#1223 review).
-                        delivered["turn_errors"] += 1
-                    elif payload.get("type") in ("done", "stopped"):
-                        # The confirmed closure marker rode the queue
-                        # (the fast path): the drained-tail check must
-                        # not ALSO emit the tap's copy.
-                        delivered["closed_marker"] = True
-                    elif payload.get("type") == "tool_start" and \
-                            payload.get("name") in ("ask_user", "exit_plan"):
-                        # A pending question delivered in order: the
-                        # tap's retained copy is already in the client.
-                        # #1223 review round 3: exit_plan rides the
-                        # RETAINED question path too (kind="question"
-                        # in the fan-out) - counting only ask_user let
-                        # the close re-deliver a queued exit_plan as an
-                        # "owed" copy (the plan card re-opened for a
-                        # call already answered or dead).
-                        delivered["questions"] += 1
-                yield line
-        finally:
-            detach_remote_turn_tap(owner_id, conversation_id, tail_q,
-                                   tail_tap)
-
-    return StreamingResponse(
-        _tail_remote(),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return {"run_started": True}
 
 
 @app.get("/api/remote/devices/{host_id}/running")
@@ -5827,6 +5268,33 @@ async def api_remote_device_running(host_id: str):
     pending = await remote_pending_running_convs(owner_id)
     return {"status": "online", "running": sorted(set(running)),
             "pending": sorted(set(pending))}
+
+
+@app.get("/api/remote/devices/{host_id}/tape")
+async def api_remote_device_tape(host_id: str, conversation_id: str,
+                                 after: int = 0):
+    """#1203 (ADR-0036): the tape catch-up for a remote-owned turn.
+
+    The remote turn POST no longer streams (#1203): clients read the hub
+    WebSocket under the owner-qualified key and catch up from this tape
+    over REST, exactly like local conversations do. The snapshot is the
+    scheduler tape buffer keyed by hub.remote_hub_key(owner, conv) - the
+    SAME buffer the remote driver appends into - so socket frames and
+    catch-up drains share one sequence.
+    """
+    from backend.agent import hub as hub_mod
+    from backend.agent import scheduler as scheduler_mod
+
+    if not any(profile.get("host_id") == host_id
+               for profile in _remote_device_profiles()):
+        raise HTTPException(status_code=404, detail="remote device not found")
+    # #1229 review: the tape is THIS backend's retained record (the
+    # remote driver appends into it here), so an offline peer does not
+    # block reading it - a disconnected saved device's retained events
+    # stay recoverable until the peer reconnects. The saved-device
+    # validation above stays.
+    hub_key = hub_mod.remote_hub_key(host_id, conversation_id)
+    return scheduler_mod.tape_snapshot(hub_key, after)
 
 
 @app.post("/api/remote/devices/{host_id}/turns/{conversation_id}/answer")

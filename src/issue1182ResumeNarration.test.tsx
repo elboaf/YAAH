@@ -4,10 +4,13 @@
 // it - streaming without local ownership IS the mirrored-run case) and
 // clear it in its finally (the feed cleanup). The narration and PTT
 // suites set ownership directly; this test exercises the REAL resumeTurn
-// path end to end: the first turn fails mid-stream (the error event
+// path end to end: the first turn fails mid-run (the error event
 // latches the turn-error banner), the user clicks Resume turn, and the
 // resumed turn's briefing is narrated; at run end the ownership flag is
 // lifted and the narration feed is closed.
+//
+// #1203: the turn POST returns immediately; every event arrives on the
+// hub WebSocket - the runs are scripted through the hub's test feed.
 //
 // Run: npx vitest run src/issue1182ResumeNarration.test.tsx
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -36,6 +39,7 @@ vi.mock('./api', async (importOriginal) => {
 
 import { ChatPanel } from './components'
 import { useAgent } from './store'
+import { hubResetForTests, hubDeliverForTests } from './runHub'
 import { useTts } from './speech'
 
 async function until(pred: () => boolean, ms = 3000): Promise<void> {
@@ -49,20 +53,13 @@ async function until(pred: () => boolean, ms = 3000): Promise<void> {
 const FAILED_BRIEFING = 'The first attempt failed.'
 const RESUMED_BRIEFING = 'Resumed briefing works.'
 
-/** An NDJSON Response from a scripted event list (the real stream seam
- *  parses it - the seam under test is real, only fetch is mocked). */
-function ndjsonResponse(events: Array<Record<string, unknown>>): Response {
-  const encoder = new TextEncoder()
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const ev of events) {
-        controller.enqueue(encoder.encode(JSON.stringify(ev)))
-        controller.enqueue(new Uint8Array([10])) // the newline separator
-      }
-      controller.close()
-    },
-  })
-  return new Response(stream, { status: 200 })
+/** Deliver one run's hub frames for conversation 9, one macrotask apart
+ *  (the send subscribes after the POST resolves; the frames land after). */
+const scriptRun = async (events: Array<Record<string, unknown>>) => {
+  for (const ev of events) {
+    await new Promise((r) => setTimeout(r, 0))
+    hubDeliverForTests({ type: 'run_event', conversation_id: 9, event: ev })
+  }
 }
 
 describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
@@ -71,6 +68,7 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks()
+    hubResetForTests()
     synthCalls.length = 0
     turnRequests = []
     // @ts-expect-error test stub
@@ -109,30 +107,43 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
       errorByConv: {},
       runLiveByConv: {},
       tapeByConv: {},
+      // #1229 review round 12: the live listener claims each frame's
+      // sequence in the shared tape lane - a stale lane would make the
+      // gap check fire on this test's unstamped frames.
+      tapeDeliveredSeqs: {},
       mirroredAssistantIds: [],
       mirroredOwnerByConv: {},
     })
     fetchMock = vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = String(input)
       if (u.includes('/api/agent/9')) {
+        // #1203: the turn POST answers immediately; record the resume
+        // flag and let the test script the run on the hub feed.
         const body = JSON.parse(String(init?.body ?? '{}'))
         turnRequests.push({ resume: Boolean(body.resume) })
-        if (turnRequests.length === 1) {
-          // The FIRST turn dies mid-stream: text, then a fatal error.
-          // The error event latches the turn-error banner (#39) and the
-          // run-end narration effect settles the failed row silently.
-          return ndjsonResponse([
-            { type: 'text', text: 'Some partial work before the failure.' },
-            { type: 'say', text: FAILED_BRIEFING },
-            { type: 'error', message: 'stream died mid-turn', fatal: true },
-          ])
-        }
-        // The RESUMED turn completes with its own briefing.
-        return ndjsonResponse([
-          { type: 'text', text: 'Continuing where it stopped.' },
-          { type: 'say', text: RESUMED_BRIEFING },
-          { type: 'done' },
-        ])
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (u.includes('/agents/tape')) {
+      // #1229 review round 12: the terminal catch-up polls the tape;
+      // an unmocked answer fails the shape check and the reconcile
+      // retries forever (the wait never resolves). Answer the settled
+      // shape the backend returns for a finished run with nothing
+      // retained.
+      return new Response(JSON.stringify({
+        running: false, offset: 0, events: [], outcome: { type: 'done' },
+        pending_question: null, handoff_items: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+      if (u.includes('/api/conversations/')) {
+        // #1229 review round 12: the terminal catch-up's reconcile
+        // reads the persisted rows; answer the empty-row shape.
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
       }
       return new Response(JSON.stringify([]), { status: 200 })
     })
@@ -152,6 +163,14 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     await typeIntoComposer(box, 'do the thing')
     fireEvent.keyDown(box, { key: 'Enter' })
     await until(() => turnRequests.length === 1)
+    // The FIRST turn dies mid-run: text, then a fatal error. The error
+    // event latches the turn-error banner (#39) and the run-end
+    // narration effect settles the failed row silently.
+    void scriptRun([
+      { type: 'text', text: 'Some partial work before the failure.' },
+      { type: 'say', text: FAILED_BRIEFING },
+      { type: 'error', message: 'stream died mid-turn', fatal: true },
+    ])
     await until(() => useAgent.getState().statusByConv['9'] === 'error')
     // The banner is up; ownership was lifted at the failed run's end.
     await until(() => document.body.textContent?.includes('The turn failed mid-stream') ?? false)
@@ -173,6 +192,12 @@ describe('#1182 resumeTurn owns the stream: narration + feed cleanup', () => {
     // NOT suppress the resumed turn's briefing.
     await until(() => turnRequests.length === 2)
     expect(turnRequests[1].resume).toBe(true)
+    // The RESUMED turn completes with its own briefing.
+    void scriptRun([
+      { type: 'text', text: 'Continuing where it stopped.' },
+      { type: 'say', text: RESUMED_BRIEFING },
+      { type: 'done' },
+    ])
     // The failed run's OWN briefing was spoken by the first run (it is
     // a local run - the narration guard arms on it). Snapshot that count:
     // the resumed turn must not re-speak it (the run-end latch holds).

@@ -23,9 +23,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from backend.agent import model_client
 from backend.agent import slotcache
@@ -1137,6 +1138,25 @@ def unregister_run_loop(conversation_id: int) -> None:
     _run_loops.pop(conversation_id, None)
 
 
+def _signal_claim_verdict(claim_verdict, claim_verdict_set) -> None:
+    """#1229 review round 8 (bot follow-up): release the endpoint's
+    claim-verdict signal SAFELY from the run's loop.
+
+    The Event belongs to the REQUEST's loop (the endpoint created it
+    there); a LAN-served request's run executes on the PRIMARY loop.
+    A raw ``claim_verdict.set()`` from the foreign loop touches the
+    waiter futures without the owning loop's thread-safe door - no
+    guaranteed prompt wake-up, and asyncio debug mode can raise. When
+    the endpoint supplied the marshal (``claim_verdict_set``, built
+    with the request loop), the set crosses through it
+    (call_soon_threadsafe on the owning loop); same-loop callers leave
+    it None and the direct set stays."""
+    if claim_verdict_set is not None:
+        claim_verdict_set()
+    else:
+        claim_verdict.set()
+
+
 def marshal_shared(conversation_id: int, fn, *args) -> None:
     """Run fn(*args) on the loop that owns conversation_id's shared
     objects. Same loop (or no registered owner): direct call. Different
@@ -1251,6 +1271,21 @@ async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
 # user's answer text. Resolved by the /answer API endpoint.
 _pending_answers: dict[str, asyncio.Future] = {}
 
+# #1205 review round 1 (CodeRabbit, "the remote skip also excludes local
+# calls sharing the conversation number"): the OWNER of each pending
+# future, keyed by the SAME "conversation_id:call_id" key _pending_answers
+# uses (None for a local wait, the owner_id for a remote-owned one). The
+# budget-park sweep reads it per call, so a stale LOCAL future is not
+# skipped just because a live remote wait shares the conversation's
+# numeric id - the two registries alone cannot tell ownership per call.
+# Written where the future is registered, popped in the same finallys.
+_pending_answer_owners: dict[str, str | None] = {}
+
+# Sentinel for "no ownership entry exists for this key" - distinct from a
+# recorded None (a local wait), so the budget-park sweep can tell an older
+# registration path apart from a known-local call.
+_MISSING_OWNER = object()
+
 # #1182 review round 14 (CodeRabbit, "Restore an unanswered question when
 # a client subscribes mid-run"): the pending question's REGISTRATION data
 # (call_id + args), keyed by conversation id. A future carries only the
@@ -1287,11 +1322,35 @@ def _pending_question_key(conversation_id, owner_id) -> tuple:
 
 def note_pending_question(
     conversation_id, call_id: str, args: dict, owner_id: str | None = None,
+    tape_seq: int | None = None,
+    kind: str = "ask_user",
+    tool: str | None = None,
 ) -> None:
-    """Record a run's pending ask_user registration for mid-run hydration."""
-    _pending_question_args[_pending_question_key(conversation_id, owner_id)] = {
-        "call_id": call_id, "args": args,
-    }
+    """Record a run's pending gate registration for mid-run hydration.
+
+    `kind` names the lane: "ask_user" (the default, unchanged),
+    "approval" (an ask-mode tool approval, `tool` = the tool name), or
+    "plan" (an exit_plan plan approval). #1229 review round 16
+    (CodeRabbit, main.py:1775): the approval gates never carried a
+    hydration record, so a client that missed the approval_request
+    frame recovered no card and the run parked with nothing to
+    answer.
+
+    #1229 review round 6: `tape_seq` is the sequence of the ask frame
+    that registered this question - a recovery read landing later must
+    never regress the card to an OLDER question than the hub already
+    delivered (the client compares the two)."""
+    rec = {"call_id": call_id, "args": args}
+    # The default lane omits the field: the wire shape of an ask_user
+    # record stays byte-identical to the pre-round-16 contract (the
+    # 1182 hydration suite pins it by exact equality).
+    if kind != "ask_user":
+        rec["kind"] = kind
+    if tool is not None:
+        rec["tool"] = tool
+    if tape_seq is not None:
+        rec["tape_seq"] = tape_seq
+    _pending_question_args[_pending_question_key(conversation_id, owner_id)] = rec
 
 
 def clear_pending_question(
@@ -1312,15 +1371,48 @@ def clear_pending_question(
         _pending_question_args.pop(key, None)
 
 
-def pending_question_snapshot(conversation_id) -> dict | None:
-    """The LOCAL conversation's pending ask_user registration, or None.
-    Read by the tape snapshot for mid-run subscribers (round 14). A
-    remote-owned turn's registration is never returned: it belongs to
-    another owner's conversation with the same number."""
+def pending_question_snapshot(conversation_id, owner_id: str | None = None) -> dict | None:
+    """The conversation's pending ask_user registration, or None.
+    Read by the tape snapshot for mid-run subscribers (round 14).
+
+    #1203: the default reads ONLY the local key - a remote-owned turn's
+    registration never leaks into a local conversation's snapshot (it
+    belongs to another owner's conversation with the same number). The
+    remote tape route passes the OWNER explicitly to read its own
+    owner-qualified record."""
     rec = _pending_question_args.get(
-        _pending_question_key(conversation_id, _LOCAL_OWNER)
+        _pending_question_key(
+            conversation_id,
+            _LOCAL_OWNER if owner_id is None else owner_id,
+        )
     )
-    return dict(rec) if rec is not None else None
+    if rec is None:
+        return None
+    # #1229 review round 16: approval/plan registrations share this
+    # dict but ride the snapshot's OWN field - a question card must
+    # never hydrate from an approval record (and vice versa).
+    if rec.get("kind", "ask_user") != "ask_user":
+        return None
+    return dict(rec)
+
+
+def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | None:
+    """#1229 review round 16: the conversation's pending APPROVAL or
+    PLAN gate registration (kind "approval" or "plan"), or None when
+    no approval gate is held (or the held record is an ask_user
+    question). Same owner-qualified key discipline as
+    pending_question_snapshot."""
+    rec = _pending_question_args.get(
+        _pending_question_key(
+            conversation_id,
+            _LOCAL_OWNER if owner_id is None else owner_id,
+        )
+    )
+    if rec is None:
+        return None
+    if rec.get("kind", "ask_user") == "ask_user":
+        return None
+    return dict(rec)
 
 # Owner-qualified ask_user waits: (owner_id, conversation_id) pairs currently
 # parked on a future awaiting the user's answer. Kept SEPARATE from
@@ -1395,6 +1487,7 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
 async def _wait_answer(
     conversation_id: int, call_id: str, cancel_ev: asyncio.Event,
     owner_id: str | None = None, args: dict | None = None,
+    kind: str = "ask_user", tool: str | None = None,
 ) -> asyncio.Future:
     """Register a pending-answer future and block until the user resolves it
     (POST /answer) or the run is cancelled. The stream stays open and other
@@ -1409,6 +1502,10 @@ async def _wait_answer(
     key = f"{conversation_id}:{call_id}"
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _pending_answers[key] = fut
+    # #1205 review round 1: record ownership per pending call, so the
+    # budget-park sweep can tell a remote wait from a stale local call
+    # that happens to share the conversation's numeric id.
+    _pending_answer_owners[key] = owner_id
     # #1182 round 14: the registration data for mid-run hydration (the
     # tape snapshot ships it; the answer never lives here). Remote-owned
     # waits register under their OWNER-qualified key (#1182 independent
@@ -1416,7 +1513,28 @@ async def _wait_answer(
     # a remote question never surfaces as the local conversation's (the
     # remote live-follow itself is deferred to #1183).
     if args:
-        note_pending_question(conversation_id, call_id, args, owner_id)
+        # #1229 review round 6: the registration carries the tape
+        # sequence of the ask frame (the run's tap stamps it before the
+        # hub fan-out; the snapshot's cursor is the same sequence) so a
+        # delayed recovery read can never regress the card to an older
+        # question. #1229 review round 6 (bot follow-up): the lookup is
+        # on the RUN's own tape key - a remote-owned turn's buffer lives
+        # under the owner-qualified hub key, not the bare conversation
+        # id (the same key the snapshot reads for pending_question).
+        try:
+            from backend.agent import scheduler as _sched_pq
+            if owner_id is not None:
+                from backend.agent import hub as _hub_pq
+                _tape_key = _hub_pq.remote_hub_key(owner_id, conversation_id)
+            else:
+                _tape_key = conversation_id
+            with _sched_pq._tape_lock:
+                _buf = _sched_pq._tape_buffers.get(_tape_key)
+                _pq_seq = _buf["seq"] if _buf is not None else None
+        except Exception:  # noqa: BLE001 - the seq is a guard, never fatal
+            _pq_seq = None
+        note_pending_question(conversation_id, call_id, args, owner_id,
+                              tape_seq=_pq_seq, kind=kind, tool=tool)
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
     if parked is not None:
         _remote_pending_answers.add(parked)
@@ -1437,6 +1555,10 @@ async def _wait_answer(
     finally:
         cancel_task.cancel()
         _pending_answers.pop(key, None)
+        # #1205 review round 1: the ownership record leaves with the
+        # future - every exit path pops both, or the sweep's per-call
+        # ownership check would read a stale owner for a later call.
+        _pending_answer_owners.pop(key, None)
         # #1182 round 14: the wait ended (answered, cancelled, or run
         # over) - the hydration record goes with it, so a snapshot can
         # never replay a question that has a result. Same owner-qualified
@@ -1557,6 +1679,21 @@ def cancel_agent(conversation_id: int):
 _server_runs: dict[int, dict] = {}
 
 
+class _RunRefusedSentinel:
+    """The refusal signal for start_server_run's non-task verdicts."""
+    __slots__ = ("kind",)
+
+    def __init__(self, kind: str):
+        self.kind = kind
+
+    def __repr__(self):
+        return f"<RUN_{self.kind}>"
+
+
+RUN_BUSY = _RunRefusedSentinel("BUSY")
+RUN_SHUTTING_DOWN = _RunRefusedSentinel("SHUTTING_DOWN")
+
+
 def server_run_event(conversation_id: int) -> asyncio.Event | None:
     """The current driver task's cancel event, if a driver exists."""
     entry = _server_runs.get(conversation_id)
@@ -1568,9 +1705,23 @@ def server_run_task(conversation_id: int) -> asyncio.Task | None:
     return entry["task"] if entry else None
 
 
-def start_server_run(conversation_id: int, source) -> asyncio.Task:
+def start_server_run(conversation_id: int, source,
+                     entry_out: dict | None = None) -> asyncio.Task | object:
     """Own one run on the server: consume ``source`` to completion in a
     driver task and return the task.
+
+    ``entry_out`` (optional, #1229 review round 6): the run's OWN
+    registry entry dict, handed back SYNCHRONOUSLY before this returns.
+    The run body (run_agent) fills the entry's ``tape`` handle with its
+    armed buffer through THIS dict, so the connection survives the
+    registry's own re-publishes - a previous shape read the buffer out
+    of a per-invocation dict the driver never saw, so the handle stayed
+    None and the fatal branch stayed hub-only.
+
+    Returns ``RUN_BUSY`` (a competing run holds the conversation) or
+    ``RUN_SHUTTING_DOWN`` (the teardown gate closed) instead of a task
+    when the run is refused - the caller answers with the matching HTTP
+    status (409 / 503); a refused verdict is never a successful start.
 
     ``source`` is an async iterator (the run generator) OR an async
     factory returning one - a factory is needed when the generator must
@@ -1591,9 +1742,10 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
     #1223 review (Major, residual): a driver published DURING shutdown
     settlement escapes it - the snapshot was already taken, so nothing
     cancels or awaits it. start_server_run now checks the teardown gate
-    BEFORE publishing: a late caller gets a never-scheduled task that
-    ends immediately (the run's own claim path refuses during teardown
-    anyway - this closes the registry window, not the claim).
+    BEFORE publishing: a late caller is REFUSED with RUN_SHUTTING_DOWN
+    and no task is created at all (a never-scheduled dummy task is
+    indistinguishable from a started run at the endpoint - the POST
+    would answer run_started for a run that never started).
     """
     loop = asyncio.get_running_loop()
     # #1223 review (Major, residual): refuse admission during shutdown
@@ -1607,26 +1759,31 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
     except Exception:  # noqa: BLE001 - gate lookup must never kill the run
         _shutting_down = False
     if _shutting_down:
-        # A refused driver: the generator chain is NEVER created and
-        # nothing is published. The task completes immediately with no
-        # result - the POST's read loop ends on its own queue's drain
-        # (the same-loop branch) or on its handoff's bounded wait, both
-        # of which treat "the driver task ended without a run" as "no
-        # stream content". Callers never iterate this task's result.
-        async def _refused() -> None:
-            return
-        return loop.create_task(_refused())
+        # Refuse WITHOUT creating a task: the generator chain is never
+        # created, nothing is published, and the endpoint's verdict
+        # checks are the only channel that can carry the refusal (the
+        # response stream is gone - #1203).
+        return RUN_SHUTTING_DOWN
     # #1223 review (Minor): the slot is RESERVED before the task is
     # scheduled. Two concurrent POSTs for one conversation can both pass
-    # the endpoint's running check; the old shape let the second
-    # start_server_run overwrite the first's registry entry, so a
-    # winner still running was invisible to shutdown settlement. A
-    # second caller now finds the live entry and adopts it instead of
-    # replacing it - one run, one driver, one entry.
+    # the endpoint's running check.
+    #
+    # #1203 (ADR-0036): the second caller is REFUSED, not adopted. The
+    # old tail shape "adopted" the live task so the loser's stream could
+    # ride the winner's run - with the response stream gone (#1203) there
+    # is nothing to ride: an adopted prompt would never be consumed and
+    # would silently vanish. RUN_BUSY is the refusal signal; the
+    # endpoint answers 409 (the same status its early running-check
+    # uses), and the winner's driver survives untouched.
     entry = _server_runs.get(conversation_id)
     if entry is not None and not entry["task"].done():
-        return entry["task"]
+        return RUN_BUSY
     event = asyncio.Event()
+    # #1229 review: run_agent fills this once it arms the run's tape;
+    # the driver's fatal-error path records the failure on THAT buffer
+    # (identity-guarded). A run that dies before the arm stays
+    # hub-only (no tape handle).
+    _tape_ref: dict = {}
 
     async def _drive() -> None:
         # A callable factory (not itself an async iterator) is CALLED on
@@ -1634,6 +1791,7 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
         # (A separate name: rebinding the closure parameter would make it
         # a local for the whole function - UnboundLocalError.)
         agen = source() if (callable(source) and not hasattr(source, "__aiter__")) else source
+        _failed = False
         try:
             async for _ in agen:
                 if event.is_set():
@@ -1651,6 +1809,44 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
                     # (shutdown / explicit stop), which propagates through
                     # the generator exactly like the old break did.
                     marshal_shared(conversation_id, event.set)
+        except BaseException as e:
+            # An unexpected driver failure reaches every subscriber as a
+            # normal error event - the same shape the remote driver emits
+            # (remote_runner._drive). The run's OWN error path delivers
+            # its terminal error INSIDE the generator; this branch only
+            # catches failures the generator never got to report (a
+            # broken factory, an error raised outside the run body), so
+            # the subscribers are not left waiting on a terminal event
+            # that will never come. Cancellation (lifecycle/explicit
+            # stop) is NOT an error and stays quiet.
+            _failed = not isinstance(e, asyncio.CancelledError)
+            if _failed:
+                from backend.agent import hub as hub_mod
+                _err = {
+                    "type": "error",
+                    "message": f"{type(e).__name__}: {e}",
+                    "fatal": True,
+                }
+                # #1229 review: record the fatal error on the run's OWN
+                # tape BEFORE publishing it, so a catch-up reader that
+                # missed the live frame still sees the failure outcome
+                # (identity-guarded: never write into a successor's
+                # buffer - the run may have died before the tape was
+                # armed, or been replaced after it was).
+                from backend.agent import scheduler as _sched_err
+                # The registry entry is re-read at failure time: the
+                # run's arm (run_agent's first steps) filled its tape
+                # handle through the entry OBJECT start_server_run
+                # handed back - the re-publish keeps the same object.
+                _own = _server_runs.get(conversation_id, {}).get("tape")
+                if _own is not None and _sched_err._tape_append(
+                    conversation_id, _err, expected=_own
+                ):
+                    hub_mod.fanout_line(
+                        conversation_id, {**_err, "tape_seq": _own["seq"]})
+                else:
+                    hub_mod.fanout_line(conversation_id, _err)
+            raise
         finally:
             # #1223 review (Major, residual): CLOSE the owned iterator
             # chain before retiring. A cancellation landing while the
@@ -1672,9 +1868,48 @@ def start_server_run(conversation_id: int, source) -> asyncio.Task:
             # Drop the entry only if no newer driver replaced it.
             if _server_runs.get(conversation_id, {}).get("task") is asyncio.current_task():
                 _server_runs.pop(conversation_id, None)
+            # #1203 gap (parity with the remote driver): a driver that
+            # failed OUTSIDE the run's own event path must still settle
+            # the tape, or the buffer reads "running" forever and every
+            # catch-up poll sees a live run that no longer exists. The
+            # run's own finally already settled it on the normal path -
+            # settle_interactive_tape is idempotent (a settled buffer's
+            # owner tag is not "interactive", so it is left alone).
+            if _failed:
+                from backend.agent import scheduler as scheduler_mod
+                scheduler_mod.settle_interactive_tape(conversation_id)
+            # #1229 review round 16 (CodeRabbit, components.tsx:10738):
+            # the custody record SURVIVES retirement. The driver has only
+            # finished CONSUMING: the client's accept for the last-published
+            # frame is an async POST that can still be in flight, and a
+            # client that missed the handoff frame entirely recovers the
+            # record from the settled snapshot. Clears belong to (a) the
+            # client's accept - batch-matched, so a stale accept cannot
+            # erase a successor's record - and (b) claim-time supersession
+            # (note_run_started). No driver-side clear.
 
+    # #1229 review round 6: the entry is created and published BEFORE
+    # the task is scheduled - the factory (run_agent's arm) reads the
+    # channel synchronously when the driver task first runs, so the
+    # handle is in place before the first step. run_agent's arm writes
+    # its buffer into THIS dict, so the handle survives the registry's
+    # own re-publishes (a replacement run overwrites the key with a
+    # fresh entry; the old run's entry object is no longer reachable
+    # and its late write cannot touch the successor).
+    entry: dict = {}
+    task = None
+    if entry_out is not None:
+        entry = entry_out.setdefault("entry", {})
+        entry["task"] = None
+        entry["event"] = event
+        entry["tape"] = None
+        _server_runs[conversation_id] = entry
     task = loop.create_task(_drive())
-    _server_runs[conversation_id] = {"task": task, "event": event}
+    if entry:
+        entry["task"] = task
+    else:
+        _server_runs[conversation_id] = {"task": task, "event": event,
+                                         "tape": None}
     return task
 
 
@@ -1866,7 +2101,70 @@ def _handoff_end_items(
                 # them (the client sends them as a fresh turn AND the next
                 # boundary drain persists the re-queued copy).
                 _detached._requeue_items(conversation_id, stamped)
+    # #1229 review round 6: server-side custody for the plain hand-off.
+    # The queue is drained and the items ride ONLY the hub frame - a
+    # client that misses that frame (ws-only drop) can no longer
+    # reconstruct them from anything. The drained items are retained per
+    # conversation and ride the tape snapshot's handoff field until the
+    # client accepts them (the accept endpoint clears the record) or a
+    # new run claims the conversation (note_run_started - the handoff
+    # is stale then). The driver's finally clears whatever is left when
+    # the run retires: a record that outlived its run must never re-fire
+    # prompts into the next turn.
+    if plain:
+        retain_handoff_items(conversation_id, plain)
     return plain
+
+
+# #1229 review round 6: the drained queued_autosend items' server-side
+# custody record. Keyed by conversation; a single slot per conversation
+# (a new drain replaces the record - the older handoff was superseded by
+# the run that produced this one). The client clears the record when it
+# accepts the handoff (live frame OR tape catch-up); note_run_started
+# clears it when a new run claims the conversation.
+_handoff_custody: dict[int, list[dict]] = {}
+# #1229 review round 17 (CodeRabbit, main.py:2235): one lock guards the
+# custody record for BOTH mutation and the batch-matched accept. The
+# accept's compare-then-clear used to run as two unguarded steps, and
+# LAN handlers execute on a separate loop thread - a successor's
+# replacement landing between the snapshot and the clear made the
+# accept delete the NEWER batch. Every writer takes the lock; the
+# accept takes it around the whole compare-and-clear so an acceptance
+# for batch A can never remove successor batch B.
+_handoff_custody_lock = threading.Lock()
+
+
+def retain_handoff_items(conversation_id: int, items: list[dict]) -> None:
+    """Record the drained handoff items for catch-up recovery."""
+    with _handoff_custody_lock:
+        _handoff_custody[int(conversation_id)] = list(items)
+
+
+def clear_handoff_custody(conversation_id: int) -> None:
+    """Drop the conversation's retained handoff record (accepted by a
+    client, or superseded by a new claim)."""
+    with _handoff_custody_lock:
+        _handoff_custody.pop(int(conversation_id), None)
+
+
+def handoff_custody_snapshot(conversation_id: int) -> list[dict]:
+    """The retained handoff items, or [] when none are held."""
+    with _handoff_custody_lock:
+        return list(_handoff_custody.get(int(conversation_id), []))
+
+
+def clear_handoff_custody_if_matches(conversation_id: int,
+                                     expected: list[dict]) -> bool:
+    """Atomic batch-matched accept (#1229 review round 17): clear the
+    record ONLY while it still holds exactly ``expected``. The compare
+    and the clear happen under the same lock, so a successor's
+    replacement landing after the snapshot can no longer be erased by
+    a stale accept. Returns True when the record was cleared."""
+    with _handoff_custody_lock:
+        if _handoff_custody.get(int(conversation_id)) == expected:
+            _handoff_custody.pop(int(conversation_id), None)
+            return True
+        return False
 
 
 # Review round (#1133): generation-stamped notices drained at a run end
@@ -2205,7 +2503,10 @@ async def _exit_plan(
     if not plan:
         return {"error": "exit_plan requires a non-empty `plan` argument"}
     try:
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev)
+        # #1229 review round 16: the plan gate hydrates like the others
+        # (kind "plan"; args.plan is the payload the card renders).
+        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
+                                 args={"plan": plan}, kind="plan")
     except asyncio.CancelledError as exc:
         if cancel_ev.is_set():
             return {"decision": "cancelled", "note": "user did not answer (run stopped)"}
@@ -2223,13 +2524,19 @@ async def _exit_plan(
 
 
 async def _await_approval(
-    conversation_id: int, call_id: str, name: str, cancel_ev: asyncio.Event
+    conversation_id: int, call_id: str, name: str, cancel_ev: asyncio.Event,
+    args: dict | None = None,
 ) -> dict | None:
     """Ask mode: block until the user approves or denies this tool call
     (same future machinery as ask_user; the frontend renders an approval
     card). None = approved; dict = denial error result for the model."""
     try:
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev)
+        # #1229 review round 16: the registration is what makes the
+        # approval recoverable - without it a missed approval_request
+        # frame left the run parked with no card to answer.
+        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
+                                 args=args, kind="approval",
+                                 tool=name)
     except asyncio.CancelledError as exc:
         if cancel_ev.is_set():
             return {"error": "user did not answer the approval request (run stopped)"}
@@ -2291,7 +2598,10 @@ async def run_gate(
                 "call_id": call_id,
             }
         )
-    result = await _await_approval(conversation_id, call_id, name, cancel_ev)
+    # #1229 review round 16: the real call args ride the hydration
+    # record (the card renders them).
+    result = await _await_approval(conversation_id, call_id, name,
+                                   cancel_ev, args=args)
     if emit:
         emit(
             {
@@ -2470,6 +2780,125 @@ async def _persist_interruption(conversation_id: int, leftovers: list[dict]) -> 
                 )
             )
         }),
+    )
+
+
+async def _record_budget_park(conversation_id: int) -> str | None:
+    """#1205 (ADR-0036 decision 5): record a park the step-budget end
+    path found still held.
+
+    The budget tail normally runs with NO pending futures: a park ends
+    in the user's answer or in the run's cancel, and _wait_answer's own
+    finally pops the future + the hydration record either way. But a
+    future that leaks past its wait (a run torn down outside its
+    finallys, a stale registration from a crashed predecessor) would
+    strand the conversation's question card forever - the snapshot
+    keeps serving it and no run will ever answer it. The sweep below
+    records such a park in the #1056 shape so the transcript is
+    self-describing (one placeholder result row per abandoned call +
+    one system marker), drops the futures and hydration records, and
+    UNTRACKS the calls so run_agent's finally _drain_in_flight finds
+    nothing and cannot double-record.
+
+    Remote-owned waits register their futures in the SAME _pending_answers
+    dict under the remote conversation's numeric id, so a remote question
+    can collide with this prefix - and so can a stale LOCAL call (the same
+    collision that forced owner-qualified _pending_question_args keys,
+    #1182 round 14). The skip is therefore per-call, not per-conversation:
+    a future whose _pending_answer_owners entry carries an owner_id is
+    remote-owned and is SKIPPED entirely - the remote wait's own finally
+    owns its cleanup (future, hydration record and _remote_pending_answers
+    pair); the sweep must not touch remote pairs at all. A future with NO
+    ownership entry (an older registration path or a test) falls back to
+    the conservative conversation-only guard: skipped only when a remote
+    pair for that conversation exists. A recorded owner of None is LOCAL
+    and is swept even while a remote wait shares the numeric id - the
+    coexistence case that stranded stale local futures before. Returns the
+    error-frame park note, or None when the run was NOT parked - the plain
+    exhaustion path then stays byte-identical: no new rows, no wording
+    change."""
+    prefix = f"{conversation_id}:"
+    held = sorted(k for k in _pending_answers if k.startswith(prefix))
+    if not held:
+        return None
+    calls: list[tuple[str, str]] = []
+    for key in held:
+        conv_str, call_id = key.split(":", 1)
+        # Remote-park collision, per call (#1205 review round 1): the
+        # ownership registry says who this future belongs to. An owner_id
+        # means remote-owned - leave it (and its _remote_pending_answers
+        # pair) to its own _wait_answer finally. A missing entry falls
+        # back to the conversation-only guard; None is local.
+        owner = _pending_answer_owners.get(key, _MISSING_OWNER)
+        if owner is _MISSING_OWNER:
+            if any(p[1] == conv_str for p in _remote_pending_answers):
+                continue
+        elif owner is not None:
+            continue
+        # The hydration record labels the lane (ask_user question vs an
+        # approval gate's tool name); every park of the conversation
+        # shares the one local record key.
+        rec = _pending_question_args.get(
+            _pending_question_key(conversation_id, None)) or {}
+        label = rec.get("tool") or rec.get("kind") or "ask_user"
+        fut = _pending_answers.pop(key, None)
+        _pending_answer_owners.pop(key, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        clear_pending_question(conversation_id, call_id)
+        # #1056 double-record guard: the placeholder row below IS this
+        # call's result - drop it from the in-flight set BEFORE the row
+        # persists, so the finally's drain never writes a second
+        # interruption trace for the same call.
+        _track_tool_end(conversation_id, call_id)
+        calls.append((call_id, label))
+    if not calls:
+        # Every held key belonged to a remote-owned wait - nothing local
+        # to record; the remote waits' own finallys clean up.
+        return None
+    names = ", ".join(f"{lbl}({cid})" for cid, lbl in calls)
+    # Best-effort by contract (same discipline as _persist_interruption):
+    # a persistence failure must never mask the budget tail itself - the
+    # error frame and the end-item hand-off below still have to run.
+    for call_id, label in calls:
+        try:
+            await add_message(
+                conversation_id,
+                "tool",
+                json.dumps({
+                    "answer": None,
+                    "note": (
+                        f"park expired: the {label} call was still parked "
+                        "waiting for the user when the step budget expired; "
+                        "the question is now closed"
+                    ),
+                }),
+                tool_calls=[{"id": call_id, "name": label}],
+                tool_call_id=call_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "budget_park_result_row_failed conv=%s call=%s: %s",
+                conversation_id, call_id, e,
+            )
+    try:
+        await add_message(
+            conversation_id,
+            "system",
+            json.dumps({
+                "note": (
+                    "step budget expired with a parked question no client "
+                    f"ever answered: {names}"
+                )
+            }),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "budget_park_marker_row_failed conv=%s: %s",
+            conversation_id, e,
+        )
+    return (
+        "Parked question closed unanswered at budget expiry: " + names + "."
     )
 
 
@@ -3265,6 +3694,34 @@ async def run_agent(
     # the admission window hits the exact signal this run reads - a
     # marker discarded mid-claim can no longer be missed.
     cancel_event: "asyncio.Event | None" = None,
+    # #1229 review (Major): when set, the CLAIM VERDICT is recorded on it
+    # before the first yield - set = the verdict is final (claimed = the
+    # run body proceeds; refused = lease-held or busy). The endpoint's
+    # admission wait reads it so a refused turn answers the POST with
+    # the real verdict instead of a run_started that never runs. A
+    # refused run never reaches the inner body, so its finally's pops
+    # never run - the verdict recorder does that cleanup on the refusal
+    # path instead.
+    claim_verdict: "asyncio.Event | None" = None,
+    # #1229 review round 8 (bot follow-up): the claim verdict may be
+    # set from a FOREIGN loop - a LAN-served request's Event belongs to
+    # the request's loop while the run (and its claim) executes on the
+    # primary loop. A raw ``set()`` across loops touches the waiter
+    # futures without the owning loop's thread-safe door: no guaranteed
+    # prompt wake-up, and asyncio debug mode can raise. When set, the
+    # run body records the verdict THROUGH this marshal (the endpoint
+    # constructs it with the request loop; same-loop callers leave it
+    # None and the direct set stays).
+    claim_verdict_set: "Callable[[], None] | None" = None,
+    # #1229 review: when set, the run body records the refusal REASON
+    # ("busy" or "lease_held") on it before yielding its refusal event,
+    # so the endpoint can answer the POST with the honest detail.
+    claim_refusal_kind: "list | None" = None,
+    # #1229 review round 6: the driver's registry entry channel (the
+    # endpoint's dict; start_server_run publishes the run's registry
+    # entry under "entry"). Accepted and forwarded to the inner call
+    # below.
+    driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -3281,6 +3738,19 @@ async def run_agent(
         # set the reservation during the refusal window would be
         # re-adopted by the next turn's reservation and stop it too.
         _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            # #1229 review: record the refusal REASON + release the
+            # endpoint's verdict signal BEFORE the yield, then clean up
+            # the endpoint-side registration the inner finally never
+            # reaches: a refused run never entered the claimed body, so
+            # the marker discard and the loop registration (done after
+            # the claim below) need their refusal-path twins here.
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("lease_held")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
         yield _ndjson(
             {
                 "type": "error",
@@ -3293,10 +3763,48 @@ async def run_agent(
             }
         )
         return
+    # #1229 review round 16 (CodeRabbit, main.py:1856): an UNEXPECTED
+    # claim failure (SQLite raising inside the claim transaction) never
+    # signals the endpoint's verdict event - the POST's wait times out
+    # and answers run_started for a driver that is already dead. Record
+    # the failure as this request's verdict (distinct from "busy" and
+    # from a still-PENDING claim) and release the wait; the endpoint
+    # answers 500 with the honest detail. Same refusal-path cleanup as
+    # the lease/busy branches: the run never started.
+    except RemoteProtocolError:
+        # a non-lease protocol error keeps its original semantics
+        raise
+    except Exception as _claim_error:
+        _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append(f"claim_error: {_claim_error}")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
+        yield _ndjson(
+            {
+                "type": "error",
+                "message": f"the run failed to start: {_claim_error}",
+                "fatal": True,
+                "kind": "claim_error",
+            }
+        )
+        return
     if not claimed:
         # Same discipline as the lease refusal above: this run never
         # started, so the reservation dies here (identity-guarded).
         _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            # #1229 review: refusal verdict for the endpoint's wait
+            # (same refusal-path cleanup as the lease branch above).
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("busy")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
         yield _ndjson(
             {
                 "type": "error",
@@ -3306,6 +3814,15 @@ async def run_agent(
             }
         )
         return
+    if claim_verdict is not None:
+        # #1229 review: the claim SUCCEEDED - record it and release the
+        # endpoint's wait. The record is the verdict's SOURCE OF TRUTH:
+        # the live claim set is not (a fast run may claim, finish and
+        # release before the endpoint's wait resumes - reading the set
+        # then would misread a completed run as a refusal).
+        if claim_refusal_kind is not None:
+            claim_refusal_kind.append("claimed")
+        _signal_claim_verdict(claim_verdict, claim_verdict_set)
 
     # S10 (round-2 review, id 4796198612): registration happens only
     # AFTER the claim succeeds - a lease-refused or busy attempt must not
@@ -3345,9 +3862,34 @@ async def run_agent(
     from backend.agent import scheduler as scheduler_mod
     from backend.agent import hub as hub_mod
 
+    # #1229 review round 6: the driver's fatal-error path records on the
+    # run's own tape; the buffer handle rides the driver's REGISTRY
+    # ENTRY, which start_server_run handed back through the channel (the
+    # task is published before this generator body ever runs - a plain
+    # dict filled here could not reach the driver's already-created
+    # entry). A run that dies before this arm has no handle and stays
+    # hub-only.
+    # The endpoint's channel is a dict; start_server_run publishes the
+    # run's registry entry under "entry" (the factory forwards the dict
+    # verbatim), so the arm below reads the SAME key the driver filled.
+    # #1229 review round 7 (bot follow-up): the arm reads the SAME key
+    # start_server_run writes - the entry dict under "entry". The round-6
+    # shape read a "list" key nothing ever filled, so the handle was
+    # never connected on EITHER start path (the regression test passed
+    # because its stub mirrored the wrong read).
+    _channel: dict | None = driver_entry if isinstance(driver_entry, dict) else None
+    _entry: dict | None = (_channel or {}).get("entry")
+
     _own_tape = scheduler_mod.rearm_interactive_tape(
         conversation_id, scheduled=scheduled,
     )
+    # #1229 review round 6: hand the armed buffer to the driver's
+    # registry entry - identity-guarded (never a successor's entry:
+    # if this run was replaced, the key holds a newer entry object and
+    # this stale write must not stamp the successor's tape).
+    if _entry is not None:
+        if _server_runs.get(conversation_id) is _entry:
+            _entry["tape"] = _own_tape
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
@@ -3375,6 +3917,20 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
             cancel_event=cancel_event,
+            # #1229 review: propagate the endpoint's claim verdict so
+            # a refusal inside the claimed body reaches the POST.
+            claim_verdict=claim_verdict,
+            # #1229 review round 8: the cross-loop-safe set marshal
+            # (None on the same-loop path - the inner body only needs
+            # to accept it; the refusal sites live in run_agent above).
+            claim_verdict_set=claim_verdict_set,
+            claim_refusal_kind=claim_refusal_kind,
+            # #1229 review round 6: the driver's registry entry
+            # (through the endpoint's channel object) - a stubbed
+            # source never receives it, which is exactly the real-shape
+            # gap the review flagged (the stub must fail without the
+            # connection).
+            driver_entry=_channel,
         ):
             # Record before publishing so socket and catch-up share the same
             # sequence. Never modify the initiating client's NDJSON line.
@@ -3388,8 +3944,29 @@ async def run_agent(
                 hub_mod.fanout_line(conversation_id, {**payload, "tape_seq": _own_tape["seq"]})
             else:
                 hub_mod.fanout_line(conversation_id, event)
+            # #1229 review round 6: the handoff frame is PUBLISHED and
+            # this client has taken it - release the custody record so
+            # it cannot outlive the run and re-fire into the next turn
+            # (a client that MISSED the frame still recovers from the
+            # tape snapshot before this yield lands: the delivery and
+            # the catch-up read share the same record).
+            # #1229 review round 16 (CodeRabbit): the clear is DEFERRED
+            # to the consumer's exit (the finally below) - clearing here,
+            # before the yield, wiped the record while the client's
+            # accept for THIS frame was still in flight and a concurrent
+            # snapshot read could see an empty record for a handoff whose
+            # items never reached anyone. The record lives until every
+            # consumer has taken the stream.
             yield event
     finally:
+        # #1229 review round 16 (CodeRabbit, components.tsx:10738): no
+        # custody clear here either - the record survives the run's
+        # retirement. The dead-session draft's guard (clear unless a
+        # successor rearmed) was INVERTED: in the normal single-run case
+        # the entry's tape IS the run's own, the guard fell through, and
+        # the record was wiped exactly where the finding says it raced
+        # the client's async accept. Survivors are cleared by the
+        # batch-matched accept or by claim-time supersession.
         # The scheduler settles its own reservation; only interactive
         # buffers are retired here.
         scheduler_mod.settle_interactive_tape(conversation_id)
@@ -3473,6 +4050,18 @@ async def _run_agent_claimed(
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
     cancel_event: "asyncio.Event | None" = None,
+    # #1229 review: propagated from run_agent (the claim verdict /
+    # refusal reason the endpoint's admission wait reads). The inner
+    # generator never refuses - the claim already happened - so it only
+    # needs to accept them.
+    claim_verdict: "asyncio.Event | None" = None,
+    claim_verdict_set: "Callable[[], None] | None" = None,
+    claim_refusal_kind: "list | None" = None,
+    # #1229 review round 6: the driver's registry entry channel (the
+    # endpoint's dict; start_server_run publishes the run's registry
+    # entry under "entry") - run_agent's arm writes the tape handle
+    # through it.
+    driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -5712,7 +6301,9 @@ async def _run_agent_claimed(
                 _lg_act = _lg_state.pending_action()
                 if _lg_act is not None:
                     if _lg_act["action"] == "narrate":
-                        _lg_note = _lg_state.note_nudged()
+                        _lg_note = _lg_state.note_nudged(
+                            _lg_act["verdict"].get("shape", "identical")
+                        )
                         await _loop_guard.record_action(
                             _lg_act["action"],
                             _lg_act["verdict"],
@@ -6484,7 +7075,18 @@ async def _run_agent_claimed(
                         # becomes the model's imitation template (it
                         # names the correct next move explicitly).
                         _lg_state.note_denied()
-                        result = {"error": _lg_state.deny_message(_lg_verdict or {})}
+                        # #1245 re-review (CodeRabbit minor): the
+                        # ENFORCEMENT verdict describes the denial (a
+                        # period-2 denial's detection verdict is None
+                        # on the firing step - the old shape gave the
+                        # model identical-call wording with a "?"
+                        # count). The spawn path already passes the
+                        # enforcement verdict; this is its twin.
+                        result = {
+                            "error": _lg_state.deny_message(
+                                _lg_act_verdict or _lg_verdict or {}
+                            )
+                        }
                         duration_ms = 0
                     elif name == "ask_user":
                         if policy is not None and not allow_ask_user:
@@ -7046,8 +7648,15 @@ async def _run_agent_claimed(
                     {
                         "type": "loop_guard",
                         "action": "narrate",
-                        "shape": (_lg_verdict or {}).get("shape", ""),
-                        "streak": (_lg_verdict or {}).get("streak", 0),
+                        # carry the ENFORCEMENT verdict's shape (the
+                        # detection verdict is None on the enforcement
+                        # step, since detection is a crossing detector)
+                        "shape": (_lg_act or {}).get("verdict", {}).get(
+                            "shape", ""
+                        ),
+                        "streak": (_lg_act or {}).get("verdict", {}).get(
+                            "streak", 0
+                        ),
                     }
                 )
 
@@ -7092,12 +7701,22 @@ async def _run_agent_claimed(
                 return
 
         budget_msg = _step_budget_message(max_steps)
+        # #1205 (ADR-0036 decision 5): the step-budget end path records a
+        # park that outlived the budget. An unattended park's future would
+        # otherwise strand the conversation's card forever; the sweep
+        # persists #1056-shaped rows for it and cleans the registries. An
+        # UNPARKED exhaustion finds nothing and stays byte-identical.
+        _park_note = await _record_budget_park(conversation_id)
         await add_message(conversation_id, "system", f"turn failed: {budget_msg}")
         async for _fev in _finalize_file_changes():
             yield _fev
+        # #1205: the existing error frame carries the park note (no new
+        # frame type - components.tsx renders ev.message verbatim and
+        # clears the parked cards on the terminal frame, #308 follow-up).
         yield _ndjson({
             "type": "error",
-            "message": budget_msg,
+            "message": (f"{budget_msg} {_park_note}" if _park_note
+                        else budget_msg),
         })
 
         # Steering hand-off (#7): drain a POST-run boundary first. Whatever

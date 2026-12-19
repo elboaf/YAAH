@@ -155,6 +155,16 @@ export interface PendingQuestion {
   /** Buffer the asking turn streams into; the card renders only when that
    *  conversation is on screen (a hidden turn's question must not leak). */
   convKey: string
+  /** #1229 review round 6: the tape sequence of the ask frame that
+   *  opened this card (hub-delivered or tape-restored). A recovery
+   *  read landing later must never regress the card to an OLDER
+   *  question than this one. */
+  tapeSeq?: number
+  /** #1229 review round 6: when this card was set (hub delivery or
+   *  tape restore). A DELAYED tape read whose registration is null
+   *  carries no sequence - the card's own recency is the guard: a
+   *  card opened after the read started is newer by definition. */
+  openedAt?: number
 }
 
 /** Access modes for the global tool-approval gate (PLAN-access-modes.md). */
@@ -175,6 +185,17 @@ export interface PendingApproval {
   args: Record<string, unknown>
   /** Buffer of the turn that asked; only rendered when on screen. */
   convKey: string
+  /** #1229 review round 16: install recency (Date.now()). A tape read
+   *  that began before a live frame landed must not replace or clear
+   *  the newer live card - the question lane's guard, mirrored. */
+  openedAt?: number
+  /** #1245 re-review: the tape sequence of the gate's frame - a
+   *  replayed older set must not overwrite a newer installed card. */
+  tapeSeq?: number
+  /** #1245 re-review (epoch scoping): the backend epoch the gate's tape
+   *  sequence came from - the sequence comparison only applies WITHIN
+   *  one epoch (a new backend restarts the sequences at 0). */
+  tapeEpoch?: string
 }
 
 /** The agent's exit_plan call waiting for approval under plan mode. The run
@@ -184,6 +205,15 @@ export interface PendingPlanApproval {
   plan: string
   /** Buffer of the turn that asked; only rendered when on screen. */
   convKey: string
+  /** #1229 review round 16: install recency (Date.now()). Same
+   *  stale-read guard as PendingApproval.openedAt. */
+  openedAt?: number
+  /** #1245 re-review: the tape sequence of the gate's frame (mirrors
+   *  PendingApproval.tapeSeq). */
+  tapeSeq?: number
+  /** #1245 re-review (epoch scoping): the backend epoch the tape
+   *  sequence came from (mirrors PendingApproval.tapeEpoch). */
+  tapeEpoch?: string
 }
 
 interface AgentState {
@@ -293,11 +323,21 @@ interface AgentState {
 
   /** Question the agent is currently waiting on, per conversation (keyed by
    *  convKey). Multiple chats can each have one waiting. */
+  /** #1229 review round 16: when THIS client last changed the
+   *  conversation's question lane (a set, an answer, or a clear -
+   *  every write through setPendingQuestion/syncTapeQuestion). A
+   *  tape read that started BEFORE this stamp is stale: it must not
+   *  replace or clear a newer live card. */
+  questionLaneAt: Record<string, number>
   pendingQuestions: Record<string, PendingQuestion>
   setPendingQuestion: (q: PendingQuestion | null | ((prev: PendingQuestion | null) => PendingQuestion | null)) => void
   /** #93: apply one tapeQuestionAction from the scheduled-run tape poll.
    *  Null is a no-op so the poll can feed every event through unchecked. */
   syncTapeQuestion: (action: TapeQuestionAction | null) => void
+  /** #1229 review round 16: the approval/plan recovery lane - installs
+   *  or clears the gate cards from tape frames, mirroring
+   *  syncTapeQuestion. */
+  syncTapeGate: (action: TapeGateAction | null) => void
 
   /** Tool call awaiting approve/deny under the access-mode gate, per conv. */
   pendingApprovals: Record<string, PendingApproval>
@@ -597,6 +637,16 @@ export type TapeQuestionAction =
   | { op: 'set'; callId: string; question: string; options: Array<{ label: string; description?: string }>; convKey: string }
   | { op: 'clear'; convKey: string }
 
+/** #1229 review round 16: the tape event a missed approval or plan gate
+ *  translates to (null = ignore). The recovery lane mirrors
+ *  tapeQuestionAction: 'set' installs the card (by call_id), 'clear'
+ *  retires the conversation's card (the decision frame, a tool_result,
+ *  or a terminal event). */
+export type TapeGateAction =
+  | { op: 'set-approval'; callId: string; tool: string; args: Record<string, unknown>; convKey: string; tapeSeq?: number; epoch?: string }
+  | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number; epoch?: string }
+  | { op: 'clear'; convKey: string }
+
 export function tapeQuestionAction(
   ev: {
     type?: string
@@ -632,6 +682,61 @@ export function tapeQuestionAction(
     }
   }
   if (ev.type === 'tool_result') return { op: 'clear', convKey }
+  return null
+}
+
+/** #1229 review round 16: the tape event a missed APPROVAL or PLAN
+ *  gate translates to (null = ignore). The recovery lane mirrors
+ *  tapeQuestionAction: a terminal event clears the card, an
+ *  approval_request/exit_plan tool_start installs it by call_id, and
+ *  the decision frame (or the exit_plan tool_result) retires it.
+ *  Kept SEPARATE from tapeQuestionAction so a gate action can never
+ *  fall into the question reducer's clear branch. */
+export function gateActionForEvent(
+  ev: {
+    type?: string
+    name?: string
+    call_id?: string
+    args?: unknown
+    tape_seq?: number
+    epoch?: string
+  },
+  convKey: string,
+): TapeGateAction | null {
+  // #1245 re-review (CodeRabbit, unverified finding): the frame's tape
+  // sequence rides through so syncTapeGate can reject a REPLAYED older
+  // gate install over a newer live card (the call-id guard alone lets
+  // an older frame with a different callId overwrite the newer one).
+  // #1245 re-review (epoch scoping): the backend epoch rides too - the
+  // sequences restart in a new backend process, so the comparison is
+  // only valid within one epoch. No producer currently carries it: the
+  // hub frame's epoch lives on the ENVELOPE (RunHubFrame.epoch, stripped
+  // before the event reaches here), and the tape snapshot's epoch is
+  // snapshot-level (backend scheduler.py tape_snapshot), not per event -
+  // the field is accepted so a future producer can stamp it.
+  const tapeSeq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
+  const epoch = typeof ev.epoch === 'string' && ev.epoch ? ev.epoch : undefined
+  if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+    return { op: 'clear', convKey }
+  }
+  if (ev.type === 'tool_start' && ev.name === 'exit_plan') {
+    const a = (ev.args ?? {}) as { plan?: string }
+    return { op: 'set-plan', callId: ev.call_id ?? '', plan: a.plan ?? '', convKey, ...(tapeSeq !== undefined ? { tapeSeq } : {}), ...(epoch !== undefined ? { epoch } : {}) }
+  }
+  if (ev.type === 'approval_request') {
+    return {
+      op: 'set-approval',
+      callId: ev.call_id ?? '',
+      tool: ev.name ?? 'tool',
+      args: (ev.args ?? {}) as Record<string, unknown>,
+      convKey,
+      ...(tapeSeq !== undefined ? { tapeSeq } : {}),
+      ...(epoch !== undefined ? { epoch } : {}),
+    }
+  }
+  if (ev.type === 'approval_decision' || (ev.type === 'tool_result' && ev.name === 'exit_plan')) {
+    return { op: 'clear', convKey }
+  }
   return null
 }
 
@@ -731,10 +836,10 @@ export const useAgent = create<AgentState>((set, get) => ({
   modelCallByConv: {},
   setModelCall: (key, mc) =>
     set((s) => {
-      // #1107: streamNdjson calls onModelCall(null) for EVERY non-model_call
-      // event (text deltas, thinking chunks, tool progress) - the same-value
-      // guard keeps that per-delta hot path from writing the store, the same
-      // rule setStatus has since #279.
+      // #1107: the run-event feed calls onModelCall(null) for EVERY
+      // non-model_call event (text deltas, thinking chunks, tool
+      // progress) - the same-value guard keeps that per-delta hot path
+      // from writing the store, the same rule setStatus has since #279.
       const prev = s.modelCallByConv[key]
       if (prev === mc) return s
       if (
@@ -833,13 +938,31 @@ export const useAgent = create<AgentState>((set, get) => ({
   setPreviewPath: (previewPath) => set({ previewPath }),
   lightboxSrc: null,
   setLightboxSrc: (lightboxSrc) => set({ lightboxSrc }),
+  questionLaneAt: {},
   pendingQuestions: {},
+  // #1245 review round 1 (CodeRabbit minor): the stamp rides EVERY
+  // conversation key whose pending-question value actually CHANGED -
+  // including a key the functional update REMOVED (the answer handler
+  // clears through the functional form, and an unstamped clear let a
+  // stale tape read restore the answered question; the stale-read
+  // guards read questionLaneAt[convKey], never ''). Unchanged keys
+  // keep their timestamps.
   setPendingQuestion: (q) =>
-    set((s) => ({ pendingQuestions: applyPending(s.pendingQuestions, q) })),
+    set((s) => {
+      const next = applyPending(s.pendingQuestions, q)
+      const now = Date.now()
+      const laneAt = { ...s.questionLaneAt }
+      const keys = new Set([...Object.keys(s.pendingQuestions), ...Object.keys(next)])
+      for (const k of keys) {
+        if (s.pendingQuestions[k] !== next[k]) laneAt[k] = now
+      }
+      return { pendingQuestions: next, questionLaneAt: laneAt }
+    }),
   syncTapeQuestion: (action) => {
     if (!action) return
     if (action.op === 'set') {
       set((s) => ({
+        questionLaneAt: { ...s.questionLaneAt, [action.convKey]: Date.now() },
         pendingQuestions: applyPending(s.pendingQuestions, {
           callId: action.callId,
           question: action.question,
@@ -849,6 +972,7 @@ export const useAgent = create<AgentState>((set, get) => ({
       }))
     } else {
       set((s) => ({
+        questionLaneAt: { ...s.questionLaneAt, [action.convKey]: Date.now() },
         pendingQuestions: applyPending(s.pendingQuestions, (q) =>
           q && q.convKey === action.convKey ? null : q,
         ),
@@ -858,6 +982,78 @@ export const useAgent = create<AgentState>((set, get) => ({
   pendingApprovals: {},
   setPendingApproval: (a) =>
     set((s) => ({ pendingApprovals: applyPending(s.pendingApprovals, a) })),
+  // #1229 review round 16: the gate recovery lane. 'set' is
+  // call-id-guarded like the question lane (a newer live card keeps
+  // its seat); 'clear' retires only this conversation's card.
+  syncTapeGate: (action) => {
+    if (!action) return
+    if (action.op === 'set-approval') {
+      set((s) => {
+        const existing = s.pendingApprovals[action.convKey]
+        if (existing?.callId === action.callId) return {}
+        // #1245 re-review (CodeRabbit, unverified finding): a REPLAYED
+        // older gate frame must not overwrite a newer installed card -
+        // the call-id guard alone lets an older frame with a different
+        // callId replace the newer one. Compare the frames' tape
+        // sequences when both are known; a sequence-less install (no
+        // tape_seq on the frame) keeps the old behavior. #1245
+        // re-review (epoch scoping, this re-review's finding): the
+        // comparison is scoped to ONE backend epoch - the sequences
+        // restart at 0 in a new backend process, so a defined-and-
+        // different epoch always allows the install (the new epoch's
+        // gate replaces the stale card); both-undefined keeps today's
+        // behavior (legacy cards stay protected).
+        if (
+          existing &&
+          typeof action.tapeSeq === 'number' &&
+          typeof existing.tapeSeq === 'number' &&
+          action.tapeSeq <= existing.tapeSeq &&
+          !(typeof action.epoch === 'string' && action.epoch &&
+            typeof existing.tapeEpoch === 'string' && existing.tapeEpoch &&
+            action.epoch !== existing.tapeEpoch)
+        ) {
+          return {}
+        }
+        return { pendingApprovals: applyPending(s.pendingApprovals, {
+          callId: action.callId, tool: action.tool, args: action.args, convKey: action.convKey,
+          ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
+          ...(typeof action.epoch === 'string' && action.epoch ? { tapeEpoch: action.epoch } : {}),
+        }) }
+      })
+    } else if (action.op === 'set-plan') {
+      set((s) => {
+        const existing = s.pendingPlanApprovals[action.convKey]
+        if (existing?.callId === action.callId) return {}
+        // Same-epoch-scoped sequence guard as the approval lane above
+        // (#1245 re-review): reject only within one backend epoch.
+        if (
+          existing &&
+          typeof action.tapeSeq === 'number' &&
+          typeof existing.tapeSeq === 'number' &&
+          action.tapeSeq <= existing.tapeSeq &&
+          !(typeof action.epoch === 'string' && action.epoch &&
+            typeof existing.tapeEpoch === 'string' && existing.tapeEpoch &&
+            action.epoch !== existing.tapeEpoch)
+        ) {
+          return {}
+        }
+        return { pendingPlanApprovals: applyPending(s.pendingPlanApprovals, {
+          callId: action.callId, plan: action.plan, convKey: action.convKey,
+          ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
+          ...(typeof action.epoch === 'string' && action.epoch ? { tapeEpoch: action.epoch } : {}),
+        }) }
+      })
+    } else {
+      set((s) => ({
+        pendingApprovals: applyPending(s.pendingApprovals, (a) =>
+          a && a.convKey === action.convKey ? null : a,
+        ),
+        pendingPlanApprovals: applyPending(s.pendingPlanApprovals, (p) =>
+          p && p.convKey === action.convKey ? null : p,
+        ),
+      }))
+    }
+  },
   pendingPlanApprovals: {},
   setPendingPlanApproval: (p) =>
     set((s) => ({ pendingPlanApprovals: applyPending(s.pendingPlanApprovals, p) })),
@@ -1731,7 +1927,23 @@ export const useAgent = create<AgentState>((set, get) => ({
       // original protection stays for every wholesale-reload caller.
       // A scheduled viewer may be active before any placeholder exists.
       // An explicit empty list allows that merge, never a local takeover.
-      if (s.runLiveByConv[key] && opts?.preserveIds !== undefined) return {}
+      // #1229 review round 5: the guards are independent, and the
+      // live-ownership guard fires on ANY merge (preserveIds present).
+      // The #1229 terminal reconcile loads while the send's ownership
+      // flag is STILL set (the send's finally lifts it only after the
+      // reconcile resolves) - without an escape the reconcile's reload
+      // would be skipped and the send would settle with the live buffer
+      // instead of the persisted rows. `releaseProtected` is that
+      // escape: the caller states the run is OVER, so the buffer's
+      // live rows are stale by definition and the persisted rows
+      // replace them (the marker prune follows).
+      if (
+        s.runLiveByConv[key] &&
+        opts?.preserveIds !== undefined &&
+        !opts?.releaseProtected
+      ) {
+        return {}
+      }
       if ((st === 'thinking' || st === 'running-tool') && opts?.preserveIds === undefined) {
         return {}
       }

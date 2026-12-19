@@ -8,8 +8,10 @@
 // AFTER a newer turn's usage tick -- and the old code wrote it
 // unconditionally, so the chip would jump back to a stale cost/token count.
 //
-// This drives the REAL Composer + real streamAgentTurn + real store, holds
-// the context response open, then lets a newer usage tick land first and
+// #1203: the run's events arrive on the hub (the POST returns
+// immediately), so the turn is scripted through the hub's test feed. This
+// drives the REAL Composer + real hub listener + real store, holds the
+// context response open, then lets a newer usage tick land first and
 // asserts the late response does NOT clobber it.
 //
 // Run: npx vitest run src/contextRefreshFence.test.tsx
@@ -17,6 +19,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { render, fireEvent, waitFor } from '@testing-library/react'
 import { useAgent } from './store'
 import { Composer, ChatPanel } from './components'
+import { hubResetForTests, hubDeliverForTests } from './runHub'
 import { typeIntoComposer } from './composer/testUtils'
 
 const { getConfig, createConversation, listConversations, getMessages, getAgentTape } =
@@ -72,11 +75,20 @@ function screen_textarea(): HTMLElement {
   return document.querySelector('[role="textbox"]') as unknown as HTMLElement
 }
 
-describe('#1245 context refresh is generation-fenced', () => {
-  let currentScript = ''
+/** Script one run's hub frames: each event is delivered as a hub
+ *  run_event frame for conversation 42, one macrotask apart (the send
+ *  subscribes after the POST resolves; the frames land after that). */
+const scriptRun = async (events: Array<Record<string, unknown>>) => {
+  for (const ev of events) {
+    await new Promise((r) => setTimeout(r, 0))
+    hubDeliverForTests({ type: 'run_event', conversation_id: 42, event: ev })
+  }
+}
 
+describe('#1245 context refresh is generation-fenced', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
+    hubResetForTests()
     pendingContext = []
     getConfig.mockResolvedValue({})
     createConversation.mockResolvedValue({ id: 42 })
@@ -94,7 +106,14 @@ describe('#1245 context refresh is generation-fenced', () => {
     })
     vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
       const u = String(input)
-      if (u.includes('/api/agent/')) return ndjsonResponse([currentScript])
+      if (u.includes('/api/agent/')) {
+        // #1203: the turn POST answers immediately; the run's events
+        // arrive on the hub (scripted per test).
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
       if (u.includes('/context')) {
         // Hold this response open; the test resolves it by hand.
         return new Promise<Response>((resolve) => {
@@ -120,14 +139,17 @@ describe('#1245 context refresh is generation-fenced', () => {
 
   it('a late context re-read does not overwrite a newer usage tick', async () => {
     // Turn 1: usage tick sets cost 0.50 and a known window, then done fires
-    // the (held) context re-read.
-    currentScript =
-      '{"type":"usage","usage_tokens":1000,"model":"m","cost_spent":0.50}\n' +
-      '{"type":"done"}\n'
+    // the (held) context re-read. The frames follow the send (the send
+    // subscribes on the adopted conversation), so they are scripted AFTER
+    // the Enter - one macrotask each, so the subscription is live first.
     render(<Composer />)
     const box = screen_textarea()
     await typeIntoComposer(box, 'first')
     fireEvent.keyDown(box, { key: 'Enter' })
+    void scriptRun([
+      { type: 'usage', usage_tokens: 1000, model: 'm', cost_spent: 0.5 },
+      { type: 'done' },
+    ])
 
     await waitFor(() => {
       expect(useAgent.getState().contextByConv['42']?.cost).toBeCloseTo(0.5)
@@ -139,9 +161,10 @@ describe('#1245 context refresh is generation-fenced', () => {
     const staleRequests = pendingContext.splice(0)
 
     // Turn 2: a newer usage tick raises the session total to 0.60.
-    currentScript =
-      '{"type":"usage","usage_tokens":2000,"model":"m","cost_spent":0.60}\n' +
-      '{"type":"done"}\n'
+    void scriptRun([
+      { type: 'usage', usage_tokens: 2000, model: 'm', cost_spent: 0.6 },
+      { type: 'done' },
+    ])
     await typeIntoComposer(box, 'second')
     fireEvent.keyDown(box, { key: 'Enter' })
 
@@ -184,10 +207,11 @@ describe('#1245 context refresh is generation-fenced', () => {
 
     // A turn lands while the mount read is still in flight: its usage tick
     // raises the session total to 0.60 in the store.
-    currentScript =
-      '{"type":"usage","usage_tokens":2000,"model":"m","cost_spent":0.60}\n' +
-      '{"type":"done"}\n'
     const box = screen_textarea()
+    void scriptRun([
+      { type: 'usage', usage_tokens: 2000, model: 'm', cost_spent: 0.6 },
+      { type: 'done' },
+    ])
     await typeIntoComposer(box, 'hello')
     fireEvent.keyDown(box, { key: 'Enter' })
     await waitFor(() => {

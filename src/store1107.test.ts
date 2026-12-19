@@ -1,7 +1,7 @@
 // #1107: per-delta store-write guards and history object reuse.
 // 1. setModelCall must not write the store when the stored value is already
-//    equal (streamNdjson calls onModelCall(null) for every non-model_call
-//    event - the per-delta hot path).
+//    equal (the run-event feed calls onModelCall(null) for every
+//    non-model_call event - the per-delta hot path).
 // 2. loadHistory must keep the previous message objects when the rebuilt
 //    transcript is unchanged, so memoised MessageViews skip the 2.5 s
 //    agent live-follow poll re-render.

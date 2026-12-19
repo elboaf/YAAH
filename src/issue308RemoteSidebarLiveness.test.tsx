@@ -9,29 +9,59 @@
 // tracks the on-screen remote chat via `activeRemoteKey` (the mirror of
 // `conversationId` for `remote:` keys), and the finish-signal rule applies
 // uniformly. Sidebar row liveness then just reads both key shapes.
+//
+// #1203: the remote turn POST answers immediately; the run's events
+// arrive on the hub under the owner-qualified key. The POST itself stays
+// real; a scripted fetch spy answers it (or fails admission).
 // Run: npx vitest run src/issue308RemoteSidebarLiveness.test.tsx
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
-const { getRemoteDeviceMessages, listRemoteDeviceConversations, streamRemoteTurn } = vi.hoisted(() => ({
+const { getRemoteDeviceMessages, listRemoteDeviceConversations } = vi.hoisted(() => ({
   getRemoteDeviceMessages: vi.fn(),
   listRemoteDeviceConversations: vi.fn(),
-  streamRemoteTurn: vi.fn(),
 }))
 
 vi.mock('./api', async (importOriginal) => ({
   ...await importOriginal<typeof import('./api')>(),
   getRemoteDeviceMessages,
   listRemoteDeviceConversations,
-  streamRemoteTurn,
 }))
 
 import { DeviceGroups, RemoteTranscriptDialog } from './components'
 import { useAgent } from './store'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
+import { hubResetForTests, hubDeliverForTests, hubAckForTests, remoteHubKey } from './runHub'
 import type { RemoteDevice, WorkspaceRow } from './api'
 
 const KEY = remoteConversationKey('host-a', '7')
+const HUB_KEY = remoteHubKey('host-a', '7')
+
+/** Answer the remote turn POST (or fail admission when `fail` is set). */
+const mockTurnPost = (fail = false) => {
+  vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+    const u = String(input)
+    if (u.includes('/api/remote/devices/')) {
+      if (fail) throw new Error('offline')
+      return new Response(JSON.stringify({ run_started: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return new Response(JSON.stringify([]), { status: 200 })
+  })
+}
+
+/** Deliver one run's hub frames for the remote key, inside act boundaries
+ *  (the dialog's listeners write the store outside React's handlers). */
+const scriptRun = async (events: Array<Record<string, unknown>>) => {
+  for (const ev of events) {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+      hubDeliverForTests({ type: 'run_event', conversation_id: HUB_KEY, event: ev })
+    })
+  }
+}
 
 const row = (content: string) => ({
   id: 1,
@@ -47,6 +77,7 @@ const device: RemoteDevice = { host_id: 'host-a', url: 'http://a', name: 'Host A
 const workspaces: WorkspaceRow[] = []
 
 beforeEach(() => {
+  hubResetForTests()
   getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
   listRemoteDeviceConversations.mockResolvedValue({ status: 'online', conversations: [] })
   useAgent.setState({ statusByConv: {}, finishedByConv: {}, activeRemoteKey: null, conversationId: null, messagesByConv: {} })
@@ -55,6 +86,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  hubResetForTests()
+  vi.restoreAllMocks()
   vi.clearAllMocks()
   useAgent.setState({ statusByConv: {}, finishedByConv: {}, activeRemoteKey: null, conversationId: null, messagesByConv: {} })
   useRemoteConversations.setState({ transcripts: {} })
@@ -143,10 +176,10 @@ describe('sidebar: remote rows show liveness signals (#308)', () => {
 
 describe('remote turn path (#308): status flows through setStatus', () => {
   it('a turn that ends after its chat closes leaves the finished signal', async () => {
-    let finishTurn: () => void = () => {}
-    streamRemoteTurn.mockImplementation(
-      () => new Promise<void>((resolve) => { finishTurn = resolve }),
-    )
+    // #1203: the run is server-owned - closing the dialog cannot touch
+    // it; the terminal event still arrives on the hub and settles the
+    // status (the finished signal keys on that write).
+    mockTurnPost()
     const { unmount } = render(
       <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
     )
@@ -155,49 +188,62 @@ describe('remote turn path (#308): status flows through setStatus', () => {
     expect(useAgent.getState().activeRemoteKey).toBe(KEY)
 
     fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'run it' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // #1203: the send button's label flips to 'Running…' while a turn is
+    // in flight; press Enter instead (the textarea's own send gesture).
+    fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
     await waitFor(() => expect(useAgent.getState().statusByConv[KEY]).toBe('thinking'))
 
-    // Switch away: dialog closes, its stream keeps running in the background.
+    // Switch away: dialog closes; the RUN keeps going on the server.
     unmount()
     expect(useAgent.getState().activeRemoteKey).toBeNull()
 
-    await act(async () => {
-      finishTurn()
-    })
+    // The run's terminal event lands after the close.
+    await scriptRun([{ type: 'done' }])
     await waitFor(() => expect(useAgent.getState().statusByConv[KEY]).toBe('idle'))
     expect(useAgent.getState().finishedByConv[KEY]).toBe('ok')
   })
 
   it('a turn watched in its own chat does not signal', async () => {
-    streamRemoteTurn.mockImplementation(async (_h: string, _c: string, _m: string, _w: string, onEvent: (ev: { type: string }) => void) => {
-      onEvent({ type: 'done' })
-    })
+    mockTurnPost()
     render(
       <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
     )
     await screen.findAllByText('earlier message')
     fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'run it' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
+    await scriptRun([{ type: 'done' }])
     await waitFor(() => expect(useAgent.getState().statusByConv[KEY]).toBe('idle'))
     expect(useAgent.getState().finishedByConv[KEY]).toBeUndefined()
   })
 
-  it('a mid-stream failure keeps the turn rows and leaves an error signal', async () => {
-    streamRemoteTurn.mockImplementation(
-      (_h: string, _c: string, _m: string, _w: string, onEvent: (ev: { type: string; text?: string }) => void) =>
-        new Promise<void>((_resolve, reject) => {
-          onEvent({ type: 'text', text: 'partial reply' })
-          setTimeout(() => reject(new Error('stream dropped')), 10)
-        }),
-    )
+  it('a mid-run failure keeps the turn rows and leaves an error signal', async () => {
+    // #1203: an in-run failure is a normal hub EVENT (not a rejected
+    // POST) - the rows stay, and the remote row gets an error signal
+    // instead of a silent rollback to idle.
+    mockTurnPost()
     render(
       <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
     )
     await screen.findAllByText('earlier message')
     fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'run it' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
-    // The failure lands mid-stream: the turn's rows stay, and the remote row
+    fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
+    await scriptRun([
+      { type: 'text', text: 'partial reply' },
+      { type: 'error', message: 'run died', fatal: true },
+    ])
+    // The failure lands mid-run: the turn's rows stay, and the remote row
     // gets an error signal instead of a silent rollback to idle.
     await waitFor(() => expect(useAgent.getState().statusByConv[KEY]).toBe('error'))
     const messages = useAgent.getState().messagesByConv[KEY] ?? []
@@ -206,13 +252,18 @@ describe('remote turn path (#308): status flows through setStatus', () => {
   })
 
   it('a rejected send (never started) still rolls back and does not signal', async () => {
-    streamRemoteTurn.mockRejectedValue(new Error('offline'))
+    // #1203: the admission failure now arrives as a rejected POST.
+    mockTurnPost(true)
     render(
       <RemoteTranscriptDialog hostId="host-a" conversationId="7" title="A chat" deviceName="A" online onClose={() => {}} />,
     )
     await screen.findAllByText('earlier message')
     fireEvent.change(screen.getByLabelText('Message this device chat'), { target: { value: 'run it' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    fireEvent.keyDown(screen.getByLabelText('Message this device chat'), { key: 'Enter' })
+    // #1229 review: the send waits for the server's subscription ACK.
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: HUB_KEY })
+    })
     await waitFor(() =>
       expect((useAgent.getState().messagesByConv[KEY] ?? []).some((m) => m.role === 'user' && m.content === 'run it')).toBe(false),
     )
