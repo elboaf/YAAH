@@ -756,8 +756,8 @@ def _memory_notes(workspace: str) -> str:
     same block either way."""
     from backend.agent import memory, tools
 
-    # Issue #169: persistent memory is opt-in (memory.enabled, default
-    # OFF) — when disabled the prompt block is suppressed entirely.
+    # memory.enabled is default ON (ADR-0037, #1254) — when explicitly
+    # disabled the prompt block is suppressed entirely.
     if not tools.memory_enabled():
         return ""
 
