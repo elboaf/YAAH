@@ -1271,6 +1271,21 @@ async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
 # user's answer text. Resolved by the /answer API endpoint.
 _pending_answers: dict[str, asyncio.Future] = {}
 
+# #1205 review round 1 (CodeRabbit, "the remote skip also excludes local
+# calls sharing the conversation number"): the OWNER of each pending
+# future, keyed by the SAME "conversation_id:call_id" key _pending_answers
+# uses (None for a local wait, the owner_id for a remote-owned one). The
+# budget-park sweep reads it per call, so a stale LOCAL future is not
+# skipped just because a live remote wait shares the conversation's
+# numeric id - the two registries alone cannot tell ownership per call.
+# Written where the future is registered, popped in the same finallys.
+_pending_answer_owners: dict[str, str | None] = {}
+
+# Sentinel for "no ownership entry exists for this key" - distinct from a
+# recorded None (a local wait), so the budget-park sweep can tell an older
+# registration path apart from a known-local call.
+_MISSING_OWNER = object()
+
 # #1182 review round 14 (CodeRabbit, "Restore an unanswered question when
 # a client subscribes mid-run"): the pending question's REGISTRATION data
 # (call_id + args), keyed by conversation id. A future carries only the
@@ -1487,6 +1502,10 @@ async def _wait_answer(
     key = f"{conversation_id}:{call_id}"
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _pending_answers[key] = fut
+    # #1205 review round 1: record ownership per pending call, so the
+    # budget-park sweep can tell a remote wait from a stale local call
+    # that happens to share the conversation's numeric id.
+    _pending_answer_owners[key] = owner_id
     # #1182 round 14: the registration data for mid-run hydration (the
     # tape snapshot ships it; the answer never lives here). Remote-owned
     # waits register under their OWNER-qualified key (#1182 independent
@@ -1536,6 +1555,10 @@ async def _wait_answer(
     finally:
         cancel_task.cancel()
         _pending_answers.pop(key, None)
+        # #1205 review round 1: the ownership record leaves with the
+        # future - every exit path pops both, or the sweep's per-call
+        # ownership check would read a stale owner for a later call.
+        _pending_answer_owners.pop(key, None)
         # #1182 round 14: the wait ended (answered, cancelled, or run
         # over) - the hydration record goes with it, so a snapshot can
         # never replay a question that has a result. Same owner-qualified
@@ -2757,6 +2780,125 @@ async def _persist_interruption(conversation_id: int, leftovers: list[dict]) -> 
                 )
             )
         }),
+    )
+
+
+async def _record_budget_park(conversation_id: int) -> str | None:
+    """#1205 (ADR-0036 decision 5): record a park the step-budget end
+    path found still held.
+
+    The budget tail normally runs with NO pending futures: a park ends
+    in the user's answer or in the run's cancel, and _wait_answer's own
+    finally pops the future + the hydration record either way. But a
+    future that leaks past its wait (a run torn down outside its
+    finallys, a stale registration from a crashed predecessor) would
+    strand the conversation's question card forever - the snapshot
+    keeps serving it and no run will ever answer it. The sweep below
+    records such a park in the #1056 shape so the transcript is
+    self-describing (one placeholder result row per abandoned call +
+    one system marker), drops the futures and hydration records, and
+    UNTRACKS the calls so run_agent's finally _drain_in_flight finds
+    nothing and cannot double-record.
+
+    Remote-owned waits register their futures in the SAME _pending_answers
+    dict under the remote conversation's numeric id, so a remote question
+    can collide with this prefix - and so can a stale LOCAL call (the same
+    collision that forced owner-qualified _pending_question_args keys,
+    #1182 round 14). The skip is therefore per-call, not per-conversation:
+    a future whose _pending_answer_owners entry carries an owner_id is
+    remote-owned and is SKIPPED entirely - the remote wait's own finally
+    owns its cleanup (future, hydration record and _remote_pending_answers
+    pair); the sweep must not touch remote pairs at all. A future with NO
+    ownership entry (an older registration path or a test) falls back to
+    the conservative conversation-only guard: skipped only when a remote
+    pair for that conversation exists. A recorded owner of None is LOCAL
+    and is swept even while a remote wait shares the numeric id - the
+    coexistence case that stranded stale local futures before. Returns the
+    error-frame park note, or None when the run was NOT parked - the plain
+    exhaustion path then stays byte-identical: no new rows, no wording
+    change."""
+    prefix = f"{conversation_id}:"
+    held = sorted(k for k in _pending_answers if k.startswith(prefix))
+    if not held:
+        return None
+    calls: list[tuple[str, str]] = []
+    for key in held:
+        conv_str, call_id = key.split(":", 1)
+        # Remote-park collision, per call (#1205 review round 1): the
+        # ownership registry says who this future belongs to. An owner_id
+        # means remote-owned - leave it (and its _remote_pending_answers
+        # pair) to its own _wait_answer finally. A missing entry falls
+        # back to the conversation-only guard; None is local.
+        owner = _pending_answer_owners.get(key, _MISSING_OWNER)
+        if owner is _MISSING_OWNER:
+            if any(p[1] == conv_str for p in _remote_pending_answers):
+                continue
+        elif owner is not None:
+            continue
+        # The hydration record labels the lane (ask_user question vs an
+        # approval gate's tool name); every park of the conversation
+        # shares the one local record key.
+        rec = _pending_question_args.get(
+            _pending_question_key(conversation_id, None)) or {}
+        label = rec.get("tool") or rec.get("kind") or "ask_user"
+        fut = _pending_answers.pop(key, None)
+        _pending_answer_owners.pop(key, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        clear_pending_question(conversation_id, call_id)
+        # #1056 double-record guard: the placeholder row below IS this
+        # call's result - drop it from the in-flight set BEFORE the row
+        # persists, so the finally's drain never writes a second
+        # interruption trace for the same call.
+        _track_tool_end(conversation_id, call_id)
+        calls.append((call_id, label))
+    if not calls:
+        # Every held key belonged to a remote-owned wait - nothing local
+        # to record; the remote waits' own finallys clean up.
+        return None
+    names = ", ".join(f"{lbl}({cid})" for cid, lbl in calls)
+    # Best-effort by contract (same discipline as _persist_interruption):
+    # a persistence failure must never mask the budget tail itself - the
+    # error frame and the end-item hand-off below still have to run.
+    for call_id, label in calls:
+        try:
+            await add_message(
+                conversation_id,
+                "tool",
+                json.dumps({
+                    "answer": None,
+                    "note": (
+                        f"park expired: the {label} call was still parked "
+                        "waiting for the user when the step budget expired; "
+                        "the question is now closed"
+                    ),
+                }),
+                tool_calls=[{"id": call_id, "name": label}],
+                tool_call_id=call_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "budget_park_result_row_failed conv=%s call=%s: %s",
+                conversation_id, call_id, e,
+            )
+    try:
+        await add_message(
+            conversation_id,
+            "system",
+            json.dumps({
+                "note": (
+                    "step budget expired with a parked question no client "
+                    f"ever answered: {names}"
+                )
+            }),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "budget_park_marker_row_failed conv=%s: %s",
+            conversation_id, e,
+        )
+    return (
+        "Parked question closed unanswered at budget expiry: " + names + "."
     )
 
 
@@ -7559,12 +7701,22 @@ async def _run_agent_claimed(
                 return
 
         budget_msg = _step_budget_message(max_steps)
+        # #1205 (ADR-0036 decision 5): the step-budget end path records a
+        # park that outlived the budget. An unattended park's future would
+        # otherwise strand the conversation's card forever; the sweep
+        # persists #1056-shaped rows for it and cleans the registries. An
+        # UNPARKED exhaustion finds nothing and stays byte-identical.
+        _park_note = await _record_budget_park(conversation_id)
         await add_message(conversation_id, "system", f"turn failed: {budget_msg}")
         async for _fev in _finalize_file_changes():
             yield _fev
+        # #1205: the existing error frame carries the park note (no new
+        # frame type - components.tsx renders ev.message verbatim and
+        # clears the parked cards on the terminal frame, #308 follow-up).
         yield _ndjson({
             "type": "error",
-            "message": budget_msg,
+            "message": (f"{budget_msg} {_park_note}" if _park_note
+                        else budget_msg),
         })
 
         # Steering hand-off (#7): drain a POST-run boundary first. Whatever
