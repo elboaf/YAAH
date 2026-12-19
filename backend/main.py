@@ -1534,6 +1534,7 @@ from backend.agent.config import (
     qualify_model_scope,
     save_config,
     set_active_model,
+    ConfigSaveError,
     set_last_workspace,
 )
 from backend.agent.loop import run_agent
@@ -4066,7 +4067,16 @@ async def api_set_config(body: ConfigUpdate, request: Request):
             removed_providers = set(saved_providers) - set(incoming)
         except Exception:  # noqa: BLE001 - the migration is best-effort
             removed_providers = set()
-    save_config(updates)
+    try:
+        save_config(updates)
+    except ConfigSaveError as e:
+        # #1256 review: a re-approval save with no endpoint to bind (no
+        # api_base carried or stored) reports the condition instead of
+        # persisting a binding load_config would silently drop.
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "waiver_requires_api_base", "message": str(e)},
+        )
     # #1247 (CodeRabbit review, round 1): NO pool reset on a trust flip.
     # Each call reads the saved flag and selects its trust-profile client
     # (verified vs insecure pool key), so a flag change takes effect on the

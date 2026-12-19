@@ -352,6 +352,20 @@ def load_config() -> dict:
     ap["api_key"] = os.environ.get("AGENT_API_KEY", ap["api_key"])
     ap["model"] = os.environ.get("AGENT_MODEL", ap["model"])
 
+    # #1256: the self-signed waiver is BOUND to the effective endpoint.
+    # An AGENT_API_BASE override replaces the effective URL of the active
+    # provider without the operator having re-approved that endpoint, so
+    # the grant does not apply when the effective api_base differs from
+    # the endpoint the checkbox was confirmed against (stored as
+    # self_signed_api_base). Re-approving (a save carrying the literal
+    # True) re-binds the waiver to the current endpoint. A grant WITHOUT
+    # a binding record (hand-edited config) fails closed here too - no
+    # record means the endpoint was never approved; one re-approval save
+    # binds it.
+    if ap.get("allow_self_signed") is True and \
+            ap.get("self_signed_api_base") != ap["api_base"]:
+        ap["allow_self_signed"] = False
+
     # Derived top-level view for callers that expect a single provider
     cfg["api_base"] = ap["api_base"]
     cfg["api_key"] = ap["api_key"]
@@ -368,6 +382,15 @@ def set_active_model(provider: str, model: str):
     save_config(
         {
             "active_provider": provider,
+            # #1257 review: this write ships the effective provider view back
+            # (every block, including ones load_config cleared or retained for
+            # a non-active provider). The merge must not read that copy as
+            # trust authority: _preserve_trust makes it keep the STORED
+            # allow_self_signed / self_signed_api_base verbatim, so a model
+            # pick neither re-binds another provider's stale grant nor turns
+            # a transient AGENT_API_BASE suppression into a durable revocation
+            # of the active provider's valid approval.
+            "_preserve_trust": True,
             "providers": {
         **{n: p for n, p in cfg["providers"].items() if n != provider},
         provider: {**cfg["providers"][provider], "model": model},
@@ -391,6 +414,12 @@ def set_last_workspace(workspace: str):
     save_config({"last_workspace": ws})
 
 
+class ConfigSaveError(ValueError):
+    """A save_config write the merge cannot honor. The API seam turns this
+    into a 400; internal callers must not produce one (a literal-True
+    waiver save must carry the api_base it approves - #1256 review)."""
+
+
 def save_config(updates: dict):
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     current: dict = {}
@@ -411,6 +440,8 @@ def save_config(updates: dict):
         merged = {}
         for name, p in incoming_providers.items():
             base = saved.get(name, {})
+            # #1257 review: model-only writes preserve stored trust state.
+            _preserve_trust = updates.get("_preserve_trust") is True
             new = {
                 **base,
                 **{k: v for k, v in (p or {}).items() if v not in (None, "")},
@@ -422,14 +453,65 @@ def save_config(updates: dict):
             # a stale UI draft replaying cached provider fields can never
             # resurrect a withdrawn waiver (the merge above would otherwise
             # let an old draft's `true` overwrite a fresh `false`).
-            if "allow_self_signed" in (p or {}):
-                if (p or {}).get("allow_self_signed") is True:
+            # #1257 review: a MODEL-SELECTION write (set_active_model) ships
+            # the whole provider map back through the effective load view.
+            # That view is not an approval: load_config may have CLEARED the
+            # active provider's stale grant (env override) and RETAINS a
+            # non-active provider's stale flag/binding. Treating the copied
+            # flag as fresh approval would re-bind it to the saved URL - or
+            # write the effective False back and delete a still-valid on-disk
+            # approval as a durable revocation. A write that only changes the
+            # model must not exercise trust authority, so this seam preserves
+            # the STORED trust state verbatim for such writes.
+            _stored_trust = base.get("allow_self_signed") is True
+            _stored_binding = base.get("self_signed_api_base")
+            _trust_write = _preserve_trust and (p or {}).get("model") is not None
+            if _trust_write:
+                # A model-selection write: the STORED trust state wins
+                # verbatim, whatever the effective view carried.
+                if _stored_trust:
                     new["allow_self_signed"] = True
+                    if isinstance(_stored_binding, str):
+                        new["self_signed_api_base"] = _stored_binding
+                    else:
+                        new.pop("self_signed_api_base", None)
+                else:
+                    # No stored grant: the merged view's copied flag (the
+                    # effective view can carry False after an env-override
+                    # suppression, or a retained True for a non-active
+                    # provider) must not persist either way.
+                    new.pop("allow_self_signed", None)
+                    new.pop("self_signed_api_base", None)
+            elif "allow_self_signed" in (p or {}):
+                if (p or {}).get("allow_self_signed") is True:
+                    # #1256: the grant is bound to the endpoint it was
+                    # approved for - the saved block's effective api_base
+                    # (the merged view of this save). A later api_base edit
+                    # makes the binding stale, and load_config then drops
+                    # the waiver for the unreviewed new endpoint until the
+                    # operator re-approves (which re-binds). A save that
+                    # carries NEITHER an explicit nor a stored api_base has
+                    # no endpoint to approve: rejecting reports the
+                    # condition instead of persisting a binding to "" that
+                    # load_config would silently drop (#1256 review).
+                    _base = new.get("api_base", "")
+                    if not _base:
+                        raise ConfigSaveError(
+                            f"provider {name!r}: re-approving the "
+                            "self-signed waiver requires an api_base "
+                            "(this provider has none on file)"
+                        )
+                    new["allow_self_signed"] = True
+                    new["self_signed_api_base"] = _base
                 else:
                     new.pop("allow_self_signed", None)
+                    # #1256: a withdrawn waiver takes its endpoint binding
+                    # with it - re-approval writes a fresh one.
+                    new.pop("self_signed_api_base", None)
             merged[name] = new
         current["providers"] = merged
-        updates = {k: v for k, v in updates.items() if k != "providers"}
+        updates = {k: v for k, v in updates.items()
+                   if k not in ("providers", "_preserve_trust")}
 
     # Issue #340: the sandbox block is user-owned. A write that flips it is
     # worth a permanent trace — this is the only sink that fires no matter

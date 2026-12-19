@@ -1151,7 +1151,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
     window.addEventListener('mouseup', onWindowMouseup);
     return () => window.removeEventListener('mouseup', onWindowMouseup);
   }, []);
-  const [providers, setProviders] = useState<Record<string, { api_base: string; model: string; apiKeyInput: string; savedKey: boolean; staticSystemPrompt: boolean; allowSelfSigned: boolean }>>({})
+  const [providers, setProviders] = useState<Record<string, { api_base: string; model: string; apiKeyInput: string; savedKey: boolean; staticSystemPrompt: boolean; allowSelfSigned: boolean; apiBaseSaved?: string }>>({})
   // No longer in Settings — the chat model bar is the sole writer of active_provider.
   const [newName, setNewName] = useState('')
   // Sub-agent routing draft (#383): '' = sub-agent: auto (the parent's
@@ -1362,6 +1362,20 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               savedKey: p.api_key === 'set',
               staticSystemPrompt: true, // unconditional (issue #390)
               allowSelfSigned: p.allow_self_signed === true, // #1247
+              // #1256: the endpoint the saved waiver covers - drives the
+              // "saved waiver covers a different URL" hint while editing.
+              // The BASELINE is the approved binding, not the effective
+              // URL: load_config clears only the ACTIVE provider's stale
+              // grant, so an inactive one can load with api_base=B while
+              // its approval covers A - baselining on p.api_base would
+              // hide exactly that warning, and the save would then
+              // re-approve B silently. A grant with no binding record was
+              // never approved for ANY endpoint: baseline it as unapproved
+              // so the hint shows (and the save re-binds).
+              apiBaseSaved:
+                p.allow_self_signed === true
+                  ? (p.self_signed_api_base ?? '__unapproved__')
+                  : p.api_base,
             }
           }
           setProviders(next)
@@ -1848,6 +1862,18 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                                 https endpoints fronted with a self-signed cert.
                                 Leave off unless you know the endpoint is trusted.
                               </span>
+                              {/* #1256: the waiver is bound to the endpoint it was
+                                  approved for - a changed API base URL drops it until
+                                  re-approval (a save re-binds). Say so while the draft
+                                  endpoint differs from the saved, approved one. */}
+                              {p.allowSelfSigned &&
+                                p.apiBaseSaved !== undefined &&
+                                p.apiBaseSaved !== p.api_base && (
+                                  <span className="block text-[10px] leading-relaxed text-amber-400">
+                                    The saved waiver covers a different API base URL —
+                                    saving re-approves the trust waiver for this URL.
+                                  </span>
+                                )}
                             </span>
                           </label>
                           {/* Static system prompt is now unconditional for all providers (issue #390). */}

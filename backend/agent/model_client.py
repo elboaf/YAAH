@@ -686,7 +686,7 @@ async def chat(
             # the client lives for the process (keep-alive pooling).
             # #1247: the per-provider self-signed opt-in selects the
             # loop's insecure pool profile (verify off at construction).
-            client = _new_client(insecure=_insecure_provider(cfg))
+            client = _new_client(insecure=_insecure_provider(cfg, cfg["api_base"]))
             r = await client.post(
                 f"{cfg['api_base'].rstrip('/')}/chat/completions",
                 json=payload,
@@ -721,17 +721,29 @@ async def chat(
     return _stream_response(
         payload, headers, cfg["api_base"],
         provider=cfg.get("active_provider"), model=cfg["model"],
-        insecure=_insecure_provider(cfg),
+        insecure=_insecure_provider(cfg, cfg["api_base"]),
     )
 
 
-def _insecure_provider(cfg: dict) -> bool:
+def _insecure_provider(cfg: dict, api_base: str | None = None) -> bool:
     """#1247: does the RESOLVED call's provider block opt into self-signed
     TLS? Read off the resolved provider block (active_provider names the
     targeted provider after a provider::model override), so a per-chat
-    override carries that provider's own trust setting."""
+    override carries that provider's own trust setting.
+
+    #1256: the opt-in is also endpoint-bound - it applies ONLY when the
+    endpoint this call actually targets matches the api_base the waiver
+    was approved for (self_signed_api_base). api_base is the call's
+    resolved endpoint (defaults to the config's derived top-level value);
+    an AGENT_API_BASE override pointing at a different endpoint never
+    inherits the grant. A grant WITHOUT a binding record (a hand-edited
+    config, or a block built by a test/caller that predates the binding)
+    fails closed: no record means the endpoint was never approved."""
     block = (cfg.get("providers") or {}).get(cfg.get("active_provider") or "")
-    return bool(block and block.get("allow_self_signed") is True)
+    if not (block and block.get("allow_self_signed") is True):
+        return False
+    endpoint = api_base if api_base is not None else cfg.get("api_base")
+    return block.get("self_signed_api_base") == endpoint
 
 
 def _classify_connect_error(e: httpx.ConnectError, cfg: dict) -> ModelError:

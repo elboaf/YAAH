@@ -323,6 +323,9 @@ export interface ProviderConfig {
   /** #1247: per-provider TLS opt-in — skip certificate verification for
    *  this provider's https endpoint (self-signed LAN certs). */
   allow_self_signed?: boolean
+  /** #1256: the endpoint the waiver was approved for. When this differs
+   *  from api_base the effective grant is off until re-approval. */
+  self_signed_api_base?: string
 }
 
 export interface AgentConfig {

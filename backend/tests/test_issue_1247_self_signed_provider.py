@@ -95,7 +95,10 @@ def test_list_all_models_passes_per_provider_flag(_fake_providers_client):
     async def _drive():
         return await providers.list_all_models({
             "lan": {"api_base": "https://herp.local:8444/v1",
-                    "allow_self_signed": True},
+                    "allow_self_signed": True,
+                    # #1256: the grant is endpoint-bound - carry the
+                    # binding record a real save would have written.
+                    "self_signed_api_base": "https://herp.local:8444/v1"},
             "cloud": {"api_base": "https://api.openai.com/v1"},
         })
 

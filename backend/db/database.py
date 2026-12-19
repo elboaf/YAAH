@@ -791,6 +791,37 @@ async def repair_bare_model_scopes() -> dict:
             if not pm.get("error") and model_id in (pm.get("models") or [])
         ]
 
+    # #1257 review (CodeRabbit, major): a listing ERROR is not a "does not
+    # host" answer. A provider whose catalog could not be read (TLS failure
+    # - newly reachable when a legacy unbound waiver no longer covers its
+    # endpoint - or any transport error) was silently excluded from the host
+    # set, so the repair could pin a bare id to the WRONG provider and
+    # commit it: qualified rows are never rewritten by a later boot, and
+    # repoint_dead_provider_pins only covers REMOVED providers. The commit
+    # is one-way; an unread catalog must defer it. Defer per model: rows
+    # whose hosting provider is unambiguous among the READABLE catalogs are
+    # still repaired (the errored provider cannot change that answer);
+    # rows that could have lived on an unread catalog stay bare for the
+    # next boot, where the existing retry paths apply.
+    unread = sorted(n for n, pm in catalogs.items() if pm.get("error"))
+
+    def _deferrable(model_id: str) -> bool:
+        # A row defers ONLY when an unread provider could be the row's
+        # host: it shows the model (errored while listing, so its catalog
+        # state is unknown), or its catalog came back EMPTY (nothing was
+        # readable, so absence proves nothing). A row a READABLE provider
+        # already hosts is unambiguous - the errored provider cannot
+        # change that answer - so it still repairs.
+        readable_hosts = _hosting_providers(model_id)
+        if readable_hosts:
+            return False
+        for n in unread:
+            pm = catalogs[n]
+            models = pm.get("models") or []
+            if model_id in models or not models:
+                return True
+        return False
+
     async with open_db() as db:
         repaired = 0
         found = 0
@@ -811,6 +842,11 @@ async def repair_bare_model_scopes() -> dict:
                 found += len(rows)
                 for row in rows:
                     model_id = row["scope"]
+                    if unread and _deferrable(model_id):
+                        # Leave the bare row for the next boot: committing
+                        # a provider choice an unread catalog could change
+                        # is permanent (#1257 review).
+                        continue
                     hosts = _hosting_providers(model_id)
                     provider = (
                         active if active in hosts
@@ -828,7 +864,8 @@ async def repair_bare_model_scopes() -> dict:
                     )
                     repaired += 1
         await db.commit()
-        return {"repaired": repaired, "found": found}
+        return {"repaired": repaired, "found": found,
+                "deferred": found - repaired, "unread": unread}
 
 
 async def repoint_dead_provider_pins(removed_providers: set[str]) -> dict:
