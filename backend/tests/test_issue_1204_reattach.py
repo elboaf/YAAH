@@ -130,8 +130,16 @@ def _socket(client, url):
 
 
 @pytest.fixture
-def _clean_runs():
-    """Drop hub/claim/driver/tape state so tape sequences start at 0."""
+def _clean_runs(monkeypatch):
+    """Drop hub/claim/driver/tape state so tape sequences start at 0.
+
+    Depends on `monkeypatch` (CodeRabbit round 2): the dependency forces
+    pytest to set monkeypatch up BEFORE this fixture and tear it down
+    AFTER it, so the driver drain below runs while the patches that keep
+    drivers off the real agent loop are still armed. Without it, a
+    still-running driver could observe restored production functions
+    mid-teardown.
+    """
     from backend.agent.loop import _handoff_custody
 
     hub_mod.reset()
@@ -153,6 +161,13 @@ def _clean_runs():
         except Exception as exc:  # noqa: BLE001 - teardown best effort
             print(f"[1204] driver shutdown failed for cid={driver.cid}: "
                   f"{exc!r}")
+    # Report (not assert) the survivors BEFORE clearing: a driver that
+    # outlived shutdown() means teardown state may be stale - visible,
+    # but never masking the test's own failure.
+    for driver in list(_ACTIVE_DRIVERS):
+        if driver._thread.is_alive():
+            print(f"[1204] WARNING: driver cid={driver.cid} survived "
+                  f"shutdown; teardown state may be stale")
     _ACTIVE_DRIVERS.clear()
     hub_mod.reset()
     loop_mod._running_convs.clear()
@@ -216,9 +231,14 @@ class _RunDriver:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
-        self._parked.set()  # the loop exists; gates can be marshalled now
         try:
             self._task = loop.create_task(self._run())
+            # Signal readiness only AFTER the task exists: a shutdown()
+            # arriving from here on always finds a task to cancel
+            # (CodeRabbit round 2 - the old pre-task signal left a
+            # window where shutdown skipped cancellation entirely and
+            # the driver parked past the fixture join).
+            self._parked.set()
             loop.run_until_complete(self._task)
         finally:
             # Also covers the shutdown-cancel path: the cancellation is
@@ -269,10 +289,14 @@ class _RunDriver:
         except (ValueError, TypeError):
             pass
         loop = self._loop
-        if loop is not None and loop.is_running():
-            # Marshal the cancellation onto the OWNING loop: never
-            # task.cancel() cross-thread. The run task's cancellation is
-            # swallowed inside _run(), so the driver settles on its own.
+        if loop is not None and not loop.is_closed():
+            # Gate on is_closed(), not is_running(): a not-yet-started
+            # loop is not running but WILL run, and a callback queued via
+            # call_soon_threadsafe on it executes the moment the loop
+            # spins up (CodeRabbit round 2 - the is_running gate skipped
+            # cancellation in exactly that window). Never task.cancel()
+            # cross-thread; the cancellation is delivered inside _run(),
+            # which swallows BaseException, so the driver settles itself.
             def _cancel_run():
                 task = self._task
                 if task is not None and not task.done():
@@ -280,10 +304,15 @@ class _RunDriver:
             try:
                 loop.call_soon_threadsafe(_cancel_run)
             except RuntimeError:
-                # The loop just stopped: fall back to stopping it so the
-                # parked thread cannot wedge the fixture join.
+                pass  # the loop closed mid-call - nothing to cancel
+            if self._task is None:
+                # The task does not exist yet: belt-and-braces stop, so
+                # a loop that then starts runs only the queued callback
+                # and exits instead of spinning a parked coroutine.
+                def _stop_soon():
+                    loop.stop()
                 try:
-                    loop.call_soon_threadsafe(loop.stop)
+                    loop.call_soon_threadsafe(_stop_soon)
                 except RuntimeError:
                     pass
         try:
