@@ -38,15 +38,23 @@ class _ShortGraceRuns:
     def __getattr__(self, name):
         return getattr(real_runs, name)
 
-    async def claim_with_grace(self, owner_id, conversation_id,
-                               grace_seconds=2.0, poll_seconds=0.1):
-        return await real_runs.claim_with_grace(
-            owner_id, conversation_id, grace_seconds=0.5, poll_seconds=0.05)
+    async def admit(self, owner_id, conversation_id, *, gate_closed,
+                    grace_seconds=2.0, poll_seconds=0.1):
+        return await real_runs.admit(
+            owner_id, conversation_id, gate_closed=gate_closed,
+            grace_seconds=0.5, poll_seconds=0.05)
 
 
 @pytest.fixture
 def _stub_turn(monkeypatch):
-    """Record the runner call; the handler must pass claimed=True."""
+    """Record the runner call; the handler must pass claimed=True.
+
+    #1201: the driver reads the module attribute at CALL time (late
+    binding), so this monkeypatch is what the server task consumes.
+    #1203: the turn runs on the SERVER TASK now - the endpoint answers
+    {run_started: true} immediately - so the tests wait for the driver
+    to record the call instead of reading the (no longer streamed) body.
+    """
     from backend.agent import remote_runner as runner_mod
 
     calls = []
@@ -58,6 +66,19 @@ def _stub_turn(monkeypatch):
 
     monkeypatch.setattr(runner_mod, "run_remote_turn", fake_turn)
     yield calls
+
+
+async def _wait_for_turn(calls, *, expect: int = 1, timeout: float = 2.0):
+    """Wait until the server-task driver has recorded `expect` turns."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if len(calls) >= expect:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(
+        f"the turn driver never ran (recorded {len(calls)}, expected {expect})")
 
 
 @pytest.fixture
@@ -122,12 +143,20 @@ def _post(client, body=None):
 def test_fresh_send_succeeds_and_handler_holds_the_claim(
         monkeypatch, _stub_turn, _short_grace, _clean_runs):
     """AC: a send after a completed turn succeeds; the runner receives
-    claimed=True (it must not re-claim) and the resolved workspace."""
+    claimed=True (it must not re-claim) and the resolved workspace.
+
+    #1203: the endpoint answers {run_started: true} immediately - the
+    turn body is no longer in the response; the driver's recorded call
+    is the observable.
+    """
     _workspace_stub(monkeypatch)
     with TestClient(__import__("backend.main", fromlist=["app"]).app) as client:
         r = _post(client)
         assert r.status_code == 200, r.text
-        assert "done" in r.text
+        assert r.json() == {"run_started": True}
+        # The driver task needs the TestClient's loop alive: wait inside
+        # the context (the loop closes on exit).
+        client.portal.call(lambda: _wait_for_turn(_stub_turn))
     assert _stub_turn and _stub_turn[0]["claimed"] is True
     assert _stub_turn[0]["workspace"] == WS
 
@@ -157,7 +186,10 @@ def test_send_rides_out_stale_claim_tearing_down(
     with TestClient(__import__("backend.main", fromlist=["app"]).app) as client:
         r = _post(client)
         assert r.status_code == 200, r.text
-        assert "done" in r.text
+        assert r.json() == {"run_started": True}
+        # #1203: the driver runs on the server task; wait for it inside
+        # the context (the TestClient loop closes on exit).
+        client.portal.call(lambda: _wait_for_turn(_stub_turn))
     assert _stub_turn and _stub_turn[0]["claimed"] is True
 
 

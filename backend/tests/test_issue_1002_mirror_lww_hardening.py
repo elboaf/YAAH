@@ -30,6 +30,7 @@ import json
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from backend.agent import hub as hub_mod
 from backend.agent import lan_host, loop as loop_mod
 from backend.agent.config import load_config, save_config
 from backend.main import app
@@ -145,6 +146,52 @@ async def _collect(gen, events: list[dict]):
         events.append(json.loads(line))
 
 
+async def _subscribe_hub(cid: int, frames: list) -> dict:
+    """Register a test session on the hub for `cid` BEFORE the POST.
+
+    #1203: the turn POST returns immediately and the phone reads the
+    event hub, so the test session subscribes first and appends every
+    delivered frame. ``send`` MUST be a coroutine (the hub awaits it
+    under a send timeout; a sync send raises TypeError and the session
+    is dropped after one frame). The dict identity is the unsubscribe
+    handle - a fresh dict per call, never a shared one.
+    """
+    async def send(payload):
+        frames.append(json.loads(payload))
+
+    session = {"send": send}
+    hub_mod.subscribe(cid, session)
+    return session
+
+
+async def _await_driver(cid: int) -> None:
+    """Await the conversation's server-run driver (None = already done).
+
+    The driver entry is published synchronously before the POST
+    returns; awaiting the task consumes the run to settlement (claim
+    release + tape settle). The bridge test drives it from the PRIMARY
+    loop's thread, where the driver actually lives.
+    """
+    task = loop_mod.server_run_task(cid)
+    if task is not None:
+        await asyncio.wait_for(asyncio.shield(task), timeout=15)
+
+
+async def _drain_hub(frames: list) -> None:
+    """Let the hub's scheduled frame deliveries land (one create_task
+    beat behind each publish, then quiet)."""
+    quiet = 0
+    for _ in range(300):
+        n = len(frames)
+        await asyncio.sleep(0.01)
+        if len(frames) == n:
+            quiet += 1
+            if quiet >= 3:
+                break
+        else:
+            quiet = 0
+
+
 async def _wait_parked(cid: int, call_id: str = "q1") -> None:
     """Block until the run parks on its ask_user question.
 
@@ -170,8 +217,9 @@ async def _wait_parked(cid: int, call_id: str = "q1") -> None:
 
 async def test_a_phone_started_turn_streams_back_on_the_phone_seam(_clean, fake_model):
     """The mirror view, producer side: a turn started through the REAL
-    LAN dispatcher streams its NDJSON events back to the phone client -
-    the same conversation the desktop view reads."""
+    LAN dispatcher reaches the phone as hub frames - the same
+    conversation the desktop view reads (#1203: the POST returns
+    immediately; the hub + tape carry every event to every client)."""
     from backend.db.database import get_messages
 
     cid = await _conversation("mirror-phone")
@@ -179,14 +227,24 @@ async def test_a_phone_started_turn_streams_back_on_the_phone_seam(_clean, fake_
                        {"type": "finish"}])
 
     token = await _pair("mirror-phone")
-    async with _phone_client() as c:
-        res = await c.post(f"/api/agent/{cid}",
-                           json={"message": "hello", "workspace": ""},
-                           headers={lan_host.TOKEN_HEADER: token})
-        assert res.status_code == 200, res.text
-        assert res.headers["content-type"].startswith("application/x-ndjson")
-        events = [json.loads(line) for line in res.text.splitlines() if line.strip()]
+    frames: list[dict] = []
+    session = await _subscribe_hub(cid, frames)
+    try:
+        async with _phone_client() as c:
+            res = await c.post(f"/api/agent/{cid}",
+                               json={"message": "hello", "workspace": ""},
+                               headers={lan_host.TOKEN_HEADER: token})
+            assert res.status_code == 200, res.text
+            assert res.json() == {"run_started": True}, res.text
+        # The driver is published synchronously before the POST returns;
+        # await it (same-loop seam: the task is on THIS loop) so the run
+        # is fully consumed, then drain the hub's scheduled deliveries.
+        await _await_driver(cid)
+        await _drain_hub(frames)
+    finally:
+        hub_mod.unsubscribe(cid, session)
 
+    events = [f["event"] for f in frames]
     texts = [e.get("text", "") for e in events if e["type"] == "text"]
     assert "streamed to the phone" in texts
     assert events[-1]["type"] == "done"
@@ -362,44 +420,59 @@ async def test_phone_started_run_answered_mid_flight_through_the_bridge(
     events: list[dict] = []
     try:
         # The phone's turn: driven on the CALLER's loop (the LAN
-        # listener's shape), bridged onto the primary loop by the real
-        # _bridge_run_stream inside the endpoint.
+        # listener's shape), the run owned by a server task on the
+        # PRIMARY loop (#1201/#1203 - the endpoint's cross-loop
+        # admission handoff). #1203: the POST returns immediately; the
+        # phone reads the hub, so subscribe first and await the driver's
+        # end from the PRIMARY loop's thread side (the task lives
+        # there - poll its done flag, never await a foreign task).
         token = await _pair("bridge-phone")
 
-        async def _phone_turn():
+        frames: list[dict] = []
+        session = await _subscribe_hub(cid, frames)
+        try:
             async with _phone_client() as c:
                 res = await c.post(f"/api/agent/{cid}",
                                    json={"message": "start from the phone",
                                          "workspace": ""},
                                    headers={lan_host.TOKEN_HEADER: token})
                 assert res.status_code == 200, res.text
-                for line in res.text.splitlines():
-                    if line.strip():
-                        events.append(json.loads(line))
+                assert res.json() == {"run_started": True}, res.text
 
-        turn = asyncio.create_task(_phone_turn())
+            # Wait until the run is parked on the question (registered on the
+            # PRIMARY loop's pending-answer store).
+            for _ in range(1000):
+                if f"{cid}:q1" in loop_mod._pending_answers:
+                    break
+                await asyncio.sleep(0.01)
+            assert f"{cid}:q1" in loop_mod._pending_answers, \
+                "the bridged run never registered the question"
 
-        # Wait until the run is parked on the question (registered on the
-        # PRIMARY loop's pending-answer store).
-        for _ in range(1000):
-            if f"{cid}:q1" in loop_mod._pending_answers:
-                break
-            await asyncio.sleep(0.01)
-        assert f"{cid}:q1" in loop_mod._pending_answers, \
-            "the bridged run never registered the question"
+            # The answer arrives from the OTHER surface, mid-flight. This is
+            # the same call POST /answer makes; resolve_answer marshals the
+            # settlement onto the owner (primary) loop and reports truthfully.
+            verdict = await loop_mod.resolve_answer(cid, "q1", "I'll test it myself")
+            assert verdict is True, f"the mid-flight answer must settle: {verdict!r}"
 
-        # The answer arrives from the OTHER surface, mid-flight. This is
-        # the same call POST /answer makes; resolve_answer marshals the
-        # settlement onto the owner (primary) loop and reports truthfully.
-        verdict = await loop_mod.resolve_answer(cid, "q1", "I'll test it myself")
-        assert verdict is True, f"the mid-flight answer must settle: {verdict!r}"
-
-        await asyncio.wait_for(turn, timeout=15)
+            # The driver is published synchronously before the POST returns;
+            # it is parked (question held), so the entry is live. Poll its
+            # done flag from here, then drain the hub's deliveries.
+            task = loop_mod.server_run_task(cid)
+            for _ in range(1500):
+                if task is None or task.done():
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("the bridged run never completed")
+            await _drain_hub(frames)
+        finally:
+            hub_mod.unsubscribe(cid, session)
     finally:
         primary.call_soon_threadsafe(primary.stop)
         await asyncio.to_thread(thread.join, 5)
         primary.close()
 
+    events = [f["event"] for f in frames]
     types = [e["type"] for e in events]
     assert "done" in types, events
     texts = [e.get("text", "") for e in events if e["type"] == "text"]

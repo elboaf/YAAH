@@ -4,21 +4,24 @@
 // MCP attachments) pointed at the viewer's own /api/images endpoint instead
 // of the owning device's. History load scopes via scopeRemoteMedia; the
 // live path must too.
+//
+// #1203: the remote turn POST answers immediately; the run's events
+// arrive on the hub under the owner-qualified key (the POST itself
+// stays real; a scripted fetch spy answers it).
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { cleanup, render, fireEvent, screen } from '@testing-library/react'
+import { act, cleanup, render, fireEvent, screen } from '@testing-library/react'
 import { RemoteTranscriptDialog } from './components'
 import { useAgent } from './store'
 import { useRemoteConversations } from './remoteConversationStore'
+import { hubResetForTests, hubDeliverForTests, remoteHubKey } from './runHub'
 
-const { getRemoteDeviceMessages, streamRemoteTurn } = vi.hoisted(() => ({
+const { getRemoteDeviceMessages } = vi.hoisted(() => ({
   getRemoteDeviceMessages: vi.fn(),
-  streamRemoteTurn: vi.fn(),
 }))
 
 vi.mock('./api', async (importOriginal) => ({
   ...await importOriginal<typeof import('./api')>(),
   getRemoteDeviceMessages,
-  streamRemoteTurn,
 }))
 
 const row = (content: string) => ({
@@ -33,6 +36,7 @@ const row = (content: string) => ({
 
 describe('streamed remote tool results scope media to the device (#401)', () => {
   beforeEach(() => {
+    hubResetForTests()
     useAgent.setState({
       conversationId: 7,
       messagesByConv: {},
@@ -44,23 +48,24 @@ describe('streamed remote tool results scope media to the device (#401)', () => 
 
   afterEach(() => {
     cleanup()
+    hubResetForTests()
     getRemoteDeviceMessages.mockReset()
-    streamRemoteTurn.mockReset()
+    vi.restoreAllMocks()
     useAgent.setState({ conversationId: 7, messagesByConv: {} })
     useRemoteConversations.setState({ transcripts: {} })
   })
 
   it('an image result arriving over the stream carries the remote ref', async () => {
     getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
-    streamRemoteTurn.mockImplementation(async (_h: unknown, _c: unknown, _m: unknown, _w: unknown, onEvent: (ev: Record<string, unknown>) => void) => {
-      onEvent({ type: 'tool_start', name: 'generate_image', call_id: 'call_r1', args: { prompt: 'a gecko' } })
-      onEvent({
-        type: 'tool_result',
-        name: 'generate_image',
-        call_id: 'call_r1',
-        result: { images: ['generate_image/abc.png'], saved_to: 'ai-images/abc.png', display: 'inline' },
-      })
-      onEvent({ type: 'done' })
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
     })
 
     render(
@@ -70,7 +75,27 @@ describe('streamed remote tool results scope media to the device (#401)', () => 
 
     const input = screen.getByLabelText('Message this device chat')
     fireEvent.change(input, { target: { value: 'draw a gecko' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // #1203: the send button's label flips to 'Running…' while a turn is
+    // in flight; press Enter instead (the textarea's own send gesture).
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    // Script the run on the hub: the tool start/result, then done.
+    const key = remoteHubKey('host-a', '7')
+    for (const ev of [
+      { type: 'tool_start', name: 'generate_image', call_id: 'call_r1', args: { prompt: 'a gecko' } },
+      {
+        type: 'tool_result',
+        name: 'generate_image',
+        call_id: 'call_r1',
+        result: { images: ['generate_image/abc.png'], saved_to: 'ai-images/abc.png', display: 'inline' },
+      },
+      { type: 'done' },
+    ]) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0))
+        hubDeliverForTests({ type: 'run_event', conversation_id: key, event: ev })
+      })
+    }
 
     // The inline ToolCallRow branch renders the artwork (unique alt); the
     // ticker chip's name text is not unique.

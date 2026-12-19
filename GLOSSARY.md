@@ -89,6 +89,10 @@ _Avoid_: turn (a user message plus its rounds is a turn); message
 The id of the newest folded row. Replay injects the prompt summary and skips rows at or before the watermark; transcript review, export, and search still read every original row.
 _Avoid_: cut point, boundary
 
+**Calibrated estimate**:
+A local token estimate of a prompt scaled by a per-conversation ratio measured from real provider usage (`usage.prompt_tokens` divided by the same prompt's local estimate). The fold's trigger fires on measured real tokens, so its cut must spend calibrated estimates, never raw character-based guesses. Unmeasured conversations use a conservative default ratio that over-estimates, so a fold fires early and never late; the ratio is discarded when the conversation's model changes.
+_Avoid_: raw estimate, chars-per-token count
+
 ### Retrieval
 
 **Conversation search**:
@@ -258,6 +262,61 @@ is set; masked to `"set"` in every response served off the machine.
 _Avoid_: LAN passphrase (unqualified); the pairing passphrase (that is
 the dedicated `lan_hosting.pair_passphrase` override)
 
+**Run stream**:
+One run's live UI-event sequence. Every run path (interactive turns,
+scheduled fires, remote-owned turns) is driven by a server-side task and
+publishes to the event hub; clients read the hub, never a per-request
+response stream (ADR-0036 retires the #1182 dual-path NDJSON shape).
+Saved remote devices use a separate owner-scoped stream, outside the
+local hub (#1183).
+_Avoid_: event stream (unqualified); tape (that is the REST catch-up
+buffer, not the live stream); NDJSON turn response (that was the
+pre-ADR-0036 dual-path shape)
+
+**Event hub**:
+The process-local WebSocket fan-out (#1182): one `/ws` endpoint on both
+listeners, per-conversation subscribe/unsubscribe, every run event
+published to subscribed clients. The ONLY live-event channel (ADR-0036;
+the POST turn response no longer streams). Live-tail only - a client
+that missed events catches up from the tape buffer over REST; the hub
+never replays.
+_Avoid_: push channel (the hub is a tail surface, not a notification
+channel); SSE (the surface is WebSocket); mirror (pre-ADR-0036 framing:
+the hub is not additive to a POST stream, it replaced it)
+
+**Live mirror**:
+A client that is NOT initiating a run but renders it anyway: transcript
+rows, telemetry tape, the ask_user card, and status from the hub's
+frames, read-only. Sending, steering, answering, and cancelling stay on
+the REST routes; rows reconcile with the persisted transcript through
+the existing history-load path. Under server-owned runs (ADR-0036) the
+distinction softens: every client is a hub reader, and the initiator is
+simply the client whose send started the run.
+_Avoid_: shadow client; secondary view (the mirror is a first-class
+read-only view of the same run)
+
+**Server-owned run**:
+A run whose lifecycle belongs to a backend task, not to the HTTP request
+that started it (ADR-0036). A client disconnect detaches the client's
+view; it never kills the run. The run ends only by completion, parking
+on user input (ask_user, access-mode gate), explicit cancel, or backend
+lifecycle events (shutdown, conversation deletion) - never by network
+silence. Detach covers client loss, not backend loss: a backend restart
+still kills detached runs.
+_Avoid_: detached run (that name is taken by the spawn_detached process
+registry, issue #770); background run (implies fire-and-forget; a
+server-owned run has a live, reattachable audience)
+
+**Reattach**:
+A client that reconnects to a still-running server-owned run resuming
+its view: catch up from the tape buffer over REST, then follow the hub
+live. Driven by backend truth (the running/pending endpoints, #457):
+running means follow, ended means show where the transcript ended -
+there is no user choice dialog.
+_Avoid_: resume (that word is taken by the interrupted-turn replay
+path, `persist_user=false`); reconnect (that is the socket-level event;
+reattach is what the client does with it)
+
 ### Browser control
 
 **Interceptor**:
@@ -319,3 +378,17 @@ _Avoid_: "mermaid block" (the fence is mermaid; the renderer is Pele); diagram c
 **Sanitize-then-insert**:
 The one documented exception to the chat markdown renderer's no-raw-HTML stance: a Pele render output is an SVG string built from untrusted mermaid text, so it is parsed in an inert document and verified (single `<svg>` root, no `<script>`, no `<foreignObject>`, no `on*` attributes, SVG-namespace-only elements) before its node is imported into the live DOM. Anything failing verification falls back to the plain code block.
 _Avoid_: "sanitizer" alone (this verifies and rejects; it does not rewrite); dangerouslySetInnerHTML (never used - the node is imported, the string never inserted)
+
+### Code review rounds
+
+**Fix contract**:
+The written specification every Live CodeRabbit finding is fixed from: finding, verified anchor, the bot's claim, the concrete edit, a runnable verification target, and an explicit non-scope. Seeded from the finding's embedded "Prompt for AI Agents" block when one exists (verified like any suggested diff), synthesized in the same shape when not. Shown in full in chat before the fix lands; the thread reply carries only a condensed gist. The close-out greps the actual fix against the contract, not against the plan in the agent's head.
+_Avoid_: "the bot's prompt" (the block is input to the contract, not the contract); TODO note (a contract is verified and audited, not a scratch note)
+
+**Partial round**:
+The close state of a CodeRabbit review round the user stopped mid-work: worked vs deferred reported, every posted verdict stays posted, and the deferred list names what a future round picks up. The full five-item exit checklist applies only to full closes; a partial close checks criteria 1-4 against every VERIFIED finding and moves unworked groups to the deferred list instead of blocking the exit.
+_Avoid_: "abandoned round" (a partial round is an artifact, not a shrug); "incomplete" (the round closed deliberately, by the user's stop)
+
+**Probe**:
+The free CodeRabbit quota check - the PR comment `@coderabbitai reviews remaining?`, which answers with the calling identity's remaining reviews without starting one. The skill's first move before any manual review trigger: the user is asked with the real number attached. Quota is per developer identity with rolling adaptive refill - never framed as a shared repo-wide slot.
+_Avoid_: "rate-limit check" (the probe asks remaining, not limits); manual trigger (the probe never triggers a review)

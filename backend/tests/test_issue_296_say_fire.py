@@ -29,6 +29,7 @@ from backend.db.database import (
     create_agent,
     create_conversation,
     get_agent,
+    get_messages,
 )
 
 
@@ -109,7 +110,12 @@ async def test_fire_relays_say_text_to_tape(fake_model, tmp_path):
     assert await sched.fire_agent(agent) == "started"
     await drain_pending()
 
-    events = sched.tape_snapshot(conv)["events"]
+    snapshot = sched.tape_snapshot(conv)
+    events = snapshot["events"]
+    saved = snapshot["persisted_text"]
+    rows = await get_messages(conv)
+    assert any(row["id"] == saved["row_id"] and row["role"] == "assistant" for row in rows)
+    assert all(e["tape_seq"] <= saved["seq"] for e in events if e["type"] == "text")
     says = [e for e in events if e.get("type") == "say"]
     assert says, "say event never reached the tape — #296 regressed upstream of speech"
     assert says[0].get("text"), (

@@ -155,6 +155,16 @@ export interface PendingQuestion {
   /** Buffer the asking turn streams into; the card renders only when that
    *  conversation is on screen (a hidden turn's question must not leak). */
   convKey: string
+  /** #1229 review round 6: the tape sequence of the ask frame that
+   *  opened this card (hub-delivered or tape-restored). A recovery
+   *  read landing later must never regress the card to an OLDER
+   *  question than this one. */
+  tapeSeq?: number
+  /** #1229 review round 6: when this card was set (hub delivery or
+   *  tape restore). A DELAYED tape read whose registration is null
+   *  carries no sequence - the card's own recency is the guard: a
+   *  card opened after the read started is newer by definition. */
+  openedAt?: number
 }
 
 /** Access modes for the global tool-approval gate (PLAN-access-modes.md). */
@@ -175,6 +185,17 @@ export interface PendingApproval {
   args: Record<string, unknown>
   /** Buffer of the turn that asked; only rendered when on screen. */
   convKey: string
+  /** #1229 review round 16: install recency (Date.now()). A tape read
+   *  that began before a live frame landed must not replace or clear
+   *  the newer live card - the question lane's guard, mirrored. */
+  openedAt?: number
+  /** #1245 re-review: the tape sequence of the gate's frame - a
+   *  replayed older set must not overwrite a newer installed card. */
+  tapeSeq?: number
+  /** #1245 re-review (epoch scoping): the backend epoch the gate's tape
+   *  sequence came from - the sequence comparison only applies WITHIN
+   *  one epoch (a new backend restarts the sequences at 0). */
+  tapeEpoch?: string
 }
 
 /** The agent's exit_plan call waiting for approval under plan mode. The run
@@ -184,6 +205,15 @@ export interface PendingPlanApproval {
   plan: string
   /** Buffer of the turn that asked; only rendered when on screen. */
   convKey: string
+  /** #1229 review round 16: install recency (Date.now()). Same
+   *  stale-read guard as PendingApproval.openedAt. */
+  openedAt?: number
+  /** #1245 re-review: the tape sequence of the gate's frame (mirrors
+   *  PendingApproval.tapeSeq). */
+  tapeSeq?: number
+  /** #1245 re-review (epoch scoping): the backend epoch the tape
+   *  sequence came from (mirrors PendingApproval.tapeEpoch). */
+  tapeEpoch?: string
 }
 
 interface AgentState {
@@ -293,11 +323,21 @@ interface AgentState {
 
   /** Question the agent is currently waiting on, per conversation (keyed by
    *  convKey). Multiple chats can each have one waiting. */
+  /** #1229 review round 16: when THIS client last changed the
+   *  conversation's question lane (a set, an answer, or a clear -
+   *  every write through setPendingQuestion/syncTapeQuestion). A
+   *  tape read that started BEFORE this stamp is stale: it must not
+   *  replace or clear a newer live card. */
+  questionLaneAt: Record<string, number>
   pendingQuestions: Record<string, PendingQuestion>
   setPendingQuestion: (q: PendingQuestion | null | ((prev: PendingQuestion | null) => PendingQuestion | null)) => void
   /** #93: apply one tapeQuestionAction from the scheduled-run tape poll.
    *  Null is a no-op so the poll can feed every event through unchecked. */
   syncTapeQuestion: (action: TapeQuestionAction | null) => void
+  /** #1229 review round 16: the approval/plan recovery lane - installs
+   *  or clears the gate cards from tape frames, mirroring
+   *  syncTapeQuestion. */
+  syncTapeGate: (action: TapeGateAction | null) => void
 
   /** Tool call awaiting approve/deny under the access-mode gate, per conv. */
   pendingApprovals: Record<string, PendingApproval>
@@ -358,6 +398,22 @@ interface AgentState {
    *  run's session_goal, so a mid-run read would clobber the fresh one. */
   runLiveByConv: Record<string, boolean>
   setRunLive: (key: string, live: boolean) => void
+  /** #1182: assistant message ids the live mirror (RunHubMirror) opened for
+   *  a run it does NOT own. ChatPanel's narration effects skip these rows:
+   *  the initiating client owns the voice, a mirrored run stays silent.
+   *  Entries are removed on the run's terminal frame and when loadHistory
+   *  replaces the buffer (the mirrored ids no longer exist).
+   *  #1182 review round 11: this list is DERIVED state - the owner map
+   *  (mirroredOwnerByConv) is the authoritative registry, and every write
+   *  keeps the two in sync from the same retained-id set. */
+  mirroredAssistantIds: string[]
+  /** #1182 review: the conversation each mirrored placeholder id belongs
+   *  to - the prune in loadHistory can then scope itself to the
+   *  conversation being loaded instead of dropping every id the rebuilt
+   *  rows do not contain (a foreign conversation's delayed history
+   *  response would otherwise strip a live run's silence marker). */
+  mirroredOwnerByConv: Record<string, string>
+  setMirroredAssistantIds: (ids: string[]) => void
   /** #855: the durable multi-goal checklist per conversation, keyed by
    *  conversation id. Seeded from the conversation row's `session_todos`
    *  (authoritative — survives resume/restart) and updated live by
@@ -379,6 +435,12 @@ interface AgentState {
   tapeByConv: Record<string, string>
   appendTape: (key: string, chunk: string) => void
   resetTape: (key: string) => void
+  // Both the socket and scheduled poll deliver into the same tape.
+  tapeDeliveredSeqs: Record<string, { epoch?: string; cursor: number; ahead: Set<number> }>
+  claimTapeSeq: (key: string, seq: number) => boolean
+  tapeContiguousSeq: (key: string) => number
+  noteTapeEpoch: (key: string, epoch?: string) => boolean
+  advanceTapeFloor: (key: string, floor: number) => void
 
   // ---- scheduled agents (issue #41) ----
   /** All agents, refreshed from /api/agents by the watcher + CRUD callers. */
@@ -418,6 +480,10 @@ interface AgentState {
     attachments?: Array<{ name: string; size: number; content?: string; path?: string }>,
   ) => string
   appendAssistantPlaceholder: (key: string) => string
+  /** Open an assistant placeholder AND register it as mirror-owned in
+   *  one step (#1182: the say branch opens placeholders outside the
+   *  generic first-live-event registration). */
+  appendMirroredAssistantPlaceholder: (key: string) => string
   /** Start a fresh assistant emission after injected user rows, optionally with its first text delta. */
   startAssistantEmissionAfterUser: (key: string, firstText?: string) => string | null
   /** #844: a post-turn verifier rejected a natural completion. Append the
@@ -439,7 +505,8 @@ interface AgentState {
   /** UI-generated rows outside the streaming protocol (git command trace
    *  rows). Persisted by the backend; live list only. */
   appendRawMessage: (key: string, msg: ChatMessage) => void
-  appendTextDelta: (key: string, msgId: string, text: string) => void
+  trimMirroredPrefix: (key: string, msgId: string, length: number) => void
+  appendTextDelta: (key: string, msgId: string, text: string, beforeSuffix?: number) => void
   /** Remove one optimistic message (failed-send rollback). */
   removeMessage: (key: string, msgId: string) => void
   startToolCall: (key: string, msgId: string, callId: string, name: string, args: unknown) => void
@@ -486,7 +553,23 @@ interface AgentState {
   settleSubAgents: (key: string, msgId: string) => void
 
   /** Load a conversation's persisted history into its local-owner buffer. */
-  loadHistory: (convId: number, rows: StoredMessage[]) => void
+  /** #1182 review round 11: `preserveIds` carries mirrored placeholder
+   *  ids that must SURVIVE the rebuild - a live mirrored run's rows are
+   *  not persisted yet, and a wholesale replace would drop them and
+   *  orphan every later delta (curId would point at a removed row). */
+  loadHistory: (
+    convId: number,
+    rows: StoredMessage[],
+    opts?: {
+      preserveIds?: string[]
+      releaseProtected?: boolean
+      /** #1217: the conversation's durable fold metadata (compaction_watermark
+       *  / compaction_summary), when the caller has the row. loadHistory
+       *  reconstructs the fold marker row from it so the marker survives a
+       *  conversation reload. Absent = no reconstruction (never guessed). */
+      compaction?: { watermark?: number | null; summary?: string | null } | null
+    },
+  ) => void
 }
 
 let nextId = 1
@@ -554,6 +637,16 @@ export type TapeQuestionAction =
   | { op: 'set'; callId: string; question: string; options: Array<{ label: string; description?: string }>; convKey: string }
   | { op: 'clear'; convKey: string }
 
+/** #1229 review round 16: the tape event a missed approval or plan gate
+ *  translates to (null = ignore). The recovery lane mirrors
+ *  tapeQuestionAction: 'set' installs the card (by call_id), 'clear'
+ *  retires the conversation's card (the decision frame, a tool_result,
+ *  or a terminal event). */
+export type TapeGateAction =
+  | { op: 'set-approval'; callId: string; tool: string; args: Record<string, unknown>; convKey: string; tapeSeq?: number; epoch?: string }
+  | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number; epoch?: string }
+  | { op: 'clear'; convKey: string }
+
 export function tapeQuestionAction(
   ev: {
     type?: string
@@ -589,6 +682,61 @@ export function tapeQuestionAction(
     }
   }
   if (ev.type === 'tool_result') return { op: 'clear', convKey }
+  return null
+}
+
+/** #1229 review round 16: the tape event a missed APPROVAL or PLAN
+ *  gate translates to (null = ignore). The recovery lane mirrors
+ *  tapeQuestionAction: a terminal event clears the card, an
+ *  approval_request/exit_plan tool_start installs it by call_id, and
+ *  the decision frame (or the exit_plan tool_result) retires it.
+ *  Kept SEPARATE from tapeQuestionAction so a gate action can never
+ *  fall into the question reducer's clear branch. */
+export function gateActionForEvent(
+  ev: {
+    type?: string
+    name?: string
+    call_id?: string
+    args?: unknown
+    tape_seq?: number
+    epoch?: string
+  },
+  convKey: string,
+): TapeGateAction | null {
+  // #1245 re-review (CodeRabbit, unverified finding): the frame's tape
+  // sequence rides through so syncTapeGate can reject a REPLAYED older
+  // gate install over a newer live card (the call-id guard alone lets
+  // an older frame with a different callId overwrite the newer one).
+  // #1245 re-review (epoch scoping): the backend epoch rides too - the
+  // sequences restart in a new backend process, so the comparison is
+  // only valid within one epoch. No producer currently carries it: the
+  // hub frame's epoch lives on the ENVELOPE (RunHubFrame.epoch, stripped
+  // before the event reaches here), and the tape snapshot's epoch is
+  // snapshot-level (backend scheduler.py tape_snapshot), not per event -
+  // the field is accepted so a future producer can stamp it.
+  const tapeSeq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
+  const epoch = typeof ev.epoch === 'string' && ev.epoch ? ev.epoch : undefined
+  if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+    return { op: 'clear', convKey }
+  }
+  if (ev.type === 'tool_start' && ev.name === 'exit_plan') {
+    const a = (ev.args ?? {}) as { plan?: string }
+    return { op: 'set-plan', callId: ev.call_id ?? '', plan: a.plan ?? '', convKey, ...(tapeSeq !== undefined ? { tapeSeq } : {}), ...(epoch !== undefined ? { epoch } : {}) }
+  }
+  if (ev.type === 'approval_request') {
+    return {
+      op: 'set-approval',
+      callId: ev.call_id ?? '',
+      tool: ev.name ?? 'tool',
+      args: (ev.args ?? {}) as Record<string, unknown>,
+      convKey,
+      ...(tapeSeq !== undefined ? { tapeSeq } : {}),
+      ...(epoch !== undefined ? { epoch } : {}),
+    }
+  }
+  if (ev.type === 'approval_decision' || (ev.type === 'tool_result' && ev.name === 'exit_plan')) {
+    return { op: 'clear', convKey }
+  }
   return null
 }
 
@@ -670,6 +818,13 @@ export function persistConversationId(id: number | null): void {
  *  PR #905: TodoWrite / row re-seeds re-set the same objective). */
 const objectiveSummaryInflight = new Map<string, Promise<void>>()
 
+// The cursor covers the consumed prefix. Only out-of-order arrivals need
+// individual entries until the missing events arrive or leave retention.
+function advanceTape(cursor: number, ahead: Set<number>) {
+  while (ahead.delete(cursor + 1)) cursor++
+  return { cursor, ahead }
+}
+
 export const useAgent = create<AgentState>((set, get) => ({
   conversationId: null,
   messagesByConv: { draft: [] },
@@ -681,10 +836,10 @@ export const useAgent = create<AgentState>((set, get) => ({
   modelCallByConv: {},
   setModelCall: (key, mc) =>
     set((s) => {
-      // #1107: streamNdjson calls onModelCall(null) for EVERY non-model_call
-      // event (text deltas, thinking chunks, tool progress) - the same-value
-      // guard keeps that per-delta hot path from writing the store, the same
-      // rule setStatus has since #279.
+      // #1107: the run-event feed calls onModelCall(null) for EVERY
+      // non-model_call event (text deltas, thinking chunks, tool
+      // progress) - the same-value guard keeps that per-delta hot path
+      // from writing the store, the same rule setStatus has since #279.
       const prev = s.modelCallByConv[key]
       if (prev === mc) return s
       if (
@@ -783,13 +938,31 @@ export const useAgent = create<AgentState>((set, get) => ({
   setPreviewPath: (previewPath) => set({ previewPath }),
   lightboxSrc: null,
   setLightboxSrc: (lightboxSrc) => set({ lightboxSrc }),
+  questionLaneAt: {},
   pendingQuestions: {},
+  // #1245 review round 1 (CodeRabbit minor): the stamp rides EVERY
+  // conversation key whose pending-question value actually CHANGED -
+  // including a key the functional update REMOVED (the answer handler
+  // clears through the functional form, and an unstamped clear let a
+  // stale tape read restore the answered question; the stale-read
+  // guards read questionLaneAt[convKey], never ''). Unchanged keys
+  // keep their timestamps.
   setPendingQuestion: (q) =>
-    set((s) => ({ pendingQuestions: applyPending(s.pendingQuestions, q) })),
+    set((s) => {
+      const next = applyPending(s.pendingQuestions, q)
+      const now = Date.now()
+      const laneAt = { ...s.questionLaneAt }
+      const keys = new Set([...Object.keys(s.pendingQuestions), ...Object.keys(next)])
+      for (const k of keys) {
+        if (s.pendingQuestions[k] !== next[k]) laneAt[k] = now
+      }
+      return { pendingQuestions: next, questionLaneAt: laneAt }
+    }),
   syncTapeQuestion: (action) => {
     if (!action) return
     if (action.op === 'set') {
       set((s) => ({
+        questionLaneAt: { ...s.questionLaneAt, [action.convKey]: Date.now() },
         pendingQuestions: applyPending(s.pendingQuestions, {
           callId: action.callId,
           question: action.question,
@@ -799,6 +972,7 @@ export const useAgent = create<AgentState>((set, get) => ({
       }))
     } else {
       set((s) => ({
+        questionLaneAt: { ...s.questionLaneAt, [action.convKey]: Date.now() },
         pendingQuestions: applyPending(s.pendingQuestions, (q) =>
           q && q.convKey === action.convKey ? null : q,
         ),
@@ -808,6 +982,78 @@ export const useAgent = create<AgentState>((set, get) => ({
   pendingApprovals: {},
   setPendingApproval: (a) =>
     set((s) => ({ pendingApprovals: applyPending(s.pendingApprovals, a) })),
+  // #1229 review round 16: the gate recovery lane. 'set' is
+  // call-id-guarded like the question lane (a newer live card keeps
+  // its seat); 'clear' retires only this conversation's card.
+  syncTapeGate: (action) => {
+    if (!action) return
+    if (action.op === 'set-approval') {
+      set((s) => {
+        const existing = s.pendingApprovals[action.convKey]
+        if (existing?.callId === action.callId) return {}
+        // #1245 re-review (CodeRabbit, unverified finding): a REPLAYED
+        // older gate frame must not overwrite a newer installed card -
+        // the call-id guard alone lets an older frame with a different
+        // callId replace the newer one. Compare the frames' tape
+        // sequences when both are known; a sequence-less install (no
+        // tape_seq on the frame) keeps the old behavior. #1245
+        // re-review (epoch scoping, this re-review's finding): the
+        // comparison is scoped to ONE backend epoch - the sequences
+        // restart at 0 in a new backend process, so a defined-and-
+        // different epoch always allows the install (the new epoch's
+        // gate replaces the stale card); both-undefined keeps today's
+        // behavior (legacy cards stay protected).
+        if (
+          existing &&
+          typeof action.tapeSeq === 'number' &&
+          typeof existing.tapeSeq === 'number' &&
+          action.tapeSeq <= existing.tapeSeq &&
+          !(typeof action.epoch === 'string' && action.epoch &&
+            typeof existing.tapeEpoch === 'string' && existing.tapeEpoch &&
+            action.epoch !== existing.tapeEpoch)
+        ) {
+          return {}
+        }
+        return { pendingApprovals: applyPending(s.pendingApprovals, {
+          callId: action.callId, tool: action.tool, args: action.args, convKey: action.convKey,
+          ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
+          ...(typeof action.epoch === 'string' && action.epoch ? { tapeEpoch: action.epoch } : {}),
+        }) }
+      })
+    } else if (action.op === 'set-plan') {
+      set((s) => {
+        const existing = s.pendingPlanApprovals[action.convKey]
+        if (existing?.callId === action.callId) return {}
+        // Same-epoch-scoped sequence guard as the approval lane above
+        // (#1245 re-review): reject only within one backend epoch.
+        if (
+          existing &&
+          typeof action.tapeSeq === 'number' &&
+          typeof existing.tapeSeq === 'number' &&
+          action.tapeSeq <= existing.tapeSeq &&
+          !(typeof action.epoch === 'string' && action.epoch &&
+            typeof existing.tapeEpoch === 'string' && existing.tapeEpoch &&
+            action.epoch !== existing.tapeEpoch)
+        ) {
+          return {}
+        }
+        return { pendingPlanApprovals: applyPending(s.pendingPlanApprovals, {
+          callId: action.callId, plan: action.plan, convKey: action.convKey,
+          ...(typeof action.tapeSeq === 'number' ? { tapeSeq: action.tapeSeq } : {}),
+          ...(typeof action.epoch === 'string' && action.epoch ? { tapeEpoch: action.epoch } : {}),
+        }) }
+      })
+    } else {
+      set((s) => ({
+        pendingApprovals: applyPending(s.pendingApprovals, (a) =>
+          a && a.convKey === action.convKey ? null : a,
+        ),
+        pendingPlanApprovals: applyPending(s.pendingPlanApprovals, (p) =>
+          p && p.convKey === action.convKey ? null : p,
+        ),
+      }))
+    }
+  },
   pendingPlanApprovals: {},
   setPendingPlanApproval: (p) =>
     set((s) => ({ pendingPlanApprovals: applyPending(s.pendingPlanApprovals, p) })),
@@ -918,6 +1164,23 @@ export const useAgent = create<AgentState>((set, get) => ({
     set((s) => ({
       runLiveByConv: { ...s.runLiveByConv, [key]: live },
     })),
+  mirroredAssistantIds: [],
+  mirroredOwnerByConv: {},
+  // #1182 review round 11: the writer keeps the owner map in sync too -
+  // a bare id-list write left the map's entries behind, and the next
+  // placeholder in the same conversation copied the stale entry.
+  setMirroredAssistantIds: (ids) =>
+    set((s) => {
+      const kept = new Set(ids)
+      const keptOwner: Record<string, string> = {}
+      for (const [id, conv] of Object.entries(s.mirroredOwnerByConv)) {
+        if (kept.has(id)) keptOwner[id] = conv
+      }
+      return {
+        mirroredAssistantIds: ids,
+        mirroredOwnerByConv: keptOwner,
+      }
+    }),
   todosByConv: {},
   setTodos: (key, todos) =>
     set((s) => ({ todosByConv: { ...s.todosByConv, [key]: todos } })),
@@ -943,11 +1206,40 @@ export const useAgent = create<AgentState>((set, get) => ({
     }),
   resetTape: (key) =>
     set((s) => {
-      if (!(key in s.tapeByConv)) return s
-      const next = { ...s.tapeByConv }
-      delete next[key]
-      return { tapeByConv: next }
+      if (!(key in s.tapeByConv) && !(key in s.tapeDeliveredSeqs)) return s
+      const tapeByConv = { ...s.tapeByConv }
+      const tapeDeliveredSeqs = { ...s.tapeDeliveredSeqs }
+      delete tapeByConv[key]
+      delete tapeDeliveredSeqs[key]
+      return { tapeByConv, tapeDeliveredSeqs }
     }),
+  tapeDeliveredSeqs: {},
+  tapeContiguousSeq: (key) => get().tapeDeliveredSeqs[key]?.cursor ?? 0,
+  noteTapeEpoch: (key, epoch) => {
+    const all = get().tapeDeliveredSeqs
+    const prev = all[key]
+    if (!epoch || prev?.epoch === epoch) return false
+    const changed = !!prev?.epoch
+    const state = changed || !prev ? { cursor: 0, ahead: new Set<number>() } : prev
+    set({ tapeDeliveredSeqs: { ...all, [key]: { ...state, epoch } } })
+    return changed
+  },
+  advanceTapeFloor: (key, floor) => {
+    const all = get().tapeDeliveredSeqs
+    const prev = all[key]
+    if (floor <= (prev?.cursor ?? 0)) return
+    const ahead = new Set([...(prev?.ahead ?? [])].filter((n) => n > floor))
+    set({ tapeDeliveredSeqs: { ...all, [key]: { ...prev, ...advanceTape(floor, ahead) } } })
+  },
+  claimTapeSeq: (key, seq) => {
+    const all = get().tapeDeliveredSeqs
+    const prev = all[key]
+    const cursor = prev?.cursor ?? 0
+    if (!Number.isSafeInteger(seq) || seq <= cursor || prev?.ahead.has(seq)) return false
+    const next = advanceTape(cursor, new Set(prev?.ahead).add(seq))
+    set({ tapeDeliveredSeqs: { ...all, [key]: { ...prev, ...next } } })
+    return true
+  },
 
   // ---- scheduled agents (issue #41) ----
   agents: [],
@@ -1125,6 +1417,21 @@ export const useAgent = create<AgentState>((set, get) => ({
     return id
   },
 
+  // #1182 review: a say event can arrive FIRST in a mirrored run (say-
+  // only output), so the mirror opens the placeholder on the say branch
+  // - outside the generic first-live-event block that registers the
+  // narration-silence marker. This wrapper opens AND registers in one
+  // step, so a say-only mirror never leaves an unmarked row that a
+  // later text frame's streaming status could narrate.
+  appendMirroredAssistantPlaceholder: (key) => {
+    const id = get().appendAssistantPlaceholder(key)
+    set((s) => ({
+      mirroredAssistantIds: [...s.mirroredAssistantIds, id],
+      mirroredOwnerByConv: { ...s.mirroredOwnerByConv, [id]: key },
+    }))
+    return id
+  },
+
   startAssistantEmissionAfterUser: (key, firstText = '') => {
     const id = genId()
     let started = false
@@ -1217,13 +1524,33 @@ export const useAgent = create<AgentState>((set, get) => ({
     }))
   },
 
-  appendTextDelta: (key, msgId, text) => {
+  trimMirroredPrefix: (key, msgId, length) =>
     set((s) => ({
       messagesByConv: {
         ...s.messagesByConv,
-        [key]: (s.messagesByConv[key] ?? []).map((m) =>
-          m.id === msgId ? { ...m, content: m.content + text } : m,
-        ),
+        [key]: (s.messagesByConv[key] ?? []).map((m) => m.id !== msgId ? m : {
+          ...m, content: m.content.slice(length),
+          toolCalls: m.toolCalls?.map((tool) => ({ ...tool,
+            contentOffset: Math.max(0, (tool.contentOffset ?? 0) - length),
+          })),
+        }),
+      },
+    })),
+  appendTextDelta: (key, msgId, text, beforeSuffix = 0) => {
+    set((s) => ({
+      messagesByConv: {
+        ...s.messagesByConv,
+        [key]: (s.messagesByConv[key] ?? []).map((m) => {
+          if (m.id !== msgId) return m
+          if (!beforeSuffix) return { ...m, content: m.content + text }
+          const at = m.content.length - beforeSuffix
+          return {
+            ...m,
+            content: m.content.slice(0, at) + text + m.content.slice(at),
+            toolCalls: m.toolCalls?.map((tool) => tool.contentOffset !== undefined && tool.contentOffset > at
+              ? { ...tool, contentOffset: tool.contentOffset + text.length } : tool),
+          }
+        }),
       },
     }))
   },
@@ -1580,15 +1907,180 @@ export const useAgent = create<AgentState>((set, get) => ({
     }))
   },
 
-  loadHistory: (convId, rows) =>
+  loadHistory: (convId, rows, opts) =>
     set((s) => {
       const key = String(convId)
       // A live run owns this buffer right now (issue #10): the in-flight
       // message isn't persisted yet, so a wholesale reload would drop it and
       // orphan every later delta. Skip — the live buffer is the truth.
       const st = s.statusByConv[key]
-      if (st === 'thinking' || st === 'running-tool') return {}
-      const next = buildMessages(rows)
+      // #1182 review round 14 (CodeRabbit, "The mirrored reply shows
+      // without its triggering prompt during the run"): the running-guard
+      // protects the LIVE buffer from a wholesale reload - but a load
+      // that CARRIES preserve ids is a MERGE, not a replace: the
+      // preserved rows ride across the rebuild, so the live buffer
+      // cannot be dropped and every later delta keeps its row. The
+      // mirror's mid-run prompt pull is exactly this shape (its first
+      // frame opens the placeholder, then the persisted rows - the
+      // triggering prompt - merge in beside it). A bare load with no
+      // preserve ids and no protected rows still skips: the guard's
+      // original protection stays for every wholesale-reload caller.
+      // A scheduled viewer may be active before any placeholder exists.
+      // An explicit empty list allows that merge, never a local takeover.
+      // #1229 review round 5: the guards are independent, and the
+      // live-ownership guard fires on ANY merge (preserveIds present).
+      // The #1229 terminal reconcile loads while the send's ownership
+      // flag is STILL set (the send's finally lifts it only after the
+      // reconcile resolves) - without an escape the reconcile's reload
+      // would be skipped and the send would settle with the live buffer
+      // instead of the persisted rows. `releaseProtected` is that
+      // escape: the caller states the run is OVER, so the buffer's
+      // live rows are stale by definition and the persisted rows
+      // replace them (the marker prune follows).
+      if (
+        s.runLiveByConv[key] &&
+        opts?.preserveIds !== undefined &&
+        !opts?.releaseProtected
+      ) {
+        return {}
+      }
+      if ((st === 'thinking' || st === 'running-tool') && opts?.preserveIds === undefined) {
+        return {}
+      }
+      let next = buildMessages(rows)
+      // #1217: the persistent fold marker is a local buffer row only - the
+      // engine persists the fold as conversation metadata (summary +
+      // watermark), never as a message row, so a reload rebuilt the buffer
+      // from message rows and the marker vanished. Reconstruct it from the
+      // durable metadata when the caller carries it: one marker at the HEAD
+      // of the buffer (the fold covers everything at/below the watermark,
+      // the rows before it), the SAME id shape the live compaction event
+      // appends (`compaction-<watermark>`), and no marker at all when the
+      // buffer already carries one (the live row wins - never a duplicate).
+      const compMeta = opts?.compaction
+      const compWatermark =
+        typeof compMeta?.watermark === 'number' && compMeta.watermark > 0
+          ? compMeta.watermark
+          : null
+      if (compWatermark !== null) {
+        const markerId = `compaction-${compWatermark}`
+        const rebuiltHasMarker = next.some((m) => m.id === markerId)
+        // A marker already in the LIVE buffer (this session's compaction
+        // event, or a previous reconstruct) carries the phase and the
+        // measured size - it wins over the bare reconstruction and rides
+        // across the rebuild at the head, never duplicated.
+        const liveMarker = rebuiltHasMarker
+          ? null
+          : (s.messagesByConv[key] ?? []).find((m) => m.id === markerId) ?? null
+        if (liveMarker) {
+          next = [liveMarker, ...next.filter((m) => m.id !== markerId)]
+        } else if (!rebuiltHasMarker) {
+          next = [
+            {
+              id: markerId,
+              role: 'system' as const,
+              content: JSON.stringify({
+                compaction: {
+                  phase: '',
+                  prompt_tokens: null,
+                  watermark: compWatermark,
+                },
+              }),
+            },
+            ...next,
+          ]
+        }
+      }
+      // #1182 review round 11 (CodeRabbit, "Preserve the current
+      // placeholder when tape reports a live run"): the reconnect
+      // reconcile's live branch carries the conversation's mirrored
+      // placeholder ids across the rebuild. A `running:true` snapshot
+      // used to replace the buffer wholesale even for a mirror whose
+      // status was still idle (a say-first run): the placeholder was
+      // dropped, curId pointed at a removed row, and every later text
+      // and tool update was silently lost. The preserved rows are
+      // appended after the persisted ones, in their previous order -
+      // the mirror's tail stays the tail until the run settles and the
+      // terminal reconcile replaces the buffer with the persisted rows.
+      // Everything downstream (the marker prune, the reuse pass) reads
+      // `next`, so the preserved rows flow through it unchanged.
+      const preserveIds = opts?.preserveIds
+      // #1182 review round 14 (CodeRabbit, "Preserve live mirrored rows
+      // when the sidebar reloads history"): the running-guard above
+      // keys on the LOCAL status, and a say-first mirror sits at idle -
+      // an ordinary sidebar history load replaces the buffer, drops the
+      // marked placeholder, and every later text frame targets a removed
+      // id (appendTextDelta finds no row, the update is lost). The
+      // conversation's MARKED mirrored rows are protected on EVERY
+      // rebuild: the marker is the protection signal (the mirror owns
+      // them until the run settles), so they ride across the merge no
+      // matter which path triggered the load. The terminal reconcile
+      // releases the protection the way it does today - its own
+      // loadHistory lands the persisted rows and the marker prune
+      // follows.
+      const ownerNow = s.mirroredOwnerByConv
+      // #1182 review round 14 (CodeRabbit, "Preserve live mirrored rows
+      // when the sidebar reloads history"): the running-guard above
+      // keys on the LOCAL status, and a say-first mirror sits at idle -
+      // an ordinary sidebar history load replaces the buffer, drops the
+      // marked placeholder, and every later text frame targets a removed
+      // id (appendTextDelta finds no row, the update is lost). The
+      // conversation's MARKED mirrored rows are protected across the
+      // rebuild - but ONLY while the conversation's run is actually
+      // live: a settled conversation (idle status, no live mirror
+      // flag) carries no protected rows, so the terminal settle's own
+      // history load prunes the marker the way it always did. A live
+      // mirror keeps its tail until the run settles; the terminal
+      // reconcile releases the markers itself before its load.
+      // #1182 review round 14 (CodeRabbit, "Preserve live mirrored rows
+      // when the sidebar reloads history"): the running-guard above
+      // keys on the LOCAL status, and a say-first mirror sits at idle -
+      // an ordinary sidebar history load replaces the buffer, drops the
+      // marked placeholder, and every later text frame targets a removed
+      // id (appendTextDelta finds no row, the update is lost). The
+      // conversation's MARKED mirrored rows are protected across the
+      // rebuild. The release condition is the load's own verdict, not
+      // the local status: `releaseProtected` is the terminal reconcile's
+      // load (the run settled - the persisted rows replace the mirrored
+      // tail and the marker prune follows); a plain reload of the SAME
+      // conversation whose rebuilt rows carry NONE of the conversation's
+      // marked ids is the settled-and-cleared shape (the mirror's tail
+      // is gone for good - the prune follows). A delayed foreign load,
+      // a poll with real rows, and a say-first mid-run load (rows present
+      // but not the marked ones yet) all keep the protection.
+      const protectedIds = (() => {
+        const marked = s.mirroredAssistantIds.filter((id) => ownerNow[id] === key)
+        if (marked.length === 0) return []
+        // The settled-and-cleared shape: the rebuilt rows carry NONE of
+        // the conversation's marked ids AND the conversation holds no
+        // live stream - the mirror's tail is gone for good (the run
+        // settled; the terminal frame's load is this very shape).
+        // Anything else - a foreign load, a poll with real rows, a
+        // say-first mid-run load - keeps the protection.
+        // The mirror's terminal verdict releases the protection: its
+        // settle loads carry `releaseProtected` (the run ended - the
+        // persisted rows replace the mirrored tail, the prune follows).
+        // Every other load keeps the protection: the local status says
+        // nothing (a say-first mirror sits idle), and a delayed foreign
+        // load or a mid-run poll must not drop the live tail.
+        if (opts?.releaseProtected) return [] as string[]
+        return marked
+      })()
+      const allPreserveIds =
+        preserveIds && preserveIds.length > 0
+          ? Array.from(new Set([...preserveIds, ...protectedIds]))
+          : protectedIds
+      if (allPreserveIds.length > 0) {
+        const prevBuf = s.messagesByConv[key] ?? []
+        const preserved = prevBuf.filter((m) => allPreserveIds.includes(m.id))
+        if (preserved.length > 0) {
+          const nextIdSet = new Set(next.map((m) => m.id))
+          next = [
+            ...next,
+            ...preserved.filter((m) => !nextIdSet.has(m.id)),
+          ]
+        }
+      }
       // #1107: the agent live-follow poll re-pulls the whole transcript every
       // 2.5 s and loadHistory used to hand MessageView a fresh object per
       // message - memo could never hit, so every message re-rendered per
@@ -1598,8 +2090,62 @@ export const useAgent = create<AgentState>((set, get) => ({
       // re-render) even when a later message changed; the array itself is
       // new only when at least one object changed.
       const prev = s.messagesByConv[key]
+      // #1182: a loadHistory rebuild REPLACES the conversation's buffer
+      // with the persisted rows, so any mirror-owned id absent from the
+      // rebuilt rows is stale (the run's terminal frame already
+      // settled it); prune it so the narration-silence marker never
+      // outlives the mirrored rows.
+      //
+      // A marker survives while its row is still in the rebuilt buffer
+      // OR in the previous one: a foreign conversation's delayed
+      // history response (rows that never contain this conversation's
+      // in-flight placeholder ids) must NOT drop the marker of a run
+      // that is still mirroring - the previous buffer carries the
+      // mirrored row until this conversation's own rebuild replaces
+      // it, and only then is the marker stale.
+      // #1182 review: the prune is SCOPED to the conversation being
+      // loaded. The old global filter dropped EVERY mirrored id the
+      // rebuilt rows did not contain - including the ids of OTHER
+      // conversations that are mirroring a run right now. A delayed
+      // history response for conversation A (its rows never contain
+      // conversation B's in-flight placeholder ids) then stripped B's
+      // narration-silence marker, and ChatPanel's effects - armed by
+      // B's streaming status - could speak B's briefing. A marker is
+      // only stale when the conversation THAT OWNS it rebuilt its own
+      // buffer without the id; foreign loads keep it.
+      const nextIds = new Set(next.map((m) => m.id))
+      const owner = s.mirroredOwnerByConv
+      // #1182 review round 11 (CodeRabbit): BOTH collections are pruned
+      // from the SAME retained-id set. The old owner loop iterated only
+      // the ids that SURVIVED the mirroredAssistantIds filter, so an id
+      // dropped there was never visited in the owner map - its entry
+      // outlived the placeholder, and every later placeholder in this
+      // conversation copied the stale entry again. One predicate, one
+      // pass: an id is kept when another conversation owns it, or this
+      // conversation's rebuilt rows still carry it.
+      const keptMirrored = s.mirroredAssistantIds.filter(
+        (id) => owner[id] !== key || nextIds.has(id),
+      )
+      const mirroredPatch: Partial<AgentState> = {}
+      if (keptMirrored.length !== s.mirroredAssistantIds.length) {
+        mirroredPatch.mirroredAssistantIds = keptMirrored
+      }
+      const keptMirroredSet = new Set(keptMirrored)
+      const keptOwner: Record<string, string> = {}
+      let ownerChanged = false
+      for (const [id, conv] of Object.entries(owner)) {
+        if (keptMirroredSet.has(id)) {
+          keptOwner[id] = conv
+        } else if (conv === key) {
+          ownerChanged = true // this conv's placeholder left the buffer
+        }
+      }
+      if (Object.keys(keptOwner).length !== Object.keys(owner).length
+          || ownerChanged) {
+        mirroredPatch.mirroredOwnerByConv = keptOwner
+      }
       if (!prev) {
-        return { messagesByConv: { ...s.messagesByConv, [key]: next } }
+        return { messagesByConv: { ...s.messagesByConv, [key]: next }, ...mirroredPatch }
       }
       // Reuse by id: when a row is appended or a coalesced block grows, the
       // messages whose content did not change keep their object identity
@@ -1624,8 +2170,8 @@ export const useAgent = create<AgentState>((set, get) => ({
         if (old.implementsPlan && !patched.implementsPlan) patched.implementsPlan = old.implementsPlan
         return patched
       })
-      if (!changed && prev.length === next.length) return {}
-      return { messagesByConv: { ...s.messagesByConv, [key]: reused } }
+      if (!changed && prev.length === next.length) return mirroredPatch
+      return { messagesByConv: { ...s.messagesByConv, [key]: reused }, ...mirroredPatch }
     }),
 }))
 

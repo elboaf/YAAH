@@ -20,6 +20,7 @@ are rejected; byte comparison accepts non-ASCII passphrases.
 
 import asyncio
 import json
+import sys
 import time
 
 import pytest
@@ -614,25 +615,18 @@ async def test_no_registered_owner_means_a_direct_call(_clean):
 
 
 async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeypatch):
-    """The M8 bridge: a request consumed on a NON-primary loop (the LAN
-    listener's) while a primary loop is captured must execute the turn
-    generator on the PRIMARY loop, with events crossing back to the
-    caller's loop - and the run must unregister cleanly at the end."""
+    """The M8 bridge, re-pinned on the cutover channel (#1203): a
+    request consumed on a NON-primary loop (the LAN listener's) while a
+    primary loop is captured must execute the turn on the PRIMARY loop -
+    the driver task is created THERE (the admission handoff) - and the
+    POST answers as soon as the admission verdict crosses back. The
+    response stream is gone; the hub carries the events."""
     import asyncio as aio
     import threading
 
+    from backend.agent import hub as hub_mod
     from backend.agent import loop as loop_mod
-    from backend.main import _bridge_run_stream
-
-    async def fake_run_agent(*_a, **_k):
-        loop_mod.register_run_loop(777)
-        try:
-            yield '{"type": "text", "text": "hi"}' + chr(10)
-            yield '{"type": "done"}' + chr(10)
-        finally:
-            loop_mod.unregister_run_loop(777)
-
-    monkeypatch.setattr("backend.main.run_agent", fake_run_agent)
+    from backend.main import app
 
     primary = aio.new_event_loop()
 
@@ -644,34 +638,100 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
     thread.start()
     monkeypatch.setattr("backend.main._primary_loop", primary)
 
-    other = aio.new_event_loop()
     owner_loop_seen: list = []
+    frames: list = []
 
-    async def fake_with_registration():
+    async def send(payload):
+        frames.append(json.loads(payload))
+
+    cid = 777
+    loop_mod._running_convs.discard(cid)
+    hub_mod.subscribe(cid, {"send": send})
+
+    async def fake_run_body(*_a, **_k):
         # mirror what the real run_agent does, but capture the loop it
         # runs on so the assertion can compare against the primary
-        loop_mod.register_run_loop(777)
         owner_loop_seen.append(aio.get_running_loop())
         try:
             yield '{"type": "done"}' + chr(10)
         finally:
-            loop_mod.unregister_run_loop(777)
+            loop_mod._running_convs.discard(cid)
 
-    async def _consume():
-        async for chunk in _bridge_run_stream(fake_with_registration()):
-            chunks.append(chunk)
+    # The seam is the INNER run body: the endpoint's factory resolves
+    # run_agent from the loop module at call time.
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_run_body)
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _always_claim_988)
+    import backend.main as mainmod
+    monkeypatch.setattr(mainmod, "_teardown_started", False)
 
-    chunks: list = []
+    from httpx import ASGITransport, AsyncClient
+
+    async def _scenario():
+        async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://127.0.0.1:8765") as c:
+            # The caller's loop is `other` - NOT the primary: the
+            # endpoint's cross-loop branch carries the admission.
+            # The budget is generous: #1229 round 6 added the
+            # claim-verdict wait AFTER the handoff publishes (bounded,
+            # request-scoped), and a loaded CI worker can push the
+            # cross-loop round trip past a tight budget - the contract
+            # is the verdict, not its latency (the lan-fast suite's
+            # budget was widened for the same reason).
+            res = await aio.wait_for(
+                c.post(f"/api/agent/{cid}",
+                       json={"message": "go", "workspace": ""}),
+                timeout=20)
+            assert res.status_code == 200, res.text
+            assert res.json() == {"run_started": True}, res.text
+            # The driver lives on the PRIMARY loop - poll the frames.
+            for _ in range(500):
+                if frames:
+                    break
+                await aio.sleep(0.01)
+
+    other = aio.new_event_loop()
+    worker_box: list = []
+
+    def _run_worker():
+        try:
+            other.run_until_complete(_scenario())
+        except BaseException as e:  # noqa: BLE001 - reported after join
+            worker_box.append(e)
+
+    worker = threading.Thread(target=_run_worker, daemon=True)
     try:
-        await aio.to_thread(other.run_until_complete, _consume())
+        worker.start()
+        # #1229 review round 16 (CodeRabbit minor): the parent's
+        # budget must exceed the worker's INNER waits (20s POST + 5s
+        # frames), or the widened POST timeout cannot protect this
+        # test under load - the parent would fail while the worker
+        # was still inside its own budget.
+        await aio.to_thread(worker.join, 30)
+        assert not worker.is_alive(),             "the worker coroutine must finish (the in-loop timeout fires)"
+        if worker_box:
+            raise worker_box[0]
     finally:
+        hub_mod.unsubscribe(cid, {"send": send})
         primary.call_soon_threadsafe(primary.stop)
         await aio.to_thread(thread.join, 5)
-        other.close()
+        if worker.is_alive():
+            worker.join(timeout=5)
+        if not other.is_running():
+            other.close()
         primary.close()
-    assert chunks and 'done' in chunks[-1]
+
+    assert frames and frames[-1]["event"]["type"] == "done", frames
     assert owner_loop_seen and owner_loop_seen[0] is primary, (
         "the run must execute on the PRIMARY loop, not the caller's")
+
+
+async def _always_claim_988(conversation_id):
+    """The seam's claim stub (the claim path is not under test here)."""
+    from backend.agent import loop as _loop_mod
+    _loop_mod._running_convs.add(conversation_id)
+    return True
 
 
 # ---- M11: image URLs carry the token as a query parameter ------------------
@@ -1230,58 +1290,17 @@ async def test_a_peer_can_still_update_unrelated_remote_keys(_clean):
     assert res.status_code == 200
 
 
-async def test_a_full_queue_disconnect_still_releases_the_run(_clean, monkeypatch):
-    """Round-3 review (4796833151): a phone disconnect while the bridge
-    queue is FULL must not strand shutdown. The pump blocks on a bounded
-    put; cancellation exits it, the queue is marked closed, and
-    _shutdown_pump reaches agen.aclose() - the generator's finally runs
-    and the run claim would release. Under the old code this exact
-    sequence hung until the timeout."""
-    import asyncio as aio
-    import threading
-
-    from backend.main import _bridge_run_stream
-
-    primary = aio.new_event_loop()
-    threading.Thread(target=primary.run_forever, daemon=True).start()
-    monkeypatch.setattr("backend.main._primary_loop", primary)
-
-    finally_ran: list = []
-
-    async def fake_agen():
-        try:
-            for i in range(5000):
-                yield f'{{"type": "text", "i": {i}}}' + chr(10)
-                await aio.sleep(0)
-        finally:
-            finally_ran.append(True)
-
-    # `other` runs ONLY via run_until_complete in a worker thread, the
-    # same pattern as the existing bridge test (a pre-running run_forever
-    # loop would reject a nested run_until_complete).
-    other = aio.new_event_loop()
-
-    async def _scenario():
-        wrapper = _bridge_run_stream(fake_agen())
-        first = await wrapper.__anext__()  # one event through the bridge
-        await aio.sleep(0.5)  # the pump floods the bounded queue and parks
-        await wrapper.aclose()  # the disconnect: teardown must NOT hang
-        return first
-
-    first = await aio.wait_for(
-        aio.to_thread(other.run_until_complete, _scenario()), timeout=10
-    )
-    assert "i" in first
-    # The bounded DONE write can take up to 0.5s before the pump unwinds;
-    # poll for the generator's finally instead of a fixed sleep.
-    for _ in range(100):
-        if finally_ran:
-            break
-        await aio.sleep(0.05)
-    assert finally_ran == [True], "the run generator must be closed"
-    primary.call_soon_threadsafe(primary.stop)
-    await aio.sleep(0.1)
-    primary.close()
+# --------------------------------------------------------------------------
+# RETIRED WITH THE MACHINERY (#1203, ADR-0036): the tail-era tests of
+# this suite pinned the per-response tap queue's saturation behavior - a
+# full queue on disconnect, and the end-of-stream sentinel surviving a
+# full queue.
+# The response stream is gone: there is no tail queue to saturate and no
+# sentinel to drop. The #1201 contract they guarded (the driver owns the
+# run; a client's absence never cancels it) is pinned by
+# test_issue_1201_server_owned_runs.py and the #1203 acceptance suite's
+# hub-read tests.
+# --------------------------------------------------------------------------
 
 
 async def test_token_less_image_get_gets_a_structured_denial(_clean, monkeypatch, tmp_path):
@@ -1348,3 +1367,5 @@ def test_heartbeat_persist_throttle_is_per_session(_clean, monkeypatch, tmp_path
     for _ in range(5):
         lan_host._persist_sessions()
     assert writes == [], "an idle heartbeat must not write"
+
+

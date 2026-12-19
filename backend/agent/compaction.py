@@ -50,11 +50,136 @@ DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS = 512
 DEFAULT_BUFFER_TOKENS = 4_096
 DEFAULT_MIN_FAILURES_TO_OPEN = 3
 DEFAULT_KEEP_FRACTION = 0.6
+# #1189: an automatic fold keeps only the MOST RECENT round and summarizes
+# every older round (the YCode keep rule). The old rule kept whole rounds
+# until a token budget of 60% of the trigger was full, and the budget was
+# spent in ESTIMATE units while the trigger is in REAL provider tokens -
+# so the fold kept ~97% of the rows, freed ~5% of the window, and left the
+# prompt still above its own trigger (owner's conversation: 232,980 real
+# tokens after the fold against a 231,782 trigger, 29,164 tokens of room).
+# One round leaves ~36,550 and frees 225,594.
+DEFAULT_KEEP_ROUNDS = 1
 # #950: the fold fires at a fraction of the effective window (a progressive
 # drip) instead of only at the ceiling. 0.90 gives a real margin before the
 # reply budget is exhausted on large windows; 1.0 reproduces the old
 # buffer-only trigger.
 DEFAULT_THRESHOLD_PERCENT = 0.90
+
+# #1188: ONE unit for every comparison - real provider tokens. The
+# trigger fires on the measured usage.prompt_tokens (REAL), so the cut
+# must spend a calibrated estimate, never a raw chars/4 guess: the
+# owner's dead conversation measured 1.43x low at the raw rate (tool-call
+# JSON is denser than prose and per-message template overhead is
+# uncounted), and the fold kept ~97% of the rows while "succeeding".
+#
+# The calibration ratio is real prompt_tokens / the local estimate of the
+# same prompt, taken from the most recent provider call that reported
+# usage (the loop stamps it). Until one exists, the conservative default
+# applies: 2 characters per token OVER-estimates the size, so an
+# unmeasured conversation folds early and never late.
+DEFAULT_CHARS_PER_TOKEN = 2.0
+# #1208 review: the unmeasured fallback multiplier for estimate_messages.
+# estimate_messages ALREADY divides characters by DEFAULT_CHARS_PER_TOKEN;
+# the old 1/2.0 here applied the conversion a SECOND time (a 4000-char row
+# estimated at ~1004 tokens instead of ~2008), so calibrated cuts retained
+# history past their budget and incremental checks under-counted growth
+# after a restart or model change. A ratio remains model-scoped: the
+# unmeasured default is the identity (the local estimate in its own unit).
+DEFAULT_RATIO = 1.0
+RATIO_MIN = 0.25
+RATIO_MAX = 8.0
+# Per-message template overhead: the provider spends tokens on every
+# message's role/framing template that the raw text does not show (the
+# owner's server measured 6.9 tokens for a 1-character message).
+PER_MESSAGE_OVERHEAD_TOKENS = 8
+# Allowance for the injected summary message when the keep budget
+# subtracts the fixed prompt cost.
+DEFAULT_SUMMARY_ALLOWANCE_TOKENS = 1_024
+# In-memory calibration registry, keyed by str(conversation_id) - the
+# same lifetime as the engine's per-conversation fold gate. No schema
+# change (the issue's spec): a restart re-establishes the ratio from the
+# next provider call that reports usage; until then the conservative
+# default applies.
+_calibrations: dict[str, tuple[float, str]] = {}
+
+
+def reset_calibrations() -> None:
+    """Drop every stored calibration ratio (test seam; restarts start
+    clean anyway)."""
+    _calibrations.clear()
+
+
+def record_ratio(conv_key, measured_prompt_tokens: int, estimate_tokens: int, model) -> None:
+    """Store real/estimate for a conversation, clamped to a safe range.
+
+    A ratio below RATIO_MIN would let the cut believe the history is far
+    smaller than it is (fold disabled); a ratio above RATIO_MAX would
+    make every fold cut maximally. One strange provider response must
+    never do either.
+    """
+    if estimate_tokens <= 0 or measured_prompt_tokens <= 0:
+        return
+    ratio = max(RATIO_MIN, min(RATIO_MAX, measured_prompt_tokens / estimate_tokens))
+    _calibrations[str(conv_key)] = (ratio, model or "")
+
+
+def get_ratio(conv_key, model=None) -> tuple[float, bool]:
+    """The stored calibration ratio for a conversation.
+
+    Returns ``(ratio, measured)``. A stamp recorded for a DIFFERENT model
+    is discarded (the tokenizer changed): the conservative default is
+    returned instead, so a ratio from another model can never mislead the
+    cut (#1188 story 16).
+    """
+    entry = _calibrations.get(str(conv_key))
+    if not entry:
+        return DEFAULT_RATIO, False
+    ratio, stamped_model = entry
+    if model is not None and stamped_model and stamped_model != model:
+        return DEFAULT_RATIO, False
+    return ratio, True
+
+
+def estimate_messages(rows) -> int:
+    """The LOCAL estimate of what ``rows`` contribute to the prompt.
+
+    One module owns the size measurement (#1188 story 19): the character
+    basis is the engine's single round renderer (``_round_text``, #966 -
+    tool-call names/arguments serialized, attachment and image markers
+    included), divided by the conservative default rate, plus the
+    per-message template overhead. Callers multiply by the conversation's
+    calibration ratio to get REAL tokens.
+    """
+    from backend.agent import compaction_engine as _engine
+
+    chars = sum(len(_engine._round_text([r])) for r in rows)
+    raw = chars / DEFAULT_CHARS_PER_TOKEN
+    return int(raw) + PER_MESSAGE_OVERHEAD_TOKENS * len(rows)
+
+
+def history_keep_budget(
+    trigger: int,
+    fixed_prompt_cost: int = 0,
+    summary_allowance: int = DEFAULT_SUMMARY_ALLOWANCE_TOKENS,
+    keep_fraction: float = 0.0,
+) -> int:
+    """The REAL-token budget the kept history may use (#1188).
+
+    ``trigger - fixed_prompt_cost - summary_allowance``, optionally spent
+    at ``keep_fraction`` (the legacy opt-in knob keeps its meaning; only
+    the UNIT of the comparison changed). The fixed prompt cost (system
+    prompt, tool schemas, tail messages) is part of every measured prompt,
+    so the history may use only what is left. Never negative, never above
+    the trigger (the #588 invariant still holds).
+    """
+    if trigger <= 0:
+        return 0
+    budget = trigger - max(0, fixed_prompt_cost) - max(0, summary_allowance)
+    if budget <= 0:
+        return 0
+    if keep_fraction and 0.0 < keep_fraction <= 1.0:
+        budget = int(budget * keep_fraction)
+    return min(budget, trigger)
 
 
 def _clamp_threshold_percent(pct: float) -> float:
@@ -78,7 +203,12 @@ class CompactionPolicy:
     output_safety_margin_tokens: int = DEFAULT_OUTPUT_SAFETY_MARGIN_TOKENS
     buffer_tokens: int = DEFAULT_BUFFER_TOKENS
     min_failures_to_open: int = DEFAULT_MIN_FAILURES_TO_OPEN
-    keep_fraction: float = DEFAULT_KEEP_FRACTION
+    # #1189: keep_fraction=0.0 (the default) means "keep the most recent
+    # `keep_rounds` rounds" - the YCode rule. A positive keep_fraction is
+    # the legacy opt-in: keep whole rounds until that fraction of the
+    # trigger is full (a token budget). One knob or the other, never both.
+    keep_fraction: float = 0.0
+    keep_rounds: int = DEFAULT_KEEP_ROUNDS
     threshold_percent: float = DEFAULT_THRESHOLD_PERCENT
 
     @classmethod
@@ -134,6 +264,24 @@ def should_compact(prompt_tokens: int, trigger: int) -> bool:
     return prompt_tokens > trigger
 
 
+def rounds_to_keep(policy: "CompactionPolicy", n_rounds: int) -> int | None:
+    """#1189: how many of the most recent rounds stay word-for-word, or
+    None when the caller must use the legacy token budget instead.
+
+    The default policy keeps exactly ONE round (the newest) however long
+    the conversation is - that is what makes a fold free real room. The
+    count is clamped so a fold can never be a no-op (keeping every round)
+    and never keeps less than one: with N rounds the fold keeps at most
+    N-1, so at least one older round is always summarized.
+    """
+    if policy.keep_fraction and 0.0 < policy.keep_fraction <= 1.0:
+        return None  # legacy opt-in: keep up to a token budget
+    if n_rounds <= 1:
+        return max(1, n_rounds)  # nothing older to fold; the caller reports it
+    k = int(policy.keep_rounds or DEFAULT_KEEP_ROUNDS)
+    return max(1, min(k, n_rounds - 1))
+
+
 def keep_budget(
     trigger: int,
     keep_fraction: float = DEFAULT_KEEP_FRACTION,
@@ -148,6 +296,9 @@ def keep_budget(
     allow, clamp the keep so it never exceeds the trigger -- otherwise the
     "preserve verbatim" window would be larger than the whole prompt the
     compaction is meant to shrink.
+
+    #1189: only used when the owner opts in with a positive keep_fraction.
+    The default fold uses ``rounds_to_keep`` instead.
     """
     if trigger <= 0:
         return 0

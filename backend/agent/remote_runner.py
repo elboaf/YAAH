@@ -32,6 +32,7 @@ import asyncio
 import json
 import logging
 import secrets
+import threading
 import time
 from typing import AsyncIterator
 
@@ -240,9 +241,190 @@ async def run_remote_turn(
             owner_id, conversation_id, user_text, workspace,
             model_override, effort_override,
         ):
+            # #1182 review (Major) predicted this landing: the tap for
+            # a remote turn must use an OWNER-QUALIFIED hub key end to
+            # end (never the bare remote id, which would int()-coerce
+            # into LOCAL conversation 7 and leak across owners). #1203
+            # landed it in the DRIVER below (start_remote_server_turn):
+            # every event fans out under hub.remote_hub_key(owner, conv)
+            # and records on the tape's same qualified key. This
+            # generator stays transport-agnostic - it yields lines; the
+            # driver decides where they travel.
             yield event
     finally:
         await remote_runs.release(owner_id, conversation_id)
+
+
+# ---- #1201/#1202/#1203 (ADR-0036): server-task ownership for remote turns --
+# The endpoint admits the turn, starts a driver task that consumes it to
+# completion, and returns {"run_started": True} - there is NO response
+# stream (#1203, ADR-0036 decision 3). The driver fans every event to
+# the run event hub under the OWNER-QUALIFIED key ("remote:<owner>:<conv>",
+# hub.remote_hub_key - the qualified shape #1182's review demanded and
+# the bare remote id must never take) and records it on the conversation's
+# tape under the SAME qualified key, so a client that misses a live frame
+# catches up over REST and socket and catch-up share one sequence.
+#
+# A client disconnect cannot touch the run any more (there is no response
+# to cancel): the claim releases and the durable commit runs inside the
+# turn's own finally, on the driver task (#1202), and the events keep
+# flowing to every subscriber of the qualified key.
+#
+# The #1201/#1202 per-response tap queues are GONE: the hub + tape
+# replaced them as the delivery channel, and the saturated-tail machinery
+# they carried (overflow markers, owed-signal drains, retired taps,
+# run-scoped tokens) has no consumer once no response reads a queue.
+
+
+def start_remote_server_turn(
+    owner_id: str,
+    conversation_id: str,
+    user_text: str,
+    workspace: str = "",
+    model_override: str = "",
+    effort_override: str | None = None,
+    # Test seam: inject the turn generator factory (the production path
+    # always uses run_remote_turn). Kept as a parameter - not a module
+    # attribute - so module-level stubs cannot leak across tests.
+    _turn_factory=None,
+    pre_armed: dict | None = None,
+) -> asyncio.Task | None:
+    """Own one remote-owned turn on the server and return the driver task.
+
+    Returns ``None`` when the shutdown gate closed between the caller's
+    admit() and the driver publish (#1223 review round 3 bot follow-up):
+    publish_driver re-checks the gate under the registry lock and refuses
+    (claim popped, the not-yet-started task cancelled). The caller must
+    then refuse cleanly with the shutdown status instead of reporting a
+    run that will not start.
+
+    The caller has already claimed the slot (admit); the runner is
+    invoked with claimed=True and releases exactly once in its own
+    finally - on the driver task, never on request cancellation.
+
+    ``pre_armed`` is the endpoint's tape buffer (armed right after the
+    admit, before this call): the closing window between the claim and
+    the driver's first step is then invisible to a tape poll - the
+    buffer exists and reads running from the moment of admission. When
+    None the driver arms its own buffer on its first step.
+    """
+    from backend.agent import hub as hub_mod
+    from backend.agent import scheduler as scheduler_mod
+
+    loop = asyncio.get_running_loop()
+    hub_key = hub_mod.remote_hub_key(owner_id, conversation_id)
+    # Late binding: the module attribute is read at CALL time, so a
+    # monkeypatched run_remote_turn (the existing suites' seam) is seen.
+    def _default_factory(*args, **kwargs):
+        return run_remote_turn(*args, **kwargs)
+
+    turn_factory = _turn_factory or _default_factory
+
+    async def _drive() -> None:
+        # Arm this run's tape buffer under the qualified key - the SAME
+        # machinery the local loop uses (arm on claim, append with the
+        # identity-checked expected buffer, settle in the finally). The
+        # endpoint pre-arms when it can (admit-adjacent), so the arm
+        # here is the fallback, not the usual path.
+        own_tape = pre_armed or scheduler_mod.rearm_interactive_tape(hub_key)
+        # The turn reads its cancel signal from the claim registry itself
+        # (remote_runs.cancel_event): the endpoint claimed BEFORE starting
+        # this driver, so the registry's event belongs to THIS turn - an
+        # explicit cancel endpoint hits it directly, no mirroring needed.
+        agen = turn_factory(
+            owner_id, conversation_id, user_text, workspace,
+            model_override=model_override,
+            effort_override=effort_override,
+            claimed=True,
+        )
+        try:
+            async for line in agen:
+                # Record before publishing so socket and catch-up share
+                # the same sequence - the local loop's exact discipline.
+                try:
+                    payload = json.loads(line)
+                except (ValueError, TypeError):
+                    payload = None
+                if isinstance(payload, dict) and scheduler_mod._tape_append(
+                    hub_key, payload, expected=own_tape
+                ):
+                    hub_mod.fanout_line(
+                        hub_key, {**payload, "tape_seq": own_tape["seq"]})
+                else:
+                    hub_mod.fanout_line(hub_key, line)
+        except BaseException as e:
+            # An unexpected driver failure reaches every subscriber as a
+            # normal error event (the mirror's terminal branch settles on
+            # it; `fatal` marks a driver-level failure, not a turn-body
+            # error the turn already delivered). Cancellation
+            # (lifecycle/explicit stop) is NOT an error and stays quiet.
+            if not isinstance(e, asyncio.CancelledError):
+                _err = {
+                    "type": "error",
+                    "message": f"{type(e).__name__}: {e}",
+                    "fatal": True,
+                }
+                # #1229 review: record the fatal error on the driver's
+                # OWN tape before publishing, so a catch-up reader that
+                # missed the live frame still sees the failure outcome
+                # (identity-guarded - never write into a successor's
+                # buffer; a driver that died before the arm has no
+                # buffer and stays hub-only).
+                if own_tape is not None and scheduler_mod._tape_append(
+                    hub_key, _err, expected=own_tape
+                ):
+                    hub_mod.fanout_line(
+                        hub_key, {**_err, "tape_seq": own_tape["seq"]})
+                else:
+                    hub_mod.fanout_line(hub_key, _err)
+            raise
+        finally:
+            # Settle the qualified buffer: events stay readable for
+            # catch-up, the running flag clears (the next run re-arms).
+            # #1229 review: identity-guarded - a successor that claimed
+            # this conversation in the window between the claim release
+            # and this settlement has already re-armed its own buffer,
+            # and must not be retired by the predecessor's cleanup.
+            scheduler_mod.settle_interactive_tape(hub_key, expected=own_tape)
+
+    task = loop.create_task(_drive())
+    # #1223 review (Major): record the driver on the claim so shutdown
+    # settlement can find it - the endpoint discards its handle, and a
+    # remote client that disconnected before the durable commit must not
+    # race the service teardown. Cooperative stop first (the claim's
+    # cancel event), raw cancel as the bounded-window backstop.
+    #
+    # #1223 review round 3 (Major): the publish takes the registry's
+    # lock (publish_driver), synchronously after the endpoint's admit()
+    # - no await between admission and here. The settlement's gate
+    # flip + snapshot run behind the same lock, so the driver either
+    # lands before the snapshot (settlement settles it) or the
+    # admission refused (gate closed) - never in between.
+    #
+    # #1223 round-3 follow-up (test-shape): the suite stubs
+    # runner_mod.remote_runs with a shim that has no publish_driver;
+    # a missing method must never kill the driver (settlement skips a
+    # None task anyway - the production shape is best-effort).
+    _publish = getattr(remote_runs, "publish_driver", None)
+    if _publish is not None and not _publish(owner_id, conversation_id, task, loop):
+        # #1223 review round 3 (bot follow-up, Major): the registry
+        # refused the publish - the shutdown gate closed between the
+        # caller's admit() and here (publish_driver re-checks the gate
+        # under its lock, pops the claim and cancels the not-yet-
+        # started task, so nothing else releases the claim). Refuse:
+        # no driver, no run started. The caller answers the shutdown
+        # status; a pre-armed tape buffer is retired so it never reads
+        # as a live run.
+        if pre_armed is not None:
+            # #1229 review: identity-guarded - only retire the buffer
+            # THIS publish refused, never a successor's rearm.
+            scheduler_mod.settle_interactive_tape(hub_key, expected=pre_armed)
+        return None
+    # Surface driver failures once (a failed turn already yields its own
+    # error event; this only keeps an unexpected exception from logging
+    # as "never retrieved" at GC time).
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    return task
 
 
 async def _run_claimed(

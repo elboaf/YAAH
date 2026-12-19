@@ -23,12 +23,14 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from backend.agent import model_client
 from backend.agent import slotcache
+from backend.db import database as database
 from backend.agent import extract as extract_mod
 from backend.agent import verify
 from backend.agent import compaction as _compaction_mod
@@ -36,6 +38,7 @@ from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
 from backend.agent import goal as goal_mod
+from backend.agent import loop_guard as _loop_guard
 from backend.agent.config import load_config, save_config
 from backend.agent.imagedata import load_data_url
 from backend.agent import skills as skill_registry
@@ -77,6 +80,7 @@ from backend.db.database import (
     get_conversation_meta,
     get_db,
     get_last_user_message,
+    get_message_rows_lazy,
     get_messages,
     set_conversation_usage,
     touch_updated_at,
@@ -1093,6 +1097,17 @@ def _default_system_prompt(workspace: str = "") -> str:
 # Per-conversation cancellation flags checked between model/tool steps.
 _cancel_events: dict[int, asyncio.Event] = {}
 
+# #1222 review (Major): a Stop that lands BEFORE the run registers its
+# cancel event (the window between prompt save and first-step
+# registration) used to find no event - cancel_agent returned ok:true
+# while the run sailed on, and under #1201 the UI's stream abort only
+# detaches the tail, so nothing stopped the run at all. The server-run
+# driver's own event (start_server_run) covers the window from driver
+# start; this set covers the gap until the run takes over. Keyed per
+# conversation, one-way: a Stop before admission stops the run; the
+# event is never cleared here (the run's own lifecycle pops its entries).
+_pre_admission_stops: set[int] = set()
+
 # ---- owner-loop registry (#988 review M8) -----------------------------------
 # With the LAN thin client, shared agent state can be touched from TWO
 # event loops: the desktop's (primary server) and the LAN listener's
@@ -1121,6 +1136,25 @@ def register_run_loop(conversation_id: int) -> None:
 
 def unregister_run_loop(conversation_id: int) -> None:
     _run_loops.pop(conversation_id, None)
+
+
+def _signal_claim_verdict(claim_verdict, claim_verdict_set) -> None:
+    """#1229 review round 8 (bot follow-up): release the endpoint's
+    claim-verdict signal SAFELY from the run's loop.
+
+    The Event belongs to the REQUEST's loop (the endpoint created it
+    there); a LAN-served request's run executes on the PRIMARY loop.
+    A raw ``claim_verdict.set()`` from the foreign loop touches the
+    waiter futures without the owning loop's thread-safe door - no
+    guaranteed prompt wake-up, and asyncio debug mode can raise. When
+    the endpoint supplied the marshal (``claim_verdict_set``, built
+    with the request loop), the set crosses through it
+    (call_soon_threadsafe on the owning loop); same-loop callers leave
+    it None and the direct set stays."""
+    if claim_verdict_set is not None:
+        claim_verdict_set()
+    else:
+        claim_verdict.set()
 
 
 def marshal_shared(conversation_id: int, fn, *args) -> None:
@@ -1197,7 +1231,6 @@ def _marshal_run(fn, args) -> None:
 # two streams into one chat, so it is rejected.
 _running_convs: set[int] = set()
 
-
 def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
 
@@ -1237,6 +1270,149 @@ async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
 # Pending ask_user calls: "conversation_id:call_id" -> Future carrying the
 # user's answer text. Resolved by the /answer API endpoint.
 _pending_answers: dict[str, asyncio.Future] = {}
+
+# #1205 review round 1 (CodeRabbit, "the remote skip also excludes local
+# calls sharing the conversation number"): the OWNER of each pending
+# future, keyed by the SAME "conversation_id:call_id" key _pending_answers
+# uses (None for a local wait, the owner_id for a remote-owned one). The
+# budget-park sweep reads it per call, so a stale LOCAL future is not
+# skipped just because a live remote wait shares the conversation's
+# numeric id - the two registries alone cannot tell ownership per call.
+# Written where the future is registered, popped in the same finallys.
+_pending_answer_owners: dict[str, str | None] = {}
+
+# Sentinel for "no ownership entry exists for this key" - distinct from a
+# recorded None (a local wait), so the budget-park sweep can tell an older
+# registration path apart from a known-local call.
+_MISSING_OWNER = object()
+
+# #1182 review round 14 (CodeRabbit, "Restore an unanswered question when
+# a client subscribes mid-run"): the pending question's REGISTRATION data
+# (call_id + args), keyed by conversation id. A future carries only the
+# answer; a mid-run subscriber hydrates its question card from this
+# (the tape snapshot ships it) - the question's tool_start can fall
+# below the client's catch-up cursor, so the live stream never shows it.
+# The answer itself never lives here: the entry is written at
+# registration and dropped when the wait ends (answered, cancelled, or
+# run over), so a snapshot can never replay a question that has a
+# result.
+#
+# #1182 review round 14 (independent verification, "Isolate the
+# registrations"): the key carries the OWNER. A remote-owned turn asks its
+# question through the same _wait_answer with the remote conversation's
+# numeric id and an owner_id - keyed by the id alone it collided with the
+# LOCAL conversation of the same number, so a remote question overwrote (or
+# was served as) the local one in the local tape snapshot. Local turns key
+# on None; the snapshot reads ONLY the local key, because the tape is a
+# local-conversation surface (remote live-follow is #1183).
+_pending_question_args: dict = {}
+_LOCAL_OWNER = None
+
+
+def _pending_question_key(conversation_id, owner_id) -> tuple:
+    """The hydration record's key: (owner, conversation). Conversation ids
+    are numeric, but the tape layer is keyed by whatever the caller holds
+    (tests use strings) - the record rides the caller's own key type."""
+    try:
+        conv = int(conversation_id)
+    except (TypeError, ValueError):
+        conv = conversation_id
+    return (_LOCAL_OWNER if owner_id is None else owner_id, conv)
+
+
+def note_pending_question(
+    conversation_id, call_id: str, args: dict, owner_id: str | None = None,
+    tape_seq: int | None = None,
+    kind: str = "ask_user",
+    tool: str | None = None,
+) -> None:
+    """Record a run's pending gate registration for mid-run hydration.
+
+    `kind` names the lane: "ask_user" (the default, unchanged),
+    "approval" (an ask-mode tool approval, `tool` = the tool name), or
+    "plan" (an exit_plan plan approval). #1229 review round 16
+    (CodeRabbit, main.py:1775): the approval gates never carried a
+    hydration record, so a client that missed the approval_request
+    frame recovered no card and the run parked with nothing to
+    answer.
+
+    #1229 review round 6: `tape_seq` is the sequence of the ask frame
+    that registered this question - a recovery read landing later must
+    never regress the card to an OLDER question than the hub already
+    delivered (the client compares the two)."""
+    rec = {"call_id": call_id, "args": args}
+    # The default lane omits the field: the wire shape of an ask_user
+    # record stays byte-identical to the pre-round-16 contract (the
+    # 1182 hydration suite pins it by exact equality).
+    if kind != "ask_user":
+        rec["kind"] = kind
+    if tool is not None:
+        rec["tool"] = tool
+    if tape_seq is not None:
+        rec["tape_seq"] = tape_seq
+    _pending_question_args[_pending_question_key(conversation_id, owner_id)] = rec
+
+
+def clear_pending_question(
+    conversation_id, call_id: str | None = None, owner_id: str | None = None,
+) -> None:
+    """Drop a conversation's pending-question record (the wait ended)."""
+    key = _pending_question_key(conversation_id, owner_id)
+    if call_id is None:
+        # No call_id given: the LOCAL record always goes, and so does every
+        # remote-owner record for this conversation (a cleanup seam - an
+        # owner-qualified key is not derivable from the id alone, and a
+        # leaked remote record must not outlive a test or a teardown).
+        for k in [k for k in _pending_question_args if k[1] == key[1]]:
+            _pending_question_args.pop(k, None)
+        return
+    rec = _pending_question_args.get(key)
+    if rec is not None and rec.get("call_id") == call_id:
+        _pending_question_args.pop(key, None)
+
+
+def pending_question_snapshot(conversation_id, owner_id: str | None = None) -> dict | None:
+    """The conversation's pending ask_user registration, or None.
+    Read by the tape snapshot for mid-run subscribers (round 14).
+
+    #1203: the default reads ONLY the local key - a remote-owned turn's
+    registration never leaks into a local conversation's snapshot (it
+    belongs to another owner's conversation with the same number). The
+    remote tape route passes the OWNER explicitly to read its own
+    owner-qualified record."""
+    rec = _pending_question_args.get(
+        _pending_question_key(
+            conversation_id,
+            _LOCAL_OWNER if owner_id is None else owner_id,
+        )
+    )
+    if rec is None:
+        return None
+    # #1229 review round 16: approval/plan registrations share this
+    # dict but ride the snapshot's OWN field - a question card must
+    # never hydrate from an approval record (and vice versa).
+    if rec.get("kind", "ask_user") != "ask_user":
+        return None
+    return dict(rec)
+
+
+def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | None:
+    """#1229 review round 16: the conversation's pending APPROVAL or
+    PLAN gate registration (kind "approval" or "plan"), or None when
+    no approval gate is held (or the held record is an ask_user
+    question). Same owner-qualified key discipline as
+    pending_question_snapshot."""
+    rec = _pending_question_args.get(
+        _pending_question_key(
+            conversation_id,
+            _LOCAL_OWNER if owner_id is None else owner_id,
+        )
+    )
+    if rec is None:
+        return None
+    if rec.get("kind", "ask_user") == "ask_user":
+        return None
+    return dict(rec)
 
 # Owner-qualified ask_user waits: (owner_id, conversation_id) pairs currently
 # parked on a future awaiting the user's answer. Kept SEPARATE from
@@ -1310,7 +1486,8 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
 
 async def _wait_answer(
     conversation_id: int, call_id: str, cancel_ev: asyncio.Event,
-    owner_id: str | None = None,
+    owner_id: str | None = None, args: dict | None = None,
+    kind: str = "ask_user", tool: str | None = None,
 ) -> asyncio.Future:
     """Register a pending-answer future and block until the user resolves it
     (POST /answer) or the run is cancelled. The stream stays open and other
@@ -1325,6 +1502,39 @@ async def _wait_answer(
     key = f"{conversation_id}:{call_id}"
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _pending_answers[key] = fut
+    # #1205 review round 1: record ownership per pending call, so the
+    # budget-park sweep can tell a remote wait from a stale local call
+    # that happens to share the conversation's numeric id.
+    _pending_answer_owners[key] = owner_id
+    # #1182 round 14: the registration data for mid-run hydration (the
+    # tape snapshot ships it; the answer never lives here). Remote-owned
+    # waits register under their OWNER-qualified key (#1182 independent
+    # verification): the local tape snapshot reads only the local key, so
+    # a remote question never surfaces as the local conversation's (the
+    # remote live-follow itself is deferred to #1183).
+    if args:
+        # #1229 review round 6: the registration carries the tape
+        # sequence of the ask frame (the run's tap stamps it before the
+        # hub fan-out; the snapshot's cursor is the same sequence) so a
+        # delayed recovery read can never regress the card to an older
+        # question. #1229 review round 6 (bot follow-up): the lookup is
+        # on the RUN's own tape key - a remote-owned turn's buffer lives
+        # under the owner-qualified hub key, not the bare conversation
+        # id (the same key the snapshot reads for pending_question).
+        try:
+            from backend.agent import scheduler as _sched_pq
+            if owner_id is not None:
+                from backend.agent import hub as _hub_pq
+                _tape_key = _hub_pq.remote_hub_key(owner_id, conversation_id)
+            else:
+                _tape_key = conversation_id
+            with _sched_pq._tape_lock:
+                _buf = _sched_pq._tape_buffers.get(_tape_key)
+                _pq_seq = _buf["seq"] if _buf is not None else None
+        except Exception:  # noqa: BLE001 - the seq is a guard, never fatal
+            _pq_seq = None
+        note_pending_question(conversation_id, call_id, args, owner_id,
+                              tape_seq=_pq_seq, kind=kind, tool=tool)
     parked = (owner_id, str(conversation_id)) if owner_id is not None else None
     if parked is not None:
         _remote_pending_answers.add(parked)
@@ -1345,6 +1555,15 @@ async def _wait_answer(
     finally:
         cancel_task.cancel()
         _pending_answers.pop(key, None)
+        # #1205 review round 1: the ownership record leaves with the
+        # future - every exit path pops both, or the sweep's per-call
+        # ownership check would read a stale owner for a later call.
+        _pending_answer_owners.pop(key, None)
+        # #1182 round 14: the wait ended (answered, cancelled, or run
+        # over) - the hydration record goes with it, so a snapshot can
+        # never replay a question that has a result. Same owner-qualified
+        # key it was registered under.
+        clear_pending_question(conversation_id, call_id, owner_id)
         if parked is not None:
             _remote_pending_answers.discard(parked)
         if not fut.done():
@@ -1370,7 +1589,7 @@ async def _ask_user(
     turn so backend_pending_running_convs can report it (issue #457)."""
     try:
         fut = await _wait_answer(
-            conversation_id, call_id, cancel_ev, owner_id=owner_id
+            conversation_id, call_id, cancel_ev, owner_id=owner_id, args=args
         )
     except asyncio.CancelledError as exc:
         # Stream teardown (cancel_ev not set) propagates; user stop
@@ -1381,11 +1600,317 @@ async def _ask_user(
     return {"answer": fut.result()}
 
 
+# #1223 review (Minor): the per-run cancel reservation. The endpoint
+# reserves a run's cancel signal BEFORE the run's first await; a Stop
+# landing in the admission window sets that exact object, and the run
+# adopts it as its own cancel signal when it registers. Keyed by
+# conversation; the reservation lives for one run and is dropped when
+# the run adopts it (its lifecycle finally pops the run's own event).
+_reserved_cancel_events: dict[int, asyncio.Event] = {}
+
+
+def cancel_event_for_run(conversation_id: int) -> asyncio.Event:
+    """Reserve (or reuse) the cancel signal for this conversation's next
+    run. Called by the endpoint BEFORE the first await of the run body:
+    a Stop between the reservation and the run's registration hits the
+    event directly instead of a marker the run might never read."""
+    ev = _reserved_cancel_events.get(conversation_id)
+    if ev is None:
+        ev = asyncio.Event()
+        _reserved_cancel_events[conversation_id] = ev
+    return ev
+
+
+def _drop_reserved_cancel(conversation_id: int,
+                          ev: "asyncio.Event | None") -> None:
+    """Drop a run's reserved cancel signal when the run NEVER STARTED
+    (#1223 round-3 follow-up): a refused admission (lease-held or busy)
+    returns before the claimed body's finally - the pop that kills the
+    reservation with a COMPLETED run never runs. IDENTITY-GUARDED: only
+    when the dict still holds THIS run's event - a concurrent caller's
+    newer reservation must survive a stale refusal's cleanup."""
+    if ev is not None and _reserved_cancel_events.get(conversation_id) is ev:
+        _reserved_cancel_events.pop(conversation_id, None)
+
+
 def cancel_agent(conversation_id: int):
-    """Request cancellation of a running agent turn for this conversation."""
+    """Request cancellation of a running agent turn for this conversation.
+
+    #1222 review (Major): a Stop with NO registered event is not a
+    no-op. Two server-owned signals cover the windows before the run's
+    own event exists: the server-run driver's event (installed by
+    start_server_run BEFORE the run's first step) and, when even the
+    driver has not started, a pre-admission stop marker the run reads at
+    its cancel-event registration. The endpoint keeps returning ok - the
+    request is honoured, not refused.
+
+    #1223 review (Minor): a RESERVED run signal (endpoint reservation,
+    before the claim) outranks the marker - the run adopts its reserved
+    event, so setting it directly closes the marker's discard window.
+    """
     ev = _cancel_events.get(conversation_id)
     if ev is not None:
         marshal_shared(conversation_id, ev.set)
+        return
+    reserved = _reserved_cancel_events.get(conversation_id)
+    if reserved is not None:
+        marshal_shared(conversation_id, reserved.set)
+        return
+    driver_ev = server_run_event(conversation_id)
+    if driver_ev is not None:
+        marshal_shared(conversation_id, driver_ev.set)
+        return
+    _pre_admission_stops.add(conversation_id)
+
+
+# ---- #1201 (ADR-0036): the server-task run driver --------------------------
+# Interactive runs belong to the SERVER, not to an HTTP request. The
+# endpoint starts a driver task that consumes the run to completion (or
+# park); the HTTP stream is a disposable tail that attaches to the run's
+# events and detaches on client disconnect WITHOUT touching the run. The
+# claim-release discipline in run_agent's nested finally is unchanged -
+# what changed is the trigger: the task ends on completion, park,
+# explicit cancel, or lifecycle (shutdown / conversation deletion), never
+# on network silence.
+#
+# The registry is keyed by conversation and holds the driver task plus
+# its cancel event. Entries survive a completed run until the next claim
+# replaces them, so a late tail attach can still resolve the event.
+_server_runs: dict[int, dict] = {}
+
+
+class _RunRefusedSentinel:
+    """The refusal signal for start_server_run's non-task verdicts."""
+    __slots__ = ("kind",)
+
+    def __init__(self, kind: str):
+        self.kind = kind
+
+    def __repr__(self):
+        return f"<RUN_{self.kind}>"
+
+
+RUN_BUSY = _RunRefusedSentinel("BUSY")
+RUN_SHUTTING_DOWN = _RunRefusedSentinel("SHUTTING_DOWN")
+
+
+def server_run_event(conversation_id: int) -> asyncio.Event | None:
+    """The current driver task's cancel event, if a driver exists."""
+    entry = _server_runs.get(conversation_id)
+    return entry["event"] if entry else None
+
+
+def server_run_task(conversation_id: int) -> asyncio.Task | None:
+    entry = _server_runs.get(conversation_id)
+    return entry["task"] if entry else None
+
+
+def start_server_run(conversation_id: int, source,
+                     entry_out: dict | None = None) -> asyncio.Task | object:
+    """Own one run on the server: consume ``source`` to completion in a
+    driver task and return the task.
+
+    ``entry_out`` (optional, #1229 review round 6): the run's OWN
+    registry entry dict, handed back SYNCHRONOUSLY before this returns.
+    The run body (run_agent) fills the entry's ``tape`` handle with its
+    armed buffer through THIS dict, so the connection survives the
+    registry's own re-publishes - a previous shape read the buffer out
+    of a per-invocation dict the driver never saw, so the handle stayed
+    None and the fatal branch stayed hub-only.
+
+    Returns ``RUN_BUSY`` (a competing run holds the conversation) or
+    ``RUN_SHUTTING_DOWN`` (the teardown gate closed) instead of a task
+    when the run is refused - the caller answers with the matching HTTP
+    status (409 / 503); a refused verdict is never a successful start.
+
+    ``source`` is an async iterator (the run generator) OR an async
+    factory returning one - a factory is needed when the generator must
+    be CREATED on the driver's loop (claim/registration side effects).
+
+    The task's cancel event is installed BEFORE the first step of the run,
+    so an immediate /cancel lands on the event the run will read (the run
+    registers its own cancel event at its first step and would otherwise
+    clobber it). Cancellation of THIS task is the explicit/lifecycle
+    teardown path: it propagates into the generator, whose nested finally
+    releases the claim unconditionally (#1056 discipline).
+
+    The registry entry is published SYNCHRONOUSLY (before this returns),
+    so a cross-loop caller that starts the driver via call_soon_threadsafe
+    still holds the exact task for its completion handle - #1222 review:
+    a missing/lagging registry entry must never be read as completion.
+
+    #1223 review (Major, residual): a driver published DURING shutdown
+    settlement escapes it - the snapshot was already taken, so nothing
+    cancels or awaits it. start_server_run now checks the teardown gate
+    BEFORE publishing: a late caller is REFUSED with RUN_SHUTTING_DOWN
+    and no task is created at all (a never-scheduled dummy task is
+    indistinguishable from a started run at the endpoint - the POST
+    would answer run_started for a run that never started).
+    """
+    loop = asyncio.get_running_loop()
+    # #1223 review (Major, residual): refuse admission during shutdown
+    # settlement - a driver published after the snapshot is never
+    # cancelled or awaited by this shutdown pass. The gate lives in
+    # main (the shutdown owner); a missing module attribute means "not
+    # tearing down" (the pre-gate shape).
+    try:
+        from backend.main import teardown_started as _teardown_started
+        _shutting_down = _teardown_started()
+    except Exception:  # noqa: BLE001 - gate lookup must never kill the run
+        _shutting_down = False
+    if _shutting_down:
+        # Refuse WITHOUT creating a task: the generator chain is never
+        # created, nothing is published, and the endpoint's verdict
+        # checks are the only channel that can carry the refusal (the
+        # response stream is gone - #1203).
+        return RUN_SHUTTING_DOWN
+    # #1223 review (Minor): the slot is RESERVED before the task is
+    # scheduled. Two concurrent POSTs for one conversation can both pass
+    # the endpoint's running check.
+    #
+    # #1203 (ADR-0036): the second caller is REFUSED, not adopted. The
+    # old tail shape "adopted" the live task so the loser's stream could
+    # ride the winner's run - with the response stream gone (#1203) there
+    # is nothing to ride: an adopted prompt would never be consumed and
+    # would silently vanish. RUN_BUSY is the refusal signal; the
+    # endpoint answers 409 (the same status its early running-check
+    # uses), and the winner's driver survives untouched.
+    entry = _server_runs.get(conversation_id)
+    if entry is not None and not entry["task"].done():
+        return RUN_BUSY
+    event = asyncio.Event()
+    # #1229 review: run_agent fills this once it arms the run's tape;
+    # the driver's fatal-error path records the failure on THAT buffer
+    # (identity-guarded). A run that dies before the arm stays
+    # hub-only (no tape handle).
+    _tape_ref: dict = {}
+
+    async def _drive() -> None:
+        # A callable factory (not itself an async iterator) is CALLED on
+        # the driver's loop; a bare async generator/iterator is consumed.
+        # (A separate name: rebinding the closure parameter would make it
+        # a local for the whole function - UnboundLocalError.)
+        agen = source() if (callable(source) and not hasattr(source, "__aiter__")) else source
+        _failed = False
+        try:
+            async for _ in agen:
+                if event.is_set():
+                    # An explicit cancel arrived before the run registered
+                    # its own event. The old shape broke here: the driver
+                    # retired while the run's cleanup (claim release,
+                    # terminal event) had not happened yet, and a break
+                    # never advances or closes the source. #1223 review
+                    # (Major): keep CONSUMING - the run reads this event
+                    # at its step boundaries and unwinds on its own terms,
+                    # emitting its terminal event and running its finallys
+                    # to completion. The iteration ends on the generator's
+                    # own StopAsyncIteration; a run that never observes the
+                    # event is bounded by the driver task's cancellation
+                    # (shutdown / explicit stop), which propagates through
+                    # the generator exactly like the old break did.
+                    marshal_shared(conversation_id, event.set)
+        except BaseException as e:
+            # An unexpected driver failure reaches every subscriber as a
+            # normal error event - the same shape the remote driver emits
+            # (remote_runner._drive). The run's OWN error path delivers
+            # its terminal error INSIDE the generator; this branch only
+            # catches failures the generator never got to report (a
+            # broken factory, an error raised outside the run body), so
+            # the subscribers are not left waiting on a terminal event
+            # that will never come. Cancellation (lifecycle/explicit
+            # stop) is NOT an error and stays quiet.
+            _failed = not isinstance(e, asyncio.CancelledError)
+            if _failed:
+                from backend.agent import hub as hub_mod
+                _err = {
+                    "type": "error",
+                    "message": f"{type(e).__name__}: {e}",
+                    "fatal": True,
+                }
+                # #1229 review: record the fatal error on the run's OWN
+                # tape BEFORE publishing it, so a catch-up reader that
+                # missed the live frame still sees the failure outcome
+                # (identity-guarded: never write into a successor's
+                # buffer - the run may have died before the tape was
+                # armed, or been replaced after it was).
+                from backend.agent import scheduler as _sched_err
+                # The registry entry is re-read at failure time: the
+                # run's arm (run_agent's first steps) filled its tape
+                # handle through the entry OBJECT start_server_run
+                # handed back - the re-publish keeps the same object.
+                _own = _server_runs.get(conversation_id, {}).get("tape")
+                if _own is not None and _sched_err._tape_append(
+                    conversation_id, _err, expected=_own
+                ):
+                    hub_mod.fanout_line(
+                        conversation_id, {**_err, "tape_seq": _own["seq"]})
+                else:
+                    hub_mod.fanout_line(conversation_id, _err)
+            raise
+        finally:
+            # #1223 review (Major, residual): CLOSE the owned iterator
+            # chain before retiring. A cancellation landing while the
+            # run is suspended at a yield leaves the generator chain
+            # (the tail factory's wrapper around the run generator)
+            # un-closed: its finallys - the claim release, the terminal
+            # event - run only at GC time, so the claim can release
+            # LATER than the driver's retirement. aclose() drives the
+            # chain's own finallys NOW, on the driver's own terms.
+            close = getattr(agen, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001 - teardown best-effort
+                    # Teardown is best-effort: a generator that refuses
+                    # to close (already closed, or raising in its
+                    # finally) must not replace the driver's outcome.
+                    pass
+            # Drop the entry only if no newer driver replaced it.
+            if _server_runs.get(conversation_id, {}).get("task") is asyncio.current_task():
+                _server_runs.pop(conversation_id, None)
+            # #1203 gap (parity with the remote driver): a driver that
+            # failed OUTSIDE the run's own event path must still settle
+            # the tape, or the buffer reads "running" forever and every
+            # catch-up poll sees a live run that no longer exists. The
+            # run's own finally already settled it on the normal path -
+            # settle_interactive_tape is idempotent (a settled buffer's
+            # owner tag is not "interactive", so it is left alone).
+            if _failed:
+                from backend.agent import scheduler as scheduler_mod
+                scheduler_mod.settle_interactive_tape(conversation_id)
+            # #1229 review round 16 (CodeRabbit, components.tsx:10738):
+            # the custody record SURVIVES retirement. The driver has only
+            # finished CONSUMING: the client's accept for the last-published
+            # frame is an async POST that can still be in flight, and a
+            # client that missed the handoff frame entirely recovers the
+            # record from the settled snapshot. Clears belong to (a) the
+            # client's accept - batch-matched, so a stale accept cannot
+            # erase a successor's record - and (b) claim-time supersession
+            # (note_run_started). No driver-side clear.
+
+    # #1229 review round 6: the entry is created and published BEFORE
+    # the task is scheduled - the factory (run_agent's arm) reads the
+    # channel synchronously when the driver task first runs, so the
+    # handle is in place before the first step. run_agent's arm writes
+    # its buffer into THIS dict, so the handle survives the registry's
+    # own re-publishes (a replacement run overwrites the key with a
+    # fresh entry; the old run's entry object is no longer reachable
+    # and its late write cannot touch the successor).
+    entry: dict = {}
+    task = None
+    if entry_out is not None:
+        entry = entry_out.setdefault("entry", {})
+        entry["task"] = None
+        entry["event"] = event
+        entry["tape"] = None
+        _server_runs[conversation_id] = entry
+    task = loop.create_task(_drive())
+    if entry:
+        entry["task"] = task
+    else:
+        _server_runs[conversation_id] = {"task": task, "event": event,
+                                         "tape": None}
+    return task
 
 
 # ---- Message queue + steering (issue #7) ------------------------------------
@@ -1576,7 +2101,70 @@ def _handoff_end_items(
                 # them (the client sends them as a fresh turn AND the next
                 # boundary drain persists the re-queued copy).
                 _detached._requeue_items(conversation_id, stamped)
+    # #1229 review round 6: server-side custody for the plain hand-off.
+    # The queue is drained and the items ride ONLY the hub frame - a
+    # client that misses that frame (ws-only drop) can no longer
+    # reconstruct them from anything. The drained items are retained per
+    # conversation and ride the tape snapshot's handoff field until the
+    # client accepts them (the accept endpoint clears the record) or a
+    # new run claims the conversation (note_run_started - the handoff
+    # is stale then). The driver's finally clears whatever is left when
+    # the run retires: a record that outlived its run must never re-fire
+    # prompts into the next turn.
+    if plain:
+        retain_handoff_items(conversation_id, plain)
     return plain
+
+
+# #1229 review round 6: the drained queued_autosend items' server-side
+# custody record. Keyed by conversation; a single slot per conversation
+# (a new drain replaces the record - the older handoff was superseded by
+# the run that produced this one). The client clears the record when it
+# accepts the handoff (live frame OR tape catch-up); note_run_started
+# clears it when a new run claims the conversation.
+_handoff_custody: dict[int, list[dict]] = {}
+# #1229 review round 17 (CodeRabbit, main.py:2235): one lock guards the
+# custody record for BOTH mutation and the batch-matched accept. The
+# accept's compare-then-clear used to run as two unguarded steps, and
+# LAN handlers execute on a separate loop thread - a successor's
+# replacement landing between the snapshot and the clear made the
+# accept delete the NEWER batch. Every writer takes the lock; the
+# accept takes it around the whole compare-and-clear so an acceptance
+# for batch A can never remove successor batch B.
+_handoff_custody_lock = threading.Lock()
+
+
+def retain_handoff_items(conversation_id: int, items: list[dict]) -> None:
+    """Record the drained handoff items for catch-up recovery."""
+    with _handoff_custody_lock:
+        _handoff_custody[int(conversation_id)] = list(items)
+
+
+def clear_handoff_custody(conversation_id: int) -> None:
+    """Drop the conversation's retained handoff record (accepted by a
+    client, or superseded by a new claim)."""
+    with _handoff_custody_lock:
+        _handoff_custody.pop(int(conversation_id), None)
+
+
+def handoff_custody_snapshot(conversation_id: int) -> list[dict]:
+    """The retained handoff items, or [] when none are held."""
+    with _handoff_custody_lock:
+        return list(_handoff_custody.get(int(conversation_id), []))
+
+
+def clear_handoff_custody_if_matches(conversation_id: int,
+                                     expected: list[dict]) -> bool:
+    """Atomic batch-matched accept (#1229 review round 17): clear the
+    record ONLY while it still holds exactly ``expected``. The compare
+    and the clear happen under the same lock, so a successor's
+    replacement landing after the snapshot can no longer be erased by
+    a stale accept. Returns True when the record was cleared."""
+    with _handoff_custody_lock:
+        if _handoff_custody.get(int(conversation_id)) == expected:
+            _handoff_custody.pop(int(conversation_id), None)
+            return True
+        return False
 
 
 # Review round (#1133): generation-stamped notices drained at a run end
@@ -1708,11 +2296,15 @@ def invoked_skills_wrapper(block: str) -> str:
 async def _apply_injected_skills(
     item: dict, conversation_id: int, loaded_skills: list[str],
     messages: list, static_mode: bool = False, workspace: str = "",
+    live_msgs: list | None = None,
 ) -> list[dict]:
     """Add explicitly selected queued-message skills to the active run.
     Returns skill_not_found event dicts the caller must yield (#193: the
     queued/steer path surfaces unknown skill names to the user exactly like
     the turn path).
+
+    ``live_msgs`` (#1207 review) is the turn's live-only registry: a
+    skill insert the mid-turn rebuild must carry lands here by identity.
 
     In static mode, merges the skill block onto the persisted_skill_tail and
     persists it to the conversation row (same as _load_skill). This keeps
@@ -1761,14 +2353,26 @@ async def _apply_injected_skills(
                 messages[tail_slot]["content"] = merged
             else:
                 tail_slot = 1
+                _skill_msg = {"role": "user", "content": merged}
                 messages.insert(
                     tail_slot,
-                    {"role": "user", "content": merged},
+                    _skill_msg,
                 )
+                # #1207 review: live-only entry - the merged content
+                # carries the marker, but register it too so a mid-turn
+                # rebuild carries the EXACT object (the marker sweep is
+                # a backstop for inserts this function cannot see).
+                if live_msgs is not None:
+                    live_msgs.append(_skill_msg)
         except Exception as e:  # noqa: BLE001 - cache best-effort
             log.warning("persisted_skill_tail_write_failed: %s", e)
             # Fallback: this-turn-only insert at slot 1
-            messages.insert(1, {"role": "user", "content": invoked_skills_wrapper(block)})
+            _fb_msg = {"role": "user", "content": invoked_skills_wrapper(block)}
+            messages.insert(1, _fb_msg)
+            # #1207 review: live-only entry - a mid-turn rebuild carries
+            # it from the registry (by identity).
+            if live_msgs is not None:
+                live_msgs.append(_fb_msg)
     else:
         # Non-static mode: append to system prompt (existing behavior)
         if messages and messages[0].get("role") == "system":
@@ -1899,7 +2503,10 @@ async def _exit_plan(
     if not plan:
         return {"error": "exit_plan requires a non-empty `plan` argument"}
     try:
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev)
+        # #1229 review round 16: the plan gate hydrates like the others
+        # (kind "plan"; args.plan is the payload the card renders).
+        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
+                                 args={"plan": plan}, kind="plan")
     except asyncio.CancelledError as exc:
         if cancel_ev.is_set():
             return {"decision": "cancelled", "note": "user did not answer (run stopped)"}
@@ -1917,13 +2524,19 @@ async def _exit_plan(
 
 
 async def _await_approval(
-    conversation_id: int, call_id: str, name: str, cancel_ev: asyncio.Event
+    conversation_id: int, call_id: str, name: str, cancel_ev: asyncio.Event,
+    args: dict | None = None,
 ) -> dict | None:
     """Ask mode: block until the user approves or denies this tool call
     (same future machinery as ask_user; the frontend renders an approval
     card). None = approved; dict = denial error result for the model."""
     try:
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev)
+        # #1229 review round 16: the registration is what makes the
+        # approval recoverable - without it a missed approval_request
+        # frame left the run parked with no card to answer.
+        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
+                                 args=args, kind="approval",
+                                 tool=name)
     except asyncio.CancelledError as exc:
         if cancel_ev.is_set():
             return {"error": "user did not answer the approval request (run stopped)"}
@@ -1985,7 +2598,10 @@ async def run_gate(
                 "call_id": call_id,
             }
         )
-    result = await _await_approval(conversation_id, call_id, name, cancel_ev)
+    # #1229 review round 16: the real call args ride the hydration
+    # record (the card renders them).
+    result = await _await_approval(conversation_id, call_id, name,
+                                   cancel_ev, args=args)
     if emit:
         emit(
             {
@@ -2167,6 +2783,125 @@ async def _persist_interruption(conversation_id: int, leftovers: list[dict]) -> 
     )
 
 
+async def _record_budget_park(conversation_id: int) -> str | None:
+    """#1205 (ADR-0036 decision 5): record a park the step-budget end
+    path found still held.
+
+    The budget tail normally runs with NO pending futures: a park ends
+    in the user's answer or in the run's cancel, and _wait_answer's own
+    finally pops the future + the hydration record either way. But a
+    future that leaks past its wait (a run torn down outside its
+    finallys, a stale registration from a crashed predecessor) would
+    strand the conversation's question card forever - the snapshot
+    keeps serving it and no run will ever answer it. The sweep below
+    records such a park in the #1056 shape so the transcript is
+    self-describing (one placeholder result row per abandoned call +
+    one system marker), drops the futures and hydration records, and
+    UNTRACKS the calls so run_agent's finally _drain_in_flight finds
+    nothing and cannot double-record.
+
+    Remote-owned waits register their futures in the SAME _pending_answers
+    dict under the remote conversation's numeric id, so a remote question
+    can collide with this prefix - and so can a stale LOCAL call (the same
+    collision that forced owner-qualified _pending_question_args keys,
+    #1182 round 14). The skip is therefore per-call, not per-conversation:
+    a future whose _pending_answer_owners entry carries an owner_id is
+    remote-owned and is SKIPPED entirely - the remote wait's own finally
+    owns its cleanup (future, hydration record and _remote_pending_answers
+    pair); the sweep must not touch remote pairs at all. A future with NO
+    ownership entry (an older registration path or a test) falls back to
+    the conservative conversation-only guard: skipped only when a remote
+    pair for that conversation exists. A recorded owner of None is LOCAL
+    and is swept even while a remote wait shares the numeric id - the
+    coexistence case that stranded stale local futures before. Returns the
+    error-frame park note, or None when the run was NOT parked - the plain
+    exhaustion path then stays byte-identical: no new rows, no wording
+    change."""
+    prefix = f"{conversation_id}:"
+    held = sorted(k for k in _pending_answers if k.startswith(prefix))
+    if not held:
+        return None
+    calls: list[tuple[str, str]] = []
+    for key in held:
+        conv_str, call_id = key.split(":", 1)
+        # Remote-park collision, per call (#1205 review round 1): the
+        # ownership registry says who this future belongs to. An owner_id
+        # means remote-owned - leave it (and its _remote_pending_answers
+        # pair) to its own _wait_answer finally. A missing entry falls
+        # back to the conversation-only guard; None is local.
+        owner = _pending_answer_owners.get(key, _MISSING_OWNER)
+        if owner is _MISSING_OWNER:
+            if any(p[1] == conv_str for p in _remote_pending_answers):
+                continue
+        elif owner is not None:
+            continue
+        # The hydration record labels the lane (ask_user question vs an
+        # approval gate's tool name); every park of the conversation
+        # shares the one local record key.
+        rec = _pending_question_args.get(
+            _pending_question_key(conversation_id, None)) or {}
+        label = rec.get("tool") or rec.get("kind") or "ask_user"
+        fut = _pending_answers.pop(key, None)
+        _pending_answer_owners.pop(key, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        clear_pending_question(conversation_id, call_id)
+        # #1056 double-record guard: the placeholder row below IS this
+        # call's result - drop it from the in-flight set BEFORE the row
+        # persists, so the finally's drain never writes a second
+        # interruption trace for the same call.
+        _track_tool_end(conversation_id, call_id)
+        calls.append((call_id, label))
+    if not calls:
+        # Every held key belonged to a remote-owned wait - nothing local
+        # to record; the remote waits' own finallys clean up.
+        return None
+    names = ", ".join(f"{lbl}({cid})" for cid, lbl in calls)
+    # Best-effort by contract (same discipline as _persist_interruption):
+    # a persistence failure must never mask the budget tail itself - the
+    # error frame and the end-item hand-off below still have to run.
+    for call_id, label in calls:
+        try:
+            await add_message(
+                conversation_id,
+                "tool",
+                json.dumps({
+                    "answer": None,
+                    "note": (
+                        f"park expired: the {label} call was still parked "
+                        "waiting for the user when the step budget expired; "
+                        "the question is now closed"
+                    ),
+                }),
+                tool_calls=[{"id": call_id, "name": label}],
+                tool_call_id=call_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "budget_park_result_row_failed conv=%s call=%s: %s",
+                conversation_id, call_id, e,
+            )
+    try:
+        await add_message(
+            conversation_id,
+            "system",
+            json.dumps({
+                "note": (
+                    "step budget expired with a parked question no client "
+                    f"ever answered: {names}"
+                )
+            }),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "budget_park_marker_row_failed conv=%s: %s",
+            conversation_id, e,
+        )
+    return (
+        "Parked question closed unanswered at budget expiry: " + names + "."
+    )
+
+
 def _ndjson(event: dict) -> str:
     return json.dumps(event) + "\n"
 
@@ -2295,6 +3030,87 @@ def ack_access_mode(conversation_id: int, mode: str) -> bool:
         _pending_mode_changes.pop(0, None)
         return True
     return False
+
+
+async def _run_compaction_live(conversation_id: int, model_client, cfg, model,
+                               *, rows, policy, circuit_breaker,
+                               last_compacted_tokens, cancel_ev,
+                               measured_tokens=None, phase="pre_request",
+                               force_keep_rounds=None, history_estimate=None,
+                               live_tools=None, live_prompt_prefix=None,
+                               prefix_history_from: int = 0,
+                               box: dict):
+    """Run one compaction pass, yielding its lifecycle events AS THEY HAPPEN.
+
+    #1212: the fold is a multi-second process (a summary model call plus up
+    to _MAX_TRIM_RETRIES overflow trims), and the five call sites used to
+    collect its events into a list and yield them only after it returned -
+    the UI saw nothing while the summary ran. This wraps ``run_compaction``
+    in a task and drains its emit_status queue live, the same
+    task+queue shape ``_execute_with_progress`` uses for shell tools.
+
+    The ``(summary, watermark)`` result lands in ``box`` (an async generator
+    cannot return a value alongside its yields - the same convention
+    ``_execute_with_progress`` uses for the tool result). The task's
+    exception (including ModelCancelled from a Stop mid-summary) re-raises
+    AFTER the drain, so the caller's existing cancel/failure handling sees
+    the same exceptions it saw when the call was awaited inline.
+    Cancellation semantics are unchanged: the engine races cancel_ev inside
+    the summary call itself.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+    _SENTINEL = object()
+
+    def _emit(event: dict) -> None:
+        queue.put_nowait(_ndjson(event))
+
+    task = asyncio.create_task(
+        _compaction_engine.run_compaction(
+            conversation_id,
+            model_client,
+            cfg,
+            model,
+            rows=rows,
+            policy=policy,
+            circuit_breaker=circuit_breaker,
+            last_compacted_tokens=last_compacted_tokens,
+            cancel_ev=cancel_ev,
+            emit_status=_emit,
+            measured_tokens=measured_tokens,
+            phase=phase,
+            force_keep_rounds=force_keep_rounds,
+            history_estimate=history_estimate,
+            # #1230: the caller's tools + aligned prefix. A caller that
+            # leaves live_prompt_prefix unset (its capture is None) gets
+            # None here too - the drain helper itself has no prompt to
+            # align with, so it must not invent one.
+            live_tools=live_tools,
+            live_prompt_prefix=live_prompt_prefix,
+            prefix_history_from=prefix_history_from,
+        )
+    )
+    finisher = asyncio.create_task(_compaction_finisher(task, queue, _SENTINEL))
+    try:
+        while True:
+            item = await queue.get()
+            if item is _SENTINEL:
+                break
+            yield item
+        await finisher
+        box["result"] = task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, finisher, return_exceptions=True)
+
+
+async def _compaction_finisher(task, queue: asyncio.Queue, sentinel) -> None:
+    """Signal the drain loop when the compaction task settles, then let the
+    drain finish reading whatever the task emitted before it ended."""
+    try:
+        await task
+    finally:
+        queue.put_nowait(sentinel)
 
 
 async def _execute_with_progress(
@@ -2522,7 +3338,14 @@ def _replay_rows(
                 and tcs[0].get("id")
                 and tcs[0].get("function")
             ):
-                m["tool_calls"] = tcs
+                # #1232: last line of defense at the seam where every
+                # request (and every remote turn) is built - a row persisted
+                # before #1058's persist sanitizer, or by any future
+                # persist-path gap, must not poison every resume of the
+                # conversation. Valid args are returned untouched.
+                m["tool_calls"] = [
+                    database.repair_tool_call_args(tc) for tc in tcs
+                ]
                 valid_call_ids.update(tc.get("id", "") for tc in tcs if tc.get("id"))
             out.append(m)
         elif role == "tool":
@@ -2584,13 +3407,199 @@ def _replay_rows(
     return out
 
 
-async def load_history(conversation_id: int) -> list:
+# #1190: the skills loaded into the system head mid-turn (non-static mode
+# only), per live prompt list - the rebuild helper re-stamps them after it
+# replaces the head. Keyed by id(messages); popped on consumption.
+_midturn_fold_loaded_skills: dict[int, list[str]] = {}
+
+
+async def rebuild_after_mid_turn_fold(
+    messages: list,
+    conversation_id: int,
+    tail_msgs: list,
+    cancel_ev,
+    live_msgs: list | None = None,
+    strip_replayed: bool = False,
+    replay_out: list | None = None,
+    boundary_out: dict | None = None,
+) -> list | None:
+    """Rebuild the in-memory prompt after a mid-turn fold (#1190).
+
+    The prompt is [head ... conversation ... tails]: everything from the
+    FIRST system message through the end of the replayed conversation is
+    replaced by a fresh replay (the stored fold summary - the user message
+    load_history injects - plus the kept rounds, read from the database at
+    this moment), and the live tail messages (the objective tail, the todo
+    tail, the host connection tail, the invoked-skill block: live state
+    that is never folded, stories 6-7) are re-appended below it. The tails
+    are matched by IDENTITY (the caller captured the objects at build
+    time): the loop appends conversation rows after the tails while the
+    turn runs, so a positional slice would grab the wrong messages. A
+    load_skill tail insert (skill-tail marker) that is not among the
+    captured objects is appended too. Tool-call pairs stay together by
+    construction: the cut is a round boundary and the round rule keeps the
+    newest round whole. Persist-before-rebuild is the caller's order, so a
+    crash mid-rebuild leaves a valid state: the next turn replays from the
+    database.
+
+    A read failure returns None - the caller keeps the current prompt and
+    the turn proceeds (the next step re-checks; the watermark floor keeps
+    the engine from re-folding covered rows).
+
+    #1207 review: the rebuild also carries the LIVE-ONLY messages - prompt
+    entries that are not transcript rows and not in the captured tail
+    block (the verifier's nudge pair and its persisted goal row, a
+    queued-skill fallback insert, anything else the loop appended live).
+    The caller registers those entries in ``live_msgs`` as it appends
+    them; the rebuild re-includes each registered object that is still
+    in ``messages``, in prompt order, between the head and the replay.
+    An explicit registry, not an exclusion sweep: a previous rebuild
+    rewrites ``messages`` with FRESH replay dict objects, and a sweep
+    cannot tell a fresh replay row from a live entry - it would
+    duplicate the history under the new replay (the escalation-rebuild
+    growth #1207 caught).
+    """
+    # Capture the registry identity set FIRST (the caller may prune it
+    # while the replay read runs below).
+    _live_ids = {id(m) for m in (live_msgs or [])}
+    head = [m for m in messages if m.get("role") == "system"][:1]
+    tail_ids = {id(m) for m in (tail_msgs or [])}
+    tails = [m for m in (tail_msgs or [])]
+    # #1208 review: the persisted skill-tail object. The turn build puts it
+    # at slot 1, right after the head (before history; skill_tail_index
+    # searches messages[:3] only, so the rebuilt order must keep it there
+    # or the next load_skill inserts a SECOND tail). Captured separately
+    # from the objective/todo tails: it goes back to its original slot.
+    _skill_tail_obj = None
+    for m in messages[1:3]:
+        if (
+            isinstance(m, dict)
+            and id(m) not in tail_ids
+            and m.get("role") == "user"
+            and str(m.get("content") or "").startswith(
+                skill_registry.SKILL_TAIL_MARKER
+            )
+        ):
+            _skill_tail_obj = m
+            tail_ids.add(id(m))
+            break
+    # A load_skill insert LATER in the prompt (a mid-turn queued-skill
+    # insert beyond slot 1) carries the marker too; pick up any such
+    # message that is not already captured.
+    for m in messages[3:]:
+        if (
+            isinstance(m, dict)
+            and id(m) not in tail_ids
+            and m.get("role") == "user"
+            and str(m.get("content") or "").startswith(
+                skill_registry.SKILL_TAIL_MARKER
+            )
+        ):
+            tails.append(m)
+            tail_ids.add(id(m))
+    # #1208 review: carry the registered live-only messages that are still
+    # in the prompt (the caller drops a registration when the step
+    # replaces or removes its message), in prompt order - and keep them
+    # OUT of the other groups. The live set includes a registered
+    # queued-skill insert whose content starts with the skill-tail marker;
+    # membership is decided by identity exactly once (the old capture let
+    # that message land in BOTH tails and live_only, sending it twice).
+    live_only = []
+    _seen_group_ids = set(tail_ids)
+    for m in messages:
+        _mid = id(m)
+        if _mid in _seen_group_ids:
+            continue
+        if _mid in _live_ids:
+            live_only.append(m)
+            _seen_group_ids.add(_mid)
+    # #1190 story 7: a skill loaded mid-turn in NON-static mode merges its
+    # body into the system head (load_skill_into_messages, tail=False); the
+    # head is replaced by the fresh replay, so re-stamp the bodies the turn
+    # loaded this turn back onto it. Static mode keeps bodies in tail
+    # messages, which the caller re-appends - nothing to do there.
+    if head and _midturn_fold_loaded_skills:
+        names = [n for n in _midturn_fold_loaded_skills.pop(id(messages), [])]
+        if names:
+            block = skill_registry.bodies_for_prompt(names)
+            if block:
+                model_client.merge_note_into_first_system(
+                    head, invoked_skills_wrapper(block)
+                )
+    # #1208 review: identity-preserving pruning. The old plain-strip pass
+    # (in the callers) copied even UNCHANGED text-only dicts, so a
+    # registered live-only message's replacement no longer matched the
+    # registry by identity and the NEXT rebuild dropped its content
+    # (queued-skill instructions lost). strip_image_parts_live keeps
+    # image-free dicts as the SAME objects; only messages that actually
+    # lose parts get new dicts.
+    (head, live_only, tails), _ = model_client.strip_image_parts_live(
+        head, live_only, tails
+    )
+    # #1208 review: a BOUNDED retry on the replay read, in STRICT mode -
+    # the fold is already committed (summary + watermark) when the rebuild
+    # runs; accepting an unfiltered transcript here would resend the old
+    # oversized history under a "folded" note. Two attempts, then None:
+    # the caller's own handling decides.
+    replayed = None
+    for _attempt in range(2):
+        try:
+            replayed = await load_history(conversation_id, strict_fold=True)
+            break
+        except Exception:  # noqa: BLE001 - the rebuild must never break the turn
+            log.warning(
+                "mid_turn_fold_rebuild_failed (attempt %d/2)", _attempt + 1
+            )
+    if replayed is None:
+        return None
+    # #1208 review: apply the active image-strip policy to the FRESH replay
+    # only (it re-inlined images from storage). Stripping the assembled
+    # prompt instead would copy even the identity-preserved live/tail
+    # dicts and undo the registry preservation this rebuild just did.
+    if strip_replayed:
+        (replayed,), _ = model_client.strip_image_parts_live(replayed)
+    # #1208 review: hand the LIVE replay back to the caller - the
+    # slotcache save must fingerprint the replay the turn actually ran
+    # with after the fold, not the turn-start one (a stale fingerprint
+    # made the next turn's chain check reject the bin and fall back to
+    # the base).
+    if replay_out is not None:
+        replay_out[:] = replayed
+    # #1230 review: report the NEW tail boundary so the caller's
+    # _fold_tails_from stays valid after this rebuild replaced ``messages`` -
+    # a stale index makes the next aligned fold's prefix slice split an
+    # assistant/tool group. Same expression as the return assembly below:
+    # everything before the replayed conversation.
+    if boundary_out is not None:
+        boundary_out["value"] = (
+            len(head)
+            + (1 if _skill_tail_obj is not None else 0)
+            + len(live_only)
+            + len(replayed)
+        )
+    return (
+        head
+        + ([_skill_tail_obj] if _skill_tail_obj is not None else [])
+        + live_only
+        + replayed
+        + tails
+    )
+
+
+async def load_history(conversation_id: int, strict_fold: bool = False) -> list:
     """Load the full conversation transcript for replay.
 
     Applies #852 fold: rows at or before the conversation's compaction
     watermark are dropped from replay and replaced by the stored fold summary
     (injected as the oldest message). The message rows themselves are never
     edited — review/export/search still read the originals.
+
+    #1208 review: ``strict_fold=True`` (the mid-turn rebuild) REQUIRES the
+    committed fold metadata: a metadata-read failure raises instead of
+    returning unfiltered history - a rebuild that silently accepted the
+    un-folded transcript would let the caller announce a folded retry while
+    resending the old oversized history. Ordinary loads keep the tolerant
+    fallback (compaction replay must never break a normal turn).
     """
     rows = await get_messages(conversation_id)
     watermark = None
@@ -2599,7 +3608,9 @@ async def load_history(conversation_id: int) -> list:
         conv = await get_conversation(conversation_id) or {}
         watermark = conv.get("compaction_watermark")
         summary = conv.get("compaction_summary")
-    except Exception:  # noqa: BLE001 - compaction replay must not break replay
+    except Exception as e:  # noqa: BLE001 - compaction replay must not break replay
+        if strict_fold:
+            raise
         log.warning("compaction_replay_read_failed")
     if watermark:
         # Drop the folded rows (id <= watermark) before replaying, so the
@@ -2672,6 +3683,45 @@ async def run_agent(
     # Same posture for the wake bridge (#688): a wake-fired turn is a
     # continuation, not a superseding user run -- no generation stamp.
     is_wake: bool = False,
+    # #1182 review round 14 (independent verification): True when a
+    # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
+    # Scheduled runs keep the tape buffer reserved by the scheduler.
+    scheduled: bool = False,
+    # #1223 review (Minor): the run's cancel signal, reserved by the
+    # endpoint BEFORE the run's first await. When present, this run uses
+    # THAT event everywhere (its own cancel event, the pre-admission-stop
+    # check, the driver-event inheritance) so a Stop landing anywhere in
+    # the admission window hits the exact signal this run reads - a
+    # marker discarded mid-claim can no longer be missed.
+    cancel_event: "asyncio.Event | None" = None,
+    # #1229 review (Major): when set, the CLAIM VERDICT is recorded on it
+    # before the first yield - set = the verdict is final (claimed = the
+    # run body proceeds; refused = lease-held or busy). The endpoint's
+    # admission wait reads it so a refused turn answers the POST with
+    # the real verdict instead of a run_started that never runs. A
+    # refused run never reaches the inner body, so its finally's pops
+    # never run - the verdict recorder does that cleanup on the refusal
+    # path instead.
+    claim_verdict: "asyncio.Event | None" = None,
+    # #1229 review round 8 (bot follow-up): the claim verdict may be
+    # set from a FOREIGN loop - a LAN-served request's Event belongs to
+    # the request's loop while the run (and its claim) executes on the
+    # primary loop. A raw ``set()`` across loops touches the waiter
+    # futures without the owning loop's thread-safe door: no guaranteed
+    # prompt wake-up, and asyncio debug mode can raise. When set, the
+    # run body records the verdict THROUGH this marshal (the endpoint
+    # constructs it with the request loop; same-loop callers leave it
+    # None and the direct set stays).
+    claim_verdict_set: "Callable[[], None] | None" = None,
+    # #1229 review: when set, the run body records the refusal REASON
+    # ("busy" or "lease_held") on it before yielding its refusal event,
+    # so the endpoint can answer the POST with the honest detail.
+    claim_refusal_kind: "list | None" = None,
+    # #1229 review round 6: the driver's registry entry channel (the
+    # endpoint's dict; start_server_run publishes the run's registry
+    # entry under "entry"). Accepted and forwarded to the inner call
+    # below.
+    driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -2679,6 +3729,28 @@ async def run_agent(
     except RemoteProtocolError as error:
         if error.code != "lease_held":
             raise
+        # #1223 review round 3 (bot follow-up): a REFUSED admission
+        # still owns the endpoint's reserved cancel signal - the run
+        # never started, so its lifecycle finally (the pop) never runs.
+        # The reservation is dropped HERE, identity-guarded: only when
+        # the dict still holds THIS run's event (a concurrent caller's
+        # newer reservation must survive). Without this, a Stop that
+        # set the reservation during the refusal window would be
+        # re-adopted by the next turn's reservation and stop it too.
+        _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            # #1229 review: record the refusal REASON + release the
+            # endpoint's verdict signal BEFORE the yield, then clean up
+            # the endpoint-side registration the inner finally never
+            # reaches: a refused run never entered the claimed body, so
+            # the marker discard and the loop registration (done after
+            # the claim below) need their refusal-path twins here.
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("lease_held")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
         yield _ndjson(
             {
                 "type": "error",
@@ -2691,7 +3763,48 @@ async def run_agent(
             }
         )
         return
+    # #1229 review round 16 (CodeRabbit, main.py:1856): an UNEXPECTED
+    # claim failure (SQLite raising inside the claim transaction) never
+    # signals the endpoint's verdict event - the POST's wait times out
+    # and answers run_started for a driver that is already dead. Record
+    # the failure as this request's verdict (distinct from "busy" and
+    # from a still-PENDING claim) and release the wait; the endpoint
+    # answers 500 with the honest detail. Same refusal-path cleanup as
+    # the lease/busy branches: the run never started.
+    except RemoteProtocolError:
+        # a non-lease protocol error keeps its original semantics
+        raise
+    except Exception as _claim_error:
+        _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append(f"claim_error: {_claim_error}")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
+        yield _ndjson(
+            {
+                "type": "error",
+                "message": f"the run failed to start: {_claim_error}",
+                "fatal": True,
+                "kind": "claim_error",
+            }
+        )
+        return
     if not claimed:
+        # Same discipline as the lease refusal above: this run never
+        # started, so the reservation dies here (identity-guarded).
+        _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            # #1229 review: refusal verdict for the endpoint's wait
+            # (same refusal-path cleanup as the lease branch above).
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("busy")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
         yield _ndjson(
             {
                 "type": "error",
@@ -2701,11 +3814,36 @@ async def run_agent(
             }
         )
         return
+    if claim_verdict is not None:
+        # #1229 review: the claim SUCCEEDED - record it and release the
+        # endpoint's wait. The record is the verdict's SOURCE OF TRUTH:
+        # the live claim set is not (a fast run may claim, finish and
+        # release before the endpoint's wait resumes - reading the set
+        # then would misread a completed run as a refusal).
+        if claim_refusal_kind is not None:
+            claim_refusal_kind.append("claimed")
+        _signal_claim_verdict(claim_verdict, claim_verdict_set)
 
     # S10 (round-2 review, id 4796198612): registration happens only
     # AFTER the claim succeeds - a lease-refused or busy attempt must not
     # leave an owner-loop entry for a run that never started, and must
     # not overwrite the live entry of the run that holds the claim.
+    #
+    # #1222 review (Major): consume a pre-admission Stop. A Stop that
+    # landed before this run registered its cancel event (the window
+    # between prompt save and first-step registration, or before the
+    # driver even started) marked the conversation; the run must stop
+    # on the same signal instead of sailing on. Checked right after the
+    # claim - a refused/busy attempt never reaches here and never
+    # consumes the marker.
+    #
+    # #1223 review (Minor): when the endpoint reserved this run's cancel
+    # event, the marker's job is done by the reservation - a Stop that
+    # landed before the reservation set the event directly. The discard
+    # stays (a marker left by a CONCURRENT unreserved caller must not
+    # leak into a later turn), but a stale marker can no longer cancel
+    # a run whose reserved signal was never set.
+    _pre_admission_stops.discard(conversation_id)
     register_run_loop(conversation_id)
     # #1105: stamp this run's generation. A detached spawn records it; when
     # the process exits, the watcher delivers a completion only if the
@@ -2719,6 +3857,39 @@ async def run_agent(
     # spawn A and B, A exits, the notification turn for A advances the
     # generation, B's exit no longer matches and is claimed-and-dropped).
     from backend.agent import detached as detached_mod
+
+    # One writer after a successful claim, for both scheduled and interactive turns.
+    from backend.agent import scheduler as scheduler_mod
+    from backend.agent import hub as hub_mod
+
+    # #1229 review round 6: the driver's fatal-error path records on the
+    # run's own tape; the buffer handle rides the driver's REGISTRY
+    # ENTRY, which start_server_run handed back through the channel (the
+    # task is published before this generator body ever runs - a plain
+    # dict filled here could not reach the driver's already-created
+    # entry). A run that dies before this arm has no handle and stays
+    # hub-only.
+    # The endpoint's channel is a dict; start_server_run publishes the
+    # run's registry entry under "entry" (the factory forwards the dict
+    # verbatim), so the arm below reads the SAME key the driver filled.
+    # #1229 review round 7 (bot follow-up): the arm reads the SAME key
+    # start_server_run writes - the entry dict under "entry". The round-6
+    # shape read a "list" key nothing ever filled, so the handle was
+    # never connected on EITHER start path (the regression test passed
+    # because its stub mirrored the wrong read).
+    _channel: dict | None = driver_entry if isinstance(driver_entry, dict) else None
+    _entry: dict | None = (_channel or {}).get("entry")
+
+    _own_tape = scheduler_mod.rearm_interactive_tape(
+        conversation_id, scheduled=scheduled,
+    )
+    # #1229 review round 6: hand the armed buffer to the driver's
+    # registry entry - identity-guarded (never a successor's entry:
+    # if this run was replaced, the key holds a newer entry object and
+    # this stale write must not stamp the successor's tape).
+    if _entry is not None:
+        if _server_runs.get(conversation_id) is _entry:
+            _entry["tape"] = _own_tape
 
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
@@ -2745,11 +3916,71 @@ async def run_agent(
             # not the user's own words and must not reset the session goal
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
+            cancel_event=cancel_event,
+            # #1229 review: propagate the endpoint's claim verdict so
+            # a refusal inside the claimed body reaches the POST.
+            claim_verdict=claim_verdict,
+            # #1229 review round 8: the cross-loop-safe set marshal
+            # (None on the same-loop path - the inner body only needs
+            # to accept it; the refusal sites live in run_agent above).
+            claim_verdict_set=claim_verdict_set,
+            claim_refusal_kind=claim_refusal_kind,
+            # #1229 review round 6: the driver's registry entry
+            # (through the endpoint's channel object) - a stubbed
+            # source never receives it, which is exactly the real-shape
+            # gap the review flagged (the stub must fail without the
+            # connection).
+            driver_entry=_channel,
         ):
+            # Record before publishing so socket and catch-up share the same
+            # sequence. Never modify the initiating client's NDJSON line.
+            try:
+                payload = json.loads(event)
+            except (ValueError, TypeError):
+                payload = None
+            if isinstance(payload, dict) and scheduler_mod._tape_append(
+                conversation_id, payload, expected=_own_tape
+            ):
+                hub_mod.fanout_line(conversation_id, {**payload, "tape_seq": _own_tape["seq"]})
+            else:
+                hub_mod.fanout_line(conversation_id, event)
+            # #1229 review round 6: the handoff frame is PUBLISHED and
+            # this client has taken it - release the custody record so
+            # it cannot outlive the run and re-fire into the next turn
+            # (a client that MISSED the frame still recovers from the
+            # tape snapshot before this yield lands: the delivery and
+            # the catch-up read share the same record).
+            # #1229 review round 16 (CodeRabbit): the clear is DEFERRED
+            # to the consumer's exit (the finally below) - clearing here,
+            # before the yield, wiped the record while the client's
+            # accept for THIS frame was still in flight and a concurrent
+            # snapshot read could see an empty record for a handoff whose
+            # items never reached anyone. The record lives until every
+            # consumer has taken the stream.
             yield event
     finally:
+        # #1229 review round 16 (CodeRabbit, components.tsx:10738): no
+        # custody clear here either - the record survives the run's
+        # retirement. The dead-session draft's guard (clear unless a
+        # successor rearmed) was INVERTED: in the normal single-run case
+        # the entry's tape IS the run's own, the guard fell through, and
+        # the record was wiped exactly where the finding says it raced
+        # the client's async accept. Survivors are cleared by the
+        # batch-matched accept or by claim-time supersession.
+        # The scheduler settles its own reservation; only interactive
+        # buffers are retired here.
+        scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
+        # #1223 review (Minor, residual): the endpoint's reserved cancel
+        # signal dies WITH the run. A stale entry would be re-adopted by
+        # the NEXT turn's reservation (cancel_event_for_run reuses it) -
+        # a Stop that stopped THIS turn would stop the next one too.
+        _reserved_cancel_events.pop(conversation_id, None)
+        # #1222 review: the run's lifecycle ends - a pre-admission Stop
+        # marker (if any survived to here) must not leak into a later
+        # turn of the same conversation.
+        _pre_admission_stops.discard(conversation_id)
         _steer_flags.pop(conversation_id, None)
         # #1056: a run that ends with tool calls still in flight was torn
         # down mid-tool (stream death, crash, Stop) - persist the trace a
@@ -2815,6 +4046,22 @@ async def _run_agent_claimed(
     # user_text is NOT the user's own words, so it must not replace the
     # durable session goal (the completion verifier's objective).
     continuation: bool = False,
+    # #1223 review (Minor): the endpoint-reserved cancel signal - this
+    # run's cancel event IS that object, so a Stop landing anywhere in
+    # the admission window hits the exact signal registered here.
+    cancel_event: "asyncio.Event | None" = None,
+    # #1229 review: propagated from run_agent (the claim verdict /
+    # refusal reason the endpoint's admission wait reads). The inner
+    # generator never refuses - the claim already happened - so it only
+    # needs to accept them.
+    claim_verdict: "asyncio.Event | None" = None,
+    claim_verdict_set: "Callable[[], None] | None" = None,
+    claim_refusal_kind: "list | None" = None,
+    # #1229 review round 6: the driver's registry entry channel (the
+    # endpoint's dict; start_server_run publishes the run's registry
+    # entry under "entry") - run_agent's arm writes the tape handle
+    # through it.
+    driver_entry: "dict | list | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -3165,7 +4412,43 @@ async def _run_agent_claimed(
     # The cancel event is registered BEFORE setup awaits (issue #389):
     # Stop during setup must find the event.
     cancel_ev = asyncio.Event()
+    # #1201 (ADR-0036): a server-task driver may have installed its own
+    # cancel event before the first step (an explicit /cancel landing in
+    # that window). Inherit its set state so the run unwinds on the same
+    # signal; the registry entry keeps pointing at THIS event from here on.
+    _driver_event = server_run_event(conversation_id)
+    if _driver_event is not None and _driver_event.is_set():
+        cancel_ev.set()
+    # #1222 review (Major): a pre-admission Stop (cancel_agent fired
+    # before this run registered its event) must stop THIS run too -
+    # the driver's event covers the window from driver start; the
+    # marker covers everything before it.
+    if conversation_id in _pre_admission_stops:
+        cancel_ev.set()
+    # #1223 review (Minor): a run whose cancel signal was reserved by
+    # the endpoint uses THAT event - not a fresh one - so a Stop landing
+    # at ANY point of the admission window (before the claim, during it,
+    # or after) hits the exact signal this run reads. The inherited set
+    # states above ride along on the same object.
+    if cancel_event is not None:
+        cancel_ev = cancel_event
     _cancel_events[conversation_id] = cancel_ev
+
+    # #1230 review: the tool schemas initialize BEFORE the compaction pass -
+    # the pass sends them on its summary request (live_tools), and the old
+    # position (after prompt assembly) left the turn-start pass reading an
+    # unbound name (F821) that the pass's bare except swallowed, silently
+    # killing every turn-start fold.
+    tools = get_schemas(workspace=workspace)
+    if not include_history:
+        tools = [
+            schema for schema in tools
+            if schema["function"]["name"] != "search_conversation_history"
+        ]
+    # exit_plan exists only while plan mode is on (the schema is how the
+    # model learns it can ask for approval at all).
+    if current_access_mode() == "plan":
+        tools = tools + [EXIT_PLAN_SCHEMA]
 
     # #852 follow-up (#883): pre-call compaction pass. At turn start, read the
     # DB-stored measured prompt size (usage.prompt_tokens of the PREVIOUS
@@ -3180,14 +4463,68 @@ async def _run_agent_claimed(
     # on the per-conversation circuit breaker and the turn proceeds with the
     # full history, never raising.
     _compaction_cfg = dict(load_config())
+    # #1208 review: resolve the turn's ONE live model identity - the route
+    # dispatch actually runs. The old reads preferred the stale
+    # context_model stamp (the usage column keeps the LAST call's model):
+    # after the user changed the global default from A to B on a Default
+    # chat (blank override), calibration was stamped under A's name and
+    # the pre-call check resolved A's window while dispatch ran B. The
+    # dispatch route resolves FIRST; the pinned override still wins, and
+    # context_model remains only the last-resort fallback (e.g. harness
+    # callers with no config model). #1103's column guard is untouched:
+    # the column is written via set_conversation_usage with this same
+    # resolved identity.
+    try:
+        _route_cfg = model_client._resolve_call_cfg(
+            dict(load_config()), model_override or "", effort_override
+        )
+        _live_model = (
+            str(_route_cfg.get("model") or "")
+            or (conv or {}).get("context_model")
+            or ""
+        )
+    except Exception:  # noqa: BLE001 - best-effort
+        _live_model = (
+            model_override or (conv or {}).get("context_model") or ""
+        )
+        _route_provider = ""
+
+    # Guard identity: provider::model, so `model_loop_guard["ollama::X"]`
+    # overrides and `disabled_providers` actually match, and two
+    # providers serving the same model id meter separately (#1227).
+    # _resolve_call_cfg stores the BARE model id and keeps the routing
+    # provider in active_provider - recombine them here. Bare-id chats
+    # get the ambient default provider; a failed resolution falls back
+    # to the raw override string.
+    try:
+        _lg_provider = str(_route_cfg.get("active_provider") or "")
+    except Exception:  # noqa: BLE001
+        _lg_provider = ""
+    if _live_model and "::" not in _live_model and _lg_provider:
+        _lg_identity = f"{_lg_provider}::{_live_model}"
+    else:
+        _lg_identity = _live_model
+
+    # #1225 phase 1: the loop guard is watch-only - it classifies silent
+    # tool-call repetition and counts events, never blocks. Config is
+    # resolved once per turn (per-model > global, mirrors
+    # _resolve_max_steps precedence), gated on the RESOLVED live model
+    # so the meter attributes events to the model that served them.
+    # The state object is created HERE, outside the step loop, with the
+    # same turn-scoped-budget rule as _reactive_folds_this_turn (#1207
+    # review: a per-step reset lets every tool step start a fresh
+    # budget); it is consumed at the tool seam below.
+    _lg_cfg = _loop_guard.resolve_loop_guard_config(_lg_identity)
+    _lg_state = (
+        _loop_guard.LoopGuardState(_lg_cfg) if _lg_cfg["enabled"] else None
+    )
     # #950: resolve the compaction model from context_model (the model the
     # prompt size was measured on) first, matching the engine's fallback chain.
     # The old chain read the pinned conv["model"], which diverges from the
     # running model after the global default moves -- so the window resolved
     # against the wrong model's entry.
     _compaction_model = (
-        model_override
-        or (conv or {}).get("context_model")
+        _live_model
         or (conv or {}).get("model")
         or _compaction_cfg.get("model")
         or ""
@@ -3211,7 +4548,6 @@ async def _run_agent_claimed(
     # post-fold stamp records what was actually folded (the engine resets the
     # column to 0 on success, so it cannot be re-read afterwards).
     _measured_at_pass = (conv or {}).get("context_tokens")
-    _compaction_events: list[str] = []
     # #1040: the compaction pass runs ONLY when the replay will consume the
     # fold state. In fresh-context (memory-OFF) mode load_history never
     # runs, so a stamped watermark + summary have no consumer there - and
@@ -3229,21 +4565,33 @@ async def _run_agent_claimed(
         _compaction_fold_watermark = None
     else:
         try:
-            _compaction_fold_summary, _compaction_fold_watermark = (
-                await _compaction_engine.run_compaction(
-                    conversation_id,
-                    model_client,
-                    _compaction_cfg,
-                    _compaction_model,
-                    rows=_compaction_raw_rows,
-                    policy=_compaction_mod.CompactionPolicy.defaults(),
-                    circuit_breaker=_compaction_breaker_for(conversation_id),
-                    last_compacted_tokens=_compaction_last_tokens,
-                    cancel_ev=cancel_ev,
-                    emit_status=lambda event: _compaction_events.append(
-                        _ndjson(event)
-                    ),
-                )
+            # #1212: the lifecycle events stream live through the drain
+            # helper (the old shape collected them and yielded after the
+            # fold returned - the UI saw nothing while the summary ran).
+            _fold_box: dict = {}
+            async for _ce in _run_compaction_live(
+                conversation_id,
+                model_client,
+                _compaction_cfg,
+                _compaction_model,
+                rows=_compaction_raw_rows,
+                policy=_compaction_mod.CompactionPolicy.defaults(),
+                circuit_breaker=_compaction_breaker_for(conversation_id),
+                last_compacted_tokens=_compaction_last_tokens,
+                cancel_ev=cancel_ev,
+                box=_fold_box,
+                # #1230: turn start has no assembled prompt to align with
+                # (the fold runs BEFORE the messages are built), so the
+                # summary request stays the standalone document - today's
+                # cost. The live schemas still ride the request: same-model
+                # providers see the head they are about to see on the real
+                # call (the tools block sits at the head of a chat-template
+                # render; the engine's >100-tools escape hatch still applies).
+                live_tools=tools,
+            ):
+                yield _ce
+            _compaction_fold_summary, _compaction_fold_watermark = _fold_box.get(
+                "result", (None, None)
             )
             # #884: a fold happened — record the size that was folded so the next
             # turn's gate has the right baseline. Post-#966: stamp the measurement
@@ -3264,8 +4612,6 @@ async def _run_agent_claimed(
                     _engine_measured if _engine_measured is not None
                     else _measured_at_pass
                 )
-            for _ce in _compaction_events:
-                yield _ce
         except Exception as e:  # noqa: BLE001 - compaction must not break the turn
             log.warning("compaction_pass_failed: %s", e)
 
@@ -3304,6 +4650,14 @@ async def _run_agent_claimed(
     # so the prefix cache stays byte-stable; a per-turn objective only costs a
     # tail re-prefill, like growing history.
     messages.extend(history)
+    # #1190: the index where the replayed conversation ends and the TAIL
+    # messages begin (objective, todo, host connection, skill block) - the
+    # mid-turn rebuild keeps the head and re-appends everything from here.
+    _fold_tails_from = len(messages)
+    # #1230 review: the rebuild reports its NEW boundary through this box -
+    # a rebuild replaces ``messages`` wholesale, so the captured index must
+    # be refreshed before the next aligned fold slices a prefix from it.
+    _fold_boundary_box: dict = {}
     # Only when the verifier is on AND history is replayed: the objective
     # tail is part of the #844 loop, so an off verifier (or a memory-off,
     # fresh-context run) must leave the prompt byte-identical to before.
@@ -3334,10 +4688,23 @@ async def _run_agent_claimed(
         try:
             from backend.agent import host_mcp
 
-            host_mcp.ensure_started()  # idempotent; also re-kicks a dead child
-            _host_tail = host_mcp.host_connection_tail_message()
-            if _host_tail:
-                messages.append(_host_tail)
+            # #1222 review (button-up): the teardown gate. A driver
+            # still unwinding past the shutdown's bounded settle window
+            # must not re-kick a service that lifespan_teardown is (or
+            # will be) stopping - skip the tail instead of calling a
+            # stopped service. The gate lives in main (the shutdown
+            # owner); a missing module attribute means "not tearing
+            # down" (the pre-gate shape).
+            try:
+                from backend.main import teardown_started as _teardown_started
+                _shutting_down = _teardown_started()
+            except Exception:  # noqa: BLE001 - gate lookup must never kill the turn
+                _shutting_down = False
+            if not _shutting_down:
+                host_mcp.ensure_started()  # idempotent; also re-kicks a dead child
+                _host_tail = host_mcp.host_connection_tail_message()
+                if _host_tail:
+                    messages.append(_host_tail)
         except Exception:  # noqa: BLE001 — a turn must never die here
             log.warning("host_mcp_tail_failed")
     # Static mode, invoked skills: the this-turn-only instruction bodies ride
@@ -3352,6 +4719,20 @@ async def _run_agent_claimed(
         messages.append(
             {"role": "user", "content": invoked_skill_block}
         )
+    # #1190: the TAIL messages (objective, todo, host connection,
+    # invoked-skill block) - live state the mid-turn fold never folds.
+    # Captured as message OBJECTS: the loop appends conversation rows
+    # (assistant/tool/steer) AFTER the tails while the turn runs, so the
+    # tail block is no longer at the end of the list by rebuild time -
+    # the rebuild re-appends exactly these objects (a load_skill tail
+    # insert is picked up by its marker, below).
+    _fold_tail_msgs = messages[_fold_tails_from:]
+    # #1207 review: the LIVE-ONLY prompt entries appended DURING this
+    # turn - the verifier's goal row + its nudge pair, a queued-skill
+    # fallback insert. They are not transcript rows the replay rebuild
+    # picks up by itself, so rebuild_after_mid_turn_fold carries them
+    # from this registry (by identity) instead of the fresh replay.
+    _live_msgs: list[dict] = []
     # Static mode, freeze turn: persist the head exactly as this turn's
     # model call sends it, alongside the workspace it was built under, awaited
     # inline so a race with the NEXT turn's read is impossible (a detached
@@ -3391,16 +4772,8 @@ async def _run_agent_claimed(
             "content": reinline_attachments(user_text, attachments),
         })
 
-    tools = get_schemas(workspace=workspace)
-    if not include_history:
-        tools = [
-            schema for schema in tools
-            if schema["function"]["name"] != "search_conversation_history"
-        ]
-    # exit_plan exists only while plan mode is on (the schema is how the
-    # model learns it can ask for approval at all).
-    if current_access_mode() == "plan":
-        tools = tools + [EXIT_PLAN_SCHEMA]
+    # #1230 review: schemas initialized above (before the compaction pass) -
+    # the same list instance serves the fold request and the live calls.
     async def _record_parent_tool(
         name: str, args: dict, result: object, tool_workspace: str,
         *, duration_ms: int | None = None,
@@ -3483,7 +4856,14 @@ async def _run_agent_claimed(
             _vcfg["api_base"], _vcfg["model"]
         )
         if _verdict is False:
-            messages, _n_stripped = model_client.strip_image_parts(messages)
+            # #1208 followup: identity-preserving strip - unchanged
+            # dicts keep their objects (the live registry and tail
+            # captures match by id(); a copied text-only dict would
+            # break the next rebuild's registry match).
+            _groups, _n_stripped = model_client.strip_image_parts_live(
+                messages
+            )
+            messages = _groups[0]
             model_client.merge_note_into_first_system(
                 messages, model_client.IMAGE_NOVISION_NOTE
             )
@@ -3501,6 +4881,29 @@ async def _run_agent_claimed(
                 _vcfg["api_base"], _vcfg["model"], _n_stripped,
             )
 
+    # #1190: the live measurement (the exact prompt_tokens of this turn's
+    # most recent provider call) drives the mid-turn check; None = no
+    # provider call has reported usage yet this turn. The row count at the
+    # stamp is the incremental slice's base: the measured prompt covered
+    # every row persisted before the call that reported it.
+    _last_measured: int | None = None
+    _measured_row_count = 0
+    _pending_fold_rebuild = False
+    # #1208 review: the replay the turn's prompt currently represents -
+    # the turn-start replay until a fold's rebuild replaces it. The
+    # slotcache save fingerprints THIS (a stale fingerprint made the
+    # next turn's chain check reject the saved bin).
+    _active_replay_box: list = []
+    # #1230 review: seed with the turn-start replay so the aligned fold's
+    # history boundary is always computable (rebuilds overwrite this box).
+    _active_replay_box.append(history)
+    # #1191: the reactive-compact bounds - at most 2 reactive folds per
+    # model step, at most 3 per TURN. The turn counter lives OUTSIDE the
+    # step loop (#1207 review: inside it, every tool step got a fresh
+    # budget - a 4-step turn could fold 12 times); the step counter and
+    # the escalation state are per-step and stay inside.
+    _reactive_folds_this_turn = 0
+
     state: dict = {}
     try:
         for _step in range(max_steps) if max_steps > 0 else itertools.count():
@@ -3514,6 +4917,280 @@ async def _run_agent_claimed(
                     pass
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
+
+            # #1190: the context check runs at the TOP of EVERY model-step
+            # iteration - the first iteration is the turn-start check (the
+            # pre-call pass above already ran it for the replayed history),
+            # later iterations are the mid-turn check. Measurement: the exact
+            # prompt_tokens of this turn's most recent provider call plus the
+            # calibrated estimate of the rows added since that call (the
+            # YCode rule). The DB row is the fallback before the first
+            # provider call of the turn. A mid-turn fold persists the
+            # summary + watermark first, then rebuilds the in-memory prompt
+            # (the system head and the live tail messages are kept; only the
+            # conversation part is replaced) - a crash between the two writes
+            # leaves a valid state (the next turn replays from the database).
+            if include_history:
+                try:
+                    # #1208 review: a committed fold still waiting for its
+                    # prompt rebuild - retry the rebuild FIRST, before any
+                    # measurement logic or engine call. The committed
+                    # summary + watermark are already in the database; the
+                    # only missing piece is the in-memory prompt.
+                    if _pending_fold_rebuild:
+                        _pending_fold_rebuild = False
+                        _retried = await rebuild_after_mid_turn_fold(
+                            messages,
+                            conversation_id,
+                            _fold_tail_msgs,
+                            cancel_ev,
+                            live_msgs=_live_msgs,
+                            strip_replayed=(_image_strip_note is not None),
+                            replay_out=_active_replay_box,
+                            boundary_out=_fold_boundary_box,
+                        )
+                        if _retried is not None:
+                            messages[:] = _retried
+                            # #1230 review: refresh the moved tail boundary
+                            # here too - the pending-rebuild retry installs
+                            # a rebuilt prompt exactly like the fold sites,
+                            # and a stale index would split an
+                            # assistant/tool group on the next prefix slice.
+                            _fold_tails_from = _fold_boundary_box.get(
+                                "value", _fold_tails_from
+                            )
+                            _last_measured = None
+                            _measured_row_count = 0
+                            log.info(
+                                "mid_turn_fold: pending rebuild succeeded - "
+                                "prompt replaced"
+                            )
+                        else:
+                            _pending_fold_rebuild = True
+                            log.warning(
+                                "mid_turn_fold: pending rebuild still "
+                                "failing - keeping the pre-fold prompt"
+                            )
+                    # #1207 review: the lazy reader - the per-step check
+                    # never reads the sub-agent transcript column (a UI
+                    # snapshot replay does not use, and the biggest column
+                    # on a long turn), so the per-step scan stops decoding
+                    # payloads that grow with the transcript.
+                    _fold_rows_now = await get_message_rows_lazy(conversation_id)
+                    _measured = _last_measured
+                    # #1208 review: the row boundary the measurement
+                    # covers. A live provider measurement stamps it per
+                    # call; anything else has NO known boundary.
+                    _measured_rows_boundary = (
+                        _measured_row_count if _measured is not None else None
+                    )
+                    if _measured is None:
+                        # No live measurement this turn (before the first
+                        # provider call, after a fold reset the stored
+                        # column, or after a failed checkpoint read): the
+                        # stored context_tokens boundary is UNKNOWABLE -
+                        # any number of rows (final assistant row,
+                        # verifier rows, steer/user rows) may have landed
+                        # since that call measured its prompt, so adding
+                        # row arithmetic to it under-counts growth (the
+                        # #1208 followup phantom-small estimates).
+                        # Estimate the assembled prompt once instead, in
+                        # real-token units via the calibration ratio, and
+                        # add NO transcript rows.
+                        _measured = int(
+                            _compaction_mod.estimate_messages(messages)
+                            * _compaction_engine.calibration_ratio(
+                                conversation_id, _compaction_model
+                            )
+                        )
+                        _measured_rows_boundary = None
+                    if _measured is not None:
+                        # #1207 review: the incremental history slice is
+                        # the RAW rows added since the measurement (the
+                        # stamp's row boundary), NOT the watermark-excluded
+                        # replay subset - a post-fold replay would
+                        # otherwise hide the added rows from the next
+                        # check. #1208 review: with no boundary (unknown
+                        # measurement span) add NO transcript rows to the
+                        # base - the estimate fallback above already
+                        # covered the whole prompt.
+                        _inc_rows = (
+                            _fold_rows_now[_measured_rows_boundary:]
+                            if _measured_rows_boundary is not None
+                            else []
+                        )
+                        _measured = int(_measured) + int(
+                            _compaction_mod.estimate_messages(_inc_rows)
+                            * _compaction_engine.calibration_ratio(
+                                conversation_id, _compaction_model
+                            )
+                        )
+                    if _measured is not None:
+                        # #1212: lifecycle events stream live (the drain
+                        # helper yields them as the engine emits them).
+                        _fold_box: dict = {}
+                        async for _fe in _run_compaction_live(
+                            conversation_id,
+                            model_client,
+                            dict(load_config()),
+                            _compaction_model,
+                            rows=_fold_rows_now,
+                            policy=_compaction_mod.CompactionPolicy.defaults(),
+                            circuit_breaker=_compaction_breaker_for(
+                                conversation_id
+                            ),
+                            last_compacted_tokens=(
+                                _compaction_last_fold_tokens.get(conversation_id)
+                            ),
+                            cancel_ev=cancel_ev,
+                            measured_tokens=_measured,
+                            phase="mid_turn",
+                            # #1207 review: the engine's fixed-cost
+                            # subtraction compares the measured
+                            # (full-prompt) size against an estimate of
+                            # the SAME span's history - pass the exact
+                            # rows the prompt was built from, not a
+                            # re-read that may miss watermark-excluded
+                            # rows.
+                            history_estimate=(
+                                _compaction_mod.estimate_messages(history)
+                                if history
+                                else None
+                            ),
+                            # #1230: align the fold request with the live
+                            # call. ``messages[:_fold_tails_from]`` is the
+                            # exact prefix the last live model call was sent
+                            # (head + skill tail + replayed conversation;
+                            # tails and live-only appends start here), so the
+                            # summary request extends it byte-identically and
+                            # the provider's prompt cache absorbs the resent
+                            # conversation instead of re-prefilling it as
+                            # embedded transcript text. A mid-turn rebuild
+                            # (a previous fold this turn) rewrote ``messages``
+                            # from the same database rows, so the slice stays
+                            # the live prompt's prefix for the next fold.
+                            live_prompt_prefix=messages[:_fold_tails_from],
+                            live_tools=tools,
+                            prefix_history_from=(
+                                _fold_tails_from - len(_active_replay_box[0])
+                                if _active_replay_box else _fold_tails_from
+                            ),
+                            box=_fold_box,
+                        ):
+                            yield _fe
+                        _fold_summary, _fold_wm = _fold_box.get("result", (None, None))
+                        if _fold_summary is not None and _fold_wm is not None:
+                            # Persisted first (run_compaction applied the
+                            # summary + watermark); rebuild second.
+                            _rebuilt = await rebuild_after_mid_turn_fold(
+                                messages,
+                                conversation_id,
+                                _fold_tail_msgs,
+                                cancel_ev,
+                                live_msgs=_live_msgs,
+                                strip_replayed=(_image_strip_note is not None),
+                                replay_out=_active_replay_box,
+                                boundary_out=_fold_boundary_box,
+                            )
+                            if _rebuilt is not None:
+                                messages[:] = _rebuilt
+                                # #1230 review: the rebuild replaced
+                                # ``messages`` - the tail boundary moved
+                                # with it. A stale index makes the next
+                                # aligned fold's prefix slice split an
+                                # assistant/tool group.
+                                _fold_tails_from = _fold_boundary_box.get(
+                                    "value", _fold_tails_from
+                                )
+                            else:
+                                # #1208 review: the fold COMMITTED (summary +
+                                # watermark persisted) but the prompt could
+                                # not be rebuilt. The in-memory prompt still
+                                # holds the pre-fold rows. Do NOT just wait
+                                # for the engine to re-fire (its monotonic
+                                # gate returns (None, None) on the committed
+                                # state - no new fold, no rebuild): flag a
+                                # PENDING rebuild; the next step's check
+                                # retries the rebuild directly, and the
+                                # pending state clears only after the
+                                # rebuilt prompt is installed.
+                                _pending_fold_rebuild = True
+                                log.warning(
+                                    "mid_turn_fold: committed but rebuild "
+                                    "failed - pending retry next step"
+                                )
+                            _engine_measured = _compaction_engine.last_gated_tokens(
+                                conversation_id
+                            )
+                            if _engine_measured is not None:
+                                _compaction_last_fold_tokens[conversation_id] = (
+                                    _engine_measured
+                                )
+                            # The next call measures the POST-fold prompt;
+                            # the provider re-stamps the exact size. Until
+                            # then the check has NO measurement: the stored
+                            # column was reset to 0 by the fold, and the
+                            # pre-fold size is gone - measuring from it
+                            # would re-fire the fold on every step.
+                            _last_measured = None
+                            _measured_row_count = len(_fold_rows_now)
+                except model_client.ModelCancelled:
+                    # Stop during a mid-turn summary: settle the turn as
+                    # stopped, no fold applied (the engine never reached its
+                    # apply on cancel - story 10).
+                    _mark_hard_stop()
+                    async for _fev in _finalize_file_changes():
+                        yield _fev
+                    try:
+                        await touch_updated_at(conversation_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
+                    return
+                except Exception as e:  # noqa: BLE001 - the check must not break the turn
+                    log.warning("mid_turn_fold_check_failed: %s", e)
+
+
+            # #1208 review: overflow settlements below are automatic
+            # give-ups, not user Stops (a real Stop raises ModelCancelled
+            # and marks through the sync _mark_hard_stop first) - they
+            # never take the queue hold, and each yields the error BEFORE
+            # the queued_autosend hand-off so the queued message still
+            # fires without waiting for another run.
+            async def _settle_overflow_error(
+                db_note: str, user_message: str
+            ) -> AsyncIterator[str]:
+                """Persist the note best-effort, yield the error event +
+                the queued-message hand-off. Non-recoverable overflow
+                exits inside the step loop."""
+                try:
+                    await add_message(conversation_id, "system", db_note)
+                except Exception as e:  # noqa: BLE001 - error survives
+                    log.warning(
+                        "overflow_settle_note_failed conv=%s: %s",
+                        conversation_id, e,
+                    )
+                async for _fev in _finalize_file_changes():
+                    yield _fev
+                try:
+                    await touch_updated_at(conversation_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                yield _ndjson({"type": "error", "message": user_message})
+                if not cancel_ev.is_set():
+                    remaining = _handoff_end_items(
+                        conversation_id,
+                        workspace=turn_workspace,
+                        model_override=model_override,
+                        effort_override=effort_override,
+                        subagent_scope=subagent_scope,
+                        fire_after_release=True,
+                    )
+                    if remaining:
+                        yield _ndjson({
+                            "type": "queued_autosend",
+                            "items": remaining,
+                        })
 
             # The retry must wrap the whole stream consumption, not just the
             # chat() call: with stream=True the HTTP request only fires when
@@ -3672,6 +5349,16 @@ async def _run_agent_claimed(
             # Issue #428: one text-only retry after a provider image-input
             # rejection - never a second one.
             _image_retry_spent = [False]
+            # #1191: the reactive-compact bounds - at most 2 reactive folds
+            # per model step, at most 3 per turn. After the bound the turn
+            # stops with the clear message. The escalation fold (no round
+            # kept) is the last fold before the stop.
+            # #1207 review: the TURN counter lives outside the step loop
+            # (above, next to _last_measured) - inside it, every tool step
+            # got a fresh budget. The step counter and the escalation state
+            # are per-step and stay here.
+            _reactive_folds_this_step = 0
+            _reactive_escalated = False
             while True:
                 attempt += 1
                 try:
@@ -3711,7 +5398,13 @@ async def _run_agent_claimed(
                     if _image_retry_spent[0] or cancel_ev.is_set():
                         raise
                     _image_retry_spent[0] = True
-                    messages, n_stripped = model_client.strip_image_parts(messages)
+                    # #1208 followup: identity-preserving strip (see the
+                    # pre-call probe site) - the live registry and tail
+                    # captures match by id().
+                    _groups, n_stripped = model_client.strip_image_parts_live(
+                        messages
+                    )
+                    messages = _groups[0]
                     # Tell the model what happened through the shared helper
                     # (#430): merges into the FIRST system message - never a
                     # second system row (strict chat templates reject that) -
@@ -3751,6 +5444,670 @@ async def _run_agent_claimed(
                     except Exception:  # noqa: BLE001
                         pass
                     continue
+                except model_client.ModelContextExceeded as e:
+                    # #1191: the server rejected the request for SIZE. The
+                    # byte-identical infra retry is NEVER used for this
+                    # error (the same prompt overflows again): the reactive
+                    # fold runs instead - same engine entry, same keep rule,
+                    # same summary call, same watermark write; only the
+                    # trigger differs. Sequence: (1) learn the server's
+                    # limit, (2) fold with the reactive trigger, (3) rebuild
+                    # the in-memory prompt, (4) retry. No partial output of
+                    # the failed call is kept (the next _model_step resets
+                    # state). Bounded: 2 folds per step, 3 per turn; the
+                    # escalation fold (no round kept) is the last fold.
+                    if cancel_ev.is_set():
+                        # #1208 followup: a Stop racing this overflow
+                        # takes the queue hold BEFORE anything re-raises
+                        # - sync mark (no await to cancel through),
+                        # generation-keyed, never blocks a newer run.
+                        _mark_hard_stop()
+                        raise
+                    if (
+                        _reactive_folds_this_step >= 2
+                        or _reactive_folds_this_turn >= 3
+                    ):
+                        async for _ev in _settle_overflow_error(
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the reactive folds could not "
+                            "free enough space (retry bound reached).",
+                            "The request exceeds the model's context window "
+                            "and the automatic folds could not free enough "
+                            "space. The turn was stopped. Try a smaller "
+                            "request or a model with a larger context window.",
+                        ):
+                            yield _ev
+                        return
+                    if not include_history:
+                        # Memory-off (fresh context): nothing to fold, and
+                        # the #1040 rule forbids the watermark write in that
+                        # mode. One step was too large for the window.
+                        # #1208 followup: entry guard - a Stop that raced
+                        # the overflow takes the hold FIRST (sync mark),
+                        # then still settles as an error below (the
+                        # settlement's cancel_ev guard skips the
+                        # queued_autosend handoff; the hold is what the
+                        # rescue must see).
+                        if cancel_ev.is_set():
+                            _mark_hard_stop()
+                        # #1208 review: this is an automatic give-up, not a
+                        # user Stop (a concurrent Stop raises
+                        # ModelCancelled) - settle through the ordinary
+                        # error path so a queued message still gets its
+                        # queued_autosend hand-off instead of waiting for
+                        # another run.
+                        await add_message(
+                            conversation_id,
+                            "system",
+                            "turn stopped: the request exceeds the model's "
+                            "context window and this run has no history to "
+                            "fold (memory off).",
+                        )
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        try:
+                            await touch_updated_at(conversation_id)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        yield _ndjson({
+                            "type": "error",
+                            "message": (
+                                "The request exceeds the model's context "
+                                "window. This run has no history to fold "
+                                "(memory off), so one step was too large "
+                                "for the window and the turn was stopped."
+                            ),
+                        })
+                        if not cancel_ev.is_set():
+                            remaining = _handoff_end_items(
+                                conversation_id,
+                                workspace=turn_workspace,
+                                model_override=model_override,
+                                effort_override=effort_override,
+                                subagent_scope=subagent_scope,
+                                fire_after_release=True,
+                            )
+                            if remaining:
+                                yield _ndjson(
+                                    {
+                                        "type": "queued_autosend",
+                                        "items": remaining,
+                                    }
+                                )
+                        return
+                    # (1) Learn the server's limit: the next pre-call check
+                    # uses it in place of a probe that returned nothing. An
+                    # explicit Settings override still wins (the resolution
+                    # order in context_window.get_context_window). No schema
+                    # change: in memory, same lifetime as the probe caches.
+                    if e.limit:
+                        try:
+                            from backend.agent import context_window as _cw_mod
+
+                            _rcfg2 = model_client._resolve_call_cfg(
+                                dict(load_config()),
+                                model_override or "",
+                                effort_override,
+                            )
+                            _bare2, _abase2, _ = _cw_mod.split_model_route(
+                                model_override or _rcfg2.get("model") or "",
+                                _rcfg2,
+                            )
+                            _cw_mod.learn_context_window(
+                                _abase2, _bare2, int(e.limit)
+                            )
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
+                    # (2) The reactive fold: same engine entry, phase
+                    # "reactive". The escalation (force_keep_rounds=0, no
+                    # round kept) runs when a previous fold could not free
+                    # space. The summary call is raced against cancel_ev
+                    # inside the engine (#884), so Stop settles the turn.
+                    # #1207 review: lazy reads - the fold input never
+                    # reads the sub-agent transcript column.
+                    _rows_now = await get_message_rows_lazy(conversation_id)
+                    _n_rounds = len(
+                        _compaction_engine.group_into_rounds(_rows_now)
+                    )
+                    if _n_rounds < 2:
+                        # Not enough history: nothing to fold (the YCode
+                        # hasEnoughMessagesToCompact rule).
+                        async for _ev in _settle_overflow_error(
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the conversation has fewer "
+                            "than two rounds - there is nothing to fold.",
+                            "The request exceeds the model's context window, "
+                            "and the conversation has too little history to "
+                            "fold. The turn was stopped.",
+                        ):
+                            yield _ev
+                        return
+                    _conv_before_fold = (
+                        await get_conversation(conversation_id) or {}
+                    )
+                    _wm_before_fold = int(
+                        _conv_before_fold.get("compaction_watermark") or 0
+                    )
+                    try:
+                        _reactive_folds_this_step += 1
+                        _reactive_folds_this_turn += 1
+                        # #1212: lifecycle events stream live - the rescue
+                        # is no longer a silent window between the overflow
+                        # error and the retried request.
+                        _reactive_box: dict = {}
+                        async for _fe in _run_compaction_live(
+                            conversation_id,
+                            model_client,
+                            dict(load_config()),
+                            _compaction_model,
+                            rows=_rows_now,
+                            policy=_compaction_mod.CompactionPolicy.defaults(),
+                            circuit_breaker=_compaction_breaker_for(
+                                conversation_id
+                            ),
+                            last_compacted_tokens=(
+                                _compaction_last_fold_tokens.get(
+                                    conversation_id
+                                )
+                            ),
+                            cancel_ev=cancel_ev,
+                            measured_tokens=(
+                                int(e.request_tokens)
+                                if e.request_tokens
+                                else None
+                            ),
+                            phase="reactive",
+                            force_keep_rounds=(
+                                0 if _reactive_escalated else None
+                            ),
+                            # #1207 review: the measured size is the
+                            # full rejected prompt; estimate the same
+                            # span's history (the rows the prompt was
+                            # built from) so the fixed-cost subtraction
+                            # stays unit-consistent.
+                            history_estimate=(
+                                _compaction_mod.estimate_messages(history)
+                                if history
+                                else None
+                            ),
+                            # #1230: the reactive fold runs mid-run - the
+                            # rejected request's prefix is in hand.
+                            live_prompt_prefix=messages[:_fold_tails_from],
+                            live_tools=tools,
+                            prefix_history_from=(
+                                _fold_tails_from - len(_active_replay_box[0])
+                                if _active_replay_box else _fold_tails_from
+                            ),
+                            box=_reactive_box,
+                        ):
+                            yield _fe
+                        _r_summary, _r_wm = _reactive_box.get("result", (None, None))
+                    except model_client.ModelCancelled:
+                        # Stop during the reactive summary: settle as
+                        # stopped, no fold applied.
+                        _mark_hard_stop()
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        try:
+                            await touch_updated_at(conversation_id)
+                        except Exception:  # noqa: BLE001, S110 - settle path
+                            pass
+                        yield _ndjson({
+                            "type": "stopped",
+                            "reason": "cancelled by user",
+                        })
+                        return
+                    # A fold that "succeeded" but re-applied the PRIOR
+                    # watermark folded nothing new (every row was already
+                    # covered - the watermark floor answered it). That is
+                    # not a recovery: the NEXT fold escalates (no round
+                    # kept) instead of waiting for another overflow.
+                    _covered = (
+                        _r_summary is not None
+                        and _r_wm is not None
+                        and _r_wm <= _wm_before_fold
+                    )
+                    if _covered:
+                        # A covered fold folded NOTHING new - it did not
+                        # consume a fold slot. Give the count back so the
+                        # escalation fold (the next overflow) still fits
+                        # under the per-step bound.
+                        _reactive_folds_this_step -= 1
+                        _reactive_folds_this_turn -= 1
+                        # #1207 review: a covered fold re-applied the PRIOR
+                        # watermark - the prompt it rebuilt is unchanged, so
+                        # `continue` would resend the byte-identical
+                        # rejected prompt. Escalate NOW: run the no-round-
+                        # kept fold immediately and retry, instead of
+                        # waiting for another overflow at the same size.
+                        _rows_esc = await get_message_rows_lazy(
+                            conversation_id
+                        )
+                        # #1208 review: the covered branch gave one charge
+                        # back above - re-check the bound before the
+                        # escalation engine call, and charge the attempt
+                        # BEFORE the call so a failed summary cannot sneak
+                        # a free fourth fold past the per-step/turn bounds.
+                        if (
+                            _reactive_folds_this_step >= 2
+                            or _reactive_folds_this_turn >= 3
+                        ):
+                            async for _ev in _settle_overflow_error(
+                                "turn stopped: the request exceeds the "
+                                "model's context window and the reactive "
+                                "fold budget was exhausted before the "
+                                "escalation fold.",
+                                "The request exceeds the model's context "
+                                "window and the automatic folds could not "
+                                "free enough space. The turn was stopped.",
+                            ):
+                                yield _ev
+                            return
+                        _reactive_folds_this_step += 1
+                        _reactive_folds_this_turn += 1
+                        try:
+                            # #1212: lifecycle events stream live through the
+                            # drain helper (the old shape collected them and
+                            # yielded after the fold returned).
+                            _esc_box: dict = {}
+                            async for _fev in _run_compaction_live(
+                                conversation_id,
+                                model_client,
+                                dict(load_config()),
+                                _compaction_model,
+                                rows=_rows_esc,
+                                policy=_compaction_mod.CompactionPolicy.defaults(),
+                                circuit_breaker=_compaction_breaker_for(
+                                    conversation_id
+                                ),
+                                last_compacted_tokens=(
+                                    _compaction_last_fold_tokens.get(
+                                        conversation_id
+                                    )
+                                ),
+                                cancel_ev=cancel_ev,
+                                measured_tokens=(
+                                    int(e.request_tokens)
+                                    if e.request_tokens
+                                    else None
+                                ),
+                                phase="reactive",
+                                force_keep_rounds=0,
+                                # #1207 review: see the first reactive caller.
+                                history_estimate=(
+                                    _compaction_mod.estimate_messages(history)
+                                    if history
+                                    else None
+                                ),
+                                # #1230: alignment prefix + live schemas, as
+                                # the first reactive caller.
+                                live_prompt_prefix=messages[:_fold_tails_from],
+                                live_tools=tools,
+                                prefix_history_from=(
+                                    _fold_tails_from
+                                    - len(_active_replay_box[0])
+                                    if _active_replay_box
+                                    else _fold_tails_from
+                                ),
+                                box=_esc_box,
+                            ):
+                                yield _fev
+                            _esc_summary, _esc_wm = _esc_box.get("result", (None, None))
+                        except model_client.ModelCancelled:
+                            # Stop during the escalation summary: settle as
+                            # stopped, no fold applied.
+                            _mark_hard_stop()
+                            async for _fev in _finalize_file_changes():
+                                yield _fev
+                            try:
+                                await touch_updated_at(conversation_id)
+                            except Exception:  # noqa: BLE001, S110 - settle path
+                                pass
+                            yield _ndjson({
+                                "type": "stopped",
+                                "reason": "cancelled by user",
+                            })
+                            return
+                        if _esc_summary is not None and _esc_wm is not None:
+                            # The escalation fold applied - rebuild and retry.
+                            _rebuilt = await rebuild_after_mid_turn_fold(
+                                messages,
+                                conversation_id,
+                                _fold_tail_msgs,
+                                cancel_ev,
+                                live_msgs=_live_msgs,
+                                strip_replayed=(_image_strip_note is not None),
+                                replay_out=_active_replay_box,
+                                boundary_out=_fold_boundary_box,
+                            )
+                            if _rebuilt is not None:
+                                messages[:] = _rebuilt
+                                # #1230 review: refresh the moved tail
+                                # boundary (see the mid-turn fold site).
+                                _fold_tails_from = _fold_boundary_box.get(
+                                    "value", _fold_tails_from
+                                )
+                                _last_measured = None
+                                _measured_row_count = len(_rows_esc)
+                                _compaction_engine.record_measured_size(
+                                    conversation_id, None
+                                )
+                            else:
+                                # #1207 review: the escalation fold COMMITTED
+                                # but the prompt could not be rebuilt -
+                                # NEVER resend the rejected prompt (it is
+                                # byte-identical) and never claim a folded
+                                # retry. Stop with the accurate state.
+                                async for _ev in _settle_overflow_error(
+                                    "turn stopped: the request exceeds the "
+                                    "model's context window; the escalation "
+                                    "fold committed but the rebuilt prompt "
+                                    "could not be read back.",
+                                    "The request exceeds the model's context "
+                                    "window and the folded history could not "
+                                    "be reloaded into this session. The turn "
+                                    "was stopped - a new message retries "
+                                    "with the folded history.",
+                                ):
+                                    yield _ev
+                                return
+                            yield _ndjson({
+                                "type": "note",
+                                "text": (
+                                    "The request was over the model's context "
+                                    "limit - the escalation fold kept no "
+                                    "history and the request was retried."
+                                ),
+                            })
+                            log.info(
+                                "reactive compact: conv %s overflow (%s) - "
+                                "covered fold, escalating immediately (no "
+                                "round kept) at watermark %s, retrying",
+                                conversation_id, e, _esc_wm,
+                            )
+                            attempt = 0
+                            continue
+                        # Even the escalation fold made no progress: stop
+                        # with the clear message (never resend an unchanged
+                        # prompt).
+                        async for _ev in _settle_overflow_error(
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the escalation fold could "
+                            "not free enough space.",
+                            "The request exceeds the model's context window "
+                            "and the automatic folds could not free enough "
+                            "space. The turn was stopped.",
+                        ):
+                            yield _ev
+                        return
+                    if (
+                        _r_summary is not None
+                        and _r_wm is not None
+                        and not _covered
+                    ):
+                        # Stamp the gate with what was folded.
+                        _engine_measured = _compaction_engine.last_gated_tokens(
+                            conversation_id
+                        )
+                        if _engine_measured is not None:
+                            _compaction_last_fold_tokens[conversation_id] = (
+                                _engine_measured
+                            )
+                        # (3) Rebuild the in-memory prompt: persist happened
+                        # first (run_compaction applied summary + watermark);
+                        # the rebuild reads the database at this moment.
+                        _rebuilt = await rebuild_after_mid_turn_fold(
+                            messages,
+                            conversation_id,
+                            _fold_tail_msgs,
+                            cancel_ev,
+                            live_msgs=_live_msgs,
+                            strip_replayed=(_image_strip_note is not None),
+                            replay_out=_active_replay_box,
+                            boundary_out=_fold_boundary_box,
+                        )
+                        if _rebuilt is not None:
+                            messages[:] = _rebuilt
+                            # #1230 review: refresh the moved tail
+                            # boundary (see the mid-turn fold site).
+                            _fold_tails_from = _fold_boundary_box.get(
+                                "value", _fold_tails_from
+                            )
+                            # The next call measures the POST-fold prompt; the
+                            # provider re-stamps the exact size. Until then the
+                            # mid-turn check has NO measurement (the same rule
+                            # as the mid-turn fold path).
+                            _last_measured = None
+                            _measured_row_count = len(_rows_now)
+                            _compaction_engine.record_measured_size(
+                                conversation_id, None
+                            )
+                        else:
+                            # #1207 review: the fold COMMITTED (summary +
+                            # watermark persisted) but the prompt could not
+                            # be rebuilt. Resending now would re-send the
+                            # byte-identical rejected prompt while the note
+                            # claims a folded retry. Stop with the accurate
+                            # state; a new message replays from the database
+                            # (folded).
+                            async for _ev in _settle_overflow_error(
+                                "turn stopped: the request exceeds the "
+                                "model's context window; the fold committed "
+                                "but the rebuilt prompt could not be read "
+                                "back.",
+                                "The request exceeds the model's context "
+                                "window and the folded history could not be "
+                                "reloaded into this session. The turn was "
+                                "stopped - a new message retries with the "
+                                "folded history.",
+                            ):
+                                yield _ev
+                            return
+                        yield _ndjson({
+                            "type": "note",
+                            "text": (
+                                "The request was over the model's context "
+                                "limit - the history was folded and the "
+                                "request retried."
+                            ),
+                        })
+                        log.info(
+                            "reactive compact: conv %s overflow (%s) - folded "
+                            "at watermark %s (escalated=%s), retrying",
+                            conversation_id, e, _r_wm, _reactive_escalated,
+                        )
+                        # (4) Retry: continue the while loop. The next
+                        # _model_step resets state - no partial output of
+                        # the failed call is kept. The infra attempt
+                        # counter resets too: the retry sends a DIFFERENT
+                        # (folded) prompt, so the byte-identical retry
+                        # bound does not apply to it.
+                        attempt = 0
+                        continue
+                    # The fold could not free space (breaker open, summary
+                    # failed, cut found nothing). #1207 review: the old
+                    # "wait for the NEXT overflow to escalate" resend the
+                    # byte-identical rejected prompt once more; the
+                    # escalation fold now runs right here instead. The
+                    # escalation state is still tracked for the log line
+                    # and the bound checks above.
+                    if _reactive_escalated:
+                        # Defensive: every escalation path above either
+                        # retried or returned, so this cannot normally be
+                        # reached - but if it is, an escalation already ran
+                        # at this state: stop, never resend.
+                        async for _ev in _settle_overflow_error(
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the escalation fold could "
+                            "not free enough space.",
+                            "The request exceeds the model's context window "
+                            "and the automatic folds could not free enough "
+                            "space. The turn was stopped.",
+                        ):
+                            yield _ev
+                        return
+                    _reactive_escalated = True
+                    # #1207 review: a failed fold left the prompt UNCHANGED -
+                    # the old `continue` alone would resend the byte-
+                    # identical rejected prompt before the escalation fold
+                    # ever runs. The covered branch above now escalates
+                    # immediately; here (summary failed, breaker open, cut
+                    # found nothing) the escalation fold is also run right
+                    # away instead of waiting for another overflow at the
+                    # same size. When even the escalation made no progress,
+                    # stop with the clear message instead of resending.
+                    _rows_esc = await get_message_rows_lazy(conversation_id)
+                    # #1208 review: check and charge the budget before this
+                    # engine call too - the previous fold already consumed
+                    # a charge, so without this a failed summary here runs
+                    # a free extra fold past the per-step/turn bounds.
+                    if (
+                        _reactive_folds_this_step >= 2
+                        or _reactive_folds_this_turn >= 3
+                    ):
+                        async for _ev in _settle_overflow_error(
+                            "turn stopped: the request exceeds the model's "
+                            "context window and the reactive fold budget "
+                            "was exhausted before the escalation fold.",
+                            "The request exceeds the model's context window "
+                            "and the automatic folds could not free enough "
+                            "space. The turn was stopped.",
+                        ):
+                            yield _ev
+                        return
+                    _reactive_folds_this_step += 1
+                    _reactive_folds_this_turn += 1
+                    try:
+                        # #1212: lifecycle events stream live through the
+                        # drain helper (the old shape collected them and
+                        # yielded after the fold returned).
+                        _esc_box: dict = {}
+                        async for _fev in _run_compaction_live(
+                            conversation_id,
+                            model_client,
+                            dict(load_config()),
+                            _compaction_model,
+                            rows=_rows_esc,
+                            policy=_compaction_mod.CompactionPolicy.defaults(),
+                            circuit_breaker=_compaction_breaker_for(
+                                conversation_id
+                            ),
+                            last_compacted_tokens=(
+                                _compaction_last_fold_tokens.get(
+                                    conversation_id
+                                )
+                            ),
+                            cancel_ev=cancel_ev,
+                            measured_tokens=(
+                                int(e.request_tokens)
+                                if e.request_tokens
+                                else None
+                            ),
+                            phase="reactive",
+                            force_keep_rounds=0,
+                            # #1207 review: see the first reactive caller.
+                            history_estimate=(
+                                _compaction_mod.estimate_messages(history)
+                                if history
+                                else None
+                            ),
+                            # #1230: alignment prefix + live schemas, as
+                            # the first reactive caller.
+                            live_prompt_prefix=messages[:_fold_tails_from],
+                            live_tools=tools,
+                            prefix_history_from=(
+                                _fold_tails_from - len(_active_replay_box[0])
+                                if _active_replay_box else _fold_tails_from
+                            ),
+                            box=_esc_box,
+                        ):
+                            yield _fev
+                        _esc_summary, _esc_wm = _esc_box.get("result", (None, None))
+                    except model_client.ModelCancelled:
+                        # Stop during the escalation summary: settle as
+                        # stopped, no fold applied.
+                        _mark_hard_stop()
+                        async for _fev in _finalize_file_changes():
+                            yield _fev
+                        try:
+                            await touch_updated_at(conversation_id)
+                        except Exception:  # noqa: BLE001, S110 - settle path
+                            pass
+                        yield _ndjson({
+                            "type": "stopped",
+                            "reason": "cancelled by user",
+                        })
+                        return
+                    if _esc_summary is not None and _esc_wm is not None:
+                        # The escalation fold applied - rebuild and retry.
+                        _rebuilt = await rebuild_after_mid_turn_fold(
+                            messages,
+                            conversation_id,
+                            _fold_tail_msgs,
+                            cancel_ev,
+                            live_msgs=_live_msgs,
+                            strip_replayed=(_image_strip_note is not None),
+                            replay_out=_active_replay_box,
+                            boundary_out=_fold_boundary_box,
+                        )
+                        if _rebuilt is not None:
+                            messages[:] = _rebuilt
+                            # #1230 review: refresh the moved tail boundary
+                            # (see the mid-turn fold site).
+                            _fold_tails_from = _fold_boundary_box.get(
+                                "value", _fold_tails_from
+                            )
+                            _last_measured = None
+                            _measured_row_count = len(_rows_esc)
+                            _compaction_engine.record_measured_size(
+                                conversation_id, None
+                            )
+                        else:
+                            # #1207 review: the escalation fold COMMITTED but
+                            # the prompt could not be rebuilt - never resend
+                            # the rejected prompt, never claim a folded
+                            # retry. Stop with the accurate state.
+                            async for _ev in _settle_overflow_error(
+                                "turn stopped: the request exceeds the "
+                                "model's context window; the escalation "
+                                "fold committed but the rebuilt prompt "
+                                "could not be read back.",
+                                "The request exceeds the model's context "
+                                "window and the folded history could not be "
+                                "reloaded into this session. The turn was "
+                                "stopped - a new message retries with the "
+                                "folded history.",
+                            ):
+                                yield _ev
+                            return
+                        yield _ndjson({
+                            "type": "note",
+                            "text": (
+                                "The request was over the model's context "
+                                "limit - the escalation fold kept no "
+                                "history and the request was retried."
+                            ),
+                        })
+                        log.info(
+                            "reactive compact: conv %s overflow (%s) - "
+                            "escalation fold (no round kept) at watermark %s, "
+                            "retrying",
+                            conversation_id, e, _esc_wm,
+                        )
+                        attempt = 0
+                        continue
+                    # Even the escalation fold made no progress: stop with
+                    # the clear message (never resend an unchanged prompt).
+                    async for _ev in _settle_overflow_error(
+                        "turn stopped: the request exceeds the model's "
+                        "context window and the escalation fold could "
+                        "not free enough space.",
+                        "The request exceeds the model's context window "
+                        "and the automatic folds could not free enough "
+                        "space. The turn was stopped.",
+                    ):
+                        yield _ev
+                    return
                 except model_client.ModelError:
                     if attempt >= 2 or cancel_ev.is_set():
                         raise
@@ -3769,7 +6126,7 @@ async def _run_agent_claimed(
                     yield _fev
                 try:
                     await touch_updated_at(conversation_id)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001, S110 - settle path
                     pass
                 yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
                 return
@@ -3791,13 +6148,73 @@ async def _run_agent_claimed(
                 # entry (#1103: 63k-entry chat silently under a 125k
                 # entry after the default moved; the turn 400ed).
                 # #1116: context_model is a meta column - narrow read.
-                _row_now = await get_conversation_meta(conversation_id) or {}
-                _model_id = (
-                    model_override
-                    or _row_now.get("context_model")
-                    or load_config().get("model")
-                    or None
-                )
+                # #1208 review: ONE identity for both calibration
+                # operations - the resolved live route model (same
+                # resolution _compaction_model uses at the top of the
+                # turn), not the stale context_model column. A Default
+                # chat whose default moved from A to B dispatches on B;
+                # stamping B's measurement under A let the pre-call
+                # check measure B's prompt against A's window.
+                _model_id = _live_model or None
+                # #1188: feed the fold its calibration. The ratio is
+                # real prompt_tokens / the local estimate of the same
+                # prompt; the engine stamps it (in memory, next to the
+                # fold gate) so the fold's cut can spend a REAL-token
+                # budget instead of a chars/4 guess. Best-effort: a
+                # broken estimate must never break the usage stamp.
+                try:
+                    # #1208 review: estimate the prompt the call actually
+                    # sent, exactly ONCE - `messages` IS the sent prompt
+                    # (the active replay, head, tails, live-only entries;
+                    # every element appears once even when aliased across
+                    # history/tail/registry lists). The previous
+                    # estimate-from-`history` shape went stale the moment
+                    # a rebuild replaced the prompt (#1208 followup:
+                    # turn-start replay estimated against a post-fold
+                    # measurement deflates the ratio).
+                    _compaction_engine.record_usage(
+                        conversation_id,
+                        int(usage["prompt_tokens"]),
+                        _compaction_mod.estimate_messages(messages),
+                        _model_id,
+                    )
+                except Exception:  # noqa: BLE001 - calibration is best-effort
+                    pass
+                # #1190: the fold checkpoint measures with the exact size
+                # this call reported - keep it in memory so the next step's
+                # check does not race the fire-and-forget DB write below.
+                # The row count at the stamp is the check's incremental
+                # base: the measured prompt covered every row persisted
+                # before this call.
+                # #1207 review: the checkpoint read is bookkeeping - a
+                # transient failure must NOT kill a completed model response
+                # before usage processing and assistant persistence (the
+                # user would see streamed text, then a turn error, and lose
+                # the text on reload). #1208 review: on failure, invalidate
+                # BOTH halves together - a token count without its row
+                # boundary would make the next check add every transcript
+                # row on top of a measurement that never covered them and
+                # fold on a phantom size. The fallback that does not add
+                # rows: fold-invalidated (None), so the next provider call
+                # re-stamps a fresh measurement + boundary.
+                _last_measured = None
+                try:
+                    # #1207 review: a COUNT - the lazy reader skips the
+                    # transcript decode the full reader pays for.
+                    _measured_row_count = len(
+                        await get_message_rows_lazy(conversation_id)
+                    )
+                    _compaction_engine.record_measured_size(
+                        conversation_id, int(usage["prompt_tokens"])
+                    )
+                    _last_measured = int(usage["prompt_tokens"])
+                except Exception:  # noqa: BLE001 - checkpoint is best-effort
+                    log.warning(
+                        "compaction_checkpoint_failed: conv %s - measurement "
+                        "invalidated, response proceeds", conversation_id,
+                    )
+                    _compaction_engine.record_measured_size(conversation_id, None)
+                    _measured_row_count = 0
                 _usage_task = asyncio.create_task(
                     set_conversation_usage(
                         conversation_id, int(usage["prompt_tokens"]), _model_id
@@ -3853,6 +6270,90 @@ async def _run_agent_claimed(
             tool_calls = state["tool_calls"]
             finish_reason = state["finish"]
 
+            # #1225/#1226: classify the step's calls before any
+            # execution. Detections are logged and counted; the verdict
+            # also drives the enforcement tiers below (tier 1 narrate
+            # nudge fires at the END of the step, after every tool
+            # result - injecting HERE would land a user row between the
+            # assistant's tool-call row and its tool results, which
+            # strict chat templates reject).
+            _lg_verdict = None
+            if _lg_state is not None:
+                _lg_verdict = _lg_state.observe_step(
+                    tool_calls, assistant_content
+                )
+                if _lg_verdict is not None:
+                    await _loop_guard.record_event(
+                        _lg_verdict,
+                        conversation_id=conversation_id,
+                        model=_lg_identity,
+                    )
+            _lg_note = None
+            _lg_deny_calls: set[str] = set()
+            _lg_act_verdict: dict | None = None
+            _lg_stop = None
+            # The action decision runs EVERY step: verdict objects
+            # freeze at their fire-time streak, so the ladder (deny at
+            # streak N, stop at streak M) must read the guard's LIVE
+            # state each step, not just on steps that cross a
+            # detection threshold.
+            if _lg_state is not None:
+                _lg_act = _lg_state.pending_action()
+                if _lg_act is not None:
+                    if _lg_act["action"] == "narrate":
+                        _lg_note = _lg_state.note_nudged(
+                            _lg_act["verdict"].get("shape", "identical")
+                        )
+                        await _loop_guard.record_action(
+                            _lg_act["action"],
+                            _lg_act["verdict"],
+                            conversation_id=conversation_id,
+                            model=_lg_identity,
+                        )
+                    elif _lg_act["action"] in ("deny", "stop"):
+                        # stop ALSO denies this step's call: the turn
+                        # is ending, the call must not execute first
+                        # (the stop check runs at the end of the step).
+                        # Match by SIGNATURE, not tool name (#1227): a
+                        # new bash command riding along with a denied
+                        # probe is a distinct call and must not be
+                        # denied. The live streak (not the frozen
+                        # fire-time verdict) rides the action so the
+                        # denial message counts repeats, not "?" (#1227).
+                        _sig = _lg_act["verdict"].get("signature", "")
+                        # the signature is "<tool>:<canonical-args>" -
+                        # split at the tool/args boundary, NOT any colon
+                        # inside the JSON args.
+                        _sig_parts = _sig.split(":", 1)
+                        _fn = _sig_parts[0]
+                        _arg_part = _sig_parts[1] if len(_sig_parts) > 1 else ""
+                        _lg_act_verdict = dict(_lg_act["verdict"])
+                        for _tc in tool_calls or []:
+                            if (_tc.get("function") or {}).get("name") != _fn:
+                                continue
+                            if _arg_part and _arg_part != _loop_guard._canonical_args(
+                                (_tc.get("function") or {}).get("arguments")
+                            ):
+                                continue  # distinct args, same tool: NOT denied
+                            _lg_deny_calls.add(_tc.get("id", ""))
+                        if _lg_state._last_identical:
+                            _lg_act_verdict["streak"] = int(
+                                _lg_state._last_identical["streak"]
+                            )
+                        if _lg_act["action"] == "stop":
+                            _lg_stop = _lg_act_verdict
+                        # #1227: enforcement is counted only when the
+                        # loop APPLIES it - a no-tool step past the
+                        # threshold no longer counts a deny that
+                        # denied nothing.
+                        if _lg_deny_calls:
+                            await _loop_guard.record_action(
+                                _lg_act["action"],
+                                _lg_act_verdict,
+                                conversation_id=conversation_id,
+                                model=_lg_identity,
+                            )
+
             # #207: the whole channel is gated on voice.say_emissions —
             # off means no prompt section, no `say` event, no fallback.
             # Tag-stripping above is NOT gated: stray tags never become
@@ -3873,7 +6374,7 @@ async def _run_agent_claimed(
             # briefing rides on the row (say column) so reloads and export
             # can render what the voice said; load_history never replays it
             # into model context.
-            await add_message(
+            assistant_row_id = await add_message(
                 conversation_id,
                 "assistant",
                 assistant_content,
@@ -3881,6 +6382,10 @@ async def _run_agent_claimed(
                 say=_say_raw,
                 say_is_fallback=_say_fallback,
             )
+
+            # Recovery must not append deltas already present in history.
+            from backend.agent.scheduler import mark_persisted_text
+            mark_persisted_text(conversation_id, assistant_row_id)
 
             # Briefing-first, per emission (#66): EVERY completed model
             # emission with content speaks — mid-run emissions included — so
@@ -3943,7 +6448,17 @@ async def _run_agent_claimed(
                                 # conversation the turn ran with, so the
                                 # next gate can content-verify the bin on
                                 # load.
-                                history=history,
+                                # #1208 review: the ACTIVE replay - a
+                                # mid-turn fold's rebuild replaces the
+                                # turn-start replay, and fingerprinting the
+                                # stale one made the next turn's chain
+                                # check reject the saved bin and fall back
+                                # to the base for that turn.
+                                history=(
+                                    _active_replay_box[0]
+                                    if _active_replay_box
+                                    else history
+                                ),
                             )
                         ),
                         cancel_ev,
@@ -4005,6 +6520,12 @@ async def _run_agent_claimed(
                             "system",
                             json.dumps({"goal": goal_row}),
                         )
+                        # #1207 review: the goal row is a transcript row -
+                        # the replay carries it back. The nudge pair below
+                        # is live-only and rides the registry; the goal row
+                        # stays OUT of the rebuilt prompt (the fresh replay
+                        # re-includes it, keeping it in place would
+                        # duplicate).
                         yield _ndjson(
                             {
                                 "type": "goal",
@@ -4016,18 +6537,29 @@ async def _run_agent_claimed(
                         # the tool-less path). Ride it plus the steering nudge as
                         # user messages — the strict template allows only one
                         # system row — so the frozen prefix stays byte-stable.
-                        messages.append(
-                            {"role": "assistant", "content": assistant_content}
-                        )
-                        messages.append(
+                        _nudge_pair = [
+                            {"role": "assistant", "content": assistant_content},
                             {
                                 "role": "user",
                                 "content": (
                                     "Continue working toward the active session "
                                     f"goal. {_verdict.get('nextAction', '')}"
                                 ),
-                            }
-                        )
+                            },
+                        ]
+                        messages.extend(_nudge_pair)
+                        # #1208 review: ONLY the nudge rides a mid-turn
+                        # rebuild. The answer row is PERSISTED - the fresh
+                        # replay already carries it, so registering the
+                        # answer dict as live-only made a fold send the
+                        # same answer twice (registry copy up front,
+                        # replayed copy after the summary). The nudge is a
+                        # NEW instruction (no transcript row): it joins
+                        # the TAIL group so a rebuild places it AFTER the
+                        # replayed answer (its corresponding point) - or
+                        # right after the summary when a fold dropped the
+                        # answer row itself.
+                        _fold_tail_msgs.append(_nudge_pair[1])
                         continue
 
                 # Replace the mechanical first-message title after a successful
@@ -4135,7 +6667,8 @@ async def _run_agent_claimed(
                     {"type": "user_injected", "text": inj["text"], "id": inj["id"], "images": inj.get("images", []), "attachments": inj.get("attachments", []), "skills": inj.get("skills", []), **({"steered": True} if _steered_no_tool else {})}
                 )
                 for ev in await _apply_injected_skills(
-                    inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace
+                    inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace,
+                    live_msgs=_live_msgs,
                 ):
                     yield _ndjson(ev)
                 messages.append({"role": "user", "content": _parts_with_images(steer_framing(_reinline(inj)) if _steered_no_tool else _reinline(inj), inj.get("images", []))})
@@ -4148,6 +6681,65 @@ async def _run_agent_claimed(
             # every other tool stays sequential (v1 contract).
             spawn_calls = [tc for tc in tool_calls if tc["function"]["name"] == "spawn_agent"]
             regular_calls = [tc for tc in tool_calls if tc["function"]["name"] != "spawn_agent"]
+
+            # #1227 tier-2/3 seam: a spawn_agent marked by the guard is
+            # denied BEFORE launch. Delegations used to run to completion
+            # even when marked - the regular seam's denial branch is
+            # unreachable for spawns (they are partitioned out above), so
+            # the deny set was never consulted on this path. A denied
+            # delegation emits no tool_start (it never launched) and gets
+            # a synthetic tool row in the same persist shape the healthy
+            # path uses, so the assistant/tool protocol pair stays valid;
+            # note_denied() keeps the meter's denied_calls count honest
+            # for spawns too.
+            for _spawn_deny in [
+                tc for tc in spawn_calls if tc.get("id", "") in _lg_deny_calls
+            ]:
+                spawn_calls.remove(_spawn_deny)
+                # #1233 review: the assistant message shares this dict -
+                # without the repair its raw (malformed or empty) args
+                # ride the follow-up request.
+                _repaired = database.repair_tool_call_args(_spawn_deny)
+                if _repaired is not _spawn_deny:
+                    _spawn_deny.clear()
+                    _spawn_deny.update(_repaired)
+                _lg_state.note_denied()
+                _sd_summary = {
+                    "error": _lg_state.deny_message(_lg_act_verdict or {})
+                }
+                _sd_str = _clip_result_str(_sd_summary)
+                await add_message(
+                    conversation_id,
+                    "tool",
+                    _sd_str,
+                    tool_calls=[{
+                        "id": _spawn_deny.get("id", ""),
+                        "name": "spawn_agent",
+                    }],
+                    tool_call_id=_spawn_deny.get("id", ""),
+                    sub_agent_transcript=_sd_summary | {"transcript": None},
+                    duration_ms=0,
+                )
+                # The result is persisted - drop it from the in-flight
+                # set so the run's finally does not double-record it
+                # (same #1056 contract as the healthy spawn tail).
+                _track_tool_end(conversation_id, _spawn_deny.get("id", ""))
+                yield _ndjson(
+                    {
+                        "type": "tool_result",
+                        "name": "spawn_agent",
+                        "result": _sd_summary,
+                        "call_id": _spawn_deny.get("id", ""),
+                        "duration_ms": 0,
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": _spawn_deny.get("id", ""),
+                        "content": _sd_str,
+                    }
+                )
 
             # Execute each regular tool call in order (#1088: contiguous
             # read-only runs execute concurrently inside the loop body).
@@ -4194,7 +6786,13 @@ async def _run_agent_claimed(
             _batch_of: list = [None] * len(regular_calls)
             _i = 0
             while _i < len(regular_calls):
-                if _batchable(regular_calls[_i]):
+                # #1227: a call marked for denial never joins the
+                # concurrent batch - executing it there wastes the I/O
+                # and its result gets discarded at the denial branch.
+                if _batchable(regular_calls[_i]) and (
+                    regular_calls[_i].get("id", "")
+                    not in _lg_deny_calls
+                ):
                     _run = [regular_calls[_i]]
                     _j = _i + 1
                     while _j < len(regular_calls) and _batchable(regular_calls[_j]):
@@ -4223,9 +6821,24 @@ async def _run_agent_claimed(
                 # returned to the model. Keep a safe empty payload for the
                 # parent-tool recorder when JSON decoding fails.
                 args = {}
+                # #1233 review: repair EMPTY arguments before decoding -
+                # "" decodes fine here (execution must keep seeing {}) but
+                # the provider's ingress parser refuses it, so this repair
+                # cannot ride the decode exception. Genuinely malformed
+                # args stay on the except path below (its lenient advice +
+                # round-1 repair are unchanged).
+                if not tc["function"].get("arguments"):
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                 try:
                     args = json.loads(tc["function"]["arguments"] or "{}")
-                except json.JSONDecodeError as e:
+                except (json.JSONDecodeError, RecursionError) as e:
+                    # RecursionError: a deeply nested args string blows the
+                    # C decoder's stack (the replay seam already handles it
+                    # via the repair helper) - take the malformed path, do
+                    # not crash the turn.
                     if finish_reason == "length":
                         # The model hit its output cap mid-arguments; telling
                         # it "invalid JSON" makes it retry the identical call
@@ -4240,6 +6853,19 @@ async def _run_agent_claimed(
                         }
                     else:
                         result = {"error": f"Invalid JSON arguments: {e}"}
+                    # #1232: the cut call's RAW args are still in this
+                    # step's in-memory assistant message, and the follow-up
+                    # request embeds them - a --jinja llama.cpp parses
+                    # history tool_calls[].arguments at ingress and 500s
+                    # the whole request (~0.02s, before any generation), so
+                    # the advice above could never land. Repair THIS copy
+                    # the same way the persist sanitizer repairs the row
+                    # (#1058): the model sees the error result, not a
+                    # poisoned history.
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                 else:
                     # #445/#1088: measure once, at the source - the wall
                     # clock the tool ran under, stamped onto the result
@@ -4325,7 +6951,7 @@ async def _run_agent_claimed(
                             _n = _tc["function"]["name"]
                             try:
                                 _a = json.loads(_tc["function"]["arguments"] or "{}")
-                            except json.JSONDecodeError:
+                            except (json.JSONDecodeError, RecursionError):
                                 _a = {"error": "Invalid JSON arguments"}
                             # #1088: the execution stamp belongs HERE -
                             # immediately before this member runs, after
@@ -4370,7 +6996,11 @@ async def _run_agent_claimed(
                                 _c_args = json.loads(
                                     _c["function"]["arguments"] or "{}"
                                 )
-                            except json.JSONDecodeError:
+                            except (json.JSONDecodeError, RecursionError):
+                                # RecursionError: deep-nested args blow the
+                                # C decoder's stack - the announcement must
+                                # not crash the turn before the member's
+                                # own malformed-args path runs.
                                 _c_args = {}
                             _track_tool_start(
                                 conversation_id,
@@ -4437,7 +7067,28 @@ async def _run_agent_claimed(
                         # below, which re-runs them - the cancel_ev check
                         # in _execute_with_progress turns that into the
                         # standard cancel error immediately.
-                    if name == "ask_user":
+                    if tc.get("id", "") in _lg_deny_calls:
+                        # #1226 tier 2 (level=full): the identical call
+                        # is NOT executed. The assistant row is already
+                        # persisted, so the protocol stays valid - the
+                        # synthetic error result replaces execution and
+                        # becomes the model's imitation template (it
+                        # names the correct next move explicitly).
+                        _lg_state.note_denied()
+                        # #1245 re-review (CodeRabbit minor): the
+                        # ENFORCEMENT verdict describes the denial (a
+                        # period-2 denial's detection verdict is None
+                        # on the firing step - the old shape gave the
+                        # model identical-call wording with a "?"
+                        # count). The spawn path already passes the
+                        # enforcement verdict; this is its twin.
+                        result = {
+                            "error": _lg_state.deny_message(
+                                _lg_act_verdict or _lg_verdict or {}
+                            )
+                        }
+                        duration_ms = 0
+                    elif name == "ask_user":
                         if policy is not None and not allow_ask_user:
                             # Scheduled run without the ask opt-in (#93): no
                             # user is guaranteed to be watching, and an
@@ -4489,7 +7140,12 @@ async def _run_agent_claimed(
                         )
                     elif tc.get("id", "") in _batch_results:
                         # #1088: this read ran inside the concurrent batch -
-                        # take its already-collected result.
+                        # take its already-collected result. The guard
+                        # feed happens ONCE at the common tail below
+                        # (#1227 re-check: this branch used to feed too,
+                        # double-recording the same result - harmless
+                        # while record_result is digest-idempotent, but
+                        # the single record point is the contract).
                         result = _batch_results.pop(tc.get("id", ""))
                     else:
                         # Access-mode gate (PLAN-access-modes.md). The mode is
@@ -4619,6 +7275,19 @@ async def _run_agent_claimed(
                 # set BEFORE the result row persists so a teardown between
                 # here and the add_message below cannot double-record it.
                 _track_tool_end(conversation_id, tc.get("id", ""))
+                # #1225: feed the guard the executed result so the repair
+                # allowance can tell an instructed identical retry
+                # (#985) from a blind one. Keyed per call (#1227 F7/F16):
+                # the digest comparison and the repair gate both bind to
+                # THIS call's signature, not to whatever ran last.
+                if _lg_state is not None:
+                    _lg_state.record_result(
+                        result,
+                        sig=_lg_state.call_sig(
+                            (tc.get("function") or {}).get("name", ""),
+                            (tc.get("function") or {}).get("arguments"),
+                        ),
+                    )
                 await _record_parent_tool(
                     name, args, result, turn_workspace, duration_ms=duration_ms
                 )
@@ -4690,7 +7359,8 @@ async def _run_agent_claimed(
                         }
                     )
                     for ev in await _apply_injected_skills(
-                        inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace
+                        inj, conversation_id, loaded_skills, messages, static_mode=static_mode, workspace=workspace,
+                        live_msgs=_live_msgs,
                     ):
                         yield _ndjson(ev)
                     messages.append(
@@ -4732,8 +7402,20 @@ async def _run_agent_claimed(
                 for i, tc in enumerate(spawn_calls):
                     try:
                         args = json.loads(tc["function"]["arguments"] or "{}")
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
+                        # #1233 review: decode BEFORE repairing so spawn_batch
+                        # sees the same {} it always saw for unparseable args
+                        # (its agent-type check then rejects the delegation -
+                        # an error result, never a launch). The repair below
+                        # fixes the shared history copy either way.
                         args = {}
+                    # #1233 review: repair the history copy after decoding -
+                    # a delegation's malformed (or empty) args would
+                    # otherwise ride the follow-up request raw.
+                    _repaired = database.repair_tool_call_args(tc)
+                    if _repaired is not tc:
+                        tc.clear()
+                        tc.update(_repaired)
                     calls.append(
                         {
                             "call_id": tc.get("id", ""),
@@ -4915,6 +7597,22 @@ async def _run_agent_claimed(
                     # the in-flight set so the run's finally does not
                     # double-record it.
                     _track_tool_end(conversation_id, tc.get("id", ""))
+                    # F16: delegation results feed the guard under the
+                    # spawn's OWN signature - a sub-agent outcome never
+                    # touches a different call's repair gate or streak.
+                    # The transcript is per-run noise (ids/timestamps);
+                    # the stable summary is the outcome, so repeated
+                    # identical delegations with the same result still
+                    # classify as a loop while a changed outcome resets.
+                    if _lg_state is not None:
+                        _lg_state.record_result(
+                            {k: v for k, v in result.items()
+                             if k != "transcript"},
+                            sig=_lg_state.call_sig(
+                                "spawn_agent",
+                                (tc.get("function") or {}).get("arguments"),
+                            ),
+                        )
                     summary = {
                         k: v for k, v in result.items() if k != "transcript"
                     }
@@ -4937,13 +7635,88 @@ async def _run_agent_claimed(
                         }
                     )
 
+            # #1226 tier 1: the force-narrate demand rides at the END of
+            # the step - after every tool result row, never between the
+            # assistant's tool-call row and its results (strict templates
+            # pair them). One nudge per identical run; a narrated
+            # follow-up resets the run in the guard state (recovery is
+            # metered).
+            if _lg_note is not None:
+                messages.append({"role": "user", "content": _lg_note})
+                _fold_tail_msgs.append(messages[-1])
+                yield _ndjson(
+                    {
+                        "type": "loop_guard",
+                        "action": "narrate",
+                        # carry the ENFORCEMENT verdict's shape (the
+                        # detection verdict is None on the enforcement
+                        # step, since detection is a crossing detector)
+                        "shape": (_lg_act or {}).get("verdict", {}).get(
+                            "shape", ""
+                        ),
+                        "streak": (_lg_act or {}).get("verdict", {}).get(
+                            "streak", 0
+                        ),
+                    }
+                )
+
+            # #1226 tier 3 (level=full): the turn stops itself - same
+            # persistence + event shape as the budget-exhaustion tail
+            # below, with the guard's reason in the system row. Voice
+            # users hear why the run died via the say event.
+            if _lg_stop is not None:
+                _lg_state.note_stopped()
+                _lg_reason = _lg_state.stop_message(_lg_stop)
+                await add_message(
+                    conversation_id, "system", f"turn failed: {_lg_reason}"
+                )
+                async for _fev in _finalize_file_changes():
+                    yield _fev
+                if _say_emissions_enabled():
+                    yield _ndjson({"type": "say", "text": _lg_reason})
+                yield _ndjson({"type": "error", "message": _lg_reason})
+                # #1227: hand off queued work exactly like the
+                # budget-exhaustion tail below - a message queued after
+                # the last tool-result drain would otherwise never
+                # auto-send (the run returns before the boundary drain).
+                for _inj in await _take_injections(conversation_id):
+                    yield _ndjson({
+                        "type": "user_injected",
+                        "text": _inj["text"],
+                        "id": _inj["id"],
+                        "images": _inj.get("images", []),
+                        "attachments": _inj.get("attachments", []),
+                        "skills": _inj.get("skills", []),
+                    })
+                _lg_remaining = _handoff_end_items(
+                    conversation_id,
+                    workspace=turn_workspace,
+                    model_override=model_override,
+                    effort_override=effort_override,
+                    subagent_scope=subagent_scope,
+                    fire_after_release=True,
+                )
+                if _lg_remaining and not cancel_ev.is_set():
+                    yield _ndjson({"type": "queued_autosend", "items": _lg_remaining})
+                return
+
         budget_msg = _step_budget_message(max_steps)
+        # #1205 (ADR-0036 decision 5): the step-budget end path records a
+        # park that outlived the budget. An unattended park's future would
+        # otherwise strand the conversation's card forever; the sweep
+        # persists #1056-shaped rows for it and cleans the registries. An
+        # UNPARKED exhaustion finds nothing and stays byte-identical.
+        _park_note = await _record_budget_park(conversation_id)
         await add_message(conversation_id, "system", f"turn failed: {budget_msg}")
         async for _fev in _finalize_file_changes():
             yield _fev
+        # #1205: the existing error frame carries the park note (no new
+        # frame type - components.tsx renders ev.message verbatim and
+        # clears the parked cards on the terminal frame, #308 follow-up).
         yield _ndjson({
             "type": "error",
-            "message": budget_msg,
+            "message": (f"{budget_msg} {_park_note}" if _park_note
+                        else budget_msg),
         })
 
         # Steering hand-off (#7): drain a POST-run boundary first. Whatever
@@ -4997,10 +7770,27 @@ async def _run_agent_claimed(
         except Exception:  # noqa: BLE001
             pass
         yield _ndjson({"type": "stopped", "reason": "cancelled by user"})
+    except asyncio.CancelledError:
+        # #1208 followup: a hard abort (Stop button, client disconnect)
+        # can cancel the run at ANY await - the in-body marks only cover
+        # the cooperative exits. Record the queue hold here too, before
+        # the finally releases the claim, then let the cancellation
+        # propagate (BaseException is never swallowed; the API layer
+        # settles the stream).
+        _mark_hard_stop()
+        raise
     except model_client.ModelError as e:
         # The user message is already stored; without a record of the
         # failure the transcript would read as if the turn never happened.
         log.exception("turn failed with model error", exc_info=e)
+        # #1208 followup: a Stop racing this error (the overflow
+        # re-raise path lands here too - ModelContextExceeded is a
+        # ModelError) must record the queue hold: cancel_agent only
+        # sets the event, and without the mark a detached notice
+        # waiting in the queue could restart the conversation after
+        # the claim releases.
+        if cancel_ev.is_set():
+            _mark_hard_stop()
         await add_message(conversation_id, "system", f"turn failed: {e}")
         async for _fev in _finalize_file_changes():
             yield _fev
@@ -5054,6 +7844,19 @@ async def _run_agent_claimed(
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
     finally:
+        # #1225: land the turn's dry-run counters on every exit path -
+        # a consumer disconnect mid-loop must not lose the observation
+        # data. Best-effort: a meter failure must never mask the
+        # original exit or break teardown.
+        if _lg_state is not None:
+            try:
+                await _loop_guard.flush_turn_summary(
+                    _lg_state,
+                    conversation_id=conversation_id,
+                    model=_lg_identity,
+                )
+            except Exception:  # noqa: BLE001 - watch-only
+                log.debug("loop guard flush failed", exc_info=True)
         try:
             if not file_summary_emitted:
                 # If the stream was disconnected/closed, there may be nobody

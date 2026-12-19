@@ -111,6 +111,10 @@ describe('emission swap after a say-narrated emission (#291)', () => {
     useAgent.setState({
       conversationId: 9,
       statusByConv: { '9': 'thinking' },
+      // #1182 round 11: the initiating path owns the stream (send()
+      // sets runLiveByConv before the status); the narration ownership
+      // guard keys on it.
+      runLiveByConv: { '9': true },
       messagesByConv: {
         '9': [
           { id: 'u1', role: 'user', content: 'go' },
@@ -155,6 +159,10 @@ describe('emission swap after a say-narrated emission (#291)', () => {
     useAgent.setState({
       conversationId: 9,
       statusByConv: { '9': 'thinking' },
+      // #1182 round 11: the initiating path owns the stream (send()
+      // sets runLiveByConv before the status); the narration ownership
+      // guard keys on it.
+      runLiveByConv: { '9': true },
       messagesByConv: {
         '9': [
           { id: 'u1', role: 'user', content: 'plan it' },

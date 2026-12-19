@@ -1501,6 +1501,66 @@ async def add_message(
     return await _retry_on_busy(_write)
 
 
+def repair_tool_call_args(tc: dict) -> dict:
+    """Return `tc` with parseable arguments (#1232).
+
+    Unparseable arguments come back as the #1058 placeholder string; valid
+    ones come back untouched (the same object). This is THE one repair
+    shape, shared by the persist sanitizer, the live loop's malformed-args
+    branch, and the history replay: a --jinja llama.cpp parses history
+    tool_calls[].arguments at request INGRESS, so every request a
+    conversation can produce must carry parseable args - not just its
+    stored rows. Non-string arguments repair too (the provider contract is
+    a JSON *string*); the pre-#1232 persist path kept them verbatim.
+
+    #1233 review round 2: an EMPTY arguments string repairs to "{}" - a
+    streamed call whose argument deltas never arrived keeps arguments:"",
+    and json.loads("") raises like any other malformed string, so without
+    a dedicated empty branch the repair would send the truncated
+    placeholder for a call that merely carried no arguments. The decode
+    seams only ever accepted "" through their `or "{}"` fallback (which
+    also feeds execution), so the provider's ingress parser - which sees
+    the raw string in history - still refuses it. RecursionError joins
+    JSONDecodeError: a legacy row like
+    '{"x":' + '[' * 2000 blows the C decoder's stack instead of raising
+    JSONDecodeError, and the replay seam must placeholder that row, not
+    die (every resume of the conversation would die with it).
+    """
+    args = (tc.get("function") or {}).get("arguments")
+    if isinstance(args, str):
+        try:
+            json.loads(args)
+            if args:
+                return tc
+        except (json.JSONDecodeError, RecursionError):
+            pass
+        if not args:
+            fn = tc.get("function") or {}
+            log.warning(
+                "tool_call_args_empty_repair_empty_object: %s id=%s",
+                fn.get("name"), tc.get("id"),
+            )
+            return {
+                **tc,
+                "function": {**fn, "arguments": "{}"},
+            }
+    fn = tc.get("function") or {}
+    log.warning(
+        "tool_call_args_unparseable_repair_placeholder: %s id=%s",
+        fn.get("name"), tc.get("id"),
+    )
+    return {
+        **tc,
+        "function": {
+            **fn,
+            "arguments": (
+                "{\"error\": \"tool arguments were unparseable or truncated "
+                "before persist\"}"
+            ),
+        },
+    }
+
+
 def _sanitize_tool_calls(raw: list) -> list:
     """Drop tool calls whose arguments are not valid JSON (#1058).
 
@@ -1513,24 +1573,11 @@ def _sanitize_tool_calls(raw: list) -> list:
     placeholder instead; the live loop is unaffected (it reads the in-memory
     tool_calls, not the row), and replay stays valid: the assistant call is
     answered by its tool-result row exactly as before.
+
+    #1232: the per-call repair lives in repair_tool_call_args, so the live
+    loop and the history replay share the exact same repaired shape.
     """
-    out = []
-    for tc in raw:
-        args = (tc.get("function") or {}).get("arguments")
-        try:
-            json.loads(args) if isinstance(args, str) else None
-            out.append(tc)
-        except (json.JSONDecodeError, TypeError, AttributeError):
-            fn = tc.get("function") or {}
-            log.warning(
-                "tool_call_args_unparseable_persist_placeholder: %s id=%s",
-                fn.get("name"), tc.get("id"),
-            )
-            out.append({
-                **tc,
-                "function": {**fn, "arguments": "{\"error\": \"tool arguments were truncated before persist\"}"},
-            })
-    return out
+    return [repair_tool_call_args(tc) for tc in raw]
 
 
 async def _refill_remote_messages(db, host_id: str, conversation_id: str, messages: list[dict]) -> None:
@@ -2003,6 +2050,47 @@ async def get_messages(conversation_id: int):
             )
             # #198: structural tag parsed for the UI (e.g. a scheduled
             # fire's user row -> {"agent_prompt": true}); None when absent.
+            r["meta"] = json.loads(r["meta"]) if r.get("meta") else None
+        return rows
+
+
+async def get_message_rows_lazy(conversation_id: int):
+    """#1207 review: the transcript rows WITHOUT the UI-only payloads.
+
+    Same rows, same order as ``get_messages`` - but ``sub_agent_transcript``
+    is left as the raw column string (never json-decoded). The sub-agent
+    transcript is a UI snapshot that replay never reads, and on a long
+    turn it is the biggest column in the table; decoding it on every
+    per-step transcript read made the scan cost grow with the transcript
+    size. The engine's row consumers (round grouping, the fold renderer,
+    the security scan) never read it; a consumer that needs it decodes
+    the column itself.
+
+    Every other column is decoded exactly as ``get_messages`` decodes it -
+    the estimation-relevant ones (tool_calls, images, attachments) and
+    ``meta`` (the fold renderer mirrors the steer frame from it).
+
+    #1208 review: the column is now excluded from the SELECT itself, not
+    just left undecoded - ``SELECT *`` still FETCHED and materialized the
+    snapshot bytes on every per-step read, and with one snapshot added
+    per delegation the cumulative fetch grew quadratically over a turn.
+    """
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id, conversation_id, role, content, tool_calls,"
+            " tool_call_id, images, attachments, say, say_is_fallback,"
+            " meta, duration_ms, created_at"
+            " FROM messages WHERE conversation_id = ? ORDER BY id",
+            (conversation_id,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        for r in rows:
+            if r["tool_calls"]:
+                r["tool_calls"] = json.loads(r["tool_calls"])
+            r["images"] = json.loads(r["images"]) if r.get("images") else []
+            r["attachments"] = (
+                json.loads(r["attachments"]) if r.get("attachments") else None
+            )
             r["meta"] = json.loads(r["meta"]) if r.get("meta") else None
         return rows
 
@@ -2494,53 +2582,3 @@ async def delete_instruction(instruction_id: int) -> bool:
         await db.commit()
         return cur.rowcount > 0
 
-
-async def trim_agent_transcript(conversation_id: int, keep_runs: int):
-    """Per-agent retention (issue #41): keep only the most recent `keep_runs`
-    turns. A run starts at its (persisted) user message, so the transcript is
-    cut just before the Nth-from-last user row; delete_message-by-range keeps
-    tool/assistant rows attached to their run.
-
-    #1042: the cut is CLAMPED DOWN to the conversation's compaction
-    watermark. The fold summary covers only rows at or below the watermark;
-    a row above it that retention deletes was never summarized anywhere -
-    silent, irreversible loss of verbatim history (the model's context AND
-    the user-visible transcript). The cut is therefore capped at
-    watermark + 1 (delete only ids <= watermark, which the summary covers);
-    when the computed cut is already at or below the watermark, the trim is
-    a no-op for that fire."""
-    async with open_db() as db:
-        await db.execute("BEGIN IMMEDIATE")
-        await assert_no_active_remote_edit_lease(db, conversation_id)
-        cur = await db.execute(
-            "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' "
-            "ORDER BY id",
-            (conversation_id,),
-        )
-        user_rows = [r[0] for r in await cur.fetchall()]
-        if len(user_rows) <= keep_runs:
-            await db.commit()
-            return
-        cutoff = user_rows[len(user_rows) - keep_runs]
-        # #1042: never delete a row the fold never summarized. The summary
-        # covers ids <= watermark, so the cut may not pass watermark + 1;
-        # when the computed cut is already there or lower, there is nothing
-        # safe to remove this fire. (Clamping UP - max - would be the
-        # inverted bug: it leaves the cut above the watermark and deletes
-        # the unfed span anyway.)
-        cur = await db.execute(
-            "SELECT compaction_watermark FROM conversations WHERE id = ?",
-            (conversation_id,),
-        )
-        row = await cur.fetchone()
-        watermark = row["compaction_watermark"] if row is not None else None
-        if watermark is not None:
-            cutoff = min(cutoff, int(watermark) + 1)
-        if cutoff <= (int(watermark) if watermark is not None else 0):
-            await db.commit()
-            return
-        await db.execute(
-            "DELETE FROM messages WHERE conversation_id = ? AND id < ?",
-            (conversation_id, cutoff),
-        )
-        await db.commit()

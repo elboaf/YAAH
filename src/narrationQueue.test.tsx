@@ -91,6 +91,10 @@ describe('narration across emissions (#symptom1)', () => {
     useAgent.setState({
       conversationId: 7,
       statusByConv: { '7': 'thinking' },
+      // #1182 round 11: the initiating path owns the stream (send()
+      // sets runLiveByConv before the status); the narration ownership
+      // guard keys on it.
+      runLiveByConv: { '7': true },
       messagesByConv: {
         '7': [
           { id: 'u1', role: 'user', content: 'go' },

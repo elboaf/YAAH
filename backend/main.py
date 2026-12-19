@@ -11,10 +11,10 @@ import httpx
 import json
 import logging
 import os
-import queue
 import re
+import threading
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend._version import __version__
@@ -24,6 +24,18 @@ log = logging.getLogger("yaah.main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # #1223 review (residual, CI red): the teardown gate is
+    # LIFESPAN-SCOPED. A TestClient-using test runs the full lifespan
+    # per test in a shared xdist worker; the gate flag its teardown
+    # left behind made start_server_run refuse every driver of the
+    # NEXT test (the interactive streams came back empty). A fresh
+    # lifespan OPENS the gate and stamps its own generation identity
+    # (_live_generation), so a stale flag from a previous generation
+    # can never refuse this one. Production boots one lifespan and
+    # shuts it down once: the observable behaviour there is identical.
+    global _teardown_started, _live_generation
+    _teardown_started = False
+    _live_generation = object()
     db = await get_db()
     await db.close()
     # #132 one-time repair: qualify conversations/agents rows still carrying
@@ -115,11 +127,183 @@ async def lifespan(app: FastAPI):
         # outlive the app), and normal shutdown flows through the same
         # finally.
         await lifespan_teardown()
+        # #1223 review (residual, CI red): the lifespan is OVER - its
+        # generation is no longer live. Clear the gate so a teardown
+        # flag stamped during this lifespan cannot refuse a LATER
+        # lifespan's drivers (the TestClient-in-a-shared-worker leak:
+        # every interactive test after a TestClient test streamed
+        # empty). Production exits the process here, so the clear is a
+        # no-op in practice. (The global was declared at the top of
+        # this function - one declaration per name per scope.)
+        _teardown_started = False
+        _live_generation = None
 
 
 async def lifespan_teardown() -> None:
-    # LAN listener (#988) FIRST: stop accepting and drain in-flight LAN
-    # requests before the shared services below tear down (M7 review).
+    # #1222 review (Minor): server-run drivers FIRST. After a client
+    # disconnects no response holds the server, so a graceful stop could
+    # tear down host MCP, the scheduler, the wake watcher, discovery and
+    # the LAN listener while a detached run was still executing - the
+    # run would call services that had already stopped. Cancel and await
+    # every registered driver before the first service stop (the driver's
+    # nested finally releases the claim; the run's teardown is its own).
+    # The drivers live on the primary loop - settle them FROM there.
+    from backend.agent import loop as loop_cleanup
+
+    # #1222 review (button-up, Major): after the bounded window, a
+    # driver still unwinding must NOT reach the stopped services.
+    # The teardown gate flips: run paths that check it before
+    # touching a service (host MCP, scheduler, wake, discovery)
+    # skip the call and end the turn with a shutdown error instead.
+    # The window itself stays bounded - shutdown must not hang on a
+    # wedged run - but "still running at the deadline" now means
+    # "service use refused", not "service use against a corpse".
+    #
+    # #1223 review (Major): the gate flips BEFORE the snapshot, and
+    # unconditionally. The old shape took the snapshot first and set
+    # the flag only when entries existed: a LAN request starting a
+    # driver in the window escaped both cancel and wait, and an empty
+    # snapshot left the flag false for the whole teardown.
+    #
+    # #1223 review round 3 (Major): the flip happens UNDER the run
+    # registry's lock (begin_settlement) and the snapshot is taken by
+    # the very next call - one atomic step against the admission path.
+    # A LAN request admitted before the flip publishes its driver
+    # before the snapshot can complete; a request admitted after sees
+    # the closed gate and refuses. The old shape left a window: gate
+    # passed here, claim snapshot missed the still-None driver there,
+    # driver started after settlement moved on.
+    global _teardown_started, _teardown_generation
+    # Stamp the generation this teardown belongs to (#1223 residual,
+    # CI red): the LIVE identity when inside a lifespan - the gate
+    # refuses while it stays current - or a fresh identity when called
+    # outside any lifespan (a bare test call), which no live generation
+    # matches, so the gate stays open for everyone else instead of
+    # leaking a permanent refusal.
+    _teardown_generation = _live_generation or object()
+    from backend.agent.remote_runner import remote_runs as remote_runs_settle
+
+    # #1223 review round 3 (bot follow-up, Major): the settlement also
+    # stores the gate provider under the registry lock, so a publish
+    # that lands AFTER this flip (admit ran before it, the driver task
+    # did not exist at the snapshot) re-reads the gate and refuses
+    # instead of stranding a driver outside settlement. The provider is
+    # read at PUBLISH time (not here): inside a lifespan the generation
+    # matches and it reads True; a bare test call stamps a fresh
+    # identity, so it reads False and the publish stays free (the
+    # CI-red discipline - no leaked refusal).
+    remote_runs_settle.begin_settlement(gate_closed=teardown_started)
+    _teardown_started = True
+    entries = [e for e in loop_cleanup._server_runs.values()
+               if e.get("task") is not None and not e["task"].done()]
+    # #1223 review (Major): detached remote drivers join the settlement.
+    # The remote endpoint discards its driver handle, so the interactive
+    # registry cannot see them: a remote client that disconnected before
+    # the turn reached its durable commit had its teardown race the
+    # service stops. The claim registry holds every live remote run;
+    # its per-run state now carries the driver task and owning loop.
+    remote_entries = await remote_runs_settle.snapshot_for_settlement()
+    if entries or remote_entries:
+        def _cancel_all() -> None:
+            for entry in entries:
+                entry["task"].cancel()
+
+        # Cooperative Stop FIRST for the remote drivers: the turn checks
+        # its cancel event at step boundaries and settles through its
+        # durable commit instead of being killed mid-flight by a raw
+        # cancel. Cancellation stays the bounded-window backstop.
+        def _signal_remote_stop() -> None:
+            for (owner_id, conv_id), state in remote_entries:
+                state.cancel_event.set()
+
+        # #1223 review (residual): the cooperative stop gets a bounded
+        # window of its OWN before ANY raw cancel is scheduled. The old
+        # shape scheduled the cancels immediately after the stop signal:
+        # a driver could be cancelled before it ever reached its durable
+        # commit (queue_remote_commit), and each per-loop callback
+        # cancelled ALL remote tasks - a driver on another loop was
+        # killed by a callback running on this loop.
+        _SETTLE_STOP_WINDOW = 0.5
+        _SETTLE_TOTAL_WINDOW = 5.0
+
+        def _settle_remote_tasks() -> list:
+            """Remote tasks not done yet, re-read at cancel time."""
+            return [st.task for (_k, st) in remote_entries
+                    if st.task is not None and not st.task.done()]
+
+        try:
+            if _primary_loop is not None and not _primary_loop.is_closed():
+                if _primary_loop.is_running():
+                    _primary_loop.call_soon_threadsafe(_signal_remote_stop)
+                    # Bounded stop window: give the remote drivers time
+                    # to observe the stop at a step boundary and settle
+                    # through their durable commit. Shutdown must not
+                    # hang on a wedged run - the raw cancel below is the
+                    # backstop for a driver that ignores the stop.
+                    stop_deadline = (asyncio.get_running_loop().time()
+                                     + _SETTLE_STOP_WINDOW)
+                    while asyncio.get_running_loop().time() < stop_deadline:
+                        if not _settle_remote_tasks():
+                            break
+                        await asyncio.sleep(0.05)
+
+                    # Interactive drivers: cancelled on the primary loop
+                    # (they live there).
+                    _primary_loop.call_soon_threadsafe(_cancel_all)
+
+                    # Remote backstop: ONLY this loop's tasks, cancelled
+                    # ON their owning loop (the claim registry records
+                    # it) - a callback running on loop X must never
+                    # cancel a driver owned by loop Y.
+                    def _cancel_mine(loop_ref) -> None:
+                        for t in _settle_remote_tasks():
+                            if getattr(t, "get_loop", lambda: None)() is loop_ref:
+                                t.cancel()
+
+                    this_loop = asyncio.get_running_loop()
+                    _cancel_mine(this_loop)  # tasks on THIS loop, now
+                    for (_k, st) in remote_entries:
+                        if st.loop is not None and st.loop is not this_loop:
+                            try:
+                                st.loop.call_soon_threadsafe(
+                                    _cancel_mine, st.loop)
+                            except RuntimeError:
+                                # The owning loop is closing: cancel the
+                                # task directly - it cannot run its own
+                                # callbacks anymore.
+                                if (st.task is not None
+                                        and not st.task.done()):
+                                    st.task.cancel()
+                    pending = [e["task"] for e in entries] + _settle_remote_tasks()
+                    deadline = (asyncio.get_running_loop().time()
+                                + _SETTLE_TOTAL_WINDOW)
+                    while pending and asyncio.get_running_loop().time() < deadline:
+                        if all(t.done() for t in pending):
+                            break
+                        await asyncio.sleep(0.05)
+                    stragglers = [t for t in pending if not t.done()]
+                    if stragglers:
+                        log.warning(
+                            "shutdown: %d server-run driver(s) still unwinding "
+                            "after the 5s window; their service calls will be "
+                            "refused by the teardown gate", len(stragglers))
+                else:
+                    _signal_remote_stop()
+                    _cancel_all()
+                    for (_k, st) in remote_entries:
+                        if st.task is not None and not st.task.done():
+                            st.task.cancel()
+            else:
+                _signal_remote_stop()
+                _cancel_all()
+                for (_k, st) in remote_entries:
+                    if st.task is not None and not st.task.done():
+                        st.task.cancel()
+        except Exception as e:  # noqa: BLE001 - shutdown must never die here
+            log.warning("server-run driver settle on shutdown failed: %s", e)
+    # LAN listener (#988) FIRST among services: stop accepting and drain
+    # in-flight LAN requests before the shared services below tear down
+    # (M7 review).
     from backend.agent import lan_host as lan_host_cleanup
 
     try:
@@ -145,6 +329,72 @@ async def lifespan_teardown() -> None:
         host_mcp_mod.stop_sync()
     except Exception as e:  # noqa: BLE001 — shutdown must never die here
         log.warning("host mcp stop on shutdown failed: %s", e)
+
+
+# #1222 review (button-up, Major): the teardown gate. Flipped by
+# lifespan_teardown BEFORE the first service stop; run paths check it
+# before touching a shared service (host MCP, scheduler, wake,
+# discovery) so a driver still unwinding past the bounded settle window
+# ends its turn with a shutdown error instead of calling a stopped
+# service. Read-only elsewhere; set-once per lifespan.
+# #1223 review (residual, CI red): the gate is LIFESPAN-SCOPED. The
+# flag is stamped with the generation it belongs to
+# (_teardown_generation); the live generation is whatever the current
+# lifespan stamped at startup (_live_generation). teardown_started()
+# refuses only while the two are the same object - a flag left behind
+# by a previous lifespan's teardown (a TestClient-using test in a
+# shared xdist worker) can never refuse a later test's driver.
+_teardown_started = False
+_teardown_generation: object | None = None
+_live_generation: object | None = None
+
+# #1203: the budget for the cross-loop ADMISSION VERDICT wait (LAN
+# thread -> primary loop). The wait is for the verdict only (busy /
+# started), never for the run: in practice the handoff runs in
+# milliseconds. The timeout means the primary loop did not process the
+# handoff at all (wedged or closing) - an honest refusal; the run may
+# still start later and the client's retry meets the busy 409. A
+# module constant so a regression test can shrink it.
+_RUN_START_VERDICT_TIMEOUT = 10.0
+# #1229 review: the claim verdict is the run's FIRST awaits (the claim
+# transaction) - milliseconds in practice. A timeout here means the
+# claim path is wedged, not that the run failed: the honest answer is
+# run_started (the retry meets the busy 409), never a false refusal.
+_RUN_CLAIM_VERDICT_TIMEOUT = 10.0
+
+
+def teardown_started() -> bool:
+    """Has the CURRENT lifespan begun stopping services?
+
+    (#1222 button-up; #1223 residual, CI red: lifespan-scoped.) True
+    only while the flag is set AND the generation that set it is still
+    the live one. The lifespan's finally clears both, so a teardown
+    flag left behind by a finished lifespan (the TestClient-in-a-
+    shared-worker leak that made every later test's driver get
+    refused) can never survive into the next generation.
+    """
+    if not _teardown_started:
+        return False
+    # A bare lifespan_teardown() call outside any lifespan (a test)
+    # stamps a fresh identity no live generation matches: the gate
+    # stays open for everyone else instead of leaking a refusal.
+    if _live_generation is None:
+        return _teardown_generation is None
+    return _teardown_generation is _live_generation
+
+
+def mark_teardown_started() -> None:
+    """Flip the teardown gate (#1223 review round 3, Major).
+
+    lifespan_teardown calls this THROUGH the run registry's
+    begin_settlement() - the flip happens under the registry's lock,
+    so the admission path (RemoteRunRegistry.admit) can never pass
+    the gate and then have the settlement snapshot miss its claim.
+    The generation stamping is the lifespan's own; this only sets the
+    flag the gate reads.
+    """
+    global _teardown_started
+    _teardown_started = True
 
 
 # The sidecar always serves on this port (backend_entry.py, lib.rs spawn).
@@ -1303,6 +1553,14 @@ class AgentTurn(BaseModel):
     resume: bool = False
 
 
+class HandoffAcceptBody(BaseModel):
+    """#1229 review round 16: the batch a client received for a
+    drained queued_autosend handoff. The batch-matched accept route
+    clears the custody record ONLY when it still holds exactly this
+    batch - a stale accept cannot erase a successor run's record."""
+    items: list[dict] = []
+
+
 def _resolve_turn_scope(
     conv: dict | None, agent: dict | None = None
 ) -> tuple[str, str | None, str]:
@@ -1404,125 +1662,6 @@ class ConfigUpdate(BaseModel):
     wake: dict | None = None
 
 
-def _bridge_run_stream(agen):
-    """Route the turn onto the PRIMARY loop when the request arrived on
-    the LAN listener (#988 review M8, hardened by round 2 S3/S13).
-
-    The agent loop's primitives (ask-user futures, cancel/steer events)
-    belong to the loop that first iterates the generator - the loop that
-    claims the run. A phone's StreamingResponse lives on the LAN
-    listener's loop, so without a bridge the run would register the LAN
-    loop as its owner. Instead, a LAN-served request drives the
-    generator with a pump task on the primary loop; events cross to the
-    LAN loop through a BOUNDED handoff (the pump waits when the phone
-    falls behind, so memory cannot grow without limit), and the wrapper
-    OWNS the pump: a phone disconnect cancels the pump on the primary
-    loop, waits for it to unwind, and only then closes the generator -
-    so the run claim releases exactly as it does for the desktop and
-    nothing keeps the conversation busy after the phone is gone."""
-    try:
-        this_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        this_loop = None
-    primary = _primary_loop
-    if primary is None or primary is this_loop or primary.is_closed():
-        return agen
-
-    # Bounded handoff: the pump waits on put while the buffer is full
-    # (bounded backpressure for a CONNECTED, consuming client). The wait
-    # is cancellable - round-3 review (4796833151): CancelledError is a
-    # BaseException, so without the dedicated except a phone disconnect
-    # against a FULL queue left the cancellation blocked inside q.put
-    # forever: the error put, and even the finally's _DONE put, queued
-    # behind items nobody would ever consume, _shutdown_pump hung at
-    # await task and never reached agen.aclose(), and the conversation
-    # stayed busy. Now cancellation exits the put immediately, the error
-    # and _DONE writes have their own bounded exit paths (the queue is
-    # marked CLOSED at shutdown), and the awaited pump task terminates
-    # promptly so shutdown reaches agen.aclose().
-    q: queue.Queue = queue.Queue(maxsize=512)
-    _QUEUE_STATE_OPEN = 0
-    _QUEUE_STATE_CLOSED = 1
-    q.state = _QUEUE_STATE_OPEN
-    _DONE = object()
-    pump_task: list = []
-    done_written = False
-
-    async def _put_bounded(item) -> None:
-        """Bounded put with an exit path: blocked by backpressure ->
-        per-get cancellation; queue abandoned by shutdown (state CLOSED)
-        -> drop the item rather than stall the pump's unwinding."""
-        while True:
-            try:
-                await asyncio.to_thread(q.put, item, timeout=0.5)
-                return
-            except queue.Full:
-                if q.state > _QUEUE_STATE_OPEN:
-                    return
-
-    async def _pull() -> None:
-        nonlocal done_written
-        try:
-            while True:
-                item = await agen.asend(None)
-                await _put_bounded(item)
-        except StopAsyncIteration:
-            pass
-        except asyncio.CancelledError:
-            # A phone disconnect cancels the pump (round-3 review
-            # 4796833151): exit NOW - no error write, no blocking in a
-            # full queue; the finally's _DONE write below is bounded.
-            raise
-        except BaseException as e:  # noqa: BLE001 - the error travels to the phone
-            await _put_bounded(e)
-        finally:
-            if not done_written:
-                done_written = True
-                try:
-                    await _put_bounded(_DONE)
-                except Exception:  # noqa: BLE001 - shutdown races are fine here
-                    pass
-
-    def _start() -> None:
-        task = primary.create_task(_pull())
-        pump_task.append(task)
-
-    primary.call_soon_threadsafe(_start)
-
-    async def _wrapper():
-        try:
-            while True:
-                # to_thread: the phone's loop must keep serving other
-                # requests while it waits for the next event.
-                item = await asyncio.to_thread(q.get)
-                if item is _DONE:
-                    break
-                if isinstance(item, BaseException):
-                    raise item
-                yield item
-        finally:
-            async def _shutdown_pump():
-                q.state = _QUEUE_STATE_CLOSED
-                task = pump_task[0] if pump_task else None
-                if task is not None and not task.done():
-                    task.cancel()
-                    try:
-                        await task
-                    except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                        pass
-                await agen.aclose()
-
-            def _schedule():
-                primary.create_task(_shutdown_pump())
-
-            try:
-                primary.call_soon_threadsafe(_schedule)
-            except RuntimeError:
-                pass
-
-    return _wrapper()
-
-
 @app.post("/api/agent/{conversation_id}")
 async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request):
     """Run one agent turn; stream JSON-line events."""
@@ -1546,6 +1685,62 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
         content = record.get("content") if isinstance(record, dict) else None
         if isinstance(content, str) and len(content.encode("utf-8")) > INLINE_LIMIT_BYTES:
             raise HTTPException(status_code=413, detail="attachment content exceeds the 100 KB inline limit")
+    # #1223 review (Minor, residual): reserve this run's cancel signal
+    # BEFORE the first await of the endpoint - the metadata load below
+    # included. A Stop landing during the metadata await now hits THIS
+    # exact event (cancel_agent prefers the reserved signal over the
+    # pre-admission marker), so the marker's discard window can no
+    # longer swallow a Stop that arrived while the POST was still
+    # loading conversation metadata.
+    from backend.agent.loop import cancel_event_for_run
+
+    run_cancel = cancel_event_for_run(conversation_id)
+    # #1229 review round 16 (CodeRabbit minor, main.py:2026): the LAN
+    # admission's refusal raises below leave the run's RESERVED cancel
+    # event in place - the run never entered the driver's lifecycle,
+    # so the pop that kills the reservation never runs; the next POST
+    # reuses the event (cancel_event_for_run) and a Stop aimed at the
+    # refused request stopped that NEW turn. Identity-guarded, and
+    # skipped when a live competitor re-used the event.
+    def _drop_reservation() -> None:
+        from backend.agent.loop import (
+            _drop_reserved_cancel, agent_is_running, server_run_task,
+        )
+        if agent_is_running(conversation_id):
+            return
+        _task = server_run_task(conversation_id)
+        if _task is not None and not _task.done():
+            return
+        _drop_reserved_cancel(conversation_id, run_cancel)
+    # #1229 review (Major): the claim verdict signal. The run body
+    # records its claim/refusal here before its first yield; the
+    # admission wait below reads it so a refused turn (a remote edit
+    # lease, or a scheduled run that won the claim during this POST's
+    # metadata wait) answers the requester instead of discarding its
+    # refusal inside the driver.
+    claim_verdict = asyncio.Event()
+    # #1229 review round 8 (bot follow-up): the cross-loop-safe set.
+    # A LAN-served request's handler runs on the LAN listener's loop
+    # while the run (and its claim) executes on the PRIMARY loop - the
+    # Event belongs to the REQUEST's loop. The run body records the
+    # verdict THROUGH this marshal (call_soon_threadsafe onto this
+    # loop) instead of a raw set() from a foreign loop: no guaranteed
+    # prompt wake-up and asyncio debug mode can raise on the raw shape.
+    # The same-loop path passes None (the direct set stays).
+    _verdict_loop = asyncio.get_running_loop()
+
+    def _claim_verdict_set() -> None:
+        if _verdict_loop is asyncio.get_running_loop():
+            claim_verdict.set()
+        else:
+            try:
+                _verdict_loop.call_soon_threadsafe(claim_verdict.set)
+            except RuntimeError:
+                # The request's loop closed under us (shutdown): the
+                # waiter is gone with it - nothing to wake.
+                pass
+
+    claim_refusal: list = []
     # Working directory for this turn (issue #8): the conversation row's
     # workspace — the same column the sidebar groups by, so a moved chat's
     # next message runs inside the workspace it was moved TO, and a stale
@@ -1597,18 +1792,349 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             )
         except Exception:  # noqa: BLE001 - prefetch must never break the send
             pass
-    return StreamingResponse(
-        _bridge_run_stream(
-            run_agent(conversation_id, body.message, turn_workspace,
-                      image_paths=image_paths, skill_names=body.skills,
-                      attachments=body.attachments,
-                      persist_user=not body.resume,
-                      model_override=turn_model, effort_override=turn_effort,
-                      subagent_scope=subagent_scope)
-        ),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    # (The run's cancel signal was reserved above, BEFORE the first
+    # await - #1223 review residual.)
+    #
+    # #1203 (ADR-0036 decision 3): the turn POST returns immediately;
+    # all clients (initiating or mirroring) read the hub WebSocket plus
+    # tape catch-up. The driver task consumes the run to completion on
+    # the server; a client disconnect cannot touch the run.
+    from backend.agent.loop import start_server_run
+
+    # #1229 review round 6: the run's OWN registry entry, handed back
+    # by start_server_run (entry_out) so run_agent's arm can write its
+    # tape handle through it - the driver's fatal branch reads the
+    # entry, not a per-invocation dict. The factory forwards the list
+    # the driver fills synchronously (the entry is published before the
+    # task is scheduled, so the factory always sees it by run time).
+    _entry_out: dict = {}
+
+    def _run_factory():
+        return run_agent(conversation_id, body.message, turn_workspace,
+                        image_paths=image_paths, skill_names=body.skills,
+                        attachments=body.attachments,
+                        persist_user=not body.resume,
+                        model_override=turn_model, effort_override=turn_effort,
+                        subagent_scope=subagent_scope,
+                        cancel_event=run_cancel,
+                        # #1229 review: the claim verdict the admission
+                        # wait below reads - a refused turn (lease-held
+                        # or busy) answers the POST instead of hiding
+                        # its refusal in a discarded driver yield.
+                        claim_verdict=claim_verdict,
+                        # #1229 review round 8: the cross-loop-safe set
+                        # marshal (the request loop owns the Event; the
+                        # run's claim executes on the driver's loop).
+                        claim_verdict_set=_claim_verdict_set,
+                        claim_refusal_kind=claim_refusal,
+                        # #1229 review round 6: the entry channel the
+                        # run's tape handle rides - start_server_run
+                        # fills this dict's "list" with the registry
+                        # entry synchronously (before the task runs).
+                        driver_entry=_entry_out)
+
+    # Cross-loop safety (#988 M8, preserved through the cutover): the
+    # agent loop's primitives (cancel/steer events, ask-user futures)
+    # belong to the loop that first iterates the generator. A LAN-served
+    # request's handler runs on the LAN listener's loop, so the driver is
+    # STARTED on the PRIMARY loop (its task is created there; the factory
+    # runs there, so the run's first-step side effects bind there). The
+    # old tail's handoff crossed EVENTS to the caller's loop; there are
+    # no events to cross any more - the hub delivers to every subscriber
+    # from the driver's own loop (a foreign socket's frames are scheduled
+    # onto their owner loop by the hub itself).
+    #
+    # #1203: the admission verdict crosses the same way. A competing
+    # caller gets RUN_BUSY (the response stream is gone, so there is no
+    # busy line to carry - the 409 status is the refusal channel, the
+    # same one the endpoint's early running-check uses). The cross-loop
+    # wait is for the VERDICT only (milliseconds in practice), never for
+    # the run: the POST still returns as soon as the run is admitted.
+    from backend.agent.loop import RUN_BUSY, RUN_SHUTTING_DOWN
+
+    this_loop = asyncio.get_running_loop()
+    primary = _primary_loop
+    if primary is None or primary is this_loop or primary.is_closed():
+        verdict = start_server_run(conversation_id, _run_factory,
+                                   entry_out=_entry_out)
+        if verdict is RUN_BUSY:
+            _drop_reservation()
+            raise HTTPException(
+                status_code=409, detail="conversation already running")
+        if verdict is RUN_SHUTTING_DOWN:
+            _drop_reservation()
+            raise HTTPException(
+                status_code=503, detail="server is shutting down")
+        # #1229 review: await the CLAIM verdict only (the claim is the
+        # run's first awaits - milliseconds; never the model work). The
+        # driver consumes the generator, so the verdict yield would
+        # otherwise be discarded and the refusal never reaches the
+        # requester. Request-scoped: the refusal is this POST's answer,
+        # not a conversation-wide terminal event.
+        try:
+            await asyncio.wait_for(claim_verdict.wait(),
+                                   timeout=_RUN_CLAIM_VERDICT_TIMEOUT)
+        except asyncio.TimeoutError:
+            # #1229 review round 16: PENDING stays distinct from FAILED.
+            # A failed claim now records a "claim_error: ..." verdict
+            # (run_agent catches the unexpected raise), so an empty
+            # record here really is a wedged claim path - the run may
+            # still start; the client's retry meets the busy 409.
+            return {"run_started": True}
+        # The verdict record is the source of truth - NOT the live
+        # claim set: a fast run may claim, finish and release before
+        # this wait resumes, and reading the set then would misread a
+        # COMPLETED run as a refusal. The run body recorded "claimed"
+        # or the refusal kind on this request's own list.
+        _reason = (claim_refusal[0] if claim_refusal else "busy")
+        # #1229 review round 16: an unexpected claim failure rides the
+        # same request-scoped record as a refusal - answer 500 with the
+        # honest detail instead of a run_started the driver can never
+        # honor. lease_held/busy stay 409; claimed stays run_started.
+        if isinstance(_reason, str) and _reason.startswith("claim_error:"):
+            raise HTTPException(
+                status_code=500,
+                detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
+        if _reason == "claimed":
+            return {"run_started": True}
+        raise HTTPException(
+            status_code=409,
+            detail=("a remote edit lease is active in this conversation"
+                    if _reason == "lease_held"
+                    else "a turn is already running in this conversation"))
+
+    # LAN thread -> primary loop: the verdict crosses back through a
+    # concurrent future (set on the primary loop, awaited here). A
+    # timeout means the primary loop did not process the handoff at all
+    # (wedged/closing) - honest refusal, the run may still start later
+    # and the client's retry meets the busy 409.
+    from concurrent.futures import Future as _CFuture
+    from concurrent.futures import InvalidStateError as _CFutureInvalidState
+
+    # #1229 review (Major, round 6): expiry and the handoff are ONE
+    # atomic decision. A single read-modify-write under the lock: the
+    # handoff ADMITS only when it claims the decision; the timeout
+    # branch claims it only while nobody has - a published verdict is
+    # preserved for the waiter, and a late handoff (queued before the
+    # timeout, executed after) sees the decision claimed and drops its
+    # admission instead of starting a turn after the 503.
+    admission_lock = threading.Lock()
+    admission: dict = {"claimed": False, "expired": False}
+    # #1229 review round 11 (bot follow-up, the second-window 503): the
+    # winner's task handle. The second-window 503 is gated on it: a
+    # 503 must never contradict a run that is starting or already
+    # running. The handle is written on the primary loop (inside
+    # _handoff, right after start_server_run RETURNS - a start that
+    # has not returned yet has published nothing to contradict).
+    winner_task: list = []
+
+    def _claim_admission() -> bool:
+        """True when THIS caller won the admission decision."""
+        with admission_lock:
+            if admission["claimed"]:
+                return False
+            admission["claimed"] = True
+            return True
+
+    # #1229 review round 8 (bot follow-up): the timeout's claim is
+    # CONDITIONAL - it claims only while nobody has. A handoff that
+    # won the decision BEFORE the deadline (claimed, then paused past
+    # it) keeps its verdict: its future already carries the result and
+    # the waiter reads it; an unconditional second claim would mark a
+    # won decision as expired and the resumed winner would have to
+    # second-guess the flag. The timeout drops its 503 instead when
+    # the decision is already claimed.
+    def _timeout_claims_admission() -> bool:
+        with admission_lock:
+            if admission["claimed"]:
+                return False
+            admission["claimed"] = True
+            admission["expired"] = True
+            return True
+
+    verdict_future: _CFuture = _CFuture()
+    # #1229 review round 8 (bot follow-up): the verdict SLOT. The
+    # winner records its verdict HERE before touching the future -
+    # the future is a one-shot wake-up channel that the waiter's
+    # timeout may have already cancelled (a cancelled concurrent
+    # future rejects set_result/set_exception), so the slot is the
+    # durable record the timeout branch reads when it finds the
+    # decision already won.
+    verdict_slot: list = []
+
+    def _handoff() -> None:
+        # The expiry (or a closed-loop refusal) may have claimed the
+        # decision while this callback sat queued: the POST already
+        # answered 503, so admitting the run now would start a turn
+        # nobody asked for. Drop it instead.
+        #
+        # #1229 review round 11 (bot follow-up, the second-window
+        # 503): the expiry flag is the SECOND gate, checked BEFORE the
+        # claim. The round-8 shape claimed conditionally - a winner
+        # paused past BOTH wait windows found the decision claimed by
+        # the second timeout and started the turn anyway, after the
+        # 503 the client already got. A claimed decision with the
+        # expired flag set means a 503 was (or is being) answered:
+        # the run must not start, whoever holds the claim. (A winner
+        # that won BEFORE any timeout carries claimed-without-expired
+        # and proceeds - its verdict is owed to the waiter.)
+        with admission_lock:
+            if admission["expired"]:
+                return
+            if admission["claimed"]:
+                # #1229 review round 12 (bot follow-up): the claim is
+                # ALREADY held - by the second timeout, which answers
+                # 503 the moment its slot wait ends. This callback
+                # must not start the run: the POST is being (or is
+                # about to be) answered with a refusal, and a start
+                # after it is exactly the finding's contract violation.
+                # (A winner that won the decision BEFORE any timeout
+                # never reaches this branch - its own claim succeeded.)
+                return
+            admission["claimed"] = True
+        try:
+            verdict = start_server_run(conversation_id, _run_factory,
+                                       entry_out=_entry_out)
+            # #1229 review round 11: publish the winner's task handle
+            # for the 503 paths' liveness check (the refused verdicts
+            # are sentinels, not tasks; the handle stays empty for
+            # them - RUN_BUSY/RUN_SHUTTING_DOWN carry no run).
+            if verdict is not RUN_BUSY and verdict is not RUN_SHUTTING_DOWN:
+                winner_task.append(verdict)
+        except BaseException as e:  # noqa: BLE001 - carried to the waiter
+            verdict_slot.append(e)
+            try:
+                verdict_future.set_exception(e)
+            except _CFutureInvalidState:
+                pass
+            return
+        verdict_slot.append(verdict)
+        try:
+            verdict_future.set_result(verdict)
+        except _CFutureInvalidState:
+            # The waiter's timeout already cancelled the future: the
+            # slot carries the verdict for the timeout branch's
+            # conditional re-read.
+            pass
+
+    try:
+        primary.call_soon_threadsafe(_handoff)
+    except RuntimeError:
+        # The primary loop closed between the check and the call
+        # (shutdown): the run cannot bind there; refuse honestly.
+        with admission_lock:
+            admission["claimed"] = True
+        _drop_reservation()
+        raise HTTPException(
+            status_code=503, detail="server is shutting down")
+    try:
+        verdict = await asyncio.wait_for(
+            asyncio.wrap_future(verdict_future),
+            timeout=_RUN_START_VERDICT_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        # #1229 review round 11 (bot follow-up): the liveness check
+        # GATES the 503. A winner that claimed and is inside (or past)
+        # start_server_run - parked beyond BOTH wait windows - has a
+        # driver task published on the primary loop: answering 503
+        # over it would contradict a run that is starting, and the
+        # finding's contract is that a timed-out POST must not be
+        # followed by a late start. The check reads the run registry
+        # through the owner loop (the request loop never touches the
+        # dict directly); a live driver means the verdict is owed -
+        # one bounded wait on the winner's slot, then run_started (the
+        # run IS starting; the claim verdict's own wait below carries
+        # any refusal). Only a conversation with NO live driver may
+        # answer 503.
+        if winner_task and not winner_task[0].done():
+            for _ in range(100):
+                if verdict_slot:
+                    break
+                await asyncio.sleep(_RUN_START_VERDICT_TIMEOUT / 100)
+            if verdict_slot:
+                verdict = verdict_slot[0]
+                if isinstance(verdict, BaseException):
+                    _drop_reservation()
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"could not start the run: {verdict}")
+            else:
+                return {"run_started": True}
+        if _timeout_claims_admission():
+            _drop_reservation()
+            raise HTTPException(
+                status_code=503, detail="server did not confirm the run start")
+        # The decision is ALREADY claimed - a winner paused past the
+        # deadline (or one that won the race between the deadline and
+        # this handler). The first wait's timeout cancelled the
+        # future, so the verdict is read from the winner's SLOT: a
+        # published verdict is the truth (fall through to its
+        # handling); a still-parking winner gets one bounded wait on
+        # the slot. #1229 review round 11: a still-silent second wait
+        # with NO live driver answers 503 - and the winner's late
+        # resume is dropped by the expired gate in _handoff (the
+        # claim it finds is the timeout's, expired-flagged), so the
+        # 503 can never be followed by a late start.
+        for _ in range(100):
+            if verdict_slot:
+                break
+            await asyncio.sleep(_RUN_START_VERDICT_TIMEOUT / 100)
+        if not verdict_slot:
+            _drop_reservation()
+            raise HTTPException(
+                status_code=503,
+                detail="server did not confirm the run start")
+        verdict = verdict_slot[0]
+        if isinstance(verdict, BaseException):
+            _drop_reservation()
+            raise HTTPException(
+                status_code=500,
+                detail=f"could not start the run: {verdict}")
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 - the handoff failed on the primary
+        with admission_lock:
+            admission["claimed"] = True
+        _drop_reservation()
+        raise HTTPException(
+            status_code=500, detail=f"could not start the run: {e}")
+    # The verdict arrived: the handoff won the decision (it only runs
+    # under a claimed admission), so no further state change is needed.
+    if verdict is RUN_BUSY:
+        _drop_reservation()
+        raise HTTPException(
+            status_code=409, detail="conversation already running")
+    if verdict is RUN_SHUTTING_DOWN:
+        _drop_reservation()
+        raise HTTPException(
+            status_code=503, detail="server is shutting down")
+    # #1229 review round 6: the cross-loop twin of the same-loop
+    # claim-verdict wait - the claim runs on the PRIMARY loop and the
+    # verdict record belongs to this request, so the refusal crosses
+    # back here instead of dying in a discarded driver yield.
+    try:
+        await asyncio.wait_for(claim_verdict.wait(),
+                               timeout=_RUN_CLAIM_VERDICT_TIMEOUT)
+    except asyncio.TimeoutError:
+        # Same honest-refusal shape as the same-loop branch: the run
+        # may still start; the client's retry meets the busy 409.
+        return {"run_started": True}
+    _reason = (claim_refusal[0] if claim_refusal else "busy")
+    # #1229 review round 16: an unexpected claim failure rides the
+    # same request-scoped record as a refusal - answer 500 with the
+    # honest detail instead of a run_started the driver can never
+    # honor. lease_held/busy stay 409; claimed stays run_started.
+    if isinstance(_reason, str) and _reason.startswith("claim_error:"):
+        raise HTTPException(
+            status_code=500,
+            detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
+    if _reason == "claimed":
+        return {"run_started": True}
+    raise HTTPException(
+        status_code=409,
+        detail=("a remote edit lease is active in this conversation"
+                if _reason == "lease_held"
+                else "a turn is already running in this conversation"))
 
 
 @app.get("/api/images/{rel:path}")
@@ -1674,6 +2200,44 @@ async def api_agent_cancel(conversation_id: int):
     from backend.agent.loop import cancel_agent
 
     cancel_agent(conversation_id)
+    return {"ok": True}
+
+
+@app.post("/api/agent/{conversation_id}/handoff-accept")
+async def api_agent_handoff_accept(conversation_id: int):
+    """#1229 review round 6: accept the server-held queued_autosend
+    custody record - the client has taken the handoff (live frame or
+    tape catch-up) and the record must not re-fire the prompts. A new
+    claim supersedes the record on its own; this is the prompt clear."""
+    from backend.agent.loop import clear_handoff_custody
+
+    # #1229 review round 16: the route has no body - a blanket accept.
+    # Finding #7's architecture context: a client that received ONE
+    # handoff must not erase a DIFFERENT (successor run's) record.
+    # Blanket accept stays for the live-frame path (the frame names its
+    # own conversation's items); the batch-matched variant below is
+    # what snapshot recovery uses.
+    clear_handoff_custody(conversation_id)
+    return {"ok": True}
+
+
+@app.post("/api/agent/{conversation_id}/handoff-accept-batch")
+async def api_agent_handoff_accept_batch(conversation_id: int,
+                                          body: HandoffAcceptBody):
+    """#1229 review round 16: accept the custody record ONLY when it
+    still holds the batch this client received - a stale accept (a
+    client answering an OLD handoff) can never erase a successor
+    run's record. Batch-mismatch is a no-op success.
+
+    #1229 review round 17: the compare and the clear run under ONE
+    lock (clear_handoff_custody_if_matches) - a successor's custody
+    replacement landing between two unguarded steps used to let the
+    stale accept delete the NEWER batch."""
+    from backend.agent.loop import clear_handoff_custody_if_matches
+
+    got = [dict(it) for it in (body.items or [])]
+    if got:
+        clear_handoff_custody_if_matches(conversation_id, got)
     return {"ok": True}
 
 
@@ -2062,8 +2626,233 @@ class AgentBody(BaseModel):
     enabled: bool = True
 
 
+# ---- #1182: the run event hub's WebSocket surface -------------------------
+# One endpoint on both listeners. The primary (8765) is loopback-trusted
+# like today's HTTP; the LAN listener (8766) demands the pairing token in
+# the handshake query, resolved through the SAME session resolver and
+# exact-origin gate as the M11 image `?token=` channel. The socket is a
+# LIVE-TAIL mirror only: a client that missed events while disconnected
+# catches up from the tape buffer over REST (never replayed here).
+#
+# Auth lives in the route, not the http middleware: a websocket scope is
+# not an http request, so BaseHTTPMiddleware never sees it. The handshake
+# rules are applied by hand, mirroring the middleware's LAN branch.
+
+@app.websocket("/ws")
+async def ws_run_events(websocket: WebSocket):
+    from fastapi import WebSocketDisconnect
+    from starlette.websockets import WebSocketState
+
+    from backend.agent import hub as hub_mod
+
+    scope = websocket.scope
+    # The token rides the query on BOTH listeners: a browser WebSocket
+    # cannot set custom headers, exactly like the M11 <img> channel.
+    # Read straight off the scope - a declared parameter would make
+    # FastAPI demand it as a REQUIRED query field on every handshake.
+    presented = (websocket.query_params.get("token") or "").strip()
+    on_lan = bool(scope.get("yaah.lan_listener"))
+
+    # Exact-origin gate FIRST, on BOTH listeners (#788 lesson, same order
+    # as the http middleware): resolving stamps last_seen, and presence
+    # must only move for handshakes that pass the origin gate. An Origin
+    # header means a BROWSER page - a WebSocket handshake is not subject
+    # to CORS, so without this check any page could open a socket to
+    # 127.0.0.1:8765 and tail the run events. No Origin is a non-browser
+    # caller (the desktop webview, tests): allowed, like the install
+    # route's long-standing rule. The ASGI scheme is ws/wss; browsers
+    # send http/https - convert before comparing (same host and port).
+    origin = (websocket.headers.get("origin") or "").strip()
+    if origin:
+        host = (websocket.headers.get("host") or "").strip().lower()
+        scheme = scope.get("scheme") or "ws"
+        if scheme == "wss":
+            scheme = "https"
+        elif scheme == "ws":
+            scheme = "http"
+        # The accepted set: the connection's OWN origin (a same-origin
+        # page - the LAN-served UI, the dev page, a test client) plus the
+        # known UI origins (#1182 review round 4: the Tauri webview
+        # connects to the loopback sidecar by absolute origin, so its
+        # Origin header is http(s)://tauri.localhost while the socket
+        # host is 127.0.0.1:8765 - a same-host comparison alone refused
+        # the real UI). _UI_ORIGINS is the exact-set posture of #788:
+        # no host pattern, no port drift.
+        own_origin = f"{scheme}://{host}"
+        if origin.lower() not in _UI_ORIGINS | {own_origin}:
+            await websocket.close(code=1008)
+            return
+
+    # Credential gate (#1182 review, Critical): the packaged sidecar can
+    # bind 0.0.0.0, so loopback-trust must be PROVEN per connection, not
+    # assumed from the port. On the LAN listener every handshake pairs
+    # through the same session resolver as the M11 image channel. On the
+    # primary listener a non-loopback client carries the host passphrase
+    # (the query form - a browser WebSocket cannot set headers) exactly
+    # like the http middleware's remote branch; a host with no passphrase
+    # set refuses remote sockets.
+    lan_session = None
+    if on_lan:
+        from backend.agent import lan_host
+
+        lan_session = lan_host.resolve_session(presented)
+        if lan_session is None:
+            await websocket.close(code=1008)
+            return
+    else:
+        from backend.agent.config import load_config
+
+        client_host = (websocket.client.host if websocket.client else "") or ""
+        if not _is_loopback_client(client_host):
+            expected = (
+                os.environ.get("YAAH_PASSPHRASE")
+                or (load_config().get("remote") or {}).get("passphrase")
+                or ""
+            )
+            if not expected or presented != expected:
+                await websocket.close(code=1008)
+                return
+
+    await websocket.accept()
+
+    # ONE session object per socket, shared by every conversation this
+    # client subscribes to: a send failure drops the whole socket's
+    # registrations at once (the client reconnects and re-subscribes),
+    # and the revocation check below revalidates through it.
+    async def _send(payload: str) -> None:
+        await websocket.send_text(payload)
+
+    # #1182 review round 2: the session carries a close callable so the
+    # hub can close a socket whose send failed or timed out - a
+    # registration-less but still-open socket would sit connected and
+    # receive nothing. websocket.close() is safe to call after a
+    # disconnect (it no-ops on an already-closed state).
+    async def _close() -> None:
+        await websocket.close()
+
+    session = {
+        "send": _send,
+        "close": _close,
+        "loop": asyncio.get_running_loop(),
+    }
+    # A LAN socket carries its pairing token so an already-open socket
+    # loses its feed the moment its session is revoked (#1182 review).
+    # A primary-listener socket has no session to revalidate.
+    token_for_auth = (lan_session or {}).get("token", "") if on_lan else ""
+    # Register the session against its token so a revocation cuts this
+    # open socket immediately - the hub trips the delivery gate and
+    # closes it, with no further frame from the client needed (#1182
+    # review). Unregistered when the socket dies (the finally below).
+    if on_lan and token_for_auth:
+        from backend.agent import lan_host as _lan_host_mod
+
+        _lan_host_mod.register_socket_sessions(token_for_auth, session)
+
+    def _session_still_valid() -> bool:
+        if not on_lan:
+            return True
+        from backend.agent import lan_host
+
+        # resolve_session REFRESHES last_seen; a revalidation must only
+        # move presence for a socket that stays open, so check the token
+        # against the live session map WITHOUT stamping.
+        with lan_host._lock:  # noqa: SLF001 - same module family
+            return token_for_auth in lan_host._sessions
+
+    # Conversations this socket is registered under (the route's own
+    # bookkeeping; the hub's drop_session is the socket-wide cleanup).
+    # #1203: int ids AND owner-qualified remote keys share the set.
+    subbed: set = set()
+
+    def _subscribe(conv_id) -> None:
+        if not _session_still_valid():
+            raise PermissionError("session revoked")
+        hub_mod.subscribe(conv_id, session)
+        subbed.add(conv_id)
+
+    def _unsubscribe(conv_id) -> None:
+        hub_mod.unsubscribe(conv_id, session)
+        subbed.discard(conv_id)
+
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                frame = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            kind = frame.get("type")
+            # #1203 (ADR-0036): the subscribe/unsubscribe id is an int
+            # conversation id OR an owner-qualified remote key
+            # ("remote:<owner>:<conv>") - the hub's key namespace. A bare
+            # or malformed id is dropped (conv_id = 0), as before.
+            raw_id = frame.get("conversation_id")
+            if isinstance(raw_id, str) and hub_mod.is_remote_hub_key(raw_id):
+                conv_id: object = raw_id
+            else:
+                try:
+                    conv_id = int(raw_id or 0)
+                except (TypeError, ValueError):
+                    conv_id = 0
+            valid = (isinstance(conv_id, str) or conv_id > 0)
+            if kind == "subscribe" and valid:
+                # A revoked session must not gain new subscriptions, and
+                # an open socket of a revoked session is closed here -
+                # revocation cuts an already-open feed immediately
+                # (#1182 review; the http surface promises this cutoff).
+                if not _session_still_valid():
+                    await websocket.close(code=1008)
+                    break
+                _subscribe(conv_id)
+                # Ack so the client (and the test suite) has a definite
+                # signal the subscription landed - the socket is a fire-
+                # and-forget feed otherwise.
+                # #1182 review round 10 (CodeRabbit, gap 1): the ack
+                # carries the conversation's tape cursor - the last
+                # event the tape holds for it. A client that missed the
+                # live tail (socket down, page reloaded) seeds its
+                # catch-up offset from this instead of guessing 0, so
+                # its first reconnect drain resumes from exactly what
+                # the backend already recorded.
+                # #1182 review round 14 (CodeRabbit, "Keep tape sequence
+                # IDs scoped to a backend instance"): the ack also
+                # carries the backend epoch - a client whose watermark
+                # came from a DIFFERENT instance (a restart: sequences
+                # start at 0 again) resets both cursors here instead of
+                # discarding the new run's frames.
+                await websocket.send_text(json.dumps(
+                    {"type": "subscribed", "conversation_id": conv_id,
+                     "tape_cursor": hub_mod.tape_cursor(conv_id),
+                     "epoch": hub_mod.BACKEND_EPOCH}))
+            elif kind == "unsubscribe" and valid:
+                _unsubscribe(conv_id)
+                await websocket.send_text(json.dumps(
+                    {"type": "unsubscribed", "conversation_id": conv_id}))
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001 - any transport failure ends the socket
+        if websocket.client_state is not WebSocketState.DISCONNECTED:
+            try:
+                await websocket.close()
+            except Exception:  # noqa: BLE001
+                pass
+    finally:
+        # Socket-level cleanup: the session is dropped from EVERY
+        # conversation registration it ever held (not just the ones this
+        # coroutine tracked - a send-failure race can leave registrations
+        # behind), so a dead socket never receives another frame.
+        hub_mod.drop_session(session)
+        if on_lan and token_for_auth:
+            from backend.agent import lan_host as _lan_host_mod
+
+            _lan_host_mod.unregister_socket_sessions(
+                token_for_auth, session)
+
+
 @app.get("/api/agents/tape")
-async def api_agents_tape(conversation_id: int, after: int = 0,
+async def api_agents_tape(conversation_id: int, after: int = 0, mode_only: bool = False,
                           access_mode: str | None = None):
     """Live UI-stream events of the agent run currently executing in this
     conversation, for the open chat's telemetry tape. `after` resumes a
@@ -2075,7 +2864,8 @@ async def api_agents_tape(conversation_id: int, after: int = 0,
     conversations with in-flight tool calls) has polled with the new
     mode. `pending_mode` in the response tells a client whose poll raced
     the save that a change is in flight and what to expect."""
-    result = scheduler_mod.tape_snapshot(conversation_id, after)
+    # An acknowledged live subscription needs the mode handshake only.
+    result = {} if mode_only else scheduler_mod.tape_snapshot(conversation_id, after)
     if access_mode:
         from backend.agent.loop import ack_access_mode
 
@@ -4326,7 +5116,9 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
 
     The local model/provider executes; transcript persistence goes through the
     owner's lease-checked snapshot commit, never the local integer-keyed
-    tables. Streaming NDJSON, same shapes as /api/agent/{id}.
+    tables. #1203 (ADR-0036): the POST answers {run_started: true}
+    immediately - every event rides the hub under the owner-qualified key
+    plus tape catch-up, same as /api/agent/{id}.
     """
     from backend.agent.remote_runner import remote_runs, run_remote_turn
 
@@ -4373,22 +5165,77 @@ async def api_remote_device_turn(host_id: str, conversation_id: str, body: Remot
     # let two concurrent sends both pass the is_running check (the claim
     # happened inside the stream generator) and 409'd a fresh send while a
     # finished/abandoned turn's stream was still tearing down (#903).
-    # claim_with_grace rides out that transient teardown window.
-    if not await remote_runs.claim_with_grace(owner_id, conversation_id):
+    # The grace window rides out that transient teardown gap.
+    #
+    # #1223 review (Minor) + round 3 (Major): the claim AND the shutdown
+    # gate check are ONE atomic step (RemoteRunRegistry.admit, under the
+    # registry's threading lock). The old shape checked the gate and the
+    # claim as separate steps: a LAN request could pass the gate (the
+    # primary loop had not flipped it yet), the primary could flip and
+    # snapshot while this request's driver did not exist yet (task
+    # still None - the snapshot skips it), and the request then started
+    # a driver that escaped settlement entirely. admit() collapses the
+    # decision: refused means the gate closed OR the slot is busy past
+    # the grace - the caller cannot tell the two apart on the wire the
+    # way the old shape did (a busy slot answers 409 before the gate
+    # ever mattered), so the shutdown refusal keeps its own 503.
+    from backend.main import teardown_started as _remote_teardown_started
+
+    if _remote_teardown_started():
+        # Fast-path refusal (the common shutdown case): no claim was
+        # taken, nothing to release.
+        raise HTTPException(status_code=503, detail="server is shutting down")
+    if not await remote_runs.admit(
+            owner_id, conversation_id,
+            gate_closed=_remote_teardown_started):
+        if _remote_teardown_started():
+            raise HTTPException(status_code=503, detail="server is shutting down")
         raise HTTPException(status_code=409, detail="a turn is already running in this conversation")
 
-    return StreamingResponse(
-        run_remote_turn(
-            owner_id, conversation_id, body.message, workspace,
-            # #132: a client-supplied bare id would route ambient on the
-            # owner machine — qualify it against the local config.
-            model_override=qualify_model_scope(body.model_override),
-            effort_override=body.effort_override,
-            claimed=True,
-        ),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    # #1201/#1202/#1203 (ADR-0036): a server task owns the remote-owned
+    # turn. The driver task consumes the turn to completion; the POST
+    # returns immediately and the client reads the hub WebSocket plus tape
+    # catch-up. A client disconnect cannot touch the run: the claim releases
+    # and the durable commit runs inside the turn's own finally, on the
+    # driver task (#1202), and the events keep flowing to every subscriber
+    # of the owner-qualified hub key (#1203). The driver's cancel event is
+    # the turn's cancel signal (explicit cancel and lifecycle only -
+    # network silence never cancels).
+    from backend.agent import hub as hub_mod
+    from backend.agent import scheduler as scheduler_mod
+    from backend.agent.remote_runner import start_remote_server_turn
+
+    # Pre-arm the tape buffer under the owner-qualified hub key BEFORE the
+    # driver starts: the closing window between the claim and the driver's
+    # first step is then invisible to a tape poll - the buffer exists and
+    # reads running from the moment of admission.
+    hub_key = hub_mod.remote_hub_key(owner_id, conversation_id)
+    pre_armed = scheduler_mod.rearm_interactive_tape(hub_key)
+
+    driver = start_remote_server_turn(
+        owner_id, conversation_id, body.message, workspace,
+        # #132: a client-supplied bare id would route ambient on the
+        # owner machine - qualify it against the local config.
+        model_override=qualify_model_scope(body.model_override),
+        effort_override=body.effort_override,
+        # #1203: the endpoint pre-arms the tape (above); the driver uses
+        # it directly so the arm is admit-adjacent.
+        pre_armed=pre_armed,
     )
+    if driver is None:
+        # #1223 review round 3 (bot follow-up, Major): the shutdown gate
+        # closed between admit() and the driver publish - publish_driver
+        # re-checked the gate under the registry lock and refused (claim
+        # popped, the not-yet-started task cancelled), so this turn would
+        # run outside settlement. Refuse cleanly: retire the pre-armed tape
+        # buffer so it never reads as a live run, and answer the shutdown
+        # status. The refusal itself released the claim; no driver ran.
+        # #1229 review: identity-guarded - only retire the buffer THIS
+        # endpoint pre-armed, never a successor's rearm.
+        scheduler_mod.settle_interactive_tape(hub_key, expected=pre_armed)
+        raise HTTPException(status_code=503, detail="server is shutting down")
+
+    return {"run_started": True}
 
 
 @app.get("/api/remote/devices/{host_id}/running")
@@ -4421,6 +5268,33 @@ async def api_remote_device_running(host_id: str):
     pending = await remote_pending_running_convs(owner_id)
     return {"status": "online", "running": sorted(set(running)),
             "pending": sorted(set(pending))}
+
+
+@app.get("/api/remote/devices/{host_id}/tape")
+async def api_remote_device_tape(host_id: str, conversation_id: str,
+                                 after: int = 0):
+    """#1203 (ADR-0036): the tape catch-up for a remote-owned turn.
+
+    The remote turn POST no longer streams (#1203): clients read the hub
+    WebSocket under the owner-qualified key and catch up from this tape
+    over REST, exactly like local conversations do. The snapshot is the
+    scheduler tape buffer keyed by hub.remote_hub_key(owner, conv) - the
+    SAME buffer the remote driver appends into - so socket frames and
+    catch-up drains share one sequence.
+    """
+    from backend.agent import hub as hub_mod
+    from backend.agent import scheduler as scheduler_mod
+
+    if not any(profile.get("host_id") == host_id
+               for profile in _remote_device_profiles()):
+        raise HTTPException(status_code=404, detail="remote device not found")
+    # #1229 review: the tape is THIS backend's retained record (the
+    # remote driver appends into it here), so an offline peer does not
+    # block reading it - a disconnected saved device's retained events
+    # stay recoverable until the peer reconnects. The saved-device
+    # validation above stays.
+    hub_key = hub_mod.remote_hub_key(host_id, conversation_id)
+    return scheduler_mod.tape_snapshot(hub_key, after)
 
 
 @app.post("/api/remote/devices/{host_id}/turns/{conversation_id}/answer")
