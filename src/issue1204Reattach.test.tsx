@@ -455,4 +455,76 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
     expect(msgs.map((m) => m.content).join('')).not.toContain('EARLY-TRANSCRIPT')
   })
+
+  it('f6a. round-4 pin: an activity epoch that moves DURING the re-fetch re-reconciles - never settles on the stale verdict', async () => {
+    const useAgent = await mountMirror()
+    const key = '42'
+    historyRows = [
+      { id: 2, role: 'assistant', content: 'FINAL-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ]
+    tapeSnapshot = { running: false, offset: 2, epoch: 'epoch-move-run', events: [], outcome: { type: 'done' } }
+    const apiMod = await import('./api')
+    const gm = apiMod.getMessages as unknown as ReturnType<typeof vi.fn>
+    const { hubDeliverForTests } = await import('./runHub')
+    // Read 1 (parallel pair): EARLY rows. Read 2 (the re-fetch): a NEWER
+    // mirrored run's tool-gap frame bumps the activity epoch MID-FETCH,
+    // then the response lands late. The post-fetch recheck must retry
+    // against the new epoch instead of settling on this verdict.
+    gm.mockImplementationOnce(async () => {
+      historyCalls.push(42)
+      return [{ id: 1, role: 'assistant', content: 'EARLY-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null }]
+    }).mockImplementationOnce(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: 42, event: { type: 'tool_start', tool: 'x' }, tape_seq: 99 })
+      await new Promise((r) => setTimeout(r, 100))
+      historyCalls.push(42)
+      return [{ id: 1, role: 'assistant', content: 'EARLY-TRANSCRIPT-2', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null }]
+    })
+
+    const { hubForceReconcile } = await import('./runHub')
+    hubForceReconcile()
+
+    // The settle comes only from the RETRY's own terminal pass (a third
+    // pull + a clean re-fetch on the new epoch) - final rows, and at
+    // least three history reads prove the retry path ran.
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 5000)
+    expect(historyCalls.length).toBeGreaterThanOrEqual(3)
+    const msgs = useAgent.getState().messagesByConv[key] ?? []
+    expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
+  })
+
+  it('f6b. round-4 pin: a LOCAL run starting during the re-fetch bails the settle - the send owns the mirror', async () => {
+    const useAgent = await mountMirror()
+    const key = '42'
+    historyRows = [
+      { id: 2, role: 'assistant', content: 'FINAL-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ]
+    tapeSnapshot = { running: false, offset: 2, epoch: 'local-run-race', events: [], outcome: { type: 'done' } }
+    const apiMod = await import('./api')
+    const gm = apiMod.getMessages as unknown as ReturnType<typeof vi.fn>
+    gm.mockImplementationOnce(async () => {
+      historyCalls.push(42)
+      return [{ id: 1, role: 'assistant', content: 'EARLY-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null }]
+    }).mockImplementationOnce(async () => {
+      // A local run starts during the re-fetch window: the ownership
+      // recheck must bail this attempt - no settle, no store writes.
+      useAgent.setState({ runLiveByConv: { '42': true } })
+      await new Promise((r) => setTimeout(r, 100))
+      historyCalls.push(42)
+      return [{ id: 1, role: 'assistant', content: 'EARLY-TRANSCRIPT-2', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null }]
+    })
+
+    const { hubForceReconcile } = await import('./runHub')
+    hubForceReconcile()
+
+    // The terminal settle never happens: the mirror keeps whatever the
+    // live send will drive, and no history write from the raced
+    // attempt lands in the store.
+    await new Promise((r) => setTimeout(r, 700))
+    expect(useAgent.getState().statusByConv[key]).not.toBe('idle')
+    expect(historyCalls.length).toBe(2)
+    const msgs = useAgent.getState().messagesByConv[key] ?? []
+    expect(msgs.map((m) => m.content).join('')).not.toContain('EARLY-TRANSCRIPT')
+    expect(msgs.map((m) => m.content).join('')).not.toContain('FINAL-TRANSCRIPT')
+    useAgent.setState({ runLiveByConv: {} })
+  })
 })
