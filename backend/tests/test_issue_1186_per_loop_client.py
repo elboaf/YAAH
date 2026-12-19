@@ -371,3 +371,62 @@ def test_retire_closes_on_the_serving_loop_not_a_helper(_pin_close_tracking):
     # The spy proves retire drove the close through the serving loop's
     # own run_until_complete (no helper loop was involved).
     assert len(loops_that_ran) == 1
+
+
+# ---- #1247: per-provider trust profiles in the pool ---------------------
+
+
+def test_insecure_profile_gets_separate_client(_pin_counting_client):
+    """#1247: httpx verifies at client construction, so the pool is keyed
+    by trust profile too - an insecure call on a loop builds (and keeps)
+    its OWN client with verify=False, while the default profile stays
+    verified and pooled as before."""
+
+    async def _drive():
+        default1 = mc._new_client()
+        insecure1 = mc._new_client(insecure=True)
+        default2 = mc._new_client()
+        insecure2 = mc._new_client(insecure=True)
+        return default1, insecure1, default2, insecure2
+
+    d1, i1, d2, i2 = asyncio.run(_drive())
+    assert d1 is d2, "default-profile pooling broke"
+    assert i1 is i2, "insecure-profile pooling broke"
+    assert d1 is not i1, "trust profiles share a client"
+    assert len(_CountingClient.instances) == 2
+    by_verify = {c.kwargs.get("verify"): c for c in _CountingClient.instances}
+    assert by_verify[True] is d1, "default-profile client was built unverified"
+    assert by_verify[False] is i1, "insecure-profile client still verifies"
+
+
+def test_retire_closes_both_profiles(_pin_close_tracking):
+    """#1247: retiring a finite loop (LAN teardown) closes the insecure
+    profile's client too - the map is emptied for both keys."""
+    loop = asyncio.new_event_loop()
+    try:
+        async def _use():
+            return mc._new_client(insecure=True)
+
+        client = loop.run_until_complete(_use())
+        mc.retire_loop_client(loop)
+    finally:
+        loop.close()
+    assert client.closed, "retire did not close the insecure-profile client"
+    assert mc._shared_clients == {}
+
+
+def test_reset_drops_both_profiles(_pin_counting_client):
+    """reset_shared_client() (the trust-change seam) clears the insecure
+    profile too - a settings save that flips the flag must rebuild."""
+    loop = asyncio.new_event_loop()
+    try:
+        async def _one():
+            return mc._new_client(insecure=True)
+
+        first = loop.run_until_complete(_one())
+        mc.reset_shared_client()
+        assert mc._shared_clients == {}, "reset left the insecure profile behind"
+        second = loop.run_until_complete(_one())
+    finally:
+        loop.close()
+    assert first is not second

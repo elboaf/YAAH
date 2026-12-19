@@ -1615,9 +1615,13 @@ class ProviderEntry(BaseModel):
     max_steps: int | None = None
     # Per-provider static system prompt: freeze each conversation's prompt
     # head for local prefix-caching providers (llama.cpp). A False survives
-    # save_config's merge (False is neither None nor ""), so turning the
+    # save_config's merge (False is neither None nor "" ), so turning the
     # flag off persists; None = untouched.
     static_system_prompt: bool | None = None
+    # #1247: per-provider TLS opt-in (allow a self-signed certificate on
+    # this provider's https endpoint). Same merge semantics: an explicit
+    # False persists, None = untouched.
+    allow_self_signed: bool | None = None
 
 
 class ConfigUpdate(BaseModel):
@@ -4063,6 +4067,14 @@ async def api_set_config(body: ConfigUpdate, request: Request):
         except Exception:  # noqa: BLE001 - the migration is best-effort
             removed_providers = set()
     save_config(updates)
+    # #1247 (CodeRabbit review, round 1): NO pool reset on a trust flip.
+    # Each call reads the saved flag and selects its trust-profile client
+    # (verified vs insecure pool key), so a flag change takes effect on the
+    # next call without rebuilding anything - and a reset here would only
+    # drop map entries whose clients live on loops this request cannot
+    # close from (the LAN listener's thread loop included). The pool stays
+    # bounded by loops x profiles; reset_shared_client() remains the test
+    # seam.
     # #1101 round 2: a saved access_mode must not take effect at the tool
     # gate before every connected client's indicator shows it. Open the
     # pending-change record; the loop holds gated calls until the clients'

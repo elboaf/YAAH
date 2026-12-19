@@ -262,6 +262,12 @@ DEFAULT_PROVIDER = {
     "api_base": "https://api.openai.com/v1",
     "api_key": "",
     "model": "gpt-4o",
+    # #1247: per-provider TLS opt-in for https endpoints fronted with a
+    # self-signed certificate (LAN llama.cpp behind a TLS proxy). False =
+    # httpx verifies the cert against the environment's CA bundle, the
+    # default for every provider including cloud ones. True skips
+    # verification for THIS provider only - never a global switch.
+    "allow_self_signed": False,
     # Static system prompt is now unconditional for all providers.
     # Each conversation freezes its system prompt on the first model call
     # and replays the same bytes on every later turn (per-turn dynamic
@@ -320,6 +326,15 @@ def load_config() -> dict:
     if active not in providers:
         # Empty map = fresh install, nothing configured yet.
         active = next(iter(providers), "")
+    # #1247: coerce the TLS opt-in to a strict bool at the ONE load seam.
+    # The flag disables certificate verification, so only the literal
+    # True may grant it: a hand-edited config storing a truthy non-bool
+    # (e.g. the string "false") must never reach a client constructor as
+    # "verified off". Consumers (model_client, providers, main's save
+    # diff) then compare plain bools; API saves are unaffected (pydantic
+    # already coerces ProviderEntry).
+    for _p in providers.values():
+        _p["allow_self_signed"] = _p.get("allow_self_signed") is True
     cfg["providers"] = providers
     cfg["active_provider"] = active
 
@@ -398,6 +413,17 @@ def save_config(updates: dict):
                 **{k: v for k, v in (p or {}).items() if v not in (None, "")},
             }
             # explicit removal of a key is not supported via merge; blank keeps old
+            # #1247: the TLS waiver persists ONLY as the literal True the
+            # sender deliberately carried. A save that omits the key or
+            # sends a non-True value leaves the stored state untouched, so
+            # a stale UI draft replaying cached provider fields can never
+            # resurrect a withdrawn waiver (the merge above would otherwise
+            # let an old draft's `true` overwrite a fresh `false`).
+            if "allow_self_signed" in (p or {}):
+                if (p or {}).get("allow_self_signed") is True:
+                    new["allow_self_signed"] = True
+                else:
+                    new.pop("allow_self_signed", None)
             merged[name] = new
         current["providers"] = merged
         updates = {k: v for k, v in updates.items() if k != "providers"}

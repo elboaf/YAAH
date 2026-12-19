@@ -435,7 +435,9 @@ def _chat_timeout() -> httpx.Timeout:
 # every construction goes through _new_client(). Shutdown handling is not
 # needed: the clients live for the process, and the map is bounded by the
 # number of event loops (primary, LAN, and anything future).
-_shared_clients: dict[int, httpx.AsyncClient] = {}
+# Keys: id(loop) for the default (verified) profile, (id(loop), True) for
+# a loop's insecure profile (#1247). Bounded by loops x trust profiles.
+_shared_clients: dict = {}
 
 
 def retire_loop_client(loop: asyncio.AbstractEventLoop) -> None:
@@ -452,34 +454,58 @@ def retire_loop_client(loop: asyncio.AbstractEventLoop) -> None:
     thread cannot run while the serving loop is running, and the serving
     loop is already closed by the time a thread-level teardown could
     observe it - the serving loop itself is the only place the client's
-    bound resources can be released cleanly."""
-    client = _shared_clients.pop(id(loop), None)
-    if client is None:
+    bound resources can be released cleanly.
+
+    #1247: retires BOTH trust profiles for the loop (the default and an
+    insecure one), one run_until_complete for both closes."""
+    entries = [(k, _shared_clients.pop(k, None)) for k in (id(loop), (id(loop), True))]
+    closers = []
+    for _key, client in entries:
+        if client is None:
+            continue
+        aclose = getattr(client, "aclose", None)
+        if aclose is not None:
+            closers.append(aclose)
+    if not closers:
         return
-    aclose = getattr(client, "aclose", None)
-    if aclose is None:
-        return
-    try:
-        loop.run_until_complete(aclose())
-    except Exception as e:  # noqa: BLE001 - teardown must not raise
-        # The map entry is already dropped; a transport-finalization
-        # hiccup leaves an unclosed socket on a loop that is going away
-        # anyway, but must never break the teardown path.
-        log.warning("retiring loop client failed: %s", e)
+
+    async def _close_all() -> None:
+        # CodeRabbit #1255 round 1: attempt EVERY close independently -
+        # one profile's aclose() failure must not skip the other's, or a
+        # dropped map entry leaves its sockets unclosable by any later
+        # retirement.
+        for aclose in closers:
+            try:
+                await aclose()
+            except Exception as e:  # noqa: BLE001 - teardown must not raise
+                log.warning("retiring loop client failed: %s", e)
+
+    loop.run_until_complete(_close_all())
 
 
-def _new_client() -> httpx.AsyncClient:
+def _new_client(insecure: bool = False) -> httpx.AsyncClient:
     """The shared, pooled client for the RUNNING event loop (#1087,
     per-loop since #1186). Lazily created on first use within the loop;
     httpx pools connections WITHIN a client instance, so reuse requires
     returning the SAME object every time - not a fresh one per call -
     but the object must be scoped to the loop that opened the pooled
-    connections, or anyio's read-events cross loops and explode."""
+    connections, or anyio's read-events cross loops and explode.
+
+    #1247: ``insecure`` is the per-provider TLS opt-in (allow self-signed).
+    The pool is keyed by (loop, trust profile): httpx verifies at client
+    construction, so one client per trust profile is the only way a
+    self-signed provider can coexist with verifying ones on the same loop.
+    The default profile (verified) keeps the legacy int key, so a plain
+    ``_new_client()`` still finds/creates the one client per loop that
+    #1087/#1186/#1187 pool."""
     loop = asyncio.get_running_loop()
-    client = _shared_clients.get(id(loop))
+    key = id(loop) if not insecure else (id(loop), True)
+    client = _shared_clients.get(key)
     if client is None:
-        client = httpx.AsyncClient(timeout=_chat_timeout())
-        _shared_clients[id(loop)] = client
+        client = httpx.AsyncClient(
+            timeout=_chat_timeout(), verify=not insecure
+        )
+        _shared_clients[key] = client
     return client
 
 
@@ -658,7 +684,9 @@ async def chat(
         try:
             # #1087: shared pooled client - no context-manager close,
             # the client lives for the process (keep-alive pooling).
-            client = _new_client()
+            # #1247: the per-provider self-signed opt-in selects the
+            # loop's insecure pool profile (verify off at construction).
+            client = _new_client(insecure=_insecure_provider(cfg))
             r = await client.post(
                 f"{cfg['api_base'].rstrip('/')}/chat/completions",
                 json=payload,
@@ -670,6 +698,8 @@ async def chat(
                 cfg.get("active_provider") or _provider_from_base(cfg["api_base"]),
                 started,
             ) from e
+        except httpx.ConnectError as e:
+            raise _classify_connect_error(e, cfg) from e
         if r.status_code != 200:
             # #1208 review: classify the FULL body - the 500-char cut
             # belongs to the DISPLAYED message only. A provider error
@@ -691,6 +721,35 @@ async def chat(
     return _stream_response(
         payload, headers, cfg["api_base"],
         provider=cfg.get("active_provider"), model=cfg["model"],
+        insecure=_insecure_provider(cfg),
+    )
+
+
+def _insecure_provider(cfg: dict) -> bool:
+    """#1247: does the RESOLVED call's provider block opt into self-signed
+    TLS? Read off the resolved provider block (active_provider names the
+    targeted provider after a provider::model override), so a per-chat
+    override carries that provider's own trust setting."""
+    block = (cfg.get("providers") or {}).get(cfg.get("active_provider") or "")
+    return bool(block and block.get("allow_self_signed") is True)
+
+
+def _classify_connect_error(e: httpx.ConnectError, cfg: dict) -> ModelError:
+    """#1247: a TLS verification failure reads as an opaque connect error
+    today. Name it: cert problems (self-signed, expired, unknown CA) get an
+    actionable message that points at the provider's trust setting."""
+    text = str(e)
+    provider = cfg.get("active_provider") or _provider_from_base(cfg.get("api_base") or "")
+    if "certificate" in text.lower():
+        return ModelError(
+            f"TLS certificate verification failed for {provider} ({text}) - "
+            f"if this endpoint uses a self-signed certificate, open Settings "
+            f"-> Providers and enable \"allow self-signed certificate\" for "
+            f"that provider"
+        )
+    return ModelError(
+        f"cannot connect to {provider}: {text} - is the server up and the "
+        f"API base URL correct?"
     )
 
 
@@ -700,6 +759,7 @@ def _stream_response(
     api_base: str | None = None,
     provider: str | None = None,
     model: str | None = None,
+    insecure: bool = False,
 ) -> "CancellableStream":
     """Closable async iterator of parsed SSE chunks: content deltas,
     tool_call deltas, and a final assembled message. api_base None = resolve
@@ -715,7 +775,7 @@ def _stream_response(
     Issue #389: the iterator carries aclose() so a Stop can tear down the
     HTTP stream without draining it — the httpx client/stream `async with`
     exits only run when the generator body unwinds."""
-    gen = _stream_gen(payload, headers, api_base, provider, model)
+    gen = _stream_gen(payload, headers, api_base, provider, model, insecure)
     return CancellableStream(gen)
 
 
@@ -744,6 +804,7 @@ async def _stream_gen(
     api_base: str | None,
     provider: str | None,
     model: str | None,
+    insecure: bool = False,
 ):
     if api_base is None:
         api_base = load_config()["api_base"]
@@ -763,8 +824,9 @@ async def _stream_gen(
     try:
         # #1087: shared pooled client (no per-call connect/TLS setup).
         # The stream context closes the RESPONSE, not the client — the
-        # connection returns to the pool for the next call.
-        async with _new_client().stream(
+        # connection returns to the pool for the next call. #1247: the
+        # per-provider trust profile picks the pool.
+        async with _new_client(insecure=insecure).stream(
             "POST",
             f"{api_base.rstrip('/')}/chat/completions",
             json=payload,
@@ -833,6 +895,11 @@ async def _stream_gen(
         # unreachable) classified as its own failure mode instead of
         # a raw httpx error string.
         raise _classify_timeout(e, provider, started) from e
+    except httpx.ConnectError as e:
+        # #1247: same actionable classification as the non-streaming path.
+        raise _classify_connect_error(
+            e, {"active_provider": provider, "api_base": api_base}
+        ) from e
 
     log.info(
         "model reply: finish=%s content_chars=%d tool_calls=%d prompt_tokens=%s (%s)",
