@@ -7240,7 +7240,7 @@ export function RunHubMirror() {
           getMessages(conversationId),
           pull,
         ])
-          .then(([rows, tape]) => {
+          .then(async ([rows0, tape]) => {
             readInFlight = false
             if (disposed || gen !== reconcileGen) return
             const st2 = useAgent.getState()
@@ -7263,6 +7263,19 @@ export function RunHubMirror() {
             const stillRunning = tape?.running ?? st2.agents.some(
               (a) => a.running && a.conversation_id === conversationId,
             )
+            let rows = rows0
+            if (!stillRunning) {
+              // #1204 (round 4, CodeRabbit): the run ENDED between the
+              // requests going out and the tape verdict - the parallel
+              // history read may predate the run's final persisted
+              // rows, and loading it would settle the mirror on a
+              // stale transcript. RE-FETCH now that the terminal
+              // verdict is in hand; the existing stale-reconciliation
+              // guards below (generation, activity epoch) recheck
+              // AFTER this fetch and a superseding start aborts it.
+              rows = await getMessages(conversationId)
+              if (disposed || gen !== reconcileGen) return
+            }
             const events = tape?.events ?? []
             // restoreTail and pending_question own card state here. A telemetry
             // drain must not open a question before seeing its later answer.

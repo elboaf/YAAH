@@ -423,4 +423,36 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     await new Promise((r) => setTimeout(r, 16000))
     expect(tapeCalls.length).toBe(settled)
   }, 65000)
+
+  it('f5. round-4 pin: the terminal verdict re-fetches history - an early response never settles the mirror', async () => {
+    const useAgent = await mountMirror()
+    const key = '42'
+    // FINAL rows are what the backend serves AFTER the run's end; the
+    // FIRST (parallel) history read is overridden to return the STALE
+    // pre-persist transcript - exactly the race: history answered
+    // before the run's final rows existed, then the tape verdict said
+    // running:false.
+    historyRows = [
+      { id: 2, role: 'assistant', content: 'FINAL-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ]
+    tapeSnapshot = { running: false, offset: 2, epoch: 'race-run', events: [], outcome: { type: 'done' } }
+    const apiMod = await import('./api')
+    const gm = apiMod.getMessages as unknown as ReturnType<typeof vi.fn>
+    gm.mockImplementationOnce(async () => {
+      historyCalls.push(42)
+      return [{ id: 1, role: 'assistant', content: 'EARLY-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null }]
+    })
+
+    const { hubForceReconcile } = await import('./runHub')
+    hubForceReconcile()
+
+    // Settling requires TWO history reads: the parallel pair, then the
+    // post-verdict re-fetch. The mirror settles on the FINAL rows -
+    // the early response is discarded.
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 5000)
+    expect(historyCalls.length).toBeGreaterThanOrEqual(2)
+    const msgs = useAgent.getState().messagesByConv[key] ?? []
+    expect(msgs.map((m) => m.content).join('')).toContain('FINAL-TRANSCRIPT')
+    expect(msgs.map((m) => m.content).join('')).not.toContain('EARLY-TRANSCRIPT')
+  })
 })
