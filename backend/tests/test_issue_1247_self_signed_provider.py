@@ -190,3 +190,101 @@ def test_truthy_non_bool_flag_does_not_skip_verification(_fake_providers_client)
     assert result["providers"]["weird"]["models"] == []
     assert all(c.kwargs.get("verify") is True for c in _FakeClient.instances), \
         "a truthy non-bool flag disabled verification"
+
+
+def test_load_config_coerces_the_flag_to_a_strict_bool(tmp_path, monkeypatch):
+    """#1247 (CR round 1, group 2): the ONE load seam coerces the flag -
+    a truthy non-bool in a hand-edited config never reaches a consumer
+    as 'granted', so every reader (chat, listings, save diff) sees a
+    plain bool."""
+    import json as _json
+
+    from backend.agent import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod, "CONFIG_PATH", tmp_path / "config.json"
+    )
+    (tmp_path / "config.json").write_text(_json.dumps({
+        "providers": {"weird": {"api_base": "https://x/v1",
+                                "allow_self_signed": "false"}},
+        "active_provider": "weird",
+    }), encoding="utf-8")
+    loaded = cfg_mod.load_config()
+    assert loaded["providers"]["weird"]["allow_self_signed"] is False
+
+
+def test_save_config_persists_the_waiver_only_as_literal_true(tmp_path, monkeypatch):
+    """#1247 (CR round 1, group 2 - stale-draft replay): the waiver
+    persists ONLY when the sender deliberately carried the literal True.
+    A save omitting the key, or sending a non-True value, leaves the
+    stored state untouched - an old UI draft replaying cached provider
+    fields can never resurrect a withdrawn waiver."""
+    import json as _json
+
+    from backend.agent import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "CONFIG_PATH", tmp_path / "config.json")
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://x/v1",
+                              "allow_self_signed": True}},
+    })
+
+    # A stale draft replaying the OLD cached true over a withdrawn waiver
+    # ... but withdrawal itself only happens via an explicit non-True
+    # save, which must actually take effect first:
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://x/v1",
+                              "allow_self_signed": False}},
+    })
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert "allow_self_signed" not in raw["providers"]["lan"], \
+        "an explicit false must withdraw the stored waiver"
+
+    # Now a save that OMITS the flag keeps whatever is stored (absent):
+    cfg_mod.save_config({"providers": {"lan": {"api_base": "https://y/v1"}}})
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert "allow_self_signed" not in raw["providers"]["lan"]
+
+    # And a truthy non-bool never persists as a grant:
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://x/v1",
+                              "allow_self_signed": "true"}},
+    })
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert "allow_self_signed" not in raw["providers"]["lan"], \
+        "a non-True value must not persist as a waiver"
+
+
+def test_retire_attempts_every_close_independently(monkeypatch):
+    """#1247 (CR round 1, group 3): one profile's aclose() failure must
+    not skip the other's - both entries are already dropped from the map,
+    so a skipped close is never retried."""
+
+    class _TrackClient:
+        def __init__(self, *a, **kw):
+            self.closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    monkeypatch.setattr(mc.httpx, "AsyncClient", _TrackClient)
+    mc.reset_shared_client()
+    loop = asyncio.new_event_loop()
+    try:
+        async def _use():
+            verified = mc._new_client()
+            insecure = mc._new_client(insecure=True)
+            return verified, insecure
+
+        verified, insecure = loop.run_until_complete(_use())
+
+        async def _boom():
+            raise RuntimeError("verified client close failed")
+
+        monkeypatch.setattr(verified, "aclose", _boom)
+        mc.retire_loop_client(loop)  # must not raise
+    finally:
+        mc.reset_shared_client()
+        loop.close()
+    assert insecure.closed, \
+        "the verified client's close failure skipped the insecure client's close"

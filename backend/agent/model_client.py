@@ -470,16 +470,17 @@ def retire_loop_client(loop: asyncio.AbstractEventLoop) -> None:
         return
 
     async def _close_all() -> None:
+        # CodeRabbit #1255 round 1: attempt EVERY close independently -
+        # one profile's aclose() failure must not skip the other's, or a
+        # dropped map entry leaves its sockets unclosable by any later
+        # retirement.
         for aclose in closers:
-            await aclose()
+            try:
+                await aclose()
+            except Exception as e:  # noqa: BLE001 - teardown must not raise
+                log.warning("retiring loop client failed: %s", e)
 
-    try:
-        loop.run_until_complete(_close_all())
-    except Exception as e:  # noqa: BLE001 - teardown must not raise
-        # The map entries are already dropped; a transport-finalization
-        # hiccup leaves an unclosed socket on a loop that is going away
-        # anyway, but must never break the teardown path.
-        log.warning("retiring loop client failed: %s", e)
+    loop.run_until_complete(_close_all())
 
 
 def _new_client(insecure: bool = False) -> httpx.AsyncClient:

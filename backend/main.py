@@ -4073,14 +4073,19 @@ async def api_set_config(body: ConfigUpdate, request: Request):
     if isinstance(incoming, dict):
         # Compare against the config's own saved (unmerged) blocks: an
         # absent key means the False default, so a save that omits the
-        # flag while a stored True exists is a trust change too.
+        # flag while a stored True exists is a trust change too. Literal
+        # True on both sides - a truthy non-bool never counts as a grant
+        # (CodeRabbit #1255 round 1; load_config coerces on read, but the
+        # RAW saved blocks are compared here).
         try:
             from backend.agent.config import load_config as _load_cfg
 
             _saved = (_load_cfg().get("providers") or {})
             for _name, _p in incoming.items():
-                _new_flag = bool((_p or {}).get("allow_self_signed"))
-                if _new_flag != bool(_saved.get(_name, {}).get("allow_self_signed")):
+                _new_flag = (_p or {}).get("allow_self_signed") is True
+                if _new_flag != (
+                    (_saved.get(_name) or {}).get("allow_self_signed") is True
+                ):
                     trust_touched = True
                     break
         except Exception:  # noqa: BLE001 - worst case: stale pool until restart
