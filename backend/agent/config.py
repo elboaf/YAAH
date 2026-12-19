@@ -382,6 +382,15 @@ def set_active_model(provider: str, model: str):
     save_config(
         {
             "active_provider": provider,
+            # #1257 review: this write ships the effective provider view back
+            # (every block, including ones load_config cleared or retained for
+            # a non-active provider). The merge must not read that copy as
+            # trust authority: _preserve_trust makes it keep the STORED
+            # allow_self_signed / self_signed_api_base verbatim, so a model
+            # pick neither re-binds another provider's stale grant nor turns
+            # a transient AGENT_API_BASE suppression into a durable revocation
+            # of the active provider's valid approval.
+            "_preserve_trust": True,
             "providers": {
         **{n: p for n, p in cfg["providers"].items() if n != provider},
         provider: {**cfg["providers"][provider], "model": model},
@@ -431,6 +440,8 @@ def save_config(updates: dict):
         merged = {}
         for name, p in incoming_providers.items():
             base = saved.get(name, {})
+            # #1257 review: model-only writes preserve stored trust state.
+            _preserve_trust = updates.get("_preserve_trust") is True
             new = {
                 **base,
                 **{k: v for k, v in (p or {}).items() if v not in (None, "")},
@@ -442,7 +453,36 @@ def save_config(updates: dict):
             # a stale UI draft replaying cached provider fields can never
             # resurrect a withdrawn waiver (the merge above would otherwise
             # let an old draft's `true` overwrite a fresh `false`).
-            if "allow_self_signed" in (p or {}):
+            # #1257 review: a MODEL-SELECTION write (set_active_model) ships
+            # the whole provider map back through the effective load view.
+            # That view is not an approval: load_config may have CLEARED the
+            # active provider's stale grant (env override) and RETAINS a
+            # non-active provider's stale flag/binding. Treating the copied
+            # flag as fresh approval would re-bind it to the saved URL - or
+            # write the effective False back and delete a still-valid on-disk
+            # approval as a durable revocation. A write that only changes the
+            # model must not exercise trust authority, so this seam preserves
+            # the STORED trust state verbatim for such writes.
+            _stored_trust = base.get("allow_self_signed") is True
+            _stored_binding = base.get("self_signed_api_base")
+            _trust_write = _preserve_trust and (p or {}).get("model") is not None
+            if _trust_write:
+                # A model-selection write: the STORED trust state wins
+                # verbatim, whatever the effective view carried.
+                if _stored_trust:
+                    new["allow_self_signed"] = True
+                    if isinstance(_stored_binding, str):
+                        new["self_signed_api_base"] = _stored_binding
+                    else:
+                        new.pop("self_signed_api_base", None)
+                else:
+                    # No stored grant: the merged view's copied flag (the
+                    # effective view can carry False after an env-override
+                    # suppression, or a retained True for a non-active
+                    # provider) must not persist either way.
+                    new.pop("allow_self_signed", None)
+                    new.pop("self_signed_api_base", None)
+            elif "allow_self_signed" in (p or {}):
                 if (p or {}).get("allow_self_signed") is True:
                     # #1256: the grant is bound to the endpoint it was
                     # approved for - the saved block's effective api_base
@@ -470,7 +510,8 @@ def save_config(updates: dict):
                     new.pop("self_signed_api_base", None)
             merged[name] = new
         current["providers"] = merged
-        updates = {k: v for k, v in updates.items() if k != "providers"}
+        updates = {k: v for k, v in updates.items()
+                   if k not in ("providers", "_preserve_trust")}
 
     # Issue #340: the sandbox block is user-owned. A write that flips it is
     # worth a permanent trace — this is the only sink that fires no matter

@@ -372,3 +372,82 @@ def test_api_rejects_waiver_save_without_api_base(monkeypatch, tmp_path):
         ))
     assert exc.value.status_code == 400
     assert exc.value.detail["code"] == "waiver_requires_api_base"
+
+
+# ------------------------------------- model selection is not trust authority
+
+def test_model_pick_does_not_rebind_a_non_active_providers_stale_grant(
+    tmp_path, monkeypatch,
+):
+    """#1257 review (minor): a non-active provider holds a retained True
+    flag with a stale binding. set_active_model ships the whole effective
+    map back; the merge must preserve the STORED trust state, not treat the
+    copied flag as fresh approval and re-bind it to the saved URL."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {
+            "lan": {"api_base": "https://a.local/v1",
+                    "allow_self_signed": True,
+                    "self_signed_api_base": "https://a.local/v1"},
+            "old": {"api_base": "https://b.local/v1",
+                    "allow_self_signed": True,
+                    "self_signed_api_base": "https://stale.local/v1"},
+        },
+        "active_provider": "lan",
+    })
+    cfg_mod.set_active_model("old", "llama-x")
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    # The stored grant/binding survived verbatim - NOT re-bound to B.
+    assert raw["providers"]["old"]["allow_self_signed"] is True
+    assert raw["providers"]["old"]["self_signed_api_base"] == "https://stale.local/v1"
+    # And the pick itself landed.
+    assert cfg_mod.load_config()["active_provider"] == "old"
+    assert cfg_mod.load_config()["providers"]["old"]["model"] == "llama-x"
+
+
+def test_model_pick_does_not_erase_a_suppressed_valid_approval(
+    tmp_path, monkeypatch,
+):
+    """#1257 review (minor): AGENT_API_BASE temporarily suppresses the
+    ACTIVE provider's valid grant (load_config sees False). Selecting a
+    model writes the effective view back; the merge must NOT persist that
+    False as a durable revocation - restoring the URL restores the approval."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {
+            "lan": {"api_base": "https://a.local/v1",
+                    "allow_self_signed": True,
+                    "self_signed_api_base": "https://a.local/v1"},
+        },
+        "active_provider": "lan",
+    })
+    monkeypatch.setenv("AGENT_API_BASE", "https://override.local/v1")
+    # The effective view now carries allow_self_signed False for lan.
+    assert cfg_mod.load_config()["providers"]["lan"]["allow_self_signed"] is False
+    cfg_mod.set_active_model("lan", "llama-y")
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    # The approval survived the suppressed write: nothing was withdrawn.
+    # (The api_base itself legitimately follows the effective view - the
+    # env override is how the override got persisted; that is the model
+    # pick's business, not the trust state's.)
+    assert raw["providers"]["lan"]["allow_self_signed"] is True
+    assert raw["providers"]["lan"]["self_signed_api_base"] == "https://a.local/v1"
+
+
+def test_settings_shaped_save_still_carries_trust_authority(tmp_path, monkeypatch):
+    """Control: a Settings save (no model key in the trust-write sense)
+    still exercises the literal-True rule - a model field must not blunt
+    the re-approval path. (Settings ships allow_self_signed WITHOUT a model
+    change meaning; the preserve rule keys on the model key being present
+    in a _preserve_trust write, which only set_active_model sets.)"""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": True,
+                              "self_signed_api_base": "https://a.local/v1"}},
+        "active_provider": "lan",
+    })
+    cfg_mod.save_config({
+        "providers": {"lan": {"api_base": "https://c.local/v1",
+                              "model": "llama-z",
+                              "allow_self_signed": True}},
+    })
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert raw["providers"]["lan"]["self_signed_api_base"] == "https://c.local/v1"
