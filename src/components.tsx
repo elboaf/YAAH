@@ -112,7 +112,7 @@ import {
 } from './api'
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
-import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, remoteHubKey } from './runHub'
+import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, hubWakeSettled, remoteHubKey } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -7158,6 +7158,10 @@ export function RunHubMirror() {
       }
       const s = useAgent.getState()
       if (s.runLiveByConv[key]) {
+        // #1204 (round 2): this client owns the live run - the send's
+        // own recovery path handles it, so active wake recovery is
+        // satisfied; stop the wake loop.
+        hubWakeSettled()
         catchingUp = false
         pendingTools.clear()
         return
@@ -7274,6 +7278,9 @@ export function RunHubMirror() {
               }
             }
             if (stillRunning) {
+              // #1204 (round 2): the pull saw the run ALIVE while the
+              // wake loop keeps tailing - no signal here; recovery
+              // continues by design (see hubWakeSettled's contract).
               const saved = tape?.persisted_text
               const committed = saved && rows.some((row) => row.id === saved.row_id) ? saved.seq : 0
               if (committed && curId && !stale) {
@@ -7404,6 +7411,10 @@ export function RunHubMirror() {
             )
             if (outcome?.type === 'done') st2.setError(key, null)
             else if (outcome?.type === 'error' && outcome.message) st2.setError(key, outcome.message)
+            // #1204 (round 2): terminal state is reconciled - the wake
+            // loop's recovery goal is met even with no frame ever
+            // delivered; stop the active wake tail.
+            hubWakeSettled()
             // #1182 review round 11 (CodeRabbit, "Clear pending
             // approvals when reconnect finds a finished run"): the run
             // is over - the conversation's approval cards go with it

@@ -350,6 +350,12 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     // 5 attempts × 2s bound the wait; 7s comfortably covers attempt 2.
     await until(() => tapeCalls.length > firstPulls, 7000)
     expect(tapeCalls.length).toBeGreaterThan(firstPulls)
+    // #1204 round 2: the fast window is exhausted with NO frame and NO
+    // settled verdict - recovery must NOT stop. The slow tail (15s)
+    // keeps re-pulling; the run's terminal state can still land after
+    // the fast window, and the tail is what catches it.
+    await until(() => tapeCalls.length > firstPulls + 1, 22000)
+    expect(tapeCalls.length).toBeGreaterThan(firstPulls + 1)
   })
 
   it('f2. F2 stop pin: a delivered frame ends the wake window - the pull count stabilizes', async () => {
@@ -390,4 +396,31 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     expect(wakeBlindCalls).toBe(1)
     expect(defaultCalls).toBe(2)
   })
+
+  it('f4. round-2 settle pin: a run that ends after the fast window is caught by the tail, which stops once settled', async () => {    const useAgent = await mountMirror()
+    const key = '42'
+    tapeSnapshot = { running: true, offset: 1, epoch: 'late-end-run', events: [thinking(1, ' late-tail')] }
+
+    const { hubForceReconcile } = await import('./runHub')
+    hubForceReconcile()
+
+    // The fast window tails a RUNNING run (no frame delivered): pulls
+    // continue past the 5-attempt bound (the slow tail is active).
+    await until(() => tapeCalls.length >= 6, 30000)
+    expect(tapeCalls.length).toBeGreaterThanOrEqual(6)
+
+    // The run ends while the socket stays silent: the next tail pull
+    // sees running:false and settles the mirror to the persisted rows.
+    tapeSnapshot = { running: false, offset: 1, epoch: 'late-end-run', events: [], outcome: { type: 'done' } }
+    historyRows = [{ id: 'persisted-1' }]
+    // The tail fires every 15s; settle within one tail interval plus
+    // the reconcile's own async margin.
+    await until(() => useAgent.getState().statusByConv[key] === 'idle', 25000)
+    expect(useAgent.getState().statusByConv[key]).toBe('idle')
+
+    // Settled: the tail must STOP - no further pulls accumulate.
+    const settled = tapeCalls.length
+    await new Promise((r) => setTimeout(r, 16000))
+    expect(tapeCalls.length).toBe(settled)
+  }, 65000)
 })

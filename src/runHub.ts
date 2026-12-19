@@ -175,38 +175,81 @@ function fireReconcile(reason: 'drop' | 'wake' = 'drop') {
  *  never ride it. */
 const WAKE_RECONCILE_INTERVAL_MS = 2000
 const WAKE_RECONCILE_MAX_ATTEMPTS = 5
+/** #1204 (round 2): after the bounded fast window, recovery drops to a
+ *  SLOW TAIL instead of stopping - a silent socket with no delivered
+ *  frame must keep re-pulling until the mirror reports the run settled
+ *  (hubWakeSettled) or liveness confirms a frame landed. The tail is
+ *  the terminal-miss backstop for a run that ends after the fast
+ *  window. */
+const WAKE_RECONCILE_TAIL_INTERVAL_MS = 15000
 let wakeTimer: number | null = null
 /** Liveness marker: when the last run_event frame was delivered. A wake
  *  loop re-fires until a frame lands after the wake, then stops. */
 let lastFrameAt = 0
+/** #1204 (round 2): true when the mirror's REST path reconciled the run
+ *  to its TERMINAL state (running:false). A wake loop never re-fires
+ *  behind it - the recovery goal is met even though no frame ever
+ *  landed (the socket stayed silent while the run ended). */
+let wakeSettled = false
+
+/** Mirror hook (round 2): the reconcile REST pull returned the run in
+ *  its terminal state (running:false) - terminal state is reconciled,
+ *  so any active wake loop stops. A pull that returns running:true
+ *  needs NO signal: the loop simply keeps tailing (no frame landed,
+ *  not settled), which is exactly the recovery the finding demands.
+ *  A DELIVERED frame still ends recovery via lastFrameAt (F2's
+ *  liveness stop) - that marker is deliberately untouched here. */
+export function hubWakeSettled(): void {
+  wakeSettled = true
+}
 
 export function hubForceReconcile(): void {
   const wakeAt = lastFrameAt
-  // A repeated wake resets the window: any prior loop is cleared first.
+  // A repeated wake resets the window: any prior loop is cleared first,
+  // and the settled latch re-arms - this wake is a NEW recovery cycle
+  // (a later run must recover even though an earlier one settled).
   if (wakeTimer !== null) {
     window.clearInterval(wakeTimer)
     wakeTimer = null
   }
+  wakeSettled = false
   fireReconcile('wake')
   let attempts = 1
-  if (lastFrameAt > wakeAt) return
+  if (lastFrameAt > wakeAt || wakeSettled) return
   wakeTimer = window.setInterval(() => {
-    if (lastFrameAt > wakeAt || attempts >= WAKE_RECONCILE_MAX_ATTEMPTS) {
-      if (wakeTimer !== null) {
-        window.clearInterval(wakeTimer)
-        wakeTimer = null
-      }
+    if (lastFrameAt > wakeAt || wakeSettled) {
+      stopWakeTimer()
       return
     }
     attempts += 1
     fireReconcile('wake')
-    if (lastFrameAt > wakeAt) {
-      if (wakeTimer !== null) {
-        window.clearInterval(wakeTimer)
-        wakeTimer = null
-      }
+    if (lastFrameAt > wakeAt || wakeSettled) {
+      stopWakeTimer()
+      return
+    }
+    if (attempts >= WAKE_RECONCILE_MAX_ATTEMPTS) {
+      // The fast window is exhausted with no frame and no settled
+      // verdict: drop to the slow tail instead of stopping. Recovery
+      // stays alive until the mirror reports the run settled (or a
+      // frame finally lands) - a run that ends after this window is
+      // caught by the tail's next pull, not missed.
+      stopWakeTimer()
+      wakeTimer = window.setInterval(() => {
+        if (lastFrameAt > wakeAt || wakeSettled) {
+          stopWakeTimer()
+          return
+        }
+        fireReconcile('wake')
+      }, WAKE_RECONCILE_TAIL_INTERVAL_MS)
     }
   }, WAKE_RECONCILE_INTERVAL_MS)
+}
+
+function stopWakeTimer(): void {
+  if (wakeTimer !== null) {
+    window.clearInterval(wakeTimer)
+    wakeTimer = null
+  }
 }
 
 function connect() {
@@ -391,12 +434,11 @@ export function hubResetForTests() {
   connecting = false
   subscribed.clear()
   consumers.clear()
-  // #1204 (F2): a reset also ends any in-flight wake re-fire window -
-  // the module-level interval must not outlive the test that opened it.
-  if (wakeTimer !== null) {
-    window.clearInterval(wakeTimer)
-    wakeTimer = null
-  }
+  // #1204 (round 2): a reset also ends any in-flight wake re-fire
+  // window AND clears the settled stamp - the module-level timer must
+  // not outlive the test that opened it.
+  stopWakeTimer()
+  wakeSettled = false
   sentFramesForTests.length = 0
   wanted.clear()
   listeners.clear()
