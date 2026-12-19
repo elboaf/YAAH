@@ -112,7 +112,7 @@ import {
 } from './api'
 import { isWindowsPlatform } from './update'
 import { IS_LAN_PAGE } from './lanPairGate'
-import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, remoteHubKey } from './runHub'
+import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, hubWakeSettled, remoteHubKey } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
@@ -3440,7 +3440,7 @@ export function RemoteTranscriptDialog({
       // releases the send (finding #3), or the incomplete live buffer
       // overwrites the owner's transcript.
       let hubDroppedDuringSend = false
-      const offReconnect = hubOnReconnect(() => { hubDroppedDuringSend = true })
+      const offReconnect = hubOnReconnect(() => { hubDroppedDuringSend = true }, { onWake: false })
     // #1229 review round 18 (CodeRabbit major): this send's ONE
     // cleanup - invalidate its listeners, release its seat at most
     // once. The unmount and the finally both route through
@@ -7121,6 +7121,17 @@ export function RunHubMirror() {
     // cancels itself (its timer fires into a no-op).
     let reconcileGen = 0
     let cancelRetry: () => void = () => {}
+    // #1204 (round 3): true while an attempt's tape+history pair is
+    // in flight - the coalesce window above. Cleared at the first line
+    // of the read's then/catch, so a finished or retrying attempt
+    // never blocks a superseding start.
+    let readInFlight = false
+    // #1204 (round 3): when the in-flight window opened (performance.now,
+    // monotonic). A read that outlives RECONCILE_COALESCE_MAX_MS is
+    // presumed HUNG (neither then nor catch ever ran): the coalesce
+    // expires and the next start supersedes it - recovery must not
+    // dead-lock behind a read that never settles.
+    let readStartedMs = 0
     // The active reconcile's cancel handle: the subscription path
     // cancels a still-running attempt before starting its own.
     let activeCancel: (() => void) | null = null
@@ -7133,12 +7144,30 @@ export function RunHubMirror() {
     // scheduled. Each attempt keeps its OWN timer set; cancelling an
     // attempt clears every timer that attempt scheduled, and a disposed
     // attempt's late catch never schedules one.
+    // #1204 (round 3): the coalesce window bound. Generous on purpose -
+    // it must outlast the 15s wake tail (a slow-but-alive read keeps its
+    // verdict), while a genuinely hung read is abandoned after 30s.
+    const RECONCILE_COALESCE_MAX_MS = 30000
     const startReconcile = () => {
+      // #1204 (round 3, CodeRabbit minor): COALESCE, don't supersede.
+      // A wake tick (and App's focus/visibility hook can fire several
+      // in a burst) used to bump the generation and cancel the attempt
+      // this mirror already had in flight - a slow tape+history pair
+      // could then be discarded forever (every tick invalidates every
+      // result, so a prompt parked on the server was restored only if
+      // a read happened to land between ticks; the viewer could never
+      // answer a gate it never saw). While an attempt is in flight a
+      // new start is a NO-OP: the in-flight read's own verdict (its
+      // running:false settles the wake loop; its rows restore the
+      // gate) is exactly what a new tick wanted. The coalesce applies
+      // ONLY while a read is in flight: an attempt in its retry
+      // backoff (tape outage) stays supersable, exactly as before.
+      // The unmount and the chat-switch cancel still clear everything
+      // through cancelRetry.
+      if (activeCancel && readInFlight &&
+          performance.now() - readStartedMs < RECONCILE_COALESCE_MAX_MS) return
       reconcileGen += 1
       const gen = reconcileGen
-      // Cancel any attempt a previous subscription/reconnect left
-      // running before this one starts.
-      if (activeCancel) activeCancel()
       // Round 14: each attempt owns its OWN timer set - the shared set
       // was cleared by a cancel that ran BEFORE the first attempt's
       // timer was scheduled (the replacement's cancel fired while the
@@ -7158,6 +7187,10 @@ export function RunHubMirror() {
       }
       const s = useAgent.getState()
       if (s.runLiveByConv[key]) {
+        // #1204 (round 2): this client owns the live run - the send's
+        // own recovery path handles it, so active wake recovery is
+        // satisfied; stop the wake loop.
+        hubWakeSettled()
         catchingUp = false
         pendingTools.clear()
         return
@@ -7201,11 +7234,14 @@ export function RunHubMirror() {
         const readStartedAt = Date.now()
         const pull = getAgentTape(conversationId, after)
 
+        readInFlight = true
+        readStartedMs = performance.now()
         Promise.all([
           getMessages(conversationId),
           pull,
         ])
-          .then(([rows, tape]) => {
+          .then(async ([rows0, tape]) => {
+            readInFlight = false
             if (disposed || gen !== reconcileGen) return
             const st2 = useAgent.getState()
             if (st2.runLiveByConv[key]) {
@@ -7227,10 +7263,42 @@ export function RunHubMirror() {
             const stillRunning = tape?.running ?? st2.agents.some(
               (a) => a.running && a.conversation_id === conversationId,
             )
+            let rows = rows0
+            if (!stillRunning) {
+              // #1204 (round 4, CodeRabbit): the run ENDED between the
+              // requests going out and the tape verdict - the parallel
+              // history read may predate the run's final persisted
+              // rows, and loading it would settle the mirror on a
+              // stale transcript. RE-FETCH now that the terminal
+              // verdict is in hand; the existing stale-reconciliation
+              // guards below (generation, activity epoch) recheck
+              // AFTER this fetch and a superseding start aborts it.
+              rows = await getMessages(conversationId)
+              if (disposed || gen !== reconcileGen) return
+            }
             const events = tape?.events ?? []
             // restoreTail and pending_question own card state here. A telemetry
             // drain must not open a question before seeing its later answer.
             drainSharedTape(key, events, after, false)
+            if (!stillRunning) {
+              // Round 4 (CodeRabbit): the fetch window rechecked before
+              // the TERMINAL store writes (the settle). The tape drain
+              // above stays BEFORE these checks on purpose: its claims
+              // are dedup-protected and the stale-epoch retry below
+              // re-drains from the moved cursor - skipping the drain
+              // here would regress the #1182 catch-up cursor contract.
+              // A LOCAL run that started during the fetch means this
+              // attempt's verdict is out of date - bail (the send's
+              // own path owns the mirror now).
+              if (useAgent.getState().runLiveByConv[key]) return
+              // A NEWER mirrored run's frame moved the activity epoch
+              // during the fetch: this terminal verdict is stale - RE-
+              // CONCILE against the new epoch instead of settling.
+              if (epochAtRequest !== activityEpoch) {
+                reconcile(activityEpoch)
+                return
+              }
+            }
             // Only restore the unpersisted live tail. A finished turn's
             // transcript comes from history, never a replay of old cards.
             // #1229 review round 16: the approval/plan gate hydrates for a
@@ -7274,6 +7342,9 @@ export function RunHubMirror() {
               }
             }
             if (stillRunning) {
+              // #1204 (round 2): the pull saw the run ALIVE while the
+              // wake loop keeps tailing - no signal here; recovery
+              // continues by design (see hubWakeSettled's contract).
               const saved = tape?.persisted_text
               const committed = saved && rows.some((row) => row.id === saved.row_id) ? saved.seq : 0
               if (committed && curId && !stale) {
@@ -7418,8 +7489,16 @@ export function RunHubMirror() {
             // the release - the run ended, the persisted rows replace
             // the mirrored tail, and the marker prune below follows.
             st2.loadHistory(conversationId, rows, { releaseProtected: true })
+            // #1204 (rounds 2+3): terminal state is reconciled AND the
+            // persisted rows have been issued - only NOW does the wake
+            // loop's recovery goal count as met (round 3: the settle
+            // signal must not precede the terminal restore; a stale
+            // loadHistory losing that race would drop the mirrored
+            // tail's replacement).
+            hubWakeSettled()
           })
           .catch(() => {
+            readInFlight = false
             if (disposed || gen !== reconcileGen) return
             // Bounded backoff, unbounded horizon: 250 ms doubling to a
             // 8 s cap, retrying for as long as the tape stays down.

@@ -138,20 +138,137 @@ export function consumerSeatsForTests(conversationId: HubKey): number {
 // (re)connect that followed a DROP - it re-pulls the open conversation's
 // state from REST so a run that ended while the socket was down does
 // not leave a stale thinking status or a half-rendered placeholder.
-const reconcileCallbacks = new Set<() => void>()
+// #1204 (F4): a subscriber can opt OUT of waking - a wake is not a drop,
+// so a listener that reads a wake as a drop (the remote-send seat) must
+// not ride hubForceReconcile. Existing subscribers default to onWake.
+type ReconcileEntry = { fn: () => void; wake: boolean }
+const reconcileCallbacks = new Map<() => void, ReconcileEntry>()
 
-export function hubOnReconnect(fn: () => void): () => void {
-  reconcileCallbacks.add(fn)
+export function hubOnReconnect(fn: () => void, opts?: { onWake?: boolean }): () => void {
+  reconcileCallbacks.set(fn, { fn, wake: opts?.onWake ?? true })
   return () => reconcileCallbacks.delete(fn)
 }
 
-function fireReconcile() {
-  for (const fn of [...reconcileCallbacks]) {
+function fireReconcile(reason: 'drop' | 'wake' = 'drop') {
+  for (const { fn, wake } of [...reconcileCallbacks.values()]) {
+    if (reason === 'wake' && !wake) continue
     try {
       fn()
     } catch {
       // One bad reconciler must not block the others.
     }
+  }
+}
+
+/** #1204 (ADR-0036): force the reconnect reconcilers WITHOUT touching
+ *  the socket. The drop path only reconciles when onclose fired - a
+ *  suspended webview (mobile sleep) keeps its socket "open" from the
+ *  JS side, so nothing ever fires on the wake. The visibility/focus
+ *  hook in App.tsx calls this through the same entry point: fire the
+ *  mirror's reconcilers so the open conversation reattaches to backend
+ *  truth (tape catch-up for a live run, terminal state for an ended
+ *  one). No-op when no reconciler is registered.
+ *  #1204 (F2/F3 liveness): a wake on an open-but-SILENT socket must not
+ *  rely on a single fire - re-fire on a 2s interval up to 5 attempts,
+ *  stopping early once a frame has been delivered since the wake. The
+ *  reason is 'wake': drop-only subscribers (the remote-send seat, F4)
+ *  never ride it. */
+const WAKE_RECONCILE_INTERVAL_MS = 2000
+const WAKE_RECONCILE_MAX_ATTEMPTS = 5
+/** #1204 (round 2): after the bounded fast window, recovery drops to a
+ *  SLOW TAIL instead of stopping - a silent socket with no delivered
+ *  frame must keep re-pulling until the mirror reports the run settled
+ *  (hubWakeSettled) or liveness confirms a frame landed. The tail is
+ *  the terminal-miss backstop for a run that ends after the fast
+ *  window. */
+const WAKE_RECONCILE_TAIL_INTERVAL_MS = 15000
+let wakeTimer: number | null = null
+/** Liveness marker: how many run_event frames have been delivered. A
+ *  wake loop stops once a frame lands after the wake. A COUNTER, not a
+ *  timestamp (round 3): a wall-clock read can jump (NTP correction,
+ *  suspended webview resume), which would end recovery spuriously -
+ *  delivery counts are monotonic by construction. */
+let lastFrameCount = 0
+/** #1204 (round 2): true when the mirror's REST path reconciled the run
+ *  to its TERMINAL state (running:false). A wake loop never re-fires
+ *  behind it - the recovery goal is met even though no frame ever
+ *  landed (the socket stayed silent while the run ended). */
+let wakeSettled = false
+
+/** Mirror hook (round 2): the reconcile REST pull returned the run in
+ *  its terminal state (running:false) - terminal state is reconciled,
+ *  so any active wake loop stops. A pull that returns running:true
+ *  needs NO signal: the loop simply keeps tailing (no frame landed,
+ *  not settled), which is exactly the recovery the finding demands.
+ *  A DELIVERED frame still ends recovery via lastFrameAt (F2's
+ *  liveness stop) - that marker is deliberately untouched here. */
+export function hubWakeSettled(): void {
+  wakeSettled = true
+}
+
+/** #1204 (round 3): whether any wake-enabled reconciler exists. A wake
+ *  timer with nobody to fire is idle churn (an idle hub, or a hub whose
+ *  only subscriber is the remote-send seat with {onWake:false}), so the
+ *  recovery loop must never arm - and a RUNNING loop must stop when the
+ *  last wake-enabled listener unsubscribes. */
+const hasWakeListeners = (): boolean => {
+  for (const { wake } of reconcileCallbacks.values()) {
+    if (wake) return true
+  }
+  return false
+}
+
+export function hubForceReconcile(): void {
+  const wakeAt = lastFrameCount
+  // A repeated wake resets the window: any prior loop is cleared first,
+  // and the settled latch re-arms - this wake is a NEW recovery cycle
+  // (a later run must recover even though an earlier one settled).
+  if (wakeTimer !== null) {
+    window.clearInterval(wakeTimer)
+    wakeTimer = null
+  }
+  wakeSettled = false
+  // #1204 (round 3): recovery needs someone to recover - make the idle
+  // state a no-op instead of arming a timer that fires into nobody.
+  if (!hasWakeListeners()) return
+  fireReconcile('wake')
+  let attempts = 1
+  if (lastFrameCount > wakeAt || wakeSettled) return
+  wakeTimer = window.setInterval(() => {
+    if (lastFrameCount > wakeAt || wakeSettled || !hasWakeListeners()) {
+      stopWakeTimer()
+      return
+    }
+    attempts += 1
+    fireReconcile('wake')
+    if (lastFrameCount > wakeAt || wakeSettled) {
+      stopWakeTimer()
+      return
+    }
+    if (attempts >= WAKE_RECONCILE_MAX_ATTEMPTS) {
+      // The fast window is exhausted with no frame and no settled
+      // verdict: drop to the slow tail instead of stopping. Recovery
+      // stays alive until the mirror reports the run settled (or a
+      // frame finally lands) - a run that ends after this window is
+      // caught by the tail's next pull, not missed.
+      stopWakeTimer()
+      wakeTimer = window.setInterval(() => {
+        // The tail can outlive its listeners: stop when the last
+        // wake-enabled reconciler unsubscribes (round 3).
+        if (lastFrameCount > wakeAt || wakeSettled || !hasWakeListeners()) {
+          stopWakeTimer()
+          return
+        }
+        fireReconcile('wake')
+      }, WAKE_RECONCILE_TAIL_INTERVAL_MS)
+    }
+  }, WAKE_RECONCILE_INTERVAL_MS)
+}
+
+function stopWakeTimer(): void {
+  if (wakeTimer !== null) {
+    window.clearInterval(wakeTimer)
+    wakeTimer = null
   }
 }
 
@@ -185,7 +302,7 @@ function connect() {
     // live tail; it never replays what the socket missed).
     if (droppedSinceOpen) {
       droppedSinceOpen = false
-      fireReconcile()
+      fireReconcile('drop')
     }
   }
   socket.onmessage = (ev) => {
@@ -284,6 +401,9 @@ export function hubOnEvent(listener: RunHubListener): () => void {
  *  seam below (the socket layer is stubbed in tests - no real
  *  WebSocket). */
 function deliverRunEvent(frame: RunHubFrame) {
+  // #1204 (F2): every delivered frame stamps liveness - a wake loop
+  // re-firing behind a silent socket stops as soon as a frame lands.
+  lastFrameCount += 1
   for (const listener of [...listeners]) {
     try {
       listener(frame)
@@ -302,7 +422,9 @@ export function hubDeliverForTests(frame: RunHubFrame) {
  *  stubbed in tests, so a drop-and-reconnect (the reconcile trigger)
  *  has no real onclose/onopen to ride. */
 export function hubReconnectForTests() {
-  fireReconcile()
+  // 'drop' semantics: a test-driven reconnect stands in for the real
+  // onclose/onopen drop path - every subscriber rides it.
+  fireReconcile('drop')
 }
 
 /** Test seam: deliver one ACK frame (subscribe/unsubscribe) to every
@@ -332,6 +454,11 @@ export function hubResetForTests() {
   connecting = false
   subscribed.clear()
   consumers.clear()
+  // #1204 (round 2): a reset also ends any in-flight wake re-fire
+  // window AND clears the settled stamp - the module-level timer must
+  // not outlive the test that opened it.
+  stopWakeTimer()
+  wakeSettled = false
   sentFramesForTests.length = 0
   wanted.clear()
   listeners.clear()
