@@ -183,9 +183,12 @@ const WAKE_RECONCILE_MAX_ATTEMPTS = 5
  *  window. */
 const WAKE_RECONCILE_TAIL_INTERVAL_MS = 15000
 let wakeTimer: number | null = null
-/** Liveness marker: when the last run_event frame was delivered. A wake
- *  loop re-fires until a frame lands after the wake, then stops. */
-let lastFrameAt = 0
+/** Liveness marker: how many run_event frames have been delivered. A
+ *  wake loop stops once a frame lands after the wake. A COUNTER, not a
+ *  timestamp (round 3): a wall-clock read can jump (NTP correction,
+ *  suspended webview resume), which would end recovery spuriously -
+ *  delivery counts are monotonic by construction. */
+let lastFrameCount = 0
 /** #1204 (round 2): true when the mirror's REST path reconciled the run
  *  to its TERMINAL state (running:false). A wake loop never re-fires
  *  behind it - the recovery goal is met even though no frame ever
@@ -203,8 +206,20 @@ export function hubWakeSettled(): void {
   wakeSettled = true
 }
 
+/** #1204 (round 3): whether any wake-enabled reconciler exists. A wake
+ *  timer with nobody to fire is idle churn (an idle hub, or a hub whose
+ *  only subscriber is the remote-send seat with {onWake:false}), so the
+ *  recovery loop must never arm - and a RUNNING loop must stop when the
+ *  last wake-enabled listener unsubscribes. */
+const hasWakeListeners = (): boolean => {
+  for (const { wake } of reconcileCallbacks.values()) {
+    if (wake) return true
+  }
+  return false
+}
+
 export function hubForceReconcile(): void {
-  const wakeAt = lastFrameAt
+  const wakeAt = lastFrameCount
   // A repeated wake resets the window: any prior loop is cleared first,
   // and the settled latch re-arms - this wake is a NEW recovery cycle
   // (a later run must recover even though an earlier one settled).
@@ -213,17 +228,20 @@ export function hubForceReconcile(): void {
     wakeTimer = null
   }
   wakeSettled = false
+  // #1204 (round 3): recovery needs someone to recover - make the idle
+  // state a no-op instead of arming a timer that fires into nobody.
+  if (!hasWakeListeners()) return
   fireReconcile('wake')
   let attempts = 1
-  if (lastFrameAt > wakeAt || wakeSettled) return
+  if (lastFrameCount > wakeAt || wakeSettled) return
   wakeTimer = window.setInterval(() => {
-    if (lastFrameAt > wakeAt || wakeSettled) {
+    if (lastFrameCount > wakeAt || wakeSettled || !hasWakeListeners()) {
       stopWakeTimer()
       return
     }
     attempts += 1
     fireReconcile('wake')
-    if (lastFrameAt > wakeAt || wakeSettled) {
+    if (lastFrameCount > wakeAt || wakeSettled) {
       stopWakeTimer()
       return
     }
@@ -235,7 +253,9 @@ export function hubForceReconcile(): void {
       // caught by the tail's next pull, not missed.
       stopWakeTimer()
       wakeTimer = window.setInterval(() => {
-        if (lastFrameAt > wakeAt || wakeSettled) {
+        // The tail can outlive its listeners: stop when the last
+        // wake-enabled reconciler unsubscribes (round 3).
+        if (lastFrameCount > wakeAt || wakeSettled || !hasWakeListeners()) {
           stopWakeTimer()
           return
         }
@@ -383,7 +403,7 @@ export function hubOnEvent(listener: RunHubListener): () => void {
 function deliverRunEvent(frame: RunHubFrame) {
   // #1204 (F2): every delivered frame stamps liveness - a wake loop
   // re-firing behind a silent socket stops as soon as a frame lands.
-  lastFrameAt = Date.now()
+  lastFrameCount += 1
   for (const listener of [...listeners]) {
     try {
       listener(frame)

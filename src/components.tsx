@@ -7121,6 +7121,11 @@ export function RunHubMirror() {
     // cancels itself (its timer fires into a no-op).
     let reconcileGen = 0
     let cancelRetry: () => void = () => {}
+    // #1204 (round 3): true while an attempt's tape+history pair is
+    // in flight - the coalesce window above. Cleared at the first line
+    // of the read's then/catch, so a finished or retrying attempt
+    // never blocks a superseding start.
+    let readInFlight = false
     // The active reconcile's cancel handle: the subscription path
     // cancels a still-running attempt before starting its own.
     let activeCancel: (() => void) | null = null
@@ -7134,11 +7139,24 @@ export function RunHubMirror() {
     // attempt clears every timer that attempt scheduled, and a disposed
     // attempt's late catch never schedules one.
     const startReconcile = () => {
+      // #1204 (round 3, CodeRabbit minor): COALESCE, don't supersede.
+      // A wake tick (and App's focus/visibility hook can fire several
+      // in a burst) used to bump the generation and cancel the attempt
+      // this mirror already had in flight - a slow tape+history pair
+      // could then be discarded forever (every tick invalidates every
+      // result, so a prompt parked on the server was restored only if
+      // a read happened to land between ticks; the viewer could never
+      // answer a gate it never saw). While an attempt is in flight a
+      // new start is a NO-OP: the in-flight read's own verdict (its
+      // running:false settles the wake loop; its rows restore the
+      // gate) is exactly what a new tick wanted. The coalesce applies
+      // ONLY while a read is in flight: an attempt in its retry
+      // backoff (tape outage) stays supersable, exactly as before.
+      // The unmount and the chat-switch cancel still clear everything
+      // through cancelRetry.
+      if (activeCancel && readInFlight) return
       reconcileGen += 1
       const gen = reconcileGen
-      // Cancel any attempt a previous subscription/reconnect left
-      // running before this one starts.
-      if (activeCancel) activeCancel()
       // Round 14: each attempt owns its OWN timer set - the shared set
       // was cleared by a cancel that ran BEFORE the first attempt's
       // timer was scheduled (the replacement's cancel fired while the
@@ -7205,11 +7223,13 @@ export function RunHubMirror() {
         const readStartedAt = Date.now()
         const pull = getAgentTape(conversationId, after)
 
+        readInFlight = true
         Promise.all([
           getMessages(conversationId),
           pull,
         ])
           .then(([rows, tape]) => {
+            readInFlight = false
             if (disposed || gen !== reconcileGen) return
             const st2 = useAgent.getState()
             if (st2.runLiveByConv[key]) {
@@ -7411,10 +7431,6 @@ export function RunHubMirror() {
             )
             if (outcome?.type === 'done') st2.setError(key, null)
             else if (outcome?.type === 'error' && outcome.message) st2.setError(key, outcome.message)
-            // #1204 (round 2): terminal state is reconciled - the wake
-            // loop's recovery goal is met even with no frame ever
-            // delivered; stop the active wake tail.
-            hubWakeSettled()
             // #1182 review round 11 (CodeRabbit, "Clear pending
             // approvals when reconnect finds a finished run"): the run
             // is over - the conversation's approval cards go with it
@@ -7429,8 +7445,16 @@ export function RunHubMirror() {
             // the release - the run ended, the persisted rows replace
             // the mirrored tail, and the marker prune below follows.
             st2.loadHistory(conversationId, rows, { releaseProtected: true })
+            // #1204 (rounds 2+3): terminal state is reconciled AND the
+            // persisted rows have been issued - only NOW does the wake
+            // loop's recovery goal count as met (round 3: the settle
+            // signal must not precede the terminal restore; a stale
+            // loadHistory losing that race would drop the mirrored
+            // tail's replacement).
+            hubWakeSettled()
           })
           .catch(() => {
+            readInFlight = false
             if (disposed || gen !== reconcileGen) return
             // Bounded backoff, unbounded horizon: 250 ms doubling to a
             // 8 s cap, retrying for as long as the tape stays down.
