@@ -349,6 +349,20 @@ def load_config() -> dict:
     ap["api_key"] = os.environ.get("AGENT_API_KEY", ap["api_key"])
     ap["model"] = os.environ.get("AGENT_MODEL", ap["model"])
 
+    # #1256: the self-signed waiver is BOUND to the effective endpoint.
+    # An AGENT_API_BASE override replaces the effective URL of the active
+    # provider without the operator having re-approved that endpoint, so
+    # the grant does not apply when the effective api_base differs from
+    # the endpoint the checkbox was confirmed against (stored as
+    # self_signed_api_base). Re-approving (a save carrying the literal
+    # True) re-binds the waiver to the current endpoint. A grant WITHOUT
+    # a binding record (hand-edited config) fails closed here too - no
+    # record means the endpoint was never approved; one re-approval save
+    # binds it.
+    if ap.get("allow_self_signed") is True and \
+            ap.get("self_signed_api_base") != ap["api_base"]:
+        ap["allow_self_signed"] = False
+
     # Derived top-level view for callers that expect a single provider
     cfg["api_base"] = ap["api_base"]
     cfg["api_key"] = ap["api_key"]
@@ -422,8 +436,18 @@ def save_config(updates: dict):
             if "allow_self_signed" in (p or {}):
                 if (p or {}).get("allow_self_signed") is True:
                     new["allow_self_signed"] = True
+                    # #1256: the grant is bound to the endpoint it was
+                    # approved for - the saved block's effective api_base
+                    # (the merged view of this save). A later api_base edit
+                    # makes the binding stale, and load_config then drops
+                    # the waiver for the unreviewed new endpoint until the
+                    # operator re-approves (which re-binds).
+                    new["self_signed_api_base"] = new.get("api_base", "")
                 else:
                     new.pop("allow_self_signed", None)
+                    # #1256: a withdrawn waiver takes its endpoint binding
+                    # with it - re-approval writes a fresh one.
+                    new.pop("self_signed_api_base", None)
             merged[name] = new
         current["providers"] = merged
         updates = {k: v for k, v in updates.items() if k != "providers"}
