@@ -306,6 +306,9 @@ export const imageUrl = (rel: string) =>
   `${BASE}/api/images/${rel}${lanTokenQuery()}`
 
 /** Owner-scoped media URL for a cached transcript owned by a remote device. */
+/** LAN-token-aware URL for a remote device's cached image (rel may carry
+ *  colons — see remoteMediaRef). The lightbox save path uses this to fetch
+ *  the raw bytes for remote-device images. */
 export const remoteDeviceImageUrl = (hostId: string, rel: string) =>
   `${BASE}/api/remote/devices/${encodeURIComponent(hostId)}/images/${rel.split('/').map(encodeURIComponent).join('/')}${lanTokenQuery()}`
 
@@ -816,6 +819,24 @@ export async function exportConversationMarkdown(id: number, title: string) {
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
   a.download = `${title.replace(/[^\w -]/g, '').trim() || 'conversation'}.md`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(a.href)
+}
+
+// Lightbox save: same cross-origin story as the export above - the `download`
+// attribute is ignored on tauri.localhost -> 127.0.0.1 image URLs, so the body
+// is fetched and re-saved from a blob. `src` is an imageSrc() value: a data
+// URL (optimistic attachments) or a backend image URL (stored rel paths).
+export async function saveImageFromUrl(src: string, fallbackName: string) {
+  const res = await fetch(src)
+  if (!res.ok) throw new Error(`${res.status}: image save failed`)
+  const blob = await res.blob()
+  const name = fallbackName.split('/').pop()?.replace(/[\\/:*?"<>|]/g, '_') || 'image.png'
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = name
   document.body.appendChild(a)
   a.click()
   a.remove()
