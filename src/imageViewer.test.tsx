@@ -264,7 +264,9 @@ describe('the lightbox itself (#50)', () => {
   it('save fetches the image bytes and triggers a blob download', async () => {
     useAgent.setState({ lightboxSrc: 'screenshots/1/abc.png' })
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' })),
+      new Response(new Uint8Array([1, 2, 3]), {
+      headers: { 'content-type': 'image/png' },
+    }),
     )
     const clicked: string[] = []
     const clickSpy = vi
@@ -298,7 +300,9 @@ describe('the lightbox itself (#50)', () => {
   it('a data-URL image saves without a backend fetch round-trip', async () => {
     useAgent.setState({ lightboxSrc: PNG_DATA_URL })
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(new Blob([new Uint8Array([1])], { type: 'image/png' })),
+      new Response(new Uint8Array([1]), {
+      headers: { 'content-type': 'image/png' },
+    }),
     )
     const clickSpy = vi
       .spyOn(HTMLAnchorElement.prototype, 'click')
@@ -324,7 +328,9 @@ describe('the lightbox itself (#50)', () => {
   it('a remote-image ref saves through the device image endpoint', async () => {
     useAgent.setState({ lightboxSrc: 'remote-image:devbox:shots/2026/x.png' })
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(new Blob([new Uint8Array([1])], { type: 'image/png' })),
+      new Response(new Uint8Array([1]), {
+      headers: { 'content-type': 'image/png' },
+    }),
     )
     const clicked: string[] = []
     const clickSpy = vi
@@ -381,7 +387,9 @@ describe('the lightbox itself (#50)', () => {
   it('right-click opens the menu; picking Save image… saves and closes it', async () => {
     useAgent.setState({ lightboxSrc: 'screenshots/ctx.png' })
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(new Blob([new Uint8Array([9])], { type: 'image/png' })),
+      new Response(new Uint8Array([9]), {
+      headers: { 'content-type': 'image/png' },
+    }),
     )
     const clickSpy = vi
       .spyOn(HTMLAnchorElement.prototype, 'click')
