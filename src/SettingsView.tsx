@@ -232,8 +232,8 @@ export function McpSettingsCard() {
   )
 }
 
-/** Settings card: the GLOBAL persistent-memory toggle (issue #169). Memory
- *  is opt-in (default OFF): enabling exposes memory_save/read/delete and the
+/** Settings card: the GLOBAL persistent-memory toggle (issue #169; default
+ *  ON per ADR-0037 / #1254). Enabling exposes memory_save/read/delete and the
  *  prompt block. Disabling preserves the on-disk store under ~/.yaah/memory/. */
 export function MemoryToggle() {
   const [enabled, setEnabled] = useState(false)

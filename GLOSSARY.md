@@ -177,7 +177,7 @@ _Avoid_: `docs/research/prompt-surface-*.md` (deleted); re-deriving sizes by han
 ### Memory
 
 **Memory**:
-The per-project store of durable facts about the owner — user facts and working feedback — injected into every session's prompt. It models the owner, never workflow or project state (ADR-0009).
+The per-project store of durable facts about the owner — user facts and working feedback — injected into every session's prompt. It models the owner, never workflow or project state (ADR-0009). It ships **enabled by default** (ADR-0037); the Settings toggle is an escape hatch that gates, never deletes.
 _Avoid_: project memory (implies project-state storage), audit trail
 
 **Retention test**:

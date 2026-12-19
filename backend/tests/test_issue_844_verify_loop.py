@@ -57,6 +57,11 @@ async def test_verifier_blocks_done_until_passing(tmp_path, monkeypatch):
         return FakeStream(events)
 
     monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+    # Memory ships enabled by default (ADR-0037), and this test's user prose
+    # ("Fix bug A", 3 words) passes the extraction no-prose gate - turn the
+    # toggle off so the background writer cannot ride a tool-less model call
+    # and inflate the turn/verify counters.
+    cfgmod.save_config({"memory": {"enabled": False}})
 
     # Turn 1: model calls a real tool; Turn 2/3: model finishes (no tools).
     await turn_scripts.put([

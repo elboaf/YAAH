@@ -144,13 +144,16 @@ DEFAULTS = {
         # Kokoro-shape gate from tts_engine + tts_model on every call, so
         # a Settings change applies without a restart.
     },
-    # Persistent memory (issue #169): Settings toggle, opt-in with default
-    # OFF. When disabled the memory tools are filtered from the schema, the
-    # prompt block is suppressed, and stray calls are refused gracefully.
-    # The on-disk store under ~/.yaah/memory/ is never touched by the
-    # toggle. (NOT a bare flag: `memory_enabled` is taken by the
-    # scheduled-agent history flag, #41.)
-    "memory": {"enabled": False},
+    # Persistent memory (ADR-0037): Settings toggle, enabled by DEFAULT
+    # (issue #1254, superseding the #169 default-OFF decision of
+    # 2026-09-30). Explicit stored false values stay OFF - the shallow
+    # DEFAULTS merge never overrides a stored choice. When disabled the
+    # memory tools are filtered from the schema, the prompt block is
+    # suppressed, and stray calls are refused gracefully. The on-disk
+    # store under ~/.yaah/memory/ is never touched by the toggle. (NOT a
+    # bare flag: `memory_enabled` is taken by the scheduled-agent history
+    # flag, #41.)
+    "memory": {"enabled": True},
     # Image generation via a stable-diffusion.cpp server (sd-server).
     # Deliberately NOT an entry in the chat providers map: an sd-server
     # can't serve chat turns, and load_config derives the chat connection

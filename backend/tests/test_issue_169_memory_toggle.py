@@ -1,6 +1,7 @@
 """Issue #169: a Settings toggle to enable/disable persistent memory.
 
-Default is DISABLED (opt-in, owner decision 2026-09-30). When disabled:
+Default is ENABLED (ADR-0037, issue #1254 - superseding the default-OFF
+opt-in decision of 2026-09-30). When disabled:
 
 - ``get_schemas`` never returns memory_save / memory_read / memory_delete;
 - the system prompt carries no ``# Persistent memory`` block;
@@ -38,19 +39,19 @@ def _enable(c, enabled):
     c.save_config({"memory": {"enabled": enabled}})
 
 
-def test_disabled_by_default(cfg):
-    assert cfg.load_config()["memory"]["enabled"] is False
+def test_enabled_by_default(cfg):
+    assert cfg.load_config()["memory"]["enabled"] is True
 
 
-def test_schemas_exclude_memory_tools_by_default(cfg):
-    names = {s["function"]["name"] for s in tools.get_schemas()}
-    assert names & _MEMORY_TOOLS == set()
-
-
-def test_schemas_include_memory_tools_when_enabled(cfg):
-    _enable(cfg, True)
+def test_schemas_include_memory_tools_by_default(cfg):
     names = {s["function"]["name"] for s in tools.get_schemas()}
     assert _MEMORY_TOOLS <= names
+
+
+def test_schemas_exclude_memory_tools_when_explicitly_disabled(cfg):
+    _enable(cfg, False)
+    names = {s["function"]["name"] for s in tools.get_schemas()}
+    assert names & _MEMORY_TOOLS == set()
 
 
 def test_stray_call_returns_graceful_pointer(cfg):

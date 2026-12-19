@@ -744,7 +744,7 @@ TOOLS_SCHEMA += [GET_HELP_SCHEMA, BRANCH_SELECT_SCHEMA]
 MEMORY_TOOLS = ("memory_save", "memory_read", "memory_search", "memory_delete")
 
 # Issue #169: the persistent-memory tool names, used by the Settings toggle
-# (memory.enabled, default OFF) to filter the schema and gate execution.
+# (ADR-0037: default ON) to filter the schema and gate execution.
 # Derived from MEMORY_TOOLS so the two can never drift.
 _MEMORY_TOOL_NAMES = set(MEMORY_TOOLS)
 
@@ -3937,8 +3937,8 @@ async def execute_tool(
     if fn is None:
         return {"error": f"Unknown tool: {name}. Available: {sorted(EXECUTORS)}"}
     if name in _MEMORY_TOOL_NAMES and not memory_enabled():
-        # Persistent memory is opt-in (#169): degrade gracefully if the
-        # toggle flipped after the schemas were sent.
+        # Degrade gracefully if the toggle is off (explicitly stored
+        # false, #169) or flipped after the schemas were sent.
         return {
             "info": (
                 "Persistent memory is currently disabled in Settings "
@@ -4010,14 +4010,15 @@ async def execute_tool(
 
 
 def memory_enabled() -> bool:
-    """Issue #169: is persistent memory enabled? Global setting
-    (memory.enabled), read live so a toggle applies to new turns without a
-    restart. Any read failure keeps the safe default (OFF)."""
+    """ADR-0037 (issue #1254): is persistent memory enabled? Global
+    setting (memory.enabled, default ON), read live so a toggle applies to
+    new turns without a restart. Any read failure keeps the safe fallback
+    (OFF) - an unreadable config must not fire extraction or leak tools."""
     try:
         from backend.agent.config import load_config
 
         return bool((load_config().get("memory") or {}).get("enabled", False))
-    except Exception:  # noqa: BLE001 — fail closed, memory is opt-in
+    except Exception:  # noqa: BLE001 — fail closed on an unreadable config
         return False
 
 
@@ -4125,8 +4126,8 @@ def get_schemas(workspace: str | None = None) -> list:
     # server runs on this machine, so remote workspaces refuse it (v1).
     if image_generation_configured() and host is None and not remote_target:
         schemas = schemas + [GENERATE_IMAGE_SCHEMA, UPSCALE_IMAGE_SCHEMA]
-    # Issue #169: persistent memory is opt-in; until enabled the memory
-    # tools never appear in the schema.
+    # Persistent memory is default ON (ADR-0037); while disabled an
+    # explicit stored false, the memory tools never appear in the schema.
     if not memory_enabled():
         schemas = [
             s for s in schemas
