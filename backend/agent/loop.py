@@ -2760,6 +2760,109 @@ async def _persist_interruption(conversation_id: int, leftovers: list[dict]) -> 
     )
 
 
+async def _record_budget_park(conversation_id: int) -> str | None:
+    """#1205 (ADR-0036 decision 5): record a park the step-budget end
+    path found still held.
+
+    The budget tail normally runs with NO pending futures: a park ends
+    in the user's answer or in the run's cancel, and _wait_answer's own
+    finally pops the future + the hydration record either way. But a
+    future that leaks past its wait (a run torn down outside its
+    finallys, a stale registration from a crashed predecessor) would
+    strand the conversation's question card forever - the snapshot
+    keeps serving it and no run will ever answer it. The sweep below
+    records such a park in the #1056 shape so the transcript is
+    self-describing (one placeholder result row per abandoned call +
+    one system marker), drops the futures and hydration records, and
+    UNTRACKS the calls so run_agent's finally _drain_in_flight finds
+    nothing and cannot double-record.
+
+    Remote-owned waits register their futures in the SAME _pending_answers
+    dict under the remote conversation's numeric id, so a remote question
+    can collide with this prefix. Those futures are SKIPPED entirely - the
+    remote wait's own finally owns their cleanup (future, hydration record
+    and _remote_pending_answers pair); the sweep must not touch remote
+    pairs at all. Returns the error-frame park note, or None when the run
+    was NOT parked - the plain exhaustion path then stays byte-identical:
+    no new rows, no wording change."""
+    prefix = f"{conversation_id}:"
+    held = sorted(k for k in _pending_answers if k.startswith(prefix))
+    if not held:
+        return None
+    calls: list[tuple[str, str]] = []
+    for key in held:
+        conv_str, call_id = key.split(":", 1)
+        # Remote-park collision: a remote-owned wait under the same numeric
+        # conversation id lives in this dict too. Leave it (and its
+        # _remote_pending_answers pair) to its own _wait_answer finally.
+        if any(p[1] == conv_str for p in _remote_pending_answers):
+            continue
+        # The hydration record labels the lane (ask_user question vs an
+        # approval gate's tool name); every park of the conversation
+        # shares the one local record key.
+        rec = _pending_question_args.get(
+            _pending_question_key(conversation_id, None)) or {}
+        label = rec.get("tool") or rec.get("kind") or "ask_user"
+        fut = _pending_answers.pop(key, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        clear_pending_question(conversation_id, call_id)
+        # #1056 double-record guard: the placeholder row below IS this
+        # call's result - drop it from the in-flight set BEFORE the row
+        # persists, so the finally's drain never writes a second
+        # interruption trace for the same call.
+        _track_tool_end(conversation_id, call_id)
+        calls.append((call_id, label))
+    if not calls:
+        # Every held key belonged to a remote-owned wait - nothing local
+        # to record; the remote waits' own finallys clean up.
+        return None
+    names = ", ".join(f"{lbl}({cid})" for cid, lbl in calls)
+    # Best-effort by contract (same discipline as _persist_interruption):
+    # a persistence failure must never mask the budget tail itself - the
+    # error frame and the end-item hand-off below still have to run.
+    for call_id, label in calls:
+        try:
+            await add_message(
+                conversation_id,
+                "tool",
+                json.dumps({
+                    "answer": None,
+                    "note": (
+                        f"park expired: the {label} call was still parked "
+                        "waiting for the user when the step budget expired; "
+                        "the question is now closed"
+                    ),
+                }),
+                tool_calls=[{"id": call_id, "name": label}],
+                tool_call_id=call_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "budget_park_result_row_failed conv=%s call=%s: %s",
+                conversation_id, call_id, e,
+            )
+    try:
+        await add_message(
+            conversation_id,
+            "system",
+            json.dumps({
+                "note": (
+                    "step budget expired with a parked question no client "
+                    f"ever answered: {names}"
+                )
+            }),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "budget_park_marker_row_failed conv=%s: %s",
+            conversation_id, e,
+        )
+    return (
+        "Parked question closed unanswered at budget expiry: " + names + "."
+    )
+
+
 def _ndjson(event: dict) -> str:
     return json.dumps(event) + "\n"
 
@@ -7559,12 +7662,22 @@ async def _run_agent_claimed(
                 return
 
         budget_msg = _step_budget_message(max_steps)
+        # #1205 (ADR-0036 decision 5): the step-budget end path records a
+        # park that outlived the budget. An unattended park's future would
+        # otherwise strand the conversation's card forever; the sweep
+        # persists #1056-shaped rows for it and cleans the registries. An
+        # UNPARKED exhaustion finds nothing and stays byte-identical.
+        _park_note = await _record_budget_park(conversation_id)
         await add_message(conversation_id, "system", f"turn failed: {budget_msg}")
         async for _fev in _finalize_file_changes():
             yield _fev
+        # #1205: the existing error frame carries the park note (no new
+        # frame type - components.tsx renders ev.message verbatim and
+        # clears the parked cards on the terminal frame, #308 follow-up).
         yield _ndjson({
             "type": "error",
-            "message": budget_msg,
+            "message": (f"{budget_msg} {_park_note}" if _park_note
+                        else budget_msg),
         })
 
         # Steering hand-off (#7): drain a POST-run boundary first. Whatever
