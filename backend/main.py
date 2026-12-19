@@ -4066,35 +4066,15 @@ async def api_set_config(body: ConfigUpdate, request: Request):
             removed_providers = set(saved_providers) - set(incoming)
         except Exception:  # noqa: BLE001 - the migration is best-effort
             removed_providers = set()
-    # #1247: the shared chat client verifies TLS at construction, so a
-    # save that touches any provider's allow_self_signed flag must rebuild
-    # the pool or the setting would only take effect after a restart.
-    trust_touched = False
-    if isinstance(incoming, dict):
-        # Compare against the config's own saved (unmerged) blocks: an
-        # absent key means the False default, so a save that omits the
-        # flag while a stored True exists is a trust change too. Literal
-        # True on both sides - a truthy non-bool never counts as a grant
-        # (CodeRabbit #1255 round 1; load_config coerces on read, but the
-        # RAW saved blocks are compared here).
-        try:
-            from backend.agent.config import load_config as _load_cfg
-
-            _saved = (_load_cfg().get("providers") or {})
-            for _name, _p in incoming.items():
-                _new_flag = (_p or {}).get("allow_self_signed") is True
-                if _new_flag != (
-                    (_saved.get(_name) or {}).get("allow_self_signed") is True
-                ):
-                    trust_touched = True
-                    break
-        except Exception:  # noqa: BLE001 - worst case: stale pool until restart
-            pass
     save_config(updates)
-    if trust_touched:
-        from backend.agent import model_client as _mc
-
-        _mc.reset_shared_client()
+    # #1247 (CodeRabbit review, round 1): NO pool reset on a trust flip.
+    # Each call reads the saved flag and selects its trust-profile client
+    # (verified vs insecure pool key), so a flag change takes effect on the
+    # next call without rebuilding anything - and a reset here would only
+    # drop map entries whose clients live on loops this request cannot
+    # close from (the LAN listener's thread loop included). The pool stays
+    # bounded by loops x profiles; reset_shared_client() remains the test
+    # seam.
     # #1101 round 2: a saved access_mode must not take effect at the tool
     # gate before every connected client's indicator shows it. Open the
     # pending-change record; the loop holds gated calls until the clients'
