@@ -1151,7 +1151,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
     window.addEventListener('mouseup', onWindowMouseup);
     return () => window.removeEventListener('mouseup', onWindowMouseup);
   }, []);
-  const [providers, setProviders] = useState<Record<string, { api_base: string; model: string; apiKeyInput: string; savedKey: boolean; staticSystemPrompt: boolean }>>({})
+  const [providers, setProviders] = useState<Record<string, { api_base: string; model: string; apiKeyInput: string; savedKey: boolean; staticSystemPrompt: boolean; allowSelfSigned: boolean }>>({})
   // No longer in Settings — the chat model bar is the sole writer of active_provider.
   const [newName, setNewName] = useState('')
   // Sub-agent routing draft (#383): '' = sub-agent: auto (the parent's
@@ -1361,6 +1361,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               apiKeyInput: '',
               savedKey: p.api_key === 'set',
               staticSystemPrompt: true, // unconditional (issue #390)
+              allowSelfSigned: p.allow_self_signed === true, // #1247
             }
           }
           setProviders(next)
@@ -1495,7 +1496,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsDraft.engine, ttsDraft.endpoint, ttsDraft.key, ttsDraft.remote_api])
 
-  const patchProvider = (name: string, patch: Partial<{ api_base: string; model: string; apiKeyInput: string; staticSystemPrompt: boolean }>) =>
+  const patchProvider = (name: string, patch: Partial<{ api_base: string; model: string; apiKeyInput: string; staticSystemPrompt: boolean; allowSelfSigned: boolean }>) =>
     setProviders((ps) => ({ ...ps, [name]: { ...ps[name], ...patch } }))
 
   // Per-provider editor hydration: when a provider is expanded, derive its
@@ -1556,6 +1557,7 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
         apiKeyInput: '',
         savedKey: false,
         staticSystemPrompt: true, // unconditional (issue #390)
+        allowSelfSigned: false, // #1247
       },
     }))
     setNewName('')
@@ -1580,12 +1582,15 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
     setErr(null)
     try {
       // Send only providers that still exist; blank key fields keep saved keys
-      const out: Record<string, { api_base: string; model: string; api_key?: string; max_steps?: number; static_system_prompt?: boolean }> = {}
+      const out: Record<string, { api_base: string; model: string; api_key?: string; max_steps?: number; static_system_prompt?: boolean; allow_self_signed?: boolean }> = {}
       for (const [name, p] of Object.entries(providers)) {
         out[name] = {
           api_base: p.api_base,
           model: p.model,
           static_system_prompt: p.staticSystemPrompt === true,
+          // #1247: always ship the flag - the merge keeps a blank/absent
+          // key, so an explicit false is what turns the opt-in back off.
+          allow_self_signed: p.allowSelfSigned === true,
           ...(p.apiKeyInput ? { api_key: p.apiKeyInput } : {}),
         }
       }
@@ -1826,6 +1831,25 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
                             onChange={(e) => patchProvider(name, { apiKeyInput: e.target.value })}
                             aria-label={`${name} API key`}
                           />
+                          {/* #1247: per-provider TLS opt-in for self-signed
+                              certs (LAN llama.cpp behind a TLS proxy). */}
+                          <label className="mt-2 flex items-start gap-2 text-[11px] text-zinc-400">
+                            <input
+                              type="checkbox"
+                              className="mt-0.5 accent-blue-600"
+                              checked={p.allowSelfSigned}
+                              onChange={(e) => patchProvider(name, { allowSelfSigned: e.target.checked })}
+                              aria-label={`Allow self-signed certificate for ${name}`}
+                            />
+                            <span>
+                              allow self-signed certificate
+                              <span className="block text-[10px] leading-relaxed text-zinc-600">
+                                Skip TLS verification for this provider only — for
+                                https endpoints fronted with a self-signed cert.
+                                Leave off unless you know the endpoint is trusted.
+                              </span>
+                            </span>
+                          </label>
                           {/* Static system prompt is now unconditional for all providers (issue #390). */}
                           <div className="mt-2 flex justify-end">
                             <button

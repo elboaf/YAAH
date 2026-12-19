@@ -262,6 +262,12 @@ DEFAULT_PROVIDER = {
     "api_base": "https://api.openai.com/v1",
     "api_key": "",
     "model": "gpt-4o",
+    # #1247: per-provider TLS opt-in for https endpoints fronted with a
+    # self-signed certificate (LAN llama.cpp behind a TLS proxy). False =
+    # httpx verifies the cert against the environment's CA bundle, the
+    # default for every provider including cloud ones. True skips
+    # verification for THIS provider only - never a global switch.
+    "allow_self_signed": False,
     # Static system prompt is now unconditional for all providers.
     # Each conversation freezes its system prompt on the first model call
     # and replays the same bytes on every later turn (per-turn dynamic

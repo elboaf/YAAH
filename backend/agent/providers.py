@@ -58,6 +58,27 @@ PRESETS = {
 LIST_TIMEOUT = 4.0  # seconds per provider (Q8 lean)
 PROPS_TIMEOUT = 3.0  # seconds for the /props capability probe (#1027)
 
+
+def _verify(insecure: bool):
+    """#1247: httpx trust for a probe/list client. Default True (verify
+    against the environment's CA bundle); a provider block's
+    allow_self_signed opt-in passes False. Verification stays the default
+    everywhere - the opt-in is strictly per provider."""
+    return not insecure
+
+
+def _provider_cert_error(e: Exception) -> str:
+    """#1247: name a TLS verification failure in provider listings, so the
+    Settings error surface says what to do about it."""
+    text = str(e)
+    if "certificate" in text.lower():
+        return (
+            "TLS certificate verification failed - if this endpoint uses a "
+            "self-signed certificate, enable \"allow self-signed certificate\" "
+            f"for that provider ({text})"
+        )
+    return text
+
 # #1027 (ADR 0029): llama.cpp's template probe never lists "off" — it is
 # the disable-thinking request (off/none) the server parses before the
 # template runs. Off is a level by definition, so detected lists carry it.
@@ -78,7 +99,7 @@ def _server_root(api_base: str) -> str:
     return root
 
 
-async def _fetch_props_caps(api_base: str, api_key: str) -> dict | None:
+async def _fetch_props_caps(api_base: str, api_key: str, insecure: bool = False) -> dict | None:
     """Read llama.cpp's chat-template capability caps from GET /props.
 
     Modern llama.cpp servers probe the chat template at startup and publish
@@ -95,7 +116,7 @@ async def _fetch_props_caps(api_base: str, api_key: str) -> dict | None:
     url = f"{_server_root(api_base)}/props"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        async with httpx.AsyncClient(timeout=PROPS_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=PROPS_TIMEOUT, verify=_verify(insecure)) as client:
             r = await client.get(url, headers=headers)
         if r.status_code != 200:
             return None
@@ -181,9 +202,9 @@ async def list_all_models(providers: dict) -> dict:
     """
     import asyncio
 
-    async def one(api_base: str, api_key: str) -> dict:
+    async def one(api_base: str, api_key: str, insecure: bool = False) -> dict:
         try:
-            async with httpx.AsyncClient(timeout=LIST_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=LIST_TIMEOUT, verify=_verify(insecure)) as client:
                 r = await client.get(
                     f"{api_base.rstrip('/')}/models",
                     headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
@@ -193,38 +214,45 @@ async def list_all_models(providers: dict) -> dict:
             # #1027: probe the server's chat-template caps alongside the
             # catalog — llama.cpp answers /props; hosted providers 404 and
             # the probe stays silent (None).
-            caps = await _fetch_props_caps(api_base, api_key)
+            caps = await _fetch_props_caps(api_base, api_key, insecure)
             model_info = _model_info(
                 r.json().get("data", []), _effort_levels_from_caps(caps)
             )
             models = sorted(item["id"] for item in model_info)
             return {"models": models, "model_info": sorted(model_info, key=lambda item: item["id"])}
         except (httpx.HTTPError, ValueError) as e:
-            return {"models": [], "error": str(e)}
+            return {"models": [], "error": _provider_cert_error(e)}
 
     results = await asyncio.gather(
-        *(one(p["api_base"], p.get("api_key") or "") for p in providers.values())
+        *(
+            one(
+                p["api_base"],
+                p.get("api_key") or "",
+                bool(p.get("allow_self_signed")),
+            )
+            for p in providers.values()
+        )
     )
     return {"providers": dict(zip(providers.keys(), results))}
 
 
-async def list_models(api_base: str, api_key: str = "") -> dict:
+async def list_models(api_base: str, api_key: str = "", insecure: bool = False) -> dict:
     """Query {api_base}/models. Returns {'models': [id...]} or {'error'}."""
     url = f"{api_base.rstrip('/')}/models"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=5, verify=_verify(insecure)) as client:
             r = await client.get(url, headers=headers)
         if r.status_code != 200:
             return {"error": f"HTTP {r.status_code}", "models": []}
         # #1027: same /props probe as list_all_models — this path serves
         # the single-provider refresh.
-        caps = await _fetch_props_caps(api_base, api_key)
+        caps = await _fetch_props_caps(api_base, api_key, insecure)
         model_info = _model_info(
             r.json().get("data", []), _effort_levels_from_caps(caps)
         )
         models = sorted(item["id"] for item in model_info)
         return {"models": models, "model_info": sorted(model_info, key=lambda item: item["id"])}
     except (httpx.HTTPError, ValueError) as e:
-        return {"error": str(e), "models": []}
+        return {"error": _provider_cert_error(e), "models": []}
 

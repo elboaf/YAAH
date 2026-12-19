@@ -1615,9 +1615,13 @@ class ProviderEntry(BaseModel):
     max_steps: int | None = None
     # Per-provider static system prompt: freeze each conversation's prompt
     # head for local prefix-caching providers (llama.cpp). A False survives
-    # save_config's merge (False is neither None nor ""), so turning the
+    # save_config's merge (False is neither None nor "" ), so turning the
     # flag off persists; None = untouched.
     static_system_prompt: bool | None = None
+    # #1247: per-provider TLS opt-in (allow a self-signed certificate on
+    # this provider's https endpoint). Same merge semantics: an explicit
+    # False persists, None = untouched.
+    allow_self_signed: bool | None = None
 
 
 class ConfigUpdate(BaseModel):
@@ -4062,7 +4066,30 @@ async def api_set_config(body: ConfigUpdate, request: Request):
             removed_providers = set(saved_providers) - set(incoming)
         except Exception:  # noqa: BLE001 - the migration is best-effort
             removed_providers = set()
+    # #1247: the shared chat client verifies TLS at construction, so a
+    # save that touches any provider's allow_self_signed flag must rebuild
+    # the pool or the setting would only take effect after a restart.
+    trust_touched = False
+    if isinstance(incoming, dict):
+        # Compare against the config's own saved (unmerged) blocks: an
+        # absent key means the False default, so a save that omits the
+        # flag while a stored True exists is a trust change too.
+        try:
+            from backend.agent.config import load_config as _load_cfg
+
+            _saved = (_load_cfg().get("providers") or {})
+            for _name, _p in incoming.items():
+                _new_flag = bool((_p or {}).get("allow_self_signed"))
+                if _new_flag != bool(_saved.get(_name, {}).get("allow_self_signed")):
+                    trust_touched = True
+                    break
+        except Exception:  # noqa: BLE001 - worst case: stale pool until restart
+            pass
     save_config(updates)
+    if trust_touched:
+        from backend.agent import model_client as _mc
+
+        _mc.reset_shared_client()
     # #1101 round 2: a saved access_mode must not take effect at the tool
     # gate before every connected client's indicator shows it. Open the
     # pending-change record; the loop holds gated calls until the clients'

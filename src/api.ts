@@ -320,6 +320,9 @@ export interface ProviderConfig {
   model: string
   /** Freeze each conversation's prompt head (local prefix-caching providers). */
   static_system_prompt?: boolean
+  /** #1247: per-provider TLS opt-in — skip certificate verification for
+   *  this provider's https endpoint (self-signed LAN certs). */
+  allow_self_signed?: boolean
 }
 
 export interface AgentConfig {
