@@ -2602,7 +2602,8 @@ export function ImageLightbox() {
         />
       </div>
       {/* One control pill, docked under the artifact. */}
-      <div className="mt-3 flex items-center gap-0.5 rounded-lg border border-zinc-700 bg-zinc-800/95 px-2 py-1 shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)]">
+      {/* relative z-10: the zoomed image is a transformed element with its own stacking context - unlayered chrome would paint under it. */}
+      <div className="relative z-10 mt-3 flex items-center gap-0.5 rounded-lg border border-zinc-700 bg-zinc-800/95 px-2 py-1 shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)]">
         <button
           title="Zoom in (at max, cycles back to fit)"
           aria-label="Zoom in"
@@ -2652,50 +2653,68 @@ export function ImageLightbox() {
       </div>
       {saveNote ? (
         <p
-          className={`mt-2 shrink-0 text-center text-[11px] ${saveNote.startsWith('save failed') ? 'text-red-400' : 'text-amber-300'}`}
+          className={`relative z-10 mt-2 shrink-0 text-center text-[11px] ${saveNote.startsWith('save failed') ? 'text-red-400' : 'text-amber-300'}`}
           role="status"
         >
           {saveNote}
         </p>
       ) : (
-        <p className="mt-2 shrink-0 text-center font-mono text-[10px] text-zinc-400">
+        <p className="relative z-10 mt-2 shrink-0 text-center font-mono text-[10px] text-zinc-400">
           {zoomed
             ? 'click to fit · drag to pan · right-click to save · esc to close'
             : 'click to zoom · right-click to save · esc to close'}
         </p>
       )}
-      {menuOpen && (
-        <div
-          role="menu"
-          aria-label="Image actions"
-          className="absolute z-20 min-w-32 rounded border border-zinc-700 bg-zinc-800 py-1 shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)]"
-          style={{
-            left: Math.min(menuAt.x, (typeof window !== 'undefined' ? window.innerWidth : 1024) - 160),
-            top: Math.min(menuAt.y, (typeof window !== 'undefined' ? window.innerHeight : 768) - 80),
-          }}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="block w-full px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#2e2e2e]"
-            onClick={() => void save()}
-          >
-            Save image…
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="block w-full px-3 py-1.5 text-left text-xs text-zinc-400 hover:bg-[#2e2e2e]"
-            onClick={() => {
-              setMenuOpen(false)
-              setLightboxSrc(null)
-            }}
-          >
-            Close
-          </button>
-        </div>
-      )}
+      {menuOpen &&
+        createPortal(
+          <>
+            {/* #282 (search-menu precedent): inside #root the UiScale CSS zoom
+                makes left/top resolve in zoomed units, so an at-cursor menu
+                drifts by (zoom-1) x cursor and its clamp misses. As a body
+                child it shares the viewport space clientX/clientY report. */}
+            <div
+              className="fixed inset-0 z-40"
+              onPointerDown={() => setMenuOpen(false)}
+              onContextMenu={(e) => {
+                // Right-click elsewhere moves the menu to the new cursor
+                // instead of dismissing it (native context-menu behavior).
+                e.preventDefault()
+                setMenuAt({ x: e.clientX, y: e.clientY })
+                setMenuOpen(true)
+              }}
+            />
+            <div
+              role="menu"
+              aria-label="Image actions"
+              className="fixed z-50 min-w-32 rounded border border-zinc-700 bg-zinc-800 py-1 shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)]"
+              style={{
+                left: Math.min(menuAt.x, (typeof window !== 'undefined' ? window.innerWidth : 1024) - 160),
+                top: Math.min(menuAt.y, (typeof window !== 'undefined' ? window.innerHeight : 768) - 80),
+              }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#2e2e2e]"
+                onClick={() => void save()}
+              >
+                Save image…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-400 hover:bg-[#2e2e2e]"
+                onClick={() => {
+                  setMenuOpen(false)
+                  setLightboxSrc(null)
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   )
 }

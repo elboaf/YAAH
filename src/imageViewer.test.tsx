@@ -341,6 +341,29 @@ describe('the lightbox itself (#50)', () => {
     expect(useAgent.getState().lightboxSrc).toBe('screenshots/drag-return.png')
   })
 
+  it('the pill and caption carry a layer above the zoomed image', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/layer.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // The zoomed image is a transformed element (own stacking context);
+    // the pill and the caption must carry relative z-10 to sit above it.
+    const pill = scrim.querySelector('.relative.z-10.mt-3') as HTMLElement
+    expect(pill).toBeTruthy()
+    expect(scrim.querySelector('p.relative.z-10')).toBeTruthy()
+  })
+
+  it('the save menu portals to document.body, outside the scrim', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/portal.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    fireEvent.contextMenu(scrim)
+    const menu = screen.getByRole('menu')
+    // Portal target: the menu is NOT a descendant of the lightbox scrim -
+    // it must live in the viewport coordinate space (#282 UiScale drift).
+    expect(scrim.contains(menu)).toBe(false)
+    expect(document.body.contains(menu)).toBe(true)
+  })
+
   it('renders nothing when no image is open', () => {
     const { container } = render(<ImageLightbox />)
     expect(container.firstElementChild).toBeNull()
