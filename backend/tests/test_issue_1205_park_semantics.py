@@ -73,6 +73,7 @@ def _clean_park():
     registries #1205 touches are process-global module state)."""
     def _clear():
         loop_mod._pending_answers.clear()
+        loop_mod._pending_answer_owners.clear()
         loop_mod._pending_question_args.clear()
         loop_mod._remote_pending_answers.clear()
         loop_mod._running_convs.clear()
@@ -341,6 +342,72 @@ async def test_budget_expiry_records_the_park_1056_style(
     assert f"{cid}:q1" not in loop_mod._pending_answers
     assert loop_mod.pending_question_snapshot(cid) is None
     assert cid not in loop_mod._in_flight_tools
+
+
+@pytest.mark.asyncio
+async def test_budget_park_sweeps_stale_local_while_remote_wait_shares_id(
+        fake_model, _clean_park, tmp_path):
+    """#1205 review round 1 (CodeRabbit): a stale LOCAL future and a live
+    remote-owned wait may share the conversation's numeric id. The sweep
+    must close the local park (per-call ownership) while leaving the
+    remote wait - and its _remote_pending_answers pair - untouched."""
+    from backend.agent import config as cfgmod
+
+    cfgmod.save_config({"max_steps": 2})
+    cid = await create_conversation("1205 remote collision")
+
+    # Arrange: a STALE LOCAL park (owner recorded as None) plus a live
+    # remote-owned wait under the same numeric conversation id.
+    fut = asyncio.get_running_loop().create_future()
+    loop_mod._pending_answers[f"{cid}:qLocal"] = fut
+    loop_mod._pending_answer_owners[f"{cid}:qLocal"] = None
+    loop_mod.note_pending_question(cid, "qLocal", {"question": "Which?"})
+    loop_mod._track_tool_start(cid, {"call_id": "qLocal", "name": "ask_user"})
+
+    remote_fut = asyncio.get_running_loop().create_future()
+    loop_mod._pending_answers[f"{cid}:qRemote"] = remote_fut
+    loop_mod._pending_answer_owners[f"{cid}:qRemote"] = "owner-abc"
+    loop_mod._remote_pending_answers.add(("owner-abc", str(cid)))
+
+    # Same tool-consuming scripting as the parked case: with max_steps=2
+    # the exhaustion tail genuinely runs.
+    fake_model.append([
+        {"type": "content", "text": "a"},
+        {"type": "tool_calls", "tool_calls": [_bash_call("b1")]},
+        {"type": "finish"},
+    ])
+    fake_model.append([
+        {"type": "content", "text": "b"},
+        {"type": "tool_calls", "tool_calls": [_bash_call("b2")]},
+        {"type": "finish"},
+    ])
+
+    events = []
+    async for e in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        events.append(json.loads(e))
+
+    # the local park IS recorded: error-frame park note + #1056 rows.
+    errors = [e for e in events if e["type"] == "error"]
+    assert len(errors) == 1
+    assert "Step budget (2) exhausted" in errors[0]["message"]
+    assert "Parked question" in errors[0]["message"]
+    rows = await get_messages(cid)
+    placeholders = [r for r in rows if r["role"] == "tool"
+                    and "park expired" in (r["content"] or "")]
+    assert len(placeholders) == 1, [r["content"] for r in rows]
+    markers = [r for r in rows if r["role"] == "system"
+               and "parked question" in (r["content"] or "")]
+    assert len(markers) == 1
+    # the local future was swept (cancelled + unregistered).
+    assert fut.cancelled()
+    assert f"{cid}:qLocal" not in loop_mod._pending_answers
+
+    # the remote wait is UNTOUCHED: future held, pair still registered,
+    # and no park row was recorded for it.
+    assert f"{cid}:qRemote" in loop_mod._pending_answers
+    assert not remote_fut.done() and not remote_fut.cancelled()
+    assert ("owner-abc", str(cid)) in loop_mod._remote_pending_answers
+    remote_fut.cancel()  # test-local teardown; _clean_park clears the rest
 
 
 @pytest.mark.asyncio
