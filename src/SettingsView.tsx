@@ -1364,7 +1364,18 @@ export function SettingsView({ onClose }: { onClose: () => void }) {
               allowSelfSigned: p.allow_self_signed === true, // #1247
               // #1256: the endpoint the saved waiver covers - drives the
               // "saved waiver covers a different URL" hint while editing.
-              apiBaseSaved: p.api_base,
+              // The BASELINE is the approved binding, not the effective
+              // URL: load_config clears only the ACTIVE provider's stale
+              // grant, so an inactive one can load with api_base=B while
+              // its approval covers A - baselining on p.api_base would
+              // hide exactly that warning, and the save would then
+              // re-approve B silently. A grant with no binding record was
+              // never approved for ANY endpoint: baseline it as unapproved
+              // so the hint shows (and the save re-binds).
+              apiBaseSaved:
+                p.allow_self_signed === true
+                  ? (p.self_signed_api_base ?? '__unapproved__')
+                  : p.api_base,
             }
           }
           setProviders(next)
