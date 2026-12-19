@@ -7280,6 +7280,25 @@ export function RunHubMirror() {
             // restoreTail and pending_question own card state here. A telemetry
             // drain must not open a question before seeing its later answer.
             drainSharedTape(key, events, after, false)
+            if (!stillRunning) {
+              // Round 4 (CodeRabbit): the fetch window rechecked before
+              // the TERMINAL store writes (the settle). The tape drain
+              // above stays BEFORE these checks on purpose: its claims
+              // are dedup-protected and the stale-epoch retry below
+              // re-drains from the moved cursor - skipping the drain
+              // here would regress the #1182 catch-up cursor contract.
+              // A LOCAL run that started during the fetch means this
+              // attempt's verdict is out of date - bail (the send's
+              // own path owns the mirror now).
+              if (useAgent.getState().runLiveByConv[key]) return
+              // A NEWER mirrored run's frame moved the activity epoch
+              // during the fetch: this terminal verdict is stale - RE-
+              // CONCILE against the new epoch instead of settling.
+              if (epochAtRequest !== activityEpoch) {
+                reconcile(activityEpoch)
+                return
+              }
+            }
             // Only restore the unpersisted live tail. A finished turn's
             // transcript comes from history, never a replay of old cards.
             // #1229 review round 16: the approval/plan gate hydrates for a
