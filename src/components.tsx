@@ -7126,6 +7126,12 @@ export function RunHubMirror() {
     // of the read's then/catch, so a finished or retrying attempt
     // never blocks a superseding start.
     let readInFlight = false
+    // #1204 (round 3): when the in-flight window opened (performance.now,
+    // monotonic). A read that outlives RECONCILE_COALESCE_MAX_MS is
+    // presumed HUNG (neither then nor catch ever ran): the coalesce
+    // expires and the next start supersedes it - recovery must not
+    // dead-lock behind a read that never settles.
+    let readStartedMs = 0
     // The active reconcile's cancel handle: the subscription path
     // cancels a still-running attempt before starting its own.
     let activeCancel: (() => void) | null = null
@@ -7138,6 +7144,10 @@ export function RunHubMirror() {
     // scheduled. Each attempt keeps its OWN timer set; cancelling an
     // attempt clears every timer that attempt scheduled, and a disposed
     // attempt's late catch never schedules one.
+    // #1204 (round 3): the coalesce window bound. Generous on purpose -
+    // it must outlast the 15s wake tail (a slow-but-alive read keeps its
+    // verdict), while a genuinely hung read is abandoned after 30s.
+    const RECONCILE_COALESCE_MAX_MS = 30000
     const startReconcile = () => {
       // #1204 (round 3, CodeRabbit minor): COALESCE, don't supersede.
       // A wake tick (and App's focus/visibility hook can fire several
@@ -7154,7 +7164,8 @@ export function RunHubMirror() {
       // backoff (tape outage) stays supersable, exactly as before.
       // The unmount and the chat-switch cancel still clear everything
       // through cancelRetry.
-      if (activeCancel && readInFlight) return
+      if (activeCancel && readInFlight &&
+          performance.now() - readStartedMs < RECONCILE_COALESCE_MAX_MS) return
       reconcileGen += 1
       const gen = reconcileGen
       // Round 14: each attempt owns its OWN timer set - the shared set
@@ -7224,6 +7235,7 @@ export function RunHubMirror() {
         const pull = getAgentTape(conversationId, after)
 
         readInFlight = true
+        readStartedMs = performance.now()
         Promise.all([
           getMessages(conversationId),
           pull,
