@@ -1,6 +1,8 @@
 # ADR 0036: Runs are server-owned; client streams are disposable tails
 
-**Status:** Proposed (owner-confirmed design via grill round, 2026-12-12;
+**Status:** Accepted (2026-12-19, epic #1196 fully landed — all six children
+shipped; per #1206's acceptance criteria the status flips when the shipped
+shape matches the ADR. Owner-confirmed design via grill round, 2026-12-12;
 supersedes the dual-path delivery shape of ADR 0035)
 
 ## Context
