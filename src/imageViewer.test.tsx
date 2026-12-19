@@ -237,6 +237,110 @@ describe('the lightbox itself (#50)', () => {
     expect(useAgent.getState().lightboxSrc).toBe('screenshots/toggle.png')
   })
 
+  it('a data-URL image saves as image.png, not mid-base64 garbage', async () => {
+    useAgent.setState({ lightboxSrc: PNG_DATA_URL })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([1]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const clicked: string[] = []
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        clicked.push(this.download)
+      })
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      })
+      expect(clicked).toEqual(['image.png'])
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('a save finishing after the image switched writes no note under the new image', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/1/slow.png' })
+    let resolveFetch: (r: Response) => void = () => {}
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValue(
+      new Promise<Response>((r) => {
+        resolveFetch = r
+      }),
+    )
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {})
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      render(<ImageLightbox />)
+      fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+      // The user moves on to another image while the save is still in flight.
+      await act(async () => {
+        useAgent.setState({ lightboxSrc: 'screenshots/1/next.png' })
+      })
+      resolveFetch(new Response(new Uint8Array([1]), {
+        headers: { 'content-type': 'image/png' },
+      }))
+      await act(async () => {})
+      // The late completion must not paint its note under the new image.
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/1/next.png')
+      expect(screen.queryByRole('status')).toBeNull()
+    } finally {
+      fetchSpy.mockRestore()
+      clickSpy.mockRestore()
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
+
+  it('a right-click press does not close; the menu it opens dismisses first', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/rightclick.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // The button-down of a right-click must not close the lightbox.
+    fireEvent.pointerDown(scrim, { target: scrim, button: 2 })
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/rightclick.png')
+    // The contextmenu that follows opens the save menu.
+    fireEvent.contextMenu(scrim)
+    expect(screen.getByRole('menu')).toBeTruthy()
+    // A primary press while the menu is open dismisses only the menu.
+    fireEvent.pointerDown(scrim, { target: scrim, button: 0 })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/rightclick.png')
+  })
+
+  it('a primary press on the stage empty space closes it as a backdrop click', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/stage.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // The stage wrapper is the scrim's first child (pill and caption follow).
+    const stage = scrim.children[0] as HTMLElement
+    fireEvent.pointerDown(stage, { target: stage, button: 0 })
+    expect(useAgent.getState().lightboxSrc).toBeNull()
+  })
+
+  it('a drag that returns to its start does not toggle back to fit', () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/drag-return.png' })
+    const { container } = render(<ImageLightbox />)
+    const img = container.querySelector('img[alt="full-size image"]') as HTMLElement
+    fireEvent.pointerDown(img, { target: img })
+    expect(container.textContent).toContain('2x')
+    // Press, drag away, return near the start, release: still a drag.
+    fireEvent.pointerMove(img, { clientX: 60, clientY: 0 })
+    fireEvent.pointerMove(img, { clientX: 1, clientY: 0 })
+    fireEvent.pointerUp(img, { button: 0, clientX: 1, clientY: 0 })
+    expect(container.textContent).toContain('2x')
+    expect(useAgent.getState().lightboxSrc).toBe('screenshots/drag-return.png')
+  })
+
   it('renders nothing when no image is open', () => {
     const { container } = render(<ImageLightbox />)
     expect(container.firstElementChild).toBeNull()

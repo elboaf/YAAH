@@ -2409,11 +2409,15 @@ export function ImageLightbox() {
   const setLightboxSrc = useAgent((s) => s.setLightboxSrc)
   const [zoom, setZoom] = useState(0) // index into LIGHTBOX_ZOOMS; 0 = fit-to-screen
   const [pan, setPan] = useState({ x: 0, y: 0 })
-  const drag = useRef<{ sx: number; sy: number; ox: number; oy: number; maxX: number; maxY: number } | null>(null)
+  const drag = useRef<{ sx: number; sy: number; ox: number; oy: number; maxX: number; maxY: number; moved: boolean } | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuAt, setMenuAt] = useState({ x: 0, y: 0 })
   const [saveNote, setSaveNote] = useState<string | null>(null)
   const saveNoteTimer = useRef<number | null>(null)
+  // Late save results belong to the image they started on: bumped on image
+  // switch and unmount so an in-flight save can never write its note under
+  // a different image (CodeRabbit #1266 round).
+  const saveGeneration = useRef(0)
 
   // Any (re)open resets to fit — a stale zoom from a previous image must not
   // carry into the next one. The menu and save note are per-image state too.
@@ -2423,11 +2427,13 @@ export function ImageLightbox() {
     setMenuOpen(false)
     if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
     setSaveNote(null)
+    saveGeneration.current++
   }, [lightboxSrc])
 
   // Unmount cleanup for the save-note auto-clear timer.
   useEffect(
     () => () => {
+      saveGeneration.current++
       if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
     },
     [],
@@ -2461,6 +2467,7 @@ export function ImageLightbox() {
   // would not work. Remote-device refs resolve through remoteDeviceImageUrl.
   const save = async () => {
     setMenuOpen(false)
+    const gen = ++saveGeneration.current
     try {
       let saveSrc = src
       if (!src.startsWith('data:')) {
@@ -2471,11 +2478,16 @@ export function ImageLightbox() {
           ? remoteDeviceImageUrl(m[1], m.slice(2).join(':'))
           : imageUrl(lightboxSrc)
       }
-      await saveImageFromUrl(saveSrc, lightboxSrc)
+      // A data URL carries no usable basename (the split would land mid
+      // base64) - fall back to a plain name for those only.
+      const name = src.startsWith('data:') ? 'image.png' : lightboxSrc
+      await saveImageFromUrl(saveSrc, name)
+      if (gen !== saveGeneration.current) return
       if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
       setSaveNote('saved to your downloads')
       saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 2500)
     } catch (e) {
+      if (gen !== saveGeneration.current) return
       if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
       setSaveNote(`save failed — ${(e as Error).message}`)
       saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 5000)
@@ -2490,6 +2502,9 @@ export function ImageLightbox() {
           setMenuOpen(false)
           return
         }
+        // A right-click's button-down must not close the lightbox - the
+        // contextmenu that follows it should open the menu.
+        if (e.button !== 0) return
         if (e.target === e.currentTarget) setLightboxSrc(null)
         else e.stopPropagation()
       }}
@@ -2504,7 +2519,20 @@ export function ImageLightbox() {
     >
       {/* Spotlight staging: the image is the floating artifact - console-toned
           scrim, hairline frame, the modal shadow (#1260 variants, V3). */}
-      <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+      <div
+        className="flex min-h-0 w-full flex-1 items-center justify-center"
+        onPointerDown={(e) => {
+          if (e.button !== 0) return
+          // The wrapper fills the viewport above the pill, so empty space
+          // here is backdrop - the scrim's target check alone would miss
+          // it. With the menu open, the first press only dismisses it.
+          if (menuOpen) {
+            setMenuOpen(false)
+            return
+          }
+          if (e.target === e.currentTarget) setLightboxSrc(null)
+        }}
+      >
         <img
           src={src}
           alt="full-size image"
@@ -2545,11 +2573,15 @@ export function ImageLightbox() {
               oy: pan.y,
               maxX: overflow('clientWidth'),
               maxY: overflow('clientHeight'),
+              moved: false,
             }
           }}
           onPointerMove={(e) => {
             const d = drag.current
             if (!d) return
+            // Latch once the gesture is a real drag: a release that lands
+            // near its own start after a drag must not toggle to fit.
+            if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) >= 4) d.moved = true
             setPan({
               x: clampPan(d.ox + (e.clientX - d.sx), d.maxX),
               y: clampPan(d.oy + (e.clientY - d.sy), d.maxY),
@@ -2561,7 +2593,7 @@ export function ImageLightbox() {
             // A click that never dragged toggles back to fit - the zoom-in
             // click's inverse (#1260 follow-up). Primary button only, so a
             // right-click's release never resets the zoom.
-            if (d && e.button === 0 && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 4) {
+            if (d && e.button === 0 && !d.moved) {
               setZoom(0)
               setPan({ x: 0, y: 0 })
             }
