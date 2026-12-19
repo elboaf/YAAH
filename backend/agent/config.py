@@ -405,6 +405,12 @@ def set_last_workspace(workspace: str):
     save_config({"last_workspace": ws})
 
 
+class ConfigSaveError(ValueError):
+    """A save_config write the merge cannot honor. The API seam turns this
+    into a 400; internal callers must not produce one (a literal-True
+    waiver save must carry the api_base it approves - #1256 review)."""
+
+
 def save_config(updates: dict):
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     current: dict = {}
@@ -438,14 +444,25 @@ def save_config(updates: dict):
             # let an old draft's `true` overwrite a fresh `false`).
             if "allow_self_signed" in (p or {}):
                 if (p or {}).get("allow_self_signed") is True:
-                    new["allow_self_signed"] = True
                     # #1256: the grant is bound to the endpoint it was
                     # approved for - the saved block's effective api_base
                     # (the merged view of this save). A later api_base edit
                     # makes the binding stale, and load_config then drops
                     # the waiver for the unreviewed new endpoint until the
-                    # operator re-approves (which re-binds).
-                    new["self_signed_api_base"] = new.get("api_base", "")
+                    # operator re-approves (which re-binds). A save that
+                    # carries NEITHER an explicit nor a stored api_base has
+                    # no endpoint to approve: rejecting reports the
+                    # condition instead of persisting a binding to "" that
+                    # load_config would silently drop (#1256 review).
+                    _base = new.get("api_base", "")
+                    if not _base:
+                        raise ConfigSaveError(
+                            f"provider {name!r}: re-approving the "
+                            "self-signed waiver requires an api_base "
+                            "(this provider has none on file)"
+                        )
+                    new["allow_self_signed"] = True
+                    new["self_signed_api_base"] = _base
                 else:
                     new.pop("allow_self_signed", None)
                     # #1256: a withdrawn waiver takes its endpoint binding

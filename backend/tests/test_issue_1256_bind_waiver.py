@@ -22,6 +22,7 @@ import asyncio
 import json as _json
 
 import httpx
+import pytest
 
 from backend.agent import model_client as mc
 from backend.agent import providers
@@ -310,3 +311,64 @@ def test_active_provider_stale_binding_still_gets_the_stale_message(
     result = asyncio.run(_drive())
     err = result["providers"]["active"]["error"]
     assert "different API base URL" in err
+
+
+# ------------------------------------------------- re-approval endpoint rule
+
+def test_flag_only_save_without_api_base_is_rejected(tmp_path, monkeypatch):
+    """#1256 review (CodeRabbit): a literal-True grant whose save carries
+    no api_base (and none on file) has no endpoint to approve. The save is
+    rejected instead of persisting a binding to "" that load_config would
+    silently drop - the caller learns the condition."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {"lan": {"api_base": ""}},
+        "active_provider": "lan",
+    })
+    with pytest.raises(cfg_mod.ConfigSaveError):
+        cfg_mod.save_config({"providers": {"lan": {"allow_self_signed": True}}})
+    # Nothing was written: the stored provider is untouched.
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert raw["providers"]["lan"] == {"api_base": ""}
+
+
+def test_flag_only_save_binds_to_the_stored_api_base(tmp_path, monkeypatch):
+    """The same save IS acceptable when the provider already has an
+    api_base on file: the merge carries it, the grant binds to the stored
+    endpoint, and a later AGENT_API_BASE override still fails closed at
+    load (the binding does not follow the env override)."""
+    cfg_mod = _patch_config(monkeypatch, tmp_path, {
+        "providers": {"lan": {"api_base": "https://a.local/v1",
+                              "allow_self_signed": True,
+                              "self_signed_api_base": "https://a.local/v1"}},
+        "active_provider": "lan",
+    })
+    # A withdrawal-then-re-approval round with no api_base in the payload:
+    # the stored base survives the merge and re-binds the grant to it.
+    cfg_mod.save_config({"providers": {"lan": {"allow_self_signed": False}}})
+    cfg_mod.save_config({"providers": {"lan": {"allow_self_signed": True}}})
+    raw = _json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert raw["providers"]["lan"]["self_signed_api_base"] == "https://a.local/v1"
+    assert cfg_mod.load_config()["providers"]["lan"]["allow_self_signed"] is True
+
+
+def test_api_rejects_waiver_save_without_api_base(monkeypatch, tmp_path):
+    """The PUT /api/config seam maps the rejection to a 400 with a stable
+    code, so a direct API caller sees the condition instead of a save that
+    silently has no effect."""
+    from fastapi import HTTPException
+
+    import backend.main as main_mod
+
+    from starlette.requests import Request
+
+    _patch_config(monkeypatch, tmp_path, {})
+    request = Request({"type": "http", "scope": {}, "headers": []})
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(main_mod.api_set_config(
+            main_mod.ConfigUpdate(providers={
+                "lan": main_mod.ProviderEntry(allow_self_signed=True),
+            }),
+            request,
+        ))
+    assert exc.value.status_code == 400
+    assert exc.value.detail["code"] == "waiver_requires_api_base"
