@@ -2453,6 +2453,17 @@ class _AuthRouter:
     def __init__(self):
         self.seen_headers: list[dict] = []
         self.n_saved = 4096
+        # The actions that fired, as (action, filename) in request order
+        # (#1278 review: the header assertions must run AFTER the slot
+        # actions actually happened, or they pass on probe traffic alone).
+        self.actions: list[tuple[str, str]] = []
+        # The snapshot the fake child serves, mutable like _Router's:
+        # _fake_chat models the aux bootstrap prefill's full-context
+        # replacement by swapping it (the round-3 attribution reads the
+        # desk's size change as the attributable landing).
+        self.slot = _slot_payload()
+        # #1148 round 3 hook consumed by _fake_chat.
+        self.bumped_for_prefill = False
 
     def _check(self, request) -> "httpx.Response | None":
         self.seen_headers.append(dict(request.headers))
@@ -2473,8 +2484,17 @@ class _AuthRouter:
         if path == "/slots":
             # _slot_payload() is itself a LIST of slots (the router's
             # /slots shape) - it must not be wrapped again.
-            return httpx.Response(200, json=_slot_payload())
+            return httpx.Response(200, json=self.slot)
         if path.startswith("/slots/"):
+            action = request.url.params.get("action", "")
+            fname = ""
+            try:
+                fname = json.loads(request.content or b"{}").get(
+                    "filename", ""
+                )
+            except ValueError:
+                pass
+            self.actions.append((action, fname))
             return httpx.Response(
                 200, json={"id_slot": 0, "n_saved": self.n_saved,
                            "n_written": 4096}
@@ -2518,29 +2538,107 @@ def authed_router_cfg(monkeypatch):
 async def test_router_calls_carry_the_provider_key(
     monkeypatch, tmp_path, clean_env, authed_router_cfg,
 ):
-    """Regression: the probe and the slot actions must send the provider's
-    api_key. A keyless router call 401s and the module silently degrades
-    off - the live failure that left every conversation uncached."""
+    """Regression: EVERY router surface call must send the provider's
+    api_key - probe, bootstrap save, and the flush's save + read-back.
+    A keyless router call 401s and the module silently degrades off -
+    the live failure that left every conversation uncached.
+
+    #1278 review: the actions must ACTUALLY RUN before the header check,
+    or the assertion passes on probe traffic alone. The ledger anchor
+    seeds the bootstrap attribution and the fake chat models the
+    prefill's landing, so the bootstrap save fires; the turn-end flush
+    then drives the successful-save branch and its post-save read-back
+    probe - the call sites the first shape missed."""
     import httpx
 
     router = _AuthRouter()
     router.install(monkeypatch)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 8 anchor: a desk record for THIS conversation under the
+    # current prompt head - the corroboration the no-memory bootstrap
+    # attribution requires. Without it the gate reaches the bootstrap
+    # and skips the save as unattributable.
+    _seed_conv_record(
+        tmp_path, 77,
+        prompt_key=sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+    )
     chats: list = []
-    _fake_chat(monkeypatch, chats, router=None)
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=77,
         is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
     )
-    # The probe ran (a loaded preset was observed) and EVERY router call
-    # carried the bearer header - never a keyless request.
-    assert router.seen_headers, "the probe never fired"
+    # The gate reached a decision (bootstrap path), not a 401 degrade.
+    assert chats, "gate degraded before the bootstrap prefill"
+    # The BASE save action actually fired BEFORE the header check.
+    assert any(a == "save" for a, _ in router.actions), \
+        f"the bootstrap save never fired; actions={router.actions}"
+    # The turn-end flush exercises the successful-save branch and its
+    # read-back probe.
+    await sc.flush(
+        model="", effort="", conversation_id=77,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # The flush's successful save fired (its own save action).
+    saves = [f for a, f in router.actions if a == "save"]
+    assert len(saves) >= 2, f"the flush save never fired: {router.actions}"
+    # Every router call - probes AND actions - carried the bearer key.
+    assert router.seen_headers, "no router call fired"
     assert all(
         h.get("authorization") == f"Bearer {_AuthRouter.KEY}"
         for h in router.seen_headers
     ), [h.get("authorization") for h in router.seen_headers]
-    # The gate reached a decision (bootstrap path), not a 401 degrade.
-    assert chats, "gate degraded before the bootstrap prefill"
+
+
+@pytest.mark.asyncio
+async def test_restore_path_carries_the_provider_key(
+    monkeypatch, tmp_path, clean_env, authed_router_cfg,
+):
+    """#1278 review: the restore call site shipped keyless while the
+    erase beside it carried the key - on a key-enforcing router the
+    restore 401s and the failure handler drops valid ledger entries.
+    A banked BASE gives a NEW conversation the erase-then-restore path;
+    both actions must fire before the header check."""
+    import httpx
+
+    router = _AuthRouter()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # A banked BASE: a NEW conversation restores it (erase + restore).
+    base_name = sc.base_bin_name(
+        "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+    )
+    sc._write_ledger(
+        "http://h:8080/v1", "x2.m",
+        {"bins": [dict(
+            BASE, file=base_name, prompt_key=base_name,
+            kind="base",
+        )]},
+    )
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
+    await sc.gate(
+        model="", effort="", conversation_id=88,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # The restore actions actually fired: erase then restore.
+    fired = [a for a, _ in router.actions]
+    assert "erase" in fired, f"pre-restore erase never fired: {router.actions}"
+    assert "restore" in fired, f"restore never fired: {router.actions}"
+    # The BASE stayed banked: a keyless restore 401s and the failure
+    # handler drops the ledger entry (the review's data-integrity claim).
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(
+        b.get("file") == base_name and b.get("kind") == "base"
+        for b in ledger.get("bins", [])
+    ), f"the restored BASE was dropped from the ledger: {ledger}"
+    assert router.seen_headers, "no router call fired"
+    assert all(
+        h.get("authorization") == f"Bearer {_AuthRouter.KEY}"
+        for h in router.seen_headers
+    ), [h.get("authorization") for h in router.seen_headers]
 
 
 @pytest.mark.asyncio
@@ -2548,12 +2646,21 @@ async def test_keyless_provider_sends_no_header(
     monkeypatch, tmp_path, clean_env,
 ):
     """The pre-key router shape must keep working: an empty api_key sends
-    NO authorization header (the fake router above would 401 it)."""
+    NO authorization header (the fake router above would 401 it).
+
+    #1278 review: the payload must be the FLAT slot list - _slot_payload()
+    already returns a list, and a double wrap made the probe discard
+    every member, so the gate exited before the bootstrap and the
+    no-header assertions passed on a no-op. The fake chat models the
+    prefill's landing and the test asserts the bootstrap ran."""
     import httpx
 
     class _OpenRouter:
         def __init__(self):
             self.seen_headers: list[dict] = []
+            self.slot = _slot_payload()
+            self.actions: list[str] = []
+            self.bumped_for_prefill = False
 
         def handler(self, request) -> "httpx.Response":
             self.seen_headers.append(dict(request.headers))
@@ -2561,7 +2668,15 @@ async def test_keyless_provider_sends_no_header(
             if path == "/v1/models":
                 return httpx.Response(200, json=_models_payload())
             if path == "/slots":
-                return httpx.Response(200, json=[_slot_payload()])
+                return httpx.Response(200, json=self.slot)
+            if path.startswith("/slots/"):
+                self.actions.append(
+                    request.url.params.get("action", "")
+                )
+                return httpx.Response(
+                    200, json={"id_slot": 0, "n_saved": 120,
+                               "n_written": 4096}
+                )
             return httpx.Response(404, json={"error": "no fake route"})
 
     cfg = {
@@ -2588,11 +2703,26 @@ async def test_keyless_provider_sends_no_header(
 
     monkeypatch.setattr(sc.httpx, "AsyncClient", _Patched)
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
-    _fake_chat(monkeypatch, [], router=None)
+    # Round 8 anchor under the CURRENT prompt head: the no-memory
+    # bootstrap attribution needs it to reach the save instead of
+    # skipping as unattributable.
+    _seed_conv_record(
+        tmp_path, 78,
+        prompt_key=sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+    )
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
     await sc.gate(
         model="", effort="", conversation_id=78,
         is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
     )
+    # The bootstrap ran (keyless operation, not an early no-op): the
+    # aux prefill fired and the save action landed.
+    assert chats, "gate never ran the bootstrap prefill"
+    assert "save" in router.actions, \
+        f"the bootstrap save never fired: {router.actions}"
     assert router.seen_headers
     assert all(
         "authorization" not in h for h in router.seen_headers

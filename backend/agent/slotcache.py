@@ -741,7 +741,11 @@ async def _probe(api_base: str, preset: str, api_key: str | None = None):
     except _Degraded:
         raise
     except Exception as e:  # noqa: BLE001
-        raise _Degraded(f"models probe failed: {e}") from e
+        # Log the exception TYPE only: a transport that rejects the
+        # request headers embeds the rejected value - potentially the
+        # provider's api_key - in the exception message, and gate()
+        # logs the _Degraded text at warning level (#1278 review).
+        raise _Degraded(f"models probe failed: {type(e).__name__}") from e
     entry = next(
         (
             m
@@ -763,7 +767,8 @@ async def _probe(api_base: str, preset: str, api_key: str | None = None):
             base, f"/slots?model={preset}", 3.0, api_key=api_key
         )
     except Exception as e:  # noqa: BLE001
-        raise _Degraded(f"slots probe failed: {e}") from e
+        # Type only, same key-leak reason as the /v1/models probe.
+        raise _Degraded(f"slots probe failed: {type(e).__name__}") from e
     if not isinstance(snapshot, list) or not snapshot:
         return None
     slots = [s for s in snapshot if isinstance(s, dict)]
@@ -1320,7 +1325,7 @@ async def _gate_inner(
                     # #1148: restore onto the conversation's slot.
                     await _slot_action(
                         api_base, preset, target_slot, "restore",
-                        filename=cand,
+                        filename=cand, api_key=api_key,
                     )
                     restored = cand
                     break
@@ -1904,7 +1909,8 @@ async def _gate_inner(
                 # placement; the BASE is saved from the OBSERVED slot,
                 # not hardcoded 0 and not the pre-call guess.
                 save_resp = await _slot_action(
-                    api_base, preset, boot_slot, "save", filename=base_name
+                    api_base, preset, boot_slot, "save", filename=base_name,
+                    api_key=api_key,
                 )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: base save %s failed: %s", base_name, e)
@@ -2512,7 +2518,7 @@ async def _flush_inner(
         _write_ledger(api_base, preset, ledger)
         recorded = await _record_post_task(
             api_base, preset, conversation_id, base_name,
-            slot_target=slot.get("id"),
+            slot_target=slot.get("id"), api_key=api_key,
         )
         log.info(
             "slotcache: saved %s (%d tokens, %d bytes) for conv %s%s",
