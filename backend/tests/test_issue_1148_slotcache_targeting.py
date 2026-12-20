@@ -256,13 +256,13 @@ class _Router:
                                "n_written": 4096})
 
     def install(self, monkeypatch):
-        async def _get(base, path, timeout):
+        async def _get(base, path, timeout, api_key=None):
             resp = await self.get(f"{base}{path}")
             if resp.status_code != 200:
                 raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
             return resp.json()
 
-        async def _post(base, id_slot, action, model, filename=""):
+        async def _post(base, id_slot, action, model, filename="", api_key=None):
             resp = await self.post(
                 f"{base}/slots/{id_slot}?action={action}",
                 json={"model": model, "filename": filename},
@@ -1117,7 +1117,7 @@ async def test_bootstrap_equal_size_prefix_match_with_ledger_anchor_saves(
 
     observed = _multi_slot_payload(id_task=5, n_prompts=(309, 55936))
 
-    async def get_no_bump(base, path, timeout):
+    async def get_no_bump(base, path, timeout, api_key=None):
         # Pin the observed window at read time: the fixture's POST
         # bump belongs to the save's own bookkeeping, not to the call
         # window the attribution reads.
@@ -1184,7 +1184,7 @@ async def test_bootstrap_concurrent_sibling_size_change_skips_save(
     )
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1241,7 +1241,7 @@ async def test_bootstrap_tracked_changed_alone_saves(
     post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 55936 + 900))
     grown = {"v": False}
 
-    async def get_grown(base, path, timeout):
+    async def get_grown(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if grown["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1300,7 +1300,7 @@ async def test_bootstrap_no_memory_concurrent_sibling_size_change_skips_save(
     post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1356,7 +1356,7 @@ async def test_bootstrap_no_memory_ledger_anchor_on_replaced_desk_saves(
     post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1409,7 +1409,7 @@ async def test_bootstrap_no_memory_ledger_anchor_on_other_desk_skips_save(
     post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1477,7 +1477,7 @@ async def test_bootstrap_child_replacement_drops_observations(
         }]
     }
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         if "/v1/models" in path and moved["v"]:
@@ -1543,7 +1543,7 @@ async def test_bootstrap_prior_checkpoint_anchor_with_sibling_does_not_save(
     post_window = _multi_slot_payload(id_task=5, n_prompts=(309, 56836))
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1610,7 +1610,7 @@ async def test_bootstrap_current_key_anchor_with_sibling_does_not_save(
     )
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1674,7 +1674,7 @@ async def test_bootstrap_anchor_moved_during_window_skips_save(
     )
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -1731,7 +1731,7 @@ async def test_bootstrap_anchor_desk_grew_during_window_saves(
     post_window = _multi_slot_payload(id_task=5, n_prompts=(56836, 55936))
     moved = {"v": False}
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         resp = await router.get(f"{base}{path}")
@@ -2010,7 +2010,7 @@ async def test_bootstrap_post_probe_identity_failure_skips_save(
         }]
     }
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         if "/v1/models" in path and moved["v"]:
@@ -2213,7 +2213,7 @@ async def test_bootstrap_stale_reread_cannot_launder_replacement(
     # replacement: a stale cache or a lying read.
     stale_models = _models_payload()  # args ["--port", "1"] -> old boot
 
-    async def get_moved(base, path, timeout):
+    async def get_moved(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         if "/v1/models" in path and moved["v"]:
@@ -2363,7 +2363,7 @@ async def test_bootstrap_child_swap_between_models_and_slots_reads_skips_save(
     moved = {"v": False}
     models_reads = {"n": 0}
 
-    async def get_swapped(base, path, timeout):
+    async def get_swapped(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         if "/v1/models" in path:
@@ -2586,7 +2586,7 @@ async def test_bootstrap_failed_first_reread_then_replacement_skips_save(
     models_reads = {"n": 0}
     moved = {"v": False}
 
-    async def get_swapped(base, path, timeout):
+    async def get_swapped(base, path, timeout, api_key=None):
         if "/slots?" in path:
             return post_window if moved["v"] else pre_window
         if "/v1/models" in path:

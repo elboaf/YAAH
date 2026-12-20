@@ -16,6 +16,7 @@ llama.cpp source (server-context.cpp + llama-context.cpp).
 import asyncio
 import json
 
+import httpx
 import pytest
 
 from backend.agent import slotcache as sc
@@ -868,13 +869,13 @@ class _Router:
 
     def install(self, monkeypatch):
         # _get_json's contract: status-check + unwrap to the payload.
-        async def _get(base, path, timeout):
+        async def _get(base, path, timeout, api_key=None):
             resp = await self.get(f"{base}{path}")
             if resp.status_code != 200:
                 raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
             return resp.json()
 
-        async def _post(base, id_slot, action, model, filename=""):
+        async def _post(base, id_slot, action, model, filename="", api_key=None):
             # _post_action's contract: status-check + unwrap to dict.
             resp = await self.post(
                 f"{base}/slots/{id_slot}?action={action}",
@@ -2269,7 +2270,7 @@ async def test_unloaded_cold_warmup_fails_degrades(monkeypatch, tmp_path, clean_
     _fake_chat(monkeypatch, chats, router=router)
     probe_calls = {"n": 0}
 
-    async def always_unloaded(api_base, preset):
+    async def always_unloaded(api_base, preset, api_key=None):
         probe_calls["n"] += 1
         # The child never comes up.
 
@@ -2376,7 +2377,7 @@ async def test_unloaded_preset_router_error_stays_silent(
     async def broken_get(url, **kw):
         raise sc._Degraded("router down")
 
-    async def _get(base, path, timeout):
+    async def _get(base, path, timeout, api_key=None):
         await broken_get(url)
         return {}  # pragma: no cover
 
@@ -2434,3 +2435,165 @@ async def test_resolve_call_cfg_routing_is_respected(monkeypatch, tmp_path, clea
     monkeypatch.setattr("backend.agent.config.load_config", lambda: cfg)
     resolved = mc._resolve_call_cfg(dict(cfg), "openai::gpt", "")
     assert resolved["model"] == "gpt"
+
+
+# ---------------------------------------------------------------------------
+# Router auth: every router-surface call carries the provider's api_key
+# ---------------------------------------------------------------------------
+
+
+class _AuthRouter:
+    """An httpx-level fake of a KEY-ENFORCING router: any request without
+    the bearer header gets a 401 - the live shape that silenced the whole
+    module (gate degraded: HTTP 401 for /v1/models, every turn, while the
+    chat path - which attaches the key itself - kept working)."""
+
+    KEY = "sk-router-test"
+
+    def __init__(self):
+        self.seen_headers: list[dict] = []
+        self.n_saved = 4096
+
+    def _check(self, request) -> "httpx.Response | None":
+        self.seen_headers.append(dict(request.headers))
+        if request.headers.get("authorization") != f"Bearer {self.KEY}":
+            return httpx.Response(
+                401, json={"error": {"message": "Invalid API Key",
+                                     "type": "authentication_error"}}
+            )
+        return None
+
+    def handler(self, request: "httpx.Request") -> "httpx.Response":
+        bad = self._check(request)
+        if bad is not None:
+            return bad
+        path = request.url.path
+        if path == "/v1/models":
+            return httpx.Response(200, json=_models_payload())
+        if path == "/slots":
+            # _slot_payload() is itself a LIST of slots (the router's
+            # /slots shape) - it must not be wrapped again.
+            return httpx.Response(200, json=_slot_payload())
+        if path.startswith("/slots/"):
+            return httpx.Response(
+                200, json={"id_slot": 0, "n_saved": self.n_saved,
+                           "n_written": 4096}
+            )
+        return httpx.Response(404, json={"error": "no fake route"})
+
+    def install(self, monkeypatch):
+        transport = httpx.MockTransport(self.handler)
+        real_client = httpx.AsyncClient
+
+        class _AuthedClient(real_client):
+            def __init__(self, *a, **kw):
+                kw.setdefault("transport", transport)
+                super().__init__(*a, **kw)
+
+        monkeypatch.setattr(sc.httpx, "AsyncClient", _AuthedClient)
+
+
+@pytest.fixture
+def authed_router_cfg(monkeypatch):
+    """router_cfg with a provider key - the live config's shape."""
+    cfg = {
+        "api_base": "http://h:8080/v1",
+        "api_key": _AuthRouter.KEY,
+        "model": "x2.m",
+        "reasoning_effort": "",
+        "active_provider": "llamacpp",
+        "providers": {
+            "llamacpp": {
+                "api_base": "http://h:8080/v1",
+                "api_key": _AuthRouter.KEY,
+                "model": "x2.m",
+            }
+        },
+    }
+    monkeypatch.setattr("backend.agent.config.load_config", lambda: cfg)
+    monkeypatch.setattr("backend.agent.model_client.load_config", lambda: cfg)
+
+
+@pytest.mark.asyncio
+async def test_router_calls_carry_the_provider_key(
+    monkeypatch, tmp_path, clean_env, authed_router_cfg,
+):
+    """Regression: the probe and the slot actions must send the provider's
+    api_key. A keyless router call 401s and the module silently degrades
+    off - the live failure that left every conversation uncached."""
+    import httpx
+
+    router = _AuthRouter()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=None)
+    await sc.gate(
+        model="", effort="", conversation_id=77,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # The probe ran (a loaded preset was observed) and EVERY router call
+    # carried the bearer header - never a keyless request.
+    assert router.seen_headers, "the probe never fired"
+    assert all(
+        h.get("authorization") == f"Bearer {_AuthRouter.KEY}"
+        for h in router.seen_headers
+    ), [h.get("authorization") for h in router.seen_headers]
+    # The gate reached a decision (bootstrap path), not a 401 degrade.
+    assert chats, "gate degraded before the bootstrap prefill"
+
+
+@pytest.mark.asyncio
+async def test_keyless_provider_sends_no_header(
+    monkeypatch, tmp_path, clean_env,
+):
+    """The pre-key router shape must keep working: an empty api_key sends
+    NO authorization header (the fake router above would 401 it)."""
+    import httpx
+
+    class _OpenRouter:
+        def __init__(self):
+            self.seen_headers: list[dict] = []
+
+        def handler(self, request) -> "httpx.Response":
+            self.seen_headers.append(dict(request.headers))
+            path = request.url.path
+            if path == "/v1/models":
+                return httpx.Response(200, json=_models_payload())
+            if path == "/slots":
+                return httpx.Response(200, json=[_slot_payload()])
+            return httpx.Response(404, json={"error": "no fake route"})
+
+    cfg = {
+        "api_base": "http://h:8080/v1",
+        "api_key": "",
+        "model": "x2.m",
+        "reasoning_effort": "",
+        "active_provider": "llamacpp",
+        "providers": {
+            "llamacpp": {"api_base": "http://h:8080/v1", "api_key": "",
+                         "model": "x2.m"}
+        },
+    }
+    monkeypatch.setattr("backend.agent.config.load_config", lambda: cfg)
+    monkeypatch.setattr("backend.agent.model_client.load_config", lambda: cfg)
+    router = _OpenRouter()
+    transport = httpx.MockTransport(router.handler)
+    real_client = httpx.AsyncClient
+
+    class _Patched(real_client):
+        def __init__(self, *a, **kw):
+            kw.setdefault("transport", transport)
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(sc.httpx, "AsyncClient", _Patched)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    _fake_chat(monkeypatch, [], router=None)
+    await sc.gate(
+        model="", effort="", conversation_id=78,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert router.seen_headers
+    assert all(
+        "authorization" not in h for h in router.seen_headers
+    ), "an empty key must not send a Bearer header"

@@ -265,13 +265,13 @@ class _Router:
                                "n_written": 4096})
 
     def install(self, monkeypatch):
-        async def _get(base, path, timeout):
+        async def _get(base, path, timeout, api_key=None):
             resp = await self.get(f"{base}{path}")
             if resp.status_code != 200:
                 raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
             return resp.json()
 
-        async def _post(base, id_slot, action, model, filename=""):
+        async def _post(base, id_slot, action, model, filename="", api_key=None):
             resp = await self.post(
                 f"{base}/slots/{id_slot}?action={action}",
                 json={"model": model, "filename": filename},
