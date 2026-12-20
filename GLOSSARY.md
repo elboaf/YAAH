@@ -282,7 +282,9 @@ that missed events catches up from the tape buffer over REST; the hub
 never replays.
 _Avoid_: push channel (the hub is a tail surface, not a notification
 channel); SSE (the surface is WebSocket); mirror (pre-ADR-0036 framing:
-the hub is not additive to a POST stream, it replaced it)
+the hub is not additive to a POST stream, it replaced it); the event inbox
+(a different primitive - the hub is a live-view fan-out, the inbox is a
+durable queue of agent work; they share the word "event")
 
 **Live mirror**:
 A client that is NOT initiating a run but renders it anyway: transcript
@@ -369,6 +371,46 @@ _Avoid_: post-turn save (unqualified); commit
 The hash of the tool schemas a call carries, folded into the BASE bin's identity. Chat templates render tools at the HEAD of the prompt, so a bin banked under a different tool set shares no usable prefix with the next turn — the fingerprint makes that bin's mismatch visible instead of silent.
 _Avoid_: tool hash (the fingerprint covers schemas, not names); toolset version
 
+### Always-on agents (#1251)
+
+**Event inbox**:
+The durable table of queued agent work: producers append events, and one
+drain per agent folds that agent's pending events into a single run. Inbox
+events are work, not time - they survive crashes and restarts and drain at
+the next tick or on arrival (ADR-0038).
+_Avoid_: message queue (that is the in-memory busy-target queue inside a
+live run); event bus (there is no fan-out - one drain consumes per agent);
+queue (unqualified; "the queue" means the in-memory steering queue)
+
+**Producer**:
+Anything that appends an event inbox entry: the scheduler tick (due clock
+slots and run-now), the wake bridge, and LAN/API posts aimed at agent
+conversations. Repo watchers are a named future producer (#1251), deferred.
+_Avoid_: trigger (a source fires into the inbox; the durable record is the
+event, not the trigger)
+
+**Drain**:
+The pass that folds one agent's pending inbox events into a single run:
+agent prompt, standing instructions, and a source-labeled block of the
+pending event payloads. Events leave the inbox only when that run
+completes successfully; a failed run retries in place under the global
+retry settings, up to a capped attempt count, then dead-letters.
+_Avoid_: poll (the drain is a fold into one run, not a read loop); one run
+per event (batching per agent per drain is the settled shape)
+
+**Clock slot**:
+A scheduled fire time on an agent. Missed slots are skipped silently and
+roll forward to the next future slot - never backlogged (ADR-0038). Time,
+not work.
+_Avoid_: schedule (that is the recurring rule a slot is computed from);
+slot cache (the llama.cpp KV-cache surface - unrelated names)
+
+**Steering**:
+A message folded into an in-flight run at a step boundary, so a running
+agent sees it without being interrupted. In-memory and transient: steering
+joins a run that already has a live audience and is never an inbox event.
+_Avoid_: inbox event (steering never queues work awaiting a new run);
+interrupt (steering is deliberately non-interrupting)
 ### Chat diagrams (#1140)
 
 **Diagram fence**:
