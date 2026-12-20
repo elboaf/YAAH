@@ -846,6 +846,32 @@ export async function saveImageFromUrl(src: string, fallbackName: string) {
   URL.revokeObjectURL(a.href)
 }
 
+/**
+ * Lightbox copy: put the image on the clipboard so it can be pasted into
+ * chat, mail, or an editor. Data URLs decode straight from base64; URL refs
+ * go through the same fetch the save uses, so the LAN token rides along.
+ * A data URL carries no MIME type worth preserving - PNG is the safe common
+ * denominator for the clipboard write.
+ */
+export async function copyImageFromUrl(src: string) {
+  let blob: Blob
+  if (src.startsWith('data:')) {
+    const comma = src.indexOf(',')
+    const meta = src.slice(5, comma)
+    const mime = meta.split(';')[0] || 'image/png'
+    const bytes = Uint8Array.from(atob(src.slice(comma + 1)), (c) => c.charCodeAt(0))
+    blob = new Blob([bytes], { type: mime })
+  } else {
+    const res = await fetch(src)
+    if (!res.ok) throw new Error(`${res.status}: image copy failed`)
+    blob = await res.blob()
+  }
+  if (typeof ClipboardItem === 'undefined') {
+    throw new Error('this webview has no clipboard image support')
+  }
+  await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })])
+}
+
 export const cancelAgent = (id: number) =>
   api<{ ok: boolean }>(`/api/agent/${id}/cancel`, { method: 'POST' })
 

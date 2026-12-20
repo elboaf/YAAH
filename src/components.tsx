@@ -105,6 +105,7 @@ import {
   type DetachedProcess,
   probeImageProvider,
   saveImageFromUrl,
+  copyImageFromUrl,
   getLoraCatalog,
   getInterceptorStatus,
   installInterceptor,
@@ -2400,8 +2401,9 @@ const clampPan = (v: number, max: number) => Math.min(max, Math.max(-max, v))
  * Save (#50 follow-up, the dad-session gap): the webview's native context
  * menu had no usable save/open affordance on the Linux webview, so the
  * lightbox carries an explicit Save button and a right-click menu with the
- * same action. The bytes come back through the same image URL the <img>
- * renders, so the LAN token is handled by imageUrl/remoteDeviceImageUrl.
+ * same actions plus Copy (paste the image into chat/mail/editor). The bytes
+ * come back through the same image URL the <img> renders, so the LAN token
+ * is handled by imageUrl/remoteDeviceImageUrl.
  */
 export function ImageLightbox() {
   // #1107: field selectors, same rule as PreviewModal.
@@ -2414,6 +2416,9 @@ export function ImageLightbox() {
   const [menuAt, setMenuAt] = useState({ x: 0, y: 0 })
   const [saveNote, setSaveNote] = useState<string | null>(null)
   const saveNoteTimer = useRef<number | null>(null)
+  // Copy shares the note line and the generation guard with save: a late
+  // "copied" result must not surface under a different image either.
+  const [copyBusy, setCopyBusy] = useState(false)
   // Late save results belong to the image they started on: bumped on image
   // switch and unmount so an in-flight save can never write its note under
   // a different image (CodeRabbit #1266 round).
@@ -2427,6 +2432,7 @@ export function ImageLightbox() {
     setMenuOpen(false)
     if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
     setSaveNote(null)
+    setCopyBusy(false)
     saveGeneration.current++
   }, [lightboxSrc])
 
@@ -2491,6 +2497,38 @@ export function ImageLightbox() {
       if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
       setSaveNote(`save failed — ${(e as Error).message}`)
       saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 5000)
+    }
+  }
+
+  // Copy: same URL resolution as save, but the bytes land on the clipboard
+  // (ClipboardItem) instead of a download. Failures surface on the shared
+  // note line, behind the same generation guard.
+  const copy = async () => {
+    setMenuOpen(false)
+    setCopyBusy(true)
+    const gen = ++saveGeneration.current
+    try {
+      let copySrc = src
+      if (!src.startsWith('data:')) {
+        const m = lightboxSrc.startsWith('remote-image:')
+          ? lightboxSrc.split(':')
+          : null
+        copySrc = m
+          ? remoteDeviceImageUrl(m[1], m.slice(2).join(':'))
+          : imageUrl(lightboxSrc)
+      }
+      await copyImageFromUrl(copySrc)
+      if (gen !== saveGeneration.current) return
+      if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
+      setSaveNote('copied to clipboard')
+      saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 2500)
+    } catch (e) {
+      if (gen !== saveGeneration.current) return
+      if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
+      setSaveNote(`copy failed — ${(e as Error).message}`)
+      saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 5000)
+    } finally {
+      if (gen === saveGeneration.current) setCopyBusy(false)
     }
   }
 
@@ -2643,6 +2681,15 @@ export function ImageLightbox() {
           save
         </button>
         <button
+          title="Copy the image to the clipboard (or right-click the image)"
+          aria-label="Copy image"
+          className="rounded bg-zinc-600 px-2.5 text-sm leading-6 text-white hover:bg-zinc-500 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-500 disabled:opacity-60"
+          disabled={copyBusy}
+          onClick={() => void copy()}
+        >
+          copy
+        </button>
+        <button
           title="Close (esc)"
           aria-label="Close"
           className={LIGHTBOX_BTN}
@@ -2661,8 +2708,8 @@ export function ImageLightbox() {
       ) : (
         <p className="relative z-10 mt-2 shrink-0 text-center font-mono text-[10px] text-zinc-400">
           {zoomed
-            ? 'click to fit · drag to pan · right-click to save · esc to close'
-            : 'click to zoom · right-click to save · esc to close'}
+            ? 'click to fit · drag to pan · right-click to save or copy · esc to close'
+            : 'click to zoom · right-click to save or copy · esc to close'}
         </p>
       )}
       {menuOpen &&
@@ -2699,6 +2746,14 @@ export function ImageLightbox() {
                 onClick={() => void save()}
               >
                 Save image…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#2e2e2e]"
+                onClick={() => void copy()}
+              >
+                Copy image
               </button>
               <button
                 type="button"

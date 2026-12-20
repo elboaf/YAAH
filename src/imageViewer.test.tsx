@@ -583,6 +583,63 @@ describe('the lightbox itself (#50)', () => {
     }
   })
 
+  it('right-click menu offers Copy image; picking it writes the blob to the clipboard', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      const menu = screen.getByRole('menu', { name: 'Image actions' })
+      expect(screen.getByRole('menuitem', { name: 'Copy image' })).toBeTruthy()
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+      })
+      expect(fetchSpy).toHaveBeenCalled()
+      expect(write).toHaveBeenCalledTimes(1)
+      const item = write.mock.calls[0][0][0] as unknown as { items: Record<string, Blob> }
+      expect(item.items['image/png']).toBeTruthy()
+      // The menu closed; the lightbox stays open and the note confirms.
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/copy.png')
+      expect(screen.getByRole('status').textContent).toContain('copied to clipboard')
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  it('a copy failure surfaces in the status line instead of dying silently', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy-broken.png' })
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('boom'))
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Copy image' }))
+      })
+      expect(screen.getByRole('status').textContent).toContain('copy failed')
+      // The lightbox stays open after a failed copy.
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/copy-broken.png')
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
   it('saveImageFromUrl names the file after the rel path basename', async () => {
     const fetchSpy = vi.spyOn(api, 'saveImageFromUrl')
     try {
