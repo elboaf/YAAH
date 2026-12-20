@@ -411,6 +411,32 @@ agent sees it without being interrupted. In-memory and transient: steering
 joins a run that already has a live audience and is never an inbox event.
 _Avoid_: inbox event (steering never queues work awaiting a new run);
 interrupt (steering is deliberately non-interrupting)
+
+**Follow-up timer**:
+A durable, one-shot row an agent creates to schedule its own return: it
+waits `pending`, fires by appending exactly one event into a target
+agent's inbox, and becomes `done` (or `cancelled` when pulled before
+firing). Retries and dead-lettering are the inbox's job, not the
+timer's. _Avoid_: clock slot (a slot is a recurring rule's next fire
+time, owned by the schedule; a timer is one-shot and agent-set);
+deferred question (a question parks a run waiting for an answer; a
+timer parks nothing - it schedules a future run)
+
+**Timer chain depth**:
+The generation counter a timer carries: a human-initiated run creates
+depth-0 timers; a run dispatched by a depth-0 timer may create
+depth-1 timers, up to a maximum of 5. Bounds self-sustaining timer
+chains without blocking long-horizon work. _Avoid_: recursion guard
+(the guard is the depth bound, enforced by carry-through, not a
+ban on timers from automation-dispatched runs)
+
+**Timer target**:
+The agent conversation a follow-up timer fires into. Defaults to the
+creator's own pinned conversation; cross-agent targeting is allowed -
+the event lands in the target agent's inbox and drains under the
+target's profile, while the creator's pending-timer cap is charged.
+_Avoid_: owner (the creator owns the timer row and its cap accounting;
+the target only receives the fire)
 ### Chat diagrams (#1140)
 
 **Diagram fence**:
