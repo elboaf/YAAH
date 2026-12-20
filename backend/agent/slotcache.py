@@ -683,17 +683,32 @@ def _router_base(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
 
 
-async def _get_json(base: str, path: str, timeout: float):
+def _auth(api_key: str | None) -> dict:
+    """The bearer header for the router's API key (same shape as the
+    model client's chat calls). The router surface (/v1/models, /slots)
+    enforces the provider's api_key like the chat endpoint does - a
+    keyless probe 401s and the whole module silently degrades off
+    (live shape: the gate's every probe answering "HTTP 401 for
+    /v1/models" while chat kept working, because only the chat path
+    attached the key). Empty/absent key = no header (the pre-key
+    router shape keeps working)."""
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+async def _get_json(base: str, path: str, timeout: float,
+                    api_key: str | None = None):
     import httpx as _hx
 
     async with _hx.AsyncClient() as client:
-        r = await client.get(base + path, timeout=timeout)
+        r = await client.get(base + path, timeout=timeout,
+                             headers=_auth(api_key))
     if r.status_code != 200:
         raise _Degraded(f"HTTP {r.status_code} for {path}")
     return r.json()
 
 
-async def _post_action(base: str, id_slot: int, action: str, model: str, filename: str = "") -> dict:
+async def _post_action(base: str, id_slot: int, action: str, model: str,
+                       filename: str = "", api_key: str | None = None) -> dict:
     import httpx as _hx
 
     async with _hx.AsyncClient() as client:
@@ -701,6 +716,7 @@ async def _post_action(base: str, id_slot: int, action: str, model: str, filenam
             f"{base}/slots/{id_slot}?action={action}",
             json={"model": model, "filename": filename},
             timeout=30.0,
+            headers=_auth(api_key),
         )
     if r.status_code != 200:
         raise _Degraded(f"HTTP {r.status_code} for {action}")
@@ -710,7 +726,7 @@ async def _post_action(base: str, id_slot: int, action: str, model: str, filenam
     return data
 
 
-async def _probe(api_base: str, preset: str):
+async def _probe(api_base: str, preset: str, api_key: str | None = None):
     """/v1/models + /slots, with the unloaded-model hang avoidance: the
     router's /slots never autoloads and HANGS on an unloaded preset, so
     /v1/models is consulted first and an unloaded model degrades before
@@ -721,11 +737,15 @@ async def _probe(api_base: str, preset: str):
     # 404s and silently disables the whole module).
     base = _router_base(api_base)
     try:
-        models = await _get_json(base, "/v1/models", 5.0)
+        models = await _get_json(base, "/v1/models", 5.0, api_key=api_key)
     except _Degraded:
         raise
     except Exception as e:  # noqa: BLE001
-        raise _Degraded(f"models probe failed: {e}") from e
+        # Log the exception TYPE only: a transport that rejects the
+        # request headers embeds the rejected value - potentially the
+        # provider's api_key - in the exception message, and gate()
+        # logs the _Degraded text at warning level (#1278 review).
+        raise _Degraded(f"models probe failed: {type(e).__name__}") from e
     entry = next(
         (
             m
@@ -743,9 +763,12 @@ async def _probe(api_base: str, preset: str):
         log.info("slotcache: %s not loaded (%s), skipping cache", preset, status.get("value"))
         return None
     try:
-        snapshot = await _get_json(base, f"/slots?model={preset}", 3.0)
+        snapshot = await _get_json(
+            base, f"/slots?model={preset}", 3.0, api_key=api_key
+        )
     except Exception as e:  # noqa: BLE001
-        raise _Degraded(f"slots probe failed: {e}") from e
+        # Type only, same key-leak reason as the /v1/models probe.
+        raise _Degraded(f"slots probe failed: {type(e).__name__}") from e
     if not isinstance(snapshot, list) or not snapshot:
         return None
     slots = [s for s in snapshot if isinstance(s, dict)]
@@ -813,13 +836,15 @@ def _select_slot(
 
 async def _slot_action(
     api_base: str, preset: str, id_slot: int, action: str, filename: str = "",
+    api_key: str | None = None,
 ) -> dict:
     """POST a slot action at the TARGETED slot (#1148) and remember the
     conversation's slot on success: every save/restore observation
     re-anchors the in-process memory (and the post-task id_task record
     _record_post_task writes right after carries the same slot)."""
     data = await _post_action(
-        _router_base(api_base), id_slot, action, preset, filename=filename
+        _router_base(api_base), id_slot, action, preset, filename=filename,
+        api_key=api_key,
     )
     key = _state_key(api_base, preset)
     prev = _SLOT_STATE.get(key) or {}
@@ -834,7 +859,9 @@ async def _slot_action(
         # trusts it. The next _record_post_task replaces this with the
         # full record (boot + id_task + prompt_key + slot).
         try:
-            models = await _get_json(_router_base(api_base), "/v1/models", 5.0)
+            models = await _get_json(
+                _router_base(api_base), "/v1/models", 5.0, api_key=api_key
+            )
         except Exception:  # noqa: BLE001 - no anchor without a probe
             return data
         entry = next(
@@ -851,14 +878,15 @@ async def _slot_action(
     return data
 
 
-async def _preset_not_loaded(api_base: str, preset: str) -> bool:
+async def _preset_not_loaded(api_base: str, preset: str,
+                             api_key: str | None = None) -> bool:
     """True only when the router is up and lists the preset with an
     explicit not-loaded status (live-verified vocabulary: "unloaded").
     Any other doubt (HTTP error, absent entry, bad payload) is False -
     the caller degrades exactly as before."""
     base = _router_base(api_base)
     try:
-        models = await _get_json(base, "/v1/models", 5.0)
+        models = await _get_json(base, "/v1/models", 5.0, api_key=api_key)
     except Exception:  # noqa: BLE001 - any doubt degrades
         return False
     if not isinstance(models, dict):
@@ -1160,6 +1188,7 @@ async def _gate_inner(
     if not preset or not system_prompt:
         return
     api_base = cfg["api_base"].rstrip("/")
+    api_key = cfg.get("api_key") or ""
     key = _state_key(api_base, preset)
     lock = slot_lock(api_base, preset)
     if lock.locked():
@@ -1169,7 +1198,7 @@ async def _gate_inner(
         log.info("slotcache: %s gate busy, proceeding ungated", preset)
         return
     async with lock:
-        probed = await _probe(api_base, preset)
+        probed = await _probe(api_base, preset, api_key=api_key)
         base_name = base_bin_name(api_base, preset, system_prompt, tools)
         if probed is None:
             # A router restart / idle-unload leaves the preset unloaded
@@ -1179,7 +1208,7 @@ async def _gate_inner(
             # router is merely between loads, warm the child with a tiny
             # aux prefill (llama-swap spawns on demand) and proceed into
             # the normal decision.
-            if not (await _preset_not_loaded(api_base, preset)):
+            if not (await _preset_not_loaded(api_base, preset, api_key=api_key)):
                 return
             ledger = read_ledger(api_base, preset)
             warm_bin = _warm_candidate(
@@ -1238,7 +1267,7 @@ async def _gate_inner(
             except Exception as e:  # noqa: BLE001 - degrade, never raise
                 log.warning("slotcache: warm-up failed: %s", e)
                 return
-            probed = await _probe(api_base, preset)
+            probed = await _probe(api_base, preset, api_key=api_key)
             if probed is None:
                 return
         models_entry, slot, _slots_snapshot = probed
@@ -1269,7 +1298,8 @@ async def _gate_inner(
             target_slot = slot.get("id")
             try:
                 await _post_action(
-                    _router_base(api_base), target_slot, "erase", preset
+                    _router_base(api_base), target_slot, "erase", preset,
+                    api_key=api_key,
                 )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: pre-restore erase failed: %s", e)
@@ -1295,7 +1325,7 @@ async def _gate_inner(
                     # #1148: restore onto the conversation's slot.
                     await _slot_action(
                         api_base, preset, target_slot, "restore",
-                        filename=cand,
+                        filename=cand, api_key=api_key,
                     )
                     restored = cand
                     break
@@ -1320,7 +1350,7 @@ async def _gate_inner(
                 # back afterwards.
                 recorded = await _record_post_task(
                     api_base, preset, conversation_id, base_name,
-                    slot_target=target_slot,
+                    slot_target=target_slot, api_key=api_key,
                 )
                 log.info(
                     "slotcache: conv %s restored %s (%s)%s",
@@ -1462,7 +1492,7 @@ async def _gate_inner(
             post_boot = None
             post_boot_checked = False
             try:
-                post = await _probe(api_base, preset)
+                post = await _probe(api_base, preset, api_key=api_key)
                 if post is not None:
                     post_slots = post[2]
                     boot_observed = post[1]
@@ -1516,7 +1546,8 @@ async def _gate_inner(
                 launder a replacement."""
                 try:
                     models_re = await _get_json(
-                        _router_base(api_base), "/v1/models", 5.0
+                        _router_base(api_base), "/v1/models", 5.0,
+                        api_key=api_key,
                     )
                     entry_re = next(
                         (
@@ -1587,7 +1618,8 @@ async def _gate_inner(
             # fingerprint.
             try:
                 models_resp = await _get_json(
-                    _router_base(api_base), "/v1/models", 5.0
+                    _router_base(api_base), "/v1/models", 5.0,
+                    api_key=api_key,
                 )
                 post_entry = next(
                     (
@@ -1877,7 +1909,8 @@ async def _gate_inner(
                 # placement; the BASE is saved from the OBSERVED slot,
                 # not hardcoded 0 and not the pre-call guess.
                 save_resp = await _slot_action(
-                    api_base, preset, boot_slot, "save", filename=base_name
+                    api_base, preset, boot_slot, "save", filename=base_name,
+                    api_key=api_key,
                 )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: base save %s failed: %s", base_name, e)
@@ -1907,7 +1940,7 @@ async def _gate_inner(
             _write_ledger(api_base, preset, ledger)
             recorded = await _record_post_task(
                 api_base, preset, conversation_id, base_name,
-                slot_target=boot_slot,
+                slot_target=boot_slot, api_key=api_key,
             )
             log.info(
                 "slotcache: base %s bootstrapped (%d tokens) for conv %s%s",
@@ -1998,6 +2031,7 @@ async def _refresh_post_task_inner(
     if not preset:
         return
     api_base = cfg["api_base"].rstrip("/")
+    api_key = cfg.get("api_key") or ""
     key = _state_key(api_base, preset)
     if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
         # This conversation never gated on this slot (subagent turn, busy
@@ -2011,7 +2045,9 @@ async def _refresh_post_task_inner(
         if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
             return
         prompt_key = (_SLOT_STATE.get(key) or {}).get("prompt_key")
-        await _record_post_task(api_base, preset, conversation_id, prompt_key)
+        await _record_post_task(
+            api_base, preset, conversation_id, prompt_key, api_key=api_key
+        )
 
 
 async def flush(
@@ -2087,6 +2123,7 @@ async def _flush_inner(
     if not preset:
         return
     api_base = cfg["api_base"].rstrip("/")
+    api_key = cfg.get("api_key") or ""
     key = _state_key(api_base, preset)
     if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
         # This conversation never gated on this slot (subagent turn, busy
@@ -2105,13 +2142,13 @@ async def _flush_inner(
         # pre-lock check above is then stale. Re-read fresh.
         if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
             return
-        probed = await _probe(api_base, preset)
+        probed = await _probe(api_base, preset, api_key=api_key)
         if probed is None:
             # ROUND5: one bounded retry - a transient probe blip must not
             # erase a save this turn earned (live: conv-1047's 08:13:35
             # save only survived because its gate record did).
             await asyncio.sleep(0.5)
-            probed = await _probe(api_base, preset)
+            probed = await _probe(api_base, preset, api_key=api_key)
             if probed is None:
                 return
         models_entry, slot, _slots_snapshot = probed
@@ -2249,7 +2286,9 @@ async def _flush_inner(
                 growth,
                 CONV_SAVE_MIN_TOKEN_GROWTH,
             )
-            await _record_post_task(api_base, preset, conversation_id, base_name)
+            await _record_post_task(
+                api_base, preset, conversation_id, base_name, api_key=api_key
+            )
             return
         # Round 8 (#1148 review): the save must photograph the desk
         # that served the COMPLETED main request, not whichever desk
@@ -2341,7 +2380,9 @@ async def _flush_inner(
             # match on a desk this flush just rejected (the tail
             # refresh preserves the record), and the conversation
             # would skip restoring the bin it still needs.
-            await _record_post_task(api_base, preset, conversation_id, None)
+            await _record_post_task(
+                api_base, preset, conversation_id, None, api_key=api_key
+            )
             return
         elif record_slot != slot.get("id"):
             # Round 10: no unique measurement match, and the record
@@ -2360,7 +2401,9 @@ async def _flush_inner(
             # Round 15 (finding 5): no prompt head on the retain - the
             # conversation's slot is not established, so the record
             # must not mark any desk hot for this prompt head.
-            await _record_post_task(api_base, preset, conversation_id, None)
+            await _record_post_task(
+                api_base, preset, conversation_id, None, api_key=api_key
+            )
             return
         elif measured is None and any(
             s.get("is_processing") for s in _slots_snapshot
@@ -2386,7 +2429,9 @@ async def _flush_inner(
             # Round 15 (finding 5): no prompt head on the retain - the
             # busy sibling makes every desk in the snapshot a stranger's
             # possibility, so none may be marked hot for this head.
-            await _record_post_task(api_base, preset, conversation_id, None)
+            await _record_post_task(
+                api_base, preset, conversation_id, None, api_key=api_key
+            )
             return
         # (Round 10, the bot's first shape: no unique match AND the
         # record AGREES with the probe's selection on an IDLE desk, with
@@ -2404,7 +2449,8 @@ async def _flush_inner(
             # hardcoded slot 0 - the aux completions that ran before the
             # flush park their leftovers elsewhere.
             save_resp = await _slot_action(
-                api_base, preset, slot.get("id"), "save", filename=bin_name
+                api_base, preset, slot.get("id"), "save", filename=bin_name,
+                api_key=api_key,
             )
         except (_Degraded, httpx.HTTPError) as e:
             # #965 review: the SAVE is best-effort, the bookkeeping is
@@ -2425,7 +2471,9 @@ async def _flush_inner(
             )
             save_resp = None
         if save_resp is None:
-            await _record_post_task(api_base, preset, conversation_id, base_name)
+            await _record_post_task(
+                api_base, preset, conversation_id, base_name, api_key=api_key
+            )
             log.info(
                 "slotcache: conv %s flushed bookkeeping without a checkpoint",
                 conversation_id,
@@ -2470,7 +2518,7 @@ async def _flush_inner(
         _write_ledger(api_base, preset, ledger)
         recorded = await _record_post_task(
             api_base, preset, conversation_id, base_name,
-            slot_target=slot.get("id"),
+            slot_target=slot.get("id"), api_key=api_key,
         )
         log.info(
             "slotcache: saved %s (%d tokens, %d bytes) for conv %s%s",
@@ -2484,7 +2532,7 @@ async def _flush_inner(
 
 async def _record_post_task(
     api_base: str, preset: str, conversation_id: int, prompt_key: str | None,
-    slot_target: int | None = None,
+    slot_target: int | None = None, api_key: str | None = None,
 ) -> dict | None:
     """Re-probe after a save/restore/prefill and store the volatile
     fingerprint for this conversation. Best-effort: a failed re-probe
@@ -2496,7 +2544,7 @@ async def _record_post_task(
     (the conversation's desk). The record carries it so the NEXT gate's
     probe selects the same desk (in-process memory, boot-trusted)
     instead of falling back to biggest-desk on every turn."""
-    probed = await _probe(api_base, preset)
+    probed = await _probe(api_base, preset, api_key=api_key)
     if probed is None:
         # Keep any prior record: popping it discarded the hotness
         # bookkeeping for this conversation. A stale record is harmless -
