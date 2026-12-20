@@ -437,6 +437,28 @@ the event lands in the target agent's inbox and drains under the
 target's profile, while the creator's pending-timer cap is charged.
 _Avoid_: owner (the creator owns the timer row and its cap accounting;
 the target only receives the fire)
+
+**Parked question**:
+A durable row written when any run calls `ask_user`: the question
+persists as `parked` while the run's wait is live, and survives the
+run's end or a process crash. It waits indefinitely - no timeout -
+and resolves on answer (flip to `answered`, enqueue a resume event)
+or run cancel (flip to `cancelled`). It dies with its conversation
+(FK cascade). A resumed run replays the parked run's own messages -
+the one place the fixed profile's fresh-context rule yields.
+_Avoid_: deferred question (the super-issue's feature name; the
+mechanic word in code and glossary is park); timeout (there is none -
+indefinite wait is the settled posture)
+
+**Resume event**:
+The inbox event an answer to a parked question enqueues (source
+`ask_answer`, source-ID `park:{row_id}` for dedupe): it restarts the
+agent's session with the question, the answer, and the replayed
+parked-run context as explicit prompt text. Drains are per-agent, so
+the event carries the agent id alongside the conversation.
+_Avoid_: steering (a resume starts a NEW run; steering joins a live
+one); timer fire (a timer schedules future work; a resume answers
+work already parked)
 ### Chat diagrams (#1140)
 
 **Diagram fence**:
