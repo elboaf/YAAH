@@ -2457,6 +2457,10 @@ class _AuthRouter:
         # (#1278 review: the header assertions must run AFTER the slot
         # actions actually happened, or they pass on probe traffic alone).
         self.actions: list[tuple[str, str]] = []
+        # EVERY request in order, as a path tag (#1278 review follow-up:
+        # the post-save read-back probe must be observed AFTER the flush's
+        # save, which a save count cannot establish).
+        self.calls: list[str] = []
         # The snapshot the fake child serves, mutable like _Router's:
         # _fake_chat models the aux bootstrap prefill's full-context
         # replacement by swapping it (the round-3 attribution reads the
@@ -2479,6 +2483,7 @@ class _AuthRouter:
         if bad is not None:
             return bad
         path = request.url.path
+        self.calls.append(path)
         if path == "/v1/models":
             return httpx.Response(200, json=_models_payload())
         if path == "/slots":
@@ -2584,6 +2589,19 @@ async def test_router_calls_carry_the_provider_key(
     # The flush's successful save fired (its own save action).
     saves = [f for a, f in router.actions if a == "save"]
     assert len(saves) >= 2, f"the flush save never fired: {router.actions}"
+    # The post-save read-back probe ran AFTER the flush's save: the
+    # request order must show a /v1/models + /slots pair following the
+    # last save action (a save count cannot establish the probe ran).
+    save_idx = max(
+        i for i, c in enumerate(router.calls) if c.startswith("/slots/")
+    )
+    tail = router.calls[save_idx + 1:]
+    assert "/v1/models" in tail, (
+        f"no models probe after the last slot action: {router.calls}"
+    )
+    assert "/slots" in tail, (
+        f"no slots snapshot after the last slot action: {router.calls}"
+    )
     # Every router call - probes AND actions - carried the bearer key.
     assert router.seen_headers, "no router call fired"
     assert all(
