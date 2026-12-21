@@ -3729,7 +3729,7 @@ async def run_agent(
     # continuation, not a superseding user run -- no generation stamp.
     is_wake: bool = False,
     # #1182 review round 14 (independent verification): True when a
-    # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
+    # SCHEDULED FIRE is consuming this run (scheduler.drain_agent).
     # Scheduled runs keep the tape buffer reserved by the scheduler.
     scheduled: bool = False,
     # #1223 review (Minor): the run's cancel signal, reserved by the

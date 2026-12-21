@@ -106,8 +106,10 @@ async def test_fire_relays_say_text_to_tape(fake_model, tmp_path):
         {"type": "content", "text": "Working. <say>Run finished, all green.</say>"},
         {"type": "finish"},
     ])
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    from backend.tests.test_scheduler import queue_event
+
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
 
     snapshot = sched.tape_snapshot(conv)

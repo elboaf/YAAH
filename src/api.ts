@@ -1142,11 +1142,14 @@ export const updateAgentModelEffort = (
 export const deleteAgent = (id: string) =>
   api<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
+// #1261: run-now is admission-only - the backend appends a durable inbox
+// event and returns. `queued: true` means the agent was mid-turn: the
+// press is safe (it survives a crash) and drains when the run lock frees.
 export const runAgentNow = (
   id: string,
   opts?: { oneShot?: boolean },
 ) =>
-  api<{ ok: boolean }>(
+  api<{ ok: boolean; queued?: boolean }>(
     `/api/agents/${encodeURIComponent(id)}/run${opts?.oneShot ? '?one_shot=true' : ''}`,
     { method: 'POST' },
   )

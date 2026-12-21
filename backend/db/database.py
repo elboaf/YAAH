@@ -277,6 +277,28 @@ CREATE TABLE IF NOT EXISTS agent_instructions (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- The durable agent event inbox (#1261, ADR-0038): ONE spine every
+-- trigger source produces into (scheduler tick clock slots, the wake
+-- bridge, LAN/API run-now) and the single place every run drains from.
+-- Events are work, not time slots: they survive crashes and restarts.
+-- `trust` ships now and stays unused until repo watchers land (the
+-- issue's blessing: a later ALTER is not needed).
+CREATE TABLE IF NOT EXISTS agent_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,                  -- 'slot' | 'run_now' | 'wake' | ...
+    source_id TEXT NOT NULL,               -- producer-assigned dedupe key
+    agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL,                 -- prompt text the run receives
+    state TEXT NOT NULL DEFAULT 'pending', -- pending | drained | dead
+    attempts INTEGER NOT NULL DEFAULT 0,   -- total attempts incl. the current
+    trust TEXT NOT NULL DEFAULT 'internal',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (agent_id, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_events_drain
+    ON agent_events (agent_id, state);
+
 -- One-time markers for boot passes (#132-style repairs); value = 'done'.
 CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
@@ -295,6 +317,16 @@ CREATE TABLE IF NOT EXISTS app_meta (
 # before any row is written, so a retry never duplicates a row.
 _BUSY_RETRY_ATTEMPTS = 3
 _BUSY_RETRY_DELAY_S = 0.25
+
+# #1261 decision 6: total attempts (incl. the first) before an inbox
+# event settles 'dead'. Reuses the global retry pacing story, but the cap
+# is the inbox's own: dead letters are quiet rows plus one log line.
+MAX_EVENT_ATTEMPTS = 3
+
+# #1261 decision 6: total attempts (incl. the first) before an inbox
+# event settles 'dead'. Reuses the global retry pacing story, but the cap
+# is the inbox's own: dead letters are quiet rows plus one log line.
+MAX_EVENT_ATTEMPTS = 3
 
 
 def _is_database_locked(exc: BaseException) -> bool:
@@ -2619,3 +2651,121 @@ async def delete_instruction(instruction_id: int) -> bool:
         await db.commit()
         return cur.rowcount > 0
 
+
+
+# ------------------------------------------------- agent event inbox (#1261)
+
+async def add_agent_event(
+    source: str, source_id: str, agent_id: str, payload: str,
+    trust: str = "internal",
+) -> dict:
+    """Append ONE inbox event (producer-assigned dedupe: re-appending the
+    same (agent_id, source_id) is a no-op that returns the existing row,
+    so a crashed drain replay never double-processes). The payload is
+    prompt text - it flows into the drain run as explicit prompt text and
+    never widens any other read."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO agent_events"
+            " (source, source_id, agent_id, payload, trust) VALUES (?, ?, ?, ?, ?)",
+            (source, source_id, agent_id, payload, trust),
+        )
+        await db.commit()
+        if cur.rowcount == 0:
+            cur = await db.execute(
+                "SELECT * FROM agent_events WHERE agent_id = ? AND source_id = ?",
+                (agent_id, source_id),
+            )
+            return dict(await cur.fetchone())
+        cur = await db.execute(
+            "SELECT * FROM agent_events WHERE id = ?", (cur.lastrowid,)
+        )
+        return dict(await cur.fetchone())
+
+
+async def get_agent_events(agent_id: str) -> list[dict]:
+    """Every event for an agent, oldest first (dead letters are queryable
+    rows - the quiet dead-letter surfacing is rows + log lines, no UI)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM agent_events WHERE agent_id = ? ORDER BY id", (agent_id,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_pending_events(
+    agent_id: str, max_attempts: int, oneshot: bool | None = None
+) -> list[dict]:
+    """The pending events eligible for a drain, in creation order. An event
+    that already burned `max_attempts` failed attempts is skipped: it is
+    re-claimable (a crash mid-drain must not strand it) but never drained
+    again - the drain's settle marks it `dead` instead. `oneshot` selects
+    the same batch shapes claim_pending_events uses."""
+    where = "agent_id = ? AND state = 'pending' AND attempts < ?"
+    args: list = [agent_id, max_attempts]
+    if oneshot is True:
+        where += " AND source_id LIKE 'run_now_oneshot:%'"
+    elif oneshot is False:
+        where += " AND source_id NOT LIKE 'run_now_oneshot:%'"
+    async with open_db() as db:
+        cur = await db.execute(
+            f"SELECT * FROM agent_events WHERE {where} ORDER BY id", args
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def claim_pending_events(
+    agent_id: str, oneshot: bool | None = None
+) -> list[dict]:
+    """Atomically bump the attempts of every eligible pending event and
+    return the claimed batch. The bump-before-run is the crash posture: an
+    event whose run dies mid-flight is re-drained by the next tick (its
+    attempt is already spent), and after MAX_EVENT_ATTEMPTS total attempts
+    the settle path marks the batch `dead`.
+
+    `oneshot` selects the batch shape (#1261): True claims only the
+    one_shot events (a paused agent's only drainable work), False claims
+    only the regular events, None claims everything eligible."""
+    where = "agent_id = ? AND state = 'pending' AND attempts < ?"
+    args: list = [agent_id, MAX_EVENT_ATTEMPTS]
+    if oneshot is True:
+        where += " AND source_id LIKE 'run_now_oneshot:%'"
+    elif oneshot is False:
+        where += " AND source_id NOT LIKE 'run_now_oneshot:%'"
+    async with open_db() as db:
+        cur = await db.execute(
+            f"SELECT id, attempts FROM agent_events WHERE {where}", args
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        for r in rows:
+            await db.execute(
+                "UPDATE agent_events"
+                " SET attempts = attempts + 1, updated_at = datetime('now')"
+                " WHERE id = ?",
+                (r["id"],),
+            )
+        await db.commit()
+        ids = [r["id"] for r in rows]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        cur = await db.execute(
+            f"SELECT * FROM agent_events WHERE id IN ({marks}) ORDER BY id", ids
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def settle_pending_events(event_ids: list[int], state: str) -> None:
+    """Settle a claimed batch: 'drained' once its run completes
+    successfully, 'dead' at the attempt cap (one log line per dead letter
+    is the caller's job)."""
+    if not event_ids:
+        return
+    async with open_db() as db:
+        marks = ",".join("?" * len(event_ids))
+        await db.execute(
+            f"UPDATE agent_events SET state = ?, updated_at = datetime('now')"
+            f" WHERE id IN ({marks})",
+            (state, *event_ids),
+        )
+        await db.commit()

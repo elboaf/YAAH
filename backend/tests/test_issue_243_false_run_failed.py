@@ -27,7 +27,7 @@ from backend.db.database import (
     create_conversation,
     get_agent,
 )
-from backend.tests.test_scheduler import drain_pending, make_agent
+from backend.tests.test_scheduler import drain_pending, make_agent, queue_event
 
 
 @pytest.mark.asyncio
@@ -45,8 +45,8 @@ async def test_claim_refusal_settles_error(monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error", "claim refusal is a genuine failure"
@@ -67,8 +67,8 @@ async def test_unattended_skip_run_settles_ok(monkeypatch, caplog):
         yield json.dumps({"type": "finish"}) + "\n"
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok"
@@ -95,8 +95,8 @@ async def test_non_fatal_error_event_settles_ok_and_is_logged(monkeypatch, caplo
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
     with caplog.at_level("INFO", logger="yaah.scheduler"):
-        agent = await get_agent(agent_row["id"])
-        assert await sched.fire_agent(agent) == "started"
+        await queue_event(agent_row)
+        await sched.drain_agent(agent_row["id"])
         await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok", (
@@ -123,8 +123,8 @@ async def test_fatal_error_event_still_settles_error(monkeypatch):
         }) + "\n"
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error"
@@ -144,8 +144,8 @@ async def test_unmarked_error_event_defaults_fatal(monkeypatch):
         yield json.dumps({"type": "error", "message": "boom"}) + "\n"
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error"

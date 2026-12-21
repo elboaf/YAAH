@@ -174,9 +174,10 @@ async def test_rate_limited_retry_is_quiet(monkeypatch):
     monkeypatch.setattr(loop, "run_agent", fake_run)
     monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
 
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
-    from backend.tests.test_scheduler import drain_pending
+    from backend.tests.test_scheduler import drain_pending, queue_event
+
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error_quiet", "rate-limited retry must not toast"
@@ -187,8 +188,7 @@ async def test_rate_limited_retry_is_quiet(monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run_502)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent, is_retry=True) == "started"
+    await sched.drain_agent(agent_row["id"])  # the retry drain
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error"
