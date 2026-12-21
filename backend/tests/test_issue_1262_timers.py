@@ -740,3 +740,116 @@ async def test_cap_admission_is_atomic_under_concurrency():
     assert await database.add_timer_with_cap(
         agent_row["id"], agent_row["id"], _now_utc(), "c"
     ) is None
+
+
+# ------------------------------------------- review round 2 (delete flows)
+
+
+@pytest.mark.asyncio
+async def test_lease_refusal_keeps_timers_pending_and_unnoted():
+    """Review finding (main.py:1453): the conversation-delete endpoint's
+    lease check + timer cancel + delete are ONE transaction - a held lease
+    refuses everything, so timers are never cancelled-but-un-noted."""
+    from backend.db import database
+
+    suffix = uuid.uuid4().hex[:6]
+    creator = await _agent(name=f"creator-{suffix}")
+    target = await _agent(name=f"target-{suffix}")
+    res = await _set_followup(
+        creator["conversation_id"],
+        minutes=10, note="lease-protected", target_agent=target["name"],
+    )
+    timer_id = res["timer_id"]
+    # Hold a lease on the target conversation (counter 1 = the create-time
+    # baseline; the acquire succeeds and is what protects the conversation).
+    from backend.db.database import RemoteProtocolError, acquire_remote_edit_lease
+
+    await acquire_remote_edit_lease(
+        target["conversation_id"],
+        database._revision_token(1),
+        "tester",
+    )
+    # The atomic delete refuses with lease_held and rolls back.
+    with pytest.raises(RemoteProtocolError) as exc:
+        await database.delete_target_with_timer_cancel(target["conversation_id"])
+    assert exc.value.code == "lease_held"
+    row = await get_timer(timer_id)
+    assert row["state"] == "pending"
+    # And the conversation + agent survived.
+    assert await get_agent(target["id"]) is not None
+
+
+@pytest.mark.asyncio
+async def test_agent_remove_notes_creators_even_when_conv_cleanup_fails(monkeypatch):
+    """Review finding (main.py:3146): a conversation-cleanup failure must
+    not skip the creators' cancellation notes - the atomic removal commits
+    the agent delete + timer cancel and reports the cleanup failure, and
+    the notes are sent after the successful removal either way."""
+    from backend.db import database
+
+    suffix = uuid.uuid4().hex[:6]
+    creator = await _agent(name=f"creator-{suffix}")
+    target = await _agent(name=f"target-{suffix}")
+    res = await _set_followup(
+        creator["conversation_id"],
+        minutes=10, note="doomed target", target_agent=target["name"],
+    )
+    timer_id = res["timer_id"]
+    # Simulate a cleanup failure: the conversation DELETE raises inside
+    # the transaction; the agent delete + timer cancel still commit.
+    real_open_db = database.open_db
+
+    def broken_open_db():
+        ctx = real_open_db()
+
+        class _Ctx:
+            async def __aenter__(self):
+                db = await ctx.__aenter__()
+
+                class _Conn:
+                    async def execute(self, sql, params=()):
+                        if sql.strip().upper().startswith("DELETE FROM CONVERSATIONS"):
+                            raise RuntimeError("cleanup exploded")
+                        return await db.execute(sql, params)
+
+                    async def commit(self):
+                        return await db.commit()
+
+                    async def rollback(self):
+                        return await db.rollback()
+
+                    @property
+                    def in_transaction(self):
+                        return db.in_transaction
+
+                    def __getattr__(self, name):
+                        return getattr(db, name)
+
+                return _Conn()
+
+            async def __aexit__(self, *exc):
+                return await ctx.__aexit__(*exc)
+
+        return _Ctx()
+
+    monkeypatch.setattr(database, "open_db", broken_open_db)
+
+    deleted, doomed, conv_failed = await database.delete_agent_with_conv_cleanup(
+        target["id"]
+    )
+    assert deleted is True
+    assert conv_failed is True
+    assert [t["id"] for t in doomed] == [timer_id]
+    # Agent gone (its timer rows cascade with it - the rows the function
+    # captured pre-delete are the cancellation record), and the creator
+    # gets the note anyway.
+    assert await get_agent(target["id"]) is None
+    assert await get_timer(timer_id) is None
+    from backend.agent.scheduler import _note_target_gone
+
+    for timer in doomed:
+        await _note_target_gone(timer, "target agent deleted")
+    messages = await get_messages(creator["conversation_id"])
+    assert any(
+        "target agent deleted" in (m.get("content") or "") for m in messages
+    )

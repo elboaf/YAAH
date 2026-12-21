@@ -3182,6 +3182,104 @@ async def cancel_timers_for_target_conversation(conversation_id: int) -> list[di
         return rows
 
 
+async def delete_target_with_timer_cancel(
+    conversation_id: int,
+) -> tuple[bool, list[dict]]:
+    """#1262 review: lease check + target-timer cancel + conversation
+    delete in ONE `BEGIN IMMEDIATE` transaction. The old shape committed
+    the timer cancellation before the lease check ran, so a 423 (active
+    remote edit lease) left the target's timers cancelled with no creator
+    notes and no way to restore them. Now a lease refusal rolls the whole
+    transaction back - timers stay pending, nothing is noted - and only a
+    successful commit returns the cancelled rows for notification."""
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await assert_no_active_remote_edit_lease(db, conversation_id)
+        cur = await db.execute(
+            "SELECT a.id FROM agents a WHERE a.conversation_id = ?",
+            (conversation_id,),
+        )
+        agent_ids = [r[0] for r in await cur.fetchall()]
+        rows: list[dict] = []
+        if agent_ids:
+            marks = ",".join("?" * len(agent_ids))
+            cur = await db.execute(
+                f"SELECT * FROM timers WHERE target_agent_id IN ({marks})"
+                f" AND state = 'pending'",
+                agent_ids,
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+            if rows:
+                await db.execute(
+                    f"UPDATE timers SET state = 'cancelled',"
+                    f" updated_at = datetime('now')"
+                    f" WHERE id IN ({','.join('?' * len(rows))})",
+                    [r["id"] for r in rows],
+                )
+        cur = await db.execute(
+            "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        await db.commit()
+        return cur.rowcount > 0, rows
+
+
+async def delete_agent_with_conv_cleanup(agent_id: str) -> tuple[bool, list[dict], bool]:
+    """#1262 review: the agent-removal flow's atomic core. Agent delete +
+    target-timer cancel + pinned-conversation delete share ONE
+    `BEGIN IMMEDIATE` transaction, with the lease check INSIDE it before
+    anything commits:
+
+    - lease refusal -> full rollback (agent survives, timers stay
+      pending), RemoteProtocolError propagates to the endpoint's 423;
+    - conversation cleanup failure (any error) -> the timer cancel and
+      agent delete STILL commit (the partial deletion the endpoint had
+      before this change), and the flag reports the cleanup failure so
+      the endpoint can still send the creators' cancellation notes -
+      the target agent is already gone, so a retry would 404 and the
+      notes would never be sent.
+
+    Returns (agent_deleted, cancelled_timer_rows, conv_cleanup_failed)."""
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "SELECT conversation_id FROM agents WHERE id = ?", (agent_id,)
+        )
+        agent_row = await cur.fetchone()
+        if agent_row is None:
+            await db.rollback()
+            return False, [], False
+        conv_id = agent_row["conversation_id"] or 0
+        rows: list[dict] = []
+        if conv_id:
+            # Lease guard FIRST, inside the write lock: a held lease
+            # refuses the whole removal (nothing commits).
+            await assert_no_active_remote_edit_lease(db, conv_id)
+            cur = await db.execute(
+                "SELECT * FROM timers WHERE target_agent_id = ?"
+                " AND state = 'pending'",
+                (agent_id,),
+            )
+            rows = [dict(r) for r in await cur.fetchall()]
+            if rows:
+                await db.execute(
+                    "UPDATE timers SET state = 'cancelled',"
+                    " updated_at = datetime('now')"
+                    " WHERE id IN (" + ",".join("?" * len(rows)) + ")",
+                    [r["id"] for r in rows],
+                )
+        await db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+        conv_cleanup_failed = False
+        if conv_id:
+            try:
+                await db.execute(
+                    "DELETE FROM conversations WHERE id = ?", (conv_id,)
+                )
+            except Exception:  # noqa: BLE001 - partial deletion still lands
+                conv_cleanup_failed = True
+        await db.commit()
+        return True, rows, conv_cleanup_failed
+
+
 async def reconcile_exhausted_pending_events() -> list[dict]:
     """Startup reconciliation (#1261 review): a claim bumps attempts
     BEFORE the run, so a process stop between claim and settlement leaves
