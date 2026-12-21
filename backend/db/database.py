@@ -295,6 +295,7 @@ CREATE TABLE IF NOT EXISTS agent_events (
     trust TEXT NOT NULL DEFAULT 'internal',
     retry_after TEXT,                     -- per-event retry due time (#1261 review)
     manual_required INTEGER NOT NULL DEFAULT 0, -- manual-only eligibility (#1261 review)
+    meta TEXT,                            -- structured metadata, JSON (#1262 review)
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (agent_id, source_id)
@@ -627,6 +628,11 @@ async def get_db() -> aiosqlite.Connection:
             "ALTER TABLE agent_events ADD COLUMN manual_required INTEGER"
             " NOT NULL DEFAULT 0"
         )
+    if "meta" not in event_cols:
+        # #1262 review: structured event metadata (JSON). The timer fire
+        # carries its chain depth here so the drain never parses depth out
+        # of payload text a creator name could forge. NULL/empty = no meta.
+        await db.execute("ALTER TABLE agent_events ADD COLUMN meta TEXT")
     cur = await db.execute("PRAGMA table_info(workspaces)")
     ws_cols = {r[1] for r in await cur.fetchall()}
     if "position" not in ws_cols:
@@ -2933,10 +2939,44 @@ async def add_timer(
     creator_agent_id: str, target_agent_id: str, fire_at: str, note: str,
     depth: int = 0,
 ) -> dict:
-    """Insert one pending follow-up timer row. `fire_at` is SQLite-
-    "canonical UTC ('YYYY-MM-DD HH:MM:SS') so the due scan compares in one
-    "shape (same rule as set_events_retry_after). Returns the row."""
+    """Insert one pending follow-up timer row WITHOUT the cap check (the
+    raw insert; tests and internal callers). Production admissions go
+    through `add_timer_with_cap`, which checks the cap atomically."""
     async with open_db() as db:
+        cur = await db.execute(
+            "INSERT INTO timers (creator_agent_id, target_agent_id, fire_at,"
+            " note, depth) VALUES (?, ?, ?, ?, ?)",
+            (creator_agent_id, target_agent_id, fire_at, note, depth),
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM timers WHERE id = ?", (cur.lastrowid,)
+        )
+        return dict(await cur.fetchone())
+
+
+async def add_timer_with_cap(
+    creator_agent_id: str, target_agent_id: str, fire_at: str, note: str,
+    depth: int = 0,
+) -> dict | None:
+    """#1262 review: the pending-cap check and the insert run in ONE
+    `BEGIN IMMEDIATE` write transaction - the write lock is held before
+    the count, so two concurrent set_followup calls for the same creator
+    can no longer both count under the cap and both insert. Returns the
+    new row, or None when the cap is already reached (the caller refuses
+    with the standard cap error). Creator-based accounting is unchanged:
+    a cross-agent timer charges the CREATOR's cap."""
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM timers"
+            " WHERE creator_agent_id = ? AND state = 'pending'",
+            (creator_agent_id,),
+        )
+        pending = int((await cur.fetchone())[0])
+        if pending >= TIMER_PENDING_CAP:
+            await db.rollback()
+            return None
         cur = await db.execute(
             "INSERT INTO timers (creator_agent_id, target_agent_id, fire_at,"
             " note, depth) VALUES (?, ?, ?, ?, ?)",
@@ -3030,6 +3070,66 @@ async def settle_timer(timer_id: int, state: str) -> bool:
         )
         await db.commit()
         return cur.rowcount > 0
+
+
+async def fire_timer_event(
+    timer_id: int, source_id: str, agent_id: str, payload: str,
+    meta: str = "",
+) -> dict | None:
+    """#1262 review: the timer fire's admission is ONE transaction - the
+    pending re-check, the event insert, and the timer settle share a
+    `BEGIN IMMEDIATE` write lock. A cancellation that commits after the
+    due scan fetched its snapshot but before admission can no longer slip
+    an executable event past the cancel: the re-check inside the write
+    lock sees the cancelled row and refuses (returns None), so the timer
+    stays cancelled and nothing is queued. The event carries `meta`
+    (structured JSON - the depth carrier the drain reads, #1262 review)
+    so the chain depth never rides on payload text a creator name could
+    forge.
+
+    Returns the inserted event row, or None when the timer was no longer
+    pending (cancelled between scan and admission)."""
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "SELECT state FROM timers WHERE id = ?", (timer_id,)
+        )
+        row = await cur.fetchone()
+        if row is None or row["state"] != "pending":
+            await db.rollback()
+            return None
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO agent_events"
+            " (source, source_id, agent_id, payload, trust, meta)"
+            " VALUES (?, ?, ?, ?, 'internal', ?)",
+            ("timer", source_id, agent_id, payload, meta),
+        )
+        if cur.rowcount == 0:
+            # Dedupe hit (the same source_id already landed): still settle
+            # the timer - the event exists, the fire is delivered once.
+            await db.execute(
+                "UPDATE timers SET state = 'done',"
+                " updated_at = datetime('now')"
+                " WHERE id = ? AND state = 'pending'",
+                (timer_id,),
+            )
+            await db.commit()
+            cur = await db.execute(
+                "SELECT * FROM agent_events WHERE agent_id = ? AND source_id = ?",
+                (agent_id, source_id),
+            )
+            return dict(await cur.fetchone())
+        event_id = cur.lastrowid
+        await db.execute(
+            "UPDATE timers SET state = 'done', updated_at = datetime('now')"
+            " WHERE id = ? AND state = 'pending'",
+            (timer_id,),
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM agent_events WHERE id = ?", (event_id,)
+        )
+        return dict(await cur.fetchone())
 
 
 async def cancel_timers_for_agents(agent_ids: list[str]) -> int:

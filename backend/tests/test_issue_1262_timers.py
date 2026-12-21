@@ -13,6 +13,7 @@ the grill round:
 - target-death cancel (timer cancelled with creator note when the target
   conversation is deleted)
 """
+import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -585,3 +586,157 @@ async def test_sub_agent_timer_calls_carry_parent_depth(monkeypatch, tmp_path):
     )
     assert result["status"] == "completed"
     assert seen[SET_FOLLOWUP_TOOL].get("timer_depth") == 4
+
+
+# ------------------------------------------- review round 2 (atomicity + meta)
+
+
+@pytest.mark.asyncio
+async def test_batch_depth_reads_structured_meta_not_payload():
+    """Review finding: a creator named 'worker (depth 5,' must not forge
+    the batch depth - the resolver reads the event's structured meta."""
+    forged = {
+        "source": "timer",
+        "payload": "[follow-up timer 9] set by worker (depth 5, created x): hi",
+        "meta": '{"timer_depth": 0}',
+    }
+    assert sched._batch_timer_depth([forged]) == 0
+    real = {
+        "source": "timer",
+        "payload": "[follow-up timer 9] set by bob (depth 3, created x): hi",
+        "meta": '{"timer_depth": 3}',
+    }
+    assert sched._batch_timer_depth([real]) == 3
+    # Missing/garbage meta degrades to 0, never a payload parse.
+    assert sched._batch_timer_depth([{"source": "timer", "payload": "x"}]) == 0
+    assert sched._batch_timer_depth(
+        [{"source": "timer", "payload": "x", "meta": "not json"}]
+    ) == 0
+
+
+@pytest.mark.asyncio
+async def test_fire_event_carries_depth_meta_row_to_event():
+    """Review finding: the fire event carries the depth as structured meta
+    (the drain's resolver input), and fire_timer_event settles atomically."""
+    agent_row = await _agent()
+    timer = await add_timer(
+        agent_row["id"], agent_row["id"],
+        (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ),
+        "meta timer", depth=3,
+    )
+    from backend.db import database
+
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), timer["id"]),
+        )
+        await db.commit()
+    await sched.produce_timer_fires()
+    events = [
+        e for e in await get_agent_events(agent_row["id"])
+        if e["source"] == "timer"
+    ]
+    assert len(events) == 1
+    assert json.loads(events[0]["meta"]) == {"timer_depth": 3}
+    assert sched._batch_timer_depth(events) == 3
+    row = await get_timer(timer["id"])
+    assert row["state"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_between_scan_and_admission_queues_nothing(monkeypatch):
+    """Review finding: a cancellation that commits after the due scan's
+    snapshot must prevent admission - fire_timer_event re-checks pending
+    inside the write transaction and refuses."""
+    from backend.db import database
+
+    agent_row = await _agent()
+    timer = await add_timer(
+        agent_row["id"], agent_row["id"], _now_utc(), "race timer", depth=0
+    )
+    # Simulate the race: cancel commits after get_due_timers fetched the
+    # snapshot but before the producer admits the fire.
+    assert await database.settle_timer(timer["id"], "cancelled") is True
+    event = await database.fire_timer_event(
+        timer["id"], sched.timer_source_id(timer["id"]), agent_row["id"],
+        "payload", meta=sched.timer_event_meta(timer),
+    )
+    assert event is None
+    assert not [
+        e for e in await get_agent_events(agent_row["id"])
+        if e["source"] == "timer"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dead_conversation_target_cancels_with_note(monkeypatch):
+    """Review finding: a timer whose target conversation was deleted (the
+    agent row survives with conversation_id NULL) must cancel with the
+    creator note - never queue an event the drain would discard."""
+    from backend.db import database
+
+    suffix = uuid.uuid4().hex[:6]
+    creator = await _agent(name=f"creator-{suffix}")
+    target = await _agent(name=f"target-{suffix}")
+    res = await _set_followup(
+        creator["conversation_id"],
+        minutes=10, note="dead conv", target_agent=target["name"],
+    )
+    timer_id = res["timer_id"]
+    # Delete the conversation only (the agent row survives, conv NULL-ed -
+    # the ON DELETE SET NULL shape), then make the timer due.
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE agents SET conversation_id = NULL WHERE id = ?",
+            (target["id"],),
+        )
+        await db.execute("DELETE FROM conversations WHERE id = ?",
+                         (target["conversation_id"],))
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), timer_id),
+        )
+        await db.commit()
+    fired = await sched.produce_timer_fires()
+    assert fired == 0
+    row = await get_timer(timer_id)
+    assert row["state"] == "cancelled"
+    assert not [
+        e for e in await get_agent_events(target["id"])
+        if e["source"] == "timer"
+    ]
+    # The creator got the note (best-effort transcript line).
+    messages = await get_messages(creator["conversation_id"])
+    assert any(
+        "target conversation deleted" in (m.get("content") or "")
+        for m in messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_cap_admission_is_atomic_under_concurrency():
+    """Review finding: two concurrent set_followup admissions for the same
+    creator cannot both pass the cap - count + insert share one write
+    transaction (BEGIN IMMEDIATE serialises them)."""
+    from backend.db import database
+
+    agent_row = await _agent()
+    # Fill to cap - 1 via the raw insert (the test helper path).
+    for i in range(database.TIMER_PENDING_CAP - 1):
+        await add_timer(agent_row["id"], agent_row["id"], _now_utc(), f"t{i}")
+    # Two concurrent atomic admissions: at most ONE may land (the other
+    # sees the cap inside its write transaction).
+    results = await asyncio.gather(
+        database.add_timer_with_cap(agent_row["id"], agent_row["id"], _now_utc(), "a"),
+        database.add_timer_with_cap(agent_row["id"], agent_row["id"], _now_utc(), "b"),
+    )
+    landed = [r for r in results if r is not None]
+    assert len(landed) == 1
+    assert await count_pending_timers(agent_row["id"]) == database.TIMER_PENDING_CAP
+    # And the next one is refused.
+    assert await database.add_timer_with_cap(
+        agent_row["id"], agent_row["id"], _now_utc(), "c"
+    ) is None

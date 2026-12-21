@@ -3886,15 +3886,10 @@ async def _set_followup_executor(
                 "minutes - refused. The run continues."
             )
         }
-    pending = await database.count_pending_timers(creator["id"])
-    if pending >= database.TIMER_PENDING_CAP:
-        return {
-            "error": (
-                f"Cap reached: {database.TIMER_PENDING_CAP} pending timers "
-                "per agent. Cancel one with cancel_timer or wait for one to "
-                "fire - refused. The run continues."
-            )
-        }
+    # #1262 review: the cap check is NOT done here anymore - the admission
+    # (count + insert) runs atomically inside add_timer_with_cap, so two
+    # concurrent set_followup calls for the same creator cannot both pass
+    # the cap. A None row means the cap was reached inside the transaction.
     # Chain depth (decision 4): the harness injects the run's timer depth
     # (timer_depth kwarg, from the fire event that dispatched the run); a
     # human-initiated run carries 0.
@@ -3911,15 +3906,24 @@ async def _set_followup_executor(
     fire_at = (
         datetime.now(timezone.utc) + timedelta(minutes=minutes)
     ).strftime("%Y-%m-%d %H:%M:%S")
-    row = await database.add_timer(
+    row = await database.add_timer_with_cap(
         creator["id"], target["id"], fire_at, note, depth=depth
     )
+    if row is None:
+        return {
+            "error": (
+                f"Cap reached: {database.TIMER_PENDING_CAP} pending timers "
+                "per agent. Cancel one with cancel_timer or wait for one to "
+                "fire - refused. The run continues."
+            )
+        }
+    pending = await database.count_pending_timers(creator["id"])
     return {
         "timer_id": row["id"],
         "fire_at": row["fire_at"],
         "depth": depth,
         "target_agent": target["name"] or target["id"],
-        "pending_timers": pending + 1,
+        "pending_timers": pending,
     }
 
 

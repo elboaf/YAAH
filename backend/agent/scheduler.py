@@ -33,6 +33,7 @@ from backend.db.database import (
     MAX_EVENT_ATTEMPTS,
     add_agent_event,
     claim_pending_events,
+    fire_timer_event,
     get_agent,
     get_due_timers,
     get_pending_events,
@@ -635,14 +636,25 @@ def timer_source_id(timer_id: int) -> str:
 
 def timer_fire_payload(timer: dict, creator: dict | None) -> str:
     """The fire event's prompt text (#1262 decision 7): source label + note +
-    timer id/created_at, and the chain depth carried row -> event so a
-    dispatched run can carry depth further down the chain."""
+    timer id/created_at. The chain depth ALSO rides as structured event
+    metadata (`timer_event_meta`) - the payload text is creator-influenced
+    (the name renders in it) and is never parsed for depth."""
     creator_name = (creator or {}).get("name") or (creator or {}).get("id") or "?"
     return (
         f"[follow-up timer {timer['id']}] set by {creator_name} "
         f"(depth {timer['depth']}, created {timer['created_at']}):\n"
         f"{timer['note']}"
     )
+
+
+def timer_event_meta(timer: dict) -> str:
+    """The structured metadata a timer fire event carries (#1262 review):
+    JSON with the chain depth as a number. The drain's batch-depth
+    resolver reads THIS field, so a creator name containing "(depth 5,"
+    cannot forge the batch depth."""
+    import json
+
+    return json.dumps({"timer_depth": int(timer.get("depth") or 0)})
 
 
 async def produce_timer_fires() -> int:
@@ -676,14 +688,29 @@ async def produce_timer_fires() -> int:
                 .strftime("%Y-%m-%d %H:%M:%S"),
             )
             continue
+        if not conv_id or await get_conversation_meta(conv_id) is None:
+            # #1262 review: the target has NO live conversation - deleted
+            # after the timer was created (the FK's SET NULL leaves
+            # conversation_id NULL, or a stale id points at a gone row).
+            # Cancel like a dead target: the creator gets the note, never
+            # an event the drain would discard when it disables the agent.
+            await settle_timer(timer["id"], "cancelled")
+            await _note_target_gone(timer, "target conversation deleted")
+            continue
         creator = await get_agent(timer["creator_agent_id"])
-        event = await add_agent_event(
-            "timer", timer_source_id(timer["id"]), target_id,
+        # #1262 review: admission is ONE transaction (pending re-check +
+        # event insert + settle share the write lock), so a cancellation
+        # committing after the due scan can no longer slip an executable
+        # event past the cancel. The depth rides as structured meta.
+        event = await fire_timer_event(
+            timer["id"], timer_source_id(timer["id"]), target_id,
             timer_fire_payload(timer, creator),
+            meta=timer_event_meta(timer),
         )
-        # Fire appends ONE inbox event and flips to done (decision 5); the
-        # inbox owns retries and dead-lettering from here.
-        await settle_timer(timer["id"], "done")
+        if event is None:
+            # Cancelled between the scan and admission: nothing queued,
+            # nothing to note (the canceller owns the notification).
+            continue
         fired += 1
         log.info(
             "timer %s fired into agent %s inbox (event %s, depth %d)",
@@ -784,17 +811,23 @@ async def _drain_prompt(agent: dict, events: list[dict]) -> str:
 
 def _batch_timer_depth(events: list[dict]) -> int:
     """The timer chain depth a drain batch runs at (#1262 decision 4): the
-    maximum depth carried by any timer event in the batch (the payload
-    carries "(depth N, ...)"), 0 when the batch holds no timer event."""
-    import re
+    maximum depth carried by any timer event in the batch, 0 when the
+    batch holds no timer event. The depth is read from the event's
+    STRUCTURED meta field (#1262 review) - never parsed from the payload
+    text, which a creator name like "worker (depth 5," could forge."""
+    import json
 
     depth = 0
     for e in events:
         if e.get("source") != "timer":
             continue
-        m = re.search(r"\(depth (\d+),", str(e.get("payload") or ""))
-        if m:
-            depth = max(depth, int(m.group(1)))
+        try:
+            meta = json.loads(str(e.get("meta") or "")) if e.get("meta") else {}
+        except (TypeError, ValueError):
+            meta = {}
+        d = meta.get("timer_depth")
+        if isinstance(d, int):
+            depth = max(depth, d)
     return depth
 
 
