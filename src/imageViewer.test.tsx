@@ -755,6 +755,103 @@ describe('the lightbox itself (#50)', () => {
     }
   })
 
+  // #1277 round: busy-state cleanup must not depend on the shared
+  // saveGeneration - a Save click while a copy is in flight used to strand
+  // the toolbar Copy button disabled.
+  it('a Save click during an in-flight copy still re-enables the toolbar Copy button', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      // Hold every fetch open so the copy (and the Save that follows) stay
+      // in flight; release them all at the end.
+      const resolvers: Array<() => void> = []
+      fetchSpy.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolvers.push(() =>
+              resolve(
+                new Response(new Uint8Array([9]), {
+                  headers: { 'content-type': 'image/png' },
+                }),
+              ),
+            )
+          }),
+      )
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      const toolbarCopy = screen.getByRole('button', { name: 'Copy image' }) as HTMLButtonElement
+      expect(toolbarCopy.disabled).toBe(true)
+      // Save from the toolbar: it advances the shared generation. (The menu
+      // is closed while the copy is in flight, and a disabled button cannot
+      // be clicked, so the toolbar is the reliable path.)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      // Both parked fetches resolve; the copy's busy cleanup runs on the
+      // copy's own generation, so the button must be usable again.
+      resolvers.forEach((r) => r())
+      await act(async () => {
+        // The copy needs several microtask turns to run its finally block.
+        for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0))
+      })
+      expect((screen.getByRole('button', { name: 'Copy image' }) as HTMLButtonElement).disabled).toBe(false)
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  // #1277 round: the menu clamps against its full rendered height, so the
+  // Close row stays on-screen when right-clicking near the bottom edge.
+  it('the menu clamps its top against the measured menu height', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // jsdom reports offsetHeight 0; the clamp falls back to the 80px reserve.
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 300 })
+    fireEvent.contextMenu(scrim, { clientX: 10, clientY: 290 })
+    const menu = screen.getByRole('menu', { name: 'Image actions' })
+    expect(menu.style.top).toBe('220px')
+    // With a measured height the clamp uses it instead of the 80px reserve:
+    // Esc dismisses only the menu (Close would close the lightbox). The menu
+    // is a fresh node per open, so the height stub goes on the prototype.
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 'Escape' })
+    })
+    const offsetDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.getAttribute('role') === 'menu' ? 110 : 0
+      },
+    })
+    fireEvent.contextMenu(scrim, { clientX: 10, clientY: 290 })
+    const menu2 = screen.getByRole('menu', { name: 'Image actions' })
+    expect(menu2.style.top).toBe('190px')
+    if (offsetDesc) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', offsetDesc)
+    else Reflect.deleteProperty(HTMLElement.prototype, 'offsetHeight')
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 768 })
+  })
+
   it('saveImageFromUrl names the file after the rel path basename', async () => {
     const fetchSpy = vi.spyOn(api, 'saveImageFromUrl')
     try {

@@ -2419,10 +2419,18 @@ export function ImageLightbox() {
   // Copy shares the note line and the generation guard with save: a late
   // "copied" result must not surface under a different image either.
   const [copyBusy, setCopyBusy] = useState(false)
+  // Busy-state cleanup gets its OWN identity (CodeRabbit #1277): Save
+  // advancing the shared saveGeneration must not strand the toolbar Copy
+  // button disabled - the note ordering stays on the shared generation.
+  const copyGeneration = useRef(0)
   // Late save results belong to the image they started on: bumped on image
   // switch and unmount so an in-flight save can never write its note under
   // a different image (CodeRabbit #1266 round).
   const saveGeneration = useRef(0)
+  // The menu's measured height for the viewport clamp (#1277): three rows
+  // exceed the 80px reservation, so the Close row could clip off-screen.
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const [menuHeight, setMenuHeight] = useState(80)
 
   // Any (re)open resets to fit — a stale zoom from a previous image must not
   // carry into the next one. The menu and save note are per-image state too.
@@ -2434,12 +2442,14 @@ export function ImageLightbox() {
     setSaveNote(null)
     setCopyBusy(false)
     saveGeneration.current++
+    copyGeneration.current++
   }, [lightboxSrc])
 
   // Unmount cleanup for the save-note auto-clear timer.
   useEffect(
     () => () => {
       saveGeneration.current++
+      copyGeneration.current++
       if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
     },
     [],
@@ -2451,6 +2461,15 @@ export function ImageLightbox() {
   useEffect(() => {
     if (zoom === 0) setPan({ x: 0, y: 0 })
   }, [zoom])
+
+  // Measure the open menu's real height for the viewport clamp (#1277):
+  // the three rows render taller than the old 80px reservation, and the
+  // body cannot scroll to expose a clipped Close row.
+  useLayoutEffect(() => {
+    if (menuOpen && menuRef.current) {
+      setMenuHeight(menuRef.current.offsetHeight || 80)
+    }
+  }, [menuOpen])
 
   // Esc closes (menu first if it is open), matching PreviewModal and the
   // dialog shells. The callback lives above the early return so hook order
@@ -2506,7 +2525,10 @@ export function ImageLightbox() {
   const copy = async () => {
     setMenuOpen(false)
     setCopyBusy(true)
+    // The note guard stays shared with save; the busy cleanup uses the
+    // copy's own identity so a Save click cannot strand the button.
     const gen = ++saveGeneration.current
+    const copyGen = ++copyGeneration.current
     try {
       let copySrc = src
       if (!src.startsWith('data:')) {
@@ -2520,7 +2542,7 @@ export function ImageLightbox() {
       // The generation guard runs at the clipboard boundary too (CodeRabbit
       // #1277): a copy superseded by a newer one must not land on the
       // clipboard after the newer one, even if it finishes later.
-      await copyImageFromUrl(copySrc, () => gen === saveGeneration.current)
+      await copyImageFromUrl(copySrc, () => copyGen === copyGeneration.current)
       if (gen !== saveGeneration.current) return
       if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
       setSaveNote('copied to clipboard')
@@ -2531,7 +2553,7 @@ export function ImageLightbox() {
       setSaveNote(`copy failed — ${(e as Error).message}`)
       saveNoteTimer.current = window.setTimeout(() => setSaveNote(null), 5000)
     } finally {
-      if (gen === saveGeneration.current) setCopyBusy(false)
+      if (copyGen === copyGeneration.current) setCopyBusy(false)
     }
   }
 
@@ -2734,12 +2756,21 @@ export function ImageLightbox() {
               }}
             />
             <div
+              ref={menuRef}
               role="menu"
               aria-label="Image actions"
               className="fixed z-50 min-w-32 rounded border border-zinc-700 bg-zinc-800 py-1 shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)]"
               style={{
                 left: Math.min(menuAt.x, (typeof window !== 'undefined' ? window.innerWidth : 1024) - 160),
-                top: Math.min(menuAt.y, (typeof window !== 'undefined' ? window.innerHeight : 768) - 80),
+                // Clamp against the menu's FULL rendered height (CodeRabbit
+                // #1277): three rows exceed the old 80px reservation, so the
+                // Close row could clip off-screen near the bottom edge. The
+                // measured height (useLayoutEffect below) keeps the first
+                // render's 80px fallback for the unmounted case.
+                top: Math.min(
+                  menuAt.y,
+                  (typeof window !== 'undefined' ? window.innerHeight : 768) - menuHeight,
+                ),
               }}
             >
               <button
