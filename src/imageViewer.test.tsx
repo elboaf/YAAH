@@ -640,6 +640,121 @@ describe('the lightbox itself (#50)', () => {
     }
   })
 
+  // #1277 round: Chromium webviews reject non-PNG clipboard writes, so a JPEG
+  // must be re-encoded to PNG before the write (createImageBitmap -> canvas).
+  it('a non-PNG image is converted to PNG before the clipboard write', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.jpg' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/jpeg' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    // jsdom has no canvas: stub the conversion primitives.
+    const pngBlob = new Blob([new Uint8Array([1])], { type: 'image/png' })
+    vi.stubGlobal('createImageBitmap', async () => ({
+      width: 2,
+      height: 2,
+      close: () => {},
+    }))
+    const drawImage = vi.fn()
+    const toBlob = vi.fn((cb: (b: Blob | null) => void) => cb(pngBlob))
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(toBlob)
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+      })
+      expect(fetchSpy).toHaveBeenCalled()
+      expect(drawImage).toHaveBeenCalled()
+      expect(write).toHaveBeenCalledTimes(1)
+      const item = write.mock.calls[0][0][0] as unknown as { items: Record<string, Blob> }
+      expect(item.items['image/png']).toBe(pngBlob)
+      expect(screen.getByRole('status').textContent).toContain('copied to clipboard')
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  // #1277 round: the supersession guard must stop the write itself, not just
+  // the notice - a slow copy A superseded by B must never land on the
+  // clipboard after B.
+  it('a superseded copy never reaches the clipboard', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      // Hold the fetch open so the copy stays in flight.
+      let releaseFetch!: () => void
+      fetchSpy.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            releaseFetch = () =>
+              resolve(
+                new Response(new Uint8Array([9]), {
+                  headers: { 'content-type': 'image/png' },
+                }),
+              )
+          }),
+      )
+      // Start the copy while the menu is open - it parks on the held fetch.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      // Re-open the menu and Save: Save advances saveGeneration, superseding
+      // the in-flight copy. (A pointerdown inside the portal closes the menu,
+      // so the menu must be re-opened for the second item.)
+      await act(async () => {
+        fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Save image…' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      // The copy's fetch now resolves - but the guard must have stopped it
+      // before the clipboard write.
+      releaseFetch()
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      expect(write).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
   it('saveImageFromUrl names the file after the rel path basename', async () => {
     const fetchSpy = vi.spyOn(api, 'saveImageFromUrl')
     try {

@@ -2517,7 +2517,10 @@ export function ImageLightbox() {
           ? remoteDeviceImageUrl(m[1], m.slice(2).join(':'))
           : imageUrl(lightboxSrc)
       }
-      await copyImageFromUrl(copySrc)
+      // The generation guard runs at the clipboard boundary too (CodeRabbit
+      // #1277): a copy superseded by a newer one must not land on the
+      // clipboard after the newer one, even if it finishes later.
+      await copyImageFromUrl(copySrc, () => gen === saveGeneration.current)
       if (gen !== saveGeneration.current) return
       if (saveNoteTimer.current) window.clearTimeout(saveNoteTimer.current)
       setSaveNote('copied to clipboard')

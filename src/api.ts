@@ -846,14 +846,35 @@ export async function saveImageFromUrl(src: string, fallbackName: string) {
   URL.revokeObjectURL(a.href)
 }
 
+/** Re-encode any image blob as PNG for the clipboard write: Chromium-based
+ *  webviews reject image types other than PNG on write ("not supported on
+ *  write"), so a JPEG attachment would fail to copy. createImageBitmap on the
+ *  fetched blob (not an <img> src) keeps the canvas untainted even for
+ *  cross-origin URLs. CodeRabbit #1277 round. */
+async function toPngBlob(blob: Blob): Promise<Blob> {
+  const bmp = await createImageBitmap(blob)
+  const canvas = document.createElement('canvas')
+  canvas.width = bmp.width
+  canvas.height = bmp.height
+  canvas.getContext('2d')?.drawImage(bmp, 0, 0)
+  bmp.close?.()
+  const out = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, 'image/png'),
+  )
+  if (!out) throw new Error('png conversion failed')
+  return out
+}
+
 /**
  * Lightbox copy: put the image on the clipboard so it can be pasted into
  * chat, mail, or an editor. Data URLs decode straight from base64; URL refs
  * go through the same fetch the save uses, so the LAN token rides along.
- * A data URL carries no MIME type worth preserving - PNG is the safe common
- * denominator for the clipboard write.
+ * Only PNG is written: anything else is re-encoded first, and the write is
+ * keyed image/png. `isLatest` (when given) is re-checked right before the
+ * write: a copy superseded by a newer one must not land on the clipboard
+ * afterwards - the caller's generation guard only covers the notice.
  */
-export async function copyImageFromUrl(src: string) {
+export async function copyImageFromUrl(src: string, isLatest?: () => boolean) {
   let blob: Blob
   if (src.startsWith('data:')) {
     const comma = src.indexOf(',')
@@ -866,10 +887,17 @@ export async function copyImageFromUrl(src: string) {
     if (!res.ok) throw new Error(`${res.status}: image copy failed`)
     blob = await res.blob()
   }
+  if (isLatest && !isLatest()) {
+    throw new Error('copy superseded by a newer copy')
+  }
+  if (blob.type !== 'image/png') blob = await toPngBlob(blob)
   if (typeof ClipboardItem === 'undefined') {
     throw new Error('this webview has no clipboard image support')
   }
-  await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })])
+  if (isLatest && !isLatest()) {
+    throw new Error('copy superseded by a newer copy')
+  }
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
 }
 
 export const cancelAgent = (id: number) =>
