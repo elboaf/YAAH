@@ -34,6 +34,74 @@ def test_prompt_encodes_the_adversarial_audit_rules():
     assert '"passed"' in system and '"nextAction"' in system
 
 
+# ------------------------------------------------- checklist audit block (#1276)
+
+def test_prompt_adds_checklist_block_when_items_present():
+    msgs = verify.format_verification_prompt(
+        "Fix bug A",
+        "did stuff",
+        [
+            {"content": "Pause the video", "status": "pending", "priority": "high"},
+            {"content": "Close the tab", "status": "completed", "priority": "low"},
+        ],
+    )
+    user = msgs[1]["content"]
+    assert "<checklist>" in user
+    assert "- [pending] Pause the video" in user
+    assert "- [completed] Close the tab" in user
+    # the block frames itself as untrusted data with the evidence rule
+    assert "UNTRUSTED" in msgs[0]["content"] or "untrusted" in msgs[0]["content"].lower()
+    assert "CONCRETE transcript evidence" in user or "CONCRETE transcript" in msgs[0]["content"]
+
+
+def test_prompt_without_checklist_is_unchanged():
+    # An empty / absent checklist adds no block - the #844 prompt shape stays
+    # byte-identical (prefix stability, no cost for checklists that never ran).
+    base = verify.format_verification_prompt("Fix bug A", "did stuff")
+    empty = verify.format_verification_prompt("Fix bug A", "did stuff", [])
+    assert base == empty
+    assert "<checklist>" not in base[1]["content"]
+
+
+def test_prompt_checklist_skips_malformed_items():
+    msgs = verify.format_verification_prompt(
+        "o", "t",
+        [{"content": "ok item", "status": "pending", "priority": "low"},
+         {"content": "", "status": "pending", "priority": "low"},
+         "not a dict", None],
+    )
+    assert "- [pending] ok item" in msgs[1]["content"]
+    assert msgs[1]["content"].count("\n- [") == 1
+
+
+def test_parse_extracts_owed_items():
+    r = verify.parse_verification_result(
+        '{"passed": false, "reason": "owed", "nextAction": "pause it",'
+        ' "owedItems": ["Pause the video", "Close the tab"]}'
+    )
+    assert r["passed"] is False
+    assert r["owedItems"] == ["Pause the video", "Close the tab"]
+
+
+def test_parse_owed_items_absent_by_default():
+    r = verify.parse_verification_result('{"passed": true, "reason": "ok", "nextAction": ""}')
+    assert "owedItems" not in r
+
+
+def test_parse_owed_items_coerces_string_and_caps():
+    r = verify.parse_verification_result(
+        '{"passed": false, "reason": "owed", "nextAction": "x",'
+        ' "owedItems": "Pause the video"}'
+    )
+    assert r["owedItems"] == ["Pause the video"]
+    big = [f"item {i}" for i in range(50)]
+    r2 = verify.parse_verification_result(
+        '{"passed": false, "reason": "x", "nextAction": "y",'
+        ' "owedItems": [' + ",".join(f'"{s}"' for s in big) + "]}"
+    )
+    assert len(r2["owedItems"]) == verify._MAX_OWED_ITEMS
+
+
 # ----------------------------------------------------------------- parsing
 
 def test_parse_bare_json_verdict():

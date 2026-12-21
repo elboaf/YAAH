@@ -275,6 +275,51 @@ def _build_verifier_transcript(
     return "\n".join(parts)
 
 
+async def _load_session_checklist(conversation_id: int) -> list[dict]:
+    """#1276: re-read the durable TodoWrite checklist from the conversation
+    row for the completion verifier.
+
+    The turn-start snapshot (`session_todos`, loaded once at the top of the
+    run) misses TodoWrite calls made during the turn itself, and the audit
+    must respect the agent's own status transitions - so the verifier gets
+    the CURRENT persisted list, normalized through todo._normalize_item
+    exactly like the tail injection. Best-effort: a failed read returns []
+    (the audit proceeds without the block; the checklist is an anchor, not
+    a gate)."""
+    from backend.agent import todo as todo_mod
+
+    try:
+        _row = await get_conversation_meta(conversation_id)
+        _raw = (_row or {}).get("session_todos")
+        if not _raw:
+            return []
+        _parsed = json.loads(_raw)
+        if not isinstance(_parsed, list):
+            return []
+        items: list[dict] = []
+        for t in _parsed:
+            item = todo_mod._normalize_item(t)
+            if item is not None:
+                items.append(item)
+        return items
+    except Exception:  # noqa: BLE001
+        log.warning("session_checklist_audit_read_failed")
+        return []
+
+
+def _owed_items_nudge(next_action: str, owed: list[str]) -> str:
+    """#1276: fold the checklist audit's owed items into the verifier's
+    nextAction so the nudge names WHAT is owed. Empty/absent owed list
+    returns the nextAction unchanged (the #844 shape)."""
+    next_action = (next_action or "").strip()
+    if not owed:
+        return next_action
+    items = "; ".join(owed)
+    if not next_action:
+        return f"Finish the owed checklist item(s): {items}"
+    return f"{next_action} Checklist items still owed: {items}"
+
+
 async def _record_call_usage(
     conversation_id: int, usage: dict | None
 ) -> None:
@@ -6484,6 +6529,15 @@ async def _run_agent_claimed(
                 # Raced against cancel_ev (issue #389) so a Stop cuts the
                 # in-flight audit instead of blocking on it.
                 if completion_verifier_enabled and session_goal:
+                    # #1276: audit against the agent's OWN TodoWrite
+                    # checklist too - re-read the CURRENT persisted list
+                    # (TodoWrite may have run this turn; the audit must
+                    # respect status transitions), rendered as a second
+                    # untrusted block. An empty checklist adds no block and
+                    # leaves the #844 audit untouched.
+                    _audit_checklist = await _load_session_checklist(
+                        conversation_id
+                    )
                     _verdict = await _race_model_call(
                         asyncio.create_task(
                             verify.run_completion_verifier(
@@ -6491,6 +6545,7 @@ async def _run_agent_claimed(
                                 _build_verifier_transcript(
                                     messages, assistant_content
                                 ),
+                                checklist=_audit_checklist,
                                 model=model_override,
                                 effort=effort_override,
                             )
@@ -6505,6 +6560,79 @@ async def _run_agent_claimed(
                             conversation_id, _verdict.get("usage")
                         )
                     if not _verdict.get("error") and not _verdict.get("passed"):
+                        # #1276: re-verify before trusting a blocking verdict.
+                        # A failed audit whose ONLY owed items are checklist
+                        # items gets one targeted re-check against the
+                        # transcript + the CURRENT checklist row: the agent
+                        # may have evidenced the work after the first audit
+                        # read it, or the first verdict hallucinated an owed
+                        # item. Only a confirmed mismatch (the re-check fails
+                        # again, or a checklist item is still owed AND the
+                        # re-check itself fails) blocks. Any error, a pass, or
+                        # a fail with NO named owed items (a goal-level
+                        # failure) keeps the original verdict - the gate never
+                        # widens on a flaky re-check.
+                        _owed = _verdict.get("owedItems") or []
+                        if _owed and _audit_checklist:
+                            _recheck = await _race_model_call(
+                                asyncio.create_task(
+                                    verify.run_completion_verifier(
+                                        session_goal,
+                                        _build_verifier_transcript(
+                                            messages, assistant_content
+                                        ),
+                                        checklist=await _load_session_checklist(
+                                            conversation_id
+                                        ),
+                                        model=model_override,
+                                        effort=effort_override,
+                                    )
+                                ),
+                                cancel_ev,
+                            )
+                            if not _recheck.get("error"):
+                                await _record_call_usage(
+                                    conversation_id, _recheck.get("usage")
+                                )
+                            _re_owed = _recheck.get("owedItems") or []
+                            # Block only on a CONFIRMED owed item: the re-check
+                            # failed again and still names at least one owed
+                            # checklist item.
+                            _confirmed = [
+                                o for o in _re_owed if o in _owed
+                            ]
+                            if (
+                                not _recheck.get("error")
+                                and not _recheck.get("passed")
+                                and _confirmed
+                            ):
+                                _verdict = {
+                                    **_recheck,
+                                    "owedItems": _confirmed,
+                                }
+                            else:
+                                # Cleared: the re-check passed, errored, or
+                                # no longer names the owed items - trust it
+                                # and let the turn complete (fail-open for
+                                # the false owed item, exactly like the
+                                # #844 infra-error rule). The cleared verdict
+                                # MUST carry error=True: the outer gate tests
+                                # only `not error and not passed`, so a
+                                # {passed: False} verdict here would fall
+                                # INTO the block path.
+                                _verdict = {"error": True, "reason": (
+                                    "checklist re-verification cleared the "
+                                    "owed item(s): " + "; ".join(_owed)
+                                )}
+                            # #1276: a CLEARED verdict (error=True above)
+                            # must NOT emit a goal row or a nudge - the
+                            # turn falls through to the complete path
+                            # (title, done). Without this guard the block
+                            # below runs unconditionally and emits a bogus
+                            # verification_failed goal for a verdict that
+                            # was just cleared.
+                            if _verdict.get("error"):
+                                continue
                         # #848 (follow-up): persist the same {goal:{...}} row the
                         # live handler creates so a reload's iteration count still
                         # includes this failed attempt (the count is derived from
@@ -6537,13 +6665,20 @@ async def _run_agent_claimed(
                         # the tool-less path). Ride it plus the steering nudge as
                         # user messages — the strict template allows only one
                         # system row — so the frozen prefix stays byte-stable.
+                        # #1276: the nudge names WHAT is owed - the
+                        # checklist audit's owedItems ride in nextAction so
+                        # the goal row and the steering nudge both say it.
+                        _nudge_action = _owed_items_nudge(
+                            _verdict.get("nextAction", ""),
+                            _verdict.get("owedItems") or [],
+                        )
                         _nudge_pair = [
                             {"role": "assistant", "content": assistant_content},
                             {
                                 "role": "user",
                                 "content": (
                                     "Continue working toward the active session "
-                                    f"goal. {_verdict.get('nextAction', '')}"
+                                    f"goal. {_nudge_action}"
                                 ),
                             },
                         ]
