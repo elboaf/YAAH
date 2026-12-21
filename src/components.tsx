@@ -4617,8 +4617,20 @@ export function ConversationList({
   const runAgentOnce = (c: { id: number }) => {
     const a = agentByConv.get(c.id)
     if (!a) return
-    runAgentNow(a.id, { oneShot: a.enabled === false })
-      .then(() => refreshAgents())
+    // #1261: run-now is admission-only. A queued press (agent mid-turn)
+    // is durable work - say so instead of letting it look lost.
+    // #1261 review: a one_shot press re-arms a failed one-shot's
+    // manual-only gate, so the re-press is eligible immediately.
+    runAgentNow(a.id, { oneShot: a.enabled === false, rearm: a.enabled === false })
+      .then((res) => {
+        if (res?.queued) {
+          setNotice({
+            title: `"${a.name}" queued`,
+            message: 'The agent is mid-turn - the run is queued and starts when it finishes.',
+          })
+        }
+        return refreshAgents()
+      })
       .catch((e) =>
         setNotice({
           title: `Could not run "${a.name}"`,
@@ -6556,7 +6568,21 @@ export function AgentsDialog({
       // #199: same semantics as the sidebar's bolt — enabled agents get the
       // schedule-advancing "run now"; paused agents get a one-shot fire that
       // leaves the schedule parked.
-      await runAgentNow(a.id, { oneShot: a.enabled === false })
+      // #1261: admission-only - a queued press (agent mid-turn) is durable
+      // work; the toast names it so the press never looks lost.
+      // #1261 review: a one_shot press re-arms a failed one-shot's
+      // manual-only gate (see runAgentNow).
+      const res = await runAgentNow(a.id, {
+        oneShot: a.enabled === false,
+        rearm: a.enabled === false,
+      })
+      if (res?.queued) {
+        pushToast({
+          kind: 'info',
+          title: `"${a.name}" queued`,
+          body: 'The agent is mid-turn - the run is queued and starts when it finishes.',
+        })
+      }
       await refreshAgents()
     } catch (e) {
       pushToast({ kind: 'error', title: `Could not run "${a.name}"`, body: String((e as { message?: string }).message ?? e) })

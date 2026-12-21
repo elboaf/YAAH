@@ -1142,14 +1142,28 @@ export const updateAgentModelEffort = (
 export const deleteAgent = (id: string) =>
   api<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
+// #1261: run-now is admission-only - the backend appends a durable inbox
+// event and returns. `queued: true` means the agent was mid-turn: the
+// press is safe (it survives a crash) and drains when the run lock frees.
 export const runAgentNow = (
   id: string,
-  opts?: { oneShot?: boolean },
-) =>
-  api<{ ok: boolean }>(
-    `/api/agents/${encodeURIComponent(id)}/run${opts?.oneShot ? '?one_shot=true' : ''}`,
+  opts?: { oneShot?: boolean; rearm?: boolean },
+) => {
+  // #1261 review: rearm clears the retry park and manual-only gate on
+  // previously failed one-shot events (one_shot AND rearm only). Without
+  // it the fresh event carries no park and is eligible immediately, while
+  // the earlier failed one-shot stays gated.
+  const qs = [
+    opts?.oneShot ? 'one_shot=true' : '',
+    opts?.rearm ? 'rearm=true' : '',
+  ]
+    .filter(Boolean)
+    .join('&')
+  return api<{ ok: boolean; queued?: boolean }>(
+    `/api/agents/${encodeURIComponent(id)}/run${qs ? `?${qs}` : ''}`,
     { method: 'POST' },
   )
+}
 
 // Standing instructions: typed messages in an agent chat become these; they
 // never trigger a run — they ride along with the prompt at every fire.

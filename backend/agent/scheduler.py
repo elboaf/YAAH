@@ -24,14 +24,26 @@ import contextlib
 import json
 import logging
 import threading
-from datetime import datetime, timedelta
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
+    MAX_EVENT_ATTEMPTS,
+    add_agent_event,
+    claim_pending_events,
     get_agent,
+    get_pending_events,
     get_conversation_meta,
     list_agents,
     list_instructions,
+    clear_events_retry_park,
+    reconcile_exhausted_pending_events,
+    set_events_manual_required,
+    set_events_retry_after,
+    settle_pending_events,
+    unclaim_agent_events,
     update_agent as _db_update_agent,
 )
 
@@ -58,16 +70,19 @@ MAX_INTERVAL_MINUTES = 60 * 24 * 30
 # How often the scheduler wakes up to look for due agents.
 TICK_SECONDS = 30
 
-# When an agent's conversation is mid-turn at fire time: retry after this
-# long instead of losing the run to the per-conversation run lock.
-BUSY_RETRY_SECONDS = 60
-
 _task: asyncio.Task | None = None
 
-# Per-fire retry bookkeeping (in-memory on purpose: a restart resets retry
-# attempts, which matches "the schedule itself survives, attempts don't").
-# agent_id -> {"attempts": int, "scheduled_next": iso}
-_retry_state: dict[str, dict] = {}
+# #1261: in-flight drain batches, so the arrival trigger never starts a
+# second concurrent drain for the same agent. agent_id -> {"started": mono}
+_draining: dict[str, dict] = {}
+# Set by every inbox producer (tick slot events, wake appends, run-now
+# appends): the loop drains immediately instead of waiting for the next
+# 30s tick - wake keeps its sub-5s latency, run-now fires in milliseconds.
+_arrival_event: asyncio.Event | None = None
+# The scheduler's own loop (#1261 review): notify_arrival marshals a
+# cross-thread set through it when a producer (LAN listener) runs on a
+# different loop.
+_scheduler_loop: asyncio.AbstractEventLoop | None = None
 
 # Strong refs to the run tasks. The event loop holds only weak refs to
 # tasks, so an unreferenced create_task can be garbage-collected mid-run
@@ -520,6 +535,446 @@ def save_retry_settings(retry_count: int, retry_backoff_minutes: int):
     }})
 
 
+# ---- the durable event inbox (#1261) -----------------------------------------
+
+def notify_arrival() -> None:
+    """Producer side: signal the scheduler loop that an event just landed.
+    The next drain starts immediately; the 30s tick remains the backstop.
+
+    Cross-loop safe (#1261 review): a LAN run-now produces on the LAN
+    listener's OWN loop/thread, and a plain Event.set() from there never
+    wakes the scheduler loop's selector (the drain would start up to a
+    tick late). When the caller is not on the scheduler's loop, the set
+    is marshalled through call_soon_threadsafe; on the scheduler's own
+    loop (or before the loop is known) the direct set stands."""
+    if _arrival_event is None or _arrival_event.is_set():
+        return
+    loop = _scheduler_loop
+    try:
+        if loop is not None and loop is not asyncio.get_running_loop():
+            raise RuntimeError("off-loop producer")
+    except RuntimeError:
+        # No running loop (sync caller) or a DIFFERENT loop: marshal the
+        # set onto the scheduler's loop so its selector wakes.
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(_arrival_event.set)
+        return
+    _arrival_event.set()
+
+
+def reset_arrival() -> None:
+    """Loop side: consume the arrival signal before a drain pass."""
+    if _arrival_event is not None:
+        _arrival_event.clear()
+
+
+def slot_source_id(agent_id: str, next_fire_at: str) -> str:
+    """The producer-assigned dedupe key for a clock-slot fire (#1261
+    decision 2): the slot itself, so a re-queued slot is never appended
+    twice and a crashed drain replay cannot double-process."""
+    return f"slot:{agent_id}:{next_fire_at}"
+
+
+async def produce_slot_fire(agent: dict) -> dict:
+    """The tick's producer half: a due clock slot appends a fire event like
+    any other producer and parks the next slot AT PRODUCE TIME (the event
+    carries the slot's own identity as its dedupe key). Returns the event
+    row."""
+    now = datetime.now()
+    now_iso = now.isoformat(timespec="seconds")
+    source_id = slot_source_id(agent["id"], agent.get("next_fire_at") or now_iso)
+    event = await add_agent_event(
+        "slot", source_id, agent["id"], agent.get("prompt") or ""
+    )
+    # Slot bookkeeping: the slot parks its next fire at produce time (a
+    # retry re-enters through the due tick like any other produce - the
+    # retry slot the drain parked IS this agent's next_fire_at now).
+    await _patch(agent["id"], next_fire_at=compute_next_fire(
+        agent["schedule_type"], agent["schedule_spec"], now
+    ).isoformat(timespec="seconds"))
+    notify_arrival()
+    return event
+
+
+async def produce_wake_event(agent_id: str, source_id: str, payload: str) -> dict:
+    """The wake bridge's producer half (#1261 decision 8): one debounced
+    wake appends one event; the bridge never fires turns itself anymore."""
+    event = await add_agent_event("wake", source_id, agent_id, payload)
+    notify_arrival()
+    return event
+
+
+async def produce_run_now_event(
+    agent: dict, source_id: str, payload: str = ""
+) -> dict:
+    """The run-now producer half (#1261 decision 10): admission-only. The
+    POST appends the pending event and returns; the arrival trigger makes
+    it feel immediate, but the fire survives a crash before the tick. A
+    busy agent keeps the event pending (durable work - the 409 loss
+    posture is retired); the drain stays pending until the run lock frees."""
+    event = await add_agent_event(
+        "run_now", source_id, agent["id"], payload or agent.get("prompt") or ""
+    )
+    notify_arrival()
+    return event
+
+
+async def run_now(agent: dict, one_shot: bool = False, rearm: bool = False) -> dict:
+    """POST /run's new body: append the fire event, return its shape.
+
+    'queued' reports the busy posture (the agent is mid-turn; the event
+    stays pending until the drain can claim it) so the UI can show queued
+    state. Returns {"event": row, "queued": bool}.
+
+    one_shot (#199 + #1261): the event lands in its own source_id family
+    ('run_now_oneshot:'), so a paused agent's drain claims ONLY one_shot
+    events - the regular inbox never resurrects a paused agent, and the
+    one_shot event leaves the schedule untouched (the drain skips the
+    slot bookkeeping for one_shot batches)."""
+    from backend.agent import loop as loop_mod
+
+    prefix = "run_now_oneshot" if one_shot else "run_now"
+    # Per-request unique suffix (#1261 review): a clock reading is not a
+    # producer-stable key - Windows' coarse clock makes two admissions
+    # within ~15 ms collide on UNIQUE(agent_id, source_id), and the second
+    # request would be reported admitted without its own event. The
+    # run_now/run_now_oneshot PREFIXES stay: the drain's batch shapes
+    # filter on them.
+    source_id = f"{prefix}:{agent['id']}:{uuid.uuid4().hex}"
+    if one_shot and rearm:
+        # A manual one_shot re-press RE-ARMS a retry-parked one-shot
+        # (#1261 review): a failed one-shot stays pending but the
+        # AUTOMATIC scan - and any expiry of the park - must never retry
+        # it on its own. The re-press clears the park so the renewed
+        # grant is eligible immediately. A FIRST press of a fresh
+        # family needs no clear (only failed one-shots carry a park).
+        await clear_events_retry_park(agent["id"], oneshot_only=True)
+    event = await produce_run_now_event(agent, source_id)
+    conv_id = agent.get("conversation_id") or 0
+    queued = bool(conv_id) and loop_mod.agent_is_running(conv_id)
+    return {"event": event, "queued": queued}
+
+
+async def _drain_prompt(agent: dict, events: list[dict]) -> str:
+    """Build the effective prompt for one batched drain run."""
+    prompt = agent["prompt"]
+    instructions = await list_instructions(agent["id"])
+    if instructions:
+        lines = "\n".join(f"- {i['content']}" for i in instructions)
+        prompt = f"{prompt}\n\n# Standing instructions\n\n{lines}"
+    if not events:
+        return prompt
+    blocks = []
+    for e in events:
+        blocks.append(
+            f"--- event {e['id']} (source: {e['source']}) ---\n{e['payload']}"
+        )
+    joined = "\n\n".join(blocks)
+    return (
+        f"{prompt}\n\n"
+        "# Pending inbox events\n\n"
+        "The events below arrived since the last run. Act on each in "
+        "order; end the turn when all are handled.\n\n"
+        f"{joined}"
+    )
+
+
+async def drain_agent(agent_id: str, manual: bool = False) -> None:
+    """ONE batched drain pass for one agent (#1261 decisions 4-6): every
+    eligible pending event folds into ONE run in the agent's own
+    conversation under the scheduler's autonomous fire profile. The events
+    leave pending only when that run completes successfully; a crash
+    mid-drain re-drains them on the next tick (the attempt bump already
+    happened at claim time). After MAX_EVENT_ATTEMPTS total attempts an
+    event settles 'dead' - quiet rows plus one log line each, settled PER
+    EVENT (#1261 review): one event's failure budget never retires a fresh
+    event claimed in the same batch.
+
+    Refused admissions stay pending (#1261 review): a run that never
+    executed (busy/lease refusal, cooperative stop) returns its claim bump
+    and is retried - the refusal is not an attempt.
+
+    Lifecycle (#1261 review): the _draining reservation is installed with
+    the initial guard (no await between guard and reservation - a second
+    arrival pass can no longer double-claim), and ONE try/finally covers
+    setup, execution and settlement: a setup failure clears the
+    reservation (committed pending rows retry on a later tick) instead of
+    stranding the agent skipped forever.
+
+    The retry park is honoured through AUTOMATIC drains only (#1261
+    review): the scan's selection already skips parked events, and the
+    claim re-checks the gate - an unconditional park-clear here would let
+    a fresh arrival early-retry an older parked event. Only a MANUAL
+    drain (manual=True: the operator's re-drain path) re-arms parked
+    events; run_now's one-shot press renews its grant at the producer
+    (clear_events_retry_park before the event lands)."""
+    from backend.agent import loop as loop_mod
+
+    if agent_id in _draining:
+        return
+    # Reserve BEFORE the first await (#1261 review): the guard and the
+    # reservation are atomic with respect to the event loop, so no second
+    # drain task can start for this agent while this one awaits.
+    _draining[agent_id] = {"started": time.monotonic()}
+    try:
+        agent = await get_agent(agent_id)
+        if agent is None:
+            return
+        conv_id = agent.get("conversation_id") or 0
+        conv = await get_conversation_meta(conv_id) if conv_id else None
+        if conv is None:
+            log.warning("agent %s: conversation is gone; disabling", agent_id)
+            await _patch(agent_id, enabled=False, last_status="error",
+                         last_finished_at=datetime.now().isoformat(timespec="seconds"))
+            return
+        # Batch shape (#199 + #1261): a PAUSED agent drains only its one_shot
+        # events (the run-now one-shot family) - the regular inbox never
+        # resurrects it. An enabled agent drains everything eligible.
+        oneshot = True if not agent.get("enabled") else None
+        # Only a MANUAL drain re-arms retry-parked events (#1261
+        # review): an automatic drain must NOT clear the park the scan
+        # just honoured - a fresh arrival claiming a parked event would
+        # otherwise early-retry the older parked rows in the same batch.
+        if manual:
+            await clear_events_retry_park(agent_id)
+        if not await get_pending_events(agent_id, MAX_EVENT_ATTEMPTS, oneshot):
+            return
+        if loop_mod.agent_is_running(conv_id):
+            # Busy posture (#1261 decision 5): stay pending, durable - no
+            # in-memory queue. The next tick/arrival retries.
+            return
+        claimed = await claim_pending_events(agent_id, oneshot)
+        if not claimed:
+            return
+        one_shot_batch = all(
+            str(e["source_id"]).startswith("run_now_oneshot:") for e in claimed
+        )
+        now = datetime.now()
+        fire_fields = {
+            "last_fired_at": now.isoformat(timespec="seconds"),
+            "last_status": "running",
+        }
+        # A one_shot batch NEVER advances (or resurrects) the schedule slot
+        # (#199 posture, carried into the spine): only the run bookkeeping
+        # settles. A regular batch parks the next slot like any fire.
+        if not one_shot_batch:
+            fire_fields["next_fire_at"] = compute_next_fire(
+                agent["schedule_type"], agent["schedule_spec"], now
+            ).isoformat(timespec="seconds")
+        await _patch(agent_id, **fire_fields)
+
+        prompt = await _drain_prompt(agent, claimed)
+        ok, error_text, refused = True, "", False
+        stream_finished = False
+        own_buf: dict | None = None
+        with _tape_lock:
+            from backend.agent.loop import agent_is_running
+
+            _prev = _tape_buffers.get(conv_id)
+            if not (agent_is_running(conv_id)
+                    or (_prev is not None and _prev.get("running")
+                        and _prev.get("owner") != "scheduled")):
+                own_buf = {
+                    "seq": _prev["seq"] if _prev is not None else 0,
+                    "running": True, "events": [], "owner": "scheduled",
+                }
+                _tape_buffers[conv_id] = own_buf
+        try:
+            async for line in loop_mod.run_agent(
+                conv_id,
+                prompt,
+                conv.get("workspace") or "",
+                # The scheduler's autonomous fire profile (#1261 decision 5):
+                # no history, no ask-user, scheduled=True. Wake/API profile
+                # differences collapse into this one posture.
+                policy="autonomous",
+                include_history=False,
+                model_override=qualify_model_scope(agent.get("model") or ""),
+                effort_override=agent.get("effort") or "",
+                allow_ask_user=False,
+                subagent_scope=qualify_model_scope(agent.get("subagent_model") or ""),
+                user_meta={"agent_prompt": True},
+                scheduled=True,
+            ):
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "error":
+                    # Refusal vs failure (#1261 review): a NON-fatal error is
+                    # an admission refusal - claim_refused (a remote edit
+                    # lease is active) or busy (an interactive turn won the
+                    # claim after the busy check). The batch never executed:
+                    # it stays pending, its claim bump is returned, and the
+                    # retry is NOT charged as an attempt.
+                    if not event.get("fatal", True):
+                        refused = True
+                        continue
+                    ok, error_text = False, str(event.get("message", "run failed"))
+                elif event.get("type") == "stopped":
+                    # A cooperative stop never executed the batch to
+                    # completion either: same refusal posture (#1261 review).
+                    refused = True
+            # The stream ran to exhaustion without a fatal error or a
+            # refusal: the batch executed. Only THIS retires the events.
+            stream_finished = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a failed drain must not kill the scheduler
+            ok, error_text = False, str(exc)
+        finally:
+            if own_buf is not None:
+                with _tape_lock:
+                    if _tape_buffers.get(conv_id) is own_buf:
+                        own_buf["running"] = False
+                        own_buf["settled"] = True
+
+        event_ids = [e["id"] for e in claimed]
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        if refused:
+            # The run never executed (#1261 review): return the claim bump
+            # so the events retry uncharged, and let the next
+            # tick/arrival retry. The run bookkeeping still settles - the
+            # row was stamped "running" at fire time and must not stay
+            # there - but the status is 'ok' (the drain did not fail; the
+            # work is simply still owed), so no false failure toast fires
+            # (#243 AC 1: the settle source stays logged).
+            await unclaim_agent_events(event_ids)
+            await _patch(
+                agent_id,
+                last_finished_at=now_iso,
+                last_status="ok",
+            )
+            log.info(
+                "agent %s drained %d event(s), settled ok (source: admission "
+                "refused - run not started; %d event(s) stay pending)",
+                agent_id, len(claimed), len(claimed),
+            )
+            return
+        if stream_finished and ok:
+            # Drained semantics (#1261 decision 6): only a successful run
+            # retires the batch.
+            await settle_pending_events(event_ids, "drained")
+        elif one_shot_batch:
+            # #199 carried into the spine: a one_shot's outcome never
+            # schedules a retry - the paused agent's parked slot stays
+            # untouched. The single-run grant is enforced per event
+            # (#1261 review): each exhausted event settles 'dead'; the
+            # rest stay pending for a new manual press and are marked
+            # retry-parked so the AUTOMATIC scan never re-admits them (a
+            # paused agent's one grant must not become unattended
+            # retries).
+            dead_ids, pending_ids = _split_by_cap(claimed)
+            if dead_ids:
+                await settle_pending_events(dead_ids, "dead")
+                for e in claimed:
+                    if e["id"] in dead_ids:
+                        log.warning(
+                            "agent %s one-shot event %s dead after %d attempts: %s",
+                            agent_id, e["id"], e["attempts"], error_text,
+                        )
+            if pending_ids:
+                # Manual-only eligibility (#1261 review): the failed grant
+                # carries the NON-EXPILING manual_required gate - the
+                # automatic scan and claim skip it forever, and no expiry
+                # of any park can turn the horizon into an unattended
+                # retry window. A new manual press clears the gate (run_now
+                # -> clear_events_retry_park).
+                await set_events_manual_required(pending_ids)
+                log.warning(
+                    "agent %s one-shot drain failed; %d event(s) stay pending "
+                    "until a new manual press: %s",
+                    agent_id, len(pending_ids), error_text,
+                )
+        else:
+            # Per-event settlement (#1261 review): each event's OWN
+            # attempt count decides - a fresh event in a batch with an
+            # exhausted older event keeps its remaining budget instead of
+            # being dead-lettered by the batch maximum.
+            dead_ids, pending_ids = _split_by_cap(claimed)
+            if dead_ids:
+                await settle_pending_events(dead_ids, "dead")
+                for e in claimed:
+                    if e["id"] in dead_ids:
+                        log.warning(
+                            "agent %s event %s dead after %d attempts: %s",
+                            agent_id, e["id"], e["attempts"], error_text,
+                        )
+            retry_count, backoff = get_retry_settings()
+            spent = max(e["attempts"] for e in claimed)
+            if pending_ids and spent - 1 < retry_count:
+                # Retry pacing reuses the GLOBAL retry settings (#1261
+                # decision 6): the events stay pending and a PER-EVENT
+                # retry due time (#1261 review) keeps the automatic scan
+                # off them until now+backoff - the written clock slot
+                # alone no longer controls retry pacing. Rate-limit
+                # failures settle 'error_quiet' - the toast watcher only
+                # fires on 'error'.
+                await set_events_retry_after(
+                    pending_ids,
+                    datetime.now(timezone.utc) + timedelta(minutes=backoff),
+                )
+                await _patch(
+                    agent_id,
+                    next_fire_at=(datetime.now() + timedelta(minutes=backoff))
+                    .isoformat(timespec="seconds"),
+                    last_finished_at=now_iso,
+                    last_status="error_quiet" if _is_rate_limit(error_text) else "error",
+                )
+                log.warning(
+                    "agent %s drain failed (attempt %d/%d, retrying in %d min): %s",
+                    agent_id, spent, MAX_EVENT_ATTEMPTS, backoff, error_text,
+                )
+                return
+            elif pending_ids:
+                # The retry budget is spent: park the events far past any
+                # tick horizon so no automatic scan re-drains them, and
+                # settle the run state honestly (the rows stay pending -
+                # the operator can still see them; a new manual press
+                # re-admits them by clearing the park).
+                await set_events_retry_after(
+                    pending_ids,
+                    datetime.now(timezone.utc) + timedelta(minutes=1440),
+                )
+                log.warning(
+                    "agent %s drain failed (attempt %d/%d): %s",
+                    agent_id, spent, MAX_EVENT_ATTEMPTS, error_text,
+                )
+
+        if not one_shot_batch:
+            await _ensure_future_slot(agent_id)
+        status = "ok" if ok else ("error_quiet" if _is_rate_limit(error_text) else "error")
+        log.info(
+            "agent %s drained %d event(s), settled %s (source: %s)",
+            agent_id, len(claimed), status, _settle_source(ok, error_text),
+        )
+        await _patch(
+            agent_id,
+            last_finished_at=now_iso,
+            last_status=status,
+        )
+    finally:
+        # ONE cleanup scope for the whole lifecycle (#1261 review): setup,
+        # execution and settlement all sit inside the reservation's try,
+        # so a setup failure clears _draining (committed pending rows
+        # retry on a later tick) instead of stranding the agent skipped
+        # forever. The reservation is retained through settlement.
+        _draining.pop(agent_id, None)
+
+
+def _split_by_cap(claimed: list[dict]) -> tuple[list[int], list[int]]:
+    """Partition a claimed batch by each event's OWN attempt count
+    (#1261 review): events at/above MAX_EVENT_ATTEMPTS settle 'dead';
+    the rest stay pending with their remaining budget intact."""
+    dead, pending = [], []
+    for e in claimed:
+        if e["attempts"] >= MAX_EVENT_ATTEMPTS:
+            dead.append(e["id"])
+        else:
+            pending.append(e["id"])
+    return dead, pending
+
+
 # ---- firing -----------------------------------------------------------------
 
 def _is_due(agent: dict, now: datetime) -> bool:
@@ -532,99 +987,6 @@ def _is_due(agent: dict, now: datetime) -> bool:
         return datetime.fromisoformat(nxt) <= now
     except ValueError:
         return False
-
-
-async def fire_agent(
-    agent: dict, is_retry: bool = False, one_shot: bool = False
-) -> str:
-    """Trigger one run of `agent` now. Returns 'started' | 'busy' | 'gone'.
-
-    Schedule advance happens here, at fire time, from `now` — so "Run now"
-    (API) and a due tick behave identically. A retry fire keeps the regular
-    slot already parked in _retry_state instead of pushing it out again.
-
-    one_shot (#199): a deliberate single run that ignores the enabled gate —
-    a paused agent fires once and STAYS paused. Its parked next_fire_at is
-    left untouched (no resurrection, no roll-forward, no retry slot); only
-    the resume path (enable PATCH) rolls a stale slot. The busy postpone
-    still applies: the per-conversation lock is load-bearing either way."""
-    from backend.agent import loop as loop_mod
-
-    aid = agent["id"]
-    conv_id = agent.get("conversation_id") or 0
-    # #1116: the fire path reads only workspace + existence - narrow read.
-    conv = await get_conversation_meta(conv_id) if conv_id else None
-    if conv is None:
-        log.warning("agent %s: conversation is gone; disabling", aid)
-        await _patch(aid, enabled=False, last_status="error",
-                           last_finished_at=datetime.now().isoformat(timespec="seconds"))
-        _retry_state.pop(aid, None)
-        return "gone"
-    if not agent.get("enabled") and not one_shot:
-        # Defense in depth: the tick already skips disabled agents, but a
-        # run-now on a paused agent must not start (or resurrect a past slot)
-        # either. Any stale next_fire_at stays stale until the agent resumes.
-        return "disabled"
-    parked = one_shot
-    if loop_mod.agent_is_running(conv_id):
-        # Postpone instead of losing the run to the per-conversation lock.
-        await _patch(
-            aid, next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
-            .isoformat(timespec="seconds")
-        )
-        return "busy"
-
-    now = datetime.now()
-    state = _retry_state.get(aid)
-    if not is_retry:
-        # Regular fire: park the schedule's next slot; retries reuse it.
-        state = {"attempts": 0,
-                 "scheduled_next": compute_next_fire(
-                     agent["schedule_type"], agent["schedule_spec"], now
-                 ).isoformat(timespec="seconds")}
-        _retry_state[aid] = state
-    fire_fields = {
-        "last_fired_at": now.isoformat(timespec="seconds"),
-        "last_status": "running",
-    }
-    if not parked:
-        # A one-shot never advances (or resurrects) the schedule slot.
-        fire_fields["next_fire_at"] = (
-            state["scheduled_next"] if state else compute_next_fire(
-                agent["schedule_type"], agent["schedule_spec"], now
-            ).isoformat(timespec="seconds")
-        )
-    await _patch(aid, **fire_fields)
-
-    # Effective prompt (issue #41): the user's prompt verbatim + standing
-    # instructions. No auto-prepended context, no template variables.
-    instructions = await list_instructions(aid)
-    prompt = agent["prompt"]
-    if instructions:
-        lines = "\n".join(f"- {i['content']}" for i in instructions)
-        prompt = f"{prompt}\n\n# Standing instructions\n\n{lines}"
-
-    task = asyncio.create_task(
-        _run_and_settle(
-            aid,
-            conv_id,
-            prompt,
-            conv.get("workspace") or "",
-            # #132: qualify a legacy bare id at the fire site too — the
-            # repair pass normally handles old rows at boot, but a boot
-            # where providers were unreachable retries NEXT boot; a fire
-            # in that window must not drift to ambient active_provider.
-            qualify_model_scope(agent.get("model") or ""),
-            agent.get("effort") or "",
-            one_shot=one_shot,
-            # #383: fire through the agent's own sub-agent pin (qualified
-            # like model — same #132 bare-id reasoning as above).
-            subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
-        )
-    )
-    _fire_tasks.add(task)
-    task.add_done_callback(_fire_tasks.discard)
-    return "started"
 
 
 def _is_rate_limit(error_text: str) -> bool:
@@ -654,153 +1016,6 @@ def _settle_source(ok: bool, error_text: str) -> str:
         return f"in-band error event: {error_text[:200]}" if not _is_rate_limit(
             error_text) else f"rate limit: {error_text[:200]}"
     return "exception with empty message"
-
-
-async def _run_and_settle(
-    aid: str,
-    conv_id: int,
-    prompt: str,
-    workspace: str,
-    model: str,
-    effort: str,
-    one_shot: bool = False,
-    # #383: the agent's pinned sub-agent scope ('' = sub-agent: auto).
-    subagent_model: str = "",
-):
-    """Consume one fire's run to completion, then settle the outcome:
-    status recording (the toast source) and global retry scheduling.
-
-    #1139: v1 fires as a fixed profile — autonomous, no questions, fresh
-    context every fire, all runs kept. The per-fire knobs (policy, memory,
-    retention trim, ask-user) are hardset below and the stored columns are
-    dead data; the trim machinery itself stays for v2."""
-    from backend.agent.loop import run_agent
-
-    ok, error_text = True, ""
-    # Reserve the fire's buffer without disturbing a concurrent interactive
-    # claim. run_agent writes after claiming; only this fire settles it.
-    own_buf: dict | None = None
-    with _tape_lock:
-        from backend.agent.loop import agent_is_running
-
-        _prev = _tape_buffers.get(conv_id)
-        if not (agent_is_running(conv_id)
-                or (_prev is not None and _prev.get("running")
-                    and _prev.get("owner") != "scheduled")):
-            # Unclaimed, no live foreign buffer, a settled one, or this
-            # fire's own (a retry of the same fire after a
-            # cancellation): stamp/refresh it.
-            own_buf = {
-                "seq": _prev["seq"] if _prev is not None else 0,
-                "running": True, "events": [], "owner": "scheduled",
-            }
-            _tape_buffers[conv_id] = own_buf
-    try:
-        async for line in run_agent(
-            conv_id,
-            prompt,
-            workspace,
-            # #1139 fixed profile: everything auto-approves unattended;
-            # questions are skipped with a note (the run never blocks);
-            # the prompt starts fresh — no replayed transcript history.
-            policy="autonomous",
-            include_history=False,
-            model_override=model,
-            effort_override=effort,
-            allow_ask_user=False,
-            subagent_scope=subagent_model,
-            # #198: tag the persisted effective-prompt row so the UI can
-            # collapse it to a chip; content stays the model input verbatim.
-            user_meta={"agent_prompt": True},
-            scheduled=True,
-        ):
-            # The generator owns recording and fan-out. The scheduler
-            # only observes fatal errors to decide whether to retry.
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if event.get("type") == "error" and event.get("fatal", True):
-                ok, error_text = False, str(event.get("message", "run failed"))
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
-        ok, error_text = False, str(exc)
-    finally:
-        # Round 11: settle only the buffer THIS fire stamped - a refused
-        # fire must never clear the running flag of the run that won the
-        # conversation's claim.
-        if own_buf is not None:
-            with _tape_lock:
-                # Settle only the buffer THIS fire stamped, and only while
-                # it is STILL the conversation's buffer (object identity) -
-                # a buffer replaced after the stamp belongs to a later run
-                # and must not settle.
-                if _tape_buffers.get(conv_id) is own_buf:
-                    buf = own_buf
-                    buf["running"] = False
-                    # Retire the fire's buffer like a settled
-                    # interactive one: the events stay readable for
-                    # catch-up, but the buffer is no longer a live
-                    # writer (#1182 review round 4).
-                    buf["settled"] = True
-
-    if one_shot:
-        # #199: a one-shot's outcome never touches the schedule — no retry
-        # slot, no roll-forward — the paused agent's parked next_fire_at
-        # stays exactly as it was. Only the run bookkeeping settles.
-        _retry_state.pop(aid, None)
-        status = "ok" if ok else ("error_quiet" if _is_rate_limit(error_text) else "error")
-        log.info(
-            "agent %s one-shot settled %s (source: %s)", aid, status,
-            _settle_source(ok, error_text),
-        )
-        if not ok:
-            log.warning("scheduled agent %s one-shot failed: %s", aid, error_text)
-        await _patch(
-            aid,
-            last_finished_at=datetime.now().isoformat(timespec="seconds"),
-            last_status=status,
-        )
-        # #1139: no retention trim for scheduled agents — every run stays.
-        return
-
-    if not ok:
-        log.warning("scheduled agent %s fire failed: %s", aid, error_text)
-        state = _retry_state.get(aid)
-        attempts = (state or {}).get("attempts", 0) + 1
-        retry_count, backoff = get_retry_settings()
-        if state is not None and attempts <= retry_count:
-            state["attempts"] = attempts
-            # The retry re-enters through the due-tick at now+backoff; the
-            # regular schedule slot stays parked in _retry_state.
-            retry_at = (datetime.now() + timedelta(minutes=backoff)).isoformat(
-                timespec="seconds"
-            )
-            # Rate-limit fires (429 / quota exhausted) are transient provider
-            # outages, not agent failures: record them as 'error_quiet' — the
-            # toast watcher only fires on exact 'error' — so one outage
-            # doesn't spam the user with a toast per retry fire. The final
-            # failure after retries are exhausted still settles 'error'.
-            status = "error_quiet" if _is_rate_limit(error_text) else "error"
-            await _patch(
-                aid,
-                next_fire_at=retry_at,
-                last_finished_at=datetime.now().isoformat(timespec="seconds"),
-                last_status=status,
-            )
-            return
-    # Success, or retries exhausted: the parked slot becomes the schedule.
-    _retry_state.pop(aid, None)
-    await _ensure_future_slot(aid)
-    now_iso = datetime.now().isoformat(timespec="seconds")
-    status = "ok" if ok else "error"
-    log.info(
-        "agent %s settled %s (source: %s)", aid, status,
-        _settle_source(ok, error_text),
-    )
-    await _patch(aid, last_finished_at=now_iso, last_status=status)
-    # #1139: no retention trim for scheduled agents — every run stays.
 
 
 async def _ensure_future_slot(aid: str):
@@ -840,28 +1055,77 @@ def cancel_agent_run(conversation_id: int):
 
 
 def clear_retry_state(agent_id: str):
-    """Drop pending retry bookkeeping for an agent — used when it is paused
-    or deleted, so a scheduled retry can't resurrect it."""
-    _retry_state.pop(agent_id, None)
+    """No-op kept for API compatibility: retry bookkeeping lives in the DB
+    now (#1261 - agent_events.attempts + the parked retry slot), so a
+    pause/delete needs no in-memory cleanup. The paused agent's drain
+    simply skips (its inbox stays pending until it resumes)."""
+    return None
 
 
 async def _tick():
-    """Fire every due enabled agent — each as its own task, so agents run
-    in parallel with each other and with the user's active turn."""
+    """One pass of the single spine (#1261): every due clock slot appends
+    a fire event, every agent with pending work drains as its own task
+    (agents run in parallel with each other and with the user's turn)."""
     now = datetime.now()
+    reset_arrival()
     for agent in await list_agents():
         if not _is_due(agent, now):
             continue
         try:
-            await fire_agent(agent, is_retry=agent["id"] in _retry_state)
+            await produce_slot_fire(agent)
         except Exception:  # noqa: BLE001 — keep the tick alive
-            log.exception("failed to fire agent %s", agent.get("id"))
+            log.exception("failed to queue slot fire for agent %s", agent.get("id"))
+    await _drain_pass()
+
+
+async def _drain_pass():
+    """Drain every agent that has pending events (or was busy-postponed
+    past its dead window). Each agent drains as its own task."""
+    from backend.agent import loop as loop_mod
+
+    for agent in await list_agents():
+        aid = agent["id"]
+        if aid in _draining:
+            continue
+        conv_id = agent.get("conversation_id") or 0
+        try:
+            if loop_mod.agent_is_running(conv_id):
+                continue
+            # The AUTOMATIC scan honours the per-event retry park
+            # (#1261 review): get_pending_events skips events whose
+            # retry_after has not arrived, so a failed batch is not
+            # re-drained by the next tick before its backoff is due.
+            events = await get_pending_events(aid, MAX_EVENT_ATTEMPTS)
+            if not events:
+                continue
+        except Exception:  # noqa: BLE001 — keep the drain alive
+            log.exception("drain scan failed for agent %s", aid)
+            continue
+
+        try:
+            task = asyncio.create_task(drain_agent(aid))
+            _fire_tasks.add(task)
+            task.add_done_callback(_fire_tasks.discard)
+        except Exception:  # noqa: BLE001
+            log.exception("failed to start drain for agent %s", aid)
 
 
 async def _loop():
+    global _arrival_event, _scheduler_loop
+    _arrival_event = asyncio.Event()
+    _scheduler_loop = asyncio.get_running_loop()
     try:
         while True:
-            await asyncio.sleep(TICK_SECONDS)
+            # #1261 decision 3: once per tick PLUS immediately on event
+            # arrival. A settled arrival drains at once; a tick pass clears
+            # the flag before scanning, so a producer during the pass is
+            # picked up by the NEXT arrival wait (no lost wake-ups).
+            try:
+                await asyncio.wait_for(
+                    _arrival_event.wait(), timeout=TICK_SECONDS
+                )
+            except asyncio.TimeoutError:
+                pass
             await _tick()
     except asyncio.CancelledError:
         raise
@@ -870,8 +1134,20 @@ async def _loop():
 async def startup_roll_forward():
     """Skip-missed-fires semantics (issue #41): anything that came due while
     no backend was alive is skipped SILENTLY — its next_fire_at rolls
-    forward to the next future slot. No catch-up fire."""
+    forward to the next future slot. No catch-up fire.
+
+    The inbox's crash reconciliation rides here too (#1261 review): a
+    claim that committed its attempt bump before a process stop leaves a
+    row 'pending' AT the cap - neither selection path can ever pick it up
+    again. Those rows are reconciled to 'dead' with one log line each (the
+    run outcome is unknown, so it is never treated as success)."""
     now = datetime.now()
+    for event in await reconcile_exhausted_pending_events():
+        log.warning(
+            "agent %s event %s dead at startup (attempt cap reached before "
+            "the run settled; outcome unknown): source=%s",
+            event["agent_id"], event["id"], event["source"],
+        )
     for agent in await list_agents():
         # A restart orphans nothing (runs live in this process), so a row
         # still marked "running" is a crash/interrupt leftover — record it
@@ -904,12 +1180,14 @@ async def startup_roll_forward():
 def start_scheduler() -> bool:
     """Start the background tick if any agent is configured. Returns whether
     a scheduler is now running (also True when one was already active)."""
-    global _task
+    global _task, _arrival_event
     if _task is not None and not _task.done():
         return True
     # The DB is async; the mere presence check happens in the caller's loop
     # via ensure_scheduled — here we only guard double-start and the
     # config-only case where the API layer knows no agents exist yet.
+    if _arrival_event is None:
+        _arrival_event = asyncio.Event()
     _task = asyncio.create_task(_loop())
     return True
 
@@ -924,11 +1202,13 @@ async def ensure_scheduled():
 
 
 async def start_if_needed() -> bool:
-    global _task
+    global _task, _arrival_event
     if _task is not None and not _task.done():
         return True
     if not await list_agents():
         return False
+    if _arrival_event is None:
+        _arrival_event = asyncio.Event()
     _task = asyncio.create_task(_loop())
     return True
 
@@ -940,4 +1220,6 @@ def stop_scheduler():
         with contextlib.suppress(asyncio.CancelledError):
             pass
     _task = None
-    _retry_state.clear()
+    _draining.clear()
+    if _arrival_event is not None:
+        _arrival_event.clear()

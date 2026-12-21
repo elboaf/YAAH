@@ -150,6 +150,29 @@ async def drain_pending(max_wait=1.0):
         await asyncio.sleep(0.01)
 
 
+async def fire_via_inbox(agent_row, one_shot: bool = False):
+    """#1261: the spine replaced fire_agent - a fire is now an inbox event
+    plus one drain pass. Returns the drain's outcome ('ok' | 'error')."""
+    agent = await get_agent(agent_row["id"])
+    if one_shot:
+        await sched.run_now(agent, one_shot=True)
+    else:
+        await sched.produce_slot_fire(agent)
+    await sched.drain_agent(agent_row["id"])
+    row = await get_agent(agent_row["id"])
+    return row["last_status"]
+
+
+async def queue_event(agent_row, source: str = "run_now",
+                      payload: str = "event work") -> dict:
+    """Append one pending inbox event directly (producer-side test helper)."""
+    from backend.db.database import add_agent_event
+
+    return await add_agent_event(
+        source, f"{source}:{uuid_hex()}", agent_row["id"], payload
+    )
+
+
 @pytest.mark.asyncio
 async def test_fire_pipeline_prompt_memory_and_overrides(monkeypatch):
     """Effective prompt = user prompt + standing instructions verbatim; the
@@ -180,8 +203,8 @@ async def test_fire_pipeline_prompt_memory_and_overrides(monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
 
     assert captured["cid"] == conv
@@ -189,6 +212,8 @@ async def test_fire_pipeline_prompt_memory_and_overrides(monkeypatch):
     assert "# Standing instructions" in captured["prompt"]
     assert "- ignore draft PRs" in captured["prompt"]
     assert "- keep it under 10 lines" in captured["prompt"]
+    # #1261: the event payload rides in as explicit prompt text.
+    assert "event work" in captured["prompt"]
     # #1139: the memory_enabled column is dead data — the fire hardsets
     # fresh context no matter what the row stores.
     assert captured["include_history"] is False
@@ -233,8 +258,9 @@ async def test_fire_passes_agent_subagent_scope_to_run_agent(monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    # #1261: the spine replaced fire_agent - fire through the inbox.
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
 
     assert captured["model"] == "groq::mystery-model"
@@ -266,8 +292,9 @@ async def test_fire_qualifies_bare_subagent_scope(monkeypatch):
     monkeypatch.setattr(cfgmod, "load_config",
                         lambda: {"active_provider": "groq"})
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    # #1261: the spine replaced fire_agent - fire through the inbox.
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
 
     assert captured["subagent_scope"] == "groq::small-helper"
@@ -288,8 +315,8 @@ async def test_fired_run_tags_user_row_as_agent_prompt(fake_model, tmp_path):
     await add_instruction(agent_row["id"], "keep it under 10 lines")
 
     fake_model.append([{"type": "content", "text": "ok"}, {"type": "finish"}])
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
 
     rows = await get_messages(conv)
@@ -345,8 +372,8 @@ async def test_fire_failure_schedules_global_backoff_retry(monkeypatch):
     monkeypatch.setattr(loop, "run_agent", fake_run)
     monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
 
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])  # attempt 1 fails
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error"
@@ -355,13 +382,13 @@ async def test_fire_failure_schedules_global_backoff_retry(monkeypatch):
     delta = retry_at - datetime.now()
     assert timedelta(0) < delta <= timedelta(minutes=5, seconds=30)
 
-    # The retry fire (via the due tick) succeeds -> settles ok, state cleared.
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent, is_retry=True) == "started"
+    # The retry (the batch stays pending; a MANUAL second drain - the
+    # failure parked it behind the backoff, which gates the automatic
+    # scan - succeeds).
+    await sched.drain_agent(agent_row["id"], manual=True)
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok"
-    assert agent["id"] not in sched._retry_state
 
 
 @pytest.mark.asyncio
@@ -376,15 +403,13 @@ async def test_retry_exhaustion_leaves_error_and_clears_state(monkeypatch):
     monkeypatch.setattr(loop, "run_agent", always_fail)
     monkeypatch.setattr(sched, "get_retry_settings", lambda: (1, 5))
 
-    agent = await get_agent(agent_row["id"])
-    await sched.fire_agent(agent)  # initial attempt fails
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])  # initial attempt fails
     await drain_pending()
-    agent = await get_agent(agent_row["id"])
-    await sched.fire_agent(agent, is_retry=True)  # retry 1 of 1 fails
+    await sched.drain_agent(agent_row["id"])  # retry 1 of 1 fails
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error"
-    assert agent["id"] not in sched._retry_state  # retries exhausted
 
 
 # ---------------------------------------------------- scheduled ask_user (#93)
@@ -413,8 +438,8 @@ async def test_fire_hardsets_fixed_profile_regardless_of_stored_row(monkeypatch)
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
     assert captured["policy"] == "autonomous"
     assert captured["allow_ask_user"] is False
@@ -437,8 +462,8 @@ async def test_fire_never_trims_transcript_even_with_stored_retention(monkeypatc
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
     rows = await get_messages(conv)
     assert len(rows) == 12  # nothing pruned — every run stays
@@ -660,14 +685,19 @@ async def test_stored_sandbox_only_agent_fires_autonomous_through_the_fire_path(
     ])
     fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
 
     async def wait_for_settle():
         while (await get_agent(agent_row["id"]))["last_status"] == "running":
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(task, timeout=30)
     # The gated tool EXECUTED unattended: the write landed, the run is ok.
     from backend.agent.tools import workspace_root
 
@@ -701,14 +731,19 @@ async def test_fired_run_with_stored_ask_opt_in_skips_questions_and_completes(
     fake_model.append(ask_call)
     fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
 
     async def wait_for_settle():
         while (await get_agent(agent_row["id"]))["last_status"] == "running":
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(task, timeout=30)
     assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
     events = sched.tape_snapshot(conv)["events"]
     # No question card ever renders: the ask was skipped with a note.
@@ -750,14 +785,19 @@ async def test_fired_run_builds_fresh_context_and_still_appends_its_output(
         ])
 
     monkeypatch.setattr(loop.model_client, "chat", spy_chat)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
 
     async def wait_for_settle():
         while (await get_agent(agent_row["id"]))["last_status"] == "running":
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(task, timeout=30)
     # Zero replayed history: the only user row is this fire's own prompt.
     user_texts = [m.get("content") for m in seen["messages"] if m["role"] == "user"]
     assert not any("earlier fire output" in str(t) for t in user_texts)
@@ -818,7 +858,8 @@ async def test_stop_kills_inflight_tool_of_scheduled_run(fake_model, tmp_path, m
 
     monkeypatch.setattr(loop.model_client, "chat", fake_chat)
 
-    assert await sched.fire_agent(agent_row) == "started"
+    await queue_event(agent_row)
+    drain_task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
     await asyncio.sleep(2)  # the 60s sleep tool is now in flight
     t0 = asyncio.get_running_loop().time()
     loop.cancel_agent(conv)
@@ -826,6 +867,11 @@ async def test_stop_kills_inflight_tool_of_scheduled_run(fake_model, tmp_path, m
         await asyncio.sleep(0.1)
         assert asyncio.get_running_loop().time() - t0 < 10, "run did not stop after cancel"
     assert asyncio.get_running_loop().time() - t0 < 5
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     # The cancelled turn must not continue to a follow-up model call.
     assert len(scripts) >= 1
 
@@ -849,7 +895,8 @@ async def test_stop_or_overrun_does_not_refire_immediately(fake_model, tmp_path)
 
     loop.model_client.chat = fake_chat
 
-    assert await sched.fire_agent(agent_row) == "started"
+    await queue_event(agent_row)
+    drain_task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
     while not loop.agent_is_running(conv):
         await asyncio.sleep(0.05)  # the model call is in flight
     # Simulate the long-run state: the slot kept being busy-postponed and
@@ -881,7 +928,18 @@ async def test_paused_agent_never_fires_and_run_now_refuses(fake_model, tmp_path
     agent = await get_agent(agent_row["id"])
     assert not sched._is_due(agent, datetime.now()), "tick fired a disabled agent"
 
-    assert await sched.fire_agent(agent_row) == "disabled"
+    # #1261: the gate lives at the API layer (run-now refuses BEFORE
+    # appending) and in the drain (a paused agent's regular inbox stays
+    # pending - nothing resurrects it).
+    from backend.main import app
+    from httpx import ASGITransport, AsyncClient
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post(f"/api/agents/{agent_row['id']}/run")
+        assert r.status_code == 409
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
+    assert not loop.agent_is_running(conv), "drain resurrected a paused agent"
 
 
 @pytest.mark.asyncio
@@ -899,7 +957,8 @@ async def test_pausing_mid_run_cancels_and_clears_retry(fake_model, tmp_path, mo
         return FakeStream([{"type": "finish"}])
 
     loop.model_client.chat = fake_chat
-    assert await sched.fire_agent(agent_row) == "started"
+    await queue_event(agent_row)
+    drain_task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
     while not loop.agent_is_running(conv):
         await asyncio.sleep(0.05)
 
@@ -914,9 +973,13 @@ async def test_pausing_mid_run_cancels_and_clears_retry(fake_model, tmp_path, mo
             await asyncio.sleep(0.05)
 
     await asyncio.wait_for(wait_for_settle(), timeout=10)
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok"
-    assert agent_row["id"] not in sched._retry_state
 
 
 # ---------------------------------------------- one-shot fires of paused agents
@@ -941,10 +1004,15 @@ async def test_one_shot_fires_disabled_agent_and_parks_the_slot(fake_model, tmp_
     await update_agent(agent_row["id"], {"next_fire_at": past})
     _fake_stream_model()
 
+    # #1261: the one-shot press appends a one_shot-family event; the drain
+    # of a PAUSED agent claims only that family.
     agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent, one_shot=True) == "started"
+    outcome = await sched.run_now(agent, one_shot=True)
+    assert outcome["queued"] is False
 
-    # It really runs (the fire task is awaited by the drain below).
+    # It really runs (the drain task is awaited below).
+    drain_task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
+
     async def wait_for_settle():
         while True:
             row = await get_agent(agent_row["id"])
@@ -953,6 +1021,12 @@ async def test_one_shot_fires_disabled_agent_and_parks_the_slot(fake_model, tmp_
             await asyncio.sleep(0.02)
 
     row = await asyncio.wait_for(wait_for_settle(), timeout=10)
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
+    row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok"
     assert row["enabled"] == 0, "one-shot must not re-enable a paused agent"
     # The stale slot survives: no resurrection, no roll-forward.
@@ -976,12 +1050,20 @@ async def test_one_shot_still_postpones_when_busy(fake_model, tmp_path):
         return FakeStream([{"type": "finish"}])
 
     loop.model_client.chat = hang_chat
-    assert await sched.fire_agent(agent_row) == "started"
+    await queue_event(agent_row)
+    drain_task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
     while not loop.agent_is_running(conv):
         await asyncio.sleep(0.05)
 
+    # #1261: a busy one-shot press is DURABLE - the event is appended and
+    # the response carries queued=True (the 409 loss posture is retired).
     agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent, one_shot=True) == "busy"
+    outcome = await sched.run_now(agent, one_shot=True)
+    assert outcome["queued"] is True
+    from backend.db.database import get_pending_events
+
+    pending = await get_pending_events(agent_row["id"], 3, oneshot=True)
+    assert len(pending) == 1, "the busy one-shot event must stay pending"
     hang.set()
 
     async def wait_settle():
@@ -989,6 +1071,14 @@ async def test_one_shot_still_postpones_when_busy(fake_model, tmp_path):
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_settle(), timeout=10)
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
+    await sched.drain_agent(agent_row["id"])  # the pending one-shot drains
+    pending = await get_pending_events(agent_row["id"], 3, oneshot=True)
+    assert pending == [], "the one-shot event must drain once the chat frees"
 
 
 @pytest.mark.asyncio
@@ -1006,13 +1096,10 @@ async def test_one_shot_failure_leaves_schedule_alone(tmp_path, monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fail_run)
-    assert await sched.fire_agent(agent_row, one_shot=True) == "started"
+    agent = await get_agent(agent_row["id"])
+    await sched.run_now(agent, one_shot=True)
+    await sched.drain_agent(agent_row["id"])
 
-    async def wait_settle():
-        while (await get_agent(agent_row["id"]))["last_status"] == "running":
-            await asyncio.sleep(0.02)
-
-    await asyncio.wait_for(wait_settle(), timeout=10)
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error_quiet"
     # The stale slot was not rewritten into a retry slot for a paused agent.
@@ -1044,9 +1131,12 @@ async def test_one_shot_api_runs_paused_agent(tmp_path, monkeypatch):
         # Regular run-now still refuses a paused agent...
         r = await c.post(f"/api/agents/{agent_row['id']}/run")
         assert r.status_code == 409
-        # ...while the one-shot form runs it.
+        # ...while the one-shot form queues it (200, admission-only).
         r = await c.post(f"/api/agents/{agent_row['id']}/run?one_shot=true")
         assert r.status_code == 200
+
+    # #1261: the queued one-shot event drains through the spine.
+    await sched.drain_agent(agent_row["id"])
 
     async def wait_settle():
         while (await get_agent(agent_row["id"]))["last_status"] == "running":
@@ -1160,14 +1250,19 @@ async def test_bare_fire_runs_in_the_tree_without_landing_settings(fake_model, t
 
     loop.model_client.chat = scripted_chat
 
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    await queue_event(agent_row)
+    drain_task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
 
     async def wait_for_settle():
         while (await get_agent(agent_row["id"]))["last_status"] == "running":
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
 
     # The edit landed in the REAL tree - no worktree, no run branch.

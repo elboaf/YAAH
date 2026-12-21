@@ -23,10 +23,10 @@ Design decisions (mirroring the scheduler's settled postures):
   history), and anything older than the debounce window collapses into
   one wake naming the count — the same skip-missed spirit as
   startup_roll_forward.
-- Busy target = queue, not a second stream: if the conversation is
-  mid-turn the prompt goes through the existing queue (#7) and drains at
-  the next step boundary. The per-conversation run lock stays the one
-  guard; the watcher never fights it.
+- Producer only (#1261): the bridge appends parsed file events into the
+  durable agent event inbox and never fires turns itself anymore. A busy
+  target is the inbox's problem now: the event stays pending (durable, no
+  in-memory queue) until the drain can claim it.
 - Signal vs noise: only event types someone must answer fire a wake
   (heartbeat "timeout" lines never do). Config "types" overrides the
   default set.
@@ -45,7 +45,6 @@ import os
 import time
 
 from backend.agent.config import load_config
-from backend.db.database import get_conversation_meta
 
 log = logging.getLogger("yaah.wake")
 
@@ -69,9 +68,6 @@ DEBOUNCE_MIN, DEBOUNCE_MAX = 0.0, 60.0
 _watcher: "WakeFileWatcher | None" = None
 _task: asyncio.Task | None = None
 
-# Strong refs to wake-fired run tasks (asyncio holds only weak refs to
-# tasks — unreferenced ones can be GC'd mid-run and vanish silently).
-_run_tasks: set[asyncio.Task] = set()
 
 
 def read_wake_config(cfg: dict | None = None) -> dict:
@@ -227,11 +223,11 @@ class WakeFileWatcher:
         )
 
     async def poll_once(self) -> None:
-        """One look at the file: absorb new lines, fire when the debounce
-        window has passed with pending events. Rotation/replacement resets
-        to the new content's start; a missing file forgets its identity.
-        Fires enqueue when the target chat is mid-turn (the queue drains
-        at the next step boundary) — never a second concurrent stream."""
+        """One look at the file: absorb new lines, append one inbox event
+        when the debounce window has passed with pending events (#1261:
+        the bridge is a producer - it never fires turns itself).
+        Rotation/replacement resets to the new content's start; a missing
+        file forgets its identity."""
         try:
             st = os.stat(self.path)
         except OSError:
@@ -260,71 +256,46 @@ class WakeFileWatcher:
             and self._last_action_at is not None
             and time.monotonic() - self._last_action_at >= self.debounce_seconds
         ):
-            count, self._pending_count = self._pending_count, 0
+            # Burst restore (#1261 review): the counter and debounce
+            # timestamp are captured BEFORE they are cleared, and restored
+            # if the inbox append raises - a failed append must not consume
+            # the burst (the next poll re-produces the same lines). The
+            # success path is unchanged: a successful append is never
+            # repeated.
+            count, pending_before = self._pending_count, self._pending_count
+            last_before = self._last_action_at
+            self._pending_count = 0
             self._last_action_at = None
-            await _fire_wake(self.conversation_id, self.prompt_for(count))
+            try:
+                await _produce_wake(self.conversation_id, self.prompt_for(count))
+            except Exception:
+                self._pending_count = pending_before
+                self._last_action_at = last_before
+                raise
 
 
-async def _fire_wake(conversation_id: int, prompt: str) -> str:
-    """Start (or queue) one wake turn. Returns 'started' | 'queued' |
-    'gone'. Idle targets get run_agent in a held-ref background task (a
-    wake run is fire-and-forget, like a scheduler fire); a busy target
-    gets the prompt via the queue; an idle->busy claim race is recovered
-    from run_agent's kind=busy refusal by enqueueing."""
-    from backend.agent import loop as loop_mod
+async def _produce_wake(conversation_id: int, prompt: str) -> str:
+    """Append one debounced wake into the durable agent event inbox (#1261
+    decision 8: only the fire call is replaced - debounce and the noise
+    filter stay producer-side here, unchanged). The drain owns the run:
+    a busy target keeps the event pending (durable, no in-memory queue);
+    a missing target conversation logs and skips. Returns 'queued' |
+    'gone' - the event is durable either way it was accepted."""
+    from backend.db.database import get_agent_for_conversation
 
-    if loop_mod.agent_is_running(conversation_id):
-        loop_mod.enqueue_message(conversation_id, prompt)
-        return "queued"
-    # #1116: the wake path reads workspace + the scope columns
-    # (_resolve_turn_scope) - all meta columns, narrow read.
-    conv = await get_conversation_meta(conversation_id)
-    if conv is None:
-        log.warning("wake target conversation %s is gone", conversation_id)
+    agent = await get_agent_for_conversation(conversation_id)
+    if agent is None:
+        log.warning("wake target conversation %s has no agent; not queued",
+                    conversation_id)
         return "gone"
-    # The target is a user chat: its pinned model/effort/sub-agent scope
-    # lives on the conversation row. Resolution is owned by backend.main
-    # (the same call an interactive send uses); the scheduler never needs
-    # it because agent rows carry their own scope columns. Deferred import
-    # — main imports this module at the lifespan, never the reverse at
-    # load time.
-    from backend.main import _resolve_turn_scope
+    # Producer-assigned dedupe key: this burst's fire time. A re-poll of
+    # the same consumed burst never re-appends (the counter is already
+    # zeroed), and a crash between append and drain replays the SAME row.
+    source_id = f"wake:{conversation_id}:{time.time():.6f}"
+    from backend.agent import scheduler as scheduler_mod
 
-    model, effort, subagent_scope = _resolve_turn_scope(conv)
-
-    async def _drain() -> None:
-        """Consume one wake-fired run's stream. The loop persists the
-        transcript itself; the stream has no UI — except the kind=busy
-        refusal, which is the idle->busy race signal and re-routes the
-        prompt into the running turn's queue (see the comment below)."""
-        try:
-            async for line in loop_mod.run_agent(
-                conversation_id,
-                prompt,
-                conv.get("workspace") or "",
-                model_override=model,
-                effort_override=effort,
-                subagent_scope=subagent_scope,
-                # #1112 review: a wake-fired turn is a continuation, not a
-                # superseding user run -- no detached generation stamp, so
-                # sibling spawns' completions stay eligible.
-                is_wake=True,
-            ):
-                # Idle->busy race: the target started a turn between our
-                # busy-check and the claim. run_agent refuses with a
-                # non-fatal `kind: busy` event — recover the wake through
-                # the queue instead of dropping the events on the floor
-                # (the queue drains at the running turn's next boundary).
-                if '"kind": "busy"' in line or '"kind":"busy"' in line:
-                    loop_mod.enqueue_message(conversation_id, prompt)
-                    return
-        except Exception:  # noqa: BLE001 — a failed wake must not kill the watcher
-            log.exception("wake-fired run on conversation %s failed", conversation_id)
-
-    task = asyncio.create_task(_drain())
-    _run_tasks.add(task)
-    task.add_done_callback(_run_tasks.discard)
-    return "started"
+    await scheduler_mod.produce_wake_event(agent["id"], source_id, prompt)
+    return "queued"
 
 
 async def _watch_loop() -> None:
@@ -387,6 +358,6 @@ def stop_wake_watcher() -> None:
             pass
     _task = None
     _watcher = None
-    # Runs already in flight finish naturally: the per-conversation run
-    # lock owns them, and killing a started turn would strand the chat's
-    # transcript mid-run.
+    # Events already in the inbox are durable (#1261): they survive this
+    # and drain at the next tick. Runs in flight finish naturally - the
+    # per-conversation run lock owns them.

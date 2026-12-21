@@ -3,7 +3,7 @@ signal vs noise (timeout never fires), busy target queues instead of a
 second stream, burst coalescing with a correct count, partial-line and
 truncation tolerance, disabled-block = zero behavior change, and the
 Settings-API partial merge. The parsing half is driven directly (no
-clock); the firing half via a patched _fire_wake, so no test runs a real
+clock); the producer half via a patched _produce_wake, so no test runs a real
 model turn."""
 import asyncio
 import json
@@ -14,6 +14,21 @@ import pytest
 
 from backend.agent import loop, wake
 from backend.db.database import create_conversation
+
+
+def make_agent_for(conv_id, **kw):
+    """Minimal agent row pinned to a conversation (wake target shape)."""
+    fields = {
+        "id": kw.pop("id", None) or f"wake-agent-{conv_id}",
+        "workspace": "C:/ws",
+        "name": "wake target",
+        "prompt": "handle the journal",
+        "schedule_type": "interval",
+        "schedule_spec": '{"minutes": 30}',
+        "enabled": 1,
+    }
+    fields.update(conversation_id=conv_id, **kw)
+    return fields
 
 
 def make_watcher(tmp_path, lines=(), debounce=0.0, **kw):
@@ -31,14 +46,15 @@ def append(path, *events):
 
 @pytest.fixture
 def fire_spy(monkeypatch):
-    """Watcher-level tests record fires instead of starting real turns."""
+    """Watcher-level tests record produced inbox events instead of fired
+    turns (#1261: the bridge is a producer - it never fires turns itself)."""
     seen = []
 
     async def spy(conv_id, prompt):
         seen.append((conv_id, prompt))
-        return "started"
+        return "queued"
 
-    monkeypatch.setattr(wake, "_fire_wake", spy)
+    monkeypatch.setattr(wake, "_produce_wake", spy)
     return seen
 
 
@@ -279,93 +295,55 @@ async def test_missing_file_is_silently_tolerated(tmp_path, fire_spy):
 
 # ------------------------------------------------------------ firing paths
 
-async def test_busy_target_queues_instead_of_second_stream(monkeypatch):
-    queued = []
-    monkeypatch.setattr(loop, "agent_is_running", lambda cid: True)
+async def test_busy_target_stays_pending_in_the_inbox(monkeypatch):
+    """#1261: the wake bridge is a producer - a busy target is the inbox's
+    problem. The debounced wake appends ONE pending event (durable work,
+    no in-memory queue); the drain owns the run."""
+    from backend.agent import scheduler as sched_mod
+    from backend.db.database import create_agent, get_agent_for_conversation
 
-    def fake_enqueue(cid, text):
-        queued.append((cid, text))
+    conv_id = await create_conversation("wake target", chat_type="agent")
+    agent_row = await create_agent(make_agent_for(conv_id))
+    produced = []
+
+    async def spy(agent_id, source_id, payload):
+        produced.append((agent_id, source_id, payload))
         return {"id": 1}
 
-    monkeypatch.setattr(loop, "enqueue_message", fake_enqueue)
-    result = await wake._fire_wake(7, "the prompt")
+    monkeypatch.setattr(sched_mod, "produce_wake_event", spy)
+    result = await wake._produce_wake(conv_id, "the prompt")
     assert result == "queued"
-    assert queued == [(7, "the prompt")]
+    assert produced == [(agent_row["id"], produced[0][1], "the prompt")]
+    assert produced[0][1].startswith("wake:")
 
 
-async def test_idle_busy_race_recovers_through_the_queue(monkeypatch):
-    """The target starts a turn between our busy-check and the claim:
-    run_agent refuses with kind=busy, and the wake must land in the
-    queue — not vanish (the issue's 'no 409, no lost event' intent)."""
-    queued = []
-
-    async def refuses_as_busy(conv_id, prompt, workspace, **kw):
-        yield '{"type": "error", "fatal": false, "kind": "busy"}'
-
-    monkeypatch.setattr(loop, "run_agent", refuses_as_busy)
-    monkeypatch.setattr(
-        loop, "enqueue_message",
-        lambda cid, text: queued.append((cid, text)) or {"id": 1},
-    )
-    conv_id = await create_conversation("race target", workspace="C:/ws")
-    result = await wake._fire_wake(conv_id, "the prompt")
-    assert result == "started"
-    await asyncio.sleep(0.05)  # let the drain task hit the refusal
-    assert queued == [(conv_id, "the prompt")]
-
-
-async def test_idle_target_starts_turn_with_chat_scope(monkeypatch):
-    conv_id = await create_conversation(
-        "wake target", workspace="C:/some/ws",
-        model="prov::m1", effort="high", subagent_model="prov::sub1",
-    )
-    calls = []
-
-    async def fake_run_agent(conv_id, prompt, workspace, **kw):
-        calls.append((conv_id, prompt, workspace, kw))
-        yield '{"type": "done"}'
-
-    monkeypatch.setattr(loop, "run_agent", fake_run_agent)
-    import backend.main as main_mod
-
-    scope_args = []
-
-    def fake_scope(conv, agent=None):
-        scope_args.append(conv)  # capture: the resolver must get OUR row
-        return ("prov::m1", "high", "prov::sub1")
-
-    monkeypatch.setattr(main_mod, "_resolve_turn_scope", fake_scope)
-    result = await wake._fire_wake(conv_id, "the prompt")
-    assert result == "started"
-    await asyncio.sleep(0.05)  # let the drain task consume the stream
-    assert calls, "run_agent never consumed"
-    got_conv, prompt, workspace, kw = calls[0]
-    assert got_conv == conv_id
-    assert scope_args and scope_args[0]["id"] == conv_id
-    assert scope_args[0]["workspace"] == "C:/some/ws"
-    assert workspace == "C:/some/ws"
-    assert kw["model_override"] == "prov::m1"
-    assert kw["effort_override"] == "high"
-    assert kw["subagent_scope"] == "prov::sub1"
-
-
-async def test_gone_target_is_logged_not_fired():
-    assert await wake._fire_wake(999999, "prompt") == "gone"
+async def test_gone_target_is_logged_not_queued():
+    assert await wake._produce_wake(999999, "prompt") == "gone"
 
 
 async def test_watcher_end_to_end_busy_path(tmp_path, monkeypatch):
-    """Watcher absorbs an event while the chat runs -> the queue gets the
-    wake prompt (the issue's mid-run acceptance), no new stream starts."""
+    """Watcher absorbs an event while the chat runs -> ONE pending inbox
+    event carries the wake prompt (the issue's mid-run acceptance: the
+    work is durable, no second stream starts)."""
+    from backend.agent import scheduler as sched_mod
+
     w, path = make_watcher(tmp_path, conversation_id=5)
-    queued = []
-    monkeypatch.setattr(loop, "agent_is_running", lambda cid: True)
-    monkeypatch.setattr(
-        loop, "enqueue_message",
-        lambda cid, text: queued.append((cid, text)) or {"id": 1},
-    )
+    produced = []
+
+    async def spy(agent_id, source_id, payload):
+        produced.append((agent_id, payload))
+        return {"id": 1}
+
+    monkeypatch.setattr(sched_mod, "produce_wake_event", spy)
+    import backend.db.database as db_mod
+
+    async def fake_lookup(cid):
+        return {"id": 7}
+
+    monkeypatch.setattr(db_mod, "get_agent_for_conversation", fake_lookup)
     append(path, {"type": "generate"})
     await w.poll_once()
-    assert queued == [(5, w.prompt_for(1))]
+    assert produced == [(7, w.prompt_for(1))]
 
 
 # ------------------------------------------------------------ start gate
@@ -436,3 +414,36 @@ def test_settings_roundtrip_and_partial_merge():
         assert view["wake"]["enabled"] is True  # survived the partial save
         assert view["wake"]["conversation_id"] == 3
         assert view["wake"]["prompt"] == "custom words"
+
+
+@pytest.mark.asyncio
+async def test_failed_append_restores_the_burst(tmp_path, monkeypatch):
+    """#1261 review round: when the inbox append raises, the consumed
+    burst (counter + debounce timestamp) is RESTORED - the wake is not
+    lost without retry. The success path stays unchanged (a successful
+    append is never repeated)."""
+    w, path = make_watcher(tmp_path, debounce=30)
+    append(path, {"type": "steer"}, {"type": "generate"})
+    await w.poll_once()
+    w._last_action_at = time.monotonic() - 31  # window passes
+
+    async def boom(conv_id, prompt):
+        raise RuntimeError("inbox append failed")
+
+    monkeypatch.setattr(wake, "_produce_wake", boom)
+    with pytest.raises(RuntimeError):
+        await w.poll_once()
+    # The burst is back: the next poll (with a working producer) fires it.
+    assert w._pending_count == 2
+    assert w._last_action_at is not None
+
+    fired = []
+
+    async def spy(conv_id, prompt):
+        fired.append(prompt)
+        return "queued"
+
+    monkeypatch.setattr(wake, "_produce_wake", spy)
+    await w.poll_once()
+    assert len(fired) == 1
+    assert "2 new event" in fired[0]

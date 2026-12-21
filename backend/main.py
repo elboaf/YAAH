@@ -3128,25 +3128,36 @@ async def api_agents_remove(agent_id: str):
 
 
 @app.post("/api/agents/{agent_id}/run")
-async def api_agents_run(agent_id: str, one_shot: bool = False):
+async def api_agents_run(
+    agent_id: str, one_shot: bool = False, rearm: bool = False
+):
     """Run an agent right now ("Run now" covers testing; the regular
     schedule advances from this fire).
 
+    #1261 decision 10: admission-only. The POST appends a fire event into
+    the durable inbox and returns immediately (ADR-0036 shape) - the
+    arrival trigger makes it feel identical to a direct fire, but the run
+    survives a crash before the tick. A busy agent keeps the event pending
+    and the response carries `queued: true` (durable work - today's 409
+    "agent chat is mid-turn" loss posture is retired for run-now).
+
     one_shot=true (#199): a deliberate single run of a paused or enabled
-    agent that NEVER advances (or resurrects) next_fire_at — the schedule
+    agent that NEVER advances (or resurrects) next_fire_at - the schedule
     is only moved by due ticks and by the resume path. A paused agent
-    stays paused."""
+    stays paused. rearm=true (#1261 review): a re-press of a failed
+    one-shot clears its manual-only gate so the renewed grant is
+    eligible immediately - the automatic paths never re-admit it."""
     agent = await db_get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    outcome = await scheduler_mod.fire_agent(agent, one_shot=one_shot)
-    if outcome == "gone":
-        raise HTTPException(status_code=409, detail="agent chat was deleted")
-    if outcome == "disabled":
+    if not agent.get("enabled") and not one_shot:
+        # A paused agent's inbox must not resurrect: the run-now event is
+        # never appended, so the disabled gate stays a hard gate.
         raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
-    if outcome == "busy":
-        raise HTTPException(status_code=409, detail="agent chat is mid-turn")
-    return {"ok": True}
+    outcome = await scheduler_mod.run_now(
+        agent, one_shot=one_shot, rearm=rearm
+    )
+    return {"ok": True, "queued": outcome["queued"]}
 
 
 class InstructionBody(BaseModel):
