@@ -72,6 +72,10 @@ class DesktopState:
     cursor_position: tuple[int, int] | None = None
     screenshot_original_size: Size | None = None
     screenshot_scale: float | None = None
+    # Screen coordinate of the image's top-left pixel (#1275): the
+    # origin image: locs convert against, and the staleness check compares
+    # against the live virtual screen.
+    screenshot_origin: tuple[int, int] | None = None
     screenshot_region: BoundingBox | None = None
     screenshot_displays: list[int] | None = None
     available_displays: list[Display] | None = None

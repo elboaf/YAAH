@@ -10,6 +10,7 @@ from typing import Any, Literal
 import asyncio
 from mcp.types import ToolAnnotations
 from windows_mcp.desktop.utils import as_bool as _as_bool
+import windows_mcp.uia as uia
 from windows_mcp.infrastructure import with_analytics
 from windows_mcp.infrastructure.thread_affinity import run_uia_affine
 from fastmcp import Context
@@ -22,6 +23,70 @@ WaitForCondition = Literal[
     "element_enabled",
     "focused_element",
 ]
+
+
+_IMAGE_LOC_RE = re.compile(r"^image:\s*([+-]?\d+)\s*,\s*([+-]?\d+)$")
+
+
+def _resolve_image_loc(desktop: Any, loc: object) -> list[int] | None:
+    """Convert a ``"image:x,y"`` loc string to screen coordinates, or None.
+
+    Image pixels are exactly what the model perceives in the attached
+    screenshot, so the model should never do the image-to-screen transform
+    itself (#1275: on a multi-display desktop it did the arithmetic wrong
+    and clicked raw image pixels for the whole run). The conversion uses
+    the CURRENT DesktopState; the caller reports both coordinate spaces so
+    every use doubles as a calibration check.
+
+    A screenshot whose scale or capture extent no longer matches the live
+    screen (stale capture, or a display reconfiguration since the capture)
+    is rejected instead of silently converting against wrong numbers.
+    """
+    if not isinstance(loc, str):
+        return None
+    stripped = loc.strip()
+    if not stripped.lower().startswith("image:"):
+        return None
+    match = _IMAGE_LOC_RE.match(stripped)
+    if match is None:
+        raise ValueError(
+            f"Invalid image location {loc!r}: expected \"image:x,y\" "
+            "with two integers (image pixels of the last screenshot)"
+        )
+    state = desktop.desktop_state
+    if state is None or not state.screenshot_original_size:
+        raise ValueError(
+            "image: coordinates require a screenshot in the current "
+            "Desktop state. Call Screenshot (or Snapshot) first."
+        )
+    ix, iy = int(match.group(1)), int(match.group(2))
+    orig = state.screenshot_original_size
+    if not (0 <= ix < orig.width and 0 <= iy < orig.height):
+        raise ValueError(
+            f"image: pixel ({ix},{iy}) is outside the screenshot "
+            f"({orig.width}x{orig.height})"
+        )
+    scale = state.screenshot_scale or 1.0
+    origin = state.screenshot_origin
+    if origin is None:
+        raise ValueError(
+            "image: the current Desktop state has no screenshot origin; "
+            "call Screenshot (or Snapshot) again."
+        )
+    origin_x, origin_y = origin
+    if state.screenshot_region is None:
+        # A full-virtual-screen capture is only valid while the screen has
+        # not been reconfigured since the capture.
+        live_x, live_y, _, _ = uia.GetVirtualScreenRect()
+        if (origin_x, origin_y) != (live_x, live_y):
+            raise ValueError(
+                "image: coordinates are stale: the screenshot was captured "
+                f"at origin ({origin_x},{origin_y}) but the live virtual "
+                f"screen starts at ({live_x},{live_y}). Call Screenshot again."
+            )
+    # Image pixels map to screen as screen = origin + pixel / scale -- the
+    # same formula the Snapshot coordinate header prints.
+    return [origin_x + round(ix / scale), origin_y + round(iy / scale)]
 
 
 def _resolve_label(desktop: Any, label: int) -> list[int]:
@@ -220,10 +285,24 @@ def register(
     get_desktop: Callable[[], Any],
     get_analytics: Callable[[], Any],
 ) -> None:
+    def _resolve_loc(desktop: Any, loc: Any) -> tuple[Any, str]:
+        """Coerce a tool loc argument, converting "image:x,y" via the
+        current DesktopState. Returns (screen_loc, reply_note)."""
+        note = ""
+        if isinstance(loc, str):
+            converted = _resolve_image_loc(desktop, loc)
+            if converted is not None:
+                ix, iy = _IMAGE_LOC_RE.match(loc.strip()).groups()
+                note = f" (image pixel ({ix},{iy}))"
+                return converted, note
+        return _as_loc(loc), note
+
     @mcp.tool(
         name="Click",
         description=(
             "Performs mouse clicks at specified coordinates [x, y] or passing a UI element's label/id. "
+            "loc may also be an image-pixel string \"image:x,y\" read from the last screenshot; "
+            "the server converts it and the reply reports both coordinate spaces. "
             "Supports button types: 'left' for selection/activation, 'right' for context menus, 'middle'. "
             "Supports clicks: 0=hover only (no click), 1=single click (select/focus), 2=double click (open/activate). "
             "Provide either loc or label."
@@ -245,7 +324,7 @@ def register(
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
-        loc = _as_loc(loc)
+        loc, image_note = _resolve_loc(desktop, loc)
         if loc is None and label is None:
             raise ValueError("Either loc or label must be provided.")
         # For a negative count Desktop.click() made one left click, or no right or
@@ -259,7 +338,7 @@ def register(
         x, y = loc[0], loc[1]
         warning = desktop.click(loc=loc, button=button, clicks=clicks)
         num_clicks = {0: "Hover", 1: "Single", 2: "Double", 3: "Triple"}
-        answer = f"{num_clicks.get(clicks, f'{clicks}x')} {button} clicked at ({x},{y})."
+        answer = f"{num_clicks.get(clicks, f'{clicks}x')} {button} clicked at ({x},{y}){image_note}."
         # A click at a disabled window is dropped by Windows, so say what blocked it.
         return f"{answer} {warning}" if warning else answer
 
@@ -285,7 +364,7 @@ def register(
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
-        loc = _as_loc(loc)
+        loc, image_note = _resolve_loc(desktop, loc)
         clear = _as_bool(clear, "clear")
         press_enter = _as_bool(press_enter, "press_enter")
         if loc is None and label is None:
@@ -302,12 +381,12 @@ def register(
             clear=clear,
             press_enter=press_enter,
         )
-        result = f"Typed {text} at ({x},{y})."
+        result = f"Typed {text} at ({x},{y}){image_note}."
         return f"{result} {note}" if isinstance(note, str) and note else result
 
     @mcp.tool(
         name="Scroll",
-        description="Scrolls at coordinates [x, y], a UI element's label/id, or current mouse position if loc=None. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 wheel ≈ 3-5 lines). Use for navigating long content, lists, and web pages.",
+        description="Scrolls at coordinates [x, y], an image-pixel string \"image:x,y\" from the last screenshot, a UI element's label/id, or current mouse position if loc=None. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 wheel ≈ 3-5 lines). Use for navigating long content, lists, and web pages.",
         annotations=ToolAnnotations(
             title="Scroll",
             readOnlyHint=False,
@@ -326,7 +405,7 @@ def register(
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
-        loc = _as_loc(loc)
+        loc, image_note = _resolve_loc(desktop, loc)
         if label is not None:
             loc = _resolve_label(desktop, label)
         if loc and len(loc) != 2:
@@ -334,13 +413,14 @@ def register(
         desktop.scroll(loc, type, direction, wheel_times)
         # The conditional used to cover the whole message, so a scroll at the
         # mouse position (loc=None) answered with an empty string.
-        where = f"({loc[0]},{loc[1]})" if loc else "the current mouse position"
+        where = f"({loc[0]},{loc[1]}){image_note}" if loc else "the current mouse position"
         return f"Scrolled {type} {direction} by {wheel_times} wheel times at {where}."
 
     @mcp.tool(
         name="Move",
         description=(
-            "Moves mouse cursor to coordinates [x, y] or passing a UI element's label/id. "
+            "Moves mouse cursor to coordinates [x, y], an image-pixel string \"image:x,y\" "
+            "from the last screenshot, or passing a UI element's label/id. "
             "Set drag=True to perform a drag-and-drop operation from the current mouse position "
             "to the target coordinates, or provide from_loc=[x, y] to make the drag explicit-start "
             "and atomic in one tool call. Optional duration controls bounded intermediate movement. "
@@ -369,8 +449,11 @@ def register(
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
-        loc = _as_loc(loc)
-        from_loc = _as_loc(from_loc)
+        loc, image_note = _resolve_loc(desktop, loc)
+        if isinstance(from_loc, str):
+            from_loc = _resolve_image_loc(desktop, from_loc)
+        else:
+            from_loc = _as_loc(from_loc)
         drag = _as_bool(drag, "drag")
         if loc is None and label is None:
             raise ValueError("Either loc or label must be provided.")
@@ -403,14 +486,14 @@ def register(
             start_x, start_y = result["start"]
             effective_duration = result["duration"]
             if effective_duration is None:
-                return f"Dragged from ({start_x},{start_y}) to ({x},{y})."
+                return f"Dragged from ({start_x},{start_y}) to ({x},{y}){image_note}."
             return (
-                f"Dragged from ({start_x},{start_y}) to ({x},{y}) "
+                f"Dragged from ({start_x},{start_y}) to ({x},{y}){image_note} "
                 f"over {effective_duration:.3f} seconds."
             )
         else:
             desktop.move(loc)
-            return f"Moved the mouse pointer to ({x},{y})."
+            return f"Moved the mouse pointer to ({x},{y}){image_note}."
 
     @mcp.tool(
         name="Shortcut",

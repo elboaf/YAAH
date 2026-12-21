@@ -349,6 +349,22 @@ class Desktop:
                     Image.LANCZOS,
                 )
 
+            # Plain screenshots show where the mouse actually is too (#1275):
+            # the marker is drawn AFTER the resize so it stays a fixed size in
+            # image pixels, and clipped when the cursor sits off-capture.
+            if cursor_position is not None:
+                origin_x, origin_y = (
+                    (screenshot_region.left, screenshot_region.top)
+                    if screenshot_region
+                    else uia.GetVirtualScreenRect()[:2]
+                )
+                mccx = (cursor_position[0] - origin_x) * scale
+                mccy = (cursor_position[1] - origin_y) * scale
+                if 0 <= mccx < screenshot.width and 0 <= mccy < screenshot.height:
+                    self._draw_cursor_marker(
+                        screenshot, (int(round(mccx)), int(round(mccy)))
+                    )
+
             if profile_enabled:
                 screenshot_resize_ms = (perf_counter() - stage_started_at) * 1000
                 stage_started_at = perf_counter()
@@ -361,6 +377,11 @@ class Desktop:
         else:
             screenshot = None
 
+        screenshot_origin = (
+            (screenshot_region.left, screenshot_region.top)
+            if screenshot_region
+            else uia.GetVirtualScreenRect()[:2]
+        )
         self.desktop_state = DesktopState(
             active_window=active_window,
             windows=windows,
@@ -370,6 +391,7 @@ class Desktop:
             cursor_position=cursor_position,
             screenshot_original_size=screenshot_original_size,
             screenshot_scale=applied_scale,
+            screenshot_origin=screenshot_origin,
             screenshot_region=screenshot_region,
             screenshot_displays=display_indices,
             available_displays=available_displays,
@@ -1842,6 +1864,27 @@ class Desktop:
             y = image_height * i // h_count
             draw.line([(0, y), (image_width, y)], fill=(200, 200, 200, 128), width=1)
 
+    @staticmethod
+    def _draw_cursor_marker(image: Image.Image, cursor_pos: tuple[int, int]) -> None:
+        """Draw the red crosshair + CURSOR label at the cursor's image position.
+
+        Shared by the annotated Snapshot path and the plain Screenshot path
+        (#1275): the marker lets the "Move, screenshot, confirm" probe work
+        on plain screenshots. The caller converts the screen position to
+        image pixels and clips to the image bounds first.
+        """
+        draw = ImageDraw.Draw(image)
+        cx, cy = cursor_pos
+        r = 15
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline="red", width=3)
+        draw.line([cx - r, cy, cx + r, cy], fill="red", width=2)
+        draw.line([cx, cy - r, cx, cy + r], fill="red", width=2)
+        try:
+            font = ImageFont.truetype("arial.ttf", 12)
+        except IOError:
+            font = ImageFont.load_default()
+        draw.text((cx + r, cy - r), "CURSOR", fill="red", font=font)
+
     def get_annotated_screenshot(
         self,
         nodes: list[TreeElementNode],
@@ -1926,16 +1969,7 @@ class Desktop:
             cx, cy = cursor_pos
             acx = int(cx - left_offset)
             acy = int(cy - top_offset)
-
-            # Draw a distinctive marker (e.g., a circle or crosshair with a box)
-            r = 15
-            draw.ellipse([acx - r, acy - r, acx + r, acy + r], outline="red", width=3)
-            draw.line([acx - r, acy, acx + r, acy], fill="red", width=2)
-            draw.line([acx, acy - r, acx, acy + r], fill="red", width=2)
-
-            # Draw "Cursor" label
-            c_label = "CURSOR"
-            draw_label(c_label, acx + r, acy - r, "red")
+            self._draw_cursor_marker(annotated_screenshot, (acx, acy))
 
         return annotated_screenshot
 
