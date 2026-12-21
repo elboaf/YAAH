@@ -334,7 +334,7 @@ def _patch_capture(mods, service, image, cursor):
         mock.patch.object(service.flash_overlay, "cancel_active_flash", return_value=True),
         mock.patch.object(service.flash_overlay, "show_capture_flash"),
         mock.patch.object(service.screenshot_capture, "capture",
-                          return_value=(image.copy(), "test")),
+                          return_value=(image.copy(), "test", False)),
         mock.patch.object(service.Desktop, "get_cursor_location",
                           return_value=cursor),
     ]
@@ -393,6 +393,68 @@ def test_annotated_path_draws_marker_once(vendor_modules):
     state_src = inspect.getsource(mods["service"].Desktop.get_state)
     assert "_draw_cursor_marker" in state_src, (
         "get_state's post-resize block is the single marker draw site"
+    )
+
+
+def test_primary_fallback_flag_travels_with_each_capture(vendor_modules):
+    """The fallback flag must be PER-CAPTURE, not a module global that a
+    later successful capture inherits (CodeRabbit follow-up on the #1281
+    fix): Pillow falls back to the primary screen, then the next full
+    capture succeeds with another backend -- that capture must convert,
+    and the fallback capture must not."""
+    from PIL import Image
+
+    mods = vendor_modules
+    service = mods["service"]
+    screenshot_mod = service.screenshot_capture
+
+    # Capture 1: Pillow primary-screen fallback -> captured rect unknown.
+    image = Image.new("RGB", (200, 100), (10, 20, 30))
+    patches = _patch_capture(mods, service, image, (100, 50))
+    # Override the capture patch: Pillow returns the primary-fallback flag.
+    patches.append(
+        mock.patch.object(screenshot_mod, "capture",
+                          return_value=(image.copy(), "pillow", True))
+    )
+    for patch in patches:
+        patch.start()
+    try:
+        with mock.patch.object(service, "get_current_desktop",
+                               return_value={"name": "Default"}),              mock.patch.object(service, "get_all_desktops",
+                               return_value=[{"name": "Default"}]),              mock.patch.object(service.uia, "GetVirtualScreenRect",
+                               return_value=(0, 0, 200, 100)):
+            svc = service.Desktop()
+            state_fb = svc.get_state(use_vision=True, use_ui_tree=False,
+                                     use_annotation=False)
+    finally:
+        for patch in patches:
+            patch.stop()
+    assert state_fb.screenshot_captured_rect is None, (
+        "primary-fallback capture must record an unknown rect"
+    )
+
+    # Capture 2: a DIFFERENT backend succeeds with no fallback -> the state
+    # must carry the virtual rect, not inherit capture 1's unknown rect.
+    patches2 = _patch_capture(mods, service, image, (100, 50))
+    patches2.append(
+        mock.patch.object(screenshot_mod, "capture",
+                          return_value=(image.copy(), "mss", False))
+    )
+    for patch in patches2:
+        patch.start()
+    try:
+        with mock.patch.object(service, "get_current_desktop",
+                               return_value={"name": "Default"}),              mock.patch.object(service, "get_all_desktops",
+                               return_value=[{"name": "Default"}]),              mock.patch.object(service.uia, "GetVirtualScreenRect",
+                               return_value=(0, 0, 200, 100)):
+            svc = service.Desktop()
+            state_ok = svc.get_state(use_vision=True, use_ui_tree=False,
+                                     use_annotation=False)
+    finally:
+        for patch in patches2:
+            patch.stop()
+    assert state_ok.screenshot_captured_rect == (0, 0, 200, 100), (
+        "a clean capture after a fallback must NOT inherit the stale flag"
     )
 
 

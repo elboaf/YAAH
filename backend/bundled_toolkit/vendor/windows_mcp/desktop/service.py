@@ -313,18 +313,26 @@ class Desktop:
 
         screenshot_original_size = None
         applied_scale = None
+        # Per-FRAME primary-fallback flag (#1281 review follow-up): travels
+        # with the capture that produced it, so a successful dxcam/mss capture
+        # after a Pillow fallback can never inherit the stale flag.
+        frame_primary_fallback = False
         if use_vision:
             if use_annotation:
                 nodes = tree_state.interactive_nodes
-                screenshot = self.get_annotated_screenshot(
-                    nodes=nodes,
-                    cursor_pos=cursor_position,
-                    grid_lines=grid_lines,
-                    capture_rect=capture_rect,
-                    virtual_rect=virtual_rect_sample,
+                screenshot, frame_primary_fallback = (
+                    self.get_annotated_screenshot(
+                        nodes=nodes,
+                        cursor_pos=cursor_position,
+                        grid_lines=grid_lines,
+                        capture_rect=capture_rect,
+                        virtual_rect=virtual_rect_sample,
+                    )
                 )
             else:
-                screenshot = self.get_screenshot(capture_rect=capture_rect)
+                screenshot, frame_primary_fallback = self.get_screenshot(
+                    capture_rect=capture_rect
+                )
                 if grid_lines:
                     # use_annotation=False leaves out the element boxes, not a requested grid.
                     screenshot = screenshot.copy()
@@ -407,7 +415,7 @@ class Desktop:
                 screenshot_region.left, screenshot_region.top,
                 screenshot_region.right, screenshot_region.bottom,
             )
-        elif use_vision and not screenshot_capture.last_capture_was_primary_fallback():
+        elif use_vision and not frame_primary_fallback:
             # Full capture: the rectangle is the virtual screen sampled
             # before the capture, UNLESS the Pillow backend fell back to
             # primary-screen-only pixels (then the rectangle is unknown and
@@ -1864,7 +1872,14 @@ class Desktop:
             bottom=max(rect.bottom for rect in selected_rects),
         )
 
-    def get_screenshot(self, capture_rect: uia.Rect | None = None) -> Image.Image:
+    def get_screenshot(
+        self, capture_rect: uia.Rect | None = None
+    ) -> tuple[Image.Image, bool]:
+        """Capture; returns ``(image, primary_fallback)`` -- the flag says
+        whether these pixels cover only the primary screen (Pillow degraded
+        mode, #1281 review). The flag travels WITH the frame, so a later
+        successful capture from another backend cannot inherit a stale one.
+        """
         # The persistent AI indicator is hidden and acknowledged before any
         # screenshot backend reads pixels. Physical input is released first so
         # a stalled capture cannot leave the user blocked by an invisible AI.
@@ -1875,13 +1890,15 @@ class Desktop:
             with control_overlay.suspend_for_capture():
                 if not flash_overlay.cancel_active_flash():
                     raise RuntimeError("Previous screenshot flash did not close before capture")
-                image, used_backend = screenshot_capture.capture(capture_rect)
+                image, used_backend, primary_fallback = (
+                    screenshot_capture.capture(capture_rect)
+                )
                 self._last_screenshot_backend = used_backend
             restored = True
         finally:
             controller.resume_after_capture(capture_generation, restored=restored)
         flash_overlay.show_capture_flash(capture_rect)
-        return image
+        return image, primary_fallback
 
     @staticmethod
     def _draw_grid_lines(image: Image.Image, grid_lines: tuple[int, int]) -> None:
@@ -1924,8 +1941,10 @@ class Desktop:
         grid_lines: tuple[int, int] | None = None,
         capture_rect: uia.Rect | None = None,
         virtual_rect: tuple[int, int, int, int] | None = None,
-    ) -> Image.Image:
-        screenshot = self.get_screenshot(capture_rect=capture_rect)
+    ) -> tuple[Image.Image, bool]:
+        screenshot, primary_fallback = self.get_screenshot(
+            capture_rect=capture_rect
+        )
         annotated_screenshot = screenshot.copy()
         draw = ImageDraw.Draw(annotated_screenshot)
         image_width, image_height = annotated_screenshot.size
@@ -2006,7 +2025,7 @@ class Desktop:
         # plain and annotated captures, so a scaled capture cannot show a
         # reduced pre-resize marker under the full-size one.
 
-        return annotated_screenshot
+        return annotated_screenshot, primary_fallback
 
     @staticmethod
     def _rect_to_bounding_box(rect: uia.Rect | None) -> BoundingBox | None:

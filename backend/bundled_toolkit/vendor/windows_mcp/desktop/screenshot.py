@@ -179,8 +179,15 @@ class _ScreenshotBackend:
         """Return ``True`` if this backend can service the request."""
         return True
 
-    def capture(self, capture_rect: uia.Rect | None) -> Image.Image:
-        """Capture a screenshot.  Subclasses must override."""
+    def capture(
+        self, capture_rect: uia.Rect | None
+    ) -> Image.Image | tuple[Image.Image, bool]:
+        """Capture a screenshot. Subclasses must override.
+
+        Returns the image, or ``(image, primary_fallback)`` when the backend
+        needs to tell the caller that these pixels cover only the PRIMARY
+        screen (the Pillow backend's degraded mode, #1281 review follow-up).
+        """
         raise NotImplementedError
 
 
@@ -424,9 +431,12 @@ class _PillowBackend(_ScreenshotBackend):
     name = "pillow"
     priority = 100
 
-    def capture(self, capture_rect: uia.Rect | None) -> Image.Image:
-        global _last_capture_primary_fallback
-        _last_capture_primary_fallback = False
+    def capture(self, capture_rect: uia.Rect | None) -> tuple[Image.Image, bool]:
+        """Capture, returning ``(image, primary_fallback)``: the flag says
+        whether these pixels are PRIMARY-screen only (the all-screens grab
+        failed, #1281 review) and must not be treated as a full virtual-screen
+        capture by the image: coordinate resolver."""
+        primary_fallback = False
         grab_kwargs: dict[str, object] = {"all_screens": True}
         if capture_rect is not None:
             grab_kwargs["bbox"] = (
@@ -444,15 +454,16 @@ class _PillowBackend(_ScreenshotBackend):
                     "falling back to virtual screen crop"
                 )
                 # Fallback: grab full virtual screen then crop to the requested region.
-                return _crop_screenshot(ImageGrab.grab(all_screens=True), capture_rect)
+                return _crop_screenshot(ImageGrab.grab(all_screens=True),
+                                        capture_rect), False
             logger.warning("Failed to capture virtual screen, using primary screen")
             # Primary-screen-only pixels: the caller must not treat the
             # virtual-screen origin as the image origin (#1281 review).
-            _last_capture_primary_fallback = True
+            primary_fallback = True
             screenshot = ImageGrab.grab()
         # Success path: ImageGrab.grab(bbox=...) already returned the exact region,
         # so no further cropping is needed.
-        return screenshot
+        return screenshot, primary_fallback
 
 
 class _MssBackend(_ScreenshotBackend):
@@ -497,16 +508,6 @@ _backend_instances: dict[str, _ScreenshotBackend] = {}
 #: rest of the process and the chain moves on to mss.
 _degraded_backends: set[str] = set()
 
-#: Set when the LAST Pillow capture fell back to the primary screen only
-#: (ImageGrab.grab() after the all-screens grab failed, #1281 review). The
-#: pixels then cover the PRIMARY screen, not the virtual screen, so the
-#: service must not treat a full-capture origin as trustworthy for image:
-#: conversion. Reset on every capture attempt.
-_last_capture_primary_fallback = False
-
-
-def last_capture_was_primary_fallback() -> bool:
-    return _last_capture_primary_fallback
 
 
 def _get_backend(name: str) -> _ScreenshotBackend:
@@ -570,8 +571,11 @@ def _is_usable_capture(image: Image.Image | None) -> bool:
 def capture(
     capture_rect: uia.Rect | None,
     backend: str | None = None,
-) -> tuple[Image.Image, str]:
-    """Capture a screenshot and return ``(image, backend_name_used)``."""
+) -> tuple[Image.Image, str, bool]:
+    """Capture a screenshot and return ``(image, backend_name_used,
+    primary_fallback)``. The flag says whether the pixels cover only the
+    primary screen (Pillow degraded mode, #1281 review) and travel with THIS
+    frame, so a later successful capture cannot inherit a stale flag."""
     selected = backend or get_screenshot_backend()
 
     # Build the candidate chain: all registered backends sorted by priority, or a single one.
@@ -591,7 +595,15 @@ def capture(
         if not inst.is_available(capture_rect):
             continue
         try:
-            image = inst.capture(capture_rect)
+            result = inst.capture(capture_rect)
+            # Backends may return (image, primary_fallback) -- currently only
+            # the Pillow backend does (#1281 review follow-up): the flag
+            # travels WITH the frame it describes, so a later successful
+            # capture from another backend can never inherit a stale flag.
+            if isinstance(result, tuple):
+                image, primary_fallback = result
+            else:
+                image, primary_fallback = result, False
         except (OSError, RuntimeError, ValueError, IndexError, COMError):
             logger.warning(
                 "Screenshot backend '%s' failed; trying next backend",
@@ -612,18 +624,22 @@ def capture(
             )
             continue
 
-        return image, inst.name
+        return image, inst.name, primary_fallback
 
     # All candidates exhausted — pillow is always present as the last resort.
     # Its frame goes through the SAME usability check as every other backend
     # (#964 review): an unusable Pillow image here reached the PNG encoder
     # raw. Nothing usable anywhere is a capture error, not a corrupt reply.
     pillow = _get_backend("pillow")
-    image = pillow.capture(capture_rect)
+    result = pillow.capture(capture_rect)
+    if isinstance(result, tuple):
+        image, primary_fallback = result
+    else:
+        image, primary_fallback = result, False
     if not _is_usable_capture(image):
         _degraded_backends.add(pillow.name)
         raise RuntimeError(
             "no screenshot backend returned a usable image (Pillow fallback "
             "also failed the capture check)"
         )
-    return image, "pillow"
+    return image, "pillow", primary_fallback
