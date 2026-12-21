@@ -1095,6 +1095,12 @@ def _default_system_prompt(workspace: str = "") -> str:
         "TodoWrite (break the objective into a checklist of sub-goals the goal "
         "card shows; pass the complete updated list)",
         "TodoRead (read the current multi-goal checklist the goal card shows)",
+        # #1262: the follow-up timers. Rode the schema set unconditionally
+        # (no OS/remote gating, like the todo tools), so the prose must name
+        # them -- the #181 drift guard fails on schema-without-mention.
+        "set_followup (schedule your own return: a durable one-shot timer "
+        "fires a follow-up run with your note; min 5 minutes)",
+        "list_timers", "cancel_timer",
     ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
