@@ -258,8 +258,9 @@ async def test_fire_passes_agent_subagent_scope_to_run_agent(monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    # #1261: the spine replaced fire_agent - fire through the inbox.
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
 
     assert captured["model"] == "groq::mystery-model"
@@ -291,8 +292,9 @@ async def test_fire_qualifies_bare_subagent_scope(monkeypatch):
     monkeypatch.setattr(cfgmod, "load_config",
                         lambda: {"active_provider": "groq"})
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    agent = await get_agent(agent_row["id"])
-    assert await sched.fire_agent(agent) == "started"
+    # #1261: the spine replaced fire_agent - fire through the inbox.
+    await queue_event(agent_row)
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
 
     assert captured["subagent_scope"] == "groq::small-helper"
