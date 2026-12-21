@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import aiosqlite
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 
 log = logging.getLogger("yaah.db")
@@ -2812,7 +2812,14 @@ async def set_events_retry_after(event_ids: list[int], due: datetime) -> None:
     clear_events_retry_park."""
     if not event_ids:
         return
-    due_iso = due.isoformat(timespec="seconds")
+    # SQLite-canonical format (#1261 review): datetime('now') renders as
+    # 'YYYY-MM-DD HH:MM:SS' (space separator, UTC), so the due time must
+    # be stored in the SAME shape - a T-separated string sorts BEFORE any
+    # space-separated 'now' ('T' > ' '), which would keep the event
+    # parked forever. Callers pass a tz-aware local datetime; strip the
+    # offset and convert to UTC wall time before formatting.
+    due_utc = due.astimezone(timezone.utc) if due.tzinfo else due
+    due_iso = due_utc.strftime("%Y-%m-%d %H:%M:%S")
     async with open_db() as db:
         marks = ",".join("?" * len(event_ids))
         await db.execute(

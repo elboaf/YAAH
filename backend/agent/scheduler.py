@@ -26,7 +26,7 @@ import logging
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
@@ -618,7 +618,7 @@ async def produce_run_now_event(
     return event
 
 
-async def run_now(agent: dict, one_shot: bool = False) -> dict:
+async def run_now(agent: dict, one_shot: bool = False, rearm: bool = False) -> dict:
     """POST /run's new body: append the fire event, return its shape.
 
     'queued' reports the busy posture (the agent is mid-turn; the event
@@ -640,11 +640,13 @@ async def run_now(agent: dict, one_shot: bool = False) -> dict:
     # run_now/run_now_oneshot PREFIXES stay: the drain's batch shapes
     # filter on them.
     source_id = f"{prefix}:{agent['id']}:{uuid.uuid4().hex}"
-    if one_shot:
-        # A manual one_shot press RE-ARMS a retry-parked one-shot (#1261
-        # review): a failed one-shot stays pending but the AUTOMATIC scan
-        # must not retry it (the drain parks it a day out); the new press
-        # clears the park so the renewed grant is eligible immediately.
+    if one_shot and rearm:
+        # A manual one_shot re-press RE-ARMS a retry-parked one-shot
+        # (#1261 review): a failed one-shot stays pending but the
+        # AUTOMATIC scan - and any expiry of the park - must never retry
+        # it on its own. The re-press clears the park so the renewed
+        # grant is eligible immediately. A FIRST press of a fresh
+        # family needs no clear (only failed one-shots carry a park).
         await clear_events_retry_park(agent["id"], oneshot_only=True)
     event = await produce_run_now_event(agent, source_id)
     conv_id = agent.get("conversation_id") or 0
@@ -876,7 +878,8 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                 # the park (run_now -> clear_events_retry_park), so the
                 # horizon is not a re-admission window.
                 await set_events_retry_after(
-                    pending_ids, datetime.now() + timedelta(days=1)
+                    pending_ids,
+                    datetime.now(timezone.utc) + timedelta(days=1),
                 )
                 log.warning(
                     "agent %s one-shot drain failed; %d event(s) stay pending "
@@ -908,7 +911,8 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                 # failures settle 'error_quiet' - the toast watcher only
                 # fires on 'error'.
                 await set_events_retry_after(
-                    pending_ids, datetime.now() + timedelta(minutes=backoff)
+                    pending_ids,
+                    datetime.now(timezone.utc) + timedelta(minutes=backoff),
                 )
                 await _patch(
                     agent_id,
@@ -929,7 +933,8 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                 # the operator can still see them; a new manual press
                 # re-admits them by clearing the park).
                 await set_events_retry_after(
-                    pending_ids, datetime.now() + timedelta(minutes=1440)
+                    pending_ids,
+                    datetime.now(timezone.utc) + timedelta(minutes=1440),
                 )
                 log.warning(
                     "agent %s drain failed (attempt %d/%d): %s",

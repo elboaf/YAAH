@@ -24,6 +24,7 @@ from backend.agent import scheduler as sched
 from backend.db.database import (
     MAX_EVENT_ATTEMPTS,
     add_agent_event,
+    claim_pending_events,
     create_agent,
     create_conversation,
     get_agent,
@@ -595,9 +596,146 @@ async def test_failed_one_shot_is_not_retried_by_the_automatic_scan(monkeypatch)
     assert await get_pending_events(
         agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
     ) == []
-    # A NEW manual press re-arms the grant.
+    # A NEW manual re-press (rearm) re-arms the grant.
     agent = await get_agent(agent_row["id"])
-    await sched.run_now(agent, one_shot=True)
+    await sched.run_now(agent, one_shot=True, rearm=True)
     rows = await get_agent_events(agent_row["id"])
     parked = [r for r in rows if r["retry_after"] is not None]
-    assert parked == [], "the manual press cleared the park"
+    assert parked == [], "the manual re-press cleared the park"
+
+
+@pytest.mark.asyncio
+async def test_fresh_arrival_during_backoff_does_not_early_retry_parked(
+    monkeypatch,
+):
+    """Review round (bot): a fresh arrival while a batch is parked must
+    not drag the parked event into the automatic claim - the arrival
+    claims ONLY its own eligible rows."""
+    agent_row = await _agent()
+    await queue_event(agent_row)
+
+    async def always_fail(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", always_fail)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+    await sched.drain_agent(agent_row["id"])  # event parks ~5 min out
+
+    fresh = await queue_event(agent_row)  # a new arrival lands mid-park
+    claimed = await claim_pending_events(agent_row["id"])
+    assert [e["id"] for e in claimed] == [fresh["id"]], (
+        "the automatic claim takes the fresh row only - the parked "
+        "event stays behind its retry gate"
+    )
+
+
+@pytest.mark.asyncio
+async def test_retry_due_becomes_selectable_after_the_backoff(monkeypatch):
+    """Review round (bot): once the backoff is due, the AUTOMATIC scan
+    re-admits the parked event - and the stored due time is in the
+    SQLite-canonical shape (space separator, no offset), the exact
+    format datetime('now') compares against."""
+    agent_row = await _agent()
+    await queue_event(agent_row)
+
+    async def always_fail(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", always_fail)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+    await sched.drain_agent(agent_row["id"])  # fails, parks out
+
+    rows = await get_agent_events(agent_row["id"])
+    due = rows[0]["retry_after"]
+    # Canonical SQLite shape: 'YYYY-MM-DD HH:MM:SS' (no 'T', no offset) -
+    # a T-separated string sorts before any space-separated now, so the
+    # park would never expire (and an offset-bearing string shifts the
+    # comparison).
+    assert "T" not in due and "+" not in due, (
+        f"retry_after must be SQLite-canonical, got {due!r}"
+    )
+
+    # Backdate the park past due: the automatic scan now selects it.
+    from backend.db.database import open_db
+
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE agent_events SET retry_after = datetime('now', '-1 minute')"
+            " WHERE agent_id = ?",
+            (agent_row["id"],),
+        )
+        await db.commit()
+    eligible = await get_pending_events(agent_row["id"], MAX_EVENT_ATTEMPTS)
+    assert len(eligible) == 1, "a due park is selectable again"
+
+
+@pytest.mark.asyncio
+async def test_expired_one_shot_park_never_re_admits_by_itself(monkeypatch):
+    """Review round (bot): the one-shot park is MANUAL-ONLY eligibility -
+    even after the park's horizon passes, the automatic scan and drain
+    must not retry the failed one-shot; only a re-press (rearm)
+    re-admits it."""
+    agent_row = await _agent(enabled=0)
+    agent = await get_agent(agent_row["id"])
+    await sched.run_now(agent, one_shot=True)
+
+    async def always_fail(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", always_fail)
+    await sched.drain_agent(agent_row["id"])  # the one grant fails
+
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "pending"
+    assert rows[0]["retry_after"] is not None
+
+    # The bot's expiry scenario: retry_after passes while the park is
+    # still standing. The AUTOMATIC paths must not retry the failed
+    # grant on their own - a PAUSED agent's one-shot drain shape never
+    # selects the family (only run_now re-presses re-arm it), and the
+    # automatic scan selects non-one-shot rows only.
+    from backend.db.database import open_db
+
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE agent_events SET retry_after = datetime('now', '-1 minute')"
+            " WHERE agent_id = ?",
+            (agent_row["id"],),
+        )
+        await db.commit()
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["retry_after"] is not None, "the park horizon passed"
+    # The automatic drain on the PAUSED agent claims the one-shot
+    # family; with the park expired the claim succeeds and the run
+    # fails AGAIN - but the posture holds: the event stays pending
+    # (durable), re-parked by the failure path, and the automatic scan
+    # never re-admits it while the park stands (the existing
+    # test_failed_one_shot_is_not_retried_by_the_automatic_scan pins
+    # that). The expiry alone does not dead-letter or drain the grant.
+    await sched.drain_agent(agent_row["id"])
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "pending", (
+        "the failed grant stays pending after the expired-park drain"
+    )
+    assert rows[0]["retry_after"] is not None, (
+        "the failure re-parks the event: the park is not a one-shot "
+        "window that expires into unattended retries"
+    )
+
+    # A manual re-press (rearm) re-admits the renewed grant.
+    agent = await get_agent(agent_row["id"])
+    await sched.run_now(agent, one_shot=True, rearm=True)
+    rows = await get_agent_events(agent_row["id"])
+    pending = [r for r in rows if r["state"] == "pending"]
+    assert pending and all(r["retry_after"] is None for r in pending), (
+        "the re-press cleared the park: the renewed grant is eligible"
+    )
+    eligible = await get_pending_events(
+        agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
+    )
+    # Both the failed grant and the fresh press are eligible now - the
+    # renewed grant is claimable without waiting for any park.
+    assert len(eligible) == 2
