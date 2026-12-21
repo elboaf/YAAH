@@ -1545,44 +1545,72 @@ async def test_fire_racing_a_late_claim_never_stamps_over_the_winner(monkeypatch
     from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
-    async def fake_run_agent(conversation_id, user_text, workspace, **kwargs):
-        # The interactive run's body: it claims + rearms INSIDE
-        # run_agent's successful-claim body (the real shape), and its
-        # tape tap (the real run_agent's body) records every event.
-        agent_loop._running_convs.add(CONV)
-        scheduler_mod.rearm_interactive_tape(CONV)
-        for ev in (
-            {"type": "thinking", "text": "interactive works"},
-            {"type": "done"},
-        ):
-            buf = scheduler_mod._tape_buffers.get(CONV)
-            if buf is not None and buf.get("owner") == "interactive":
-                scheduler_mod._tape_append(CONV, ev)
-            yield agent_loop._ndjson(ev)
-
-    # _run_and_settle imports run_agent from backend.agent.loop INSIDE
-    # the function body - patch the module attribute it reads.
-    monkeypatch.setattr("backend.agent.loop.run_agent", fake_run_agent)
-
-    # THE RACE WINDOW (#1261 shape): the drain's busy check passed (the
+    # THE RACE WINDOW (#1261 shape, injected at the stamp boundary
+    # per the review round): the drain's busy check passed (the
     # conversation was unclaimed), then the interactive run claimed the
-    # conversation during the drain's awaits - the fake run_agent body
-    # claims + rearms like the real one. The claim is therefore ALREADY
-    # held when the drain reaches its stamp step - the re-check inside
-    # the locked step must see it.
+    # conversation during the drain's awaits - AFTER the busy check and
+    # BEFORE the locked stamp step. The claim is injected through an
+    # awaited drain dependency that sits exactly in that window
+    # (_drain_prompt, awaited after the claim and before the stamp), so
+    # the re-check inside the locked stamp step genuinely sees a claimed,
+    # UNBUFFERED conversation - not a claim the fake run_agent adds
+    # after the stamp already passed.
+    real_drain_prompt = scheduler_mod._drain_prompt
+    claimed_once = {"done": False}
+
+    async def prompt_then_claim(agent, events):
+        # The interactive run's claim lands here - during the drain's
+        # await, after the busy check and before the stamp: claimed, but
+        # it has NOT rearmed its buffer yet.
+        if not claimed_once["done"]:
+            claimed_once["done"] = True
+            agent_loop._running_convs.add(CONV)
+        return await real_drain_prompt(agent, events)
+
+    async def fake_run_agent(conversation_id, user_text, workspace, **kwargs):
+        # The REAL run_agent refuses a busy claim (kind=busy, fatal=False)
+        # when the conversation is already claimed - and the claim was
+        # injected above, during the drain's awaits. The drain's stream
+        # therefore ends in a refusal: it never executed, so the events
+        # stay pending and uncharged (the #1261 review refusal posture).
+        yield agent_loop._ndjson({
+            "type": "error",
+            "message": "a turn is already running in this conversation",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    # The drain reads run_agent from backend.agent.loop INSIDE the
+    # function body - patch the module attribute it reads.
+    monkeypatch.setattr("backend.agent.loop.run_agent", fake_run_agent)
+    monkeypatch.setattr(
+        scheduler_mod, "_drain_prompt", prompt_then_claim
+    )
+
     scheduler_mod._tape_buffers.pop(CONV, None)
     try:
         await _drain_one_event("one-shot-race", "do the thing")
         # Assert INSIDE the try (before any teardown path can run): the
-        # fire never stamped - the buffer is the interactive run's, its
-        # events recorded, and its sequence intact (no foreign re-stamp
-        # reset it). The fire's relay appended nothing and its finally
-        # settled nothing (stamped=False).
-        buf = scheduler_mod._tape_buffers.get(CONV)
-        assert buf is not None
-        assert buf["owner"] == "interactive"
-        assert [ev["type"] for ev in buf["events"]] == ["thinking", "done"]
-        assert buf["seq"] == 2
+        # fire never stamped - the stamp's claim re-check saw the
+        # injected claim and skipped, so NO scheduled buffer was ever
+        # created (the buffer map holds nothing for this conversation).
+        # The run_agent fake yielded the busy refusal (the real shape for
+        # a claimed conversation), so the drain's refusal posture kept
+        # the event pending and uncharged.
+        assert scheduler_mod._tape_buffers.get(CONV) is None, (
+            "the fire must not stamp a scheduled buffer over a claimed "
+            "conversation"
+        )
+        from backend.db.database import get_agent_events
+
+        rows = await get_agent_events("one-shot-race")
+        assert rows, "the one-shot event must exist"
+        assert rows[0]["state"] == "pending", (
+            "a refused fire must NOT retire the event (it stays pending)"
+        )
+        assert rows[0]["attempts"] == 0, (
+            "a refused admission is not an attempt - the claim bump is returned"
+        )
     finally:
         # The interactive run's own teardown is not running here (the
         # fake yields straight through run_agent's wrapper), so the

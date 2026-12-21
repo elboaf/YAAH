@@ -256,9 +256,22 @@ class WakeFileWatcher:
             and self._last_action_at is not None
             and time.monotonic() - self._last_action_at >= self.debounce_seconds
         ):
-            count, self._pending_count = self._pending_count, 0
+            # Burst restore (#1261 review): the counter and debounce
+            # timestamp are captured BEFORE they are cleared, and restored
+            # if the inbox append raises - a failed append must not consume
+            # the burst (the next poll re-produces the same lines). The
+            # success path is unchanged: a successful append is never
+            # repeated.
+            count, pending_before = self._pending_count, self._pending_count
+            last_before = self._last_action_at
+            self._pending_count = 0
             self._last_action_at = None
-            await _produce_wake(self.conversation_id, self.prompt_for(count))
+            try:
+                await _produce_wake(self.conversation_id, self.prompt_for(count))
+            except Exception:
+                self._pending_count = pending_before
+                self._last_action_at = last_before
+                raise
 
 
 async def _produce_wake(conversation_id: int, prompt: str) -> str:

@@ -420,3 +420,171 @@ async def test_paused_agent_drains_only_its_one_shot_events(monkeypatch):
     row = await get_agent(agent_row["id"])
     assert row["enabled"] == 0
     assert datetime.fromisoformat(row["next_fire_at"]) <= datetime.now()
+
+# ------------------------------------------------- review-round fixes (#1261)
+
+
+@pytest.mark.asyncio
+async def test_refused_admission_stays_pending_and_uncharged(monkeypatch):
+    """Review round: a NON-fatal error (claim_refused / busy) is an
+    admission refusal - the run never executed. The events stay pending,
+    the claim bump is returned (attempts back to 0), and the agent's
+    status settles 'ok' (no false failure toast)."""
+    agent_row = await _agent()
+    await queue_event(agent_row)
+
+    async def refuse(cid, prompt, workspace, **kw):
+        yield json.dumps({
+            "type": "error",
+            "message": "a turn is already running in this conversation",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    monkeypatch.setattr(loop, "run_agent", refuse)
+    await sched.drain_agent(agent_row["id"])
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "pending", "a refusal must not retire the event"
+    assert rows[0]["attempts"] == 0, "a refusal is not an attempt"
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "ok", "a refusal must not toast a failure"
+
+    # The retry is still owed: a succeeding run drains it (attempts 1).
+    async def succeed(cid, prompt, workspace, **kw):
+        yield '{"type": "done"}'
+
+    monkeypatch.setattr(loop, "run_agent", succeed)
+    await sched.drain_agent(agent_row["id"])
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "drained"
+    assert rows[0]["attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_dead_letter_cap_is_per_event_not_batch_maximum(monkeypatch):
+    """Review round: a batch carrying an exhausted event (attempts=3 after
+    claim) and a fresh one (attempts=1) must NOT dead-letter both - the
+    exhausted event settles 'dead', the fresh one stays pending with its
+    remaining budget."""
+    agent_row = await _agent()
+    old = await queue_event(agent_row)
+    fresh = await queue_event(agent_row)
+
+    async def open_db_write(sql, params):
+        from backend.db.database import open_db
+        async with open_db() as db:
+            await db.execute(sql, params)
+            await db.commit()
+
+    # Drive the OLD event to the cap (attempts=3) while the fresh one
+    # stays at 0: a failing drain bumps both, then we hand-set the fresh
+    # row's attempts back so the next claim sees [3, 1].
+    async def always_fail(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", always_fail)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (0, 5))
+    await sched.drain_agent(agent_row["id"])  # both at attempts=1
+    await open_db_write(
+        "UPDATE agent_events SET attempts = 2 WHERE id = ?", (old["id"],)
+    )
+    await sched.drain_agent(agent_row["id"])  # old=3 (dead), fresh=2
+    rows = {r["id"]: r for r in await get_agent_events(agent_row["id"])}
+    assert rows[old["id"]]["state"] == "dead"
+    assert rows[fresh["id"]]["state"] == "pending", (
+        "the fresh event keeps its budget - the batch maximum must not "
+        "dead-letter it"
+    )
+    assert rows[fresh["id"]]["attempts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_backoff_gates_the_automatic_scan(monkeypatch):
+    """Review round: a failed regular batch writes a per-event retry due
+    time; the AUTOMATIC scan (get_pending_events) skips it until the backoff
+    is due, while a direct drain (manual/operational) re-arms it."""
+    agent_row = await _agent()
+    await queue_event(agent_row)
+
+    async def always_fail(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", always_fail)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+    await sched.drain_agent(agent_row["id"])  # fails, parks ~5 min out
+
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "pending"
+    assert rows[0]["retry_after"] is not None, "the failure must park the event"
+
+    # The automatic scan is gated: nothing eligible right now.
+    assert await get_pending_events(agent_row["id"], MAX_EVENT_ATTEMPTS) == []
+    # A direct drain re-arms (the park gates the scan, not the call).
+    async def succeed(cid, prompt, workspace, **kw):
+        yield '{"type": "done"}'
+
+    monkeypatch.setattr(loop, "run_agent", succeed)
+    await sched.drain_agent(agent_row["id"])
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "drained"
+
+
+@pytest.mark.asyncio
+async def test_startup_reconciles_exhausted_pending_events(monkeypatch):
+    """Review round: a claim that committed its bump before a process stop
+    leaves a row 'pending' AT the cap - neither selection path can pick it
+    up again. Startup reconciliation settles it 'dead' with a log line."""
+    agent_row = await _agent()
+    await queue_event(agent_row)
+    from backend.db.database import open_db
+
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE agent_events SET attempts = ? WHERE agent_id = ?",
+            (MAX_EVENT_ATTEMPTS, agent_row["id"]),
+        )
+        await db.commit()
+
+    async def never(cid, prompt, workspace, **kw):  # pragma: no cover
+        yield '{"type": "done"}'
+
+    monkeypatch.setattr(loop, "run_agent", never)
+    await sched.startup_roll_forward()
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "dead", (
+        "an exhausted pending row is reconciled to dead at startup"
+    )
+    # And it is never re-drained.
+    assert await get_pending_events(agent_row["id"], MAX_EVENT_ATTEMPTS) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_one_shot_is_not_retried_by_the_automatic_scan(monkeypatch):
+    """Review round: a failed one-shot stays pending (durable) but the
+    AUTOMATIC scan must not re-admit it - a new manual press re-arms it.
+    A paused agent's one grant must not become unattended retries."""
+    agent_row = await _agent(enabled=0)
+    agent = await get_agent(agent_row["id"])
+    await sched.run_now(agent, one_shot=True)
+
+    async def always_fail(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", always_fail)
+    await sched.drain_agent(agent_row["id"])  # the one grant fails
+
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "pending", "the one-shot stays durable"
+    # The automatic scan is gated: the grant is not re-admitted on its own.
+    assert await get_pending_events(
+        agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
+    ) == []
+    # A NEW manual press re-arms the grant.
+    agent = await get_agent(agent_row["id"])
+    await sched.run_now(agent, one_shot=True)
+    rows = await get_agent_events(agent_row["id"])
+    parked = [r for r in rows if r["retry_after"] is not None]
+    assert parked == [], "the manual press cleared the park"

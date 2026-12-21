@@ -292,6 +292,7 @@ CREATE TABLE IF NOT EXISTS agent_events (
     state TEXT NOT NULL DEFAULT 'pending', -- pending | drained | dead
     attempts INTEGER NOT NULL DEFAULT 0,   -- total attempts incl. the current
     trust TEXT NOT NULL DEFAULT 'internal',
+    retry_after TEXT,                     -- per-event retry due time (#1261 review)
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (agent_id, source_id)
@@ -588,6 +589,13 @@ async def get_db() -> aiosqlite.Connection:
     # #365: same in-place drop for the dead landing columns (#359).
     for col in sorted({"landing_mode", "landing_branch"} & agent_cols):
         await db.execute(f"ALTER TABLE agents DROP COLUMN {col}")
+    cur = await db.execute("PRAGMA table_info(agent_events)")
+    event_cols = {r[1] for r in await cur.fetchall()}
+    if "retry_after" not in event_cols:
+        # #1261 review: the per-event retry due time. An inbox table created
+        # before the column existed would otherwise fail every retry-gated
+        # predicate; NULL = no park (the default posture for fresh events).
+        await db.execute("ALTER TABLE agent_events ADD COLUMN retry_after TEXT")
     cur = await db.execute("PRAGMA table_info(workspaces)")
     ws_cols = {r[1] for r in await cur.fetchall()}
     if "position" not in ws_cols:
@@ -2700,13 +2708,23 @@ async def get_pending_events(
     that already burned `max_attempts` failed attempts is skipped: it is
     re-claimable (a crash mid-drain must not strand it) but never drained
     again - the drain's settle marks it `dead` instead. `oneshot` selects
-    the same batch shapes claim_pending_events uses."""
+    the same batch shapes claim_pending_events uses.
+
+    A per-event retry due time (#1261 review) gates the automatic scan:
+    an event with `retry_after` in the future is NOT selected, so the
+    written backoff is an effective retry control (the agent clock slot
+    alone could not stop the next tick from re-draining a failed batch).
+    Events with no retry time (fresh wake/run-now/slot arrivals) are
+    always eligible - the gate never blocks new work."""
     where = "agent_id = ? AND state = 'pending' AND attempts < ?"
     args: list = [agent_id, max_attempts]
     if oneshot is True:
         where += " AND source_id LIKE 'run_now_oneshot:%'"
     elif oneshot is False:
         where += " AND source_id NOT LIKE 'run_now_oneshot:%'"
+    where += (
+        " AND (retry_after IS NULL OR retry_after <= datetime('now'))"
+    )
     async with open_db() as db:
         cur = await db.execute(
             f"SELECT * FROM agent_events WHERE {where} ORDER BY id", args
@@ -2723,6 +2741,12 @@ async def claim_pending_events(
     attempt is already spent), and after MAX_EVENT_ATTEMPTS total attempts
     the settle path marks the batch `dead`.
 
+    Selection AND increment run inside ONE `BEGIN IMMEDIATE` write
+    transaction (#1261 review): two overlapping drains can no longer both
+    select the same rows and double-increment past the cap - the second
+    transaction waits for the first, and the guarded UPDATE re-checks the
+    attempt cap per row.
+
     `oneshot` selects the batch shape (#1261): True claims only the
     one_shot events (a paused agent's only drainable work), False claims
     only the regular events, None claims everything eligible."""
@@ -2732,17 +2756,26 @@ async def claim_pending_events(
         where += " AND source_id LIKE 'run_now_oneshot:%'"
     elif oneshot is False:
         where += " AND source_id NOT LIKE 'run_now_oneshot:%'"
+    # The retry gate mirrors get_pending_events (#1261 review): a
+    # not-yet-due event is never claimed either.
+    where += (
+        " AND (retry_after IS NULL OR retry_after <= datetime('now'))"
+    )
     async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
             f"SELECT id, attempts FROM agent_events WHERE {where}", args
         )
         rows = [dict(r) for r in await cur.fetchall()]
         for r in rows:
+            # Guarded re-check inside the write transaction: the cap holds
+            # even if another connection committed between our SELECT and
+            # this UPDATE (the row lock serialises them).
             await db.execute(
                 "UPDATE agent_events"
                 " SET attempts = attempts + 1, updated_at = datetime('now')"
-                " WHERE id = ?",
-                (r["id"],),
+                " WHERE id = ? AND attempts < ?",
+                (r["id"], MAX_EVENT_ATTEMPTS),
             )
         await db.commit()
         ids = [r["id"] for r in rows]
@@ -2769,3 +2802,84 @@ async def settle_pending_events(event_ids: list[int], state: str) -> None:
             (state, *event_ids),
         )
         await db.commit()
+
+
+async def set_events_retry_after(event_ids: list[int], due: datetime) -> None:
+    """Park events behind a per-event retry due time (#1261 review): the
+    automatic scan (get_pending_events / claim_pending_events) skips them
+    until `due`. A manual press clears the park via
+    clear_events_retry_park."""
+    if not event_ids:
+        return
+    due_iso = due.isoformat(timespec="seconds")
+    async with open_db() as db:
+        marks = ",".join("?" * len(event_ids))
+        await db.execute(
+            f"UPDATE agent_events SET retry_after = ?, updated_at = datetime('now')"
+            f" WHERE id IN ({marks})",
+            (due_iso, *event_ids),
+        )
+        await db.commit()
+
+
+async def clear_events_retry_park(agent_id: str, oneshot_only: bool = False) -> None:
+    """A manual one_shot press renews the single-run grant (#1261 review):
+    clear the retry park on the agent's one_shot events so a failed
+    one-shot becomes eligible again WITHOUT the automatic scan ever
+    re-admitting it on its own."""
+    where = "agent_id = ? AND retry_after IS NOT NULL"
+    args: list = [agent_id]
+    if oneshot_only:
+        where += " AND source_id LIKE 'run_now_oneshot:%'"
+    async with open_db() as db:
+        await db.execute(
+            f"UPDATE agent_events SET retry_after = NULL, updated_at = datetime('now')"
+            f" WHERE {where}",
+            args,
+        )
+        await db.commit()
+
+
+async def unclaim_agent_events(event_ids: list[int]) -> None:
+    """Refusal settlement (#1261 review): a refused admission never
+    executed, so its claim bump is returned - the events stay pending and
+    a later tick/arrival retries them WITHOUT charging the refusal as an
+    attempt. Only ids whose row is still 'pending' are touched; a
+    concurrently settled row is left alone."""
+    if not event_ids:
+        return
+    async with open_db() as db:
+        marks = ",".join("?" * len(event_ids))
+        await db.execute(
+            f"UPDATE agent_events"
+            f" SET attempts = MAX(attempts - 1, 0), updated_at = datetime('now')"
+            f" WHERE id IN ({marks}) AND state = 'pending'",
+            event_ids,
+        )
+        await db.commit()
+
+
+async def reconcile_exhausted_pending_events() -> list[dict]:
+    """Startup reconciliation (#1261 review): a claim bumps attempts
+    BEFORE the run, so a process stop between claim and settlement leaves
+    a row 'pending' AT the cap - excluded from every selection predicate
+    and never dead-lettered either. Those rows are reconciled to 'dead'
+    here (the run outcome is unknown, so it is never treated as success);
+    the caller logs one dead-letter line per row. Rows BELOW the cap stay
+    pending - a crash mid-drain re-drains them."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM agent_events"
+            " WHERE state = 'pending' AND attempts >= ?",
+            (MAX_EVENT_ATTEMPTS,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        if rows:
+            await db.execute(
+                "UPDATE agent_events SET state = 'dead',"
+                " updated_at = datetime('now')"
+                " WHERE state = 'pending' AND attempts >= ?",
+                (MAX_EVENT_ATTEMPTS,),
+            )
+            await db.commit()
+        return rows

@@ -414,3 +414,36 @@ def test_settings_roundtrip_and_partial_merge():
         assert view["wake"]["enabled"] is True  # survived the partial save
         assert view["wake"]["conversation_id"] == 3
         assert view["wake"]["prompt"] == "custom words"
+
+
+@pytest.mark.asyncio
+async def test_failed_append_restores_the_burst(tmp_path, monkeypatch):
+    """#1261 review round: when the inbox append raises, the consumed
+    burst (counter + debounce timestamp) is RESTORED - the wake is not
+    lost without retry. The success path stays unchanged (a successful
+    append is never repeated)."""
+    w, path = make_watcher(tmp_path, debounce=30)
+    append(path, {"type": "steer"}, {"type": "generate"})
+    await w.poll_once()
+    w._last_action_at = time.monotonic() - 31  # window passes
+
+    async def boom(conv_id, prompt):
+        raise RuntimeError("inbox append failed")
+
+    monkeypatch.setattr(wake, "_produce_wake", boom)
+    with pytest.raises(RuntimeError):
+        await w.poll_once()
+    # The burst is back: the next poll (with a working producer) fires it.
+    assert w._pending_count == 2
+    assert w._last_action_at is not None
+
+    fired = []
+
+    async def spy(conv_id, prompt):
+        fired.append(prompt)
+        return "queued"
+
+    monkeypatch.setattr(wake, "_produce_wake", spy)
+    await w.poll_once()
+    assert len(fired) == 1
+    assert "2 new event" in fired[0]

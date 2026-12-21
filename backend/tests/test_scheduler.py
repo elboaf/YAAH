@@ -619,7 +619,11 @@ async def test_stored_sandbox_only_agent_fires_autonomous_through_the_fire_path(
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
-    await task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(task, timeout=30)
     # The gated tool EXECUTED unattended: the write landed, the run is ok.
     from backend.agent.tools import workspace_root
 
@@ -661,7 +665,11 @@ async def test_fired_run_with_stored_ask_opt_in_skips_questions_and_completes(
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
-    await task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(task, timeout=30)
     assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
     events = sched.tape_snapshot(conv)["events"]
     # No question card ever renders: the ask was skipped with a note.
@@ -711,7 +719,11 @@ async def test_fired_run_builds_fresh_context_and_still_appends_its_output(
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
-    await task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(task, timeout=30)
     # Zero replayed history: the only user row is this fire's own prompt.
     user_texts = [m.get("content") for m in seen["messages"] if m["role"] == "user"]
     assert not any("earlier fire output" in str(t) for t in user_texts)
@@ -781,7 +793,11 @@ async def test_stop_kills_inflight_tool_of_scheduled_run(fake_model, tmp_path, m
         await asyncio.sleep(0.1)
         assert asyncio.get_running_loop().time() - t0 < 10, "run did not stop after cancel"
     assert asyncio.get_running_loop().time() - t0 < 5
-    await drain_task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     # The cancelled turn must not continue to a follow-up model call.
     assert len(scripts) >= 1
 
@@ -883,7 +899,11 @@ async def test_pausing_mid_run_cancels_and_clears_retry(fake_model, tmp_path, mo
             await asyncio.sleep(0.05)
 
     await asyncio.wait_for(wait_for_settle(), timeout=10)
-    await drain_task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok"
 
@@ -927,7 +947,11 @@ async def test_one_shot_fires_disabled_agent_and_parks_the_slot(fake_model, tmp_
             await asyncio.sleep(0.02)
 
     row = await asyncio.wait_for(wait_for_settle(), timeout=10)
-    await drain_task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok"
     assert row["enabled"] == 0, "one-shot must not re-enable a paused agent"
@@ -973,7 +997,11 @@ async def test_one_shot_still_postpones_when_busy(fake_model, tmp_path):
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_settle(), timeout=10)
-    await drain_task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     await sched.drain_agent(agent_row["id"])  # the pending one-shot drains
     pending = await get_pending_events(agent_row["id"], 3, oneshot=True)
     assert pending == [], "the one-shot event must drain once the chat frees"
@@ -1156,7 +1184,11 @@ async def test_bare_fire_runs_in_the_tree_without_landing_settings(fake_model, t
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_for_settle(), timeout=30)
-    await drain_task
+    # The task await itself is bounded (#1261 review): the status
+    # poll can return before drain_agent finishes admission, and an
+    # unbounded await here would hang the test instead of reporting
+    # the timeout.
+    await asyncio.wait_for(drain_task, timeout=30)
     assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
 
     # The edit landed in the REAL tree - no worktree, no run branch.
