@@ -40,6 +40,7 @@ from backend.db.database import (
     list_instructions,
     clear_events_retry_park,
     reconcile_exhausted_pending_events,
+    set_events_manual_required,
     set_events_retry_after,
     settle_pending_events,
     unclaim_agent_events,
@@ -873,14 +874,13 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                             agent_id, e["id"], e["attempts"], error_text,
                         )
             if pending_ids:
-                # Park far enough out that the AUTOMATIC scan never
-                # re-admits the failed grant; a new manual press clears
-                # the park (run_now -> clear_events_retry_park), so the
-                # horizon is not a re-admission window.
-                await set_events_retry_after(
-                    pending_ids,
-                    datetime.now(timezone.utc) + timedelta(days=1),
-                )
+                # Manual-only eligibility (#1261 review): the failed grant
+                # carries the NON-EXPILING manual_required gate - the
+                # automatic scan and claim skip it forever, and no expiry
+                # of any park can turn the horizon into an unattended
+                # retry window. A new manual press clears the gate (run_now
+                # -> clear_events_retry_park).
+                await set_events_manual_required(pending_ids)
                 log.warning(
                     "agent %s one-shot drain failed; %d event(s) stay pending "
                     "until a new manual press: %s",

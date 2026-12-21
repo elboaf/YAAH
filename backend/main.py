@@ -3128,7 +3128,9 @@ async def api_agents_remove(agent_id: str):
 
 
 @app.post("/api/agents/{agent_id}/run")
-async def api_agents_run(agent_id: str, one_shot: bool = False):
+async def api_agents_run(
+    agent_id: str, one_shot: bool = False, rearm: bool = False
+):
     """Run an agent right now ("Run now" covers testing; the regular
     schedule advances from this fire).
 
@@ -3142,7 +3144,9 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
     one_shot=true (#199): a deliberate single run of a paused or enabled
     agent that NEVER advances (or resurrects) next_fire_at - the schedule
     is only moved by due ticks and by the resume path. A paused agent
-    stays paused."""
+    stays paused. rearm=true (#1261 review): a re-press of a failed
+    one-shot clears its manual-only gate so the renewed grant is
+    eligible immediately - the automatic paths never re-admit it."""
     agent = await db_get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
@@ -3150,7 +3154,9 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
         # A paused agent's inbox must not resurrect: the run-now event is
         # never appended, so the disabled gate stays a hard gate.
         raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
-    outcome = await scheduler_mod.run_now(agent, one_shot=one_shot)
+    outcome = await scheduler_mod.run_now(
+        agent, one_shot=one_shot, rearm=rearm
+    )
     return {"ok": True, "queued": outcome["queued"]}
 
 

@@ -294,6 +294,7 @@ CREATE TABLE IF NOT EXISTS agent_events (
     attempts INTEGER NOT NULL DEFAULT 0,   -- total attempts incl. the current
     trust TEXT NOT NULL DEFAULT 'internal',
     retry_after TEXT,                     -- per-event retry due time (#1261 review)
+    manual_required INTEGER NOT NULL DEFAULT 0, -- manual-only eligibility (#1261 review)
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (agent_id, source_id)
@@ -597,6 +598,14 @@ async def get_db() -> aiosqlite.Connection:
         # before the column existed would otherwise fail every retry-gated
         # predicate; NULL = no park (the default posture for fresh events).
         await db.execute("ALTER TABLE agent_events ADD COLUMN retry_after TEXT")
+    if "manual_required" not in event_cols:
+        # #1261 review: the non-expiring manual-only eligibility gate. A
+        # failed one-shot carries it so NO automatic path (and no expiry
+        # of any park) can re-admit it - only a manual re-press clears it.
+        await db.execute(
+            "ALTER TABLE agent_events ADD COLUMN manual_required INTEGER"
+            " NOT NULL DEFAULT 0"
+        )
     cur = await db.execute("PRAGMA table_info(workspaces)")
     ws_cols = {r[1] for r in await cur.fetchall()}
     if "position" not in ws_cols:
@@ -2723,6 +2732,10 @@ async def get_pending_events(
         where += " AND source_id LIKE 'run_now_oneshot:%'"
     elif oneshot is False:
         where += " AND source_id NOT LIKE 'run_now_oneshot:%'"
+    # The manual-only gate (#1261 review): a row carrying manual_required
+    # is NEVER selectable by any automatic path, whatever its retry_after
+    # says - the gate does not expire.
+    where += " AND manual_required = 0"
     where += (
         " AND (retry_after IS NULL OR retry_after <= datetime('now'))"
     )
@@ -2758,7 +2771,10 @@ async def claim_pending_events(
     elif oneshot is False:
         where += " AND source_id NOT LIKE 'run_now_oneshot:%'"
     # The retry gate mirrors get_pending_events (#1261 review): a
-    # not-yet-due event is never claimed either.
+    # not-yet-due event is never claimed either. The manual-only gate
+    # mirrors it too: a manual_required row is never claimed by any
+    # automatic path - the gate does not expire.
+    where += " AND manual_required = 0"
     where += (
         " AND (retry_after IS NULL OR retry_after <= datetime('now'))"
     )
@@ -2832,18 +2848,36 @@ async def set_events_retry_after(event_ids: list[int], due: datetime) -> None:
 
 async def clear_events_retry_park(agent_id: str, oneshot_only: bool = False) -> None:
     """A manual one_shot press renews the single-run grant (#1261 review):
-    clear the retry park on the agent's one_shot events so a failed
-    one-shot becomes eligible again WITHOUT the automatic scan ever
-    re-admitting it on its own."""
-    where = "agent_id = ? AND retry_after IS NOT NULL"
+    clear the retry park AND the manual-only gate on the agent's one_shot
+    events so a failed one-shot becomes eligible again WITHOUT the
+    automatic scan ever re-admitting it on its own."""
+    where = "agent_id = ? AND (retry_after IS NOT NULL OR manual_required = 1)"
     args: list = [agent_id]
     if oneshot_only:
         where += " AND source_id LIKE 'run_now_oneshot:%'"
     async with open_db() as db:
         await db.execute(
-            f"UPDATE agent_events SET retry_after = NULL, updated_at = datetime('now')"
-            f" WHERE {where}",
+            f"UPDATE agent_events"
+            f" SET retry_after = NULL, manual_required = 0,"
+            f" updated_at = datetime('now') WHERE {where}",
             args,
+        )
+        await db.commit()
+
+
+async def set_events_manual_required(event_ids: list[int]) -> None:
+    """Mark events manual-only (#1261 review): a failed one-shot settles
+    into this NON-EXPILING gate - the automatic scan and claim skip it
+    forever, whatever any retry_after says. Only a manual re-press
+    (clear_events_retry_park) re-admits it."""
+    if not event_ids:
+        return
+    async with open_db() as db:
+        marks = ",".join("?" * len(event_ids))
+        await db.execute(
+            f"UPDATE agent_events SET manual_required = 1,"
+            f" updated_at = datetime('now') WHERE id IN ({marks})",
+            event_ids,
         )
         await db.commit()
 

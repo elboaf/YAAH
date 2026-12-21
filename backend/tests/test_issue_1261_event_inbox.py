@@ -592,6 +592,9 @@ async def test_failed_one_shot_is_not_retried_by_the_automatic_scan(monkeypatch)
 
     rows = await get_agent_events(agent_row["id"])
     assert rows[0]["state"] == "pending", "the one-shot stays durable"
+    # The manual-only gate is set (#1261 review): the failed grant is
+    # non-expiring manual-only eligibility, not a time-gated park.
+    assert rows[0]["manual_required"] == 1
     # The automatic scan is gated: the grant is not re-admitted on its own.
     assert await get_pending_events(
         agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
@@ -600,8 +603,8 @@ async def test_failed_one_shot_is_not_retried_by_the_automatic_scan(monkeypatch)
     agent = await get_agent(agent_row["id"])
     await sched.run_now(agent, one_shot=True, rearm=True)
     rows = await get_agent_events(agent_row["id"])
-    parked = [r for r in rows if r["retry_after"] is not None]
-    assert parked == [], "the manual re-press cleared the park"
+    gated = [r for r in rows if r["manual_required"] == 1]
+    assert gated == [], "the manual re-press cleared the gate"
 
 
 @pytest.mark.asyncio
@@ -673,30 +676,35 @@ async def test_retry_due_becomes_selectable_after_the_backoff(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_expired_one_shot_park_never_re_admits_by_itself(monkeypatch):
-    """Review round (bot): the one-shot park is MANUAL-ONLY eligibility -
-    even after the park's horizon passes, the automatic scan and drain
-    must not retry the failed one-shot; only a re-press (rearm)
-    re-admits it."""
+    """Review round (bot): the one-shot posture is NON-EXPILING
+    manual-only eligibility - even with any park horizon long past, the
+    automatic drain through _drain_pass must not retry the failed
+    one-shot: the run count and attempt count do not change. Only a
+    manual re-press (API rearm) re-admits it."""
     agent_row = await _agent(enabled=0)
     agent = await get_agent(agent_row["id"])
     await sched.run_now(agent, one_shot=True)
 
+    calls = []
+
     async def always_fail(cid, prompt, workspace, **kw):
+        calls.append(1)
         raise RuntimeError("provider 502")
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", always_fail)
     await sched.drain_agent(agent_row["id"])  # the one grant fails
+    assert len(calls) == 1
 
     rows = await get_agent_events(agent_row["id"])
     assert rows[0]["state"] == "pending"
-    assert rows[0]["retry_after"] is not None
+    assert rows[0]["manual_required"] == 1, (
+        "the failed one-shot carries the non-expiring manual-only gate"
+    )
+    attempts_before = rows[0]["attempts"]
 
-    # The bot's expiry scenario: retry_after passes while the park is
-    # still standing. The AUTOMATIC paths must not retry the failed
-    # grant on their own - a PAUSED agent's one-shot drain shape never
-    # selects the family (only run_now re-presses re-arm it), and the
-    # automatic scan selects non-one-shot rows only.
+    # The bot's expiry scenario: any retry_after horizon passes while
+    # the gate stands. The automatic drain pass must not re-admit it.
     from backend.db.database import open_db
 
     async with open_db() as db:
@@ -706,36 +714,37 @@ async def test_expired_one_shot_park_never_re_admits_by_itself(monkeypatch):
             (agent_row["id"],),
         )
         await db.commit()
-    rows = await get_agent_events(agent_row["id"])
-    assert rows[0]["retry_after"] is not None, "the park horizon passed"
-    # The automatic drain on the PAUSED agent claims the one-shot
-    # family; with the park expired the claim succeeds and the run
-    # fails AGAIN - but the posture holds: the event stays pending
-    # (durable), re-parked by the failure path, and the automatic scan
-    # never re-admits it while the park stands (the existing
-    # test_failed_one_shot_is_not_retried_by_the_automatic_scan pins
-    # that). The expiry alone does not dead-letter or drain the grant.
+    # An explicit automatic drain (the paused agent's one-shot shape)
+    # claims NOTHING while the gate stands - no run, no attempt bump.
     await sched.drain_agent(agent_row["id"])
+    assert len(calls) == 1, "the automatic drain never re-ran the grant"
     rows = await get_agent_events(agent_row["id"])
-    assert rows[0]["state"] == "pending", (
-        "the failed grant stays pending after the expired-park drain"
+    assert rows[0]["attempts"] == attempts_before, (
+        "the attempt count does not change without a manual re-press"
     )
-    assert rows[0]["retry_after"] is not None, (
-        "the failure re-parks the event: the park is not a one-shot "
-        "window that expires into unattended retries"
-    )
+    # And the automatic _drain_pass scan selects nothing either.
+    assert await get_pending_events(
+        agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
+    ) == []
 
-    # A manual re-press (rearm) re-admits the renewed grant.
-    agent = await get_agent(agent_row["id"])
-    await sched.run_now(agent, one_shot=True, rearm=True)
+    # A manual re-press through the API (rearm=true) re-admits it: the
+    # gate clears, the renewed grant is eligible, and the next automatic
+    # drain runs it.
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.main import app
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post(
+            f"/api/agents/{agent_row['id']}/run"
+            f"?one_shot=true&rearm=true"
+        )
+        assert r.status_code == 200
     rows = await get_agent_events(agent_row["id"])
-    pending = [r for r in rows if r["state"] == "pending"]
-    assert pending and all(r["retry_after"] is None for r in pending), (
-        "the re-press cleared the park: the renewed grant is eligible"
-    )
+    gated = [r for r in rows if r["manual_required"] == 1]
+    assert gated == [], "the API re-press cleared the manual-only gate"
     eligible = await get_pending_events(
         agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
     )
-    # Both the failed grant and the fresh press are eligible now - the
-    # renewed grant is claimable without waiting for any park.
+    # The failed grant and the renewed press are both eligible.
     assert len(eligible) == 2
