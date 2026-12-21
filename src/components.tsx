@@ -5587,10 +5587,14 @@ export function ModelOptions({
           ))}
         </optgroup>
       ))}
-      {/* value isn't in any group (provider down / removed): keep it visible+selectable */}
-      {value !== '' && !Object.values(byProvider).some((pm) => pm.models.includes(modelId)) && (
-        <option value={value}>{modelId}</option>
-      )}
+      {/* value isn't in any group (provider down / removed): keep it visible+selectable.
+          #1264 review: the guard matches the COMPLETE provider::model pair - a stored
+          'old::shared' pin must stay offered even when another provider lists 'shared',
+          or the selector shows Auto while save still sends the old pin. */}
+      {value !== '' &&
+        !Object.entries(byProvider).some(([name, pm]) => pm.models.includes(modelId) && `${name}::${modelId}` === value) && (
+          <option value={value}>{modelId}</option>
+        )}
       {Object.keys(byProvider).length === 0 && (
         <option value={value}>No provider configured — open Settings</option>
       )}
@@ -6178,6 +6182,10 @@ export function AgentForm({
   // "provider::model" or EMPTY = auto). The editor exposes the selector;
   // the API already accepts the field.
   const [subagentModel, setSubagentModel] = useState(agent?.subagent_model ?? '')
+  // #1264 review: the draft only owns the pin once the user touches the
+  // selector. An untouched save sends the LIVE stored pin (the record may
+  // have been refreshed while the form stayed open), never the mount copy.
+  const [subagentTouched, setSubagentTouched] = useState(false)
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
   const [busy, setBusy] = useState(false)
@@ -6262,7 +6270,9 @@ export function AgentForm({
         // #1264: the editor's sub-agent selector writes the stored scope
         // (#383's preserve-on-edit placeholder is gone). The backend
         // qualifies a bare id at the write (complete-or-empty, ADR-0018).
-        subagent_model: subagentModel.trim(),
+        // Untouched selector: send the live record's pin - a refresh while
+        // the form was open must not reverse a newer routing decision.
+        subagent_model: (subagentTouched ? subagentModel : agent?.subagent_model ?? '').trim(),
         // #1139: no approval-policy / voice / memory / retention /
         // ask-user knobs — v1 fires as a fixed profile; sending the old
         // fields would 400 (the API forbids extra fields).
@@ -6428,7 +6438,10 @@ export function AgentForm({
           <select
             className={agentInputCls}
             value={subagentModel}
-            onChange={(e) => setSubagentModel(e.target.value)}
+            onChange={(e) => {
+              setSubagentModel(e.target.value)
+              setSubagentTouched(true)
+            }}
             aria-label="Sub-agent model override"
             title={
               subagentModel
@@ -6569,7 +6582,7 @@ export function AgentsDialog({
     if (value === a.model || savingModelId) return
     setSavingModelId(a.id)
     try {
-      await updateAgentModelEffort(a.id, value, a.effort)
+      await updateAgentModelEffort(a.id, value, a.effort, a.subagent_model)
       await refreshAgents()
     } catch (e) {
       pushToast({ kind: 'error', title: `Could not change model for "${a.name}"`, body: String((e as { message?: string }).message ?? e) })
@@ -9005,7 +9018,7 @@ export function ChatScopePickers() {
     }
     setSavingModel(true)
     const write = isAgentChat
-      ? updateAgentModelEffort(owner.id, newModel, nextEffort)
+      ? updateAgentModelEffort(owner.id, newModel, nextEffort, owner.subagent_model)
       : updateConversation(conversationId, { model: newModel, effort: nextEffort })
     write
       .then(() => {
@@ -9046,7 +9059,7 @@ export function ChatScopePickers() {
     }
     setSavingEffort(true)
     const write = isAgentChat
-      ? updateAgentModelEffort(owner.id, model, e)
+      ? updateAgentModelEffort(owner.id, model, e, owner.subagent_model)
       : updateConversation(conversationId, { effort: e })
     write
       .then(() => {
