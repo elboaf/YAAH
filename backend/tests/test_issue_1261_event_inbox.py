@@ -331,7 +331,9 @@ async def test_failed_drain_stays_pending_and_retries(monkeypatch):
     assert rows[0]["state"] == "pending"  # still pending after the failure
     assert rows[0]["attempts"] == 1
 
-    await sched.drain_agent(agent_row["id"])  # the re-drain succeeds
+    # The failure parked the event behind its backoff; the re-drain is
+    # the operator's manual pass (an automatic drain honours the park).
+    await sched.drain_agent(agent_row["id"], manual=True)  # succeeds
     rows = await get_agent_events(agent_row["id"])
     assert rows[0]["state"] == "drained"
     assert rows[0]["attempts"] == 2
@@ -353,7 +355,9 @@ async def test_three_attempt_dead_letter_cap(monkeypatch):
     monkeypatch.setattr(sched, "get_retry_settings", lambda: (0, 5))
 
     for _ in range(MAX_EVENT_ATTEMPTS):
-        await sched.drain_agent(agent_row["id"])
+        # Manual: the cap test drives every attempt itself; the retry
+        # park (written by each failure) gates the AUTOMATIC scan only.
+        await sched.drain_agent(agent_row["id"], manual=True)
 
     rows = await get_agent_events(agent_row["id"])
     assert rows[0]["state"] == "dead"
@@ -485,11 +489,13 @@ async def test_dead_letter_cap_is_per_event_not_batch_maximum(monkeypatch):
 
     monkeypatch.setattr(loop, "run_agent", always_fail)
     monkeypatch.setattr(sched, "get_retry_settings", lambda: (0, 5))
-    await sched.drain_agent(agent_row["id"])  # both at attempts=1
+    await sched.drain_agent(agent_row["id"], manual=True)  # attempts=1
     await open_db_write(
         "UPDATE agent_events SET attempts = 2 WHERE id = ?", (old["id"],)
     )
-    await sched.drain_agent(agent_row["id"])  # old=3 (dead), fresh=2
+    # Manual: the first failure parked both rows behind the backoff; the
+    # park gates the AUTOMATIC scan only, this test drives the cap itself.
+    await sched.drain_agent(agent_row["id"], manual=True)  # old=3, fresh=2
     rows = {r["id"]: r for r in await get_agent_events(agent_row["id"])}
     assert rows[old["id"]]["state"] == "dead"
     assert rows[fresh["id"]]["state"] == "pending", (
@@ -521,12 +527,19 @@ async def test_retry_backoff_gates_the_automatic_scan(monkeypatch):
 
     # The automatic scan is gated: nothing eligible right now.
     assert await get_pending_events(agent_row["id"], MAX_EVENT_ATTEMPTS) == []
-    # A direct drain re-arms (the park gates the scan, not the call).
+    # A MANUAL drain re-arms the park (the park gates the AUTOMATIC scan;
+    # an automatic drain must NOT clear it - a fresh arrival would
+    # otherwise early-retry the parked event in the same batch).
     async def succeed(cid, prompt, workspace, **kw):
         yield '{"type": "done"}'
 
     monkeypatch.setattr(loop, "run_agent", succeed)
-    await sched.drain_agent(agent_row["id"])
+    await sched.drain_agent(agent_row["id"])  # automatic: park stands
+    rows = await get_agent_events(agent_row["id"])
+    assert rows[0]["state"] == "pending", (
+        "an automatic drain must not early-retry a parked event"
+    )
+    await sched.drain_agent(agent_row["id"], manual=True)
     rows = await get_agent_events(agent_row["id"])
     assert rows[0]["state"] == "drained"
 

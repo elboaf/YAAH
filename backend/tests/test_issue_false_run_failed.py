@@ -188,7 +188,7 @@ async def test_rate_limited_retry_is_quiet(monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run_502)
-    await sched.drain_agent(agent_row["id"])  # the retry drain
+    await sched.drain_agent(agent_row["id"], manual=True)  # the retry drain
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error"

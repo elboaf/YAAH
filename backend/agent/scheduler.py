@@ -676,7 +676,7 @@ async def _drain_prompt(agent: dict, events: list[dict]) -> str:
     )
 
 
-async def drain_agent(agent_id: str) -> None:
+async def drain_agent(agent_id: str, manual: bool = False) -> None:
     """ONE batched drain pass for one agent (#1261 decisions 4-6): every
     eligible pending event folds into ONE run in the agent's own
     conversation under the scheduler's autonomous fire profile. The events
@@ -696,7 +696,15 @@ async def drain_agent(agent_id: str) -> None:
     arrival pass can no longer double-claim), and ONE try/finally covers
     setup, execution and settlement: a setup failure clears the
     reservation (committed pending rows retry on a later tick) instead of
-    stranding the agent skipped forever."""
+    stranding the agent skipped forever.
+
+    The retry park is honoured through AUTOMATIC drains only (#1261
+    review): the scan's selection already skips parked events, and the
+    claim re-checks the gate - an unconditional park-clear here would let
+    a fresh arrival early-retry an older parked event. Only a MANUAL
+    drain (manual=True: the operator's re-drain path) re-arms parked
+    events; run_now's one-shot press renews its grant at the producer
+    (clear_events_retry_park before the event lands)."""
     from backend.agent import loop as loop_mod
 
     if agent_id in _draining:
@@ -720,11 +728,12 @@ async def drain_agent(agent_id: str) -> None:
         # events (the run-now one-shot family) - the regular inbox never
         # resurrects it. An enabled agent drains everything eligible.
         oneshot = True if not agent.get("enabled") else None
-        # A direct drain is a MANUAL/operational action (#1261 review): it
-        # re-arms retry-parked events (the park gates the AUTOMATIC scan
-        # in _drain_pass, not this call - a failed one-shot's new press
-        # and an operator-driven re-drain both renew the grant).
-        await clear_events_retry_park(agent_id)
+        # Only a MANUAL drain re-arms retry-parked events (#1261
+        # review): an automatic drain must NOT clear the park the scan
+        # just honoured - a fresh arrival claiming a parked event would
+        # otherwise early-retry the older parked rows in the same batch.
+        if manual:
+            await clear_events_retry_park(agent_id)
         if not await get_pending_events(agent_id, MAX_EVENT_ATTEMPTS, oneshot):
             return
         if loop_mod.agent_is_running(conv_id):

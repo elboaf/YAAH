@@ -310,8 +310,10 @@ async def test_fire_failure_schedules_global_backoff_retry(monkeypatch):
     delta = retry_at - datetime.now()
     assert timedelta(0) < delta <= timedelta(minutes=5, seconds=30)
 
-    # The retry (the batch stays pending; a second drain succeeds).
-    await sched.drain_agent(agent_row["id"])
+    # The retry (the batch stays pending; a MANUAL second drain - the
+    # failure parked it behind the backoff, which gates the automatic
+    # scan - succeeds).
+    await sched.drain_agent(agent_row["id"], manual=True)
     await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "ok"
