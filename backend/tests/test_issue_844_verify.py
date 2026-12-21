@@ -56,6 +56,37 @@ def test_prompt_adds_checklist_block_when_items_present():
     # prompt ONLY on the checklist path (#1276 review)
     assert "Audit the checklist" in msgs[0]["content"]
     assert "owedItems" in msgs[0]["content"]
+    # the checklist-path schema is coherent: the base three-key contract
+    # stands, and the ONE extra key (owedItems) is explicitly permitted on
+    # a checklist-item failure - the model is never told "exactly three
+    # keys" while also required to emit a fourth (#1280 review).
+    system = msgs[0]["content"]
+    assert "EXACTLY these three keys" in system
+    assert "extra key" in system and "owedItems" in system
+
+
+def test_no_checklist_prompt_matches_base_fixtures():
+    # #1280 review: the no-checklist prompt is compared against INDEPENDENT
+    # base fixtures (the #844 prompt captured from the merge-base module),
+    # not against the current constant - a future edit to either message
+    # fails this test even when it edits the constant and the comparison
+    # target together.
+    import json as _json
+    from pathlib import Path
+
+    fixture = (
+        Path(__file__).parent / "fixtures" / "issue_844_base_prompt.json"
+    )
+    base = _json.loads(fixture.read_text(encoding="utf-8"))
+    msgs = verify.format_verification_prompt("Fix bug A", "did stuff")
+    assert msgs[0]["content"] == base["system"]
+    assert msgs[1]["content"] == base["user"]
+    # the fixture is the merge-base shape: its only "checklist" wording is
+    # the base prompt's own "prompt-to-artifact checklist" (rule 2) and the
+    # proxy-signal rejection (rule 4) - no audit-rule vocabulary.
+    low = base["system"].lower()
+    assert "audit the checklist" not in low
+    assert "oweditems" not in low
 
 
 def test_checklist_render_is_bounded():

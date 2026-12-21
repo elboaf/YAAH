@@ -91,9 +91,12 @@ _CHECKLIST_RULE = (
     "evidence. Items already marked completed, or items this turn's TodoWrite "
     "removed from the list, are not owed and must not re-block. The checklist "
     "refines the objective; it never overrides it.\n\n"
-    "When the audit fails because of checklist items, list EACH owed item "
-    "verbatim in \"owedItems\" (a JSON array of the item texts) so the nudge "
-    "can name exactly what is owed."
+    "On the checklist path the output contract has ONE extra key: when the "
+    "audit fails because of checklist items, return the same three keys PLUS "
+    "\"owedItems\" - a JSON array listing EACH owed item verbatim (the item "
+    "texts) so the nudge can name exactly what is owed. \"owedItems\" is "
+    "required on a checklist-item failure and omitted otherwise; the "
+    "\"EXACTLY these three keys\" rule above otherwise stands."
 )
 
 # The checklist-block rendering budget (#1276 review): the persisted list is
