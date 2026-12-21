@@ -324,8 +324,9 @@ def test_pillow_last_resort_validates_its_frame(windows_mcp_modules):
          mock.patch.object(shot._ScreenshotBackend, "registry", {}), \
          mock.patch.object(shot, "_get_backend",
                            return_value=FakePillow(good)):
-        image, backend = shot.capture(None)
+        image, backend, primary_fallback = shot.capture(None)
         assert backend == "pillow" and image is good
+        assert primary_fallback is False
 
 
 # ----------------------------------------------------------------- screenshot_file

@@ -207,6 +207,12 @@ class Desktop:
             )
         )
         screenshot_region = self._rect_to_bounding_box(capture_rect) if capture_rect else None
+        # Sample the virtual-screen origin ONCE, BEFORE the (slow) tree walk
+        # and capture (#1281 review): the stored origin must belong to the
+        # captured pixels, so no post-capture live reads happen in the vision
+        # path. A layout change during the walk is caught by the resolver's
+        # stored-rect vs live-rect comparison.
+        virtual_rect_sample = uia.GetVirtualScreenRect()
 
         # Fast path for Screenshot tool (use_ui_tree=False): skip window enumeration.
         # UIAutomation calls (get_controls_handles / get_windows / get_active_window)
@@ -307,17 +313,26 @@ class Desktop:
 
         screenshot_original_size = None
         applied_scale = None
+        # Per-FRAME primary-fallback flag (#1281 review follow-up): travels
+        # with the capture that produced it, so a successful dxcam/mss capture
+        # after a Pillow fallback can never inherit the stale flag.
+        frame_primary_fallback = False
         if use_vision:
             if use_annotation:
                 nodes = tree_state.interactive_nodes
-                screenshot = self.get_annotated_screenshot(
-                    nodes=nodes,
-                    cursor_pos=cursor_position,
-                    grid_lines=grid_lines,
-                    capture_rect=capture_rect,
+                screenshot, frame_primary_fallback = (
+                    self.get_annotated_screenshot(
+                        nodes=nodes,
+                        cursor_pos=cursor_position,
+                        grid_lines=grid_lines,
+                        capture_rect=capture_rect,
+                        virtual_rect=virtual_rect_sample,
+                    )
                 )
             else:
-                screenshot = self.get_screenshot(capture_rect=capture_rect)
+                screenshot, frame_primary_fallback = self.get_screenshot(
+                    capture_rect=capture_rect
+                )
                 if grid_lines:
                     # use_annotation=False leaves out the element boxes, not a requested grid.
                     screenshot = screenshot.copy()
@@ -349,6 +364,25 @@ class Desktop:
                     Image.LANCZOS,
                 )
 
+            # Both plain and annotated screenshots show where the mouse
+            # actually is (#1275): this post-resize block is the SINGLE draw
+            # site (#1281 review: the annotated path used to draw its own
+            # pre-resize marker, so a scaled capture showed two markers), so
+            # the marker stays a fixed size in image pixels and is clipped
+            # when the cursor sits off-capture.
+            if cursor_position is not None:
+                origin_x, origin_y = (
+                    (screenshot_region.left, screenshot_region.top)
+                    if screenshot_region
+                    else virtual_rect_sample[:2]
+                )
+                mccx = (cursor_position[0] - origin_x) * scale
+                mccy = (cursor_position[1] - origin_y) * scale
+                if 0 <= mccx < screenshot.width and 0 <= mccy < screenshot.height:
+                    self._draw_cursor_marker(
+                        screenshot, (int(round(mccx)), int(round(mccy)))
+                    )
+
             if profile_enabled:
                 screenshot_resize_ms = (perf_counter() - stage_started_at) * 1000
                 stage_started_at = perf_counter()
@@ -361,6 +395,32 @@ class Desktop:
         else:
             screenshot = None
 
+        screenshot_origin = (
+            (screenshot_region.left, screenshot_region.top)
+            if screenshot_region
+            else virtual_rect_sample[:2]
+        )
+        # The rectangle the pixels actually cover (#1281 review). Region and
+        # display captures crop to exactly the requested rectangle, so its
+        # bounds are known. A full-virtual-screen capture is only trustworthy
+        # when the Pillow backend confirmed the all-screens grab: the
+        # primary-screen fallback (screenshot.py) returns primary-only pixels
+        # whose rectangle is NOT the virtual screen, and image: conversion
+        # against them would target the wrong monitor -- so that case stores
+        # None and the resolver rejects image: locs for it.
+        screenshot_captured_rect = None
+        if screenshot_region is not None:
+            # Region/display captures crop to exactly the requested rectangle.
+            screenshot_captured_rect = (
+                screenshot_region.left, screenshot_region.top,
+                screenshot_region.right, screenshot_region.bottom,
+            )
+        elif use_vision and not frame_primary_fallback:
+            # Full capture: the rectangle is the virtual screen sampled
+            # before the capture, UNLESS the Pillow backend fell back to
+            # primary-screen-only pixels (then the rectangle is unknown and
+            # image: conversion is rejected instead of guessed).
+            screenshot_captured_rect = virtual_rect_sample
         self.desktop_state = DesktopState(
             active_window=active_window,
             windows=windows,
@@ -370,6 +430,8 @@ class Desktop:
             cursor_position=cursor_position,
             screenshot_original_size=screenshot_original_size,
             screenshot_scale=applied_scale,
+            screenshot_origin=screenshot_origin,
+            screenshot_captured_rect=screenshot_captured_rect,
             screenshot_region=screenshot_region,
             screenshot_displays=display_indices,
             available_displays=available_displays,
@@ -1810,7 +1872,14 @@ class Desktop:
             bottom=max(rect.bottom for rect in selected_rects),
         )
 
-    def get_screenshot(self, capture_rect: uia.Rect | None = None) -> Image.Image:
+    def get_screenshot(
+        self, capture_rect: uia.Rect | None = None
+    ) -> tuple[Image.Image, bool]:
+        """Capture; returns ``(image, primary_fallback)`` -- the flag says
+        whether these pixels cover only the primary screen (Pillow degraded
+        mode, #1281 review). The flag travels WITH the frame, so a later
+        successful capture from another backend cannot inherit a stale one.
+        """
         # The persistent AI indicator is hidden and acknowledged before any
         # screenshot backend reads pixels. Physical input is released first so
         # a stalled capture cannot leave the user blocked by an invisible AI.
@@ -1821,13 +1890,15 @@ class Desktop:
             with control_overlay.suspend_for_capture():
                 if not flash_overlay.cancel_active_flash():
                     raise RuntimeError("Previous screenshot flash did not close before capture")
-                image, used_backend = screenshot_capture.capture(capture_rect)
+                image, used_backend, primary_fallback = (
+                    screenshot_capture.capture(capture_rect)
+                )
                 self._last_screenshot_backend = used_backend
             restored = True
         finally:
             controller.resume_after_capture(capture_generation, restored=restored)
         flash_overlay.show_capture_flash(capture_rect)
-        return image
+        return image, primary_fallback
 
     @staticmethod
     def _draw_grid_lines(image: Image.Image, grid_lines: tuple[int, int]) -> None:
@@ -1842,14 +1913,38 @@ class Desktop:
             y = image_height * i // h_count
             draw.line([(0, y), (image_width, y)], fill=(200, 200, 200, 128), width=1)
 
+    @staticmethod
+    def _draw_cursor_marker(image: Image.Image, cursor_pos: tuple[int, int]) -> None:
+        """Draw the red crosshair + CURSOR label at the cursor's image position.
+
+        Shared by the annotated Snapshot path and the plain Screenshot path
+        (#1275): the marker lets the "Move, screenshot, confirm" probe work
+        on plain screenshots. The caller converts the screen position to
+        image pixels and clips to the image bounds first.
+        """
+        draw = ImageDraw.Draw(image)
+        cx, cy = cursor_pos
+        r = 15
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline="red", width=3)
+        draw.line([cx - r, cy, cx + r, cy], fill="red", width=2)
+        draw.line([cx, cy - r, cx, cy + r], fill="red", width=2)
+        try:
+            font = ImageFont.truetype("arial.ttf", 12)
+        except IOError:
+            font = ImageFont.load_default()
+        draw.text((cx + r, cy - r), "CURSOR", fill="red", font=font)
+
     def get_annotated_screenshot(
         self,
         nodes: list[TreeElementNode],
         cursor_pos: tuple[int, int] | None = None,
         grid_lines: tuple[int, int] | None = None,
         capture_rect: uia.Rect | None = None,
-    ) -> Image.Image:
-        screenshot = self.get_screenshot(capture_rect=capture_rect)
+        virtual_rect: tuple[int, int, int, int] | None = None,
+    ) -> tuple[Image.Image, bool]:
+        screenshot, primary_fallback = self.get_screenshot(
+            capture_rect=capture_rect
+        )
         annotated_screenshot = screenshot.copy()
         draw = ImageDraw.Draw(annotated_screenshot)
         image_width, image_height = annotated_screenshot.size
@@ -1881,6 +1976,10 @@ class Desktop:
 
         if capture_rect:
             left_offset, top_offset = capture_rect.left, capture_rect.top
+        elif virtual_rect is not None:
+            # The pre-capture virtual-rect sample (#1281 review): the offset
+            # must belong to the captured pixels, not a post-capture live read.
+            left_offset, top_offset = virtual_rect[:2]
         else:
             left_offset, top_offset, _, _ = uia.GetVirtualScreenRect()
 
@@ -1921,23 +2020,12 @@ class Desktop:
         for i, node in enumerate(nodes):
             draw_annotation(i, node)
 
-        # Draw cursor highlight if pos provided
-        if cursor_pos:
-            cx, cy = cursor_pos
-            acx = int(cx - left_offset)
-            acy = int(cy - top_offset)
+        # NOTE: the cursor marker is NOT drawn here (#1281 review): the
+        # post-resize block in get_state is the single draw site for both
+        # plain and annotated captures, so a scaled capture cannot show a
+        # reduced pre-resize marker under the full-size one.
 
-            # Draw a distinctive marker (e.g., a circle or crosshair with a box)
-            r = 15
-            draw.ellipse([acx - r, acy - r, acx + r, acy + r], outline="red", width=3)
-            draw.line([acx - r, acy, acx + r, acy], fill="red", width=2)
-            draw.line([acx, acy - r, acx, acy + r], fill="red", width=2)
-
-            # Draw "Cursor" label
-            c_label = "CURSOR"
-            draw_label(c_label, acx + r, acy - r, "red")
-
-        return annotated_screenshot
+        return annotated_screenshot, primary_fallback
 
     @staticmethod
     def _rect_to_bounding_box(rect: uia.Rect | None) -> BoundingBox | None:
