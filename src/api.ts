@@ -1147,12 +1147,22 @@ export const deleteAgent = (id: string) =>
 // press is safe (it survives a crash) and drains when the run lock frees.
 export const runAgentNow = (
   id: string,
-  opts?: { oneShot?: boolean },
-) =>
-  api<{ ok: boolean; queued?: boolean }>(
-    `/api/agents/${encodeURIComponent(id)}/run${opts?.oneShot ? '?one_shot=true' : ''}`,
+  opts?: { oneShot?: boolean; rearm?: boolean },
+) => {
+  // #1261 review: rearm re-arms a failed one-shot's manual-only gate -
+  // a manual re-press of a paused agent's run-now must send it, or the
+  // renewed grant lands gated while the old failed grant stays blocked.
+  const qs = [
+    opts?.oneShot ? 'one_shot=true' : '',
+    opts?.rearm ? 'rearm=true' : '',
+  ]
+    .filter(Boolean)
+    .join('&')
+  return api<{ ok: boolean; queued?: boolean }>(
+    `/api/agents/${encodeURIComponent(id)}/run${qs ? `?${qs}` : ''}`,
     { method: 'POST' },
   )
+}
 
 // Standing instructions: typed messages in an agent chat become these; they
 // never trigger a run — they ride along with the prompt at every fire.
