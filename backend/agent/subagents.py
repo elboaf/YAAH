@@ -864,6 +864,9 @@ async def run_sub_agent(
     # "provider::model" or "" = no pin). Empty falls through to the global
     # subagent_provider setting, then the parent's model.
     chat_scope: str = "",
+    # #1262 review: the parent turn's timer chain depth - a delegated
+    # set_followup must carry the parent's depth, never reset to 0.
+    timer_depth: int = 0,
 ) -> dict:
     """Run one sub-agent to completion. Returns the tool-result dict for
     the parent: final message, status, and a transcript snapshot.
@@ -917,6 +920,10 @@ async def run_sub_agent(
                 # canonical root (handed down pre-rebind); the funnel
                 # ignores the kwarg for every other tool.
                 memory_workspace=sub_memory_workspace,
+                # #1262 review: delegated timer calls carry the parent
+                # turn's chain depth (the funnel injects it only into
+                # set_followup).
+                timer_depth=timer_depth,
             )
         result = await execute(name, args, run_workspace)
         return result
@@ -1339,6 +1346,9 @@ async def spawn_batch(
     # parent turn; handed to every sub-agent of the batch. Empty = no pin
     # (the sub resolves global > inherit).
     chat_scope: str = "",
+    # #1262 review: the parent turn's timer chain depth, handed to every
+    # sub-agent of the batch (delegation must not reset the chain).
+    timer_depth: int = 0,
 ) -> dict[str, dict]:
     """Run every spawn_agent call in one parent turn in parallel (capped
     by MAX_CONCURRENT via a semaphore). Returns {call_id: result}.
@@ -1432,6 +1442,8 @@ async def spawn_batch(
                 memory_workspace=memory_workspace,
                 # #383: the spawning chat's sub-agent model pin.
                 chat_scope=chat_scope,
+                # #1262 review: the parent's timer chain depth rides down.
+                timer_depth=timer_depth,
             )
             if on_event:
                 on_event(

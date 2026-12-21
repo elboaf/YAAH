@@ -495,3 +495,93 @@ async def test_target_death_cancels_with_creator_note():
         e for e in await get_agent_events(target["id"])
         if e["source"] == "timer"
     ]
+
+
+# ------------------------------------------- dispatch-path forwarding (review)
+
+
+@pytest.mark.asyncio
+async def test_wrapper_forwards_conversation_id_for_all_timer_tools(monkeypatch):
+    """Review finding: the loop wrapper (_execute_with_progress) must
+    forward the chat id for EVERY timer tool, not just set_followup -
+    list_timers/cancel_timer resolve the creator from the same pinned
+    agent. The existing timer tests call execute_tool directly and would
+    bypass a wrapper-level regression."""
+    import asyncio
+
+    from backend.agent import loop as loop_mod
+
+    agent_row = await _agent()
+    seen: dict = {}
+
+    async def fake_execute(name, arguments, workspace, **kwargs):
+        seen[name] = kwargs
+        return {"ok": True}
+
+    monkeypatch.setattr(loop_mod, "execute_tool", fake_execute)
+    for tool in (SET_FOLLOWUP_TOOL, LIST_TIMERS_TOOL, CANCEL_TIMER_TOOL):
+        box: dict = {}
+        async for _ in loop_mod._execute_with_progress(
+            tool, {}, "C:/ws", "call-1", box,
+            conversation_id=agent_row["conversation_id"], timer_depth=3,
+        ):
+            pass
+        assert box.get("result") == {"ok": True}
+        assert seen[tool].get("conversation_id") == agent_row["conversation_id"], tool
+        # timer_depth rides ONLY set_followup (decision 4).
+        if tool == SET_FOLLOWUP_TOOL:
+            assert seen[tool].get("timer_depth") == 3
+        else:
+            assert "timer_depth" not in seen[tool]
+
+
+@pytest.mark.asyncio
+async def test_sub_agent_timer_calls_carry_parent_depth(monkeypatch, tmp_path):
+    """Review finding: the parent turn's timer chain depth must ride
+    spawn_batch -> run_sub_agent -> the child's execute_tool, so a
+    delegated set_followup cannot reset the chain to depth 0."""
+    from backend.agent import subagents
+
+    seen: dict = {}
+
+    async def fake_execute(name, arguments, workspace, **kwargs):
+        seen[name] = kwargs
+        return {"timer_id": 1, "fire_at": "x", "depth": kwargs.get("timer_depth", 0)}
+
+    scripts = [
+        [
+            {"type": "tool_calls", "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": SET_FOLLOWUP_TOOL,
+                             "arguments": json.dumps({"minutes": 10, "note": "n"})},
+            }]},
+            {"type": "finish", "reason": "tool_calls"},
+        ],
+        [{"type": "content", "text": "timer set"}, {"type": "finish"}],
+    ]
+
+    async def fake_chat(messages, tools=None, stream=True):
+        class _S:
+            def __init__(self, events):
+                self._events = list(events)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._events:
+                    raise StopAsyncIteration
+                return self._events.pop(0)
+
+        return _S(scripts.pop(0) if scripts else [{"type": "finish"}])
+
+    monkeypatch.setattr(subagents, "execute_tool", fake_execute)
+    monkeypatch.setattr(subagents.model_client, "chat", fake_chat)
+    monkeypatch.setattr(subagents, "_resolve_subagent_model",
+                        lambda scope: ("", ""))
+    result = await subagents.run_sub_agent(
+        subagents.get_agent_def("general-purpose"), "set a timer",
+        str(tmp_path), timer_depth=4,
+    )
+    assert result["status"] == "completed"
+    assert seen[SET_FOLLOWUP_TOOL].get("timer_depth") == 4

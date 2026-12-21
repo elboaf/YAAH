@@ -47,6 +47,7 @@ from backend.agent.tools import (
     CONTEXT_TOOLS,
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
+    TIMER_TOOLS,
     execute_tool,
     get_schemas,
     memory_workspace_for,
@@ -3214,10 +3215,16 @@ async def _execute_with_progress(
         # #439: the user's typed words this turn - injected for
         # image-gen tools (and only them) at the dispatch funnel.
         tool_kwargs["user_text"] = user_text
-    if name == "set_followup":
-        # #1262 decision 4: the run's timer chain depth rides into the
-        # executor (the funnel forwards it into the arguments).
-        tool_kwargs["timer_depth"] = timer_depth
+    if name in TIMER_TOOLS:
+        # #1262 review: every timer tool resolves the creator from the
+        # calling conversation's pinned agent, so ALL THREE forward the
+        # chat id (the funnel injects it into the arguments - without it
+        # here the executor receives None and reports "no pinned agent").
+        tool_kwargs["conversation_id"] = conversation_id
+        if name == "set_followup":
+            # #1262 decision 4: the run's timer chain depth rides into the
+            # executor (the funnel forwards it into the arguments).
+            tool_kwargs["timer_depth"] = timer_depth
     task = asyncio.create_task(
         execute_tool(name, args, workspace, **tool_kwargs)
     )
@@ -7721,6 +7728,10 @@ async def _run_agent_claimed(
                         # #303: chat-scoped tools inside sub-agents resolve
                         # to this (the parent) conversation.
                         conversation_id=conversation_id,
+                        # #1262 review: the parent turn's timer chain depth
+                        # rides into every sub-agent (a delegated call must
+                        # not reset the chain to depth 0).
+                        timer_depth=turn_timer_depth,
                         # #346: sub-agent memory calls resolve to the same
                         # canonical root the parent's prompt block used.
                         memory_workspace=memory_workspace,
