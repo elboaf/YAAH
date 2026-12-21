@@ -1,9 +1,10 @@
 // #1261 review (bot correction on the one-shot thread): the manual-only
 // rearm must be proven through BOTH paused-agent UI press paths, not just
 // through runAgentNow's options. If a press site stopped passing rearm
-// alongside one_shot, the renewed grant would land gated while the old
-// failed grant stays blocked: the press looks successful but nothing
-// ever runs. The existing issue1261RunNowRearm test covers the request
+// alongside one_shot, the fresh event is eligible immediately (it carries
+// no park); without rearm the earlier failed one-shot keeps its retry park
+// and manual-only gate and stays gated - the press looks successful but
+// nothing ever runs. The existing issue1261RunNowRearm test covers the request
 // builder only; this test drives the real UI actions:
 //   1. sidebar bolt ("Run once now") on a paused agent row
 //   2. AgentsDialog "run now" on a paused agent row

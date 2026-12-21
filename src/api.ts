@@ -1149,9 +1149,10 @@ export const runAgentNow = (
   id: string,
   opts?: { oneShot?: boolean; rearm?: boolean },
 ) => {
-  // #1261 review: rearm re-arms a failed one-shot's manual-only gate -
-  // a manual re-press of a paused agent's run-now must send it, or the
-  // renewed grant lands gated while the old failed grant stays blocked.
+  // #1261 review: rearm clears the retry park and manual-only gate on
+  // previously failed one-shot events (one_shot AND rearm only). Without
+  // it the fresh event carries no park and is eligible immediately, while
+  // the earlier failed one-shot stays gated.
   const qs = [
     opts?.oneShot ? 'one_shot=true' : '',
     opts?.rearm ? 'rearm=true' : '',

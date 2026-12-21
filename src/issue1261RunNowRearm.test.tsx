@@ -1,8 +1,9 @@
 // #1261 review (bot): the UI one-shot press must re-arm the failed
 // one-shot's manual-only gate. A paused agent's "run now" is the only
 // manual re-press path; if runAgentNow drops the rearm flag, the renewed
-// grant lands gated (manual_required) while the old failed grant stays
-// blocked - the press looks successful but nothing ever runs.
+// grant stays gated (retry park + manual_required) while the fresh grant
+// is eligible immediately - the press looks successful but the failed one
+// never runs.
 // Run: npx vitest run src/issue1261RunNowRearm.test.tsx
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runAgentNow } from './api'
