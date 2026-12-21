@@ -6535,13 +6535,43 @@ async def _run_agent_claimed(
                     # respect status transitions), rendered as a second
                     # untrusted block. An empty checklist adds no block and
                     # leaves the #844 audit untouched.
+                    #
+                    # #1276 review (objective/checklist alignment): the audit
+                    # reads the CURRENT checklist row, so it must judge it
+                    # against the objective FROM THE SAME ROW REVISION. The
+                    # `session_goal` above is the turn-start snapshot (#868
+                    # re-read): a TodoWrite this turn that refined the
+                    # objective in the same write that replaced the checklist
+                    # would otherwise leave the audit judging a (new
+                    # checklist, old objective) pair the agent never
+                    # committed. When the durable goal now differs from the
+                    # snapshot, the audit re-reads it from the row.
                     _audit_checklist = await _load_session_checklist(
                         conversation_id
                     )
+                    _audit_goal = session_goal
+                    try:
+                        # #1116: session_goal is a meta column - narrow read.
+                        _audit_meta = await get_conversation_meta(
+                            conversation_id
+                        )
+                        _audit_goal_raw = (_audit_meta or {}).get(
+                            "session_goal"
+                        )
+                        if (
+                            isinstance(_audit_goal_raw, str)
+                            and _audit_goal_raw.strip()
+                            and _audit_goal_raw.strip() != session_goal
+                        ):
+                            _audit_goal = _audit_goal_raw.strip()
+                    except Exception:  # noqa: BLE001
+                        # The snapshot goal stands - alignment is best-effort,
+                        # the objective is an anchor, not a gate.
+                        log.warning("audit_goal_reread_failed")
                     _verdict = await _race_model_call(
                         asyncio.create_task(
                             verify.run_completion_verifier(
-                                session_goal,
+                                _audit_goal,
                                 _build_verifier_transcript(
                                     messages, assistant_content
                                 ),
@@ -6577,7 +6607,7 @@ async def _run_agent_claimed(
                             _recheck = await _race_model_call(
                                 asyncio.create_task(
                                     verify.run_completion_verifier(
-                                        session_goal,
+                                        _audit_goal,
                                         _build_verifier_transcript(
                                             messages, assistant_content
                                         ),
@@ -6610,92 +6640,121 @@ async def _run_agent_claimed(
                                     **_recheck,
                                     "owedItems": _confirmed,
                                 }
+                            elif not _recheck.get("error") and not _recheck.get(
+                                "passed"
+                            ):
+                                # #1276 review: the re-check still fails but
+                                # names NO item the first audit owed - the
+                                # failure is no longer checklist-confirmed.
+                                # The FIRST verdict's goal-level failure is
+                                # the one that must govern the next step:
+                                # keep it verbatim (goal row + nudge), do NOT
+                                # convert it into an error sentinel (the base
+                                # never cleared a valid failure).
+                                log.info(
+                                    "checklist re-check unconfirmed; keeping "
+                                    "the original goal-level verdict"
+                                )
                             else:
-                                # Cleared: the re-check passed, errored, or
-                                # no longer names the owed items - trust it
-                                # and let the turn complete (fail-open for
-                                # the false owed item, exactly like the
-                                # #844 infra-error rule). The cleared verdict
-                                # MUST carry error=True: the outer gate tests
-                                # only `not error and not passed`, so a
-                                # {passed: False} verdict here would fall
-                                # INTO the block path.
-                                _verdict = {"error": True, "reason": (
-                                    "checklist re-verification cleared the "
-                                    "owed item(s): " + "; ".join(_owed)
-                                )}
-                            # #1276: a CLEARED verdict (error=True above)
-                            # must NOT emit a goal row or a nudge - the
-                            # turn falls through to the complete path
-                            # (title, done). Without this guard the block
-                            # below runs unconditionally and emits a bogus
-                            # verification_failed goal for a verdict that
-                            # was just cleared.
-                            if _verdict.get("error"):
-                                continue
-                        # #848 (follow-up): persist the same {goal:{...}} row the
-                        # live handler creates so a reload's iteration count still
-                        # includes this failed attempt (the count is derived from
-                        # saved goal rows). Stream the identical event unchanged.
-                        goal_row = {
-                            "phase": "verification_failed",
-                            "passed": False,
-                            "reason": _verdict.get("reason", ""),
-                            "nextAction": _verdict.get("nextAction", ""),
-                        }
-                        await add_message(
-                            conversation_id,
-                            "system",
-                            json.dumps({"goal": goal_row}),
-                        )
-                        # #1207 review: the goal row is a transcript row -
-                        # the replay carries it back. The nudge pair below
-                        # is live-only and rides the registry; the goal row
-                        # stays OUT of the rebuilt prompt (the fresh replay
-                        # re-includes it, keeping it in place would
-                        # duplicate).
-                        yield _ndjson(
-                            {
-                                "type": "goal",
-                                **goal_row,
-                            }
-                        )
-                        # The assistant's final text must reach the next model
-                        # call (it was persisted but not re-added to context on
-                        # the tool-less path). Ride it plus the steering nudge as
-                        # user messages — the strict template allows only one
-                        # system row — so the frozen prefix stays byte-stable.
-                        # #1276: the nudge names WHAT is owed - the
-                        # checklist audit's owedItems ride in nextAction so
-                        # the goal row and the steering nudge both say it.
-                        _nudge_action = _owed_items_nudge(
-                            _verdict.get("nextAction", ""),
-                            _verdict.get("owedItems") or [],
-                        )
-                        _nudge_pair = [
-                            {"role": "assistant", "content": assistant_content},
-                            {
-                                "role": "user",
-                                "content": (
-                                    "Continue working toward the active session "
-                                    f"goal. {_nudge_action}"
+                                # Cleared: the re-check passed, or errored
+                                # (fail-open for the false owed item, exactly
+                                # like the #844 infra-error rule). The
+                                # cleared verdict MUST carry error=True: the
+                                # block path below tests only `not error and
+                                # not passed`, so a {passed: False} verdict
+                                # here would fall INTO it. The flag also
+                                # guards the block below, so a cleared
+                                # verdict reaches the complete path (title,
+                                # done) with no goal row and no nudge - no
+                                # extra agent step, never a budget error.
+                                if not _recheck.get("error"):
+                                    _reason = (
+                                        "checklist re-verification passed"
+                                    )
+                                else:
+                                    _reason = (
+                                        "checklist re-verification cleared "
+                                        "the owed item(s): " + "; ".join(_owed)
+                                    )
+                                _verdict = {"error": True, "reason": _reason}
+                        # The block path runs ONLY for a real failed verdict:
+                        # a cleared verdict (error=True set above) or a pass
+                        # falls through to the complete path (title, done) -
+                        # no goal row, no nudge, no extra agent step.
+                        if not _verdict.get("error") and not _verdict.get("passed"):
+                            # #848 (follow-up): persist the same {goal:{...}} row the
+                            # live handler creates so a reload's iteration count still
+                            # includes this failed attempt (the count is derived from
+                            # saved goal rows). Stream the identical event unchanged.
+                            goal_row = {
+                                "phase": "verification_failed",
+                                "passed": False,
+                                "reason": _verdict.get("reason", ""),
+                                # #1276 review: the goal row's nextAction carries
+                                # the item-aware nudge too (same fold as the
+                                # steering nudge below) - the persisted row is what
+                                # the desktop shows on reload, so the user is told
+                                # WHICH items are owed, not just that the goal
+                                # failed.
+                                "nextAction": _owed_items_nudge(
+                                    _verdict.get("nextAction", ""),
+                                    _verdict.get("owedItems") or [],
                                 ),
-                            },
-                        ]
-                        messages.extend(_nudge_pair)
-                        # #1208 review: ONLY the nudge rides a mid-turn
-                        # rebuild. The answer row is PERSISTED - the fresh
-                        # replay already carries it, so registering the
-                        # answer dict as live-only made a fold send the
-                        # same answer twice (registry copy up front,
-                        # replayed copy after the summary). The nudge is a
-                        # NEW instruction (no transcript row): it joins
-                        # the TAIL group so a rebuild places it AFTER the
-                        # replayed answer (its corresponding point) - or
-                        # right after the summary when a fold dropped the
-                        # answer row itself.
-                        _fold_tail_msgs.append(_nudge_pair[1])
-                        continue
+                            }
+                            await add_message(
+                                conversation_id,
+                                "system",
+                                json.dumps({"goal": goal_row}),
+                            )
+                            # #1207 review: the goal row is a transcript row -
+                            # the replay carries it back. The nudge pair below
+                            # is live-only and rides the registry; the goal row
+                            # stays OUT of the rebuilt prompt (the fresh replay
+                            # re-includes it, keeping it in place would
+                            # duplicate).
+                            yield _ndjson(
+                                {
+                                    "type": "goal",
+                                    **goal_row,
+                                }
+                            )
+                            # The assistant's final text must reach the next model
+                            # call (it was persisted but not re-added to context on
+                            # the tool-less path). Ride it plus the steering nudge as
+                            # user messages — the strict template allows only one
+                            # system row — so the frozen prefix stays byte-stable.
+                            # #1276: the nudge names WHAT is owed - the
+                            # checklist audit's owedItems ride in nextAction so
+                            # the steering nudge says it too (the goal row above
+                            # already carries the same fold).
+                            _nudge_action = _owed_items_nudge(
+                                _verdict.get("nextAction", ""),
+                                _verdict.get("owedItems") or [],
+                            )
+                            _nudge_pair = [
+                                {"role": "assistant", "content": assistant_content},
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "Continue working toward the active session "
+                                        f"goal. {_nudge_action}"
+                                    ),
+                                },
+                            ]
+                            messages.extend(_nudge_pair)
+                            # #1208 review: ONLY the nudge rides a mid-turn
+                            # rebuild. The answer row is PERSISTED - the fresh
+                            # replay already carries it, so registering the
+                            # answer dict as live-only made a fold send the
+                            # same answer twice (registry copy up front,
+                            # replayed copy after the summary). The nudge is a
+                            # NEW instruction (no transcript row): it joins
+                            # the TAIL group so a rebuild places it AFTER the
+                            # replayed answer (its corresponding point) - or
+                            # right after the summary when a fold dropped the
+                            # answer row itself.
+                            _fold_tail_msgs.append(_nudge_pair[1])
+                            continue
 
                 # Replace the mechanical first-message title after a successful
                 # turn. Failures are silent/best-effort; the sidebar receives

@@ -52,15 +52,55 @@ def test_prompt_adds_checklist_block_when_items_present():
     # the block frames itself as untrusted data with the evidence rule
     assert "UNTRUSTED" in msgs[0]["content"] or "untrusted" in msgs[0]["content"].lower()
     assert "CONCRETE transcript evidence" in user or "CONCRETE transcript" in msgs[0]["content"]
+    # the checklist instructions (audit rule + owedItems) ride the system
+    # prompt ONLY on the checklist path (#1276 review)
+    assert "Audit the checklist" in msgs[0]["content"]
+    assert "owedItems" in msgs[0]["content"]
+
+
+def test_checklist_render_is_bounded():
+    # #1276 review: the rendered checklist block has an explicit budget -
+    # item count capped, per-item text clipped with a truncation mark, and
+    # the omitted tail is marked so the verifier never reads a dropped item
+    # as completed work.
+    many = [
+        {"content": f"item {i}", "status": "pending", "priority": "low"}
+        for i in range(verify._MAX_CHECKLIST_ITEMS + 5)
+    ]
+    out = verify._render_checklist(many)
+    item_lines = [l for l in out.splitlines() if l.startswith("- [")]
+    assert len(item_lines) == verify._MAX_CHECKLIST_ITEMS
+    assert "more item(s) omitted" in out
+
+    long_item = [
+        {"content": "x" * (verify._MAX_ITEM_CONTENT_CHARS + 50),
+         "status": "pending", "priority": "low"}
+    ]
+    out = verify._render_checklist(long_item)
+    line = out.splitlines()[0]
+    assert "…" in line
+    assert "x" * (verify._MAX_ITEM_CONTENT_CHARS + 1) not in line
 
 
 def test_prompt_without_checklist_is_unchanged():
-    # An empty / absent checklist adds no block - the #844 prompt shape stays
-    # byte-identical (prefix stability, no cost for checklists that never ran).
+    # An empty / absent / malformed-only checklist adds no block AND no
+    # checklist instructions - the #844 prompt shape stays byte-identical on
+    # BOTH messages (prefix stability; the system prompt never asks the model
+    # to audit a checklist that was not rendered).
     base = verify.format_verification_prompt("Fix bug A", "did stuff")
     empty = verify.format_verification_prompt("Fix bug A", "did stuff", [])
-    assert base == empty
+    malformed = verify.format_verification_prompt(
+        "Fix bug A", "did stuff", ["not a dict", {"content": "", "status": "pending"}]
+    )
+    assert base == empty == malformed
     assert "<checklist>" not in base[1]["content"]
+    # The checklist-audit rule and the owedItems key never ride the
+    # no-checklist system prompt.
+    assert "Audit the checklist" not in base[0]["content"]
+    assert "owedItems" not in base[0]["content"]
+    # The no-checklist system prompt is byte-identical to the #844 shape:
+    # exactly the _SYSTEM_PROMPT constant (the base module the PR edited).
+    assert base[0]["content"] == verify._SYSTEM_PROMPT
 
 
 def test_prompt_checklist_skips_malformed_items():
