@@ -281,3 +281,65 @@ describe('#1027: the agent editor resolves effort levels', () => {
     expect(optionNames(picker)[0]).toBe('Default (inherit)')
   })
 })
+
+describe('#1264: the agent editor exposes the sub-agent selector', () => {
+  const subagentPicker = () =>
+    screen.findByRole('combobox', { name: 'Sub-agent model override' })
+
+  it('a stored pin renders selected and saves back unchanged (round-trip)', async () => {
+    updateAgent.mockResolvedValue(savedAgent)
+    const withPin = { ...savedAgent, subagent_model: 'groq::small-helper' }
+    render(<AgentForm agent={withPin} wsPath="." onDone={() => {}} onCancel={() => {}} />)
+    const picker = await subagentPicker()
+    await waitFor(() => expect(picker).toHaveValue('groq::small-helper'))
+    fireEvent.click(screen.getByRole('button', { name: 'Save agent' }))
+    await waitFor(() => expect(updateAgent).toHaveBeenCalledTimes(1))
+    expect(updateAgent.mock.calls[0][1].subagent_model).toBe('groq::small-helper')
+  })
+
+  it('picking a model writes the complete provider::model scope', async () => {
+    updateAgent.mockResolvedValue({ ...savedAgent, subagent_model: 'groq::small-helper' })
+    const withPin = { ...savedAgent, subagent_model: 'groq::small-helper' }
+    render(<AgentForm agent={withPin} wsPath="." onDone={() => {}} onCancel={() => {}} />)
+    const picker = await subagentPicker()
+    await waitFor(() => expect(picker).toHaveValue('groq::small-helper'))
+    fireEvent.change(picker, { target: { value: 'llamacpp::qwen3-local' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save agent' }))
+    await waitFor(() => expect(updateAgent).toHaveBeenCalledTimes(1))
+    expect(updateAgent.mock.calls[0][1].subagent_model).toBe('llamacpp::qwen3-local')
+  })
+
+  it('resetting to auto saves the empty scope (the legal no-pin state)', async () => {
+    updateAgent.mockResolvedValue(savedAgent)
+    const withPin = { ...savedAgent, subagent_model: 'groq::small-helper' }
+    render(<AgentForm agent={withPin} wsPath="." onDone={() => {}} onCancel={() => {}} />)
+    const picker = await subagentPicker()
+    await waitFor(() => expect(picker).toHaveValue('groq::small-helper'))
+    fireEvent.change(picker, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save agent' }))
+    await waitFor(() => expect(updateAgent).toHaveBeenCalledTimes(1))
+    expect(updateAgent.mock.calls[0][1].subagent_model).toBe('')
+  })
+
+  it('the head option is sub-agent: auto, and every provider model is offered', async () => {
+    render(<AgentForm agent={null} wsPath={null} onDone={() => {}} onCancel={() => {}} />)
+    const picker = await subagentPicker()
+    await waitFor(() => expect(optionNames(picker)).toContain('sub-agent: auto'))
+    const names = optionNames(picker)
+    expect(names[0]).toBe('sub-agent: auto')
+    expect(names).toContain('qwen3-local')
+    expect(names).toContain('mystery-model')
+  })
+
+  it('a stored pin no provider hosts stays visible and selectable (no save-time check)', async () => {
+    // #1264 grill ruling 3: a dead pin fails LOUDLY AT FIRE, never at
+    // save — the editor keeps the value visible via ModelOptions' orphan
+    // branch instead of dropping or silently rewriting it.
+    const deadPin = { ...savedAgent, subagent_model: 'groq::retired-model' }
+    render(<AgentForm agent={deadPin} wsPath="." onDone={() => {}} onCancel={() => {}} />)
+    const picker = await subagentPicker()
+    await waitFor(() => expect(picker).toHaveValue('groq::retired-model'))
+    // The orphan option is present even though no provider lists it.
+    expect(optionNames(picker)).toContain('retired-model')
+  })
+})
