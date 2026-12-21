@@ -170,11 +170,11 @@ async def test_fire_pipeline_prompt_memory_and_overrides(monkeypatch):
 
     async def fake_run(cid, prompt, workspace, *, policy, include_history,
                        model_override, effort_override, allow_ask_user=False,
-                       **_):
+                       subagent_scope="", **_):
         captured.update(
             cid=cid, prompt=prompt, policy=policy, include_history=include_history,
             model=model_override, effort=effort_override,
-            allow_ask_user=allow_ask_user,
+            allow_ask_user=allow_ask_user, subagent_scope=subagent_scope,
         )
         return
         yield  # pragma: no cover
@@ -197,10 +197,80 @@ async def test_fire_pipeline_prompt_memory_and_overrides(monkeypatch):
     # #1139: the stored approval_policy column is dead data — every fire
     # runs autonomous regardless of the stored value.
     assert captured["policy"] == "autonomous"
+    # #1264: the sub-agent pin rides the same fire path — the qualified
+    # scope reaches run_agent as subagent_scope ('' = auto).
+    assert captured.get("subagent_scope") == ""
     agent = await get_agent(agent_row["id"])
     assert agent["last_status"] == "ok"
     # Regular schedule advanced from fire time, never immediate.
     assert datetime.fromisoformat(agent["next_fire_at"]) > datetime.now()
+
+
+@pytest.mark.asyncio
+async def test_fire_passes_agent_subagent_scope_to_run_agent(monkeypatch):
+    """#1264: a stored sub-agent pin on the agent row reaches run_agent as
+    subagent_scope at fire time, qualified like the model (#132 bare-id
+    reasoning) — the editor's selector drives the fire through the existing
+    overrides, no new plumbing."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        conversation_id=conv,
+        model="groq::mystery-model",
+        effort="high",
+        subagent_model="groq::small-helper",
+    ))
+
+    captured = {}
+
+    async def fake_run(cid, prompt, workspace, *, policy, include_history,
+                       model_override, effort_override, allow_ask_user=False,
+                       subagent_scope="", **_):
+        captured.update(
+            model=model_override, effort=effort_override,
+            subagent_scope=subagent_scope,
+        )
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+    await drain_pending()
+
+    assert captured["model"] == "groq::mystery-model"
+    assert captured["effort"] == "high"
+    assert captured["subagent_scope"] == "groq::small-helper"
+
+
+@pytest.mark.asyncio
+async def test_fire_qualifies_bare_subagent_scope(monkeypatch):
+    """#1264: a legacy bare sub-agent id on the row is qualified against the
+    active provider at the fire site (#132 rule, same as the model pin) —
+    the stored row must never drift to an ambient provider."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        conversation_id=conv,
+        subagent_model="small-helper",
+    ))
+
+    captured = {}
+
+    async def fake_run(cid, prompt, workspace, *, policy, include_history,
+                       model_override, effort_override, allow_ask_user=False,
+                       subagent_scope="", **_):
+        captured.update(subagent_scope=subagent_scope)
+        return
+        yield  # pragma: no cover
+
+    from backend.agent import config as cfgmod
+    monkeypatch.setattr(cfgmod, "load_config",
+                        lambda: {"active_provider": "groq"})
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+    await drain_pending()
+
+    assert captured["subagent_scope"] == "groq::small-helper"
 
 
 @pytest.mark.asyncio
