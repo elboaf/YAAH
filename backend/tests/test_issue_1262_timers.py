@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend.agent import scheduler as sched
+from backend.agent.scheduler import timer_source_id
 from backend.agent.tools import (
     CANCEL_TIMER_TOOL,
     LIST_TIMERS_TOOL,
@@ -58,11 +59,13 @@ async def _agent(conv=None, **kw):
     return await create_agent(make_agent(conversation_id=conv, **kw))
 
 
-async def _set_followup(conversation_id, **arguments):
+async def _set_followup(conversation_id, timer_depth=0, **arguments):
     """Call set_followup through the real dispatch funnel (the injection
-    point the loop uses)."""
+    point the loop uses). timer_depth mirrors what drain_agent injects:
+    the dispatched run's advanced chain depth."""
     return await execute_tool(
-        SET_FOLLOWUP_TOOL, arguments, "C:/ws", conversation_id=conversation_id
+        SET_FOLLOWUP_TOOL, arguments, "C:/ws",
+        conversation_id=conversation_id, timer_depth=timer_depth,
     )
 
 
@@ -315,12 +318,96 @@ async def test_depth_carries_row_to_event_and_through_dispatched_run():
     ]
     assert len(events) == 1
     assert "depth 2" in events[0]["payload"]
-    # Event -> batch depth: the drain's batch resolver reads it back.
+    # Event -> batch depth: the drain's batch resolver reads the RAW carry
+    # back; the +1 hop advance happens in drain_agent, not in the resolver.
     assert sched._batch_timer_depth(events) == 2
     # Mixed batch: the maximum wins (the chain can only grow).
     slot_like = {"source": "slot", "payload": "no depth here"}
     assert sched._batch_timer_depth([slot_like, events[0]]) == 2
     assert sched._batch_timer_depth([slot_like]) == 0
+
+
+def test_drain_hop_advances_depth_exactly_once(monkeypatch):
+    """Review round finding: the depth must advance ONCE per timer hop.
+    The advance lives in drain_agent: a batch carrying a depth-N timer
+    event runs at N+1; a batch with no timer event stays at 0. A chain
+    starting at 0 therefore climbs 0->1->2... and the depth-5 guard in
+    set_followup can stop it."""
+    import inspect
+
+    monkeypatch  # unused hook kept for call-signature stability
+    src = inspect.getsource(sched.drain_agent)
+    # The hop boundary is the single place the advance happens: a batch
+    # holding ANY timer event runs at max(carry) + 1 (presence, not a
+    # nonzero carry - a depth-0 event carries 0 and must still advance).
+    assert '_batch_timer_depth(claimed) + 1' in src
+    assert 'if any(e.get("source") == "timer" for e in claimed)' in src
+    # The advanced depth is what the dispatched run receives.
+    assert "timer_depth=turn_timer_depth" in src
+    # Depth math itself: raw carry + 1 for timer batches, 0 without.
+    timer_event = {"source": "timer", "meta": '{"timer_depth": 2}'}
+    raw = sched._batch_timer_depth([timer_event])
+    assert raw == 2
+    has_timer = any(e.get("source") == "timer" for e in [timer_event])
+    assert (raw + 1 if has_timer else 0) == 3
+    zero_event = {"source": "timer", "meta": '{"timer_depth": 0}'}
+    raw_z = sched._batch_timer_depth([zero_event])
+    assert raw_z == 0
+    assert (raw_z + 1 if any(e.get("source") == "timer" for e in [zero_event]) else 0) == 1
+    slot_batch = [{"source": "slot", "payload": "x"}]
+    assert not any(e.get("source") == "timer" for e in slot_batch)
+
+
+@pytest.mark.asyncio
+async def test_depth_chain_terminates_at_max_depth():
+    """Review round finding: a self-sustaining chain starting at depth 0
+    terminates. Simulate the full row -> event -> batch-depth ->
+    set_followup loop until the guard fires."""
+    agent_row = await _agent()
+    # The FIRST hop: a human-initiated run (depth 0) creates the first
+    # depth-0 timer. Each later hop's run depth comes from the drain's
+    # hop math below.
+    run_depth = 0
+    for _ in range(20):
+        res = await _set_followup(
+            agent_row["conversation_id"], timer_depth=run_depth,
+            minutes=10, note=f"hop {run_depth}",
+        )
+        if "error" in res:
+            # The guard fires when the RUN's depth is at the maximum.
+            assert f"Timer chain depth {run_depth} is at the maximum" in res["error"]
+            break
+        timer = await get_timer(res["timer_id"])
+        # Row stores the run's depth verbatim (the advance happened at the
+        # drain boundary before this run started).
+        assert timer["depth"] == run_depth, (run_depth, res, dict(timer))
+        # Fire -> event -> batch carry.
+        from backend.db import database
+
+        async with database.open_db() as db:
+            await db.execute(
+                "UPDATE timers SET fire_at = ? WHERE id = ?",
+                (("2000-01-01 00:00:00"), timer["id"]),
+            )
+            await db.commit()
+        await sched.produce_timer_fires()
+        # The next drain's batch: the fire event this hop produced. The
+        # drain selects PENDING events and batches by maximum carry; the
+        # just-fired event IS the batch's timer event.
+        pending = [
+            e for e in await get_agent_events(agent_row["id"])
+            if e["source"] == "timer" and e["source_id"] == timer_source_id(timer["id"])
+        ]
+        assert pending, "fire event must exist for the hop"
+        raw = sched._batch_timer_depth(pending[-1:])
+        # The drain's hop math (drain_agent): a batch holding a timer
+        # event dispatches its run at carry + 1 (presence-based: a
+        # depth-0 event still advances). The chain reads 0 -> 1 -> 2 ...
+        # and set_followup refuses once the run depth hits 5.
+        run_depth = raw + 1 if pending else 0
+    else:
+        pytest.fail("depth chain never hit the guard")
+    assert run_depth == TIMER_MAX_DEPTH
 
 
 # --------------------------------------------------------- cross-agent timer

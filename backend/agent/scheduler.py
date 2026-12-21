@@ -810,9 +810,10 @@ async def _drain_prompt(agent: dict, events: list[dict]) -> str:
 
 
 def _batch_timer_depth(events: list[dict]) -> int:
-    """The timer chain depth a drain batch runs at (#1262 decision 4): the
-    maximum depth carried by any timer event in the batch, 0 when the
-    batch holds no timer event. The depth is read from the event's
+    """The maximum timer depth carried by any event in the batch (#1262
+    decision 4): 0 when the batch holds no timer event. The drain adds
+    +1 on top when this is > 0 - the run a timer dispatched is the next
+    generation (decision 4); this function resolves the raw carry only. The depth is read from the event's
     STRUCTURED meta field (#1262 review) - never parsed from the payload
     text, which a creator name like "worker (depth 5," could forge."""
     import json
@@ -916,12 +917,21 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
         await _patch(agent_id, **fire_fields)
 
         prompt = await _drain_prompt(agent, claimed)
-        # #1262 decision 4: the batch's timer chain depth. Timer-fired
-        # events carry their depth in the payload; a batch with any timer
-        # event runs at the MAXIMUM depth it carries (the chain can only
-        # grow). A batch with no timer event is depth 0 (human-initiated or
-        # slot/wake work).
-        turn_timer_depth = _batch_timer_depth(claimed)
+        # #1262 decision 4 + review round: the batch's timer chain depth.
+        # Timer-fired events carry the depth of the timer that fired them;
+        # the run they dispatch is the NEXT generation: a batch holding ANY
+        # timer event runs at max(carried depth) + 1 (a depth-0 timer's
+        # event carries 0, so the boundary is the PRESENCE of a timer
+        # event, not a nonzero carry - otherwise a depth-0 chain would
+        # never advance and the depth-5 guard could never stop it). A
+        # batch with no timer event is depth 0 (human-initiated or
+        # slot/wake work). The advance happens exactly once, here at the
+        # timer-hop boundary - set_followup stores the run's depth verbatim.
+        turn_timer_depth = (
+            _batch_timer_depth(claimed) + 1
+            if any(e.get("source") == "timer" for e in claimed)
+            else 0
+        )
         ok, error_text, refused = True, "", False
         stream_finished = False
         own_buf: dict | None = None

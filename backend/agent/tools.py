@@ -3891,8 +3891,10 @@ async def _set_followup_executor(
     # concurrent set_followup calls for the same creator cannot both pass
     # the cap. A None row means the cap was reached inside the transaction.
     # Chain depth (decision 4): the harness injects the run's timer depth
-    # (timer_depth kwarg, from the fire event that dispatched the run); a
-    # human-initiated run carries 0.
+    # (timer_depth kwarg); a human-initiated run carries 0. The scheduler
+    # already advanced the depth at the timer-hop boundary (a depth-N
+    # timer's run carries N+1), so the stored depth IS the row's depth -
+    # storing it verbatim here is exactly one advance per hop.
     depth = int(timer_depth or 0)
     if depth >= database.TIMER_MAX_DEPTH:
         return {
