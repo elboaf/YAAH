@@ -76,6 +76,12 @@ class DesktopState:
     # origin image: locs convert against, and the staleness check compares
     # against the live virtual screen.
     screenshot_origin: tuple[int, int] | None = None
+    # The TRUE screen rectangle (left, top, right, bottom) the captured
+    # pixels cover, sampled BEFORE the capture (#1281 review): None when
+    # the backend cannot confirm it (e.g. the Pillow primary-screen
+    # fallback), which rejects image: conversion rather than converting
+    # against a guessed origin.
+    screenshot_captured_rect: tuple[int, int, int, int] | None = None
     screenshot_region: BoundingBox | None = None
     screenshot_displays: list[int] | None = None
     available_displays: list[Display] | None = None

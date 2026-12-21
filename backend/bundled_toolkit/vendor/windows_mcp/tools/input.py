@@ -80,15 +80,29 @@ def _resolve_image_loc(desktop: Any, loc: object) -> list[int] | None:
             "call Screenshot (or Snapshot) again."
         )
     origin_x, origin_y = origin
+    captured_rect = getattr(state, "screenshot_captured_rect", None)
+    if captured_rect is None:
+        # The capture's true rectangle is unknown (e.g. the Pillow backend
+        # fell back to primary-screen-only pixels): converting against a
+        # guessed origin would target the wrong monitor (#1281 review), so
+        # reject instead of guessing.
+        raise ValueError(
+            "image: the current screenshot's captured rectangle is unknown "
+            "(primary-screen fallback capture); call Screenshot again."
+        )
     if state.screenshot_region is None:
         # A full-virtual-screen capture is only valid while the screen has
-        # not been reconfigured since the capture.
-        live_x, live_y, _, _ = uia.GetVirtualScreenRect()
-        if (origin_x, origin_y) != (live_x, live_y):
+        # not been reconfigured since the capture. Compare the STORED rect
+        # (sampled before the capture) against the live virtual rect: an
+        # origin-preserving layout change (same origin, different extent)
+        # is stale too, which an origin-only comparison missed.
+        live_x, live_y, live_r, live_b = uia.GetVirtualScreenRect()
+        if captured_rect != (live_x, live_y, live_r, live_b):
             raise ValueError(
                 "image: coordinates are stale: the screenshot was captured "
-                f"at origin ({origin_x},{origin_y}) but the live virtual "
-                f"screen starts at ({live_x},{live_y}). Call Screenshot again."
+                f"at ({captured_rect[0]},{captured_rect[1]},{captured_rect[2]},"
+                f"{captured_rect[3]}) but the live virtual screen is "
+                f"({live_x},{live_y},{live_r},{live_b}). Call Screenshot again."
             )
     # Image pixels map to screen as screen = origin + pixel / scale -- the
     # same formula the Snapshot coordinate header prints.

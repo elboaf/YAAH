@@ -70,7 +70,16 @@ def _desktop(mods, state):
     return mock.Mock(desktop_state=state)
 
 
-def _state(mods, *, orig_w, orig_h, scale, region=None, origin=(0, 0)):
+def _state(mods, *, orig_w, orig_h, scale, region=None, origin=(0, 0),
+           captured_rect="auto"):
+    """captured_rect: a (l,t,r,b) tuple, None (unknown), or "auto" (derive:
+    region -> the region's rect; full -> the origin plus the orig size)."""
+    if captured_rect == "auto":
+        if region is not None:
+            captured_rect = (region.left, region.top, region.right, region.bottom)
+        else:
+            captured_rect = (origin[0], origin[1],
+                             origin[0] + orig_w, origin[1] + orig_h)
     return mods["views"].DesktopState(
         active_desktop={},
         all_desktops=[],
@@ -80,6 +89,7 @@ def _state(mods, *, orig_w, orig_h, scale, region=None, origin=(0, 0)):
         screenshot_scale=scale,
         screenshot_region=region,
         screenshot_origin=origin,
+        screenshot_captured_rect=captured_rect,
     )
 
 
@@ -122,7 +132,11 @@ def test_image_loc_rejects_stale_full_capture(vendor_modules):
 
 def test_image_loc_accepts_fresh_full_capture(vendor_modules):
     mods = vendor_modules
-    state = _state(mods, orig_w=1280, orig_h=720, scale=0.5, origin=(-1920, -1440))
+    # The captured rect must match the live virtual rect exactly: the full
+    # capture covers the WHOLE virtual screen, so the fixture's rect is the
+    # live rect, not origin+image-size (the image is downscaled).
+    state = _state(mods, orig_w=1280, orig_h=720, scale=0.5, origin=(-1920, -1440),
+                   captured_rect=(-1920, -1440, 2560, 1440))
     with mock.patch.object(mods["input"].uia, "GetVirtualScreenRect",
                            return_value=(-1920, -1440, 2560, 1440)):
         result = mods["input"]._resolve_image_loc(_desktop(mods, state), "image:100,50")
@@ -165,6 +179,31 @@ def test_image_loc_bounds_use_returned_image_dimensions(vendor_modules):
     # Inside the returned 500x500 image still converts: 200,100 at scale 0.5
     # -> (400,200) + origin.
     assert mods["input"]._resolve_image_loc(desktop, "image:200,100") == [400, 200]
+
+
+def test_image_loc_rejects_unknown_captured_rect(vendor_modules):
+    """A capture whose true rectangle is unknown (the Pillow primary-screen
+    fallback) must reject image: conversion instead of converting against a
+    guessed origin (CodeRabbit round on #1281)."""
+    mods = vendor_modules
+    state = _state(mods, orig_w=1920, orig_h=1080, scale=1.0, origin=(0, 0),
+                   captured_rect=None)
+    with pytest.raises(ValueError, match="rectangle is unknown"):
+        mods["input"]._resolve_image_loc(_desktop(mods, state), "image:10,10")
+
+
+def test_image_loc_rejects_extent_change_same_origin(vendor_modules):
+    """An origin-preserving layout change (same origin, different extent)
+    is stale too: the stored rect is compared against the live virtual rect,
+    not just the origin (CodeRabbit round on #1281)."""
+    mods = vendor_modules
+    # Capture at (0,0)-(1920,1080); live screen is now (0,0)-(2560,1440).
+    state = _state(mods, orig_w=1920, orig_h=1080, scale=1.0, origin=(0, 0),
+                   captured_rect=(0, 0, 1920, 1080))
+    with mock.patch.object(mods["input"].uia, "GetVirtualScreenRect",
+                           return_value=(0, 0, 2560, 1440)):
+        with pytest.raises(ValueError, match="stale"):
+            mods["input"]._resolve_image_loc(_desktop(mods, state), "image:10,10")
 
 
 def test_image_loc_rejects_out_of_bounds_and_malformed(vendor_modules):
@@ -334,6 +373,27 @@ def test_plain_screenshot_draws_cursor_marker(vendor_modules):
     # The marker paints red pixels; the original capture has none.
     assert drawn.tobytes() != original.tobytes()
     assert clean.tobytes() == original.tobytes()
+
+
+def test_annotated_path_draws_marker_once(vendor_modules):
+    """The annotated path must NOT draw its own pre-resize marker: the
+    post-resize block in get_state is the single draw site, so a scaled
+    annotated capture shows exactly one marker (CodeRabbit round on #1281).
+
+    Checks the source contract directly: get_annotated_screenshot no longer
+    calls _draw_cursor_marker, and get_state's post-resize block does.
+    """
+    import inspect
+
+    mods = vendor_modules
+    annotated_src = inspect.getsource(mods["service"].Desktop.get_annotated_screenshot)
+    assert "_draw_cursor_marker" not in annotated_src, (
+        "get_annotated_screenshot must not draw the cursor marker itself"
+    )
+    state_src = inspect.getsource(mods["service"].Desktop.get_state)
+    assert "_draw_cursor_marker" in state_src, (
+        "get_state's post-resize block is the single marker draw site"
+    )
 
 
 def test_cursor_marker_static_method_paints(vendor_modules):

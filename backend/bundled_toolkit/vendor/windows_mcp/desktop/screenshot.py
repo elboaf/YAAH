@@ -425,6 +425,8 @@ class _PillowBackend(_ScreenshotBackend):
     priority = 100
 
     def capture(self, capture_rect: uia.Rect | None) -> Image.Image:
+        global _last_capture_primary_fallback
+        _last_capture_primary_fallback = False
         grab_kwargs: dict[str, object] = {"all_screens": True}
         if capture_rect is not None:
             grab_kwargs["bbox"] = (
@@ -444,6 +446,9 @@ class _PillowBackend(_ScreenshotBackend):
                 # Fallback: grab full virtual screen then crop to the requested region.
                 return _crop_screenshot(ImageGrab.grab(all_screens=True), capture_rect)
             logger.warning("Failed to capture virtual screen, using primary screen")
+            # Primary-screen-only pixels: the caller must not treat the
+            # virtual-screen origin as the image origin (#1281 review).
+            _last_capture_primary_fallback = True
             screenshot = ImageGrab.grab()
         # Success path: ImageGrab.grab(bbox=...) already returned the exact region,
         # so no further cropping is needed.
@@ -491,6 +496,17 @@ _backend_instances: dict[str, _ScreenshotBackend] = {}
 #: the same broken capture, so a backend caught doing this is skipped for the
 #: rest of the process and the chain moves on to mss.
 _degraded_backends: set[str] = set()
+
+#: Set when the LAST Pillow capture fell back to the primary screen only
+#: (ImageGrab.grab() after the all-screens grab failed, #1281 review). The
+#: pixels then cover the PRIMARY screen, not the virtual screen, so the
+#: service must not treat a full-capture origin as trustworthy for image:
+#: conversion. Reset on every capture attempt.
+_last_capture_primary_fallback = False
+
+
+def last_capture_was_primary_fallback() -> bool:
+    return _last_capture_primary_fallback
 
 
 def _get_backend(name: str) -> _ScreenshotBackend:

@@ -207,6 +207,12 @@ class Desktop:
             )
         )
         screenshot_region = self._rect_to_bounding_box(capture_rect) if capture_rect else None
+        # Sample the virtual-screen origin ONCE, BEFORE the (slow) tree walk
+        # and capture (#1281 review): the stored origin must belong to the
+        # captured pixels, so no post-capture live reads happen in the vision
+        # path. A layout change during the walk is caught by the resolver's
+        # stored-rect vs live-rect comparison.
+        virtual_rect_sample = uia.GetVirtualScreenRect()
 
         # Fast path for Screenshot tool (use_ui_tree=False): skip window enumeration.
         # UIAutomation calls (get_controls_handles / get_windows / get_active_window)
@@ -315,6 +321,7 @@ class Desktop:
                     cursor_pos=cursor_position,
                     grid_lines=grid_lines,
                     capture_rect=capture_rect,
+                    virtual_rect=virtual_rect_sample,
                 )
             else:
                 screenshot = self.get_screenshot(capture_rect=capture_rect)
@@ -349,14 +356,17 @@ class Desktop:
                     Image.LANCZOS,
                 )
 
-            # Plain screenshots show where the mouse actually is too (#1275):
-            # the marker is drawn AFTER the resize so it stays a fixed size in
-            # image pixels, and clipped when the cursor sits off-capture.
+            # Both plain and annotated screenshots show where the mouse
+            # actually is (#1275): this post-resize block is the SINGLE draw
+            # site (#1281 review: the annotated path used to draw its own
+            # pre-resize marker, so a scaled capture showed two markers), so
+            # the marker stays a fixed size in image pixels and is clipped
+            # when the cursor sits off-capture.
             if cursor_position is not None:
                 origin_x, origin_y = (
                     (screenshot_region.left, screenshot_region.top)
                     if screenshot_region
-                    else uia.GetVirtualScreenRect()[:2]
+                    else virtual_rect_sample[:2]
                 )
                 mccx = (cursor_position[0] - origin_x) * scale
                 mccy = (cursor_position[1] - origin_y) * scale
@@ -380,8 +390,29 @@ class Desktop:
         screenshot_origin = (
             (screenshot_region.left, screenshot_region.top)
             if screenshot_region
-            else uia.GetVirtualScreenRect()[:2]
+            else virtual_rect_sample[:2]
         )
+        # The rectangle the pixels actually cover (#1281 review). Region and
+        # display captures crop to exactly the requested rectangle, so its
+        # bounds are known. A full-virtual-screen capture is only trustworthy
+        # when the Pillow backend confirmed the all-screens grab: the
+        # primary-screen fallback (screenshot.py) returns primary-only pixels
+        # whose rectangle is NOT the virtual screen, and image: conversion
+        # against them would target the wrong monitor -- so that case stores
+        # None and the resolver rejects image: locs for it.
+        screenshot_captured_rect = None
+        if screenshot_region is not None:
+            # Region/display captures crop to exactly the requested rectangle.
+            screenshot_captured_rect = (
+                screenshot_region.left, screenshot_region.top,
+                screenshot_region.right, screenshot_region.bottom,
+            )
+        elif use_vision and not screenshot_capture.last_capture_was_primary_fallback():
+            # Full capture: the rectangle is the virtual screen sampled
+            # before the capture, UNLESS the Pillow backend fell back to
+            # primary-screen-only pixels (then the rectangle is unknown and
+            # image: conversion is rejected instead of guessed).
+            screenshot_captured_rect = virtual_rect_sample
         self.desktop_state = DesktopState(
             active_window=active_window,
             windows=windows,
@@ -392,6 +423,7 @@ class Desktop:
             screenshot_original_size=screenshot_original_size,
             screenshot_scale=applied_scale,
             screenshot_origin=screenshot_origin,
+            screenshot_captured_rect=screenshot_captured_rect,
             screenshot_region=screenshot_region,
             screenshot_displays=display_indices,
             available_displays=available_displays,
@@ -1891,6 +1923,7 @@ class Desktop:
         cursor_pos: tuple[int, int] | None = None,
         grid_lines: tuple[int, int] | None = None,
         capture_rect: uia.Rect | None = None,
+        virtual_rect: tuple[int, int, int, int] | None = None,
     ) -> Image.Image:
         screenshot = self.get_screenshot(capture_rect=capture_rect)
         annotated_screenshot = screenshot.copy()
@@ -1924,6 +1957,10 @@ class Desktop:
 
         if capture_rect:
             left_offset, top_offset = capture_rect.left, capture_rect.top
+        elif virtual_rect is not None:
+            # The pre-capture virtual-rect sample (#1281 review): the offset
+            # must belong to the captured pixels, not a post-capture live read.
+            left_offset, top_offset = virtual_rect[:2]
         else:
             left_offset, top_offset, _, _ = uia.GetVirtualScreenRect()
 
@@ -1964,12 +2001,10 @@ class Desktop:
         for i, node in enumerate(nodes):
             draw_annotation(i, node)
 
-        # Draw cursor highlight if pos provided
-        if cursor_pos:
-            cx, cy = cursor_pos
-            acx = int(cx - left_offset)
-            acy = int(cy - top_offset)
-            self._draw_cursor_marker(annotated_screenshot, (acx, acy))
+        # NOTE: the cursor marker is NOT drawn here (#1281 review): the
+        # post-resize block in get_state is the single draw site for both
+        # plain and annotated captures, so a scaled capture cannot show a
+        # reduced pre-resize marker under the full-size one.
 
         return annotated_screenshot
 
