@@ -60,13 +60,19 @@ def _resolve_image_loc(desktop: Any, loc: object) -> list[int] | None:
             "Desktop state. Call Screenshot (or Snapshot) first."
         )
     ix, iy = int(match.group(1)), int(match.group(2))
-    orig = state.screenshot_original_size
-    if not (0 <= ix < orig.width and 0 <= iy < orig.height):
+    scale = state.screenshot_scale or 1.0
+    # Bounds are the DIMENSIONS THE CALLER RECEIVED, not the pre-resize
+    # capture: a 1000x1000 capture at scale 0.5 returns a 500x500 image, so
+    # image:600,100 is outside the pixels the model actually saw even though
+    # it fits the pre-resize capture (and would convert to a point outside
+    # the captured region).
+    img_w = int(state.screenshot_original_size.width * scale)
+    img_h = int(state.screenshot_original_size.height * scale)
+    if not (0 <= ix < img_w and 0 <= iy < img_h):
         raise ValueError(
             f"image: pixel ({ix},{iy}) is outside the screenshot "
-            f"({orig.width}x{orig.height})"
+            f"({img_w}x{img_h})"
         )
-    scale = state.screenshot_scale or 1.0
     origin = state.screenshot_origin
     if origin is None:
         raise ValueError(
@@ -451,9 +457,14 @@ def register(
         desktop = get_desktop()
         loc, image_note = _resolve_loc(desktop, loc)
         if isinstance(from_loc, str):
+            # Keep the original string: when it is NOT an "image:" loc, the
+            # _as_loc compat path must still decode it (a JSON-stringified
+            # list), or drag=True would silently start at the current cursor
+            # instead of the caller's point.
+            _raw_from_loc = from_loc
             from_loc = _resolve_image_loc(desktop, from_loc)
-        else:
-            from_loc = _as_loc(from_loc)
+            if from_loc is None:
+                from_loc = _as_loc(_raw_from_loc)
         drag = _as_bool(drag, "drag")
         if loc is None and label is None:
             raise ValueError("Either loc or label must be provided.")

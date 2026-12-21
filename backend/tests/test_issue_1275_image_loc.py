@@ -97,8 +97,10 @@ def test_image_loc_converts_with_scale_and_offset(vendor_modules):
     of a 1920x1440 area must resolve inside that region."""
     mods = vendor_modules
     region = _region(mods, -1920, -1440, 0, 0)
-    # The attached image is 640x480, a 1/3 downscale of the 1920x1440 region.
-    state = _state(mods, orig_w=640, orig_h=480, scale=1.0 / 3.0, region=region,
+    # The capture is 1920x1440 (the producer's pre-resize size); at scale
+    # 1/3 the attached image is 640x480. Image pixel (600, 300) of that
+    # image must resolve inside the region.
+    state = _state(mods, orig_w=1920, orig_h=1440, scale=1.0 / 3.0, region=region,
                    origin=(-1920, -1440))
     with mock.patch.object(mods["input"].uia, "GetVirtualScreenRect",
                            return_value=(-1920, -1440, 1920, 1440)):
@@ -146,6 +148,23 @@ def test_image_loc_requires_screenshot(vendor_modules):
     )
     with pytest.raises(ValueError, match="Screenshot"):
         mods["input"]._resolve_image_loc(_desktop(mods, state), "image:10,10")
+
+
+def test_image_loc_bounds_use_returned_image_dimensions(vendor_modules):
+    """A downscaled capture's bounds are the dimensions the caller RECEIVED:
+    a 1000x1000 capture at scale 0.5 returns a 500x500 image, so image:600,100
+    is outside the pixels the model saw even though it fits the pre-resize
+    capture (CodeRabbit round on #1281)."""
+    mods = vendor_modules
+    region = _region(mods, 0, 0, 1000, 1000)
+    state = _state(mods, orig_w=1000, orig_h=1000, scale=0.5, region=region,
+                   origin=(0, 0))
+    desktop = _desktop(mods, state)
+    with pytest.raises(ValueError, match="outside"):
+        mods["input"]._resolve_image_loc(desktop, "image:600,100")
+    # Inside the returned 500x500 image still converts: 200,100 at scale 0.5
+    # -> (400,200) + origin.
+    assert mods["input"]._resolve_image_loc(desktop, "image:200,100") == [400, 200]
 
 
 def test_image_loc_rejects_out_of_bounds_and_malformed(vendor_modules):
@@ -211,6 +230,28 @@ def test_click_tool_image_loc_reports_both_spaces(vendor_modules):
     assert "(-1720,-1140)" in reply
     assert "image pixel (100,150)" in reply
     assert "image pixel (100,150)" in reply
+
+
+def test_move_tool_json_string_from_loc_is_preserved(vendor_modules):
+    """from_loc as a JSON-stringified list (the _as_loc compat case) must
+    still decode: pre-#1281 _as_loc handled it; treating it as an omitted
+    start made drag=True press at the CURRENT cursor (CodeRabbit round)."""
+    mods = vendor_modules
+    desktop = mock.Mock()
+    desktop.desktop_state = _state(
+        mods, orig_w=640, orig_h=480, scale=1.0,
+        region=_region(mods, 0, 0, 640, 480), origin=(0, 0),
+    )
+    desktop.drag.return_value = {"start": [100, 200], "duration": None}
+    with mock.patch.object(mods["input"].uia, "GetVirtualScreenRect",
+                           return_value=(0, 0, 1920, 1080)):
+        tools = _register_input(mods, desktop)
+        reply = asyncio.run(
+            tools["move_tool"](loc=[400, 300], drag=True, from_loc="[100,200]")
+        )
+    desktop.drag.assert_called_once_with([400, 300], from_loc=[100, 200],
+                                         duration=None)
+    assert "Dragged from (100,200) to (400,300)" in reply
 
 
 def test_move_tool_image_loc(vendor_modules):
