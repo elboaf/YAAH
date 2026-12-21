@@ -1444,6 +1444,13 @@ async def api_move_conversation(conversation_id: int, body: ConversationMove):
 
 @app.delete("/api/conversations/{conversation_id}")
 async def api_delete_conversation(conversation_id: int):
+    # #1262 decision 12 (target death): cancel pending timers whose TARGET
+    # is this conversation BEFORE the row goes - the creators get one note
+    # each on their own transcript, and the timers are never delivered to a
+    # dead target.
+    from backend.db.database import cancel_timers_for_target_conversation
+
+    doomed = await cancel_timers_for_target_conversation(conversation_id)
     try:
         ok = await delete_conversation(conversation_id)
     except RemoteProtocolError as error:
@@ -1451,6 +1458,10 @@ async def api_delete_conversation(conversation_id: int):
     if not ok:
 
         raise HTTPException(status_code=404, detail="conversation not found")
+    for timer in doomed:
+        from backend.agent.scheduler import _note_target_gone
+
+        await _note_target_gone(timer, "target conversation deleted")
     return {"ok": True}
 
 
@@ -3120,10 +3131,22 @@ async def api_agents_remove(agent_id: str):
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    await db_delete_agent(agent_id)
+    # #1262 decision 12: the pinned chat's deletion cancels pending timers
+    # targeting it (creators get the note) BEFORE the agent row goes.
     conv_id = existing.get("conversation_id")
     if conv_id:
+        from backend.db.database import cancel_timers_for_target_conversation
+
+        doomed = await cancel_timers_for_target_conversation(conv_id)
+    else:
+        doomed = []
+    await db_delete_agent(agent_id)
+    if conv_id:
         await delete_conversation(conv_id)
+    for timer in doomed:
+        from backend.agent.scheduler import _note_target_gone
+
+        await _note_target_gone(timer, "target agent deleted")
     return {"ok": True}
 
 

@@ -3716,6 +3716,289 @@ def _generation_result(
     except OSError as e:
         out["note"] = (out.get("note", "") + f" workspace copy failed: {e}").strip()
     return out
+# ---------------------------------------------------------------- #1262 timers
+# Follow-up timers (#1262): the agent's self-service scheduling surface -
+# set_followup / list_timers / cancel_timer. Pure in-process state on the
+# backend's SQLite (like the todo tools): no OS gating, no remote gating.
+# The creator is resolved from the CALLING conversation's pinned agent
+# (get_agent_for_conversation); the harness injects conversation_id at the
+# dispatch funnel exactly like CONTEXT_TOOLS (#303).
+
+SET_FOLLOWUP_TOOL = "set_followup"
+LIST_TIMERS_TOOL = "list_timers"
+CANCEL_TIMER_TOOL = "cancel_timer"
+
+TIMER_TOOLS = (SET_FOLLOWUP_TOOL, LIST_TIMERS_TOOL, CANCEL_TIMER_TOOL)
+
+SET_FOLLOWUP_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": SET_FOLLOWUP_TOOL,
+        "description": (
+            "Schedule your own return: a durable one-shot follow-up timer. "
+            "The timer persists across restarts; when it is due the backend "
+            "appends a fire event into the target agent's inbox and a run "
+            "delivers your note. Use it to say 'I'll get back to this' "
+            "instead of blocking. Bounds: minimum 5 minutes, at most 10 "
+            "pending timers per agent, timer chain depth max 5. A violation "
+            "returns a clear note and the run continues."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "minutes": {
+                    "type": "number",
+                    "description": (
+                        "Minutes from now until the timer fires. Minimum 5."
+                    ),
+                },
+                "note": {
+                    "type": "string",
+                    "description": (
+                        "What the returning run should pick up. Required, "
+                        "stored verbatim, capped at 2000 characters."
+                    ),
+                },
+                "target_agent": {
+                    "type": "string",
+                    "description": (
+                        "Optional: the agent whose conversation the timer "
+                        "fires into (its name or id). Defaults to your own "
+                        "conversation. Cross-agent targeting is plumbing "
+                        "only: the event lands in the target's inbox and "
+                        "drains under the target's profile, while your own "
+                        "pending-timer cap is charged."
+                    ),
+                },
+            },
+            "required": ["minutes", "note"],
+        },
+    },
+}
+
+LIST_TIMERS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": LIST_TIMERS_TOOL,
+        "description": (
+            "List your own pending follow-up timers (id, fire time, note "
+            "preview, chain depth), oldest first - including cross-agent "
+            "ones you created. Takes no arguments."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+CANCEL_TIMER_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": CANCEL_TIMER_TOOL,
+        "description": (
+            "Cancel one of your own pending follow-up timers by id. Works "
+            "only on timers you created that are still pending; an unknown, "
+            "foreign, or already-fired id returns a clear note."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "description": "The timer id (from list_timers or the set_followup result).",
+                },
+            },
+            "required": ["id"],
+        },
+    },
+}
+
+
+async def _timer_creator(conversation_id: int | None) -> dict | None:
+    """The agent the calling conversation belongs to, or None (an
+    interactive chat has no agent - timers are the agent's surface)."""
+    if conversation_id is None:
+        return None
+    from backend.db import database
+
+    return await database.get_agent_for_conversation(conversation_id)
+
+
+async def _set_followup_executor(
+    workspace: str, conversation_id: int | None = None,
+    timer_depth: int = 0, **arguments
+) -> dict:
+    from backend.db import database
+
+    creator = await _timer_creator(conversation_id)
+    if creator is None:
+        return {
+            "error": (
+                "set_followup is an agent tool: it needs a scheduled agent's "
+                "conversation. This chat has no pinned agent, so the timer "
+                "has nowhere durable to fire into."
+            )
+        }
+    try:
+        minutes = float(arguments.get("minutes"))
+    except (TypeError, ValueError):
+        return {"error": "set_followup needs a numeric 'minutes' argument."}
+    note = arguments.get("note")
+    if not isinstance(note, str) or not note.strip():
+        return {"error": "set_followup needs a non-empty 'note'."}
+    if len(note) > database.TIMER_NOTE_MAX_CHARS:
+        note = note[: database.TIMER_NOTE_MAX_CHARS]
+    target_name = arguments.get("target_agent")
+    target = creator
+    if target_name:
+        target = await _resolve_timer_target(str(target_name))
+        if target is None:
+            return {
+                "error": (
+                    f"No agent named '{target_name}' - the timer target is "
+                    "unknown. Use your own conversation, or the target "
+                    "agent's exact name or id."
+                )
+            }
+        conv_meta = await database.get_conversation_meta(
+            target.get("conversation_id") or 0
+        )
+        if conv_meta is None and (target.get("conversation_id") or 0):
+            return {
+                "error": (
+                    f"Agent '{target.get('name')}' has no live conversation "
+                    "to fire into - refused."
+                )
+            }
+        if conv_meta is not None and conv_meta.get("chat_type") != "agent":
+            # Decision 2: interactive-chat targets are refused with a clear
+            # note until the outbox exists.
+            return {
+                "error": (
+                    f"'{target.get('name')}' is not an agent conversation - "
+                    "timer targets must be agent conversations (until the "
+                    "outbox exists). Refused; the run continues."
+                )
+            }
+    # Abuse bounds (owner-settled): cap + minimum interval.
+    if minutes < database_min_interval_minutes():
+        return {
+            "error": (
+                f"Minimum follow-up interval is {database_min_interval_minutes()} "
+                "minutes - refused. The run continues."
+            )
+        }
+    pending = await database.count_pending_timers(creator["id"])
+    if pending >= database.TIMER_PENDING_CAP:
+        return {
+            "error": (
+                f"Cap reached: {database.TIMER_PENDING_CAP} pending timers "
+                "per agent. Cancel one with cancel_timer or wait for one to "
+                "fire - refused. The run continues."
+            )
+        }
+    # Chain depth (decision 4): the harness injects the run's timer depth
+    # (timer_depth kwarg, from the fire event that dispatched the run); a
+    # human-initiated run carries 0.
+    depth = int(timer_depth or 0)
+    if depth >= database.TIMER_MAX_DEPTH:
+        return {
+            "error": (
+                f"Timer chain depth {depth} is at the maximum "
+                f"({database.TIMER_MAX_DEPTH}) - refused. The run continues."
+            )
+        }
+    from datetime import datetime, timedelta, timezone
+
+    fire_at = (
+        datetime.now(timezone.utc) + timedelta(minutes=minutes)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    row = await database.add_timer(
+        creator["id"], target["id"], fire_at, note, depth=depth
+    )
+    return {
+        "timer_id": row["id"],
+        "fire_at": row["fire_at"],
+        "depth": depth,
+        "target_agent": target["name"] or target["id"],
+        "pending_timers": pending + 1,
+    }
+
+
+def database_min_interval_minutes() -> int:
+    """The scheduler's MIN_INTERVAL_MINUTES is the settled minimum
+    (#1262 decision 3 reuse
+es it); imported lazily to avoid a cycle."""
+    from backend.agent.scheduler import MIN_INTERVAL_MINUTES
+
+    return MIN_INTERVAL_MINUTES
+
+
+async def _resolve_timer_target(name: str) -> dict | None:
+    """Resolve a timer target by agent name or id."""
+    from backend.db import database
+
+    row = await database.get_agent(name)
+    if row is not None:
+        return row
+    for agent in await database.list_agents():
+        if (agent.get("name") or "").lower() == name.lower():
+            return agent
+    return None
+
+
+async def _list_timers_executor(
+    workspace: str, conversation_id: int | None = None, **arguments
+) -> dict:
+    from backend.db import database
+
+    creator = await _timer_creator(conversation_id)
+    if creator is None:
+        return {"timers": []}
+    rows = await database.list_pending_timers(creator["id"])
+    timers = [
+        {
+            "id": r["id"],
+            "fire_at": r["fire_at"],
+            "note_preview": r["note"][:80],
+            "depth": r["depth"],
+            "target_agent": r["target_agent_id"],
+        }
+        for r in rows
+    ]
+    return {"timers": timers, "pending": len(timers)}
+
+
+async def _cancel_timer_executor(
+    workspace: str, conversation_id: int | None = None, **arguments
+) -> dict:
+    from backend.db import database
+
+    creator = await _timer_creator(conversation_id)
+    if creator is None:
+        return {"error": "cancel_timer is an agent tool: no pinned agent here."}
+    try:
+        timer_id = int(arguments.get("id"))
+    except (TypeError, ValueError):
+        return {"error": "cancel_timer needs an integer 'id'."}
+    ok = await database.cancel_timer(timer_id, creator["id"])
+    if not ok:
+        return {
+            "error": (
+                f"Timer {timer_id} is not one of your pending timers "
+                "(unknown, foreign, or already fired/cancelled)."
+            )
+        }
+    return {"cancelled": timer_id}
+
+
+TIMER_EXECUTORS = {
+    SET_FOLLOWUP_TOOL: _set_followup_executor,
+    LIST_TIMERS_TOOL: _list_timers_executor,
+    CANCEL_TIMER_TOOL: _cancel_timer_executor,
+}
+
+TIMER_SCHEMAS = [SET_FOLLOWUP_SCHEMA, LIST_TIMERS_SCHEMA, CANCEL_TIMER_SCHEMA]
+
+
 EXECUTORS = {
     "bash": run_bash,
     "powershell": run_powershell,
@@ -3762,6 +4045,12 @@ EXECUTORS.update(detached_mod.EXECUTORS)
 # above. Not Windows/remote gated — pure in-process state.
 TOOLS_SCHEMA += [todo_mod.TODO_WRITE_SCHEMA, todo_mod.TODO_READ_SCHEMA]
 
+# #1262: follow-up timers (set_followup / list_timers / cancel_timer). Same
+# posture as the todo tools: pure backend state, no OS/remote gating, the
+# schemas ride TOOLS_SCHEMA unconditionally.
+TOOLS_SCHEMA += TIMER_SCHEMAS
+EXECUTORS.update(TIMER_EXECUTORS)
+
 # Windows Sandbox tools (disposable test VMs + persistent dev toolkit,
 # see backend/agent/sandbox.py): Windows-only for the same reason, and
 # additionally stripped for remote sessions in get_schemas() — the sandbox
@@ -3803,6 +4092,8 @@ _READ_TOOLS = {
     "TodoRead",
     # memory reads live outside the workspace but change nothing
     "memory_read", "memory_search",
+    # #1262: reads the agent's own pending follow-up timers
+    "list_timers",
 }
 _MUTATING_TOOLS = {
     "write_file", "edit_file", "create_file", "delete_file", "move_file",
@@ -3821,6 +4112,8 @@ _MUTATING_TOOLS = {
     # #855: writes the conversation's durable todo list (the goal
     # checklist) — a state mutation, gated like a file write
     "TodoWrite",
+    # #1262: creates / cancels follow-up timer rows — state mutations
+    "set_followup", "cancel_timer",
 }
 _SHELL_TOOLS = {
     "bash", "powershell",
@@ -3867,6 +4160,7 @@ async def execute_tool(
     memory_workspace: str | None = None,
     user_text: str | None = None,
     skip_prepr: bool = False,
+    timer_depth: int = 0,
 ) -> dict:
     """Execute a tool by name with a dict of arguments. Never raises.
 
@@ -3885,6 +4179,11 @@ async def execute_tool(
     injected into USER_TEXT_TOOLS (image-gen executors) the same way -
     the LoRA auto-matcher's only permitted match corpus. The model's
     composed prompt never decides a style match.
+
+    timer_depth (#1262 decision 4): the calling run's timer chain depth -
+    injected into set_followup so a timer created from a timer-dispatched
+    run carries the chain forward. The model never passes it; 0 for a
+    human-initiated run.
 
 """
     from backend.agent import remote as remote_mod
@@ -3971,6 +4270,16 @@ async def execute_tool(
         # conversation_id=None and skip the write. Forward it here, like the
         # CONTEXT_TOOLS block, so every dispatch path reaches the executor.
         arguments = {**arguments, "conversation_id": conversation_id}
+    if name in TIMER_TOOLS:
+        # #1262: the timer tools resolve the creator from the calling
+        # conversation's pinned agent - same injection point and shape as
+        # CONTEXT_TOOLS (#303) / TodoWrite (#855), so every dispatch path
+        # (direct, gate re-exec, sub-agent) reaches the executor with the
+        # chat id. timer_depth (decision 4) rides along from the run's
+        # fire-event carrier; 0 for a human-initiated run.
+        arguments = {**arguments, "conversation_id": conversation_id}
+        if name == "set_followup":
+            arguments["timer_depth"] = timer_depth
     if name in _MEMORY_TOOL_NAMES:
         # #346: one injection point for the canonical memory key — the
         # run resolves it once per turn (pre-rebind) and every dispatch

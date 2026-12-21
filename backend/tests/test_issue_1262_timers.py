@@ -1,0 +1,497 @@
+"""Follow-up timers (issue #1262) - the nine acceptance criteria settled in
+the grill round:
+
+- cap enforcement (11th refused, run continues)
+- min-interval refusal
+- busy-postpone (fire pushed +60s, fires on next free tick)
+- restart durability (timer row + pending event survive)
+- depth guard (depth-5 refused; depth carries row -> event)
+- cross-agent targeting (event in target's inbox, source agent recorded,
+  creator's cap charged)
+- depth-carry through dispatched runs
+- cancel/list (own pending only)
+- target-death cancel (timer cancelled with creator note when the target
+  conversation is deleted)
+"""
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from backend.agent import scheduler as sched
+from backend.agent.tools import (
+    CANCEL_TIMER_TOOL,
+    LIST_TIMERS_TOOL,
+    SET_FOLLOWUP_TOOL,
+    execute_tool,
+)
+from backend.db.database import (
+    TIMER_MAX_DEPTH,
+    TIMER_PENDING_CAP,
+    add_agent_event,
+    add_timer,
+    cancel_timers_for_agents,
+    cancel_timers_for_target_conversation,
+    count_pending_timers,
+    create_agent,
+    create_conversation,
+    get_agent,
+    get_agent_events,
+    get_due_timers,
+    get_messages,
+    get_timer,
+    list_pending_timers,
+    settle_timer,
+)
+from backend.tests.test_scheduler import make_agent
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def _agent(conv=None, **kw):
+    if conv is None:
+        conv = await create_conversation("agent chat", chat_type="agent")
+    return await create_agent(make_agent(conversation_id=conv, **kw))
+
+
+async def _set_followup(conversation_id, **arguments):
+    """Call set_followup through the real dispatch funnel (the injection
+    point the loop uses)."""
+    return await execute_tool(
+        SET_FOLLOWUP_TOOL, arguments, "C:/ws", conversation_id=conversation_id
+    )
+
+
+# ------------------------------------------------------------- cap + bounds
+
+
+@pytest.mark.asyncio
+async def test_cap_enforcement_eleventh_refused_and_run_continues():
+    """AC: cap of 10 pending timers per agent; the 11th is refused with a
+    clear note and the run continues (the refusal is a tool result, not an
+    exception)."""
+    agent_row = await _agent()
+    for i in range(TIMER_PENDING_CAP):
+        res = await _set_followup(
+            agent_row["conversation_id"], minutes=10, note=f"timer {i}"
+        )
+        assert "timer_id" in res, res
+    # The cap is charged to the CREATOR.
+    assert await count_pending_timers(agent_row["id"]) == TIMER_PENDING_CAP
+    res = await _set_followup(
+        agent_row["conversation_id"], minutes=10, note="one too many"
+    )
+    assert "error" in res
+    assert "Cap reached" in res["error"]
+    # Still exactly the cap - nothing slipped through.
+    assert await count_pending_timers(agent_row["id"]) == TIMER_PENDING_CAP
+
+
+@pytest.mark.asyncio
+async def test_min_interval_refusal():
+    """AC: minimum 5 minutes (the scheduler's MIN_INTERVAL_MINUTES); below
+    it the timer is refused with a clear note."""
+    agent_row = await _agent()
+    res = await _set_followup(
+        agent_row["conversation_id"], minutes=1, note="too soon"
+    )
+    assert "error" in res
+    assert "Minimum follow-up interval" in res["error"]
+    assert await count_pending_timers(agent_row["id"]) == 0
+    # Exactly the minimum is accepted.
+    res = await _set_followup(
+        agent_row["conversation_id"], minutes=5, note="just enough"
+    )
+    assert "timer_id" in res
+
+
+@pytest.mark.asyncio
+async def test_note_required_and_capped():
+    """Decision 7: note required, verbatim, capped ~2000 chars."""
+    agent_row = await _agent()
+    res = await _set_followup(agent_row["conversation_id"], minutes=10, note="  ")
+    assert "error" in res
+    long_note = "x" * 2500
+    res = await _set_followup(
+        agent_row["conversation_id"], minutes=10, note=long_note
+    )
+    assert "timer_id" in res
+    row = await get_timer(res["timer_id"])
+    assert row["note"] == "x" * 2000  # capped at TIMER_NOTE_MAX_CHARS
+
+
+@pytest.mark.asyncio
+async def test_non_agent_chat_has_no_timer_surface():
+    """Timers are the agent's surface: an interactive chat's conversation
+    has no pinned agent, so set_followup refuses with a clear note."""
+    conv = await create_conversation("interactive", chat_type="chat")
+    res = await _set_followup(conv, minutes=10, note="nope")
+    assert "error" in res
+    assert "agent tool" in res["error"]
+
+
+# ------------------------------------------------------------------- firing
+
+
+@pytest.mark.asyncio
+async def test_timer_fires_via_the_tick_into_the_inbox():
+    """AC: the timer persists and fires via the tick into the inbox - one
+    event (source 'timer') lands in the target's inbox and the row flips
+    to 'done'."""
+    agent_row = await _agent()
+    res = await _set_followup(
+        agent_row["conversation_id"], minutes=5, note="come back to this"
+    )
+    timer_id = res["timer_id"]
+    # Not due yet: no fire.
+    assert await get_due_timers(_now_utc()) == []
+    # Force due: the fire pass reads fire_at <= now.
+    from backend.db import database
+
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), timer_id),
+        )
+        await db.commit()
+    fired = await sched.produce_timer_fires()
+    assert fired == 1
+    row = await get_timer(timer_id)
+    assert row["state"] == "done"
+    events = await get_agent_events(agent_row["id"])
+    timer_events = [e for e in events if e["source"] == "timer"]
+    assert len(timer_events) == 1
+    payload = timer_events[0]["payload"]
+    assert "come back to this" in payload  # note verbatim (decision 7)
+    assert "depth 0" in payload
+    # The dedupe key is the timer's own identity (decision 5).
+    assert timer_events[0]["source_id"] == f"timer:{timer_id}"
+
+
+@pytest.mark.asyncio
+async def test_busy_target_postpones_and_fires_on_next_free_tick(monkeypatch):
+    """AC: a busy target postpones fire_at +60s (BUSY_RETRY_SECONDS), stays
+    pending, and fires on the next free tick - never double-fires."""
+    agent_row = await _agent()
+    res = await _set_followup(
+        agent_row["conversation_id"], minutes=5, note="while busy"
+    )
+    timer_id = res["timer_id"]
+    from backend.db import database
+
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), timer_id),
+        )
+        await db.commit()
+    # The target is busy: postpone, stay pending, no event.
+    monkeypatch.setattr(
+        "backend.agent.loop.agent_is_running", lambda cid: True
+    )
+    fired = await sched.produce_timer_fires()
+    assert fired == 0
+    row = await get_timer(timer_id)
+    assert row["state"] == "pending"
+    # fire_at pushed ~60s forward from now.
+    pushed = datetime.strptime(row["fire_at"], "%Y-%m-%d %H:%M:%S")
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    delta = (pushed - now_utc).total_seconds()
+    assert 30 < delta <= 90  # ~BUSY_RETRY_SECONDS, not lost
+    assert await get_agent_events(agent_row["id"]) == [] or not [
+        e for e in await get_agent_events(agent_row["id"])
+        if e["source"] == "timer"
+    ]
+    # Next free tick: fires exactly once. The postpone pushed fire_at
+    # ~60s forward, so force it due again (the tick's due scan is the
+    # only gate).
+    from backend.db import database
+
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), timer_id),
+        )
+        await db.commit()
+    monkeypatch.setattr(
+        "backend.agent.loop.agent_is_running", lambda cid: False
+    )
+    fired = await sched.produce_timer_fires()
+    assert fired == 1
+    row = await get_timer(timer_id)
+    assert row["state"] == "done"
+    events = [
+        e for e in await get_agent_events(agent_row["id"])
+        if e["source"] == "timer"
+    ]
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_restart_durability_timer_row_and_pending_event_survive():
+    """AC: restart durability - the timer row and a pending fire event are
+    durable rows; a 'restart' (in-memory state gone) leaves both readable
+    and the event still drains."""
+    agent_row = await _agent()
+    timer = await add_timer(
+        agent_row["id"], agent_row["id"],
+        (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ),
+        "survive the restart",
+    )
+    event = await add_agent_event(
+        "timer", f"timer:{timer['id']}", agent_row["id"], "fire payload"
+    )
+    # "Restart": every in-memory structure is gone; the rows are not.
+    sched._draining.clear()
+    row = await get_timer(timer["id"])
+    assert row is not None and row["state"] == "pending"
+    events = await get_agent_events(agent_row["id"])
+    assert any(e["id"] == event["id"] and e["state"] == "pending" for e in events)
+
+
+# --------------------------------------------------------------- depth guard
+
+
+@pytest.mark.asyncio
+async def test_depth_guard_depth_5_refused():
+    """AC: depth-5 refused with a clear note; the run continues (a tool
+    result, not an exception)."""
+    agent_row = await _agent()
+    res = await execute_tool(
+        SET_FOLLOWUP_TOOL,
+        {"minutes": 10, "note": "too deep"},
+        "C:/ws",
+        conversation_id=agent_row["conversation_id"],
+        timer_depth=TIMER_MAX_DEPTH,
+    )
+    assert "error" in res
+    assert "chain depth" in res["error"]
+    assert await count_pending_timers(agent_row["id"]) == 0
+    # Depth 4 (one below the cap) is accepted.
+    res = await execute_tool(
+        SET_FOLLOWUP_TOOL,
+        {"minutes": 10, "note": "deep enough"},
+        "C:/ws",
+        conversation_id=agent_row["conversation_id"],
+        timer_depth=TIMER_MAX_DEPTH - 1,
+    )
+    assert "timer_id" in res
+    row = await get_timer(res["timer_id"])
+    assert row["depth"] == TIMER_MAX_DEPTH - 1
+
+
+@pytest.mark.asyncio
+async def test_depth_carries_row_to_event_and_through_dispatched_run():
+    """AC: depth carries row -> event, and a timer-dispatched run creates
+    depth+1 timers (the batch depth rides into run_agent and back into
+    set_followup)."""
+    agent_row = await _agent()
+    timer = await add_timer(
+        agent_row["id"], agent_row["id"],
+        (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ),
+        "deep timer", depth=2,
+    )
+    # Row -> event: the fire payload carries the depth.
+    from backend.db import database
+
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), timer["id"]),
+        )
+        await db.commit()
+    await sched.produce_timer_fires()
+    events = [
+        e for e in await get_agent_events(agent_row["id"])
+        if e["source"] == "timer"
+    ]
+    assert len(events) == 1
+    assert "depth 2" in events[0]["payload"]
+    # Event -> batch depth: the drain's batch resolver reads it back.
+    assert sched._batch_timer_depth(events) == 2
+    # Mixed batch: the maximum wins (the chain can only grow).
+    slot_like = {"source": "slot", "payload": "no depth here"}
+    assert sched._batch_timer_depth([slot_like, events[0]]) == 2
+    assert sched._batch_timer_depth([slot_like]) == 0
+
+
+# --------------------------------------------------------- cross-agent timer
+
+
+@pytest.mark.asyncio
+async def test_cross_agent_targeting_event_in_target_inbox_creator_cap_charged():
+    """AC: an agent may target another agent's conversation; the fire event
+    lands in the TARGET's inbox, the source agent is recorded on the timer,
+    and the creator's cap is charged."""
+    suffix = uuid.uuid4().hex[:6]
+    creator = await _agent(name=f"creator-{suffix}")
+    target = await _agent(name=f"target-{suffix}")
+    res = await _set_followup(
+        creator["conversation_id"],
+        minutes=10,
+        note="ping the target",
+        target_agent=target["name"],
+    )
+    assert "timer_id" in res, res
+    row = await get_timer(res["timer_id"])
+    assert row["creator_agent_id"] == creator["id"]
+    assert row["target_agent_id"] == target["id"]
+    # Decision 8: the creator's cap is charged - the tool caller owns the
+    # timer, however aimed.
+    assert await count_pending_timers(creator["id"]) == 1
+    assert await count_pending_timers(target["id"]) == 0
+    # Fire: the event lands in the TARGET's inbox.
+    from backend.db import database
+
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), row["id"]),
+        )
+        await db.commit()
+    await sched.produce_timer_fires()
+    target_events = [
+        e for e in await get_agent_events(target["id"])
+        if e["source"] == "timer"
+    ]
+    assert len(target_events) == 1
+    assert "ping the target" in target_events[0]["payload"]
+    # The source agent is recorded in the payload (decision 7).
+    assert creator["name"] in target_events[0]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_interactive_chat_target_refused():
+    """Decision 2: interactive-chat targets are refused with a clear note
+    until the outbox exists."""
+    agent_row = await _agent()
+    chat_conv = await create_conversation("human chat", chat_type="chat")
+    res = await _set_followup(
+        agent_row["conversation_id"],
+        minutes=10,
+        note="aim at a human chat",
+        target_agent=str(chat_conv),
+    )
+    # A bare conversation id is not an agent name/id: unknown target.
+    assert "error" in res
+
+
+# ------------------------------------------------------------- cancel / list
+
+
+@pytest.mark.asyncio
+async def test_cancel_and_list_own_pending_only():
+    """AC: cancel_timer works only on the caller's own pending timers;
+    list_timers shows the caller's own pending timers (id, fire_at, note
+    preview, depth), including cross-agent ones the caller created."""
+    suffix = uuid.uuid4().hex[:6]
+    creator = await _agent(name=f"creator-{suffix}")
+    other = await _agent(name=f"other-{suffix}")
+    res_a = await _set_followup(
+        creator["conversation_id"], minutes=10, note="mine a"
+    )
+    res_b = await _set_followup(
+        creator["conversation_id"], minutes=20, note="mine b"
+    )
+    res_c = await _set_followup(other["conversation_id"], minutes=30, note="theirs")
+    # list: the creator sees its OWN two (incl. any cross-agent ones it
+    # created), never the other agent's.
+    listed = await execute_tool(
+        LIST_TIMERS_TOOL, {}, "C:/ws",
+        conversation_id=creator["conversation_id"],
+    )
+    ids = {t["id"] for t in listed["timers"]}
+    assert ids == {res_a["timer_id"], res_b["timer_id"]}
+    t = listed["timers"][0]
+    assert set(t) >= {"id", "fire_at", "note_preview", "depth"}
+    # cancel: the caller's own pending timer cancels.
+    res = await execute_tool(
+        CANCEL_TIMER_TOOL, {"id": res_a["timer_id"]}, "C:/ws",
+        conversation_id=creator["conversation_id"],
+    )
+    assert res.get("cancelled") == res_a["timer_id"]
+    # cancel: a FOREIGN timer is refused (the other agent's).
+    res = await execute_tool(
+        CANCEL_TIMER_TOOL, {"id": res_c["timer_id"]}, "C:/ws",
+        conversation_id=creator["conversation_id"],
+    )
+    assert "error" in res
+    assert (await get_timer(res_c["timer_id"]))["state"] == "pending"
+    # cancel: an already-cancelled timer is refused the second time.
+    res = await execute_tool(
+        CANCEL_TIMER_TOOL, {"id": res_a["timer_id"]}, "C:/ws",
+        conversation_id=creator["conversation_id"],
+    )
+    assert "error" in res
+
+
+@pytest.mark.asyncio
+async def test_goal_mode_cancellation_hook():
+    """Decision 11: the cancellation hook goal mode calls cancels the
+    agent's pending timers (creator-side accounting)."""
+    agent_row = await _agent()
+    await _set_followup(agent_row["conversation_id"], minutes=10, note="doomed")
+    await _set_followup(agent_row["conversation_id"], minutes=20, note="doomed 2")
+    assert await count_pending_timers(agent_row["id"]) == 2
+    flipped = await cancel_timers_for_agents([agent_row["id"]])
+    assert flipped == 2
+    assert await count_pending_timers(agent_row["id"]) == 0
+    rows = await list_pending_timers(agent_row["id"])
+    assert rows == []
+
+
+# ------------------------------------------------------------- target death
+
+
+@pytest.mark.asyncio
+async def test_target_death_cancels_with_creator_note():
+    """AC: when the target conversation is deleted before a pending timer
+    fires, the timer flips to 'cancelled' with a note on the creator's
+    transcript - never silently FK-cascaded, never delivered."""
+    # Unique names: the shared suite DB keeps earlier tests' agents, and
+    # _resolve_timer_target matches by name first.
+    suffix = uuid.uuid4().hex[:6]
+    creator = await _agent(name=f"creator-{suffix}")
+    target = await _agent(name=f"target-{suffix}")
+    res = await _set_followup(
+        creator["conversation_id"],
+        minutes=10,
+        note="will never fire",
+        target_agent=target["name"],
+    )
+    timer_id = res["timer_id"]
+    # The delete path: cancel first, then note (same order as the endpoint).
+    doomed = await cancel_timers_for_target_conversation(
+        target["conversation_id"]
+    )
+    assert [t["id"] for t in doomed] == [timer_id]
+    row = await get_timer(timer_id)
+    assert row["state"] == "cancelled"
+    await sched._note_target_gone(row, "target conversation deleted")
+    # The note landed on the CREATOR's transcript.
+    messages = await get_messages(creator["conversation_id"])
+    notes = [m for m in messages if "cancelled" in (m.get("content") or "")]
+    assert notes, "creator transcript carries the target-death note"
+    assert "target conversation deleted" in notes[-1]["content"]
+    # And the fire pass never delivers it.
+    from backend.db import database
+
+    async with database.open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ? WHERE id = ?",
+            (("2000-01-01 00:00:00"), timer_id),
+        )
+        await db.commit()
+    fired = await sched.produce_timer_fires()
+    assert fired == 0
+    assert not [
+        e for e in await get_agent_events(target["id"])
+        if e["source"] == "timer"
+    ]

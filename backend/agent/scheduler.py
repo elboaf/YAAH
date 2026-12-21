@@ -34,15 +34,18 @@ from backend.db.database import (
     add_agent_event,
     claim_pending_events,
     get_agent,
+    get_due_timers,
     get_pending_events,
     get_conversation_meta,
     list_agents,
     list_instructions,
     clear_events_retry_park,
+    postpone_timer,
     reconcile_exhausted_pending_events,
     set_events_manual_required,
     set_events_retry_after,
     settle_pending_events,
+    settle_timer,
     unclaim_agent_events,
     update_agent as _db_update_agent,
 )
@@ -69,6 +72,10 @@ MAX_INTERVAL_MINUTES = 60 * 24 * 30
 
 # How often the scheduler wakes up to look for due agents.
 TICK_SECONDS = 30
+
+# #1262 decision 6: a timer whose target is busy postpones this long per
+# tick (unbounded, stays pending). Mirrors master's busy-postpone window.
+BUSY_RETRY_SECONDS = 60
 
 _task: asyncio.Task | None = None
 
@@ -619,6 +626,102 @@ async def produce_run_now_event(
     return event
 
 
+def timer_source_id(timer_id: int) -> str:
+    """The producer-assigned dedupe key for a timer fire (#1262 decision 5):
+    the timer row's own identity, so a crash between fire and settle can
+    never append the same timer's event twice."""
+    return f"timer:{timer_id}"
+
+
+def timer_fire_payload(timer: dict, creator: dict | None) -> str:
+    """The fire event's prompt text (#1262 decision 7): source label + note +
+    timer id/created_at, and the chain depth carried row -> event so a
+    dispatched run can carry depth further down the chain."""
+    creator_name = (creator or {}).get("name") or (creator or {}).get("id") or "?"
+    return (
+        f"[follow-up timer {timer['id']}] set by {creator_name} "
+        f"(depth {timer['depth']}, created {timer['created_at']}):\n"
+        f"{timer['note']}"
+    )
+
+
+async def produce_timer_fires() -> int:
+    """The tick's timer producer half (#1262): every due pending timer
+    appends ONE fire event into its TARGET agent's inbox and flips to
+    'done'. A busy target postpones instead (+BUSY_RETRY_SECONDS per pass,
+    unbounded, stays pending - decision 6: never double-fires). Returns the
+    number of timers fired (postponed timers are not counted)."""
+    from backend.agent import loop as loop_mod
+
+    now = datetime.now()
+    # SQLite-canonical UTC shape, same rule as set_events_retry_after.
+    now_utc = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    fired = 0
+    for timer in await get_due_timers(now_utc):
+        target_id = timer["target_agent_id"]
+        target = await get_agent(target_id)
+        if target is None:
+            # The target agent row is gone (agent deleted): cancel like a
+            # dead target - the creator gets the note, never a silent drop.
+            await settle_timer(timer["id"], "cancelled")
+            await _note_target_gone(timer, "target agent deleted")
+            continue
+        conv_id = target.get("conversation_id") or 0
+        if conv_id and loop_mod.agent_is_running(conv_id):
+            # Busy posture (decision 6): postpone fire_at +60s, stay pending.
+            await postpone_timer(
+                timer["id"],
+                (now + timedelta(seconds=BUSY_RETRY_SECONDS))
+                .astimezone(timezone.utc)
+                .strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            continue
+        creator = await get_agent(timer["creator_agent_id"])
+        event = await add_agent_event(
+            "timer", timer_source_id(timer["id"]), target_id,
+            timer_fire_payload(timer, creator),
+        )
+        # Fire appends ONE inbox event and flips to done (decision 5); the
+        # inbox owns retries and dead-lettering from here.
+        await settle_timer(timer["id"], "done")
+        fired += 1
+        log.info(
+            "timer %s fired into agent %s inbox (event %s, depth %d)",
+            timer["id"], target_id, event["id"], timer["depth"],
+        )
+    if fired:
+        notify_arrival()
+    return fired
+
+
+async def _note_target_gone(timer: dict, reason: str) -> None:
+    """Target-death note (#1262 decision 12): one line on the CREATOR's
+    transcript plus a backend log line. Best-effort - a note that cannot
+    land never blocks the cancel."""
+    log.warning(
+        "timer %s cancelled: %s (creator %s)",
+        timer["id"], reason, timer["creator_agent_id"],
+    )
+    conv_id = 0
+    creator = await get_agent(timer["creator_agent_id"])
+    if creator:
+        conv_id = creator.get("conversation_id") or 0
+    if not conv_id:
+        return
+    try:
+        from backend.db.database import add_message
+
+        await add_message(
+            conv_id, "user",
+            f"[follow-up timer {timer['id']} cancelled: {reason}. "
+            "The target conversation is gone, so the timer will not fire. "
+            "No action needed.",
+            meta={"agent_prompt": True},
+        )
+    except Exception:  # noqa: BLE001 - the note is best-effort
+        log.exception("could not note target death for timer %s", timer["id"])
+
+
 async def run_now(agent: dict, one_shot: bool = False, rearm: bool = False) -> dict:
     """POST /run's new body: append the fire event, return its shape.
 
@@ -677,6 +780,22 @@ async def _drain_prompt(agent: dict, events: list[dict]) -> str:
         "order; end the turn when all are handled.\n\n"
         f"{joined}"
     )
+
+
+def _batch_timer_depth(events: list[dict]) -> int:
+    """The timer chain depth a drain batch runs at (#1262 decision 4): the
+    maximum depth carried by any timer event in the batch (the payload
+    carries "(depth N, ...)"), 0 when the batch holds no timer event."""
+    import re
+
+    depth = 0
+    for e in events:
+        if e.get("source") != "timer":
+            continue
+        m = re.search(r"\(depth (\d+),", str(e.get("payload") or ""))
+        if m:
+            depth = max(depth, int(m.group(1)))
+    return depth
 
 
 async def drain_agent(agent_id: str, manual: bool = False) -> None:
@@ -764,6 +883,12 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
         await _patch(agent_id, **fire_fields)
 
         prompt = await _drain_prompt(agent, claimed)
+        # #1262 decision 4: the batch's timer chain depth. Timer-fired
+        # events carry their depth in the payload; a batch with any timer
+        # event runs at the MAXIMUM depth it carries (the chain can only
+        # grow). A batch with no timer event is depth 0 (human-initiated or
+        # slot/wake work).
+        turn_timer_depth = _batch_timer_depth(claimed)
         ok, error_text, refused = True, "", False
         stream_finished = False
         own_buf: dict | None = None
@@ -795,6 +920,8 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                 subagent_scope=qualify_model_scope(agent.get("subagent_model") or ""),
                 user_meta={"agent_prompt": True},
                 scheduled=True,
+                # #1262 decision 4: the batch's timer chain depth.
+                timer_depth=turn_timer_depth,
             ):
                 try:
                     event = json.loads(line)
@@ -1075,6 +1202,13 @@ async def _tick():
             await produce_slot_fire(agent)
         except Exception:  # noqa: BLE001 — keep the tick alive
             log.exception("failed to queue slot fire for agent %s", agent.get("id"))
+    # #1262: the timer producer pass rides the SAME 30s tick - no new
+    # background service. Due timers append their fire events here; the
+    # drain pass below picks them up in the same tick.
+    try:
+        await produce_timer_fires()
+    except Exception:  # noqa: BLE001 — keep the tick alive
+        log.exception("timer fire pass failed")
     await _drain_pass()
 
 

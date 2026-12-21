@@ -302,6 +302,27 @@ CREATE TABLE IF NOT EXISTS agent_events (
 CREATE INDEX IF NOT EXISTS idx_agent_events_drain
     ON agent_events (agent_id, state);
 
+-- Follow-up timers (#1262): one-shot rows an agent creates to schedule its
+-- own return. A timer waits 'pending', fires by appending exactly ONE event
+-- into the target agent's inbox (source 'timer'), and becomes 'done'.
+-- Retries and dead-lettering are the inbox's job (ADR-0038), never the
+-- timer's. The creator owns the row and the cap accounting; the target only
+-- receives the fire (glossary: Timer target). `depth` is the timer chain
+-- depth carried row -> fire-event payload (max TIMER_MAX_DEPTH).
+CREATE TABLE IF NOT EXISTS timers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    creator_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    target_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    fire_at TEXT NOT NULL,                  -- SQLite-canonical UTC 'YYYY-MM-DD HH:MM:SS'
+    note TEXT NOT NULL,                     -- verbatim, capped (~2000 chars)
+    depth INTEGER NOT NULL DEFAULT 0,       -- timer chain depth (0 = human-initiated)
+    state TEXT NOT NULL DEFAULT 'pending',  -- pending | done | cancelled
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_timers_due
+    ON timers (state, fire_at);
+
 -- One-time markers for boot passes (#132-style repairs); value = 'done'.
 CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
@@ -2899,6 +2920,166 @@ async def unclaim_agent_events(event_ids: list[int]) -> None:
             event_ids,
         )
         await db.commit()
+
+
+# ---- Follow-up timers (#1262) ----
+
+TIMER_MAX_DEPTH = 5
+TIMER_PENDING_CAP = 10
+TIMER_NOTE_MAX_CHARS = 2000
+
+
+async def add_timer(
+    creator_agent_id: str, target_agent_id: str, fire_at: str, note: str,
+    depth: int = 0,
+) -> dict:
+    """Insert one pending follow-up timer row. `fire_at` is SQLite-
+    "canonical UTC ('YYYY-MM-DD HH:MM:SS') so the due scan compares in one
+    "shape (same rule as set_events_retry_after). Returns the row."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "INSERT INTO timers (creator_agent_id, target_agent_id, fire_at,"
+            " note, depth) VALUES (?, ?, ?, ?, ?)",
+            (creator_agent_id, target_agent_id, fire_at, note, depth),
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM timers WHERE id = ?", (cur.lastrowid,)
+        )
+        return dict(await cur.fetchone())
+
+
+async def count_pending_timers(agent_id: str) -> int:
+    """The creator's pending-timer count - the abuse-bound accounting (#1262
+    "decision 8): the tool caller owns the timer, however aimed, so a
+    "cross-agent timer charges the CREATOR's cap."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM timers"
+            " WHERE creator_agent_id = ? AND state = 'pending'", (agent_id,)
+        )
+        return int((await cur.fetchone())[0])
+
+
+async def get_timer(timer_id: int) -> dict | None:
+    async with open_db() as db:
+        cur = await db.execute("SELECT * FROM timers WHERE id = ?", (timer_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def list_pending_timers(agent_id: str) -> list[dict]:
+    """The caller's OWN pending timers (#1262 decision 9), oldest first -
+    "including cross-agent ones the caller created (the creator owns them)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM timers WHERE creator_agent_id = ?"
+            " AND state = 'pending' ORDER BY fire_at, id", (agent_id,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def cancel_timer(timer_id: int, creator_agent_id: str) -> bool:
+    """Cancel ONE of the caller's own pending timers (#1262 decision 9).
+    "Returns True when a pending row flipped to 'cancelled'; False when the
+    "timer is missing, not the caller's, or no longer pending."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE timers SET state = 'cancelled',"
+            " updated_at = datetime('now')"
+            " WHERE id = ? AND creator_agent_id = ? AND state = 'pending'",
+            (timer_id, creator_agent_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def get_due_timers(now_iso: str) -> list[dict]:
+    """Every pending timer due at `now_iso` (SQLite-canonical UTC string),
+    "oldest first. The tick's producer pass reads this."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM timers WHERE state = 'pending' AND fire_at <= ?"
+            " ORDER BY fire_at, id", (now_iso,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def postpone_timer(timer_id: int, new_fire_at: str) -> None:
+    """Busy-postpone (#1262 decision 6): push a pending timer's fire_at
+    "forward; it stays pending and is retried on a later tick (unbounded)."""
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE timers SET fire_at = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND state = 'pending'",
+            (new_fire_at, timer_id),
+        )
+        await db.commit()
+
+
+async def settle_timer(timer_id: int, state: str) -> bool:
+    """Flip one pending timer to its terminal state ('done' on fire,
+    "'cancelled' on target death / goal-mode cancellation). Guarded on
+    "state = 'pending' so a concurrent settle is a no-op. Returns True when
+    "this call flipped the row."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE timers SET state = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND state = 'pending'",
+            (state, timer_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def cancel_timers_for_agents(agent_ids: list[str]) -> int:
+    """Cancel every pending timer whose CREATOR is one of `agent_ids`
+    "(#1262 decision 11: the cancellation hook goal mode calls when a goal
+    "is edited, cleared, or completed). Returns the number flipped."""
+    if not agent_ids:
+        return 0
+    marks = ",".join("?" * len(agent_ids))
+    async with open_db() as db:
+        cur = await db.execute(
+            f"UPDATE timers SET state = 'cancelled',"
+            f" updated_at = datetime('now')"
+            f" WHERE creator_agent_id IN ({marks}) AND state = 'pending'",
+            agent_ids,
+        )
+        await db.commit()
+        return cur.rowcount
+
+
+async def cancel_timers_for_target_conversation(conversation_id: int) -> list[dict]:
+    """Target-death cancel (#1262 decision 12): when the TARGET
+    "conversation of pending timers is deleted, flip those timers to
+    "'cancelled' and return the rows so the caller can note it on the
+    "creator's transcript. Never FK-cascaded, never delivered to a dead
+    "target. Called BEFORE the conversation row is deleted."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT a.id FROM agents a WHERE a.conversation_id = ?",
+            (conversation_id,),
+        )
+        agent_ids = [r[0] for r in await cur.fetchall()]
+        if not agent_ids:
+            return []
+        marks = ",".join("?" * len(agent_ids))
+        cur = await db.execute(
+            f"SELECT * FROM timers WHERE target_agent_id IN ({marks})"
+            f" AND state = 'pending'",
+            agent_ids,
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        if rows:
+            await db.execute(
+                f"UPDATE timers SET state = 'cancelled',"
+                f" updated_at = datetime('now')"
+                f" WHERE id IN ({','.join('?' * len(rows))})",
+                [r["id"] for r in rows],
+            )
+            await db.commit()
+        return rows
 
 
 async def reconcile_exhausted_pending_events() -> list[dict]:
