@@ -583,6 +583,275 @@ describe('the lightbox itself (#50)', () => {
     }
   })
 
+  it('right-click menu offers Copy image; picking it writes the blob to the clipboard', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      const menu = screen.getByRole('menu', { name: 'Image actions' })
+      expect(screen.getByRole('menuitem', { name: 'Copy image' })).toBeTruthy()
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+      })
+      expect(fetchSpy).toHaveBeenCalled()
+      expect(write).toHaveBeenCalledTimes(1)
+      const item = write.mock.calls[0][0][0] as unknown as { items: Record<string, Blob> }
+      expect(item.items['image/png']).toBeTruthy()
+      // The menu closed; the lightbox stays open and the note confirms.
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/copy.png')
+      expect(screen.getByRole('status').textContent).toContain('copied to clipboard')
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  it('a copy failure surfaces in the status line instead of dying silently', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy-broken.png' })
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('boom'))
+    try {
+      render(<ImageLightbox />)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Copy image' }))
+      })
+      expect(screen.getByRole('status').textContent).toContain('copy failed')
+      // The lightbox stays open after a failed copy.
+      expect(useAgent.getState().lightboxSrc).toBe('screenshots/copy-broken.png')
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  // #1277 round: Chromium webviews reject non-PNG clipboard writes, so a JPEG
+  // must be re-encoded to PNG before the write (createImageBitmap -> canvas).
+  it('a non-PNG image is converted to PNG before the clipboard write', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.jpg' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/jpeg' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    // jsdom has no canvas: stub the conversion primitives.
+    const pngBlob = new Blob([new Uint8Array([1])], { type: 'image/png' })
+    vi.stubGlobal('createImageBitmap', async () => ({
+      width: 2,
+      height: 2,
+      close: () => {},
+    }))
+    const drawImage = vi.fn()
+    const toBlob = vi.fn((cb: (b: Blob | null) => void) => cb(pngBlob))
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(toBlob)
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+      })
+      expect(fetchSpy).toHaveBeenCalled()
+      expect(drawImage).toHaveBeenCalled()
+      expect(write).toHaveBeenCalledTimes(1)
+      const item = write.mock.calls[0][0][0] as unknown as { items: Record<string, Blob> }
+      expect(item.items['image/png']).toBe(pngBlob)
+      expect(screen.getByRole('status').textContent).toContain('copied to clipboard')
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  // #1277 round: the supersession guard must stop the write itself, not just
+  // the notice - a slow copy A superseded by B must never land on the
+  // clipboard after B.
+  it('a superseded copy never reaches the clipboard', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      // Hold the fetch open so the copy stays in flight.
+      let releaseFetch!: () => void
+      fetchSpy.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            releaseFetch = () =>
+              resolve(
+                new Response(new Uint8Array([9]), {
+                  headers: { 'content-type': 'image/png' },
+                }),
+              )
+          }),
+      )
+      // Start the copy while the menu is open - it parks on the held fetch.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      // Re-open the menu and Save: Save advances saveGeneration, superseding
+      // the in-flight copy. (A pointerdown inside the portal closes the menu,
+      // so the menu must be re-opened for the second item.)
+      await act(async () => {
+        fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Save image…' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      // The copy's fetch now resolves - but the guard must have stopped it
+      // before the clipboard write.
+      releaseFetch()
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      expect(write).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  // #1277 round: busy-state cleanup must not depend on the shared
+  // saveGeneration - a Save click while a copy is in flight used to strand
+  // the toolbar Copy button disabled.
+  it('a Save click during an in-flight copy still re-enables the toolbar Copy button', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(new Uint8Array([9]), {
+        headers: { 'content-type': 'image/png' },
+      }),
+    )
+    const write = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write },
+    })
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(public items: Record<string, Blob>) {}
+    })
+    try {
+      const { container } = render(<ImageLightbox />)
+      const scrim = container.firstElementChild as HTMLElement
+      fireEvent.contextMenu(scrim, { clientX: 10, clientY: 10 })
+      // Hold every fetch open so the copy (and the Save that follows) stay
+      // in flight; release them all at the end.
+      const resolvers: Array<() => void> = []
+      fetchSpy.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolvers.push(() =>
+              resolve(
+                new Response(new Uint8Array([9]), {
+                  headers: { 'content-type': 'image/png' },
+                }),
+              ),
+            )
+          }),
+      )
+      await act(async () => {
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Copy image' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      const toolbarCopy = screen.getByRole('button', { name: 'Copy image' }) as HTMLButtonElement
+      expect(toolbarCopy.disabled).toBe(true)
+      // Save from the toolbar: it advances the shared generation. (The menu
+      // is closed while the copy is in flight, and a disabled button cannot
+      // be clicked, so the toolbar is the reliable path.)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save image' }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      // Both parked fetches resolve; the copy's busy cleanup runs on the
+      // copy's own generation, so the button must be usable again.
+      resolvers.forEach((r) => r())
+      await act(async () => {
+        // The copy needs several microtask turns to run its finally block.
+        for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0))
+      })
+      expect((screen.getByRole('button', { name: 'Copy image' }) as HTMLButtonElement).disabled).toBe(false)
+    } finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  // #1277 round: the menu clamps against its full rendered height, so the
+  // Close row stays on-screen when right-clicking near the bottom edge.
+  it('the menu clamps its top against the measured menu height', async () => {
+    useAgent.setState({ lightboxSrc: 'screenshots/copy.png' })
+    const { container } = render(<ImageLightbox />)
+    const scrim = container.firstElementChild as HTMLElement
+    // jsdom reports offsetHeight 0; the clamp falls back to the 80px reserve.
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 300 })
+    fireEvent.contextMenu(scrim, { clientX: 10, clientY: 290 })
+    const menu = screen.getByRole('menu', { name: 'Image actions' })
+    expect(menu.style.top).toBe('220px')
+    // With a measured height the clamp uses it instead of the 80px reserve:
+    // Esc dismisses only the menu (Close would close the lightbox). The menu
+    // is a fresh node per open, so the height stub goes on the prototype.
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 'Escape' })
+    })
+    const offsetDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.getAttribute('role') === 'menu' ? 110 : 0
+      },
+    })
+    fireEvent.contextMenu(scrim, { clientX: 10, clientY: 290 })
+    const menu2 = screen.getByRole('menu', { name: 'Image actions' })
+    expect(menu2.style.top).toBe('190px')
+    if (offsetDesc) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', offsetDesc)
+    else Reflect.deleteProperty(HTMLElement.prototype, 'offsetHeight')
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 768 })
+  })
+
   it('saveImageFromUrl names the file after the rel path basename', async () => {
     const fetchSpy = vi.spyOn(api, 'saveImageFromUrl')
     try {
