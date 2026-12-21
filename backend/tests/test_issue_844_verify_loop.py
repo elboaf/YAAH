@@ -619,3 +619,331 @@ async def test_stop_during_post_task_refresh_settles_turn_as_stopped(
     assert "done" not in types
     assert calls["refresh"] == 1, "the refresh must have been reached"
     assert calls["refresh_done"] == 0, "the refresh attempt must be torn down"
+
+
+# ------------------------------------------------- checklist audit (#1276)
+
+@pytest.mark.asyncio
+async def test_verifier_prompt_includes_checklist_block(tmp_path, monkeypatch):
+    """#1276: the audit prompt carries the durable TodoWrite checklist as a
+    second untrusted block; an owed item with no evidence fails the audit."""
+    from backend.db.database import (
+        create_conversation, get_messages, update_conversation,
+    )
+
+    cid = await create_conversation("Pause the video please")
+    ws = str(tmp_path)
+    items = [
+        {"content": "Pause the video", "status": "pending", "priority": "high"},
+        {"content": "Close the tab", "status": "completed", "priority": "low"},
+    ]
+    await update_conversation(
+        cid, touch_updated_at=False, session_todos=json.dumps(items)
+    )
+
+    turn_scripts: asyncio.Queue = asyncio.Queue()
+    verdicts: asyncio.Queue = asyncio.Queue()
+    verify_prompts: list[str] = []
+
+    async def fake_chat(messages, tools=None, stream=True,
+                        model="", effort=None, max_tokens=None):
+        if not stream:
+            first = messages[0]["content"]
+            if "completion verifier" not in first:
+                # The title call: answer instantly.
+                return {"choices": [{"message": {"content": "Pause It"}}]}
+            verify_prompts.append(messages[1]["content"])
+            content = await verdicts.get()
+            return {"choices": [{"message": {"content": content}}]}
+        return FakeStream(await turn_scripts.get())
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+    cfgmod.save_config({"memory": {"enabled": False}})
+
+    await turn_scripts.put([
+        {"type": "content", "text": "Done, everything is finished"},
+        {"type": "finish"},
+    ])
+    # The audit fails: the pending item has no action evidence in the turn.
+    await verdicts.put(json.dumps({
+        "passed": False, "reason": "pending item unevidenced",
+        "nextAction": "", "owedItems": ["Pause the video"],
+    }))
+    # Re-verify (same owed item still pending, still unevidenced) -> block.
+    await verdicts.put(json.dumps({
+        "passed": False, "reason": "still owed",
+        "nextAction": "Pause the video with the media controls",
+        "owedItems": ["Pause the video"],
+    }))
+    # The nudged second turn finishes; the re-audit passes.
+    await turn_scripts.put([
+        {"type": "content", "text": "Paused it now"},
+        {"type": "finish"},
+    ])
+    await verdicts.put(json.dumps({
+        "passed": True, "reason": "evidence present", "nextAction": "",
+    }))
+
+    events = await collect(loop.run_agent(cid, "Pause the video please", ws))
+    types = [e["type"] for e in events]
+
+    assert "<checklist>" in verify_prompts[0]
+    assert "- [pending] Pause the video" in verify_prompts[0]
+    assert types.count("done") == 1
+    goal = next(e for e in events if e["type"] == "goal")
+    assert goal["phase"] == "verification_failed"
+    # The nudge names WHAT is owed.
+    assert "Pause the video" in goal["nextAction"]
+
+
+@pytest.mark.asyncio
+async def test_checklist_reverify_clears_false_owed_item(tmp_path, monkeypatch):
+    """#1276: a failed audit naming owed items gets ONE re-check against the
+    transcript + the current checklist row. When the re-check passes, the
+    false owed item is cleared and the turn completes WITHOUT a goal event
+    and WITHOUT an extra agent step - the cleared verdict falls through to
+    the done path of the ORIGINAL attempt (#1280 review: the old `continue`
+    skipped completion and burned a step on max_steps=1)."""
+    from backend.db.database import (
+        create_conversation, update_conversation,
+    )
+
+    cid = await create_conversation("Do the task")
+    ws = str(tmp_path)
+    items = [
+        {"content": "Pause the video", "status": "pending", "priority": "high"},
+    ]
+    await update_conversation(
+        cid, touch_updated_at=False, session_todos=json.dumps(items)
+    )
+
+    turn_scripts: asyncio.Queue = asyncio.Queue()
+    verdicts: asyncio.Queue = asyncio.Queue()
+    calls = {"verify": 0}
+
+    async def fake_chat(messages, tools=None, stream=True,
+                        model="", effort=None, max_tokens=None):
+        if not stream:
+            first = messages[0]["content"]
+            if "completion verifier" not in first:
+                # The title call: answer instantly.
+                return {"choices": [{"message": {"content": "Do It"}}]}
+            calls["verify"] += 1
+            content = await verdicts.get()
+            return {"choices": [{"message": {"content": content}}]}
+        return FakeStream(await turn_scripts.get())
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+    cfgmod.save_config({"memory": {"enabled": False}})
+
+    await turn_scripts.put([
+        {"type": "content", "text": "All done"},
+        {"type": "finish"},
+    ])
+    # First audit: fails, names the owed item (the hallucinated owed item).
+    await verdicts.put(json.dumps({
+        "passed": False, "reason": "owed", "nextAction": "do it",
+        "owedItems": ["Pause the video"],
+    }))
+    # Re-verify: passes - the evidence was there all along. The cleared
+    # verdict completes the turn: NO second agent turn is scripted.
+    await verdicts.put(json.dumps({
+        "passed": True, "reason": "evidence present", "nextAction": "",
+    }))
+
+    events = await collect(loop.run_agent(cid, "Do the task", ws))
+    types = [e["type"] for e in events]
+
+    # The false owed item cleared: no goal event, the turn completes, and
+    # exactly two verifier calls ran (audit + re-check) with ONE agent turn.
+    assert types.count("goal") == 0
+    assert types.count("done") == 1
+    assert calls["verify"] == 2
+
+
+@pytest.mark.asyncio
+async def test_checklist_goal_level_failure_blocks_without_reverify(tmp_path, monkeypatch):
+    """#1276: a failed audit with NO named owed items (a goal-level failure)
+    keeps the original verdict - no re-check call, no widened gate."""
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("Do the task")
+    ws = str(tmp_path)
+
+    turn_scripts: asyncio.Queue = asyncio.Queue()
+    verdicts: asyncio.Queue = asyncio.Queue()
+    calls = {"verify": 0}
+
+    async def fake_chat(messages, tools=None, stream=True,
+                        model="", effort=None, max_tokens=None):
+        if not stream:
+            first = messages[0]["content"]
+            if "completion verifier" not in first:
+                # The title call: answer instantly.
+                return {"choices": [{"message": {"content": "Do It"}}]}
+            calls["verify"] += 1
+            content = await verdicts.get()
+            return {"choices": [{"message": {"content": content}}]}
+        return FakeStream(await turn_scripts.get())
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+    cfgmod.save_config({"memory": {"enabled": False}})
+
+    await turn_scripts.put([
+        {"type": "content", "text": "Done"},
+        {"type": "finish"},
+    ])
+    await verdicts.put(json.dumps({
+        "passed": False, "reason": "objective not met",
+        "nextAction": "finish the objective",
+    }))
+    # The nudged second turn finishes; the post-nudge audit passes.
+    await turn_scripts.put([
+        {"type": "content", "text": "Done for real"},
+        {"type": "finish"},
+    ])
+    await verdicts.put(json.dumps({
+        "passed": True, "reason": "ok", "nextAction": "",
+    }))
+
+    events = await collect(loop.run_agent(cid, "Do the task", ws))
+    types = [e["type"] for e in events]
+    goal = next(e for e in events if e["type"] == "goal")
+    assert goal["phase"] == "verification_failed"
+    assert goal["nextAction"] == "finish the objective"
+    # No checklist persisted -> no owed items -> no re-check: turn-1 audit
+    # fails (goal-level, no re-check), the post-nudge audit passes.
+    assert calls["verify"] == 2
+
+
+@pytest.mark.asyncio
+async def test_checklist_reverify_unconfirmed_fail_keeps_goal_verdict(
+    tmp_path, monkeypatch
+):
+    """#1280 review: when the re-check still fails but names NO item the
+    first audit owed, the first verdict's goal-level failure governs - the
+    loop keeps it verbatim (goal row + nudge) instead of converting a valid
+    negative verdict into an error sentinel that silently clears it."""
+    from backend.db.database import create_conversation, update_conversation
+
+    cid = await create_conversation("Do the task")
+    ws = str(tmp_path)
+    items = [
+        {"content": "Pause the video", "status": "pending", "priority": "high"},
+    ]
+    await update_conversation(
+        cid, touch_updated_at=False, session_todos=json.dumps(items)
+    )
+
+    turn_scripts: asyncio.Queue = asyncio.Queue()
+    verdicts: asyncio.Queue = asyncio.Queue()
+    calls = {"verify": 0}
+
+    async def fake_chat(messages, tools=None, stream=True,
+                        model="", effort=None, max_tokens=None):
+        if not stream:
+            first = messages[0]["content"]
+            if "completion verifier" not in first:
+                return {"choices": [{"message": {"content": "Do It"}}]}
+            calls["verify"] += 1
+            content = await verdicts.get()
+            return {"choices": [{"message": {"content": content}}]}
+        return FakeStream(await turn_scripts.get())
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+    cfgmod.save_config({"memory": {"enabled": False}})
+
+    await turn_scripts.put([
+        {"type": "content", "text": "Done"},
+        {"type": "finish"},
+    ])
+    # First audit: fails, names an owed item.
+    await verdicts.put(json.dumps({
+        "passed": False, "reason": "owed", "nextAction": "do it",
+        "owedItems": ["Pause the video"],
+    }))
+    # Re-check: STILL fails, but names a DIFFERENT item - not confirmed.
+    await verdicts.put(json.dumps({
+        "passed": False, "reason": "still owed", "nextAction": "other thing",
+        "owedItems": ["Something else"],
+    }))
+    # The nudged second turn finishes; the post-nudge audit passes.
+    await turn_scripts.put([
+        {"type": "content", "text": "Done for real"},
+        {"type": "finish"},
+    ])
+    await verdicts.put(json.dumps({
+        "passed": True, "reason": "ok", "nextAction": "",
+    }))
+
+    events = await collect(loop.run_agent(cid, "Do the task", ws))
+    types = [e["type"] for e in events]
+
+    # The FIRST verdict governs: the goal row carries its reason and
+    # nextAction (with the owed item folded in), not the re-check's.
+    goal = next(e for e in events if e["type"] == "goal")
+    assert goal["phase"] == "verification_failed"
+    assert goal["reason"] == "owed"
+    assert "do it" in goal["nextAction"]
+    assert "Pause the video" in goal["nextAction"]
+    # audit + re-check + post-nudge audit.
+    assert calls["verify"] == 3
+
+
+@pytest.mark.asyncio
+async def test_audit_uses_objective_from_the_same_row_as_checklist(
+    tmp_path, monkeypatch
+):
+    """#1280 review: a TodoWrite this turn that refined session_goal in the
+    same write that replaced the checklist must not leave the audit judging
+    a (new checklist, old objective) pair - the audit re-reads the objective
+    from the row the checklist came from."""
+    from backend.db.database import create_conversation, update_conversation
+
+    cid = await create_conversation("Do the task")
+    ws = str(tmp_path)
+
+    turn_scripts: asyncio.Queue = asyncio.Queue()
+    verdicts: asyncio.Queue = asyncio.Queue()
+    audit_objectives: list[str] = []
+
+    async def fake_chat(messages, tools=None, stream=True,
+                        model="", effort=None, max_tokens=None):
+        if not stream:
+            first = messages[0]["content"]
+            if "completion verifier" not in first:
+                return {"choices": [{"message": {"content": "Do It"}}]}
+            audit_objectives.append(messages[1]["content"])
+            content = await verdicts.get()
+            return {"choices": [{"message": {"content": content}}]}
+        # The turn's agent call: simulate a mid-turn TodoWrite that refined
+        # the objective AND replaced the checklist in the same write.
+        from backend.db import database
+        await database.update_conversation(
+            cid,
+            touch_updated_at=False,
+            session_todos=json.dumps([
+                {"content": "refined item", "status": "pending",
+                 "priority": "high"},
+            ]),
+            session_goal="Do the task, but only the video part",
+        )
+        return FakeStream(await turn_scripts.get())
+
+    monkeypatch.setattr(loop.model_client, "chat", fake_chat)
+    cfgmod.save_config({"memory": {"enabled": False}})
+
+    await turn_scripts.put([
+        {"type": "content", "text": "Done"},
+        {"type": "finish"},
+    ])
+    await verdicts.put(json.dumps({
+        "passed": True, "reason": "ok", "nextAction": "",
+    }))
+
+    events = await collect(loop.run_agent(cid, "Do the task", ws))
+    assert any(e["type"] == "done" for e in events)
+    # The audit ran with the REFINED objective - the same row revision the
+    # checklist came from.
+    assert audit_objectives
+    assert "only the video part" in audit_objectives[0]
