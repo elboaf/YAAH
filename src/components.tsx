@@ -5599,10 +5599,14 @@ export function ModelOptions({
           ))}
         </optgroup>
       ))}
-      {/* value isn't in any group (provider down / removed): keep it visible+selectable */}
-      {value !== '' && !Object.values(byProvider).some((pm) => pm.models.includes(modelId)) && (
-        <option value={value}>{modelId}</option>
-      )}
+      {/* value isn't in any group (provider down / removed): keep it visible+selectable.
+          #1264 review: the guard matches the COMPLETE provider::model pair - a stored
+          'old::shared' pin must stay offered even when another provider lists 'shared',
+          or the selector shows Auto while save still sends the old pin. */}
+      {value !== '' &&
+        !Object.entries(byProvider).some(([name, pm]) => pm.models.includes(modelId) && `${name}::${modelId}` === value) && (
+          <option value={value}>{modelId}</option>
+        )}
       {Object.keys(byProvider).length === 0 && (
         <option value={value}>No provider configured — open Settings</option>
       )}
@@ -6186,6 +6190,14 @@ export function AgentForm({
   const [weekday, setWeekday] = useState(String(agent?.schedule_spec?.weekday ?? 0))
   const [model, setModel] = useState(agent?.model ?? '')
   const [effort, setEffort] = useState(agent?.effort ?? '')
+  // #1264: the agent's pinned sub-agent scope (ADR-0018: COMPLETE
+  // "provider::model" or EMPTY = auto). The editor exposes the selector;
+  // the API already accepts the field.
+  const [subagentModel, setSubagentModel] = useState(agent?.subagent_model ?? '')
+  // #1264 review: the draft only owns the pin once the user touches the
+  // selector. An untouched save sends the LIVE stored pin (the record may
+  // have been refreshed while the form stayed open), never the mount copy.
+  const [subagentTouched, setSubagentTouched] = useState(false)
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
   const [busy, setBusy] = useState(false)
@@ -6267,9 +6279,12 @@ export function AgentForm({
               : { weekday: parseInt(weekday, 10) || 0, time },
         model: model.trim(),
         effort,
-        // #383: the editor form has no sub-agent field yet — an edit
-        // preserves the agent's stored scope (AgentBody requires it).
-        subagent_model: agent?.subagent_model ?? '',
+        // #1264: the editor's sub-agent selector writes the stored scope
+        // (#383's preserve-on-edit placeholder is gone). The backend
+        // qualifies a bare id at the write (complete-or-empty, ADR-0018).
+        // Untouched selector: send the live record's pin - a refresh while
+        // the form was open must not reverse a newer routing decision.
+        subagent_model: (subagentTouched ? subagentModel : agent?.subagent_model ?? '').trim(),
         // #1139: no approval-policy / voice / memory / retention /
         // ask-user knobs — v1 fires as a fixed profile; sending the old
         // fields would 400 (the API forbids extra fields).
@@ -6423,6 +6438,33 @@ export function AgentForm({
             ))}
           </select>
         </label>
+        {/* #1264: the sub-agent selector rides the same surface (grill
+            ruling 2: the agent editor form only; the row keeps its single
+            inline model dropdown). Writes are complete "provider::model"
+            or '' = sub-agent: auto (ADR-0018). No save-time validation:
+            a dead pin fails loudly at fire, never silently (#1264 grill
+            ruling 3), so the stored value stays visible via ModelOptions'
+            orphan branch even when no provider hosts it. */}
+        <label>
+          <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Sub-agent</span>
+          <select
+            className={agentInputCls}
+            value={subagentModel}
+            onChange={(e) => {
+              setSubagentModel(e.target.value)
+              setSubagentTouched(true)
+            }}
+            aria-label="Sub-agent model override"
+            title={
+              subagentModel
+                ? `Sub-agents this agent spawns run at ${subagentModel}.`
+                : SUBAGENT_SCOPE_HINT
+            }
+          >
+            <option value="">{SUBAGENT_AUTO_LABEL}</option>
+            <ModelOptions byProvider={byProvider} value={subagentModel} />
+          </select>
+        </label>
       </div>
       <div className="flex flex-wrap gap-4 text-[11px] text-zinc-400">
         <label className="flex items-center gap-1.5">
@@ -6469,7 +6511,7 @@ const AGENT_DLG_OVERLAY =
 /** The agents dialogue for one workspace: list of that workspace's agents +
  *  "New agent", each with run-now / pause / edit / delete (delete removes the
  *  pinned chat after a confirm). */
-function AgentsDialog({
+export function AgentsDialog({
   wsPath,
   editAgentId,
   onClose,
@@ -6566,7 +6608,7 @@ function AgentsDialog({
     if (value === a.model || savingModelId) return
     setSavingModelId(a.id)
     try {
-      await updateAgentModelEffort(a.id, value, a.effort)
+      await updateAgentModelEffort(a.id, value, a.effort, a.subagent_model)
       await refreshAgents()
     } catch (e) {
       pushToast({ kind: 'error', title: `Could not change model for "${a.name}"`, body: String((e as { message?: string }).message ?? e) })
@@ -6615,9 +6657,12 @@ function AgentsDialog({
                     </span>
                     <span className="truncate font-mono text-xs text-zinc-200">{a.name}</span>
                     <span className="flex-1 truncate font-mono text-[10px] text-zinc-600">
-                      {/* #1139: schedule and model only — the approval
-                          policy (and the old say_mode piece) are gone. */}
+                      {/* #1139: schedule, model and effort only — the
+                          approval policy (and the old say_mode piece) are
+                          gone. #1264: the effort pick rides the label;
+                          empty effort shows nothing extra (inherits). */}
                       {a.schedule_text} · <span title={a.model || 'default (inherit active model)'}>{rowModelLabel(a)}</span>
+                      {a.effort ? ` · ${a.effort === 'off' ? 'Off' : a.effort.charAt(0).toUpperCase() + a.effort.slice(1)}` : ''}
                       {a.next_fire_at && a.enabled ? ` · next ${relTime(a.next_fire_at)}` : ''}
                     </span>
                   </div>
@@ -8999,7 +9044,7 @@ export function ChatScopePickers() {
     }
     setSavingModel(true)
     const write = isAgentChat
-      ? updateAgentModelEffort(owner.id, newModel, nextEffort)
+      ? updateAgentModelEffort(owner.id, newModel, nextEffort, owner.subagent_model)
       : updateConversation(conversationId, { model: newModel, effort: nextEffort })
     write
       .then(() => {
@@ -9040,7 +9085,7 @@ export function ChatScopePickers() {
     }
     setSavingEffort(true)
     const write = isAgentChat
-      ? updateAgentModelEffort(owner.id, model, e)
+      ? updateAgentModelEffort(owner.id, model, e, owner.subagent_model)
       : updateConversation(conversationId, { effort: e })
     write
       .then(() => {

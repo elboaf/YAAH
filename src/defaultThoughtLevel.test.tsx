@@ -182,7 +182,7 @@ describe('composer rail lockstep (#685): picks move the default', () => {
 
     // The agent's own scope is updated. #1027 (CodeRabbit round): 'high'
     // resets — a blind rung does not confirm, on every path.
-    await waitFor(() => expect(updateAgentModelEffort).toHaveBeenCalledWith('a1', 'groq::llama-3.3-70b', ''))
+    await waitFor(() => expect(updateAgentModelEffort).toHaveBeenCalledWith('a1', 'groq::llama-3.3-70b', '', ''))
     // Q5 exemption: no default write leaves an agent chat.
     expect(setActiveModel).not.toHaveBeenCalled()
     expect(updateConfig).not.toHaveBeenCalled()
