@@ -8028,7 +8028,15 @@ export function AgentChatLiveFollow() {
       // a retirement - the tape's terminal window carries the park, and
       // the durable parked row is the truth (the same guard the
       // finished-run reconciliation uses).
-      if (!res.running && !tapeHasParkedStop(res.events)) {
+      // #1288 review round 4 (CodeRabbit, thread 8 follow-up): the
+      // cursor may already be PAST the parked stop, so the event slice
+      // can be empty while the tape's terminal `outcome` still
+      // identifies the park - the guard consults the outcome too (the
+      // finished-run reconcile uses the same pair).
+      const outcomeParked = String(
+        (res.outcome as { reason?: string } | null | undefined)?.reason ?? '',
+      ).includes('parked')
+      if (!res.running && !tapeHasParkedStop(res.events) && !outcomeParked) {
         useAgent.getState().setPendingQuestion((q) =>
           q && q.convKey === String(conversationId) ? null : q,
         )

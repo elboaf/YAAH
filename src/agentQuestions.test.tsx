@@ -86,6 +86,9 @@ let tapePages: Array<{
   running: boolean
   offset: number
   events: Array<Record<string, unknown>>
+  /** Terminal event of the run, independent of the resume cursor
+   *  (#1288 round 4: the outcome the final pull consults past its cursor). */
+  outcome?: Record<string, unknown>
 }> = []
 
 vi.mock('./api', async (importOriginal) => {
@@ -350,6 +353,63 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
       (seq) => useAgent.getState().claimTapeSeq('42', seq),
       true,
     )
+    expect(useAgent.getState().pendingQuestions['42']).toMatchObject({
+      callId: 'q1',
+      convKey: '42',
+    })
+  })
+
+  // #1288 review round 4 (CodeRabbit, thread 8 follow-up): the first
+  // pull consumes the parked stop and advances the cursor; the FINAL
+  // pull then returns an EMPTY slice (cursor past the stop) while the
+  // tape's terminal outcome still identifies the park. The card must
+  // survive - the guard consults the outcome, not just the slice.
+  it('the final pull past the parked stop keeps the card on the outcome', async () => {
+    tapePages = [
+      {
+        running: false,
+        offset: 3,
+        events: [
+          {
+            type: 'tool_start',
+            name: 'ask_user',
+            call_id: 'q1',
+            args: { question: 'Ship it?', options: [{ label: 'Yes' }] },
+            tape_seq: 1,
+          },
+          { type: 'stopped', reason: 'question parked - run ended', tape_seq: 2 },
+          { type: 'done', tape_seq: 3 },
+        ],
+        // The backend's terminal event, carried on every page: the
+        // parked stop is the run's latest terminal frame.
+        outcome: { type: 'stopped', reason: 'question parked - run ended' },
+      },
+    ]
+    vi.resetModules()
+    const { useAgent } = await import('./store')
+    const { AgentChatLiveFollow } = await import('./components')
+    useAgent.setState({
+      agents: [{ running: true, conversation_id: 42 }] as never,
+      conversationId: 42,
+      pendingQuestions: {},
+    })
+    const { unmount } = render(<AgentChatLiveFollow />)
+    // The first pull hydrates the card from the tape and claims the
+    // window's sequences - the cursor now sits PAST the parked stop.
+    await waitFor(() => {
+      const q = useAgent.getState().pendingQuestions['42']
+      if (!q || q.callId !== 'q1') throw new Error('card not synced yet')
+    })
+    await waitFor(() => {
+      if (useAgent.getState().tapeContiguousSeq('42') < 3) {
+        throw new Error('cursor has not passed the parked stop yet')
+      }
+    })
+    // The unmount fires the FINAL pull: the cursor is past the stop, so
+    // the slice is EMPTY and only the outcome names the park. The card
+    // must survive.
+    unmount()
+    await new Promise((r) => setTimeout(r, 100))
     expect(useAgent.getState().pendingQuestions['42']).toMatchObject({
       callId: 'q1',
       convKey: '42',
