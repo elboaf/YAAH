@@ -333,6 +333,30 @@ CREATE TABLE IF NOT EXISTS timers (
 CREATE INDEX IF NOT EXISTS idx_timers_due
     ON timers (state, fire_at);
 
+-- #1263: durable parked questions. When ANY run calls ask_user the run
+-- ENDS mid-question and the question persists as a row here; a later
+-- answer (local or LAN remote) flips it to `answered` and enqueues an
+-- inbox resume event (source `ask_answer`, source-ID `park:{id}`) with
+-- the replayed parked-run context. The wait holds no run slot and no
+-- timeout: the row waits indefinitely. It dies with its conversation
+-- (FK cascade) - a gone conversation's parked question is gone too.
+CREATE TABLE IF NOT EXISTS parked_questions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+    call_id TEXT NOT NULL,
+    question TEXT NOT NULL,                -- the ask_user args as JSON (the card payload)
+    status TEXT NOT NULL DEFAULT 'parked', -- parked | answered | cancelled
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    answered_at TEXT,
+    resume_event_id INTEGER,              -- the ask_answer event row this answer enqueued
+    origin_source_id TEXT                 -- the arrival event's source_id that produced
+                                          -- this park (#1263 review: the continuation's
+                                          -- grant shape inherits its prefix)
+);
+CREATE INDEX IF NOT EXISTS idx_parked_questions_conv
+    ON parked_questions (conversation_id, status);
+
 -- One-time markers for boot passes (#132-style repairs); value = 'done'.
 CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
@@ -462,6 +486,15 @@ async def get_db() -> aiosqlite.Connection:
         # agent loop at execution time so reloads and tape replay keep
         # real durations.
         await db.execute("ALTER TABLE messages ADD COLUMN duration_ms INTEGER")
+    # #1263 review: the parked row remembers which arrival event produced
+    # its park, so the answer continuation inherits the grant's shape
+    # (a paused agent's one-shot drain still claims the resume event).
+    cur = await db.execute("PRAGMA table_info(parked_questions)")
+    pq_cols = {r[1] for r in await cur.fetchall()}
+    if "origin_source_id" not in pq_cols:
+        await db.execute(
+            "ALTER TABLE parked_questions ADD COLUMN origin_source_id TEXT"
+        )
     cur = await db.execute("PRAGMA table_info(conversations)")
     conv_cols = {r[1] for r in await cur.fetchall()}
     if "context_tokens" not in conv_cols:
@@ -2970,6 +3003,100 @@ async def set_events_manual_required(event_ids: list[int]) -> None:
             event_ids,
         )
         await db.commit()
+
+
+# ------------------------------------------------- parked questions (#1263)
+
+async def add_parked_question(
+    conversation_id: int, agent_id: str | None, call_id: str,
+    question: str, origin_source_id: str | None = None,
+) -> dict:
+    """Persist one parked question row (the ask_user args as JSON).
+
+    Written at ask time for EVERY run kind (issue #1263 ruling 1): the
+    row is the durable mirror of the in-memory wait - a live run's row
+    resolves on the normal answer/cancel paths, and a crash mid-wait
+    leaves the row standing so the card and answer path resume it on
+    reopen. Multiple parked questions per conversation are allowed
+    (one row per call_id)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "INSERT INTO parked_questions"
+            " (conversation_id, agent_id, call_id, question, origin_source_id)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (conversation_id, agent_id, call_id, question, origin_source_id),
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM parked_questions WHERE id = ?", (cur.lastrowid,)
+        )
+        return dict(await cur.fetchone())
+
+
+async def get_parked_question(conversation_id, call_id: str) -> dict | None:
+    """One parked row by (conversation, call_id) - the answer path's
+    lookup. `conversation_id` rides the caller's key type (local
+    numeric ids; remote conversations are keyed by their opaque string
+    in the in-memory registry, but the durable row is local-only)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM parked_questions"
+            " WHERE conversation_id = ? AND call_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (conversation_id, call_id),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def get_parked_question_by_conv(conversation_id: int) -> dict | None:
+    """The conversation's still-`parked` row (the card-hydration read):
+    the newest parked row for the conversation, or None when nothing is
+    parked. Answered/cancelled rows never hydrate a card."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM parked_questions"
+            " WHERE conversation_id = ? AND status = 'parked'"
+            " ORDER BY id DESC LIMIT 1",
+            (conversation_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def get_parked_questions(conversation_id: int) -> list[dict]:
+    """Every parked row for a conversation (card hydration + the
+    cancel-resolution sweep)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM parked_questions"
+            " WHERE conversation_id = ? ORDER BY id",
+            (conversation_id,),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def settle_parked_question(row_id: int, status: str,
+                                 resume_event_id: int | None = None) -> bool:
+    """Flip a parked row to `answered` / `cancelled` (guarded: only a
+    still-`parked` row moves, so two concurrent answers cannot both
+    claim the row). `answered_at` stamps on the flip. True when THIS
+    call settled it."""
+    async with open_db() as db:
+        if status == "answered":
+            cur = await db.execute(
+                "UPDATE parked_questions SET status = ?, answered_at = datetime('now'),"
+                " resume_event_id = ?"
+                " WHERE id = ? AND status = 'parked'",
+                (status, resume_event_id, row_id),
+            )
+        else:
+            cur = await db.execute(
+                "UPDATE parked_questions SET status = ? WHERE id = ? AND status = 'parked'",
+                (status, row_id),
+            )
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def unclaim_agent_events(event_ids: list[int]) -> None:

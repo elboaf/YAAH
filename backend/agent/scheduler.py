@@ -51,6 +51,13 @@ from backend.db.database import (
     update_agent as _db_update_agent,
 )
 
+# #1263: parked-question reads for the resume producer.
+from backend.db.database import (
+    get_agent_events,
+    get_messages,
+    get_parked_question,
+)
+
 
 def _patch(agent_id: str, **fields) -> dict | None:
     """Merge-update one agent row (dict-form wrapper over the DB layer)."""
@@ -145,6 +152,51 @@ _TAPE_FIELDS = (
 _TAPE_VALUE_CAP = 2000
 
 
+async def hydrate_parked_question(snap: dict, conv_id) -> dict:
+    """#1263: add the durable parked-row hydration to a tape snapshot.
+
+    When the snapshot carries no live pending_question, the
+    conversation's still-`parked` row hydrates the card (the run ended
+    mid-question; the row is the truth - it survives a restart). The
+    snapshot itself stays sync (a hot read never blocks on the DB);
+    the async endpoints call this after the sync read. Best-effort: a
+    failed DB read leaves the snapshot unchanged."""
+    if snap.get("pending_question") is not None:
+        return snap
+    if not isinstance(conv_id, int):
+        return snap
+    try:
+        from backend.db.database import get_parked_question_by_conv
+        row = await get_parked_question_by_conv(conv_id)
+        if row is None:
+            return snap
+        import json as _json
+        try:
+            args = _json.loads(row["question"])
+        except Exception:  # noqa: BLE001 - the raw text is the payload
+            args = {"question": row["question"]}
+        if not isinstance(args, dict):
+            args = {"question": row["question"]}
+        # #1263 review (CodeRabbit): hydrate BY the stored kind. A plan
+        # row ({plan, kind: "plan"}) must restore through the plan-gate
+        # lane (the client's plan consumer reads pending_gate.kind),
+        # never the question lane (which reads args.question - a plan
+        # payload has none and the card renders empty).
+        if args.get("kind") == "plan":
+            gate = snap.get("pending_gate")
+            if not isinstance(gate, dict) or gate.get("kind") != "plan":
+                snap["pending_gate"] = {
+                    "call_id": row["call_id"],
+                    "kind": "plan",
+                    "args": {"plan": args.get("plan") or ""},
+                }
+            return snap
+        snap["pending_question"] = {"call_id": row["call_id"], "args": args}
+    except Exception:  # noqa: BLE001 - hydration is best-effort
+        pass
+    return snap
+
+
 def tape_snapshot(conv_id, after: int = 0) -> dict:
     """Events appended to conv_id's buffer after index `after`, plus the
     run state. `offset` lets the caller resume without re-fetching.
@@ -195,6 +247,9 @@ def tape_snapshot(conv_id, after: int = 0) -> dict:
             snap["pending_question"] = None
     else:
         snap["pending_question"] = pending_question_snapshot(conv_id)
+        # #1263: the durable parked-row hydration is added by the async
+        # endpoints (the snapshot itself stays sync - a hot read must
+        # never block on the DB); see _hydrate_parked_question below.
     # #1229 review round 16: the pending APPROVAL/PLAN gate rides its
     # own snapshot field (the question lane never hydrates from an
     # approval record and vice versa). Owner-qualified remote keys
@@ -612,6 +667,83 @@ async def produce_wake_event(agent_id: str, source_id: str, payload: str) -> dic
     return event
 
 
+async def produce_resume_event(
+    agent_id: str, conversation_id: int, row_id: int,
+    call_id: str, answer: str,
+) -> dict:
+    """The answer producer half (#1263 ruling 6/7): a parked question's
+    answer enqueues ONE inbox resume event (source `ask_answer`,
+    source-ID `park:{row_id}` - the producer-assigned dedupe key, so a
+    replayed answer is a no-op row). The payload is the question + the
+    answer + the replayed parked-run context as explicit prompt text:
+    the one place the fixed profile's fresh-context rule yields (the
+    resumed run replays the parked run's OWN messages)."""
+    row = await get_parked_question(conversation_id, call_id)
+    question_text = ""
+    if row is not None:
+        try:
+            q = json.loads(row["question"])
+            question_text = str(q.get("question") or row["question"])
+        except Exception:  # noqa: BLE001 - the raw JSON is the fallback
+            question_text = row["question"]
+    context = await _parked_run_context(conversation_id)
+    payload = (
+        "# Resumed session (parked question answered)\n\n"
+        "The run that asked this question ended when it parked; this "
+        "run resumes it with the parked context replayed.\n\n"
+        f"## Question\n{question_text}\n\n"
+        f"## Answer\n{answer}\n\n"
+        f"{context}"
+    )
+    # #1263 review (CodeRabbit): preserve the ORIGINATING grant's shape
+    # so the continuation stays drainable under it. The parked row
+    # records the arrival event that produced its park (origin_source_id,
+    # stamped at park time): a one_shot arrival's continuation keeps the
+    # `run_now_oneshot:` prefix, so a paused agent's one-shot-only drain
+    # still claims it - without re-enabling the recurring schedule. The
+    # ask_answer event's own source_id carries the same prefix, so a
+    # re-park's origin inherits it naturally. Interactive chats (no
+    # arrival) fall back to the regular shape.
+    origin_sid = str((row or {}).get("origin_source_id") or "")
+    origin_prefix = (
+        "run_now_oneshot" if origin_sid.startswith("run_now_oneshot:")
+        else "run_now"
+    )
+    event = await add_agent_event(
+        "ask_answer", f"{origin_prefix}:park:{row_id}", agent_id, payload
+    )
+    notify_arrival()
+    return event
+
+
+async def _parked_run_context(conversation_id: int) -> str:
+    """The replayed parked-run context (#1263 ruling 2): the parked
+    run's OWN messages only - not the conversation's whole lifetime -
+    rendered as explicit prompt text. Best-effort: a failed read
+    degrades to an empty block (the question + answer still resume)."""
+    try:
+        rows = await get_messages(conversation_id)
+    except Exception:  # noqa: BLE001 - the context is an anchor, not a gate
+        return ""
+    lines: list[str] = []
+    for r in rows:
+        role = r.get("role") or ""
+        content = (r.get("content") or "").strip()
+        if not content:
+            continue
+        if role == "user":
+            lines.append(f"[user] {content}")
+        elif role == "assistant":
+            lines.append(f"[assistant] {content}")
+        elif role == "tool":
+            lines.append(f"[tool] {content}")
+    if not lines:
+        return ""
+    joined = "\n".join(lines[-80:])  # bounded: the parked run's own tail
+    return f"## Parked-run context (replayed)\n{joined}\n"
+
+
+
 async def produce_run_now_event(
     agent: dict, source_id: str, payload: str = ""
 ) -> dict:
@@ -902,6 +1034,13 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
         one_shot_batch = all(
             str(e["source_id"]).startswith("run_now_oneshot:") for e in claimed
         )
+        # #1263 review round 2 (CodeRabbit): the claimed batch rides the
+        # run so a mid-run park stamps the park row's origin with the
+        # ACTUAL arrival event (oldest claimed id) - never a guess from
+        # "newest pending" (a newer event claimed in another batch would
+        # steal the stamp and hand the answer a grant the paused agent's
+        # drain cannot claim).
+        claimed_source_ids = [str(e["source_id"]) for e in claimed]
         now = datetime.now()
         fire_fields = {
             "last_fired_at": now.isoformat(timespec="seconds"),
@@ -953,18 +1092,20 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                 prompt,
                 conv.get("workspace") or "",
                 # The scheduler's autonomous fire profile (#1261 decision 5):
-                # no history, no ask-user, scheduled=True. Wake/API profile
+                # no history, scheduled=True. Ask parks durably (#1263) -
+                # there is no ask-user gate anymore. Wake/API profile
                 # differences collapse into this one posture.
                 policy="autonomous",
                 include_history=False,
                 model_override=qualify_model_scope(agent.get("model") or ""),
                 effort_override=agent.get("effort") or "",
-                allow_ask_user=False,
                 subagent_scope=qualify_model_scope(agent.get("subagent_model") or ""),
                 user_meta={"agent_prompt": True},
                 scheduled=True,
                 # #1262 decision 4: the batch's timer chain depth.
                 timer_depth=turn_timer_depth,
+
+                claimed_source_ids=claimed_source_ids,
             ):
                 try:
                     event = json.loads(line)

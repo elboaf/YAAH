@@ -118,7 +118,7 @@ import { IS_LAN_PAGE } from './lanPairGate'
 import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, hubWakeSettled, remoteHubKey } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
-import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
+import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, tapeHasParkedStop, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 import { useTts, splitSentences, liveProse, spokenLine, setKokoroShaping } from './speech'
@@ -958,6 +958,12 @@ export function drainTapeEvents(
   onClaimOnly?: (seq: number) => void,
 ): void {
   const st = useAgent.getState()
+  // #1288 review round 3 (CodeRabbit, thread 8): a parked stop's done
+  // tail is the park's own sequence end, not a cancellation - the
+  // durable parked row is the truth, so the terminal clear that follows
+  // a parked stop in the SAME window must not wipe the card (the
+  // window scan is the same one the send/reconcile closures use).
+  const parkedStopWindow = tapeHasParkedStop(events)
   for (const ev of events) {
     const seq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
     if (seq !== undefined && liveDeliveredThrough && seq <= liveDeliveredThrough()) {
@@ -988,8 +994,10 @@ export function drainTapeEvents(
       // chunk lands on the tape.
       const chunk = tapeChunkForEvent(ev as AgentEvent)
       if (chunk) st.appendTape(convKey, chunk)
-      if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
-      if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+      if (syncQuestions && !(parkedStopWindow && ev.type === 'done')) {
+        st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+        st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+      }
       continue
     }
     if (seq !== undefined && onSeq && !onSeq(seq)) {
@@ -997,8 +1005,10 @@ export function drainTapeEvents(
     }
     const chunk = tapeChunkForEvent(ev as AgentEvent)
     if (chunk) st.appendTape(convKey, chunk)
-    if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
-    if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+    if (syncQuestions && !(parkedStopWindow && ev.type === 'done')) {
+      st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+      st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+    }
   }
 }
 
@@ -3504,6 +3514,12 @@ export function RemoteTranscriptDialog({
     // keeps its seat).
     let recoveredGateCallId: string | null = null
     const openedQuestionCallIds = new Set<string>()
+    // #1263 review round 2 (CodeRabbit): the remote park ends the run
+    // with `stopped` (park reason) THEN `done` - the closure sweep must
+    // not treat the done tail as a cancellation and wipe the parked
+    // card the tape recovery restored. Set when a terminal read sees a
+    // parked stop frame in its window.
+    let remoteParkedStop = false
     const workspace = remoteConversationWorkspace ?? ""
     useAgent.setState((s) => ({
       messagesByConv: {
@@ -3649,6 +3665,15 @@ export function RemoteTranscriptDialog({
         // fires on it. The tap-era remote_turn_closed / overflow
         // markers are gone with the tap.
         turnClosedCleanly = true
+        // #1288 review round 3 (CodeRabbit, thread 8): a PARKED stop is
+        // not a cancellation - the durable parked row is the truth, so
+        // the closure sweep below must not wipe the card. The live
+        // terminal frame carries the park reason itself (the tape-
+        // recovery path sets the same flag from its window scan).
+        if (ev.type === 'stopped'
+            && String((ev as { reason?: string }).reason ?? '').includes('parked')) {
+          remoteParkedStop = true
+        }
         // #1229 review round 18 (CodeRabbit major): the CONFIRMED terminal event
         // releases this send's seat directly and settles the status - with the
         // dialog unmounted the wait loop is gone; the store must not strand at
@@ -3849,6 +3874,15 @@ export function RemoteTranscriptDialog({
                 }
                 recoveredFromTape = true
                 turnClosedCleanly = true
+                // #1288 review round 3 (CodeRabbit, thread 8): a hub drop
+                // can miss the parked `stopped` frame but still read the
+                // tape - the window scan (and the recorded outcome) keep
+                // the closure sweep from wiping the parked card.
+                if (tapeHasParkedStop(tape?.events)
+                    || String((tape?.outcome as { reason?: string } | null | undefined)?.reason ?? '')
+                      .includes('parked')) {
+                  remoteParkedStop = true
+                }
                 reconciling = false
                 hubDroppedDuringSend = false
                 window.clearInterval(check)
@@ -4027,6 +4061,10 @@ export function RemoteTranscriptDialog({
                     // the (incomplete) live buffer.
                     recoveredFromTape = true
                     turnClosedCleanly = true
+                    // #1263 review round 2: a parked stop in the terminal
+                    // window keeps the restored card (the done tail that
+                    // follows is the park's own sequence end).
+                    if (tapeHasParkedStop(tape?.events)) remoteParkedStop = true
                   })
                   // #1229 review round 6: a failed fetch keeps the wait
                   // alive - the recovery cadence fires again instead of
@@ -4046,7 +4084,11 @@ export function RemoteTranscriptDialog({
       // send opened): a live question of a newer turn (a different call
       // id) survives; an answered card (deleted from the set on
       // tool_result delivery) is a no-op.
-      if (turnClosedCleanly && openedQuestionCallIds.size > 0) {
+      // #1263 review round 2 (CodeRabbit): a PARKED terminal stop is not
+      // a retirement - the remote park's stopped(park)+done sequence
+      // ends the run with the durable parked row as the truth, so the
+      // restored card and gate survive the closure sweep.
+      if (turnClosedCleanly && !remoteParkedStop && openedQuestionCallIds.size > 0) {
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
       }
       // #1229 review round 16: a gate card the recovery installed
@@ -4054,7 +4096,7 @@ export function RemoteTranscriptDialog({
       // #1245 round 21 (CodeRabbit minor): the retire runs whenever a
       // recovered card exists - a gate-only run (no question lanes
       // opened) must not strand it behind the question-set block.
-      if (turnClosedCleanly && recoveredGateCallId !== null) {
+      if (turnClosedCleanly && !remoteParkedStop && recoveredGateCallId !== null) {
         useAgent.getState().setPendingApproval((a) => (a && a.convKey === remoteKey && a.callId === recoveredGateCallId ? null : a))
         useAgent.getState().setPendingPlanApproval((pl) => (pl && pl.convKey === remoteKey && pl.callId === recoveredGateCallId ? null : pl))
         recoveredGateCallId = null
@@ -7252,9 +7294,16 @@ export function RunHubMirror() {
         // round 14, "Clear stale errors when reconciling a later
         // successful run" - a viewer who MISSED this terminal frame
         // must not keep the strip through the next run.)
-        st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
-        st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
-        st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+        // #1263 review (CodeRabbit): a PARKED stop keeps the cards -
+        // the durable parked row is the truth (mirrors the tape lane's
+        // parked-stop guard); only a genuine terminal clears here.
+        const mirrorParkedStop = ev.type === 'stopped'
+          && String((ev as { reason?: string }).reason ?? '').includes('parked')
+        if (!mirrorParkedStop) {
+          st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+          st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+          st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+        }
         // Reset the run-local placeholder BEFORE the reload: loadHistory
         // replaces the temporary row with the persisted ones, so a later
         // run in the same conversation must open a NEW row - streaming
@@ -7882,9 +7931,22 @@ export function RunHubMirror() {
             // handler runs). A mirror that missed the decision AND the
             // terminal frame must not keep showing a gate for a
             // finished run.
-            st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
-            st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
-            st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+            // #1263 review round 2 (CodeRabbit): a PARKED stop is not a
+            // retirement - the terminal event window carries the park's
+            // stopped frame, and the durable parked row is the truth:
+            // the cards survive (the tape hydration restored them).
+            // #1288 review round 3 (CodeRabbit, thread 8): the event
+            // SLICE can be empty when the cursor has passed the parked
+            // stop - the outcome (or the stopped frame's reason) still
+            // identifies the park, so the guard consults both.
+            const outcomeParked = String(
+              (outcome as { reason?: string } | null | undefined)?.reason ?? '',
+            ).includes('parked')
+            if (!tapeHasParkedStop(events) && !outcomeParked) {
+              st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+              st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+              st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
+            }
             // #1182 review round 14: the finished verdict's load carries
             // the release - the run ended, the persisted rows replace
             // the mirrored tail, and the marker prune below follows.
@@ -8000,7 +8062,19 @@ export function AgentChatLiveFollow() {
       drainSharedTape(key, res.events, after)
       // Run over: the final pull must still have cleared any card the run
       // left behind (the tape's closing events do this; belt-and-braces).
-      if (!res.running) {
+      // #1288 review round 3 (CodeRabbit, thread 8): a PARKED stop is not
+      // a retirement - the tape's terminal window carries the park, and
+      // the durable parked row is the truth (the same guard the
+      // finished-run reconciliation uses).
+      // #1288 review round 4 (CodeRabbit, thread 8 follow-up): the
+      // cursor may already be PAST the parked stop, so the event slice
+      // can be empty while the tape's terminal `outcome` still
+      // identifies the park - the guard consults the outcome too (the
+      // finished-run reconcile uses the same pair).
+      const outcomeParked = String(
+        (res.outcome as { reason?: string } | null | undefined)?.reason ?? '',
+      ).includes('parked')
+      if (!res.running && !tapeHasParkedStop(res.events) && !outcomeParked) {
         useAgent.getState().setPendingQuestion((q) =>
           q && q.convKey === String(conversationId) ? null : q,
         )
@@ -11297,9 +11371,18 @@ export function Composer({
       setSteerFlag(bufKey, false)
       appendTextDelta(bufKey, curId, '\n[stopped]')
       settleSubAgents(bufKey, curId)
-      setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
-      setPendingApproval((a) => (a && a.convKey === bufKey ? null : a))
-      setPendingPlanApproval((p) => (p && p.convKey === bufKey ? null : p))
+      // #1263 review (CodeRabbit): a `stopped` whose reason says the run
+      // PARKED a question is not a cancellation - the durable parked row
+      // is the truth and the card must survive the terminal frame (the
+      // tape's durable hydration restores it on the next poll). Only a
+      // genuine stop/cancel clears the cards here.
+      const parkedStop = String((ev as { reason?: string }).reason ?? '')
+        .includes('parked')
+      if (!parkedStop) {
+        setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
+        setPendingApproval((a) => (a && a.convKey === bufKey ? null : a))
+        setPendingPlanApproval((p) => (p && p.convKey === bufKey ? null : p))
+      }
       // Hard Stop holds the queue (#7): the queued echoes stay in the
       // transcript marked queued until the user sends or discards them.
       // No count state - the pill renders from queueEchoByConv.
@@ -11689,9 +11772,21 @@ export function Composer({
       // gate card recovered for it retires with it. Recency-scoped:
       // a card installed AFTER this read began belongs to a successor
       // run and survives (a live card without a stamp counts newer).
+      // #1263 review (CodeRabbit): a PARKED stop is not a retirement -
+      // the durable parked row is the truth and the tape hydration
+      // above restored the card; the clear must not wipe it.
       const st = useAgent.getState()
-      st.setPendingApproval((a) => (a && a.convKey === key && (a.openedAt ?? Infinity) <= resReadAt ? null : a))
-      st.setPendingPlanApproval((pl) => (pl && pl.convKey === key && (pl.openedAt ?? Infinity) <= resReadAt ? null : pl))
+      // #1263 review round 2 (CodeRabbit): the outcome alone is not the
+      // whole window - a remote-style stopped+done tail ends on `done`,
+      // so the terminal event window is checked too.
+      const parkedStop = String(
+        (res.outcome as { reason?: string } | null | undefined)?.reason ?? '',
+      ).includes('parked')
+        || tapeHasParkedStop(res.events)
+      if (!parkedStop) {
+        st.setPendingApproval((a) => (a && a.convKey === key && (a.openedAt ?? Infinity) <= resReadAt ? null : a))
+        st.setPendingPlanApproval((pl) => (pl && pl.convKey === key && (pl.openedAt ?? Infinity) <= resReadAt ? null : pl))
+      }
       // #1245 (CodeRabbit): the question-lane clear runs AFTER the
       // drain - the drain can replay a missed ask frame and
       // syncTapeQuestion would reinstall a card the live done
@@ -11700,7 +11795,14 @@ export function Composer({
       // #1245 (CodeRabbit review): identity-scoped - the clear retires
       // only the identity the drain left behind (drainedQuestionCallId);
       // a successor's card installed during the history reads survives.
-      st.setPendingQuestion((q) => (q && q.convKey === key && q.callId === drainedQuestionCallId ? null : q))
+      // #1288 review round 3 (CodeRabbit, thread 8): the parked-stop
+      // guard covers this lane too - the identity clear is belt-and-
+      // braces for the parkedStop check above (the park's own
+      // registration is already dropped, so the identity cannot match a
+      // parked card, but the guard keeps the invariant local).
+      if (!parkedStop) {
+        st.setPendingQuestion((q) => (q && q.convKey === key && q.callId === drainedQuestionCallId ? null : q))
+      }
       // #1229 review round 16 (CodeRabbit, components.tsx:10765): apply
       // the terminal OUTCOME the missed frames carried - a fatal error
       // missed live still restores its message and the Resume action

@@ -647,6 +647,19 @@ export type TapeGateAction =
   | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number; epoch?: string }
   | { op: 'clear'; convKey: string }
 
+/** #1263 review round 2 (CodeRabbit): the remote runner ends a parked
+ *  run with `stopped` (park reason) THEN `done` - a done trailing a
+ *  parked stop in the same event window is not a cancellation: the
+ *  durable parked row is the truth, so the terminal clear must not
+ *  wipe the card the parked stop kept. */
+export function tapeHasParkedStop(events: unknown): boolean {
+  if (!Array.isArray(events)) return false
+  return events.some(
+    (ev) => (ev as { type?: string })?.type === 'stopped'
+      && String((ev as { reason?: string }).reason ?? '').includes('parked'),
+  )
+}
+
 export function tapeQuestionAction(
   ev: {
     type?: string
@@ -657,12 +670,20 @@ export function tapeQuestionAction(
     result?: unknown
     chunk?: string
     message?: string
+    reason?: string
   },
   convKey: string,
 ): TapeQuestionAction | null {
   // Turn-terminal events close any card for this conversation, even one
-  // whose tool_result was lost to a crash mid-question.
+  // whose tool_result was lost to a crash mid-question. #1263 review
+  // (CodeRabbit): a `stopped` whose reason says the run PARKED a question
+  // is not a cancellation - the durable parked row is the truth, so the
+  // card survives (the tape's durable hydration restores it on reopen).
   if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+    if (ev.type === 'stopped'
+        && String((ev as { reason?: string }).reason ?? '').includes('parked')) {
+      return null
+    }
     return { op: 'clear', convKey }
   }
   if (ev.name !== 'ask_user') return null
@@ -700,6 +721,7 @@ export function gateActionForEvent(
     args?: unknown
     tape_seq?: number
     epoch?: string
+    reason?: string
   },
   convKey: string,
 ): TapeGateAction | null {
@@ -717,6 +739,12 @@ export function gateActionForEvent(
   const tapeSeq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
   const epoch = typeof ev.epoch === 'string' && ev.epoch ? ev.epoch : undefined
   if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+    // #1263 review (CodeRabbit): a parked stop keeps the gate card -
+    // the durable parked row is the truth (mirrors tapeQuestionAction).
+    if (ev.type === 'stopped'
+        && String((ev as { reason?: string }).reason ?? '').includes('parked')) {
+      return null
+    }
     return { op: 'clear', convKey }
   }
   if (ev.type === 'tool_start' && ev.name === 'exit_plan') {

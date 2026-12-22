@@ -98,12 +98,16 @@ async def _interrupted_marker(rows) -> dict | None:
 
 
 @pytest.mark.asyncio
-async def test_teardown_mid_ask_user_persists_interruption(fake_model, tmp_path):
-    """The exact conversation-23 shape: the run parks at an ask_user gate
-    and the stream dies (task cancelled, cancel_ev NOT set). The claim
-    releases (#811) AND the transcript gains an interruption marker plus
-    an answered placeholder for the abandoned call."""
-    from backend.db.database import create_conversation, get_messages
+async def test_run_ending_mid_ask_leaves_the_durable_row_not_a_marker(fake_model, tmp_path):
+    """#1263 supersedes the conversation-23 teardown shape for ask_user:
+    the run no longer BLOCKS at the ask, so a stream death mid-question
+    is not a teardown of a blocked wait - the run ENDS at the ask with
+    the durable parked_questions row as its record. The transcript gains
+    NO interruption marker and NO placeholder result row (the #1056
+    double-record discipline: the parked row IS the call's trace)."""
+    from backend.db.database import (
+        create_conversation, get_messages, get_parked_questions,
+    )
 
     cid = await create_conversation("teardown-ask repro")
     fake_model.append([
@@ -112,36 +116,30 @@ async def test_teardown_mid_ask_user_persists_interruption(fake_model, tmp_path)
         {"type": "finish"},
     ])
 
-    gen = loop.run_agent(cid, "install gentoo", str(tmp_path))
+    events = []
+    async for e in loop.run_agent(cid, "install gentoo", str(tmp_path)):
+        events.append(json.loads(e))
 
-    async def consume():
-        async for _ in gen:
-            pass
-
-    task = asyncio.create_task(consume())
-    await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
-
-    # Simulate the stream death: cancel WITHOUT setting cancel_ev.
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    # The run ended mid-question: stopped, no done, no error.
+    types = [e["type"] for e in events]
+    assert "stopped" in types
+    assert "done" not in types
+    assert not any(e["type"] == "error" for e in events)
 
     # The claim released (#811 contract still holds).
     assert not loop.agent_is_running(cid)
     # The pending answer registry cleaned up (#811 contract still holds).
     assert f"{cid}:q1" not in loop._pending_answers
 
-    # #1056: the transcript now carries the trace.
-    rows = await get_messages(cid)
-    tool_rows = [r for r in rows if r["role"] == "tool"]
-    assert len(tool_rows) == 1, rows
-    assert tool_rows[0]["tool_call_id"] == "q1"
-    payload = json.loads(tool_rows[0]["content"])
-    assert payload["answer"] is None
-    assert "interrupted" in payload["note"]
-
-    marker = await _interrupted_marker(rows)
-    assert marker is not None, f"no interruption marker in {rows}"
+    # The durable row is the record: one parked row, no interruption
+    # marker, no placeholder tool-result row.
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+    assert rows[0]["call_id"] == "q1"
+    messages = await get_messages(cid)
+    assert await _interrupted_marker(messages) is None
+    tool_rows = [r for r in messages if r["role"] == "tool"]
+    assert tool_rows == [], messages
 
 
 @pytest.mark.asyncio
@@ -215,10 +213,11 @@ async def test_natural_completion_writes_no_marker(fake_model, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_resume_after_teardown_replays_the_answered_call(fake_model, tmp_path):
-    """User-facing contract: after a teardown, the NEXT turn's replay sees
-    the abandoned call answered with the interruption note - the model is
-    told what happened instead of the call vanishing."""
+async def test_resume_after_mid_question_end_replays_not_answered(fake_model, tmp_path):
+    """User-facing contract (updated for #1263): after a run ends
+    mid-question, the NEXT turn's replay sees the abandoned call
+    answered with the not-answered placeholder - the model is told what
+    happened instead of the call vanishing."""
     from backend.db.database import create_conversation
     from backend.agent.loop import load_history
 
@@ -229,17 +228,8 @@ async def test_resume_after_teardown_replays_the_answered_call(fake_model, tmp_p
         {"type": "finish"},
     ])
 
-    gen = loop.run_agent(cid, "install gentoo", str(tmp_path))
-
-    async def consume():
-        async for _ in gen:
-            pass
-
-    task = asyncio.create_task(consume())
-    await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    async for _ in loop.run_agent(cid, "install gentoo", str(tmp_path)):
+        pass
 
     # Resume: a fresh turn replays the transcript from the DB.
     fake_model.append([
@@ -250,11 +240,12 @@ async def test_resume_after_teardown_replays_the_answered_call(fake_model, tmp_p
         pass
 
     history = await load_history(cid)
-    # The ask_user call is answered by a tool row carrying the note.
+    # The ask_user call is answered by the synthesized not-answered
+    # placeholder (_replay_rows fills unanswered tool calls).
     tool_msgs = [m for m in history if m["role"] == "tool"]
     assert tool_msgs, history
     payloads = [json.loads(m["content"]) for m in tool_msgs]
     assert any(
-        isinstance(p, dict) and "interrupted" in str(p.get("note", ""))
+        isinstance(p, dict) and "not answered" in str(p.get("note", ""))
         for p in payloads
     ), payloads

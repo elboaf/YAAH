@@ -131,7 +131,6 @@ async def test_one_batched_run_per_agent_per_drain(monkeypatch):
     # Decision 5: the scheduler's autonomous fire profile.
     assert kw["policy"] == "autonomous"
     assert kw["include_history"] is False
-    assert kw["allow_ask_user"] is False
     assert kw["scheduled"] is True
     rows = await get_agent_events(agent_row["id"])
     assert all(r["state"] == "drained" for r in rows)
