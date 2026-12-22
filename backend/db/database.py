@@ -3126,6 +3126,20 @@ async def claim_parked_row(row_id: int, answer: str | None = None) -> dict | Non
         return dict(r) if r is not None else None
 
 
+async def get_claimed_parked_row_by_id(row_id: int) -> dict | None:
+    """One STILL-`claimed` parked row by id, or None (#1292 review
+    round 4): the cancel sweep's claim read. A row whose claim was
+    already settled (answered or cancelled) reads None - the guarded
+    UPDATE below re-checks the status anyway, so a rival settle between
+    this read and the flip simply matches nothing."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM parked_questions WHERE id = ? AND status = 'claimed'",
+            (row_id,))
+        r = await cur.fetchone()
+        return dict(r) if r is not None else None
+
+
 async def get_claimed_parked_questions() -> list[dict]:
     """Every still-`claimed` parked row (#1292 review round 2) - the
     stranded-claim surface the boot recovery sweeps: a claim whose
@@ -3135,6 +3149,34 @@ async def get_claimed_parked_questions() -> list[dict]:
         cur = await db.execute(
             "SELECT * FROM parked_questions WHERE status = 'claimed' ORDER BY id")
         return [dict(r) for r in await cur.fetchall()]
+
+
+async def settle_parked_row_answered(row_id: int, resume_event_id: int | None,
+                                     answer: str | None) -> bool:
+    """ONE-statement atomic settle of a `claimed` row to `answered`
+    (#1292 review round 4): status, timestamp, event pointer AND answer
+    text land in a SINGLE UPDATE guarded on status = 'claimed'. Two
+    callers need this shape:
+
+      - the drain-claim recovery (a cancel raced the answer's settle
+        AFTER the drain's row re-read - the answer is owed its resume
+        event; the flip and the pointer stamp cannot interleave with a
+        rival cancel), and
+      - the answer task's cancellation cleanup, which must settle the
+        row `answered` ONLY when it also knows the event state - a
+        plain settle without an event is what strands the answer.
+
+    Returns True when THIS call settled it (a rival cancel that already
+    retired the row matches nothing)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE parked_questions SET status = 'answered',"
+            " answered_at = datetime('now'), resume_event_id = ?, answer = ?"
+            " WHERE id = ? AND status = 'claimed'",
+            (resume_event_id, answer, row_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def recover_claimed_parked_row(row_id: int,

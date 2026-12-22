@@ -474,7 +474,155 @@ async def test_cancelled_answer_task_settles_the_claim_without_restart(
 
     assert fired[0] is True
     row = await get_parked_question(cid, "q1")
-    # The claim settled with the stamped answer - no stranded row.
+    # Round 4 (CodeRabbit): the cleanup no longer settles `answered`
+    # without an event - that shape is invisible to the boot recovery.
+    # The row stays CLAIMED with the stamped answer, and the recovery
+    # re-produces the resume event from it (the EVENT outcome is the
+    # assertion, not only the row status).
+    assert row["status"] == "claimed"
+    assert row["answer"] == "SURVIVOR"
+    assert row["resume_event_id"] is None
+    assert await loop_mod.recover_stranded_claims() == 1
+    row = await get_parked_question(cid, "q1")
     assert row["status"] == "answered"
     assert row["answer"] == "SURVIVOR"
-    assert await loop_mod.recover_stranded_claims() == 0
+    assert row["resume_event_id"] is not None
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["id"] == row["resume_event_id"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_racing_drain_settle_preserves_the_answer(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 4 (CodeRabbit): a cancel can win the row update
+    AFTER the drain's guard re-read but BEFORE the answer task settles.
+    The plain `cancelled` settle erased the claim-stamped answer and the
+    drained event left nothing to re-drive. The cancel sweep now
+    PRESERVES a claimed row's answer: it re-produces the resume event
+    from the stamped text and settles the row `answered` atomically.
+    The EVENT outcome - not only the row status - is asserted."""
+    cid = await create_conversation("1292 cancel-races-drain")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row_id = (await dbmod.get_parked_questions(cid))[0]["id"]
+
+    # The answer task claims the row (the answer is stamped) and
+    # produces the resume event - the event is pending, the row claimed.
+    assert await dbmod.claim_parked_row(row_id, answer="RACE-WINNER") is not None
+    await scheduler_mod.produce_resume_event(
+        agent_row["id"], cid, row_id, "q1", "RACE-WINNER")
+
+    # The drain's guard re-reads the row (still `claimed`: the event is
+    # kept), THEN the rival cancel wins the row update - pinned by
+    # wrapping the guard so the cancel lands exactly between the re-read
+    # and the run's settlement.
+    real_retire = scheduler_mod._retire_cancelled_resume_events
+
+    async def _guard_then_cancel(claimed_events):
+        kept, retired = await real_retire(claimed_events)
+        loop_mod._schedule_parked_cancel(cid)
+        return kept, retired
+
+    monkeypatch.setattr(scheduler_mod, "_retire_cancelled_resume_events",
+                        _guard_then_cancel)
+
+    # The resumed run itself is stubbed (the drain's settlement is what
+    # this test pins, not the model round-trip).
+    async def _fake_run(cid_, prompt, workspace, **kw):
+        yield '{"type": "done"}'
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run)
+    scheduler_mod._draining.clear()
+
+    await scheduler_mod.drain_agent(agent_row["id"])
+
+    # Let the cancel sweep's preservation task finish.
+    for _ in range(50):
+        row = await get_parked_question(cid, "q1")
+        if row["status"] == "answered":
+            break
+        await asyncio.sleep(0.02)
+
+    assert row["status"] == "answered"
+    assert row["answer"] == "RACE-WINNER"
+
+    # The EVENT outcome: the preservation re-produced the resume event
+    # - the dedupe key (`park:{row_id}`) makes that a no-op returning the
+    # ORIGINAL event, and the row points at it: the answer's event and
+    # the row's record are the SAME event carrying the same answer text.
+    # No second event, no stranded pointer.
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert row["resume_event_id"] == resume[0]["id"]
+    assert "RACE-WINNER" in resume[0]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_task_cancel_before_production_leaves_recoverable_claim(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 4 (CodeRabbit): a cancellation BEFORE the event
+    insertion must not settle the row `answered` without an event -
+    that shape is invisible to the boot recovery (it selects `claimed`
+    rows only). The row stays CLAIMED with the stamped answer, and the
+    boot recovery re-produces the resume event and settles it. The EVENT
+    outcome is asserted, not only the row status."""
+    cid = await create_conversation("1292 task-cancel-pre-produce")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    real_produce = scheduler_mod.produce_resume_event
+    fired = [False]
+
+    async def _produce_then_die(*args, **kwargs):
+        if not fired[0]:
+            fired[0] = True
+            raise asyncio.CancelledError()
+        return await real_produce(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler_mod, "produce_resume_event",
+                        _produce_then_die)
+
+    task = asyncio.create_task(
+        loop_mod._answer_parked_row(cid, "q1", "PRE-PRODUCE"))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fired[0] is True
+    row = await get_parked_question(cid, "q1")
+    # The row is CLAIMED with the stamped answer - recoverable.
+    assert row["status"] == "claimed"
+    assert row["answer"] == "PRE-PRODUCE"
+    assert row["resume_event_id"] is None
+
+    # Boot recovery re-produces the event from the stamped text.
+    assert await loop_mod.recover_stranded_claims() == 1
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "PRE-PRODUCE"
+    assert row["resume_event_id"] is not None
+
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["state"] == "pending"
+    assert resume[0]["id"] == row["resume_event_id"]

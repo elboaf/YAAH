@@ -46,6 +46,7 @@ from backend.db.database import (
     set_events_manual_required,
     set_events_retry_after,
     settle_pending_events,
+    settle_parked_row_answered,
     settle_timer,
     unclaim_agent_events,
     update_agent as _db_update_agent,
