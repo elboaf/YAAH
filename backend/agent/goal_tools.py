@@ -174,18 +174,33 @@ async def _complete_goal_executor(
                 "agent's conversation. This chat has no pinned agent."
             )
         }
-    if not (agent.get("goal") or "").strip():
+    checked_goal = (agent.get("goal") or "")
+    if not checked_goal.strip():
         return {
             "error": (
                 "No goal to complete: the agent's goal is empty. Set one "
                 "with set_goal first."
             )
         }
-    await database.update_agent(agent["id"], {"goal_completed": 1})
+    # #1291 review (Minor): complete ONLY the goal this call checked. The
+    # owner PATCH can write a replacement goal between the read above and
+    # this write (update_agent updates by agent id only); a conditional
+    # write refuses the stale completion instead of marking the
+    # replacement goal done. enabled is never touched here.
+    if not await database.complete_goal_if_unchanged(
+        agent["id"], checked_goal
+    ):
+        return {
+            "error": (
+                "The goal changed while you were checking it (the owner "
+                "replaced it). Read the new goal and complete THAT one - "
+                "nothing was marked completed."
+            )
+        }
     # Decision 6: completion cancels pending timers with a transcript note.
     await _note_goal_change_cancels(agent["id"], "completed")
     return {
-        "goal": agent["goal"],
+        "goal": checked_goal,
         "goal_completed": True,
         "note": (
             "Goal marked completed. You stay scheduled; completed fires "

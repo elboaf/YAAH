@@ -255,8 +255,14 @@ def test_goal_mode_block_shape():
     assert "Ship the demo" in block
     assert "[in_progress][high] step one" in block
     assert "[pending][medium] step two" in block
-    for decision in ("act:", "set_followup", "ask_user", "report:"):
+    for decision in ("act:", "set_followup", "report:"):
         assert decision in block
+    # #1291 review (Minor): the ask option is GONE - a scheduled fire runs
+    # allow_ask_user=False, so offering "ask: ask_user" always led to a
+    # skip result and the owner decision never reached anyone. The open
+    # question is recorded in the report instead.
+    assert "- ask:" not in block
+    assert "record the open question in the" in block
 
 
 def test_goal_mode_block_absent_without_goal():
@@ -396,3 +402,104 @@ async def test_editor_api_round_trip_and_cancellation():
             },
         )
         assert cleared.json()["goal"] == ""
+# ------------------------------------------------- #1291 review fixes
+
+
+@pytest.mark.asyncio
+async def test_complete_goal_refuses_when_the_goal_changed():
+    """#1291 review (Minor): complete_goal marks ONLY the goal the call
+    checked. A concurrent owner edit (update_agent by id) between the
+    read and the write must not let the completion land on the
+    REPLACEMENT goal - the write is conditional on the stored text."""
+    agent = await _agent(goal="Goal A")
+    conv = agent["conversation_id"]
+    # Simulate the race: the executor reads the row, then the owner
+    # replaces the goal before the completion write runs. The conditional
+    # UPDATE (WHERE goal = ?) refuses the stale completion.
+    row = await get_agent(agent["id"])
+    checked = row["goal"]
+    await update_agent(agent["id"], {"goal": "Goal B"})
+    assert await database.complete_goal_if_unchanged(
+        agent["id"], checked
+    ) is False
+    fresh = await get_agent(agent["id"])
+    assert int(fresh["goal_completed"]) == 0  # Goal B stays open work
+    assert fresh["goal"] == "Goal B"
+
+
+@pytest.mark.asyncio
+async def test_complete_goal_tool_succeeds_on_an_unchanged_goal():
+    """The happy path keeps working: an unchanged goal completes and the
+    flag lands (enabled untouched)."""
+    agent = await _agent(goal="Ship the demo")
+    res = await _tool(COMPLETE_GOAL_TOOL, agent["conversation_id"])
+    assert "error" not in res, res
+    assert res["goal_completed"] is True
+    row = await get_agent(agent["id"])
+    assert int(row["goal_completed"]) == 1
+    assert int(row["enabled"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_goal_reset_compares_the_stored_goal_in_the_update():
+    """#1291 review (Minor): the completion reset happens INSIDE the
+    UPDATE against the stored goal - no pre-read that can go stale.
+    Sequential proof of the same semantics: a changed goal resets, a
+    same-text write does not, and an explicit goal_completed in the same
+    write wins (the completion tool's path never resets)."""
+    agent = await _agent(goal="Old goal")
+    await update_agent(agent["id"], {"goal_completed": 1})
+    # Changed text: reset.
+    row = await update_agent(agent["id"], {"goal": "New goal"})
+    assert int(row["goal_completed"]) == 0
+    # Same text: no reset.
+    await update_agent(agent["id"], {"goal_completed": 1})
+    row = await update_agent(agent["id"], {"goal": "New goal"})
+    assert int(row["goal_completed"]) == 1
+    # Explicit goal_completed alongside the goal: the explicit write wins.
+    row = await update_agent(
+        agent["id"], {"goal": "New goal", "goal_completed": 1}
+    )
+    assert int(row["goal_completed"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_enabled_only_patch_leaves_the_goal_untouched():
+    """#1291 review (Minor): the pause/resume row buttons send an
+    enabled-only PATCH. The goal joins the write only when the body
+    explicitly sends it - a cached/stale goal is never resent, so a
+    pause can never roll the goal back (which would reset completion and
+    cancel the pending timers as if the owner had edited it)."""
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.main import app
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        created = await c.post(
+            "/api/agents",
+            json={
+                "name": "goal agent",
+                "prompt": "do the thing",
+                "goal": "Keep the demo tidy",
+            },
+        )
+        assert created.status_code == 200, created.text
+        agent_id = created.json()["id"]
+        await update_agent(agent_id, {"goal_completed": 1})
+
+        # An enabled-only PATCH (no goal key in the body at all).
+        patched = await c.patch(
+            f"/api/agents/{agent_id}",
+            json={
+                "name": "goal agent",
+                "prompt": "do the thing",
+                "enabled": False,
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["goal"] == "Keep the demo tidy"
+        assert patched.json()["goal_completed"] is True
+        row = await get_agent(agent_id)
+        assert int(row["goal_completed"]) == 1

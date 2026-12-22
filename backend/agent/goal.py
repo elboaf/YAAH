@@ -65,7 +65,9 @@ def objective_tail_message(objective: str | None) -> dict | None:
 # The agent row's `goal` column (owner- or agent-written) plus the
 # conversation's durable `session_todos` checklist become ONE delimited
 # block in the fire prompt: the goal text, the progress list, and the
-# four-way decision line (act / set a timer / ask / report). Same
+# decision line (act / set a timer / report - #1291 review: no ask
+# option; a scheduled fire's ask_user always skips, so an open question
+# is recorded in the report). Same
 # explicit-prompt-text pattern as #1261's drain block - no narrow-read
 # widening (#1116). An EMPTY goal yields None: goal mode is opt-in per
 # agent and the fire prompt stays byte-identical to today without one.
@@ -119,10 +121,12 @@ def goal_mode_block(
     lines.append("Decide your next action - exactly one of:")
     lines.append("- act: keep working with your tools;")
     lines.append("- set a timer: set_followup, to come back later;")
-    lines.append("- ask: ask_user, when a decision only the owner can make "
-                 "blocks the goal;")
     lines.append("- report: end the run with a summary of what the goal "
-                 "state is.")
+                 "state is; when a decision only the owner can make "
+                 "blocks the goal, record the open question in the "
+                 "report - ask_user never waits on a scheduled fire "
+                 "(it skips with a note, so the decision would never "
+                 "reach the owner).")
     if completed:
         lines.append("")
         lines.append(GOAL_COMPLETED_NOTE)

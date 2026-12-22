@@ -3117,14 +3117,20 @@ async def api_agents_update(agent_id: str, request: Request):
         "enabled": int(body.enabled),
         # A schedule edit restarts the clock from now (never immediate).
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
-        # #1265: the editor writes the goal text. A changed or cleared
-        # goal resets goal_completed (update_agent) and cancels the
-        # agent's pending work below (decision 6).
-        "goal": body.goal.strip(),
     }
+    # #1265: the editor writes the goal text. A changed or cleared
+    # goal resets goal_completed (update_agent) and cancels the
+    # agent's pending work below (decision 6). #1291 review (Minor):
+    # the goal joins the write ONLY when the body explicitly sends it -
+    # an enabled-only partial PATCH (the pause/resume row buttons) must
+    # never resend a cached goal: a stale row would roll the goal back,
+    # and the rollback would reset completion and cancel the pending
+    # timers as if the owner had edited it.
+    if "goal" in body.model_fields_set:
+        fields["goal"] = body.goal.strip()
     record = await db_update_agent(agent_id, fields)
     old_goal = (existing.get("goal") or "")
-    if fields["goal"] != old_goal:
+    if "goal" in fields and fields["goal"] != old_goal:
         # Decision 6: editing or clearing the goal cancels the agent's
         # pending timers with a transcript note. Parked questions (#1263)
         # join the same cancellation when that surface lands - until then
@@ -3134,7 +3140,7 @@ async def api_agents_update(agent_id: str, request: Request):
 
         await _note_goal_change_cancels(
             agent_id,
-            "cleared" if not fields["goal"] else "edited",
+            "cleared" if not (fields.get("goal") or "") else "edited",
         )
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.

@@ -2659,25 +2659,57 @@ async def update_agent(agent_id: str, fields: dict) -> dict | None:
     #1265 settled decision 1: changing or clearing the goal TEXT resets
     the completion flag - a new or different goal is open work again.
     Writing goal_completed alone (the completion tool's path) never
-    resets it."""
+    resets it. #1291 review: the comparison happens INSIDE the UPDATE
+    (CASE WHEN goal != ?) against the STORED value - a pre-read here
+    could go stale between the read and the write (two concurrent
+    writers), and a stale read would keep goal_completed=1 from a
+    different goal. An explicit goal_completed in the same write wins
+    (the completion tool's path never resets)."""
     fields = {k: v for k, v in fields.items() if k in AGENT_FIELDS}
     if not fields:
         return await get_agent(agent_id)
-    if "goal" in fields:
-        existing = await get_agent(agent_id)
-        old_goal = (existing or {}).get("goal") or ""
-        if (fields.get("goal") or "") != old_goal:
-            fields["goal_completed"] = 0
-    sets = ", ".join(f"{k} = ?" for k in fields)
+    explicit_completed = "goal_completed" in fields
+    parts: list[str] = []
+    args: list = []
+    for key, value in fields.items():
+        if key == "goal" and not explicit_completed:
+            # The reset compares the STORED goal inside the UPDATE.
+            parts.append(
+                "goal = ?, goal_completed = "
+                "CASE WHEN goal != ? THEN 0 ELSE goal_completed END"
+            )
+            args.extend([value, value])
+        else:
+            parts.append(f"{key} = ?")
+            args.append(value)
+    sets = ", ".join(parts)
     async with open_db() as db:
         await db.execute(
             f"UPDATE agents SET {sets}, updated_at = datetime('now') WHERE id = ?",
-            (*fields.values(), agent_id),
+            (*args, agent_id),
         )
         await db.commit()
         cur = await db.execute("SELECT * FROM agents WHERE id = ?", (agent_id,))
         row = await cur.fetchone()
         return dict(row) if row else None
+
+
+async def complete_goal_if_unchanged(agent_id: str, goal_text: str) -> bool:
+    """Mark the goal completed ONLY while the stored goal still equals the
+    text the caller checked (#1291 review, Minor): a concurrent owner edit
+    between the read and this write would otherwise complete the
+    REPLACEMENT goal. The comparison lives in the UPDATE's WHERE clause,
+    so a stale completion refuses instead of marking wrong work done.
+    Returns True when the flag was set, False when the goal changed."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE agents SET goal_completed = 1,"
+            " updated_at = datetime('now')"
+            " WHERE id = ? AND goal = ?",
+            (agent_id, goal_text),
+        )
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def delete_agent(agent_id: str) -> bool:
