@@ -1040,6 +1040,113 @@ async def test_remote_plan_park_writes_no_row(_plan_mode, _isolate_db,
 
 
 @pytest.mark.asyncio
+async def test_remote_ask_answer_delivered_end_to_end(_isolate_db, _clean_park_reg):
+    """#1294 exemption, delivery half (PR #1288 review round 10): the
+    exemption keeps the remote park's live registration as the answer
+    surface - so the test must prove the ANSWER actually reaches a
+    consumer after the run has ended, not just that resolve_answer
+    returns True. This drives the whole chain: a remote ask parks and
+    the run ends (stopped + done), the phone's answer arrives through
+    the remote answer ENDPOINT (api_remote_device_turn_answer - the
+    route the LAN twin uses), and the registered future carries the
+    answer text out to the waiting consumer."""
+    from backend.agent import loop
+    from backend.main import api_remote_device_turn_answer, AnswerBody
+
+    session = FakeSession("host-owner")
+    _register(session)
+    host_ws = FakeSession("host-ws")
+    _register(host_ws)
+    _script_events(
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "ask_user",
+                         "arguments": json.dumps({"question": "which?"})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    )
+
+    # The run ends mid-question (park shape).
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "go", "remote:host-ws:C:/repo"))
+    events = _events(stream)
+    types = [e["type"] for e in events]
+    assert "stopped" in types and "done" in types
+
+    # Capture the registered future BEFORE answering: delivery settles
+    # it AND pops the registration (the exemption's settle-on-delivery).
+    fut = loop._pending_answers.get("731:c1")
+    assert fut is not None and not fut.done()
+
+    # The answer goes through the endpoint - the same route the LAN
+    # phone uses - and the future the park registered carries it.
+    result = await api_remote_device_turn_answer(
+        "host-owner", "731",
+        AnswerBody(call_id="c1", answer="the answer"))
+    assert result == {"ok": True}
+    assert fut.done() and fut.result() == "the answer"
+    # The records settle on delivery: no poller leak, no stale wait.
+    assert ("host-owner", "731") not in loop._remote_pending_answers
+    assert "731:c1" not in loop._pending_answers
+    assert "731:c1" not in loop._pending_answer_owners
+
+
+@pytest.mark.asyncio
+async def test_remote_plan_answer_delivered_end_to_end(_plan_mode, _isolate_db,
+                                                       _clean_park_reg):
+    """The exit_plan twin of the delivery test: the remote plan park's
+    answer reaches the waiting consumer through the remote answer
+    endpoint after the run ended, and the plan card stays readable for
+    the answering client (the owner-qualified hydration record)."""
+    from backend.agent import loop, scheduler
+    from backend.agent.config import load_config
+    from backend.agent.hub import remote_hub_key
+    from backend.main import api_remote_device_turn_answer, AnswerBody
+
+    session = FakeSession("host-owner")
+    _register(session)
+    host_ws = FakeSession("host-ws")
+    _register(host_ws)
+    _script_events(
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "p1", "type": "function",
+            "function": {"name": "exit_plan",
+                         "arguments": json.dumps({"plan": "do the thing"})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    )
+
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
+    events = _events(stream)
+    types = [e["type"] for e in events]
+    assert "stopped" in types and "done" in types
+
+    # The plan card is readable through the remote tape's hydration
+    # record while the question waits (owner-qualified key).
+    hub_key = remote_hub_key("host-owner", "731")
+    gate = scheduler.tape_snapshot(hub_key)["pending_gate"]
+    assert gate is not None and gate.get("kind") == "plan"
+
+    # Capture the registered future BEFORE answering (delivery pops it).
+    fut = loop._pending_answers.get("731:p1")
+    assert fut is not None and not fut.done()
+
+    # The approval reaches the consumer through the endpoint.
+    result = await api_remote_device_turn_answer(
+        "host-owner", "731",
+        AnswerBody(call_id="p1", answer="approve"))
+    assert result == {"ok": True}
+    assert fut.done() and fut.result() == "approve"
+    # The registration settled: no poller leak.
+    assert ("host-owner", "731") not in loop._remote_pending_answers
+    # Plan mode was NOT flipped by the raw delivery: the mode flip is
+    # the durable parked-row path's job (#1263 decision 7 has no remote
+    # row); the remote approval only settles the live registration.
+    assert load_config().get("access_mode") != "full"
+
+
+@pytest.mark.asyncio
 async def test_remote_tool_result_carries_duration():
     """#445: the remote runner measures its tool calls at the source too
     - the tool_result event (and the committed transcript row) carry
