@@ -687,7 +687,7 @@ async def produce_resume_event(
             question_text = str(q.get("question") or row["question"])
         except Exception:  # noqa: BLE001 - the raw JSON is the fallback
             question_text = row["question"]
-    context = await _parked_run_context(conversation_id)
+    context = await _parked_run_context(conversation_id, row)
     payload = (
         "# Resumed session (parked question answered)\n\n"
         "The run that asked this question ended when it parked; this "
@@ -717,15 +717,22 @@ async def produce_resume_event(
     return event
 
 
-async def _parked_run_context(conversation_id: int) -> str:
+async def _parked_run_context(conversation_id: int, row: dict | None) -> str:
     """The replayed parked-run context (#1263 ruling 2): the parked
     run's OWN messages only - not the conversation's whole lifetime -
-    rendered as explicit prompt text. Best-effort: a failed read
-    degrades to an empty block (the question + answer still resume)."""
+    rendered as explicit prompt text. #1296 bounds the read by the
+    park-time cursor stamped on the row (messages with id <= the cutoff,
+    still capped at the 80-line tail); a row without a stamp (written
+    before #1296, or a failed boundary read) falls back to the current
+    unbounded tail. Best-effort: a failed read degrades to an empty
+    block (the question + answer still resume)."""
     try:
         rows = await get_messages(conversation_id)
     except Exception:  # noqa: BLE001 - the context is an anchor, not a gate
         return ""
+    cutoff = (row or {}).get("context_cutoff_message_id")
+    if cutoff is not None:
+        rows = [r for r in rows if (r.get("id") or 0) <= int(cutoff)]
     lines: list[str] = []
     for r in rows:
         role = r.get("role") or ""

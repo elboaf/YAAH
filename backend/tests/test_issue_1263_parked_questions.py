@@ -1012,3 +1012,457 @@ async def test_mixed_parked_batch_gates_retained_oneshots_per_event(monkeypatch)
             agent_row["id"], 3, True) if e["id"] == oneshot_row["id"]]
     finally:
         cfgmod.save_config(saved)
+
+
+# ---------------------------------------------------------------------------
+# #1296: the replay context is bounded by the parked run's identity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_park_row_stamps_the_context_cutoff(_clean_park):
+    """#1296 AC 1: the park stamps the conversation's max message id at
+    park time on the row (context_cutoff_message_id)."""
+    from backend.db.database import add_message
+
+    cid = await create_conversation("1296 stamp")
+    await add_message(cid, "user", "first")
+    await add_message(cid, "assistant", "second")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    msgs = await scheduler_mod._parked_run_context(cid, row)
+    assert row["context_cutoff_message_id"] is not None
+    # The stamp is the max messages.id at park time: a fresh message
+    # after the park must NOT move it.
+    await add_message(cid, "user", "after the park")
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] == row["context_cutoff_message_id"]
+    assert row_id is not None
+
+
+@pytest.mark.asyncio
+async def test_answer_replay_excludes_post_park_messages(
+        fake_model, _clean_park, tmp_path):
+    """#1296 AC 2/4: two runs on one conversation - run A parks, run B
+    appends messages; the answer path's replayed context excludes run
+    B's messages (the parked run's OWN messages only, #1263 ruling 2)."""
+    from backend.db.database import add_message
+
+    cid = await create_conversation("1296 boundary")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "parked"
+    cutoff = row["context_cutoff_message_id"]
+    assert cutoff is not None
+
+    # Run B fires and completes AFTER the park: its messages land with
+    # ids above the cutoff.
+    await add_message(cid, "user", "run B question")
+    await add_message(cid, "assistant", "run B answer")
+
+    # The answer path's replayed context is bounded by the stamp.
+    context = await scheduler_mod._parked_run_context(cid, row)
+    assert "run B question" not in context
+    assert "run B answer" not in context
+
+    # The full answer path (endpoint -> resume event) carries the same
+    # bound: the payload never contains run B's messages.
+    r = await _answer_via_endpoint(cid, "q1", "the answer")
+    assert r.status_code == 200, r.text
+    events = await get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert "run B question" not in resume[0]["payload"]
+    assert "run B answer" not in resume[0]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_unstamped_row_falls_back_to_unbounded_tail(_clean_park):
+    """#1296 AC 3: a row without a stamp (written before #1296, or a
+    failed boundary read) never crashes - the replay falls back to the
+    current unbounded tail."""
+    from backend.db.database import add_message
+
+    cid = await create_conversation("1296 fallback")
+    await add_message(cid, "user", "old message")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    # Simulate a pre-#1296 row: drop the stamp.
+    from backend.db.database import open_db
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE parked_questions SET context_cutoff_message_id = NULL"
+            " WHERE id = ?", (row_id,))
+        await db.commit()
+    await add_message(cid, "user", "later message")
+    row = await get_parked_question(cid, "q1")
+    assert row["context_cutoff_message_id"] is None
+    context = await scheduler_mod._parked_run_context(cid, row)
+    # Unbounded tail: BOTH messages replay (no crash, no bound).
+    assert "old message" in context
+    assert "later message" in context
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_remaps_the_parked_cutoff(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round (CodeRabbit, #1296 finding): a remote turn
+    appends messages with `turn-N` string ids; the snapshot commit's id
+    reallocation used to orphan the parked cutoff stamp, and the
+    answer-time filter dropped the whole original context. The commit
+    now remaps the stamp in its transaction: the replay keeps the
+    parked run's own messages and excludes the remote turn's."""
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+    )
+
+    cid = await create_conversation("1299 remap")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    cutoff = row["context_cutoff_message_id"]
+    assert cutoff is not None
+    assert cutoff == max((m["id"] for m in await get_messages(cid)), default=0)
+
+    # A remote snapshot: the originals carry their ACTUAL host ids (the
+    # remote runner retains the host rows verbatim), and the remote turn's
+    # new message carries a `turn-N` string id (the reallocation trigger).
+    existing = await get_messages(cid)
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1299", conversation={"title": "remote"},
+        messages=[
+            {"id": m["id"], "role": m["role"], "content": m["content"]}
+            for m in existing
+        ] + [{"id": "turn-2", "role": "user", "content": "remote turn text"}])
+    assert result["ok"]
+
+    row2 = await get_parked_question(cid, "q1")
+    msgs = await get_messages(cid)
+    by_content = {m["content"]: m["id"] for m in msgs}
+    assert "parked original one" in by_content
+    # The invariant the fix guarantees: the stamp points at the anchor
+    # row's post-commit id, so the answer-time bound never orphans the
+    # original context (whatever the allocator happened to hand out -
+    # the remap and the insert share one transaction, so a coincidentally
+    # equal id is fine too).
+    assert row2["context_cutoff_message_id"] == by_content["parked original two"]
+
+    # The answer-time context: originals in, the remote turn's message out.
+    context = await scheduler_mod._parked_run_context(cid, row2)
+    assert "parked original one" in context
+    assert "parked original two" in context
+    assert "remote turn text" not in context
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_missing_anchor_rebuilds_a_safe_boundary(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round 2 (CodeRabbit): a snapshot that reallocated ids
+    (a `turn-N` string id present) but OMITS the parked cutoff's anchor
+    rows must rebuild a SAFE boundary in the same transaction - never a
+    NULL stamp. A NULL drops the answer-time filter and lets the
+    post-park snapshot messages (the remote turn's own output) ride into
+    the resumed run's context. With no pre-park row surviving, the
+    boundary is 0: the parked context is gone and the replay is EMPTY
+    (the question + answer still resume the run); post-park messages are
+    excluded."""
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+    )
+
+    cid = await create_conversation("1299 missing anchor")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    cutoff = row["context_cutoff_message_id"]
+    assert cutoff is not None
+    assert cutoff == max((m["id"] for m in await get_messages(cid)), default=0)
+
+    # The snapshot omits BOTH anchor rows and carries only the remote
+    # turn's message (the `turn-N` string id triggers the reallocation).
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1299-missing", conversation={"title": "remote"},
+        messages=[{"id": "turn-9", "role": "user", "content": "remote turn text"}])
+    assert result["ok"]
+
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] == 0, (
+        "missing-anchor reallocation must rebuild the boundary to 0, "
+        "not NULL (a NULL admits post-park messages into the replay)")
+
+    # The answer-time context: EMPTY - no pre-park row survived, so the
+    # parked context is gone; the post-park message is excluded.
+    context = await scheduler_mod._parked_run_context(cid, row2)
+    assert "remote turn text" not in context, (
+        "post-park message rode into the replayed parked context")
+    assert "parked original" not in context
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_missing_anchor_bounds_at_surviving_prepark(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round 2 (CodeRabbit): when a missing-anchor snapshot
+    still carries SOME pre-park rows (their original ids <= the old
+    cutoff), the rebuilt boundary is the highest surviving pre-park id:
+    the replay keeps exactly those rows and excludes the post-park
+    message."""
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+    )
+
+    cid = await create_conversation("1299 missing anchor, partial survive")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    old_cutoff = row["context_cutoff_message_id"]
+    msgs = await get_messages(cid)
+    first_id = msgs[0]["id"]
+
+    # The snapshot drops the ANCHOR row (the cutoff's row) but keeps the
+    # FIRST pre-park row (its integer id is a snapshot key <= the cutoff)
+    # and appends the remote turn's `turn-N` message (reallocation).
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1299-partial", conversation={"title": "remote"},
+        messages=[
+            {"id": first_id, "role": "user", "content": "parked original one"},
+            {"id": "turn-9", "role": "user", "content": "remote turn text"},
+        ])
+    assert result["ok"]
+
+    row2 = await get_parked_question(cid, "q1")
+    after = await get_messages(cid)
+    by_content = {m["content"]: m["id"] for m in after}
+    # The rebuilt boundary points at the surviving pre-park row's id -
+    # NOT NULL (unbounded), NOT the stale old cutoff.
+    assert row2["context_cutoff_message_id"] == by_content["parked original one"]
+    assert row2["context_cutoff_message_id"] != old_cutoff or by_content["parked original one"] == old_cutoff
+
+    context = await scheduler_mod._parked_run_context(cid, row2)
+    assert "parked original one" in context
+    assert "remote turn text" not in context, (
+        "post-park message rode into the replayed parked context")
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_refuses_a_reordered_snapshot_with_a_stamp(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round 3 (CodeRabbit): the reallocation hands out ids
+    in SNAPSHOT order, so a reordered snapshot places a post-park row
+    BELOW a pre-park row and the rebuilt boundary admits it into the
+    resumed run's replay. While a stamp exists the commit REFUSES the
+    misordered shape (snapshot_message_order) instead of corrupting the
+    boundary; a conversation without a stamp accepts any order, and the
+    runner's append shape stays legal with a stamp."""
+    from backend.db.database import (
+        RemoteProtocolError,
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+        get_parked_question,
+    )
+
+    cid = await create_conversation("1299 reordered snapshot")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    old_cutoff = row["context_cutoff_message_id"]
+    assert old_cutoff is not None
+
+    # The bot's exact shape: the post-park `turn-9` message positioned
+    # BEFORE the retained row. Refused, with the stamp untouched.
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    with pytest.raises(RemoteProtocolError) as excInfo:
+        await commit_remote_conversation(
+            cid, lease_token=lease["lease_token"],
+            revision=lease["revision"],
+            commit_id="c-1299-reordered", conversation={"title": "remote"},
+            messages=[
+                {"id": "turn-9", "role": "user", "content": "remote turn text"},
+                {"id": 1, "role": "user", "content": "parked original one"},
+            ])
+    assert excInfo.value.code == "snapshot_message_order"
+
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] == old_cutoff, (
+        "a refused commit must not touch the parked cutoff stamp")
+
+    # A conversation WITHOUT a stamp: the same shape commits untouched -
+    # the guard only protects stamps that exist.
+    cid2 = await create_conversation("1299 no stamp")
+    conv2 = await get_conversation(cid2)
+    lease2 = await acquire_remote_edit_lease(
+        cid2, _revision_token(conv2["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid2, lease_token=lease2["lease_token"],
+        revision=lease2["revision"],
+        commit_id="c-1299-unstamped", conversation={"title": "remote"},
+        messages=[
+            {"id": "turn-9", "role": "user", "content": "remote turn text"},
+            {"id": 1, "role": "user", "content": "plain message"},
+        ])
+    assert result["ok"]
+
+    # The append shape stays legal WITH a stamp: retained rows in order,
+    # then the turn-N append (the normal remote-runner snapshot).
+    cid3 = await create_conversation("1299 append shape legal")
+    await add_message(cid3, "user", "parked original one")
+    await add_message(cid3, "assistant", "parked original two")
+    await loop_mod._park_question_row(cid3, "q1", {"question": "Q?"})
+    conv3 = await get_conversation(cid3)
+    lease3 = await acquire_remote_edit_lease(
+        cid3, _revision_token(conv3["remote_revision_counter"]), "holder")
+    result3 = await commit_remote_conversation(
+        cid3, lease_token=lease3["lease_token"],
+        revision=lease3["revision"],
+        commit_id="c-1299-append", conversation={"title": "remote"},
+        messages=[
+            {"id": 1, "role": "user", "content": "parked original one"},
+            {"id": 2, "role": "assistant", "content": "parked original two"},
+            {"id": "turn-9", "role": "user", "content": "remote turn text"},
+        ])
+    assert result3["ok"]
+    row3 = await get_parked_question(cid3, "q1")
+    by_content = {m["content"]: m["id"] for m in await get_messages(cid3)}
+    assert row3["context_cutoff_message_id"] == by_content["parked original two"]
+    context3 = await scheduler_mod._parked_run_context(cid3, row3)
+    assert "parked original one" in context3
+    assert "remote turn text" not in context3
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_refuses_an_idless_message_with_a_stamp(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round 4 (CodeRabbit): an ID-less message is a
+    post-park row by definition - the allocator hands it a FRESH host
+    id, so it can never be a retained pre-park row. With a stamped
+    cutoff the order guard treats it as post-park and REFUSES it
+    positioned before a pre-park row: otherwise `[{id: None}, {id: 1}]`
+    with cutoff 2 reallocates to ids 3 and 4, the rebuilt boundary
+    (4) admits the post-park ID-less message into the resumed run's
+    replay. A conversation WITHOUT a stamp still accepts ID-less rows
+    (nothing to preserve)."""
+    from backend.db.database import (
+        RemoteProtocolError,
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+        get_parked_question,
+        release_remote_edit_lease,
+    )
+
+    cid = await create_conversation("1299 idless with stamp")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    old_cutoff = row["context_cutoff_message_id"]
+    assert old_cutoff is not None
+    assert old_cutoff == max(m["id"] for m in await get_messages(cid))
+
+    existing = await get_messages(cid)
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    # The bot's exact shape: an ID-less message BEFORE the pre-park row.
+    with pytest.raises(RemoteProtocolError) as excInfo:
+        await commit_remote_conversation(
+            cid, lease_token=lease["lease_token"],
+            revision=lease["revision"],
+            commit_id="c-1299-idless", conversation={"title": "remote"},
+            messages=[
+                {"id": None, "role": "user", "content": "post-park idless"},
+                {"id": existing[1]["id"], "role": "user",
+                 "content": "parked original one"},
+            ])
+    assert excInfo.value.code == "snapshot_message_order"
+
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] == old_cutoff, (
+        "a refused commit must not touch the parked cutoff stamp")
+
+    # The append shape stays legal WITH a stamp: the ID-less row lands
+    # AFTER the pre-park rows (the normal append order). The refused
+    # commit rolled its transaction back, but the lease was acquired in
+    # its own earlier transaction and survives - release it, then
+    # re-acquire for the second commit.
+    await release_remote_edit_lease(cid, lease["lease_token"])
+    conv_fresh = await get_conversation(cid)
+    lease_fresh = await acquire_remote_edit_lease(
+        cid, _revision_token(conv_fresh["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease_fresh["lease_token"],
+        revision=_revision_token(conv_fresh["remote_revision_counter"]),
+        commit_id="c-1299-idless-append", conversation={"title": "remote"},
+        messages=[
+            {"id": 1, "role": "user", "content": "parked original one"},
+            {"id": 2, "role": "assistant", "content": "parked original two"},
+            {"id": None, "role": "user", "content": "appended idless"},
+        ])
+    assert result["ok"]
+    row3 = await get_parked_question(cid, "q1")
+    by_content = {m["content"]: m["id"] for m in await get_messages(cid)}
+    assert row3["context_cutoff_message_id"] == by_content["parked original two"]
+    context3 = await scheduler_mod._parked_run_context(cid, row3)
+    assert "parked original one" in context3
+    assert "appended idless" not in context3, (
+        "post-park ID-less message rode into the replayed parked context")
+
+    # A conversation WITHOUT a stamp: ID-less rows commit untouched.
+    cid2 = await create_conversation("1299 idless unstamped")
+    conv2 = await get_conversation(cid2)
+    lease2 = await acquire_remote_edit_lease(
+        cid2, _revision_token(conv2["remote_revision_counter"]), "holder")
+    result2 = await commit_remote_conversation(
+        cid2, lease_token=lease2["lease_token"],
+        revision=lease2["revision"],
+        commit_id="c-1299-idless-unstamped", conversation={"title": "remote"},
+        messages=[
+            {"id": None, "role": "user", "content": "plain idless"},
+            {"id": 1, "role": "user", "content": "plain message"},
+        ])
+    assert result2["ok"]
