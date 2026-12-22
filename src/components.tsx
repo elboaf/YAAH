@@ -957,6 +957,12 @@ export function drainTapeEvents(
   onClaimOnly?: (seq: number) => void,
 ): void {
   const st = useAgent.getState()
+  // #1288 review round 3 (CodeRabbit, thread 8): a parked stop's done
+  // tail is the park's own sequence end, not a cancellation - the
+  // durable parked row is the truth, so the terminal clear that follows
+  // a parked stop in the SAME window must not wipe the card (the
+  // window scan is the same one the send/reconcile closures use).
+  const parkedStopWindow = tapeHasParkedStop(events)
   for (const ev of events) {
     const seq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
     if (seq !== undefined && liveDeliveredThrough && seq <= liveDeliveredThrough()) {
@@ -987,8 +993,10 @@ export function drainTapeEvents(
       // chunk lands on the tape.
       const chunk = tapeChunkForEvent(ev as AgentEvent)
       if (chunk) st.appendTape(convKey, chunk)
-      if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
-      if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+      if (syncQuestions && !(parkedStopWindow && ev.type === 'done')) {
+        st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+        st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+      }
       continue
     }
     if (seq !== undefined && onSeq && !onSeq(seq)) {
@@ -996,8 +1004,10 @@ export function drainTapeEvents(
     }
     const chunk = tapeChunkForEvent(ev as AgentEvent)
     if (chunk) st.appendTape(convKey, chunk)
-    if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
-    if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+    if (syncQuestions && !(parkedStopWindow && ev.type === 'done')) {
+      st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+      st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
+    }
   }
 }
 
@@ -3654,6 +3664,15 @@ export function RemoteTranscriptDialog({
         // fires on it. The tap-era remote_turn_closed / overflow
         // markers are gone with the tap.
         turnClosedCleanly = true
+        // #1288 review round 3 (CodeRabbit, thread 8): a PARKED stop is
+        // not a cancellation - the durable parked row is the truth, so
+        // the closure sweep below must not wipe the card. The live
+        // terminal frame carries the park reason itself (the tape-
+        // recovery path sets the same flag from its window scan).
+        if (ev.type === 'stopped'
+            && String((ev as { reason?: string }).reason ?? '').includes('parked')) {
+          remoteParkedStop = true
+        }
         // #1229 review round 18 (CodeRabbit major): the CONFIRMED terminal event
         // releases this send's seat directly and settles the status - with the
         // dialog unmounted the wait loop is gone; the store must not strand at
@@ -11710,7 +11729,14 @@ export function Composer({
       // #1245 (CodeRabbit review): identity-scoped - the clear retires
       // only the identity the drain left behind (drainedQuestionCallId);
       // a successor's card installed during the history reads survives.
-      st.setPendingQuestion((q) => (q && q.convKey === key && q.callId === drainedQuestionCallId ? null : q))
+      // #1288 review round 3 (CodeRabbit, thread 8): the parked-stop
+      // guard covers this lane too - the identity clear is belt-and-
+      // braces for the parkedStop check above (the park's own
+      // registration is already dropped, so the identity cannot match a
+      // parked card, but the guard keeps the invariant local).
+      if (!parkedStop) {
+        st.setPendingQuestion((q) => (q && q.convKey === key && q.callId === drainedQuestionCallId ? null : q))
+      }
       // #1229 review round 16 (CodeRabbit, components.tsx:10765): apply
       // the terminal OUTCOME the missed frames carried - a fatal error
       // missed live still restores its message and the Resume action

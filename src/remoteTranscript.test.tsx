@@ -997,4 +997,66 @@ describe('remote turn composer (#110)', () => {
     expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '18')]).toBe('idle')
     vi.useRealTimers()
   }, 40000)
+
+  // #1288 review round 3 (CodeRabbit, thread 8): the remote park ends the
+  // run with stopped(park) THEN done. The tape recovery restores the
+  // card (it joins the send's opened set); the confirmed closure must
+  // NOT treat the done tail as a cancellation and wipe it.
+  it('a parked remote stop + done tail keeps the recovered question card', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    // Live tape parked on a question: the recovery hydrates the card.
+    getRemoteDeviceTape.mockResolvedValue({
+      running: true,
+      offset: 0,
+      events: [],
+      pending_question: { call_id: 'rq-park', args: { question: 'Which option?', options: [] } },
+    })
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    const key18 = remoteHubKey('host-a', '19')
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="19" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: key18 })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    await waitFor(() => {
+      expect(getRemoteDeviceTape.mock.calls.length).toBeGreaterThanOrEqual(1)
+    }, { timeout: 25000 })
+    await waitFor(() => {
+      const q = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '19')]
+      expect(q?.callId).toBe('rq-park')
+    }, { timeout: 25000 })
+    // The park's terminal sequence lands on the hub: stopped(park) then
+    // done. The closure sweep must keep the recovered card.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key18, event: { type: 'stopped', reason: 'question parked - run ended' } })
+    })
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key18, event: { type: 'done' } })
+    })
+    await waitFor(() => {
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '19')]).toBe('idle')
+    }, { timeout: 25000 })
+    // Give the closure sweep a beat, then assert the card survived.
+    await new Promise((r) => setTimeout(r, 50))
+    expect(useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '19')]).toMatchObject({ callId: 'rq-park' })
+    vi.useRealTimers()
+  }, 40000)
 })

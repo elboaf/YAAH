@@ -237,3 +237,46 @@ describe('tapeHasParkedStop (#1263 review round 2: stopped+done parks)', () => {
     expect(tapeHasParkedStop([{ type: 'done' }])).toBe(false)
   })
 })
+
+// #1288 review round 3 (CodeRabbit, thread 8): the CONSUMER paths the
+// pure-reducer tests missed - a parked stop's done tail must not wipe
+// the card through the tape drain that replays the terminal window.
+describe('drainTapeEvents (#1288 review round 3: parked cards survive the done tail)', () => {
+  beforeEach(() => {
+    tapePages = []
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.resetModules()
+  })
+
+  it('a parked stopped frame keeps the card through the real drain', async () => {
+    vi.resetModules()
+    const { useAgent } = await import('./store')
+    useAgent.setState({
+      conversationId: 42,
+      pendingQuestions: {},
+      pendingApprovals: {},
+      pendingPlanApprovals: {},
+    })
+    const { drainTapeEvents } = await import('./components')
+    // The park window replays through the real drain: the ask installs
+    // the card, and the parked stopped frame (the run's terminal) must
+    // NOT clear it - the durable parked row is the truth.
+    drainTapeEvents(
+      '42',
+      [
+        { type: 'tool_start', name: 'ask_user', call_id: 'q1',
+          args: { question: 'Ship it?', options: [] }, tape_seq: 1 },
+        { type: 'stopped', reason: 'question parked - run ended', tape_seq: 2 },
+      ] as never,
+      (seq) => useAgent.getState().claimTapeSeq('42', seq),
+      true,
+    )
+    expect(useAgent.getState().pendingQuestions['42']).toMatchObject({
+      callId: 'q1',
+      convKey: '42',
+    })
+  })
+})
