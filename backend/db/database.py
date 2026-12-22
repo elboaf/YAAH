@@ -2153,13 +2153,28 @@ async def commit_remote_conversation(
             # original context at answer time. The stamp is remapped ONLY
             # when its anchor row was reallocated (the cutoff id appears
             # as a snapshot key); a cutoff whose row survived with its id
-            # keeps its value; a cutoff whose anchor row is GONE from the
-            # snapshot NULLs - the answer-time read then falls back to its
-            # unbounded tail (the surviving snapshot rows), never an empty
-            # context and never the post-park messages (CodeRabbit review:
-            # the old code left the stale stamp when the anchor was missing
-            # from a reallocated snapshot, dropping the whole context).
+            # keeps its value. When the anchor row is GONE from the
+            # snapshot, the stamp is rebuilt to a SAFE boundary, never
+            # NULLed: a NULL stamp drops the answer-time filter and lets
+            # post-park snapshot messages (the remote turn's own output)
+            # ride into the resumed run's context (CodeRabbit review,
+            # round 2). Surviving pre-park rows (old id <= old cutoff)
+            # bound the replay at the highest remapped id among them; if
+            # NO pre-park row survived, the boundary is 0 - the parked
+            # context is gone, and post-park messages must never
+            # fabricate it (empty context; the question + answer still
+            # resume the run). NULL stays reserved for the pre-#1296
+            # unbounded-tail fallback.
             incoming_ids = {str(m.get("id")) for m in messages if m.get("id") is not None}
+            # Snapshot rows that kept their ORIGINAL integer id (they were
+            # inserted as-is because keep_ids held for them): the
+            # safe-boundary candidates when a cutoff anchor went missing.
+            # A reallocated row's original id lives in id_remap; a kept
+            # row's id is its own.
+            kept_ids = {
+                int(m["id"]) for m in messages
+                if m.get("id") is not None and str(m.get("id")).isdigit()
+            }
             cur = await db.execute(
                 "SELECT id, context_cutoff_message_id FROM parked_questions"
                 " WHERE conversation_id = ? AND status = 'parked'"
@@ -2174,15 +2189,29 @@ async def commit_remote_conversation(
                         " WHERE id = ?",
                         (id_remap[str(old_cutoff)], prow["id"]),
                     )
-                elif str(old_cutoff) not in incoming_ids:
-                    # Anchor row absent from a reallocated snapshot: the
-                    # old stamp numbers ids that no longer exist. NULL it -
-                    # the answer-time read falls back to its unbounded tail.
-                    await db.execute(
-                        "UPDATE parked_questions SET context_cutoff_message_id = NULL"
-                        " WHERE id = ?",
-                        (prow["id"],),
-                    )
+                    continue
+                if str(old_cutoff) in incoming_ids:
+                    continue  # anchor kept its id: the stamp is still exact
+                # Anchor absent from a reallocated snapshot: rebuild the
+                # boundary from the surviving pre-park rows - kept original
+                # ids at or below the old cutoff, plus any reallocated
+                # pre-park row's new id.
+                surviving = (
+                    [i for i in kept_ids if i <= old_cutoff]
+                    + [new_id for old_id, new_id in id_remap.items()
+                       if old_id.isdigit() and int(old_id) <= old_cutoff]
+                )
+                if surviving:
+                    new_cutoff = max(surviving)
+                else:
+                    # No pre-park row survived the snapshot: the context is
+                    # gone. 0 excludes every surviving (post-park) row.
+                    new_cutoff = 0
+                await db.execute(
+                    "UPDATE parked_questions SET context_cutoff_message_id = ?"
+                    " WHERE id = ?",
+                    (new_cutoff, prow["id"]),
+                )
         await db.execute(
             "UPDATE conversations SET updated_at = datetime('now'),"
             " remote_revision_counter = remote_revision_counter + 1,"

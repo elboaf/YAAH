@@ -805,16 +805,17 @@ async def test_snapshot_commit_remaps_the_parked_cutoff(
 
 
 @pytest.mark.asyncio
-async def test_snapshot_commit_missing_anchor_nulls_the_cutoff(
+async def test_snapshot_commit_missing_anchor_rebuilds_a_safe_boundary(
         fake_model, _clean_park, tmp_path):
-    """#1299 review round (CodeRabbit, missing-anchor case): a snapshot
-    that reallocated ids (a `turn-N` string id present) but OMITS the
-    parked cutoff's anchor rows must NULL the stamp in the same
-    transaction. The old code left the stale stamp, and the answer-time
-    filter (id <= cutoff) dropped the whole surviving context. A NULL
-    stamp falls back to the unbounded tail - the surviving snapshot rows
-    - never an empty context, and never the post-park messages (the
-    snapshot IS the whole transcript after the commit)."""
+    """#1299 review round 2 (CodeRabbit): a snapshot that reallocated ids
+    (a `turn-N` string id present) but OMITS the parked cutoff's anchor
+    rows must rebuild a SAFE boundary in the same transaction - never a
+    NULL stamp. A NULL drops the answer-time filter and lets the
+    post-park snapshot messages (the remote turn's own output) ride into
+    the resumed run's context. With no pre-park row surviving, the
+    boundary is 0: the parked context is gone and the replay is EMPTY
+    (the question + answer still resume the run); post-park messages are
+    excluded."""
     from backend.db.database import (
         _revision_token,
         acquire_remote_edit_lease,
@@ -845,13 +846,68 @@ async def test_snapshot_commit_missing_anchor_nulls_the_cutoff(
     assert result["ok"]
 
     row2 = await get_parked_question(cid, "q1")
-    assert row2["context_cutoff_message_id"] is None, (
-        "stale cutoff survived a missing-anchor reallocation")
+    assert row2["context_cutoff_message_id"] == 0, (
+        "missing-anchor reallocation must rebuild the boundary to 0, "
+        "not NULL (a NULL admits post-park messages into the replay)")
 
-    # The answer-time context: unbounded fallback over the surviving
-    # snapshot rows - non-empty, and it is exactly the snapshot.
+    # The answer-time context: EMPTY - no pre-park row survived, so the
+    # parked context is gone; the post-park message is excluded.
     context = await scheduler_mod._parked_run_context(cid, row2)
-    assert context, "missing-anchor case replayed an empty context"
-    assert "remote turn text" in context
+    assert "remote turn text" not in context, (
+        "post-park message rode into the replayed parked context")
+    assert "parked original" not in context
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_missing_anchor_bounds_at_surviving_prepark(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round 2 (CodeRabbit): when a missing-anchor snapshot
+    still carries SOME pre-park rows (their original ids <= the old
+    cutoff), the rebuilt boundary is the highest surviving pre-park id:
+    the replay keeps exactly those rows and excludes the post-park
+    message."""
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+    )
+
+    cid = await create_conversation("1299 missing anchor, partial survive")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    old_cutoff = row["context_cutoff_message_id"]
     msgs = await get_messages(cid)
-    assert [m["content"] for m in msgs] == ["remote turn text"]
+    first_id = msgs[0]["id"]
+
+    # The snapshot drops the ANCHOR row (the cutoff's row) but keeps the
+    # FIRST pre-park row (its integer id is a snapshot key <= the cutoff)
+    # and appends the remote turn's `turn-N` message (reallocation).
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1299-partial", conversation={"title": "remote"},
+        messages=[
+            {"id": first_id, "role": "user", "content": "parked original one"},
+            {"id": "turn-9", "role": "user", "content": "remote turn text"},
+        ])
+    assert result["ok"]
+
+    row2 = await get_parked_question(cid, "q1")
+    after = await get_messages(cid)
+    by_content = {m["content"]: m["id"] for m in after}
+    # The rebuilt boundary points at the surviving pre-park row's id -
+    # NOT NULL (unbounded), NOT the stale old cutoff.
+    assert row2["context_cutoff_message_id"] == by_content["parked original one"]
+    assert row2["context_cutoff_message_id"] != old_cutoff or by_content["parked original one"] == old_cutoff
+
+    context = await scheduler_mod._parked_run_context(cid, row2)
+    assert "parked original one" in context
+    assert "remote turn text" not in context, (
+        "post-park message rode into the replayed parked context")
