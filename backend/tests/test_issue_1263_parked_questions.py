@@ -982,12 +982,31 @@ async def test_mixed_parked_batch_gates_retained_oneshots_per_event(monkeypatch)
         # (This batch's only kept arrival is the one-shot, so the
         # gating assertion above is the per-event check.)
 
+        # Round 9 (CodeRabbit): age the horizon into the PAST before
+        # the scan assertion. A fresh 1440-minute retry_after has not
+        # expired, so the un-gated scan would exclude the row anyway -
+        # the assertion must prove the GATE excludes it, not the
+        # unexpired horizon.
+        from backend.db.database import open_db
+
+        async with open_db() as db:
+            await db.execute(
+                "UPDATE agent_events SET retry_after = "
+                "datetime('now', '-1 minute') WHERE id = ?",
+                (oneshot_row["id"],),
+            )
+            await db.commit()
+
         # The automatic one-shot scan NEVER re-admits it, whatever the
-        # horizon says - the gate does not expire.
+        # horizon says - the gate does not expire. (With the horizon
+        # now past due, only the manual_required gate can still
+        # exclude it.)
         assert not [e for e in await get_pending_events(
             agent_row["id"], 3, True) if e["id"] == oneshot_row["id"]]
 
-        # A manual one-shot rearm re-admits it.
+        # A manual one-shot rearm re-admits it: clear_events_retry_park
+        # clears both the gate and the horizon, and the aged row is
+        # selectable again.
         await clear_events_retry_park(agent_row["id"], oneshot_only=True)
         assert [e for e in await get_pending_events(
             agent_row["id"], 3, True) if e["id"] == oneshot_row["id"]]
