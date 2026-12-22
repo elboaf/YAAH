@@ -1483,6 +1483,52 @@ def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | 
 _remote_pending_answers: set[tuple[str, str]] = set()
 
 
+async def recover_stranded_claims() -> int:
+    """#1292 review round 2 (CodeRabbit): boot-time recovery for
+    stranded `claimed` rows. A process death or task cancellation
+    between the claim commit and the settle flip left the row
+    `claimed` with no resume event and no recovery path - every later
+    answer refused it (the claim guards `parked` only) and the cancel
+    sweep skipped it too.
+
+    The claim stamps the answer text in the SAME statement, so a
+    stranded row is fully re-drivable: re-produce its resume event from
+    the stamped answer, then settle the row `answered` with the event
+    pointer. The event's dedupe key (`park:{row_id}`) makes a
+    double-produced event a no-op row, so a concurrent live settle of
+    the same row cannot double-resume. Best-effort per row; returns the
+    number of rows recovered."""
+    from backend.db.database import (
+        get_claimed_parked_questions,
+        recover_claimed_parked_row,
+    )
+
+    rows = await get_claimed_parked_questions()
+    recovered = 0
+    for r in rows:
+        agent_id = r.get("agent_id")
+        try:
+            if agent_id:
+                from backend.agent.scheduler import produce_resume_event
+                event = await produce_resume_event(
+                    agent_id, r["conversation_id"], r["id"],
+                    r["call_id"], r.get("answer") or "",
+                )
+                event_id = event.get("id")
+            else:
+                # A plain interactive chat's question never produced an
+                # event; the stamped answer settles it on its own.
+                event_id = None
+            if await recover_claimed_parked_row(r["id"], resume_event_id=event_id):
+                recovered += 1
+        except Exception:  # noqa: BLE001 - one bad row never blocks the sweep
+            logging.exception(
+                "stranded-claim recovery failed for parked row %s", r["id"])
+    if recovered:
+        log.warning("recovered %d stranded claimed parked row(s)", recovered)
+    return recovered
+
+
 async def _answer_parked_row(
     conversation_id: int, call_id: str, answer: str,
 ) -> bool:
@@ -1543,8 +1589,8 @@ async def _answer_parked_row(
     # submissions: the loser returns False here and never reaches the
     # producer (its answer text would otherwise land beside a deduped
     # event carrying the winner's payload).
-    claimed = await claim_parked_row(row["id"])
-    if not claimed:
+    claimed = await claim_parked_row(row["id"], answer=answer)
+    if claimed is None:
         return False
     # Claimed-but-never-settled is a stranded park, so the settlement is
     # guaranteed even if the producer raises: the row flips to `answered`
@@ -1881,7 +1927,12 @@ def _schedule_parked_cancel(conversation_id: int) -> None:
         async def _settle() -> None:
             rows = await get_parked_questions(conversation_id)
             for r in rows:
-                if r["status"] == "parked":
+                # `claimed` rows cancel too (#1292 review round 2): a
+                # cancel that lands while an answer is mid-flight (after
+                # the claim, before its settle) must retire the row -
+                # settle_parked_question is guarded on
+                # ('parked', 'claimed'), so the sweep matches both.
+                if r["status"] in ("parked", "claimed"):
                     await settle_parked_question(r["id"], "cancelled")
 
         loop = asyncio.get_running_loop()

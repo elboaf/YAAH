@@ -48,6 +48,20 @@ async def lifespan(app: FastAPI):
     _repair = await repair_bare_model_scopes()
     if _repair.get("repaired") or _repair.get("error"):
         log.info("model-scope repair: %s", _repair)
+    # #1292 review round 2 (CodeRabbit): sweep stranded `claimed` parked
+    # rows - a claim whose process died or whose task was cancelled
+    # between the claim and the settle flip. The claim stamped the
+    # answer text, so each stranded row's resume event is re-produced
+    # from it. Best-effort: a failed sweep never blocks boot (a later
+    # boot retries).
+    from backend.agent.loop import recover_stranded_claims
+
+    try:
+        _stranded = await recover_stranded_claims()
+        if _stranded:
+            log.info("stranded-claim recovery: %d row(s)", _stranded)
+    except Exception as e:  # noqa: BLE001
+        log.warning("stranded-claim recovery failed: %s", e)
     # #364 one-time residue pass: removes the dead isolation design's
     # chat worktrees and merged run/wip branches, once per database (the
     # marker row is recorded in the DB, so it can never run twice).

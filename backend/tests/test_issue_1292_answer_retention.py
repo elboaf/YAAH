@@ -227,3 +227,129 @@ async def test_claim_lost_to_concurrent_cancel_returns_false(
     assert row["answer"] is None
     events = await dbmod.get_agent_events(agent_row["id"])
     assert not [e for e in events if e["source"] == "ask_answer"]
+
+
+@pytest.mark.asyncio
+async def test_claim_stamps_answer_and_recovery_reproduces_the_event(
+    fake_model, _clean_park, tmp_path
+):
+    """Review round 2 (CodeRabbit): an interruption BETWEEN the claim
+    commit and the settle flip leaves a stranded `claimed` row. The
+    claim stamps the answer text in the SAME statement, so the boot
+    recovery can re-produce the resume event from it and settle the
+    row - the stranded park is no longer a dead end."""
+    cid = await create_conversation("1292 stranded")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    rows = await dbmod.get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+    row_id = rows[0]["id"]
+
+    # Simulate the interruption: the claim lands WITH the answer text,
+    # then the process dies before the settle flip (no event produced).
+    claimed = await dbmod.claim_parked_row(row_id, answer="SURVIVOR")
+    assert claimed is not None and claimed["answer"] == "SURVIVOR"
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "claimed" and row["answer"] == "SURVIVOR"
+    events = await dbmod.get_agent_events(agent_row["id"])
+    assert not [e for e in events if e["source"] == "ask_answer"]
+
+    # The boot recovery re-produces the event from the stamped text.
+    recovered = await loop_mod.recover_stranded_claims()
+    assert recovered == 1
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "SURVIVOR"
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["id"] == row["resume_event_id"]
+    assert "## Answer\nSURVIVOR" in resume[0]["payload"]
+
+    # A second sweep is a no-op: the row is no longer claimed.
+    assert await loop_mod.recover_stranded_claims() == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_claim_settles_the_claimed_row(
+    fake_model, _clean_park
+):
+    """Review round 2 (CodeRabbit): a cancellation landing AFTER the
+    claim retires the row - the cancel sweep matches `claimed` rows
+    too, so a mid-flight cancel is no longer skipped."""
+    cid = await create_conversation("1292 cancel-claimed")
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", "/tmp"):
+        pass
+
+    rows = await dbmod.get_parked_questions(cid)
+    assert rows[0]["status"] == "parked"
+    assert await dbmod.claim_parked_row(rows[0]["id"], answer="x") is not None
+
+    # The cancel sweep's settle loop, verbatim: claimed rows cancel.
+    for r in await dbmod.get_parked_questions(cid):
+        if r["status"] in ("parked", "claimed"):
+            assert await dbmod.settle_parked_question(r["id"], "cancelled") is True
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "cancelled"
+    assert row["answer"] is None
+
+
+@pytest.mark.asyncio
+async def test_interruption_after_claim_settles_without_stranding(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 2 (CodeRabbit): a cancellation that fires BETWEEN
+    the claim and the settle flip does not strand the row - the
+    answer's settle still runs against the claimed row (the flip guard
+    admits it), the answer lands, and a later recovery sweep finds
+    nothing. The rival cancel's guarded flip loses."""
+    cid = await create_conversation("1292 interrupted")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    real_settle = dbmod.settle_parked_question
+
+    async def _cancel_between_claim_and_settle(row_id, status, **kw):
+        # The rival cancel races in first - but the row is already
+        # `claimed` and this flip is guarded, so whoever reaches the
+        # flip first wins it.
+        if kw.get("answer") == "RIVAL":
+            await real_settle(row_id, "cancelled")
+        return await real_settle(row_id, status, **kw)
+
+    monkeypatch.setattr(dbmod, "settle_parked_question",
+                        _cancel_between_claim_and_settle)
+
+    # The answer path claims (stamping its text), then a rival cancel
+    # flips first; the answer's own settle still runs on the claimed row.
+    result = await loop_mod._answer_parked_row(cid, "q1", "ANSWER")
+    assert result is True
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "ANSWER"
+    # No stranded claim: a later sweep has nothing to recover.
+    assert await loop_mod.recover_stranded_claims() == 0

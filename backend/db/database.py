@@ -3084,20 +3084,62 @@ async def get_parked_questions(conversation_id: int) -> list[dict]:
         return [dict(r) for r in await cur.fetchall()]
 
 
-async def claim_parked_row(row_id: int) -> bool:
+async def claim_parked_row(row_id: int, answer: str | None = None) -> dict | None:
     """Flip a parked row to `claimed` (#1292 review) - the guarded
     winner of a concurrent-answer race, taken BEFORE the resume event
     is produced. The claim pins one submission as the row's answer:
     competing answers and cancellations both match nothing here, and
     the eventual settlement stamps the claimer's answer text beside the
     event its own payload built - the retained text and the resume
-    payload can never come from different submissions. True when THIS
-    call claimed it."""
+    payload can never come from different submissions.
+
+    The winning flip STAMPS the answer text in the SAME statement
+    (#1292 review round 2): an interruption between the claim and the
+    settle leaves a RECOVERABLE claim - the stranded row already
+    carries the answer, so the boot recovery can re-produce its resume
+    event without the text. Returns the claimed row, or None when this
+    call lost the race."""
     async with open_db() as db:
         cur = await db.execute(
-            "UPDATE parked_questions SET status = 'claimed'"
+            "UPDATE parked_questions SET status = 'claimed', answer = ?"
             " WHERE id = ? AND status = 'parked'",
-            (row_id,),
+            (answer, row_id),
+        )
+        await db.commit()
+        if cur.rowcount == 0:
+            return None
+        cur = await db.execute(
+            "SELECT * FROM parked_questions WHERE id = ?", (row_id,))
+        r = await cur.fetchone()
+        return dict(r) if r is not None else None
+
+
+async def get_claimed_parked_questions() -> list[dict]:
+    """Every still-`claimed` parked row (#1292 review round 2) - the
+    stranded-claim surface the boot recovery sweeps: a claim whose
+    process died (or whose task was cancelled) between the claim commit
+    and the settle flip."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM parked_questions WHERE status = 'claimed' ORDER BY id")
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def recover_claimed_parked_row(row_id: int,
+                                     resume_event_id: int | None = None) -> bool:
+    """Settle a stranded `claimed` row to `answered` WITHOUT touching
+    `answer` or `answered_at` (#1292 review round 2): the boot recovery
+    re-produces the resume event from the stamped answer first, and
+    only a successfully produced event settles the row - stamping the
+    event pointer the recovery just created. Guarded on
+    status = 'claimed' only - a row a live answerer is concurrently
+    settling is left to that settle."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE parked_questions SET status = 'answered',"
+            " resume_event_id = ?"
+            " WHERE id = ? AND status = 'claimed'",
+            (resume_event_id, row_id),
         )
         await db.commit()
         return cur.rowcount > 0
@@ -3123,8 +3165,11 @@ async def settle_parked_question(row_id: int, status: str,
                 (status, resume_event_id, answer, row_id),
             )
         else:
+            # `answer` clears on a cancelled flip (#1292 review round 2:
+            # the claim stamps text mid-flight; a cancelled row keeps the
+            # old invariant - its answer is NULL).
             cur = await db.execute(
-                "UPDATE parked_questions SET status = ?"
+                "UPDATE parked_questions SET status = ?, answer = NULL"
                 " WHERE id = ? AND status IN ('parked', 'claimed')",
                 (status, row_id),
             )
