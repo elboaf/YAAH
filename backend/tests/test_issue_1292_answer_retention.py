@@ -1099,21 +1099,33 @@ async def test_competing_answer_losing_does_not_drop_the_winner_registration(
     rival_read_done = asyncio.Event()
     rival_read_status = [None]
     attempt_reads = [0]
+    rival_task = [None]  # armed right after the rival task is created
 
     async def _gated_get(conversation_id, call_id):
         row = await real_get(conversation_id, call_id)
         attempt_reads[0] += 1
-        if attempt_reads[0] == 2:
-            # The rival's read: record what it saw, confirm it at the
-            # barrier (the winner waits for THIS event before its
-            # claim runs), then stall here until the winner's claim
-            # commits - the rival can never read `claimed` and bail
-            # at the status check before it registers.
+        if rival_task[0] is not None and asyncio.current_task() is rival_task[0]:
+            # The rival's read - IDENTITY-gated (round 12): the read
+            # COUNT cannot tell the attempts apart. Both tasks race
+            # their real_get, and under load the rival's read can
+            # resolve FIRST - then "read #2" is the WINNER's read, and
+            # gating it stalls the winner INSIDE the read on rival_go,
+            # which only the winner's own claim commit releases: a
+            # deadlock the 30s barrier timeout reports as a flake. The
+            # task identity pins the gate to the rival's read whichever
+            # resolves first; the barrier ordering is unchanged (the
+            # winner's claim waits for rival_read_done, which the
+            # rival's read sets before it stalls here). Record what the
+            # rival saw, confirm it at the barrier, then stall until
+            # the winner's claim commits - the rival can never read
+            # `claimed` and bail at the status check before it
+            # registers.
             rival_read_status[0] = row["status"] if row else None
             rival_read_done.set()
             await rival_go.wait()
-        # Reads 3+ (the producer's row re-read inside the
-        # winner's claim-to-produce window) pass through ungated.
+        # Every other read (the winner's, and the producer's row
+        # re-read inside the winner's claim-to-produce window) passes
+        # through ungated.
         return row
 
     # The patch seam is the database module's attribute: the
@@ -1166,6 +1178,10 @@ async def test_competing_answer_losing_does_not_drop_the_winner_registration(
         loop_mod._answer_parked_row(cid, "q1", "WINNER"))
     rival = asyncio.create_task(
         loop_mod._answer_parked_row(cid, "q1", "RIVAL"))
+    # Synchronous assignment BEFORE the test's first await: neither
+    # task's coroutine has run yet (create_task only schedules), so
+    # the identity gate is armed before either read starts.
+    rival_task[0] = rival
 
     # Mid-flight shape, pinned BEFORE the pair resolves: the
     # winner's claim committed and stalls inside the claim call,
