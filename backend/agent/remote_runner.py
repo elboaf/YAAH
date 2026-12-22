@@ -752,11 +752,11 @@ async def _run_claimed(
                             )
                         except _ParkedQuestion as pq:
                             # #1263: the question parked - the run ends
-                            # mid-question (the parked row is the durable
-                            # truth). Drop the in-memory registration (the
-                            # local run body's handler owes the same drop;
-                            # this catch never reaches it) and settle the
-                            # turn as a clean stop.
+                            # mid-question. The registration drop is a
+                            # no-op for this remote park (the #1294
+                            # exemption keeps the live future as the
+                            # answer surface); settle the turn as a clean
+                            # stop.
                             _drop_park_registration(pq)
                             # #1263 review (CodeRabbit): the pre-park
                             # progress (user message, tool results) must

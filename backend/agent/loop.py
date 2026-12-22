@@ -1599,6 +1599,22 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
             )
             return None
         if delivered:
+            # #1294 exemption: a REMOTE park has no durable row - the
+            # registered future IS the question. Settle the in-memory
+            # records here (the run that made them has already ended, so
+            # no teardown will): drop the future, its ownership record,
+            # the hydration note and the backend-truth pair. Without
+            # this the pair leaks and the poller reports the parked
+            # conversation forever.
+            owner = _pending_answer_owners.pop(key, None)
+            if owner is not None:
+                _pending_answers.pop(key, None)
+                clear_pending_question(conversation_id, call_id, owner)
+                # The exemption's live surface settles with the answer:
+                # the backend-truth pair leaves too, or the poller
+                # reports a parked conversation forever.
+                _remote_pending_answers.discard((owner,
+                                                 str(conversation_id)))
             return True
         # Confirmed not-delivered. Re-check under the deadline: the delivery
         # round trip itself consumed time, and 'did not deliver' must mean
@@ -1726,18 +1742,29 @@ class _ParkedQuestion(Exception):
 def _drop_park_registration(pq: "_ParkedQuestion") -> None:
     """Drop the in-memory registration a park made: the future, its
     ownership record, the hydration note and the remote-owned pair.
-    The durable row is the truth from here on, and a stale registration
-    would let the answer's LIVE path resolve a question whose row stays
-    `parked` (and a leaked remote pair keeps the backend-truth poller
-    reporting the conversation as parked forever). Shared by the local
-    run body's handler and the remote runner's park catch - both end the
-    run at the park and both owe the drop."""
+    Locally the durable row is the truth from here on, and a stale
+    registration would let the answer's LIVE path resolve a question
+    whose row stays `parked`.
+
+    REMOTE parks are the exception (#1294 exemption ruling): the park
+    wrote NO durable row, so this registration IS the live answer
+    surface - the future and its records STAY. Dropping them would
+    leave an unpersisted question with no future to answer, and the
+    backend-truth poller must keep reporting the conversation as
+    parked while the question waits. The remote answer and cancel
+    paths settle the registration itself (resolve_answer /
+    _schedule_parked_cancel); what remains is the leak guard for a
+    question that is never answered."""
     key = f"{pq.conversation_id}:{pq.call_id}"
+    if pq.owner_id is not None:
+        # Exemption: the durable row never existed, so the registration
+        # stays. The backend-truth poller reads _remote_pending_answers -
+        # the pair stays while the question waits; resolve_answer
+        # settles it on the live delivery.
+        return
     _pending_answers.pop(key, None)
     _pending_answer_owners.pop(key, None)
     clear_pending_question(pq.conversation_id, pq.call_id, pq.owner_id)
-    if pq.owner_id is not None:
-        _remote_pending_answers.discard((pq.owner_id, str(pq.conversation_id)))
 
 
 async def _park_question_row(
@@ -1869,27 +1896,32 @@ async def _ask_user(
         str(claimed_source_ids[0])
         if claimed_source_ids else None
     )
-    row_id = await _park_question_row(
-        conversation_id, call_id, args, owner_id=owner_id,
-        origin_source_id=origin_source_id,
-    )
-    if row_id is None:
-        # #1263 review (CodeRabbit): the durable write FAILED. Reporting
-        # a clean park anyway would strand the question - no row to
-        # answer and no live wait (the run ends mid-question), so a
-        # later answer 409s. Retry once; still failing, raise (the run
-        # body's error path), never a successful park. REMOTE exception:
-        # a remote conversation's opaque id has no local conversations
-        # row, so the insert fails by design until owner-qualified
-        # persistence lands (#1263 review, the remote-persistence
-        # finding) - a remote park stays best-effort and ends cleanly.
-        if owner_id is not None:
-            log.warning(
-                "remote park write failed (best-effort until owner-qualified "
-                "persistence lands) conv=%s call=%s",
-                conversation_id, call_id,
-            )
-        else:
+    # #1263 owner ruling (decision 7 amendment, #1294 exemption, PR
+    # #1288 review round 9): remote-owned parks are an EXEMPTION - the
+    # durable row is local-conversation-scoped and there is no owner-
+    # qualified persistence, so a remote park writes NO row at all.
+    # The write is skipped by design, not left to fail best-effort: a
+    # remote conversation's opaque id can COINCIDE with a local
+    # conversation's numeric id, and the blind insert would then park
+    # the question against an unrelated local conversation - answerable
+    # from the wrong chat. The in-memory registration below IS the live
+    # answer surface for remote parks: the answer endpoint resolves the
+    # registered future while the registration stands (the run ends
+    # mid-question; a question that outlives the run stays unanswerable
+    # by design - the exemption trades crash recovery for correctness).
+    row_id = None
+    if owner_id is None:
+        row_id = await _park_question_row(
+            conversation_id, call_id, args, owner_id=owner_id,
+            origin_source_id=origin_source_id,
+        )
+        if row_id is None:
+            # #1263 review (CodeRabbit): the durable write FAILED.
+            # Reporting a clean park anyway would strand the question -
+            # no row to answer and no live wait (the run ends mid-
+            # question), so a later answer 409s. Retry once; still
+            # failing, raise (the run body's error path), never a
+            # successful park.
             row_id = await _park_question_row(
                 conversation_id, call_id, args, owner_id=owner_id,
                 origin_source_id=origin_source_id,
@@ -1899,19 +1931,23 @@ async def _ask_user(
                     "parked question write failed twice "
                     f"(conv={conversation_id} call={call_id})"
                 )
-    # #1263 review (CodeRabbit): Stop can land DURING the insert above -
-    # the cancel sweep may have read before the row committed, settling
-    # nothing and leaving the row `parked` for a run the user stopped.
-    # Re-check after the commit: a set cancel settles the row here.
-    if cancel_ev is not None and cancel_ev.is_set():
-        from backend.db.database import settle_parked_question
+        # #1263 review (CodeRabbit): Stop can land DURING the insert
+        # above - the cancel sweep may have read before the row
+        # committed, settling nothing and leaving the row `parked` for
+        # a run the user stopped. Re-check after the commit: a set
+        # cancel settles the row here.
+        if cancel_ev is not None and cancel_ev.is_set():
+            from backend.db.database import settle_parked_question
 
-        await settle_parked_question(row_id, "cancelled")
+            await settle_parked_question(row_id, "cancelled")
     # Register the in-memory wait + hydration record exactly like the
     # live-wait shape, so a client that is watching sees the card and
     # the answer endpoint reports the conversation as parked. The wait
     # is NEVER awaited: the run ends mid-question right after this
-    # returns, and the parked row is the durable truth from here on.
+    # returns. Locally the parked row is the durable truth from here
+    # on; for a REMOTE park (the exemption, above) this registration IS
+    # the only truth - it is kept until an answer or cancel resolves
+    # it (see the remote branch below).
     key = f"{conversation_id}:{call_id}"
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _pending_answers[key] = fut
@@ -1927,11 +1963,11 @@ async def _ask_user(
     # double-record discipline).
     _track_tool_end(conversation_id, call_id)
     # The run ENDS mid-question: raise the dedicated park signal. The
-    # run body catches it and settles the turn as a clean stop (the
-    # parked row is the durable truth); the generator's finally
-    # releases the claim and drops the in-memory wait. The owner_id
-    # rides the exception so the handler can drop the remote pair too
-    # (the _wait_answer finally's discipline, without the wait).
+    # run body catches it and settles the turn as a clean stop. The
+    # owner_id rides the exception so the handler can branch: a LOCAL
+    # park drops the registration (the parked row is the truth); a
+    # REMOTE park KEEPS it (the exemption - the live future is the
+    # answer surface until an answer or cancel settles it).
     raise _ParkedQuestion(conversation_id, call_id, row_id, owner_id=owner_id)
 
 
@@ -2850,29 +2886,27 @@ async def _exit_plan(
     # ask_user's (one behaviour, no dead parameter): the plan is written
     # as a durable parked_questions row (kind "plan") and the run ENDS
     # mid-plan; the approval arrives later through the answer path.
-    row_id = await _park_question_row(
-        conversation_id, call_id, {"plan": plan, "kind": "plan"},
-        origin_source_id=(
-            str(claimed_source_ids[0]) if claimed_source_ids else None
-        ),
-    )
-    # #1263 review round 2 (CodeRabbit): the same failed-write discipline
-    # as _ask_user - reporting a clean park when the durable write failed
-    # strands the plan (no row to approve, no live wait: the run ends
-    # mid-plan and a later approval 409s). Retry once; still failing,
-    # raise (the run's error path), never a clean park. REMOTE exception
-    # (identical to _ask_user's): a remote conversation's opaque id has
-    # no local conversations row, so the insert fails by design until
-    # owner-qualified persistence lands - a remote plan park stays
-    # best-effort and ends cleanly.
-    if row_id is None:
-        if owner_id is not None:
-            log.warning(
-                "remote plan park write failed (best-effort until "
-                "owner-qualified persistence lands) conv=%s call=%s",
-                conversation_id, call_id,
-            )
-        else:
+    # #1263 owner ruling (decision 7 amendment, #1294 exemption): remote
+    # plan parks write NO durable row - the exemption is identical to
+    # _ask_user's (see its comment): the blind insert against the local
+    # conversations FK can collide with an unrelated local conversation
+    # when the opaque remote id matches a numeric local id. The
+    # in-memory registration below is the live answer surface.
+    row_id = None
+    if owner_id is None:
+        row_id = await _park_question_row(
+            conversation_id, call_id, {"plan": plan, "kind": "plan"},
+            origin_source_id=(
+                str(claimed_source_ids[0]) if claimed_source_ids else None
+            ),
+        )
+        # #1263 review round 2 (CodeRabbit): the same failed-write
+        # discipline as _ask_user - reporting a clean park when the
+        # durable write failed strands the plan (no row to approve, no
+        # live wait: the run ends mid-plan and a later approval 409s).
+        # Retry once; still failing, raise (the run's error path), never
+        # a clean park.
+        if row_id is None:
             # #1288 review round 3 (CodeRabbit, thread 11): the retry must
             # carry the SAME origin the first write was given - omitting it
             # lets the helper's newest-pending fallback stamp a newer

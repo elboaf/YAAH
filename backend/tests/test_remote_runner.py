@@ -122,6 +122,24 @@ def _clean_remote():
     _SCRIPTED_TURNS.clear()
 
 
+@pytest.fixture
+def _clean_park_reg():
+    """Drop the loop's park-registration state around tests that park
+    (the exemption keeps the remote registration live by design)."""
+    from backend.agent import loop
+
+    def _clear():
+        loop._pending_answers.clear()
+        loop._pending_answer_owners.clear()
+        loop._pending_question_args.clear()
+        loop._remote_pending_answers.clear()
+        loop._run_loops.clear()
+
+    _clear()
+    yield
+    _clear()
+
+
 @pytest.fixture(autouse=True)
 def _patch_model(monkeypatch):
     """Serve scripted model streams; the runner imports model_client lazily."""
@@ -937,6 +955,88 @@ async def test_remote_ask_user_park_ends_run_cleanly(_isolate_db):
     types = [e["type"] for e in events]
     assert "stopped" in types
     assert "done" in types
+
+
+@pytest.mark.asyncio
+async def test_remote_park_writes_no_row_and_answers_live(_isolate_db, _clean_park_reg):
+    """#1294 exemption ruling (PR #1288 review round 9): a remote park
+    writes NO parked_questions row - the blind insert against the local
+    conversations FK can collide with an unrelated LOCAL conversation
+    when the opaque remote id matches a numeric local id. The live
+    in-memory registration is the answer surface instead: resolve_answer
+    settles the registered future and drops the records (no leak in the
+    backend-truth set)."""
+    from backend.agent import loop
+    from backend.db.database import get_parked_questions
+
+    session = FakeSession("host-owner")
+    _register(session)
+    host_ws = FakeSession("host-ws")
+    _register(host_ws)
+    _script_events(
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "ask_user",
+                         "arguments": json.dumps({"question": "which?"})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    )
+
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "go", "remote:host-ws:C:/repo"))
+    events = _events(stream)
+    assert "stopped" in [e["type"] for e in events]
+
+    # No durable row was written - not for "731", and not for a local
+    # conversation whose numeric id coincides with the remote one.
+    assert await get_parked_questions("731") == []
+    assert await get_parked_questions(731) == []
+
+    # The live registration stands and the answer path resolves it.
+    key = "731:c1"
+    fut = loop._pending_answers.get(key)
+    assert fut is not None and not fut.done()
+    verdict = await loop.resolve_answer("731", "c1", "the answer")
+    assert verdict is True
+    assert fut.done() and fut.result() == "the answer"
+    # The registration is settled: no leak in the backend-truth set.
+    assert ("host-owner", "731") not in loop._remote_pending_answers
+
+
+@pytest.mark.asyncio
+async def test_remote_plan_park_writes_no_row(_plan_mode, _isolate_db,
+                                               _clean_park_reg):
+    """#1294 exemption ruling: the remote exit_plan park writes NO row
+    either (same collision reasoning as ask_user) and the live plan
+    registration answers through resolve_answer."""
+    from backend.agent import loop
+    from backend.db.database import get_parked_questions
+
+    session = FakeSession("host-owner")
+    _register(session)
+    host_ws = FakeSession("host-ws")
+    _register(host_ws)
+    _script_events(
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "p1", "type": "function",
+            "function": {"name": "exit_plan",
+                         "arguments": json.dumps({"plan": "do the thing"})},
+        }]},
+        {"type": "finish", "reason": "tool_calls"},
+    )
+
+    stream = await _collect(run_remote_turn(
+        "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
+    events = _events(stream)
+    assert "stopped" in [e["type"] for e in events]
+
+    assert await get_parked_questions("731") == []
+    assert await get_parked_questions(731) == []
+    key = "731:p1"
+    fut = loop._pending_answers.get(key)
+    assert fut is not None and not fut.done()
+    verdict = await loop.resolve_answer("731", "p1", "approve")
+    assert verdict is True
 
 
 @pytest.mark.asyncio
