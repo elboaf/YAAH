@@ -2018,9 +2018,21 @@ async def _park_question_row(
             add_parked_question,
             get_agent_for_conversation,
             get_db,
+            get_messages,
         )
         agent = await get_agent_for_conversation(conversation_id)
         agent_id = (agent or {}).get("id")
+        # #1296: stamp the park-time message boundary so the answer-time
+        # replay is bounded to the parked run's own messages (#1263
+        # ruling 2). Best-effort: a failed read leaves the stamp NULL and
+        # the replay falls back to the current unbounded tail.
+        cutoff: int | None = None
+        try:
+            rows = await get_messages(conversation_id)
+            if rows:
+                cutoff = max(int(r["id"]) for r in rows)
+        except Exception:  # noqa: BLE001 - the boundary is a hint
+            cutoff = None
         # #1263 review round 2 (CodeRabbit): the arrival event whose
         # drain produced this park is recorded, so the answer's resume
         # event inherits the grant's shape (a paused agent's one-shot-only
@@ -2054,6 +2066,7 @@ async def _park_question_row(
             call_id,
             json.dumps(args, ensure_ascii=False, default=str),
             origin_source_id=origin_source_id,
+            context_cutoff_message_id=cutoff,
         )
         return row["id"]
     except Exception as e:  # noqa: BLE001 - the park record is durable, not fatal
