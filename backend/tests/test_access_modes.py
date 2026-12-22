@@ -628,65 +628,6 @@ async def test_parked_plan_losing_settlement_after_the_read(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_parked_plan_losing_settlement_after_the_read(tmp_path, monkeypatch):
-    """Review round 7 (CodeRabbit): the race the previous test did not
-    exercise. A concurrent settlement wins AFTER _answer_parked_row
-    read the still-`parked` row - the guarded UPDATE then matches
-    nothing. The loser must return False and leave the global mode
-    untouched: no `full` save, no pending-mode change published."""
-    from backend.agent import config as cfgmod
-    from backend.db import database as dbmod
-    from backend.db.database import (
-        create_conversation, get_parked_question, open_db,
-    )
-
-    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "cfg-race2.json")
-
-    cfgmod.save_config({"access_mode": "plan"})
-    loop._pending_mode_changes.clear()
-    cid = await create_conversation("t-exit-plan-race2")
-
-    # A parked kind-"plan" row with no agent (interactive shape).
-    async with open_db() as db:
-        cur = await db.execute(
-            "INSERT INTO parked_questions"
-            " (conversation_id, call_id, question, status)"
-            " VALUES (?, ?, ?, 'parked')",
-            (cid, "race3", json.dumps({"kind": "plan", "question": "go?"})),
-        )
-        await db.commit()
-        row_id = cur.lastrowid
-
-    # Interleave: the answer path reads the parked row, and ONLY THEN a
-    # concurrent cancellation settles it - the guarded UPDATE inside the
-    # settlement loses the row.
-    real_settle = dbmod.settle_parked_question
-    real_get = dbmod.get_parked_question
-    interleaved = [False]
-
-    async def _race_after_read(conversation_id, call_id):
-        row = await real_get(conversation_id, call_id)
-        if row is not None and not interleaved[0]:
-            interleaved[0] = True
-            assert await real_settle(row["id"], "cancelled") is True
-        return row
-
-    monkeypatch.setattr(dbmod, "get_parked_question", _race_after_read)
-    monkeypatch.setattr(loop, "save_config",
-                        lambda *a, **k: pytest.fail("mode saved on the losing answer"))
-    monkeypatch.setattr(loop, "note_access_mode_change",
-                        lambda *a, **k: pytest.fail("pending-mode change on the losing answer"))
-
-    assert await loop._answer_parked_row(cid, "race3", "approve") is False
-    assert interleaved[0] is True  # the race actually fired
-    assert cfgmod.load_config()["access_mode"] == "plan"
-    assert loop._pending_mode_changes.get(0, {}).get("mode") != "full"
-
-    row = await get_parked_question(cid, "race3")
-    assert row["status"] == "cancelled"
-
-
-@pytest.mark.asyncio
 async def test_exit_plan_unit_paths(tmp_path, monkeypatch):
     """Unit: calling outside plan mode is an error; a blank plan is
     rejected; in plan mode the call PARKS (raises _ParkedQuestion) and
