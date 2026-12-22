@@ -446,6 +446,10 @@ and resolves on answer (flip to `answered`, enqueue a resume event)
 or run cancel (flip to `cancelled`). It dies with its conversation
 (FK cascade). A resumed run replays the parked run's own messages -
 the one place the fixed profile's fresh-context rule yields.
+The durable row is local-conversation-scoped: a park on a REMOTE
+turn (ask_user or exit_plan) stays in-memory only - no durable row,
+no crash recovery - and the live answer path resolves it while the
+run is parked (#1294 exemption ruling).
 _Avoid_: deferred question (the super-issue's feature name; the
 mechanic word in code and glossary is park); timeout (there is none -
 indefinite wait is the settled posture)
