@@ -978,6 +978,10 @@ export interface ScheduledAgent {
   workspace: string
   name: string
   prompt: string
+  /** #1265: the durable goal ('' = goal mode inactive). */
+  goal: string
+  /** #1265: the goal's completion flag (the complete_goal tool writes it). */
+  goal_completed: boolean
   schedule_type: AgentScheduleType
   schedule_spec: AgentScheduleSpec
   schedule_text: string
@@ -1004,11 +1008,14 @@ export interface AgentsPayload {
 
 /** The edit/create form payload — the dialogue edits the whole record.
  *  #1139: approval_policy / say_mode / memory_enabled / allow_ask_user /
- *  retention are retired from the payload — the API rejects them (400). */
+ *  retention are retired from the payload — the API rejects them (400).
+ *  #1265: goal_completed is server-owned (the complete_goal tool writes
+ *  it; the editor never does) — it stays out of the body. */
 export type AgentBody = Omit<
   ScheduledAgent,
   'id' | 'schedule_spec' | 'schedule_text' | 'running' | 'instructions' | 'chat_title' |
-    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status'
+    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status' |
+    'goal_completed'
 > & { schedule_spec: AgentScheduleSpec }
 
 export const listAgents = () => api<AgentsPayload>('/api/agents')

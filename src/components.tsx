@@ -6205,6 +6205,10 @@ export function AgentForm({
   const [subagentTouched, setSubagentTouched] = useState(false)
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
+  // #1265: the durable goal. '' = goal mode inactive. The editor writes
+  // the goal text; a changed or cleared goal resets completion and
+  // cancels pending timers (backend, decision 6).
+  const [goal, setGoal] = useState(agent?.goal ?? '')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   // Model list across every configured provider, grouped per provider for the
@@ -6295,6 +6299,9 @@ export function AgentForm({
         // fields would 400 (the API forbids extra fields).
         notify_on_success: notify,
         enabled,
+        // #1265: the goal text ('' = goal mode inactive). goal_completed
+        // is server-owned and never sent (extra=forbid would reject it).
+        goal: goal.trim(),
       }
       const saved = agent ? await updateAgent(agent.id, body) : await addAgent(body)
       await refreshAgents()
@@ -6330,6 +6337,21 @@ export function AgentForm({
           className={`w-full ${agentInputCls} min-h-[64px] resize-y`}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
+        />
+      </label>
+      {/* #1265: goal mode. Empty = inactive (the fire prompt stays as it
+          is today). A non-empty goal rides every scheduled fire as the
+          delimited Goal mode block: goal + todo-list progress + the
+          act / timer / ask / report decision line. */}
+      <label className="block">
+        <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">
+          Goal — optional durable goal every fire reads (empty = off)
+        </span>
+        <textarea
+          className={`w-full ${agentInputCls} min-h-[48px] resize-y`}
+          value={goal}
+          onChange={(e) => setGoal(e.target.value)}
+          placeholder="e.g. keep the demo workspace tidy and report weekly"
         />
       </label>
       <div className="flex flex-wrap items-end gap-2">
@@ -6773,6 +6795,7 @@ function agentToBody(a: ScheduledAgent, enabled: boolean): AgentBody {
     subagent_model: a.subagent_model,
     notify_on_success: a.notify_on_success,
     enabled,
+    goal: a.goal ?? '',
   }
 }
 

@@ -57,3 +57,74 @@ def objective_tail_message(objective: str | None) -> dict | None:
         "</untrusted_objective>"
     )
     return {"role": "user", "content": content}
+
+
+# ---------------------------------------------------------------------------
+# #1265: goal mode - the fire prompt's delimited Goal mode block.
+#
+# The agent row's `goal` column (owner- or agent-written) plus the
+# conversation's durable `session_todos` checklist become ONE delimited
+# block in the fire prompt: the goal text, the progress list, and the
+# four-way decision line (act / set a timer / ask / report). Same
+# explicit-prompt-text pattern as #1261's drain block - no narrow-read
+# widening (#1116). An EMPTY goal yields None: goal mode is opt-in per
+# agent and the fire prompt stays byte-identical to today without one.
+# ---------------------------------------------------------------------------
+
+GOAL_MODE_OPEN = "<goal_mode>"
+GOAL_MODE_CLOSE = "</goal_mode>"
+
+GOAL_COMPLETED_NOTE = (
+    "The goal below is marked COMPLETED. Do not resume it as open work. "
+    "Report its status briefly and end the run - a completed goal is a "
+    "cheap no-op report until a new goal is set."
+)
+
+
+def goal_mode_block(
+    goal: str,
+    todos: list[dict] | None = None,
+    completed: bool = False,
+) -> str | None:
+    """The delimited Goal mode block, or None when there is no goal.
+
+    `todos` is the durable session_todos list (content/status/priority
+    per item) - the progress block (#1265 grill ruling 2: no new progress
+    store; TodoWrite owns the list, this block only renders it).
+    `completed` renders the goal as done: the agent stays scheduled and
+    the fire becomes a cheap no-op report (decision 5).
+    """
+    goal = (goal or "").strip()
+    if not goal:
+        return None
+    lines = [GOAL_MODE_OPEN]
+    lines.append("Goal (durable, owner- or agent-set):")
+    if completed:
+        lines.append("[COMPLETED] " + goal)
+    else:
+        lines.append(goal)
+    lines.append("")
+    lines.append("Progress (the session todo list - keep it current with "
+                 "TodoWrite as you work):")
+    if todos:
+        lines.extend(
+            f"- [{t.get('status', 'pending')}][{t.get('priority', 'medium')}] "
+            f"{t.get('content', '')}"
+            for t in todos
+        )
+    else:
+        lines.append("(no progress recorded yet - call TodoWrite to record "
+                     "the first step)")
+    lines.append("")
+    lines.append("Decide your next action - exactly one of:")
+    lines.append("- act: keep working with your tools;")
+    lines.append("- set a timer: set_followup, to come back later;")
+    lines.append("- ask: ask_user, when a decision only the owner can make "
+                 "blocks the goal;")
+    lines.append("- report: end the run with a summary of what the goal "
+                 "state is.")
+    if completed:
+        lines.append("")
+        lines.append(GOAL_COMPLETED_NOTE)
+    lines.append(GOAL_MODE_CLOSE)
+    return "\n".join(lines)

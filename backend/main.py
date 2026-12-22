@@ -2603,6 +2603,9 @@ async def _agent_view(agent: dict) -> dict:
         "enabled": bool(agent.get("enabled")),
         "memory_enabled": bool(agent.get("memory_enabled")),
         "allow_ask_user": bool(agent.get("allow_ask_user")),
+        # #1265: goal mode surfaces to the editor / API clients as JSON
+        # booleans, like the other SQLite-int columns above.
+        "goal_completed": bool(agent.get("goal_completed")),
         "notify_on_success": bool(agent.get("notify_on_success")),
         "retention": int(agent.get("retention") or 0),
         # #296: fire-time speech policy surfaces to the editor verbatim.
@@ -2638,6 +2641,12 @@ class AgentBody(BaseModel):
     subagent_model: str = ""
     notify_on_success: bool = False
     enabled: bool = True
+    # #1265: goal mode. '' (the default) = goal mode inactive - the fire
+    # prompt stays byte-identical to today. The user (editor) and the
+    # agent (set_goal tool) both write this text; a changed or cleared
+    # goal resets goal_completed (database.update_agent) and cancels the
+    # agent's pending timers and parked questions (decision 6).
+    goal: str = ""
 
 
 # ---- #1182: the run event hub's WebSocket surface -------------------------
@@ -3013,6 +3022,9 @@ async def api_agents_add(request: Request):
         "enabled": int(body.enabled),
         "conversation_id": conv_id,
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
+        # #1265: the goal column starts as the editor's text ('' = goal
+        # mode inactive); goal_completed starts 0 (schema default).
+        "goal": body.goal.strip(),
     })
     await scheduler_mod.ensure_scheduled()
     return await _agent_view(record)
@@ -3105,8 +3117,25 @@ async def api_agents_update(agent_id: str, request: Request):
         "enabled": int(body.enabled),
         # A schedule edit restarts the clock from now (never immediate).
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
+        # #1265: the editor writes the goal text. A changed or cleared
+        # goal resets goal_completed (update_agent) and cancels the
+        # agent's pending work below (decision 6).
+        "goal": body.goal.strip(),
     }
     record = await db_update_agent(agent_id, fields)
+    old_goal = (existing.get("goal") or "")
+    if fields["goal"] != old_goal:
+        # Decision 6: editing or clearing the goal cancels the agent's
+        # pending timers with a transcript note. Parked questions (#1263)
+        # join the same cancellation when that surface lands - until then
+        # there is no parked-question table to cancel, and the hook stays
+        # timers-only (no silent no-op pretending otherwise).
+        from backend.agent.goal_tools import _note_goal_change_cancels
+
+        await _note_goal_change_cancels(
+            agent_id,
+            "cleared" if not fields["goal"] else "edited",
+        )
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
         await update_conversation(existing["conversation_id"], title=record["name"])

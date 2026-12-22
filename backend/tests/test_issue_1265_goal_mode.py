@@ -1,0 +1,363 @@
+"""Goal mode (issue #1265) - the acceptance criteria settled in the grill
+round:
+
+- goal round-trip: editor (POST/PATCH /api/agents) and the goal tool write
+  the row; the view reads it back.
+- completion resets on goal change (decision 1).
+- completion cancels timers with a transcript note (decision 6).
+- decision-prompt shape: the delimited Goal mode block is present with a
+  goal, absent without (byte-identical fire prompt otherwise).
+- progress injection reflects TodoWrite state (session_todos).
+- completed goals render as cheap no-op reports; the agent stays
+  scheduled (decision 5).
+"""
+import json
+import uuid
+
+import pytest
+
+from backend.agent import goal as goal_mod
+from backend.agent.goal_tools import (
+    COMPLETE_GOAL_TOOL,
+    SET_GOAL_TOOL,
+    _note_goal_change_cancels,
+    _set_goal_executor,
+    _complete_goal_executor,
+)
+from backend.agent.tools import execute_tool
+from backend.db import database
+from backend.db.database import (
+    add_timer,
+    create_agent,
+    create_conversation,
+    get_agent,
+    get_messages,
+    get_timer,
+    list_pending_timers,
+    update_agent,
+)
+from backend.tests.test_scheduler import make_agent
+
+
+def _now_utc() -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+async def _agent(conv=None, **kw):
+    if conv is None:
+        conv = await create_conversation("agent chat", chat_type="agent")
+    return await create_agent(make_agent(conversation_id=conv, **kw))
+
+
+async def _tool(name, conversation_id, **arguments):
+    """Call a goal tool through the real dispatch funnel (the injection
+    point the loop uses)."""
+    return await execute_tool(
+        name, arguments, "C:/ws", conversation_id=conversation_id
+    )
+
+
+# ------------------------------------------------------------- round-trip
+
+
+@pytest.mark.asyncio
+async def test_goal_round_trip_tool_and_row():
+    """AC: the goal tool writes the row; the view reads it back."""
+    agent = await _agent()
+    res = await _tool(SET_GOAL_TOOL, agent["conversation_id"], goal="Ship the demo")
+    assert res["goal"] == "Ship the demo"
+    assert res["goal_mode_active"] is True
+    row = await get_agent(agent["id"])
+    assert row["goal"] == "Ship the demo"
+    assert int(row["goal_completed"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_goal_round_trip_editor_path():
+    """AC: the editor (update_agent via the API fields) writes the goal;
+    the row carries it and the completion flag starts clean."""
+    agent = await _agent()
+    row = await update_agent(agent["id"], {"goal": "Tidy the workspace"})
+    assert row["goal"] == "Tidy the workspace"
+    assert int(row["goal_completed"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_goal_tool_needs_a_pinned_agent():
+    conv = await create_conversation("plain chat", chat_type="chat")
+    res = await _tool(SET_GOAL_TOOL, conv, goal="x")
+    assert "error" in res
+
+
+# ------------------------------------------------------------- completion reset
+
+
+@pytest.mark.asyncio
+async def test_completion_resets_on_goal_change():
+    """Decision 1: changing or clearing the goal text resets the
+    completion flag; writing goal_completed alone never does."""
+    agent = await _agent(goal="Old goal", goal_completed=1)
+    row = await update_agent(agent["id"], {"goal": "New goal"})
+    assert row["goal"] == "New goal"
+    assert int(row["goal_completed"]) == 0
+    # A no-op set (same text) does NOT reset.
+    await update_agent(agent["id"], {"goal_completed": 1})
+    row = await update_agent(agent["id"], {"goal": "New goal"})
+    assert int(row["goal_completed"]) == 1
+    # Clearing the goal resets too.
+    await update_agent(agent["id"], {"goal": "Third", "goal_completed": 1})
+    row = await update_agent(agent["id"], {"goal": ""})
+    assert row["goal"] == ""
+    assert int(row["goal_completed"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_goal_tool_change_resets_completion():
+    """The goal tool's write goes through update_agent: a changed goal
+    resets the flag even when the tool set it earlier."""
+    agent = await _agent(goal="Old goal")
+    await update_agent(agent["id"], {"goal_completed": 1})
+    res = await _tool(SET_GOAL_TOOL, agent["conversation_id"], goal="New goal")
+    assert res["changed"] is True
+    row = await get_agent(agent["id"])
+    assert int(row["goal_completed"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_complete_goal_marks_and_stays_scheduled():
+    """Decision 5: completion marks the flag; the agent row stays (no
+    auto-pause) and completed fires render as no-op reports."""
+    agent = await _agent(goal="Ship the demo")
+    res = await _tool(COMPLETE_GOAL_TOOL, agent["conversation_id"])
+    assert res["goal_completed"] is True
+    row = await get_agent(agent["id"])
+    assert int(row["goal_completed"]) == 1
+    assert int(row["enabled"]) == 1  # stays scheduled
+    block = goal_mod.goal_mode_block(
+        row["goal"], completed=bool(row["goal_completed"])
+    )
+    assert "[COMPLETED]" in block
+    assert goal_mod.GOAL_COMPLETED_NOTE in block
+
+
+@pytest.mark.asyncio
+async def test_complete_goal_without_a_goal_errors():
+    agent = await _agent()
+    res = await _tool(COMPLETE_GOAL_TOOL, agent["conversation_id"])
+    assert "error" in res
+
+
+# ------------------------------------------------------------- cancellation
+
+
+@pytest.mark.asyncio
+async def test_goal_change_cancels_pending_timers_with_note():
+    """Decision 6: editing the goal cancels the agent's pending timers,
+    each resolved with a transcript note."""
+    agent = await _agent(goal="Old goal")
+    from backend.agent.tools import SET_FOLLOWUP_TOOL
+
+    res = await execute_tool(
+        SET_FOLLOWUP_TOOL,
+        {"minutes": 30, "note": "check back"},
+        "C:/ws",
+        conversation_id=agent["conversation_id"],
+        timer_depth=0,
+    )
+    timer_id = res["timer_id"]
+    assert await list_pending_timers(agent["id"])
+    await _tool(SET_GOAL_TOOL, agent["conversation_id"], goal="New goal")
+    assert await list_pending_timers(agent["id"]) == []
+    row = await get_timer(timer_id)
+    assert row["state"] == "cancelled"
+    messages = await get_messages(agent["conversation_id"])
+    notes = [
+        m for m in messages
+        if "goal edited" in (m.get("content") or "")
+        and "cancelled" in (m.get("content") or "")
+    ]
+    assert notes, "transcript carries the goal-change cancellation note"
+
+
+@pytest.mark.asyncio
+async def test_completion_cancels_pending_timers_with_note():
+    """Decision 6: completing the goal cancels pending timers too."""
+    agent = await _agent(goal="Ship the demo")
+    from backend.agent.tools import SET_FOLLOWUP_TOOL
+
+    res = await execute_tool(
+        SET_FOLLOWUP_TOOL,
+        {"minutes": 30, "note": "check back"},
+        "C:/ws",
+        conversation_id=agent["conversation_id"],
+        timer_depth=0,
+    )
+    timer_id = res["timer_id"]
+    await _tool(COMPLETE_GOAL_TOOL, agent["conversation_id"])
+    assert await list_pending_timers(agent["id"]) == []
+    row = await get_timer(timer_id)
+    assert row["state"] == "cancelled"
+    messages = await get_messages(agent["conversation_id"])
+    notes = [
+        m for m in messages
+        if "goal completed" in (m.get("content") or "")
+    ]
+    assert notes, "transcript carries the completion cancellation note"
+
+
+@pytest.mark.asyncio
+async def test_noop_goal_set_cancels_nothing():
+    """A set of the SAME goal text is a no-op: no cancellation, no note."""
+    agent = await _agent(goal="Same goal")
+    from backend.agent.tools import SET_FOLLOWUP_TOOL
+
+    res = await execute_tool(
+        SET_FOLLOWUP_TOOL,
+        {"minutes": 30, "note": "check back"},
+        "C:/ws",
+        conversation_id=agent["conversation_id"],
+        timer_depth=0,
+    )
+    timer_id = res["timer_id"]
+    out = await _tool(SET_GOAL_TOOL, agent["conversation_id"], goal="Same goal")
+    assert out["changed"] is False
+    assert await list_pending_timers(agent["id"]) != []
+    assert await get_timer(timer_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_note_goal_change_cancels_helper_is_quiet_without_timers():
+    """The shared hook (also used by the editor PATCH path) is a no-op
+    when the agent has no pending timers."""
+    agent = await _agent(goal="x")
+    await _note_goal_change_cancels(agent["id"], "edited")  # must not raise
+    messages = await get_messages(agent["conversation_id"])
+    assert not [m for m in messages if "cancelled" in (m.get("content") or "")]
+
+
+# ------------------------------------------------------------- prompt shape
+
+
+def test_goal_mode_block_shape():
+    """AC: the delimited block carries the goal, the progress list and
+    the four-way decision line."""
+    todos = [
+        {"content": "step one", "status": "in_progress", "priority": "high"},
+        {"content": "step two", "status": "pending", "priority": "medium"},
+    ]
+    block = goal_mod.goal_mode_block("Ship the demo", todos=todos)
+    assert block is not None
+    assert goal_mod.GOAL_MODE_OPEN in block and goal_mod.GOAL_MODE_CLOSE in block
+    assert "Ship the demo" in block
+    assert "[in_progress][high] step one" in block
+    assert "[pending][medium] step two" in block
+    for decision in ("act:", "set_followup", "ask_user", "report:"):
+        assert decision in block
+
+
+def test_goal_mode_block_absent_without_goal():
+    """AC: an empty goal yields no block - the fire prompt stays exactly
+    as today (goal mode is opt-in)."""
+    assert goal_mod.goal_mode_block("") is None
+    assert goal_mod.goal_mode_block("   ") is None
+
+
+def test_goal_mode_block_empty_progress_note():
+    block = goal_mod.goal_mode_block("Ship the demo")
+    assert "no progress recorded yet" in block
+
+
+@pytest.mark.asyncio
+async def test_progress_injection_reflects_todo_state():
+    """AC: progress injection reflects TodoWrite state - the block reads
+    the conversation's durable session_todos."""
+    agent = await _agent(goal="Ship the demo")
+    todos = [
+        {"content": "write the code", "status": "completed", "priority": "high"},
+        {"content": "open the PR", "status": "in_progress", "priority": "high"},
+    ]
+    await database.update_conversation(
+        agent["conversation_id"],
+        session_todos=json.dumps(todos),
+    )
+    conv = await database.get_conversation_meta(agent["conversation_id"])
+    parsed = json.loads(conv["session_todos"])
+    block = goal_mod.goal_mode_block(agent["goal"], todos=parsed)
+    assert "[completed][high] write the code" in block
+    assert "[in_progress][high] open the PR" in block
+
+
+# ------------------------------------------------------------- editor API path
+
+
+@pytest.mark.asyncio
+async def test_editor_api_round_trip_and_cancellation():
+    """AC: the editor (POST/PATCH /api/agents) writes the goal; the view
+    reads it back; a changed goal on PATCH cancels pending timers."""
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.main import app
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        created = await c.post(
+            "/api/agents",
+            json={
+                "name": "goal agent",
+                "prompt": "do the thing",
+                "goal": "First goal",
+            },
+        )
+        assert created.status_code == 200, created.text
+        agent_id = created.json()["id"]
+        assert created.json()["goal"] == "First goal"
+        assert created.json()["goal_completed"] is False
+
+        # A pending timer, then a goal edit through the API: the timer is
+        # cancelled with a transcript note (decision 6).
+        from backend.agent.tools import SET_FOLLOWUP_TOOL
+
+        res = await execute_tool(
+            SET_FOLLOWUP_TOOL,
+            {"minutes": 30, "note": "check back"},
+            "C:/ws",
+            conversation_id=created.json()["conversation_id"],
+            timer_depth=0,
+        )
+        timer_id = res["timer_id"]
+        patched = await c.patch(
+            f"/api/agents/{agent_id}",
+            json={
+                "name": "goal agent",
+                "prompt": "do the thing",
+                "goal": "Second goal",
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["goal"] == "Second goal"
+        assert await list_pending_timers(agent_id) == []
+        assert (await get_timer(timer_id))["state"] == "cancelled"
+        messages = await get_messages(
+            created.json()["conversation_id"]
+        )
+        notes = [
+            m for m in messages
+            if "goal edited" in (m.get("content") or "")
+        ]
+        assert notes, "PATCH cancellation left its transcript note"
+
+        # An empty goal turns goal mode off.
+        cleared = await c.patch(
+            f"/api/agents/{agent_id}",
+            json={
+                "name": "goal agent",
+                "prompt": "do the thing",
+                "goal": "",
+            },
+        )
+        assert cleared.json()["goal"] == ""
