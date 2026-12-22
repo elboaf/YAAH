@@ -1410,6 +1410,22 @@ class RemoteProtocolError(Exception):
         super().__init__(code)
 
 
+async def _park_cutoff_anchors(db, conversation_id: int) -> set:
+    """The message ids the conversation's parked-question context
+    cutoffs point at (#1299 review round 3). A snapshot replacement only
+    enforces the park-boundary order guard for conversations carrying a
+    stamp; without one there is nothing to preserve and any snapshot
+    order commits untouched."""
+    cur = await db.execute(
+        "SELECT DISTINCT context_cutoff_message_id AS cutoff"
+        " FROM parked_questions"
+        " WHERE conversation_id = ?"
+        " AND context_cutoff_message_id IS NOT NULL",
+        (conversation_id,),
+    )
+    return {int(r["cutoff"]) for r in await cur.fetchall()}
+
+
 async def assert_no_active_remote_edit_lease(db, conversation_id: int) -> None:
     """Refuse host-local writes while a remote editor holds this conversation."""
 
@@ -2031,6 +2047,11 @@ async def commit_remote_conversation(
     ).hexdigest()
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
+        # #1299 review round 3 (CodeRabbit): read the parked-cutoff
+        # anchors before the replace so the order guard below can refuse
+        # a snapshot that would reallocate a post-park row below the
+        # boundary a stamp must not cross.
+        cutoff_anchors = await _park_cutoff_anchors(db, conversation_id)
         cur = await db.execute(
             "SELECT request_hash, response_json FROM remote_conversation_commits"
             " WHERE conversation_id = ? AND commit_id = ?",
@@ -2114,6 +2135,36 @@ async def commit_remote_conversation(
             # IDs colliding with another conversation cannot be preserved;
             # let SQLite allocate host-local IDs instead of failing the commit.
             keep_ids = await cur.fetchone() is None
+        # #1299 review round 3 (CodeRabbit): the reallocation hands out
+        # host ids in SNAPSHOT order, so a post-park row positioned
+        # BEFORE a pre-park row lands below the pre-park row's new id -
+        # and the rebuilt boundary (the highest surviving pre-park id)
+        # would then admit that post-park row into the resumed run's
+        # replay. The bot's shape: cutoff 2, snapshot [turn-9, 1] - the
+        # post-park turn-9 reallocates to id 3, the pre-park row 1 to
+        # id 4, and a boundary of 4 lets turn-9 ride in. Refuse any
+        # snapshot where a pre-park row (integer key <= an anchor) is
+        # positioned after a post-park row (a `turn-N` string key, or an
+        # integer key above the anchor). The runner appends post-park
+        # rows after the retained pre-park rows, so valid clients never
+        # hit the refusal; snapshots without a stamp are never guarded.
+        if cutoff_anchors:
+            for anchor_id in cutoff_anchors:
+                seen_postpark = False
+                for pos, message in enumerate(messages):
+                    raw = message.get("id")
+                    if raw is None:
+                        continue
+                    raw_str = str(raw)
+                    is_int = raw_str.isdigit()
+                    is_prepark = is_int and int(raw_str) <= anchor_id
+                    is_postpark = (not is_int) or int(raw_str) > anchor_id
+                    if is_postpark:
+                        seen_postpark = True
+                    elif is_prepark and seen_postpark:
+                        await db.rollback()
+                        raise RemoteProtocolError(
+                            "snapshot_message_order", index=pos)
         for index, message in enumerate(messages):
             role = message.get("role")
             if role not in ("user", "assistant", "tool", "system"):

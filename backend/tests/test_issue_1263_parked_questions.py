@@ -911,3 +911,95 @@ async def test_snapshot_commit_missing_anchor_bounds_at_surviving_prepark(
     assert "parked original one" in context
     assert "remote turn text" not in context, (
         "post-park message rode into the replayed parked context")
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_refuses_a_reordered_snapshot_with_a_stamp(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round 3 (CodeRabbit): the reallocation hands out ids
+    in SNAPSHOT order, so a reordered snapshot places a post-park row
+    BELOW a pre-park row and the rebuilt boundary admits it into the
+    resumed run's replay. While a stamp exists the commit REFUSES the
+    misordered shape (snapshot_message_order) instead of corrupting the
+    boundary; a conversation without a stamp accepts any order, and the
+    runner's append shape stays legal with a stamp."""
+    from backend.db.database import (
+        RemoteProtocolError,
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+        get_parked_question,
+    )
+
+    cid = await create_conversation("1299 reordered snapshot")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    old_cutoff = row["context_cutoff_message_id"]
+    assert old_cutoff is not None
+
+    # The bot's exact shape: the post-park `turn-9` message positioned
+    # BEFORE the retained row. Refused, with the stamp untouched.
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    with pytest.raises(RemoteProtocolError) as excInfo:
+        await commit_remote_conversation(
+            cid, lease_token=lease["lease_token"],
+            revision=lease["revision"],
+            commit_id="c-1299-reordered", conversation={"title": "remote"},
+            messages=[
+                {"id": "turn-9", "role": "user", "content": "remote turn text"},
+                {"id": 1, "role": "user", "content": "parked original one"},
+            ])
+    assert excInfo.value.code == "snapshot_message_order"
+
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] == old_cutoff, (
+        "a refused commit must not touch the parked cutoff stamp")
+
+    # A conversation WITHOUT a stamp: the same shape commits untouched -
+    # the guard only protects stamps that exist.
+    cid2 = await create_conversation("1299 no stamp")
+    conv2 = await get_conversation(cid2)
+    lease2 = await acquire_remote_edit_lease(
+        cid2, _revision_token(conv2["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid2, lease_token=lease2["lease_token"],
+        revision=lease2["revision"],
+        commit_id="c-1299-unstamped", conversation={"title": "remote"},
+        messages=[
+            {"id": "turn-9", "role": "user", "content": "remote turn text"},
+            {"id": 1, "role": "user", "content": "plain message"},
+        ])
+    assert result["ok"]
+
+    # The append shape stays legal WITH a stamp: retained rows in order,
+    # then the turn-N append (the normal remote-runner snapshot).
+    cid3 = await create_conversation("1299 append shape legal")
+    await add_message(cid3, "user", "parked original one")
+    await add_message(cid3, "assistant", "parked original two")
+    await loop_mod._park_question_row(cid3, "q1", {"question": "Q?"})
+    conv3 = await get_conversation(cid3)
+    lease3 = await acquire_remote_edit_lease(
+        cid3, _revision_token(conv3["remote_revision_counter"]), "holder")
+    result3 = await commit_remote_conversation(
+        cid3, lease_token=lease3["lease_token"],
+        revision=lease3["revision"],
+        commit_id="c-1299-append", conversation={"title": "remote"},
+        messages=[
+            {"id": 1, "role": "user", "content": "parked original one"},
+            {"id": 2, "role": "assistant", "content": "parked original two"},
+            {"id": "turn-9", "role": "user", "content": "remote turn text"},
+        ])
+    assert result3["ok"]
+    row3 = await get_parked_question(cid3, "q1")
+    by_content = {m["content"]: m["id"] for m in await get_messages(cid3)}
+    assert row3["context_cutoff_message_id"] == by_content["parked original two"]
+    context3 = await scheduler_mod._parked_run_context(cid3, row3)
+    assert "parked original one" in context3
+    assert "remote turn text" not in context3
