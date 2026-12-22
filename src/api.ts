@@ -1018,6 +1018,14 @@ export type AgentBody = Omit<
     'goal_completed'
 > & { schedule_spec: AgentScheduleSpec }
 
+/** #1291 review: an ENABLED-only partial write (the pause/resume row
+ *  buttons). The backend writes `goal` only when the body explicitly
+ *  sends it (model_fields_set), so a partial body must OMIT the goal:
+ *  resending the row's cached goal would roll a concurrently-changed
+ *  goal back, reset completion, and cancel pending timers. The edit
+ *  form and the create flow keep the full AgentBody. */
+export type AgentEnabledBody = Omit<AgentBody, 'goal'>
+
 export const listAgents = () => api<AgentsPayload>('/api/agents')
 
 /** One live UI-stream event of a scheduled agent run (see getAgentTape). */
@@ -1124,7 +1132,10 @@ export const addAgent = (body: AgentBody) =>
     body: JSON.stringify(body),
   })
 
-export const updateAgent = (id: string, body: AgentBody) =>
+/** The edit form sends the full record; the pause/resume row buttons
+ *  send the goal-omitted partial (#1291 review) - both are valid PATCH
+ *  bodies: the backend writes `goal` only when the body carries it. */
+export const updateAgent = (id: string, body: AgentBody | AgentEnabledBody) =>
   api<ScheduledAgent>(`/api/agents/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
