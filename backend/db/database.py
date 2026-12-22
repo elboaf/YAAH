@@ -3010,16 +3010,31 @@ async def set_events_manual_required(event_ids: list[int]) -> None:
 
 async def settle_parked_arrivals(
     agent_id: str, event_ids: list[int],
+    oneshot: bool = False,
 ) -> list[int]:
     """#1298 review: settle a batch whose run PARKED a question
     mid-batch. The run executed and asked ONE question - only the
     OLDEST arrival (the parked question's origin) retires 'drained':
     the answer's resume event continues THAT grant. Events after it
     were never handled (the run ended at the ask) and are NOT retired:
-    they stay pending behind the spent-budget retry horizon (the same
-    1440-minute park the budget-exhausted path writes), so a new
+    they stay pending behind the spent-budget retry horizon, so a new
     manual press re-admits them and no automatic scan double-runs work
-    the inbox is already holding. Returns the kept (pending) ids."""
+    the inbox is already holding.
+
+    The kept arrivals are UNHANDLED: their claim bump is returned (the
+    same unclaim_agent_events refund the refusal branch uses) - a park
+    is not an attempt against work the run never reached, and repeated
+    parks must not exhaust a kept arrival's budget into the cap where
+    manual renewal (which clears the retry gates but not `attempts`)
+    cannot bring it back.
+
+    `oneshot` (#1298 review round 2): in a one-shot batch the kept
+    arrivals ALSO carry the NON-EXPILING manual_required gate - the
+    same shape the one-shot failure path uses. A 1440-minute
+    `retry_after` alone would let the automatic scan re-admit the
+    event once the horizon passes; a spent one-shot grant must never
+    become an unattended retry. The manual rearm
+    (clear_events_retry_park) clears the gate."""
     if not event_ids:
         return []
     async with open_db() as db:
@@ -3051,6 +3066,24 @@ async def settle_parked_arrivals(
                 f" WHERE id IN ({marks}) AND state = 'pending'",
                 (due_iso, *kept),
             )
+            # The claim bump is returned: the run never reached these
+            # arrivals, so the park does not spend their budget.
+            await db.execute(
+                f"UPDATE agent_events"
+                f" SET attempts = MAX(attempts - 1, 0)"
+                f" WHERE id IN ({marks}) AND state = 'pending'",
+                kept,
+            )
+            if oneshot:
+                # Non-expiling manual-only gate: the automatic scan and
+                # claim never re-admit a spent one-shot grant, whatever
+                # the retry horizon says. A manual press clears it.
+                await db.execute(
+                    f"UPDATE agent_events SET manual_required = 1,"
+                    f" updated_at = datetime('now')"
+                    f" WHERE id IN ({marks}) AND state = 'pending'",
+                    kept,
+                )
         await db.commit()
     return kept
 

@@ -1197,7 +1197,8 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
             # the startup roll-forward would then turn the crash
             # leftover into an error with no requeue. No failure toast:
             # the drain did not fail, the work waits on an answer.
-            kept_ids = await settle_parked_arrivals(agent_id, event_ids)
+            kept_ids = await settle_parked_arrivals(
+                agent_id, event_ids, oneshot=one_shot_batch)
             if not one_shot_batch:
                 await _ensure_future_slot(agent_id)
             await _patch(

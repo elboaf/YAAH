@@ -816,3 +816,111 @@ async def test_post_park_stream_error_settles_the_run_record(monkeypatch):
         "not strand the row on running"
     )
     assert row["last_finished_at"], "the run end is recorded"
+
+
+@pytest.mark.asyncio
+async def test_parked_batch_refunds_the_kept_arrivals_claim_charge(monkeypatch):
+    """#1298 review round 2 (Major): the kept arrivals were UNHANDLED -
+    the run ended at the ask - so the park must NOT spend their budget.
+    Repeated parks used to increment every kept arrival's `attempts`
+    until it hit the cap, where the startup reconciliation dead-letters
+    it and manual renewal (which clears the retry gates but not
+    `attempts`) cannot bring it back. Each park now returns the claim
+    charge (the refusal branch's refund shape)."""
+    from backend.agent import config as cfgmod
+    from backend.db.database import add_agent_event, get_pending_events
+    from backend.tests.test_scheduler import queue_event
+
+    saved = cfgmod.load_config()
+    cfgmod.save_config({"access_mode": "ask"})
+    try:
+        agent_row = await _agent_for_conv(
+            await create_conversation("1295 parkrefund"))
+        first = await queue_event(agent_row, payload="event one")
+        second = await queue_event(agent_row, payload="event two")
+
+        async def park_run(cid, prompt, workspace, **kw):
+            yield json.dumps({"type": "stopped", "parked": True,
+                              "reason": "question parked"})
+
+        monkeypatch.setattr(loop_mod, "run_agent", park_run)
+        # THREE parks at the oldest arrival: each drain re-admits the
+        # kept event (its refund keeps it under the cap).
+        for _ in range(3):
+            await scheduler_mod.drain_agent(agent_row["id"])
+
+        rows = await get_agent_events(agent_row["id"])
+        by_id = {r["id"]: r for r in rows}
+        assert by_id[first["id"]]["state"] == "drained"
+        assert by_id[second["id"]]["state"] == "pending", (
+            "the kept arrival survives three parks"
+        )
+        assert by_id[second["id"]]["attempts"] == 0, (
+            "the claim charge is refunded - the park never reached it"
+        )
+        # The startup reconciliation would dead-letter a pending row AT
+        # the cap: the refund keeps it clear, forever re-admittable.
+        assert by_id[second["id"]]["attempts"] < 3
+    finally:
+        cfgmod.save_config(saved)
+
+
+@pytest.mark.asyncio
+async def test_parked_oneshot_batch_keeps_the_manual_only_gate(monkeypatch):
+    """#1298 review round 2 (Minor): a one-shot arrival retained behind
+    a park carries the NON-EXPILING manual_required gate - the same
+    shape the one-shot failure path uses. The 1440-minute retry_after
+    alone would let the AUTOMATIC scan re-admit the spent grant once
+    the horizon passed; the gate never expires, and a manual press
+    (clear_events_retry_park) re-admits it."""
+    from backend.agent import config as cfgmod
+    from backend.db.database import (
+        add_agent_event,
+        clear_events_retry_park,
+        get_pending_events,
+    )
+
+    saved = cfgmod.load_config()
+    cfgmod.save_config({"access_mode": "ask"})
+    try:
+        cid = await create_conversation("1295 parkoneshot")
+        agent_row = await _agent_for_conv(cid, enabled=False)
+        first = await add_agent_event(
+            "run_now_oneshot",
+            f"run_now_oneshot:{agent_row['id']}:a1",
+            agent_row["id"], "fire")
+        second = await add_agent_event(
+            "run_now_oneshot",
+            f"run_now_oneshot:{agent_row['id']}:a2",
+            agent_row["id"], "fire")
+
+        async def park_run(cid_, prompt, workspace, **kw):
+            yield json.dumps({"type": "stopped", "parked": True,
+                              "reason": "question parked"})
+
+        monkeypatch.setattr(loop_mod, "run_agent", park_run)
+        await scheduler_mod.drain_agent(agent_row["id"])
+
+        rows = await get_agent_events(agent_row["id"])
+        by_id = {r["id"]: r for r in rows}
+        assert by_id[first["id"]]["state"] == "drained"
+        kept = by_id[second["id"]]
+        assert kept["state"] == "pending"
+        assert kept["manual_required"] == 1, (
+            "a spent one-shot grant never becomes an unattended retry"
+        )
+        assert kept["retry_after"], "the horizon is still written"
+        assert kept["attempts"] == 0, "the claim charge is refunded"
+
+        # The automatic scan NEVER re-admits it, whatever the horizon
+        # says - the gate does not expire.
+        assert not [e for e in await get_pending_events(
+            agent_row["id"], 3, True) if e["id"] == second["id"]]
+
+        # A manual press re-arms it: the gate clears, the automatic
+        # scan selects it again.
+        await clear_events_retry_park(agent_row["id"], oneshot_only=True)
+        assert [e for e in await get_pending_events(
+            agent_row["id"], 3, True) if e["id"] == second["id"]]
+    finally:
+        cfgmod.save_config(saved)
