@@ -924,3 +924,72 @@ async def test_parked_oneshot_batch_keeps_the_manual_only_gate(monkeypatch):
             agent_row["id"], 3, True) if e["id"] == second["id"]]
     finally:
         cfgmod.save_config(saved)
+
+
+@pytest.mark.asyncio
+async def test_mixed_parked_batch_gates_retained_oneshots_per_event(monkeypatch):
+    """#1295 review (CodeRabbit round 8): a MIXED batch (regular +
+    one-shot arrivals) parks with one_shot_batch False, so the batch-
+    shape flag alone would gate NOTHING. The retained one-shot arrival
+    must still carry the non-expiring manual_required gate: a pause
+    landing after the claim must never let its 1440-minute horizon
+    expire into an unattended retry, and a manual rearm re-admits it."""
+    from backend.agent import config as cfgmod
+    from backend.db.database import (
+        add_agent_event,
+        clear_events_retry_park,
+        get_agent_events,
+        get_pending_events,
+    )
+    from backend.tests.test_scheduler import queue_event
+
+    saved = cfgmod.load_config()
+    cfgmod.save_config({"access_mode": "ask"})
+    try:
+        cid = await create_conversation("1295 mixedpark")
+        agent_row = await _agent_for_conv(cid)
+        # Oldest arrival is the regular event: the batch shape is
+        # mixed (one_shot_batch False). The one-shot arrival is kept.
+        first = await queue_event(agent_row, payload="event one")
+        oneshot_row = await add_agent_event(
+            "run_now_oneshot",
+            f"run_now_oneshot:{agent_row['id']}:m1",
+            agent_row["id"], "fire")
+
+        async def park_run(cid_, prompt, workspace, **kw):
+            yield json.dumps({"type": "stopped", "parked": True,
+                              "reason": "question parked"})
+
+        monkeypatch.setattr(loop_mod, "run_agent", park_run)
+        await scheduler_mod.drain_agent(agent_row["id"])
+
+        rows = await get_agent_events(agent_row["id"])
+        by_id = {r["id"]: r for r in rows}
+        assert by_id[first["id"]]["state"] == "drained", (
+            "the parked question's origin (oldest arrival) retires"
+        )
+        kept = by_id[oneshot_row["id"]]
+        assert kept["state"] == "pending", "the kept arrival is not retired"
+        assert kept["manual_required"] == 1, (
+            "a retained one-shot grant is gated per event even in a "
+            "MIXED batch - no unattended retry when the horizon passes"
+        )
+        assert kept["retry_after"], "the horizon is still written"
+        assert kept["attempts"] == 0, "the claim charge is refunded"
+
+        # The regular kept arrivals are NOT gated: a manual drain
+        # (no oneshot filter) re-admits them, the horizon governs.
+        # (This batch's only kept arrival is the one-shot, so the
+        # gating assertion above is the per-event check.)
+
+        # The automatic one-shot scan NEVER re-admits it, whatever the
+        # horizon says - the gate does not expire.
+        assert not [e for e in await get_pending_events(
+            agent_row["id"], 3, True) if e["id"] == oneshot_row["id"]]
+
+        # A manual one-shot rearm re-admits it.
+        await clear_events_retry_park(agent_row["id"], oneshot_only=True)
+        assert [e for e in await get_pending_events(
+            agent_row["id"], 3, True) if e["id"] == oneshot_row["id"]]
+    finally:
+        cfgmod.save_config(saved)

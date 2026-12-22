@@ -1197,8 +1197,21 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
             # the startup roll-forward would then turn the crash
             # leftover into an error with no requeue. No failure toast:
             # the drain did not fail, the work waits on an answer.
+            # #1295 review (CodeRabbit round 8): the non-expiring
+            # manual-only gate is PER EVENT, not per batch. A MIXED
+            # batch (one_shot_batch False via `all(...)`) can still
+            # carry run_now_oneshot: arrivals - the batch claimed while
+            # the agent was enabled, and a pause can land before the
+            # park settles. A retained one-shot grant must never become
+            # an unattended retry when its 1440-minute horizon passes,
+            # whatever the batch shape says: the helper gates each kept
+            # arrival by its OWN source id.
             kept_ids = await settle_parked_arrivals(
-                agent_id, event_ids, oneshot=one_shot_batch)
+                agent_id, event_ids,
+                oneshot_ids=[
+                    e["id"] for e in claimed
+                    if str(e["source_id"]).startswith("run_now_oneshot:")
+                ])
             if not one_shot_batch:
                 await _ensure_future_slot(agent_id)
             await _patch(

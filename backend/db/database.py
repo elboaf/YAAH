@@ -3010,7 +3010,7 @@ async def set_events_manual_required(event_ids: list[int]) -> None:
 
 async def settle_parked_arrivals(
     agent_id: str, event_ids: list[int],
-    oneshot: bool = False,
+    oneshot_ids: list[int] | None = None,
 ) -> list[int]:
     """#1298 review: settle a batch whose run PARKED a question
     mid-batch. The run executed and asked ONE question - only the
@@ -3028,13 +3028,17 @@ async def settle_parked_arrivals(
     manual renewal (which clears the retry gates but not `attempts`)
     cannot bring it back.
 
-    `oneshot` (#1298 review round 2): in a one-shot batch the kept
-    arrivals ALSO carry the NON-EXPILING manual_required gate - the
-    same shape the one-shot failure path uses. A 1440-minute
-    `retry_after` alone would let the automatic scan re-admit the
-    event once the horizon passes; a spent one-shot grant must never
-    become an unattended retry. The manual rearm
-    (clear_events_retry_park) clears the gate."""
+    `oneshot_ids` (#1298 review round 2 + #1295 review round 8): the
+    kept arrivals among these event ids ALSO carry the NON-EXPILING
+    manual_required gate - the same shape the one-shot failure path
+    uses. A 1440-minute `retry_after` alone would let the automatic
+    scan re-admit the event once the horizon passes; a spent one-shot
+    grant must never become an unattended retry. The gate is PER
+    EVENT: a MIXED batch (regular + one-shot arrivals) still gates
+    its retained one-shot arrivals by their own source ids - a pause
+    landing after the claim must never turn them into unattended
+    retries. The manual rearm (clear_events_retry_park) clears the
+    gate."""
     if not event_ids:
         return []
     async with open_db() as db:
@@ -3074,15 +3078,20 @@ async def settle_parked_arrivals(
                 f" WHERE id IN ({marks}) AND state = 'pending'",
                 kept,
             )
-            if oneshot:
-                # Non-expiling manual-only gate: the automatic scan and
-                # claim never re-admit a spent one-shot grant, whatever
-                # the retry horizon says. A manual press clears it.
+            # Non-expiling manual-only gate, PER EVENT (#1295 review
+            # round 8): only the kept one-shot arrivals carry it - the
+            # automatic scan and claim never re-admit a spent one-shot
+            # grant, whatever the retry horizon says or what shape the
+            # rest of the batch had. A manual press clears it.
+            oneshot_kept = [
+                i for i in kept if oneshot_ids and i in oneshot_ids]
+            if oneshot_kept:
+                om = ",".join("?" * len(oneshot_kept))
                 await db.execute(
                     f"UPDATE agent_events SET manual_required = 1,"
                     f" updated_at = datetime('now')"
-                    f" WHERE id IN ({marks}) AND state = 'pending'",
-                    kept,
+                    f" WHERE id IN ({om}) AND state = 'pending'",
+                    oneshot_kept,
                 )
         await db.commit()
     return kept
