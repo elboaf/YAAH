@@ -4044,7 +4044,14 @@ EXECUTORS = {
 # remote host the executor still runs the detached spawn on the owner machine.
 from backend.agent import detached as detached_mod
 from backend.agent import todo as todo_mod
+from backend.agent import goal_tools as goal_tools_mod
 EXECUTORS.update(detached_mod.EXECUTORS)
+
+# #1265: goal mode tools (set_goal / complete_goal). Same posture as the
+# timer tools: pure backend state, no OS/remote gating, the schemas ride
+# TOOLS_SCHEMA unconditionally.
+TOOLS_SCHEMA += goal_tools_mod.GOAL_SCHEMAS
+EXECUTORS.update(goal_tools_mod.GOAL_EXECUTORS)
 
 # #855: the multi-goal checklist (ycode TodoWrite / TodoRead). Added to
 # TOOLS_SCHEMA so get_schemas() offers them; the executors are registered
@@ -4120,6 +4127,8 @@ _MUTATING_TOOLS = {
     "TodoWrite",
     # #1262: creates / cancels follow-up timer rows — state mutations
     "set_followup", "cancel_timer",
+    # #1265: writes / completes the agent row's goal — state mutations
+    "set_goal", "complete_goal",
 }
 _SHELL_TOOLS = {
     "bash", "powershell",
@@ -4286,6 +4295,12 @@ async def execute_tool(
         arguments = {**arguments, "conversation_id": conversation_id}
         if name == "set_followup":
             arguments["timer_depth"] = timer_depth
+    if name in goal_tools_mod.GOAL_TOOLS:
+        # #1265: the goal tools resolve the agent from the calling
+        # conversation's pinned agent - same injection point and shape as
+        # the timer tools (#1262), so every dispatch path (direct, gate
+        # re-exec, sub-agent) reaches the executor with the chat id.
+        arguments = {**arguments, "conversation_id": conversation_id}
     if name in _MEMORY_TOOL_NAMES:
         # #346: one injection point for the canonical memory key — the
         # run resolves it once per turn (pre-rebind) and every dispatch

@@ -978,6 +978,10 @@ export interface ScheduledAgent {
   workspace: string
   name: string
   prompt: string
+  /** #1265: the durable goal ('' = goal mode inactive). */
+  goal: string
+  /** #1265: the goal's completion flag (the complete_goal tool writes it). */
+  goal_completed: boolean
   schedule_type: AgentScheduleType
   schedule_spec: AgentScheduleSpec
   schedule_text: string
@@ -1004,12 +1008,23 @@ export interface AgentsPayload {
 
 /** The edit/create form payload — the dialogue edits the whole record.
  *  #1139: approval_policy / say_mode / memory_enabled / allow_ask_user /
- *  retention are retired from the payload — the API rejects them (400). */
+ *  retention are retired from the payload — the API rejects them (400).
+ *  #1265: goal_completed is server-owned (the complete_goal tool writes
+ *  it; the editor never does) — it stays out of the body. */
 export type AgentBody = Omit<
   ScheduledAgent,
   'id' | 'schedule_spec' | 'schedule_text' | 'running' | 'instructions' | 'chat_title' |
-    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status'
+    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status' |
+    'goal_completed'
 > & { schedule_spec: AgentScheduleSpec }
+
+/** #1291 review: an ENABLED-only partial write (the pause/resume row
+ *  buttons). The backend writes `goal` only when the body explicitly
+ *  sends it (model_fields_set), so a partial body must OMIT the goal:
+ *  resending the row's cached goal would roll a concurrently-changed
+ *  goal back, reset completion, and cancel pending timers. The edit
+ *  form and the create flow keep the full AgentBody. */
+export type AgentEnabledBody = Omit<AgentBody, 'goal'>
 
 export const listAgents = () => api<AgentsPayload>('/api/agents')
 
@@ -1117,7 +1132,10 @@ export const addAgent = (body: AgentBody) =>
     body: JSON.stringify(body),
   })
 
-export const updateAgent = (id: string, body: AgentBody) =>
+/** The edit form sends the full record; the pause/resume row buttons
+ *  send the goal-omitted partial (#1291 review) - both are valid PATCH
+ *  bodies: the backend writes `goal` only when the body carries it. */
+export const updateAgent = (id: string, body: AgentBody | AgentEnabledBody) =>
   api<ScheduledAgent>(`/api/agents/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },

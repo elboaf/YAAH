@@ -29,6 +29,8 @@ const savedAgent = {
   workspace: '.',
   name: 'nightly',
   prompt: 'do the thing',
+  goal: '',
+  goal_completed: false,
   schedule_type: 'interval',
   schedule_spec: { minutes: 60 },
   schedule_text: 'every 60 min',

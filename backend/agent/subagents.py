@@ -165,6 +165,11 @@ _ALWAYS_EXCLUDED = {
     "generate_image",
     "edit_image",
     "upscale_image",
+    # #1265 review: the goal tools are the AGENT's surface - they resolve
+    # the creator from the calling conversation's pinned agent, and the
+    # sub-agent dispatcher forwards the PARENT's conversation_id, so a
+    # delegated call would mutate the parent's goal and cancel its timers.
+    "set_goal", "complete_goal",
 }
 
 _EXPLORE_TOOLS = {

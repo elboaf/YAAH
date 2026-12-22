@@ -53,6 +53,7 @@ import {
   type ScheduledAgent,
   type AgentScheduleType,
   type AgentBody,
+  type AgentEnabledBody,
   type AgentInstruction,
   uploadAttachment,
   transcribeStatus,
@@ -6247,6 +6248,17 @@ export function AgentForm({
   const [subagentTouched, setSubagentTouched] = useState(false)
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
+  // #1265: the durable goal. '' = goal mode inactive. The editor writes
+  // the goal text; a changed or cleared goal resets completion and
+  // cancels pending timers (backend, decision 6).
+  const [goal, setGoal] = useState(agent?.goal ?? '')
+  // #1265 review: the draft only owns the goal once the user edits it.
+  // An untouched save sends the LIVE stored goal (the record may have
+  // been refreshed while the form stayed open), never the mount copy -
+  // the same preserve-on-edit rule the subagentTouched selector uses.
+  // A stale copy sent as the goal would roll a concurrent edit back,
+  // reset completion, and cancel pending timers (backend, decision 6).
+  const [goalTouched, setGoalTouched] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   // Model list across every configured provider, grouped per provider for the
@@ -6337,6 +6349,12 @@ export function AgentForm({
         // fields would 400 (the API forbids extra fields).
         notify_on_success: notify,
         enabled,
+        // #1265: the goal text ('' = goal mode inactive). goal_completed
+        // is server-owned and never sent (extra=forbid would reject it).
+        // #1265 review: untouched field sends the LIVE stored goal - a
+        // refresh while the form was open must not reverse a newer goal;
+        // an edited (or cleared) draft is submitted as written.
+        goal: (goalTouched ? goal : agent?.goal ?? '').trim(),
       }
       const saved = agent ? await updateAgent(agent.id, body) : await addAgent(body)
       await refreshAgents()
@@ -6372,6 +6390,21 @@ export function AgentForm({
           className={`w-full ${agentInputCls} min-h-[64px] resize-y`}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
+        />
+      </label>
+      {/* #1265: goal mode. Empty = inactive (the fire prompt stays as it
+          is today). A non-empty goal rides every scheduled fire as the
+          delimited Goal mode block: goal + todo-list progress + the
+          act / timer / ask / report decision line. */}
+      <label className="block">
+        <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">
+          Goal — optional durable goal every fire reads (empty = off)
+        </span>
+        <textarea
+          className={`w-full ${agentInputCls} min-h-[48px] resize-y`}
+          value={goal}
+          onChange={(e) => { setGoalTouched(true); setGoal(e.target.value) }}
+          placeholder="e.g. keep the demo workspace tidy and report weekly"
         />
       </label>
       <div className="flex flex-wrap items-end gap-2">
@@ -6803,7 +6836,12 @@ export function AgentsDialog({
 }
 
 /** Shared helpers for dialog rows (kept tiny on purpose). */
-function agentToBody(a: ScheduledAgent, enabled: boolean): AgentBody {
+/** #1291 review: the pause/resume payload is ENABLED-only - it omits
+ *  `goal` entirely, so the backend (model_fields_set) never treats the
+ *  row's cached goal as an edit. A stale row resending its goal would
+ *  roll a concurrently-changed goal back, reset completion, and cancel
+ *  pending timers. The full-record write stays in the edit form only. */
+function agentToBody(a: ScheduledAgent, enabled: boolean): AgentEnabledBody {
   return {
     workspace: a.workspace || '',
     name: a.name,

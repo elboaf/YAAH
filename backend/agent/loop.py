@@ -38,6 +38,7 @@ from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
 from backend.agent import goal as goal_mod
+from backend.agent import goal_tools as goal_tools_mod
 from backend.agent import loop_guard as _loop_guard
 from backend.agent.config import load_config, save_config
 from backend.agent.imagedata import load_data_url
@@ -1102,6 +1103,13 @@ def _default_system_prompt(workspace: str = "") -> str:
         "set_followup (schedule your own return: a durable one-shot timer "
         "fires a follow-up run with your note; min 5 minutes)",
         "list_timers", "cancel_timer",
+        # #1265: goal mode. The schemas ride TOOLS_SCHEMA unconditionally
+        # (no OS/remote gating, like the timer tools), so the prose must
+        # name them -- the #181 drift guard fails on schema-without-mention.
+        "set_goal (set or replace your agent's durable goal; the fire "
+        "prompt's Goal mode block reads it)",
+        "complete_goal (mark the current goal completed; you stay "
+        "scheduled and completed fires are cheap no-op reports)",
     ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
@@ -3589,6 +3597,12 @@ async def _execute_with_progress(
             # #1262 decision 4: the run's timer chain depth rides into the
             # executor (the funnel forwards it into the arguments).
             tool_kwargs["timer_depth"] = timer_depth
+    if name in goal_tools_mod.GOAL_TOOLS:
+        # #1265 review: same posture as the timer tools - the goal tools
+        # resolve the agent from the calling conversation's pinned agent,
+        # so the chat id must ride through this helper (without it here
+        # the executor receives None and reports "no pinned agent").
+        tool_kwargs["conversation_id"] = conversation_id
     task = asyncio.create_task(
         execute_tool(name, args, workspace, **tool_kwargs)
     )
@@ -4356,6 +4370,8 @@ async def run_agent(
             cancel_event=cancel_event,
             # #1262 decision 4: the run's timer chain depth.
             timer_depth=timer_depth,
+            # #1265: goal mode reads scheduled fires only.
+            scheduled=scheduled,
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
             claim_verdict=claim_verdict,
@@ -4489,6 +4505,10 @@ async def _run_agent_claimed(
     # it); 0 for a human-initiated run. Resolved once per turn into
     # turn_timer_depth below and fed to set_followup at every dispatch.
     timer_depth: int = 0,
+    # #1265: True when a SCHEDULED FIRE is consuming this run
+    # (scheduler.drain_agent forwards it). Goal mode reads only scheduled
+    # fires - an interactive turn never sees the Goal mode block.
+    scheduled: bool = False,
     # #1223 review (Minor): the endpoint-reserved cancel signal - this
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
@@ -5096,6 +5116,43 @@ async def _run_agent_claimed(
     # so the prefix cache stays byte-stable; a per-turn objective only costs a
     # tail re-prefill, like growing history.
     messages.extend(history)
+    # #1265: goal mode. A scheduled fire of an agent whose row carries a
+    # non-empty goal reads the delimited Goal mode block - goal text +
+    # session_todos progress + the act/timer/ask/report decision line -
+    # as a tail message after the fire prompt. Empty goal = goal mode
+    # inactive: the block is None and the prompt stays byte-identical to
+    # today (opt-in per agent). Kept OUT of the frozen head so the prefix
+    # cache stays byte-stable (same posture as the objective/todo tails).
+    if scheduled and not include_history:
+        try:
+            from backend.agent import todo as todo_mod
+
+            _agent_row = await database.get_agent_for_conversation(
+                conversation_id
+            )
+            _goal = (_agent_row or {}).get("goal") or ""
+            if _goal.strip():
+                _todos_raw = conv.get("session_todos")
+                _goal_todos: list[dict] = []
+                if _todos_raw:
+                    try:
+                        _parsed_t = json.loads(_todos_raw)
+                        if isinstance(_parsed_t, list):
+                            _goal_todos = [
+                                t for t in _parsed_t
+                                if todo_mod._normalize_item(t) is not None
+                            ]
+                    except (TypeError, ValueError):
+                        _goal_todos = []
+                _block = goal_mod.goal_mode_block(
+                    _goal,
+                    todos=_goal_todos,
+                    completed=bool((_agent_row or {}).get("goal_completed")),
+                )
+                if _block:
+                    messages.append({"role": "user", "content": _block})
+        except Exception:  # noqa: BLE001 - goal mode is an anchor, not a gate
+            log.warning("goal_mode_tail_failed")
     # #1190: the index where the replayed conversation ends and the TAIL
     # messages begin (objective, todo, host connection, skill block) - the
     # mid-turn rebuild keeps the head and re-appends everything from here.
