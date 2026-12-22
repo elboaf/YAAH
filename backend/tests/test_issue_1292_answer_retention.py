@@ -1095,18 +1095,22 @@ async def test_competing_answer_losing_does_not_drop_the_winner_registration(
     real_get = dbmod.get_parked_question
     real_claim = dbmod.claim_parked_row
 
-    winner_read = asyncio.Event()
     rival_go = asyncio.Event()
+    rival_read_done = asyncio.Event()
+    rival_read_status = [None]
     attempt_reads = [0]
 
     async def _gated_get(conversation_id, call_id):
         row = await real_get(conversation_id, call_id)
         attempt_reads[0] += 1
-        if attempt_reads[0] == 1:
-            # The winner's read: fire the rival's go signal.
-            winner_read.set()
-        elif attempt_reads[0] == 2:
-            # The rival's read: release it to continue.
+        if attempt_reads[0] == 2:
+            # The rival's read: record what it saw, confirm it at the
+            # barrier (the winner waits for THIS event before its
+            # claim runs), then stall here until the winner's claim
+            # commits - the rival can never read `claimed` and bail
+            # at the status check before it registers.
+            rival_read_status[0] = row["status"] if row else None
+            rival_read_done.set()
             await rival_go.wait()
         # Reads 3+ (the producer's row re-read inside the
         # winner's claim-to-produce window) pass through ungated.
@@ -1123,18 +1127,20 @@ async def test_competing_answer_losing_does_not_drop_the_winner_registration(
 
     async def _stalling_claim(row_id_, answer=None):
         if answer == "WINNER":
-            # The winner's read is done: let the rival read too,
-            # THEN run the guarded claim (it commits - the rival is
-            # still between its read and its claim).
-            rival_go.set()
-            await winner_read.wait()  # no-op: already set
+            # BARRIER: the rival's read completed BEFORE the winner's
+            # claim runs - both attempts read the row as `parked`
+            # (asserted below), then both run the guarded claim.
+            await asyncio.wait_for(rival_read_done.wait(), timeout=30)
+            assert rival_read_status[0] == "parked"
         r = await real_claim(row_id_, answer=answer)
         if answer == "WINNER" and r is not None:
-            # The winner's claim committed - stall it there. The
-            # rival loses the guarded claim (returns None) and
-            # must NOT stall: stalling on both sides deadlocks
-            # the pair.
+            # The winner's claim committed - release the rival now
+            # (it heads for its losing claim) and stall the call
+            # there. The rival loses the guarded claim (returns
+            # None) and must NOT stall: stalling on both sides
+            # deadlocks the pair.
             claim_committed.set()
+            rival_go.set()
             await claim_released.wait()
         return r
 
@@ -1169,11 +1175,10 @@ async def test_competing_answer_losing_does_not_drop_the_winner_registration(
     # the commit point its second read may still be in flight -
     # wait for it before pinning the both-reads shape.
     await asyncio.wait_for(claim_committed.wait(), timeout=30)
-    for _ in range(600):
-        if attempt_reads[0] >= 2:
-            break
-        await asyncio.sleep(0.05)
+    # The barrier already guaranteed both reads returned `parked`
+    # before the winner's claim ran - re-confirm the shape here.
     assert attempt_reads[0] >= 2  # both attempts read the row
+    assert rival_read_status[0] == "parked"
     assert loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) >= 1
     assert not winner.done()
 
@@ -1191,7 +1196,9 @@ async def test_competing_answer_losing_does_not_drop_the_winner_registration(
     sweep = asyncio.create_task(_release_then_sweep())
     await asyncio.wait_for(sweep, timeout=30)
     assert sweep_recovered[0] == 0
-    await asyncio.wait_for(winner, timeout=30)
+    # The winner's own attempt: it owns the row end to end - the
+    # answer result is True, never a False from a stolen row.
+    assert await asyncio.wait_for(winner, timeout=30) is True
 
     # The winner's own attempt ended: nothing owns the row.
     assert row_id not in loop_mod._LIVE_ANSWER_ROWS
