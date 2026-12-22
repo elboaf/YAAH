@@ -2149,11 +2149,22 @@ async def commit_remote_conversation(
         # rows after the retained pre-park rows, so valid clients never
         # hit the refusal; snapshots without a stamp are never guarded.
         if cutoff_anchors:
+            # #1299 review round 4 (CodeRabbit): an ID-less message is a
+            # post-park row by definition - the allocator hands it a
+            # FRESH host id, so it can never be a retained pre-park row.
+            # The order guard therefore treats an ID-less row as
+            # post-park ONLY when a pre-park row follows it: that shape
+            # reallocates the post-park row BELOW the pre-park row's new
+            # id and the rebuilt boundary admits it into the resumed
+            # run's replay. An ID-less row AFTER the pre-park rows (the
+            # legal append shape) stays untouched.
             for anchor_id in cutoff_anchors:
                 seen_postpark = False
+                seen_idless = False
                 for pos, message in enumerate(messages):
                     raw = message.get("id")
                     if raw is None:
+                        seen_idless = True
                         continue
                     raw_str = str(raw)
                     is_int = raw_str.isdigit()
@@ -2161,10 +2172,11 @@ async def commit_remote_conversation(
                     is_postpark = (not is_int) or int(raw_str) > anchor_id
                     if is_postpark:
                         seen_postpark = True
-                    elif is_prepark and seen_postpark:
-                        await db.rollback()
-                        raise RemoteProtocolError(
-                            "snapshot_message_order", index=pos)
+                    elif is_prepark:
+                        if seen_postpark or seen_idless:
+                            await db.rollback()
+                            raise RemoteProtocolError(
+                                "snapshot_message_order", index=pos)
         for index, message in enumerate(messages):
             role = message.get("role")
             if role not in ("user", "assistant", "tool", "system"):

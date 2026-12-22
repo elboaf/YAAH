@@ -1003,3 +1003,99 @@ async def test_snapshot_commit_refuses_a_reordered_snapshot_with_a_stamp(
     context3 = await scheduler_mod._parked_run_context(cid3, row3)
     assert "parked original one" in context3
     assert "remote turn text" not in context3
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_refuses_an_idless_message_with_a_stamp(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round 4 (CodeRabbit): an ID-less message is a
+    post-park row by definition - the allocator hands it a FRESH host
+    id, so it can never be a retained pre-park row. With a stamped
+    cutoff the order guard treats it as post-park and REFUSES it
+    positioned before a pre-park row: otherwise `[{id: None}, {id: 1}]`
+    with cutoff 2 reallocates to ids 3 and 4, the rebuilt boundary
+    (4) admits the post-park ID-less message into the resumed run's
+    replay. A conversation WITHOUT a stamp still accepts ID-less rows
+    (nothing to preserve)."""
+    from backend.db.database import (
+        RemoteProtocolError,
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+        get_parked_question,
+        release_remote_edit_lease,
+    )
+
+    cid = await create_conversation("1299 idless with stamp")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    old_cutoff = row["context_cutoff_message_id"]
+    assert old_cutoff is not None
+    assert old_cutoff == max(m["id"] for m in await get_messages(cid))
+
+    existing = await get_messages(cid)
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    # The bot's exact shape: an ID-less message BEFORE the pre-park row.
+    with pytest.raises(RemoteProtocolError) as excInfo:
+        await commit_remote_conversation(
+            cid, lease_token=lease["lease_token"],
+            revision=lease["revision"],
+            commit_id="c-1299-idless", conversation={"title": "remote"},
+            messages=[
+                {"id": None, "role": "user", "content": "post-park idless"},
+                {"id": existing[1]["id"], "role": "user",
+                 "content": "parked original one"},
+            ])
+    assert excInfo.value.code == "snapshot_message_order"
+
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] == old_cutoff, (
+        "a refused commit must not touch the parked cutoff stamp")
+
+    # The append shape stays legal WITH a stamp: the ID-less row lands
+    # AFTER the pre-park rows (the normal append order). The refused
+    # commit rolled its transaction back, but the lease was acquired in
+    # its own earlier transaction and survives - release it, then
+    # re-acquire for the second commit.
+    await release_remote_edit_lease(cid, lease["lease_token"])
+    conv_fresh = await get_conversation(cid)
+    lease_fresh = await acquire_remote_edit_lease(
+        cid, _revision_token(conv_fresh["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease_fresh["lease_token"],
+        revision=_revision_token(conv_fresh["remote_revision_counter"]),
+        commit_id="c-1299-idless-append", conversation={"title": "remote"},
+        messages=[
+            {"id": 1, "role": "user", "content": "parked original one"},
+            {"id": 2, "role": "assistant", "content": "parked original two"},
+            {"id": None, "role": "user", "content": "appended idless"},
+        ])
+    assert result["ok"]
+    row3 = await get_parked_question(cid, "q1")
+    by_content = {m["content"]: m["id"] for m in await get_messages(cid)}
+    assert row3["context_cutoff_message_id"] == by_content["parked original two"]
+    context3 = await scheduler_mod._parked_run_context(cid, row3)
+    assert "parked original one" in context3
+    assert "appended idless" not in context3, (
+        "post-park ID-less message rode into the replayed parked context")
+
+    # A conversation WITHOUT a stamp: ID-less rows commit untouched.
+    cid2 = await create_conversation("1299 idless unstamped")
+    conv2 = await get_conversation(cid2)
+    lease2 = await acquire_remote_edit_lease(
+        cid2, _revision_token(conv2["remote_revision_counter"]), "holder")
+    result2 = await commit_remote_conversation(
+        cid2, lease_token=lease2["lease_token"],
+        revision=lease2["revision"],
+        commit_id="c-1299-idless-unstamped", conversation={"title": "remote"},
+        messages=[
+            {"id": None, "role": "user", "content": "plain idless"},
+            {"id": 1, "role": "user", "content": "plain message"},
+        ])
+    assert result2["ok"]
