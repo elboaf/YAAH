@@ -802,3 +802,56 @@ async def test_snapshot_commit_remaps_the_parked_cutoff(
     assert "parked original one" in context
     assert "parked original two" in context
     assert "remote turn text" not in context
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_missing_anchor_nulls_the_cutoff(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round (CodeRabbit, missing-anchor case): a snapshot
+    that reallocated ids (a `turn-N` string id present) but OMITS the
+    parked cutoff's anchor rows must NULL the stamp in the same
+    transaction. The old code left the stale stamp, and the answer-time
+    filter (id <= cutoff) dropped the whole surviving context. A NULL
+    stamp falls back to the unbounded tail - the surviving snapshot rows
+    - never an empty context, and never the post-park messages (the
+    snapshot IS the whole transcript after the commit)."""
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+    )
+
+    cid = await create_conversation("1299 missing anchor")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    cutoff = row["context_cutoff_message_id"]
+    assert cutoff is not None
+    assert cutoff == max((m["id"] for m in await get_messages(cid)), default=0)
+
+    # The snapshot omits BOTH anchor rows and carries only the remote
+    # turn's message (the `turn-N` string id triggers the reallocation).
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1299-missing", conversation={"title": "remote"},
+        messages=[{"id": "turn-9", "role": "user", "content": "remote turn text"}])
+    assert result["ok"]
+
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] is None, (
+        "stale cutoff survived a missing-anchor reallocation")
+
+    # The answer-time context: unbounded fallback over the surviving
+    # snapshot rows - non-empty, and it is exactly the snapshot.
+    context = await scheduler_mod._parked_run_context(cid, row2)
+    assert context, "missing-anchor case replayed an empty context"
+    assert "remote turn text" in context
+    msgs = await get_messages(cid)
+    assert [m["content"] for m in msgs] == ["remote turn text"]
