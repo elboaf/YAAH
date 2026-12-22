@@ -45,6 +45,7 @@ from backend.db.database import (
     reconcile_exhausted_pending_events,
     set_events_manual_required,
     set_events_retry_after,
+    settle_parked_arrivals,
     settle_pending_events,
     settle_timer,
     unclaim_agent_events,
@@ -1132,6 +1133,11 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                     # event continues it. A bare cooperative stop never
                     # executed the batch: same refusal posture (#1261 review).
                     if event.get("parked"):
+                        # #1298 review: the run ENDED at the ask - the
+                        # stream did NOT run to exhaustion, so this must
+                        # not count toward stream_finished (the success
+                        # branch would then settle the WHOLE batch
+                        # drained, retiring events the run never handled).
                         parked = True
                         continue
                     refused = True
@@ -1171,25 +1177,45 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                 agent_id, len(claimed), len(claimed),
             )
             return
+        # #1298 review: the PARK branch is checked FIRST. A park ENDS the
+        # run mid-stream, but the stream loop still exhausts normally
+        # afterwards - stream_finished would be True and the success
+        # branch below would settle the WHOLE batch drained, retiring
+        # events the run never handled (and making this branch dead).
+        if parked:
+            # #1295 + #1298 review: the run parked a question mid-batch -
+            # it EXECUTED (the work happened before the ask). But the
+            # park guarantees only ONE question's continuation: only the
+            # OLDEST arrival (the parked question's origin, stamped on
+            # the parked row) retires 'drained'. Events after it were
+            # never handled - the run ended at the ask - so they stay
+            # pending behind the spent-budget retry horizon (a new
+            # manual press re-admits them; no automatic scan double-runs
+            # them). The run bookkeeping settles 'ok' BEFORE the return
+            # (the refused branch's shape): a stream failure AFTER the
+            # park frame must not leave the row stuck on "running" -
+            # the startup roll-forward would then turn the crash
+            # leftover into an error with no requeue. No failure toast:
+            # the drain did not fail, the work waits on an answer.
+            kept_ids = await settle_parked_arrivals(agent_id, event_ids)
+            if not one_shot_batch:
+                await _ensure_future_slot(agent_id)
+            await _patch(
+                agent_id,
+                last_finished_at=now_iso,
+                last_status="ok",
+            )
+            log.info(
+                "agent %s drained %d event(s), settled drained (source: "
+                "question parked mid-run - the inbox holds it until the "
+                "answer resumes; %d later event(s) stay pending)",
+                agent_id, len(claimed), len(kept_ids),
+            )
+            return
         if stream_finished and ok:
             # Drained semantics (#1261 decision 6): only a successful run
             # retires the batch.
             await settle_pending_events(event_ids, "drained")
-        elif parked:
-            # #1295: the run parked a question mid-batch - it EXECUTED
-            # (the work happened before the ask). The arrival events
-            # retire like a success; the inbox holds the parked question
-            # until the answer's resume event continues it. The run
-            # bookkeeping settles 'ok' below - no failure toast: the
-            # drain did not fail, the work is waiting on an answer.
-            await settle_pending_events(event_ids, "drained")
-            log.info(
-                "agent %s drained %d event(s), settled drained (source: "
-                "question parked mid-run - the inbox holds it until the "
-                "answer resumes)",
-                agent_id, len(claimed),
-            )
-            return
         elif one_shot_batch:
             # #199 carried into the spine: a one_shot's outcome never
             # schedules a retry - the paused agent's parked slot stays
