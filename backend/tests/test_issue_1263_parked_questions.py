@@ -741,3 +741,64 @@ async def test_unstamped_row_falls_back_to_unbounded_tail(_clean_park):
     # Unbounded tail: BOTH messages replay (no crash, no bound).
     assert "old message" in context
     assert "later message" in context
+
+
+@pytest.mark.asyncio
+async def test_snapshot_commit_remaps_the_parked_cutoff(
+        fake_model, _clean_park, tmp_path):
+    """#1299 review round (CodeRabbit, #1296 finding): a remote turn
+    appends messages with `turn-N` string ids; the snapshot commit's id
+    reallocation used to orphan the parked cutoff stamp, and the
+    answer-time filter dropped the whole original context. The commit
+    now remaps the stamp in its transaction: the replay keeps the
+    parked run's own messages and excludes the remote turn's."""
+    from backend.db.database import (
+        _revision_token,
+        acquire_remote_edit_lease,
+        add_message,
+        commit_remote_conversation,
+        get_conversation,
+        get_messages,
+    )
+
+    cid = await create_conversation("1299 remap")
+    await add_message(cid, "user", "parked original one")
+    await add_message(cid, "assistant", "parked original two")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    cutoff = row["context_cutoff_message_id"]
+    assert cutoff is not None
+    assert cutoff == max((m["id"] for m in await get_messages(cid)), default=0)
+
+    # A remote snapshot: the originals carry their ACTUAL host ids (the
+    # remote runner retains the host rows verbatim), and the remote turn's
+    # new message carries a `turn-N` string id (the reallocation trigger).
+    existing = await get_messages(cid)
+    conv = await get_conversation(cid)
+    lease = await acquire_remote_edit_lease(
+        cid, _revision_token(conv["remote_revision_counter"]), "holder")
+    result = await commit_remote_conversation(
+        cid, lease_token=lease["lease_token"], revision=lease["revision"],
+        commit_id="c-1299", conversation={"title": "remote"},
+        messages=[
+            {"id": m["id"], "role": m["role"], "content": m["content"]}
+            for m in existing
+        ] + [{"id": "turn-2", "role": "user", "content": "remote turn text"}])
+    assert result["ok"]
+
+    row2 = await get_parked_question(cid, "q1")
+    msgs = await get_messages(cid)
+    by_content = {m["content"]: m["id"] for m in msgs}
+    assert "parked original one" in by_content
+    # The invariant the fix guarantees: the stamp points at the anchor
+    # row's post-commit id, so the answer-time bound never orphans the
+    # original context (whatever the allocator happened to hand out -
+    # the remap and the insert share one transaction, so a coincidentally
+    # equal id is fine too).
+    assert row2["context_cutoff_message_id"] == by_content["parked original two"]
+
+    # The answer-time context: originals in, the remote turn's message out.
+    context = await scheduler_mod._parked_run_context(cid, row2)
+    assert "parked original one" in context
+    assert "parked original two" in context
+    assert "remote turn text" not in context
