@@ -1526,7 +1526,7 @@ async def _answer_parked_row(
     if not agent_id:
         # A plain interactive chat's question: settle the row but there
         # is no agent inbox to resume into. The answer is recorded.
-        settled = await settle_parked_question(row["id"], "answered")
+        settled = await settle_parked_question(row["id"], "answered", answer=answer)
         if settled:
             # Review round 6 (CodeRabbit): the mode flip is tied to a
             # SUCCESSFUL guarded settlement. A concurrent answer or
@@ -1542,6 +1542,7 @@ async def _answer_parked_row(
     )
     settled = await settle_parked_question(
         row["id"], "answered", resume_event_id=event.get("id"),
+        answer=answer,
     )
     if settled and _flips_mode:
         save_config({"access_mode": "full"})

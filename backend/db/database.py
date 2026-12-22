@@ -353,6 +353,9 @@ CREATE TABLE IF NOT EXISTS parked_questions (
     origin_source_id TEXT                 -- the arrival event's source_id that produced
                                           -- this park (#1263 review: the continuation's
                                           -- grant shape inherits its prefix)
+    answer TEXT                           -- #1292: the answer text, durably stamped on
+                                          -- the settle flip (was: lives only in the
+                                          -- resume event's prompt payload)
 );
 CREATE INDEX IF NOT EXISTS idx_parked_questions_conv
     ON parked_questions (conversation_id, status);
@@ -494,6 +497,11 @@ async def get_db() -> aiosqlite.Connection:
     if "origin_source_id" not in pq_cols:
         await db.execute(
             "ALTER TABLE parked_questions ADD COLUMN origin_source_id TEXT"
+        )
+    if "answer" not in pq_cols:
+        # #1292 (split out of PR #1288): answer-text retention.
+        await db.execute(
+            "ALTER TABLE parked_questions ADD COLUMN answer TEXT"
         )
     cur = await db.execute("PRAGMA table_info(conversations)")
     conv_cols = {r[1] for r in await cur.fetchall()}
@@ -3077,18 +3085,21 @@ async def get_parked_questions(conversation_id: int) -> list[dict]:
 
 
 async def settle_parked_question(row_id: int, status: str,
-                                 resume_event_id: int | None = None) -> bool:
+                                 resume_event_id: int | None = None,
+                                 answer: str | None = None) -> bool:
     """Flip a parked row to `answered` / `cancelled` (guarded: only a
     still-`parked` row moves, so two concurrent answers cannot both
-    claim the row). `answered_at` stamps on the flip. True when THIS
-    call settled it."""
+    claim the row). `answered_at` stamps on the flip. `answer` (#1292)
+    durably stamps the answer text on an `answered` flip - the row is
+    then the durable record of question AND answer, not just a pointer
+    to the resume event's payload. True when THIS call settled it."""
     async with open_db() as db:
         if status == "answered":
             cur = await db.execute(
                 "UPDATE parked_questions SET status = ?, answered_at = datetime('now'),"
-                " resume_event_id = ?"
+                " resume_event_id = ?, answer = ?"
                 " WHERE id = ? AND status = 'parked'",
-                (status, resume_event_id, row_id),
+                (status, resume_event_id, answer, row_id),
             )
         else:
             cur = await db.execute(
