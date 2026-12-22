@@ -2607,6 +2607,11 @@ export function ImageLightbox() {
               : undefined
           }
           onPointerDown={(e) => {
+            // Non-primary buttons do nothing here (#1289): the scrim and the
+            // stage wrapper guard the same way, so a right-click's pointer-down
+            // flows through to the scrim's onContextMenu instead of zooming
+            // the image or arming a pan drag under the menu.
+            if (e.button !== 0) return
             e.stopPropagation()
             if (!zoomed) {
               setZoom(1)
