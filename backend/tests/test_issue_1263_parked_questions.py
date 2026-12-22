@@ -645,3 +645,99 @@ async def test_plan_park_retry_keeps_the_claimed_origin(
         assert any(e["type"] == "stopped" for e in events)
     finally:
         cfgmod.save_config(saved)
+
+
+# ---------------------------------------------------------------------------
+# #1296: the replay context is bounded by the parked run's identity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_park_row_stamps_the_context_cutoff(_clean_park):
+    """#1296 AC 1: the park stamps the conversation's max message id at
+    park time on the row (context_cutoff_message_id)."""
+    from backend.db.database import add_message
+
+    cid = await create_conversation("1296 stamp")
+    await add_message(cid, "user", "first")
+    await add_message(cid, "assistant", "second")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    msgs = await scheduler_mod._parked_run_context(cid, row)
+    assert row["context_cutoff_message_id"] is not None
+    # The stamp is the max messages.id at park time: a fresh message
+    # after the park must NOT move it.
+    await add_message(cid, "user", "after the park")
+    row2 = await get_parked_question(cid, "q1")
+    assert row2["context_cutoff_message_id"] == row["context_cutoff_message_id"]
+    assert row_id is not None
+
+
+@pytest.mark.asyncio
+async def test_answer_replay_excludes_post_park_messages(
+        fake_model, _clean_park, tmp_path):
+    """#1296 AC 2/4: two runs on one conversation - run A parks, run B
+    appends messages; the answer path's replayed context excludes run
+    B's messages (the parked run's OWN messages only, #1263 ruling 2)."""
+    from backend.db.database import add_message
+
+    cid = await create_conversation("1296 boundary")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "parked"
+    cutoff = row["context_cutoff_message_id"]
+    assert cutoff is not None
+
+    # Run B fires and completes AFTER the park: its messages land with
+    # ids above the cutoff.
+    await add_message(cid, "user", "run B question")
+    await add_message(cid, "assistant", "run B answer")
+
+    # The answer path's replayed context is bounded by the stamp.
+    context = await scheduler_mod._parked_run_context(cid, row)
+    assert "run B question" not in context
+    assert "run B answer" not in context
+
+    # The full answer path (endpoint -> resume event) carries the same
+    # bound: the payload never contains run B's messages.
+    r = await _answer_via_endpoint(cid, "q1", "the answer")
+    assert r.status_code == 200, r.text
+    events = await get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert "run B question" not in resume[0]["payload"]
+    assert "run B answer" not in resume[0]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_unstamped_row_falls_back_to_unbounded_tail(_clean_park):
+    """#1296 AC 3: a row without a stamp (written before #1296, or a
+    failed boundary read) never crashes - the replay falls back to the
+    current unbounded tail."""
+    from backend.db.database import add_message
+
+    cid = await create_conversation("1296 fallback")
+    await add_message(cid, "user", "old message")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    # Simulate a pre-#1296 row: drop the stamp.
+    from backend.db.database import open_db
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE parked_questions SET context_cutoff_message_id = NULL"
+            " WHERE id = ?", (row_id,))
+        await db.commit()
+    await add_message(cid, "user", "later message")
+    row = await get_parked_question(cid, "q1")
+    assert row["context_cutoff_message_id"] is None
+    context = await scheduler_mod._parked_run_context(cid, row)
+    # Unbounded tail: BOTH messages replay (no crash, no bound).
+    assert "old message" in context
+    assert "later message" in context

@@ -350,9 +350,13 @@ CREATE TABLE IF NOT EXISTS parked_questions (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     answered_at TEXT,
     resume_event_id INTEGER,              -- the ask_answer event row this answer enqueued
-    origin_source_id TEXT                 -- the arrival event's source_id that produced
+    origin_source_id TEXT,                -- the arrival event's source_id that produced
                                           -- this park (#1263 review: the continuation's
                                           -- grant shape inherits its prefix)
+    context_cutoff_message_id INTEGER     -- max messages.id at park time (#1296):
+                                          -- bounds the answer-time replay to the
+                                          -- parked run's own messages. NULL (rows
+                                          -- written before #1296) = unbounded tail.
 );
 CREATE INDEX IF NOT EXISTS idx_parked_questions_conv
     ON parked_questions (conversation_id, status);
@@ -494,6 +498,13 @@ async def get_db() -> aiosqlite.Connection:
     if "origin_source_id" not in pq_cols:
         await db.execute(
             "ALTER TABLE parked_questions ADD COLUMN origin_source_id TEXT"
+        )
+    # #1296: the park-time message boundary - the answer-time replay reads
+    # only messages with id <= this cursor, so another run's post-park
+    # messages never ride into the resumed run's context (#1263 ruling 2).
+    if "context_cutoff_message_id" not in pq_cols:
+        await db.execute(
+            "ALTER TABLE parked_questions ADD COLUMN context_cutoff_message_id INTEGER"
         )
     cur = await db.execute("PRAGMA table_info(conversations)")
     conv_cols = {r[1] for r in await cur.fetchall()}
@@ -3010,6 +3021,7 @@ async def set_events_manual_required(event_ids: list[int]) -> None:
 async def add_parked_question(
     conversation_id: int, agent_id: str | None, call_id: str,
     question: str, origin_source_id: str | None = None,
+    context_cutoff_message_id: int | None = None,
 ) -> dict:
     """Persist one parked question row (the ask_user args as JSON).
 
@@ -3018,13 +3030,22 @@ async def add_parked_question(
     resolves on the normal answer/cancel paths, and a crash mid-wait
     leaves the row standing so the card and answer path resume it on
     reopen. Multiple parked questions per conversation are allowed
-    (one row per call_id)."""
+    (one row per call_id).
+
+    `context_cutoff_message_id` (#1296) stamps the park-time message
+    boundary: the answer-time replayed context reads only messages with
+    id <= the cursor, so another run's post-park messages never ride
+    into the resumed run's context (#1263 ruling 2). NULL (rows written
+    before #1296, or a failed boundary read) falls back to the current
+    unbounded tail - never a crash."""
     async with open_db() as db:
         cur = await db.execute(
             "INSERT INTO parked_questions"
-            " (conversation_id, agent_id, call_id, question, origin_source_id)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (conversation_id, agent_id, call_id, question, origin_source_id),
+            " (conversation_id, agent_id, call_id, question, origin_source_id,"
+            "  context_cutoff_message_id)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (conversation_id, agent_id, call_id, question, origin_source_id,
+             context_cutoff_message_id),
         )
         await db.commit()
         cur = await db.execute(
