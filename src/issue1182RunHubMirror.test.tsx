@@ -46,6 +46,10 @@ let tapeRunning = false
 // #1182 review round 14: the snapshot's pending ask_user registration
 // (the mid-run subscriber's hydration source) - programmed per test.
 let tapePendingQuestion: { call_id: string; args: Record<string, unknown> } | null = null
+// #1288 review round 3 (CodeRabbit, thread 8): the tape's recorded
+// terminal outcome - programmed per test (the finished-run reconcile
+// consults it when the event slice is empty).
+let tapeOutcome: Record<string, unknown> | null = null
 // #1182 review round 3: when set, the mocked getAgentTape REJECTS -
 // a failed status check is unknown, not "finished".
 let tapeFail = false
@@ -136,6 +140,7 @@ vi.mock('./api', async (importOriginal) => {
         running: tapeRunning,
         offset: tapeOffset,
         pending_question: tapePendingQuestion,
+        outcome: tapeOutcome,
         // #1182 review round 8: honor the resume offset - the backend
         // returns only events appended after `after`. A mock that
         // always returned the full array could never pin the offset
@@ -192,6 +197,7 @@ describe('RunHubMirror (#1182)', () => {
     reconcileCalls = []
     tapeRunning = false
     tapePendingQuestion = null
+    tapeOutcome = null
     tapeFail = false
     tapeAttempts = 0
     tapeEvents = []
@@ -455,6 +461,36 @@ describe('RunHubMirror (#1182)', () => {
     expect(q.options?.map((o) => o.label)).toEqual(['Yes', 'No'])
     // The fresh viewer's status reads the run's state, not idle.
     expect(useAgent.getState().statusByConv['42']).toBe('running-tool')
+  })
+
+  // #1288 review round 3 (CodeRabbit, thread 8): the finished-run
+  // reconcile's event slice can be EMPTY when the cursor has passed
+  // the parked stop - the recorded outcome still identifies the park,
+  // so the card clear must not fire.
+  it('a finished parked run with an empty event slice keeps the card (outcome park)', async () => {
+    const useAgent = await mount()
+    // The run ended while this client's cursor was already past the
+    // parked stop: the tape's event window is empty, but the outcome
+    // carries the park's stopped frame.
+    tapeRunning = false
+    tapeEvents = []
+    tapeOffset = 5
+    tapeOutcome = { type: 'stopped', reason: 'question parked - run ended' }
+    // The durable parked row is still the question's home: the snapshot
+    // hydrates it back (pq !== null keeps the card through the snapshot
+    // clear); the finished-run clear is the path under test.
+    tapePendingQuestion = { call_id: 'q1', args: { question: 'Deploy?', options: [] } }
+    useAgent.setState({
+      pendingQuestions: { '42': { callId: 'q1', question: 'Deploy?', options: [], convKey: '42' } },
+    })
+    reconcileCalls[0]()
+    await waitFor(() => {
+      if (useAgent.getState().statusByConv['42'] !== 'idle') {
+        throw new Error('reconnect did not settle the status')
+      }
+    })
+    // The parked card SURVIVES the finished-run clear.
+    expect(useAgent.getState().pendingQuestions['42']).toMatchObject({ callId: 'q1' })
   })
 
   it('reconciles the open chat after a dropped-then-reopened socket (run finished)', async () => {

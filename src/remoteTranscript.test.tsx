@@ -670,6 +670,92 @@ describe('remote turn composer (#110)', () => {
     }, { timeout: 20000 })
   }, 40000)
 
+  // #1288 review round 3 (CodeRabbit, thread 8 follow-up): a hub drop
+  // that missed the parked `stopped` frame but received `done` - the
+  // reconcile reads the tape, and the parked stop in its window (or the
+  // recorded outcome) must keep the closure sweep from wiping the card.
+  it('a dropped send reconciling a parked tape keeps the recovered card', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    // State-driven tape (the sibling tests' shape): the test flips it
+    // from "live + parked" to "over + parked window" - a replaced
+    // mockResolvedValue was observed not to take effect mid-test.
+    let tapeState: { running: boolean; events: Array<Record<string, unknown>>; outcome?: Record<string, unknown> | null; pending_question?: Record<string, unknown> | null } = {
+      running: true,
+      events: [],
+      pending_question: { call_id: 'rq-drop', args: { question: 'Which option?', options: [] } },
+    }
+    getRemoteDeviceTape.mockImplementation(async () => ({ offset: 0, ...tapeState }))
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    const turnPosts: string[] = []
+    vi.spyOn(window, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const u = String(input)
+      if (u.includes('/api/remote/devices/')) {
+        turnPosts.push(u)
+        return new Response(JSON.stringify({ run_started: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+    const key18 = remoteHubKey('host-a', '21')
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="21" title="A chat" deviceName="A" online onClose={() => {}} />,
+    )
+    await screen.findAllByText('earlier message', {}, { timeout: 20000 })
+    const input = screen.getByLabelText('Message this device chat')
+    fireEvent.change(input, { target: { value: 'run the tests' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      hubAckForTests({ type: 'subscribed', conversation_id: key18 })
+    })
+    await waitFor(() => expect(turnPosts.length).toBe(1), { timeout: 20000 })
+    // The card hydrates from the live tape while the run is live.
+    await waitFor(() => {
+      const q = useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '21')]
+      expect(q?.callId).toBe('rq-drop')
+    }, { timeout: 25000 })
+    // A hub-delivered ask_user frame joins this send's opened set (the
+    // closure sweep's scope) - the card is the send's own.
+    await act(async () => {
+      hubDeliverForTests({ type: 'run_event', conversation_id: key18, event: { type: 'tool_start', name: 'ask_user', call_id: 'rq-drop', args: { question: 'Which option?' } } })
+    })
+    // The socket drops and reconnects; the terminal frame is MISSED -
+    // only the reconcile reads the tape. The tape now reports the run
+    // over with the parked stop in its window.
+    tapeState = {
+      running: false,
+      events: [
+        { type: 'stopped', reason: 'question parked - run ended' },
+        { type: 'done' },
+      ],
+      outcome: { type: 'stopped', reason: 'question parked - run ended' },
+      pending_question: { call_id: 'rq-drop', args: { question: 'Which option?', options: [] } },
+    }
+    getRemoteDeviceMessages.mockResolvedValue([row('earlier message')])
+    await act(async () => {
+      hubReconnectForTests()
+    })
+    // The terminal frame is MISSED (the drop ate it): the wait's
+    // terminal exit never fires - only the 5s recovery lane reads the
+    // tape, and ITS run-over branch settles the send. Advance past the
+    // recovery deadline so the lane fires.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 5500))
+    })
+    // The send settles to idle through the recovery's run-over branch...
+    await waitFor(() => {
+      expect(useAgent.getState().statusByConv[remoteConversationKey('host-a', '21')]).toBe('idle')
+    }, { timeout: 30000 })
+    // Let the closure sweep run after the wait resolves.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 100))
+    })
+    // ...and the parked card SURVIVES the closure sweep.
+    expect(useAgent.getState().pendingQuestions[remoteConversationKey('host-a', '21')]).toMatchObject({ callId: 'rq-drop' })
+    vi.useRealTimers()
+  }, 40000)
+
   // #1229 review round 19 (CodeRabbit minor, 4969709077): a SUCCESSFUL
   // history read does not make the run successful. After a drop, the
   // tape outcome of `error` (the hub MISSED the error frame) must

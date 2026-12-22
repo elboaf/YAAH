@@ -3873,6 +3873,15 @@ export function RemoteTranscriptDialog({
                 }
                 recoveredFromTape = true
                 turnClosedCleanly = true
+                // #1288 review round 3 (CodeRabbit, thread 8): a hub drop
+                // can miss the parked `stopped` frame but still read the
+                // tape - the window scan (and the recorded outcome) keep
+                // the closure sweep from wiping the parked card.
+                if (tapeHasParkedStop(tape?.events)
+                    || String((tape?.outcome as { reason?: string } | null | undefined)?.reason ?? '')
+                      .includes('parked')) {
+                  remoteParkedStop = true
+                }
                 reconciling = false
                 hubDroppedDuringSend = false
                 window.clearInterval(check)
@@ -7888,7 +7897,14 @@ export function RunHubMirror() {
             // retirement - the terminal event window carries the park's
             // stopped frame, and the durable parked row is the truth:
             // the cards survive (the tape hydration restored them).
-            if (!tapeHasParkedStop(events)) {
+            // #1288 review round 3 (CodeRabbit, thread 8): the event
+            // SLICE can be empty when the cursor has passed the parked
+            // stop - the outcome (or the stopped frame's reason) still
+            // identifies the park, so the guard consults both.
+            const outcomeParked = String(
+              (outcome as { reason?: string } | null | undefined)?.reason ?? '',
+            ).includes('parked')
+            if (!tapeHasParkedStop(events) && !outcomeParked) {
               st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
               st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
               st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
@@ -8008,7 +8024,11 @@ export function AgentChatLiveFollow() {
       drainSharedTape(key, res.events, after)
       // Run over: the final pull must still have cleared any card the run
       // left behind (the tape's closing events do this; belt-and-braces).
-      if (!res.running) {
+      // #1288 review round 3 (CodeRabbit, thread 8): a PARKED stop is not
+      // a retirement - the tape's terminal window carries the park, and
+      // the durable parked row is the truth (the same guard the
+      // finished-run reconciliation uses).
+      if (!res.running && !tapeHasParkedStop(res.events)) {
         useAgent.getState().setPendingQuestion((q) =>
           q && q.convKey === String(conversationId) ? null : q,
         )

@@ -279,4 +279,80 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
       convKey: '42',
     })
   })
+
+  // #1288 review round 3 (CodeRabbit, thread 8 follow-up): the final
+  // tape pull (the unmount drain) must not clear a parked card - the
+  // tape's terminal window carries the park.
+  it('the final tape pull keeps a parked card (AgentChatLiveFollow)', async () => {
+    tapePages = [
+      {
+        running: false,
+        offset: 1,
+        events: [
+          {
+            type: 'tool_start',
+            name: 'ask_user',
+            call_id: 'q1',
+            args: { question: 'Ship it?', options: [{ label: 'Yes' }] },
+            tape_seq: 1,
+          },
+          { type: 'stopped', reason: 'question parked - run ended', tape_seq: 2 },
+          { type: 'done', tape_seq: 3 },
+        ],
+      },
+    ]
+    vi.resetModules()
+    const { useAgent } = await import('./store')
+    const { AgentChatLiveFollow } = await import('./components')
+    useAgent.setState({
+      agents: [{ running: true, conversation_id: 42 }] as never,
+      conversationId: 42,
+      pendingQuestions: {},
+    })
+    const { unmount } = render(<AgentChatLiveFollow />)
+    // The card hydrates from the tape while the follow loop runs.
+    await waitFor(() => {
+      const q = useAgent.getState().pendingQuestions['42']
+      if (!q || q.callId !== 'q1') throw new Error('card not synced yet')
+    })
+    // The unmount fires the FINAL tape pull: the run is over, but the
+    // tape's window carries the parked stop - the card must survive.
+    unmount()
+    await new Promise((r) => setTimeout(r, 100))
+    expect(useAgent.getState().pendingQuestions['42']).toMatchObject({
+      callId: 'q1',
+      convKey: '42',
+    })
+  })
+
+  // #1288 review round 3 (CodeRabbit, thread 8 follow-up): the bot asked
+  // for the done tail AFTER the parked stop in the window test.
+  it('a parked stop followed by done keeps the card through the drain', async () => {
+    vi.resetModules()
+    const { useAgent } = await import('./store')
+    useAgent.setState({
+      conversationId: 42,
+      pendingQuestions: {},
+      pendingApprovals: {},
+      pendingPlanApprovals: {},
+    })
+    const { drainTapeEvents } = await import('./components')
+    // The full park window: ask, parked stopped, done tail. The done
+    // tail is the park's own sequence end - the card survives.
+    drainTapeEvents(
+      '42',
+      [
+        { type: 'tool_start', name: 'ask_user', call_id: 'q1',
+          args: { question: 'Ship it?', options: [] }, tape_seq: 1 },
+        { type: 'stopped', reason: 'question parked - run ended', tape_seq: 2 },
+        { type: 'done', tape_seq: 3 },
+      ] as never,
+      (seq) => useAgent.getState().claimTapeSeq('42', seq),
+      true,
+    )
+    expect(useAgent.getState().pendingQuestions['42']).toMatchObject({
+      callId: 'q1',
+      convKey: '42',
+    })
+  })
 })
