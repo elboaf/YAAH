@@ -707,6 +707,14 @@ async def test_drain_settles_a_parked_batch_as_drained(monkeypatch):
     assert row["last_status"] == "ok", (
         "a park is not a failure - no failure toast"
     )
+    # #1298 review: the parked branch settles the run bookkeeping
+    # BEFORE its return - last_finished_at must be stamped like the
+    # refused branch's, so a stream failure after the park frame can
+    # never leave the row stuck on "running" (the startup roll-forward
+    # would turn that crash leftover into an error with no requeue).
+    assert row["last_finished_at"], (
+        "the parked settlement records that the run ended"
+    )
 
 
 @pytest.mark.asyncio
@@ -734,3 +742,77 @@ async def test_drain_refusal_posture_unchanged_for_bare_stop(monkeypatch):
     assert by_id[event["id"]]["attempts"] == 0, (
         "a refusal is not an attempt"
     )
+
+
+@pytest.mark.asyncio
+async def test_parked_batch_keeps_the_unhandled_later_events(monkeypatch):
+    """#1298 review (Major): a park guarantees only ONE question's
+    continuation. In a multi-event batch only the OLDEST arrival (the
+    parked question's origin) retires 'drained'; the events after it
+    were never handled (the run ended at the ask) and stay pending
+    behind the spent-budget retry horizon - a new manual press
+    re-admits them, no automatic scan double-runs them."""
+    from backend.db.database import get_agent
+    from backend.tests.test_scheduler import queue_event
+
+    agent_row = await _agent_for_conv(
+        await create_conversation("1295 parkbatch"))
+    first = await queue_event(agent_row, payload="event one")
+    second = await queue_event(agent_row, payload="event two")
+
+    async def park_run(cid, prompt, workspace, **kw):
+        yield json.dumps({"type": "stopped", "parked": True,
+                          "reason": "question parked"})
+
+    monkeypatch.setattr(loop_mod, "run_agent", park_run)
+    await scheduler_mod.drain_agent(agent_row["id"])
+
+    rows = await get_agent_events(agent_row["id"])
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[first["id"]]["state"] == "drained", (
+        "the parked question's origin retires like a success"
+    )
+    assert by_id[second["id"]]["state"] == "pending", (
+        "the unhandled later event is NOT retired - the run ended "
+        "before it was handled"
+    )
+    assert by_id[second["id"]]["retry_after"], (
+        "the kept event sits behind the spent-budget retry horizon"
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_park_stream_error_settles_the_run_record(monkeypatch):
+    """#1298 review (Minor): the park frame lands, THEN the stream
+    fails. The settlement must not depend on the failure: the batch
+    still retires (the park is the outcome) and the run record still
+    settles 'ok' - never a row stuck on "running" (the startup
+    roll-forward would turn that crash leftover into an error with no
+    requeue)."""
+    from backend.db.database import get_agent
+    from backend.tests.test_scheduler import queue_event
+
+    agent_row = await _agent_for_conv(
+        await create_conversation("1295 parkfail"))
+    event = await queue_event(agent_row)
+
+    async def park_then_fail(cid, prompt, workspace, **kw):
+        yield json.dumps({"type": "stopped", "parked": True,
+                          "reason": "question parked"})
+        raise RuntimeError("stream died after the park frame")
+
+    monkeypatch.setattr(loop_mod, "run_agent", park_then_fail)
+    await scheduler_mod.drain_agent(agent_row["id"])
+
+    rows = await get_agent_events(agent_row["id"])
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[event["id"]]["state"] == "drained", (
+        "the park frame already settled the batch - a later stream "
+        "error cannot retire it again"
+    )
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "ok", (
+        "the run record settles ok - a post-park stream failure must "
+        "not strand the row on running"
+    )
+    assert row["last_finished_at"], "the run end is recorded"

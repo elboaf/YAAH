@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import aiosqlite
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 
 log = logging.getLogger("yaah.db")
@@ -2943,6 +2943,54 @@ async def set_events_manual_required(event_ids: list[int]) -> None:
 
 
 # ------------------------------------------------- parked questions (#1263)
+
+
+async def settle_parked_arrivals(
+    agent_id: str, event_ids: list[int],
+) -> list[int]:
+    """#1298 review: settle a batch whose run PARKED a question
+    mid-batch. The run executed and asked ONE question - only the
+    OLDEST arrival (the parked question's origin) retires 'drained':
+    the answer's resume event continues THAT grant. Events after it
+    were never handled (the run ended at the ask) and are NOT retired:
+    they stay pending behind the spent-budget retry horizon (the same
+    1440-minute park the budget-exhausted path writes), so a new
+    manual press re-admits them and no automatic scan double-runs work
+    the inbox is already holding. Returns the kept (pending) ids."""
+    if not event_ids:
+        return []
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM agent_events WHERE id IN (%s) ORDER BY id"
+            % ",".join("?" * len(event_ids)),
+            event_ids,
+        )
+        ordered = [int(r["id"]) for r in await cur.fetchall()]
+        if not ordered:
+            return []
+        origin, kept = ordered[0], ordered[1:]
+        await db.execute(
+            "UPDATE agent_events SET state = 'drained',"
+            " updated_at = datetime('now') WHERE id = ?",
+            (origin,),
+        )
+        if kept:
+            # SQLite-canonical 'YYYY-MM-DD HH:MM:SS' (space separator,
+            # UTC) - the same shape set_events_retry_after writes, so
+            # the due time sorts AFTER datetime('now') correctly.
+            due_iso = (datetime.now(timezone.utc)
+                       + timedelta(minutes=1440)).strftime(
+                           "%Y-%m-%d %H:%M:%S")
+            marks = ",".join("?" * len(kept))
+            await db.execute(
+                f"UPDATE agent_events SET retry_after = ?,"
+                f" updated_at = datetime('now')"
+                f" WHERE id IN ({marks}) AND state = 'pending'",
+                (due_iso, *kept),
+            )
+        await db.commit()
+    return kept
+
 
 async def add_parked_question(
     conversation_id: int, agent_id: str | None, call_id: str,
