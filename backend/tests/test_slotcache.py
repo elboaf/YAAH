@@ -2745,3 +2745,114 @@ async def test_keyless_provider_sends_no_header(
     assert all(
         "authorization" not in h for h in router.seen_headers
     ), "an empty key must not send a Bearer header"
+
+
+# ---------------------------------------------------------------------------
+# Issue #1304: the router's status-less /v1/models shape
+# ---------------------------------------------------------------------------
+
+
+def _statusless_models_payload(preset="x2.m"):
+    """The live router's flat OpenAI-style /v1/models entry: NO status
+    field at all (verified live 2026-12-22 against 192.168.1.170:8080 -
+    no "status" key anywhere in the payload, no "loaded", no "args")."""
+    return {"data": [{"id": preset}]}
+
+
+def test_boot_fingerprint_statusless_is_none_not_a_constant():
+    """A status-less entry has no child identity: None, never a shared
+    constant. The old ``or []`` fallback hashed the empty args list -
+    every status-less router shared one "boot", so the swap guard could
+    never fire and real-fingerprint ledger entries never matched."""
+    assert sc.boot_fingerprint(_statusless_models_payload()["data"][0]) is None
+    # An explicit status without args is identity-less too.
+    assert sc.boot_fingerprint({"id": "x2.m", "status": {"value": "loaded"}}) is None
+    # The legacy shape keeps its real fingerprint.
+    assert sc.boot_fingerprint(
+        _models_payload(args=["--port", "1"])["data"][0]
+    ) is not None
+
+
+def test_decide_never_hot_on_statusless_boot():
+    """A record banked under a real fingerprint never matches None: the
+    hot path cannot fire on a status-less router (conservative - the
+    conversation restores its bin or the BASE instead of trusting a
+    stale hot-check)."""
+    d = sc.decide(
+        {"id_task": 9}, dict(HOT_RECORD), None, _led(CONV_CHAINED), 42,
+        False, "sys-x.bin", history=HIST,
+    )
+    assert d["action"] == "restore"
+    assert d["reason"] != "hot"
+
+
+@pytest.mark.asyncio
+async def test_statusless_router_gate_banks_base_and_flush_saves(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """THE #1304 regression: the gate's every probe against a status-less
+    /v1/models shape used to answer "not loaded (None), skipping cache" -
+    the whole module silently off while chat kept working. The gate must
+    now reach the bootstrap (the /slots snapshot is the load evidence),
+    bank the BASE, and the turn-end flush must save the conv bin."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7/8 anchor: the no-memory bootstrap attribution needs the
+    # #971 record tied to the CURRENT prompt head AND to the CURRENT
+    # child. On a status-less router the child's fingerprint is None,
+    # so the seed's boot must be None too (JSON null) - a record banked
+    # under a real fingerprint never matches (the conservative rule).
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # The gate reached the bootstrap: the aux prefill ran and the BASE
+    # save landed (the pre-fix shape skipped the whole module here).
+    assert chats, "gate skipped the bootstrap - the #1304 bug is back"
+    base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    assert ("http://h:8080/slots/0?action=save", base) in router.posts
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["file"] == base and b["kind"] == "base" for b in ledger["bins"])
+    # The boot recorded under the status-less router is None.
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    assert sc._SLOT_STATE[key]["boot"] is None
+
+    # The turn-end flush saves the conv bin on the same shape.
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert any(b["file"] == "conv-42.bin" and b["kind"] == "turn"
+               for b in ledger["bins"])
+
+
+@pytest.mark.asyncio
+async def test_explicit_unloaded_status_still_skips(monkeypatch, clean_env, router_cfg):
+    """The fix is scoped: an EXPLICIT not-loaded status still skips the
+    cache (the warm-path guard is untouched) - only a status-LESS entry
+    is treated as loaded-by-evidence."""
+    router = _Router()
+    router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
+    router.install(monkeypatch)
+    probed = await sc._probe("http://h:8080/v1", "x2.m")
+    assert probed is None
+    # No /slots read fired (the hang-avoidance contract holds).
+    assert not any("/slots?" in u for u in router.gets)
