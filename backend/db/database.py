@@ -346,11 +346,11 @@ CREATE TABLE IF NOT EXISTS parked_questions (
     agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
     call_id TEXT NOT NULL,
     question TEXT NOT NULL,                -- the ask_user args as JSON (the card payload)
-    status TEXT NOT NULL DEFAULT 'parked', -- parked | answered | cancelled
+    status TEXT NOT NULL DEFAULT 'parked', -- parked | claimed | answered | cancelled
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     answered_at TEXT,
     resume_event_id INTEGER,              -- the ask_answer event row this answer enqueued
-    origin_source_id TEXT                 -- the arrival event's source_id that produced
+    origin_source_id TEXT,                -- the arrival event's source_id that produced
                                           -- this park (#1263 review: the continuation's
                                           -- grant shape inherits its prefix)
     answer TEXT                           -- #1292: the answer text, durably stamped on
@@ -3084,12 +3084,33 @@ async def get_parked_questions(conversation_id: int) -> list[dict]:
         return [dict(r) for r in await cur.fetchall()]
 
 
+async def claim_parked_row(row_id: int) -> bool:
+    """Flip a parked row to `claimed` (#1292 review) - the guarded
+    winner of a concurrent-answer race, taken BEFORE the resume event
+    is produced. The claim pins one submission as the row's answer:
+    competing answers and cancellations both match nothing here, and
+    the eventual settlement stamps the claimer's answer text beside the
+    event its own payload built - the retained text and the resume
+    payload can never come from different submissions. True when THIS
+    call claimed it."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE parked_questions SET status = 'claimed'"
+            " WHERE id = ? AND status = 'parked'",
+            (row_id,),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
 async def settle_parked_question(row_id: int, status: str,
                                  resume_event_id: int | None = None,
                                  answer: str | None = None) -> bool:
     """Flip a parked row to `answered` / `cancelled` (guarded: only a
-    still-`parked` row moves, so two concurrent answers cannot both
-    claim the row). `answered_at` stamps on the flip. `answer` (#1292)
+    still-`parked` or still-`claimed` row moves, so two concurrent
+    answers cannot both claim the row - `claimed` is the pre-event
+    winner's hold, see claim_parked_row). `answered_at` stamps on
+    the flip. `answer` (#1292)
     durably stamps the answer text on an `answered` flip - the row is
     then the durable record of question AND answer, not just a pointer
     to the resume event's payload. True when THIS call settled it."""
@@ -3098,12 +3119,13 @@ async def settle_parked_question(row_id: int, status: str,
             cur = await db.execute(
                 "UPDATE parked_questions SET status = ?, answered_at = datetime('now'),"
                 " resume_event_id = ?, answer = ?"
-                " WHERE id = ? AND status = 'parked'",
+                " WHERE id = ? AND status IN ('parked', 'claimed')",
                 (status, resume_event_id, answer, row_id),
             )
         else:
             cur = await db.execute(
-                "UPDATE parked_questions SET status = ? WHERE id = ? AND status = 'parked'",
+                "UPDATE parked_questions SET status = ?"
+                " WHERE id = ? AND status IN ('parked', 'claimed')",
                 (status, row_id),
             )
         await db.commit()

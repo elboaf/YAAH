@@ -1502,6 +1502,7 @@ async def _answer_parked_row(
     text - the one place the fixed profile's fresh-context rule yields
     (ruling 2)."""
     from backend.db.database import (
+        claim_parked_row,
         get_parked_question,
         settle_parked_question,
     )
@@ -1536,15 +1537,39 @@ async def _answer_parked_row(
                 save_config({"access_mode": "full"})
                 note_access_mode_change("full")
         return settled
-    from backend.agent.scheduler import produce_resume_event
-    event = await produce_resume_event(
-        agent_id, conversation_id, row["id"], call_id, answer,
-    )
+    # #1292 review (CodeRabbit): claim the row BEFORE the resume event is
+    # produced. The guarded flip decides the winner first, so the event
+    # payload and the stamped answer text can never come from different
+    # submissions: the loser returns False here and never reaches the
+    # producer (its answer text would otherwise land beside a deduped
+    # event carrying the winner's payload).
+    claimed = await claim_parked_row(row["id"])
+    if not claimed:
+        return False
+    # Claimed-but-never-settled is a stranded park, so the settlement is
+    # guaranteed even if the producer raises: the row flips to `answered`
+    # carrying THIS answer text and a NULL event pointer, and the caller
+    # still sees the answer land (the base shape before #1263's event).
+    event_id = None
+    try:
+        from backend.agent.scheduler import produce_resume_event
+        event = await produce_resume_event(
+            agent_id, conversation_id, row["id"], call_id, answer,
+        )
+        event_id = event.get("id")
+    except Exception:  # noqa: BLE001 - never strand a claimed row
+        logging.exception(
+            "resume-event production failed for parked row %s; "
+            "settling without an event pointer", row["id"])
     settled = await settle_parked_question(
-        row["id"], "answered", resume_event_id=event.get("id"),
+        row["id"], "answered", resume_event_id=event_id,
         answer=answer,
     )
-    if settled and _flips_mode:
+    if not settled:
+        # Only a cancellation can win here: the claim held competing
+        # answers back, so the guarded flip lost the row to a cancel.
+        return False
+    if _flips_mode:
         save_config({"access_mode": "full"})
         note_access_mode_change("full")
     return settled

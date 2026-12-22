@@ -14,6 +14,11 @@ Pinned here:
      positional call shape still works.
   2. endpoint-level: an answer through the real answer endpoint lands
      the typed text on the row (agent path - resume event enqueued).
+  3. review round (CodeRabbit): the fresh SCHEMA itself creates the
+     answer column (the missing comma made SQLite swallow it into
+     origin_source_id's declared type), and the row is CLAIMED before
+     the resume event is produced - a concurrent answer loses the
+     claim and its text never lands beside the winner's event payload.
 """
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -99,3 +104,126 @@ async def test_answer_endpoint_lands_text_on_the_row(fake_model, _clean_park, tm
     assert row["status"] == "answered"
     assert row["answer"] == "Myself"
     assert agent_row["id"] is not None
+
+
+@pytest.mark.asyncio
+async def test_fresh_schema_creates_the_answer_column():
+    """Review round (CodeRabbit): SCHEMA itself must create `answer` as
+    its own column. The comma-less origin_source_id declaration made
+    SQLite swallow `answer TEXT` into origin_source_id's declared type;
+    the boot migration masked it, but the fresh schema is wrong."""
+    import aiosqlite
+
+    import backend.db.database as database
+
+    async with aiosqlite.connect(":memory:") as db:
+        await db.executescript(database.SCHEMA)
+        cur = await db.execute("PRAGMA table_info(parked_questions)")
+        cols = {r[1]: r[2] for r in await cur.fetchall()}
+    assert cols.get("answer") == "TEXT"
+    assert cols.get("origin_source_id") == "TEXT"
+
+
+@pytest.mark.asyncio
+async def test_claim_before_produce_keeps_row_and_event_consistent(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round (CodeRabbit): the row is claimed BEFORE the resume
+    event is produced, so the retained answer text and the event
+    payload always come from the SAME submission. A concurrent answer
+    that arrives while the winner is producing its event loses the
+    claim - it returns False and stamps nothing."""
+    cid = await create_conversation("1292 race")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    rows = await dbmod.get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+    row_id = rows[0]["id"]
+
+    # Interleave: the winner claims the row, and only THEN the rival
+    # answer arrives - it must lose the claim and never reach the
+    # producer (no second event, no stamped text of its own).
+    real_produce = scheduler_mod.produce_resume_event
+    rival_fired = [False]
+
+    async def _produce_then_rival(*args, **kwargs):
+        if not rival_fired[0]:
+            rival_fired[0] = True
+            assert await loop_mod._answer_parked_row(cid, "q1", "RIVAL") is False
+        return await real_produce(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler_mod, "produce_resume_event", _produce_then_rival)
+
+    assert await loop_mod._answer_parked_row(cid, "q1", "WINNER") is True
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "WINNER"
+    # The retained text agrees with the event the row points at.
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["id"] == row["resume_event_id"]
+    assert "## Answer\nWINNER" in resume[0]["payload"]
+    assert "RIVAL" not in resume[0]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_claim_lost_to_concurrent_cancel_returns_false(
+    fake_model, _clean_park, tmp_path
+):
+    """Review round (CodeRabbit): a cancellation that wins AFTER the
+    read but BEFORE the claim makes the answer return False - the
+    rival's text is never produced or stamped, and the cancelled row
+    stays cancelled with a NULL answer."""
+    cid = await create_conversation("1292 cancel-race")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    rows = await dbmod.get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+
+    # Interleave: the answer path reads the still-parked row, and only
+    # then a concurrent cancellation settles it - the claim loses.
+    real_get = dbmod.get_parked_question
+    interleaved = [False]
+
+    async def _cancel_after_read(conversation_id, call_id):
+        row = await real_get(conversation_id, call_id)
+        if row is not None and not interleaved[0]:
+            interleaved[0] = True
+            assert await dbmod.settle_parked_question(row["id"], "cancelled") is True
+        return row
+
+    # Patch get_parked_question where _answer_parked_row imports it:
+    # it imports from backend.db.database inside the function, so the
+    # module attribute is the seam.
+    import backend.db.database as db_pkg
+    saved = db_pkg.get_parked_question
+    db_pkg.get_parked_question = _cancel_after_read
+    try:
+        assert await loop_mod._answer_parked_row(cid, "q1", "late answer") is False
+    finally:
+        db_pkg.get_parked_question = saved
+
+    assert interleaved[0] is True
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "cancelled"
+    assert row["answer"] is None
+    events = await dbmod.get_agent_events(agent_row["id"])
+    assert not [e for e in events if e["source"] == "ask_answer"]
