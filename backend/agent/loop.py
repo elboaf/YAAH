@@ -1501,6 +1501,21 @@ async def _answer_parked_row(
     row = await get_parked_question(conversation_id, call_id)
     if row is None or row["status"] != "parked":
         return False
+    # Owner ruling (PR #1288 review round 5): a parked PLAN approval
+    # flips the saved access mode to full, exactly as the old blocking
+    # _exit_plan did before the run ended mid-plan. Only the "approve"
+    # answer flips - typed text is a change request and plan mode stays
+    # on. The hold record mirrors a settings save (#1101): the approving
+    # client mirrors 'full' locally (the plan card already does), other
+    # clients learn through the sync poll and ack it.
+    _kind = None
+    try:
+        _kind = json.loads(row["question"]).get("kind")
+    except Exception:  # noqa: BLE001 - a raw/non-JSON question is not a plan
+        pass
+    if _kind == "plan" and answer == "approve":
+        save_config({"access_mode": "full"})
+        note_access_mode_change("full")
     agent_id = row.get("agent_id")
     if not agent_id:
         # A plain interactive chat's question: settle the row but there

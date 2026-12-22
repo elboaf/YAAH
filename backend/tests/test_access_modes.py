@@ -459,6 +459,11 @@ async def test_exit_plan_parks_and_the_answer_settles_the_row(fake_model, tmp_pa
     assert await loop.resolve_answer(cid, "p1", "approve") is True
     row = await get_parked_question(cid, "p1")
     assert row["status"] == "answered"
+    # Owner ruling (#1288): the parked plan approval flips the saved
+    # access mode to full, as the old blocking body did - and opens the
+    # #1101 pending-change hold so other clients sync it.
+    assert loop.current_access_mode() == "full"
+    assert loop._pending_mode_changes.get(0, {}).get("mode") == "full"
     # A second answer to the settled row is refused (409 shape).
     assert await loop.resolve_answer(cid, "p1", "approve") is False
 
