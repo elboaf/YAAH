@@ -271,6 +271,41 @@ def test_goal_mode_block_empty_progress_note():
     assert "no progress recorded yet" in block
 
 
+def test_goal_tools_excluded_from_sub_agents():
+    """#1265 review (Major): the goal tools resolve the creator from the
+    calling conversation's pinned agent, and the sub-agent dispatcher
+    forwards the PARENT's conversation_id - a delegated call would mutate
+    the parent's goal and cancel its timers. Both goal tools are always
+    excluded from the sub-agent tool set (same posture as ask_user)."""
+    from backend.agent import subagents
+
+    defn = subagents.AgentDef(name="x", description="", body="", tools=None)
+    names = {s["function"]["name"] for s in subagents._resolve_tools(defn, workspace=None)}
+    assert "set_goal" not in names
+    assert "complete_goal" not in names
+
+
+@pytest.mark.asyncio
+async def test_goal_tools_forward_conversation_id_through_progress_helper():
+    """#1265 review (Major): _execute_with_progress must forward the chat
+    id for the goal tools (the funnel injects it into the arguments).
+    Without the forward the executor receives None and reports
+    "no pinned agent" even in a scheduled agent's own conversation."""
+    import backend.agent.loop as loop_mod
+
+    agent = await _agent()
+    conv = agent["conversation_id"]
+    box: dict = {}
+    async for _ in loop_mod._execute_with_progress(
+        SET_GOAL_TOOL, {"goal": "ship it"}, "C:/ws", "call-1", box,
+        conversation_id=conv,
+    ):
+        pass
+    result = box.get("result")
+    assert result is not None and "error" not in result, result
+    assert result["goal"] == "ship it"
+
+
 @pytest.mark.asyncio
 async def test_progress_injection_reflects_todo_state():
     """AC: progress injection reflects TodoWrite state - the block reads

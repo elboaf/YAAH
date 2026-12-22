@@ -38,6 +38,7 @@ from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
 from backend.agent import goal as goal_mod
+from backend.agent import goal_tools as goal_tools_mod
 from backend.agent import loop_guard as _loop_guard
 from backend.agent.config import load_config, save_config
 from backend.agent.imagedata import load_data_url
@@ -3232,6 +3233,12 @@ async def _execute_with_progress(
             # #1262 decision 4: the run's timer chain depth rides into the
             # executor (the funnel forwards it into the arguments).
             tool_kwargs["timer_depth"] = timer_depth
+    if name in goal_tools_mod.GOAL_TOOLS:
+        # #1265 review: same posture as the timer tools - the goal tools
+        # resolve the agent from the calling conversation's pinned agent,
+        # so the chat id must ride through this helper (without it here
+        # the executor receives None and reports "no pinned agent").
+        tool_kwargs["conversation_id"] = conversation_id
     task = asyncio.create_task(
         execute_tool(name, args, workspace, **tool_kwargs)
     )
