@@ -346,13 +346,18 @@ CREATE TABLE IF NOT EXISTS parked_questions (
     agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
     call_id TEXT NOT NULL,
     question TEXT NOT NULL,                -- the ask_user args as JSON (the card payload)
-    status TEXT NOT NULL DEFAULT 'parked', -- parked | answered | cancelled
+    status TEXT NOT NULL DEFAULT 'parked', -- parked | claimed | answered | cancelled
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     answered_at TEXT,
     resume_event_id INTEGER,              -- the ask_answer event row this answer enqueued
     origin_source_id TEXT,                -- the arrival event's source_id that produced
                                           -- this park (#1263 review: the continuation's
                                           -- grant shape inherits its prefix)
+    answer TEXT,                          -- #1292: the answer text, durably stamped on
+                                          -- the settle flip (was: lives only in the
+                                          -- resume event's prompt payload)
+    claim_at TEXT,                        -- #1292 round 6: when the claim committed -
+                                          -- the recovery grace window's anchor
     context_cutoff_message_id INTEGER     -- max messages.id at park time (#1296):
                                           -- bounds the answer-time replay to the
                                           -- parked run's own messages. NULL (rows
@@ -498,6 +503,17 @@ async def get_db() -> aiosqlite.Connection:
     if "origin_source_id" not in pq_cols:
         await db.execute(
             "ALTER TABLE parked_questions ADD COLUMN origin_source_id TEXT"
+        )
+    if "answer" not in pq_cols:
+        # #1292 (split out of PR #1288): answer-text retention.
+        await db.execute(
+            "ALTER TABLE parked_questions ADD COLUMN answer TEXT"
+        )
+    if "claim_at" not in pq_cols:
+        # #1292 review round 6 (CodeRabbit): claim-timestamp anchor for
+        # the recovery grace window (park age alone raced live claims).
+        await db.execute(
+            "ALTER TABLE parked_questions ADD COLUMN claim_at TEXT"
         )
     # #1296: the park-time message boundary - the answer-time replay reads
     # only messages with id <= this cursor, so another run's post-park
@@ -3299,6 +3315,18 @@ async def get_parked_question(conversation_id, call_id: str) -> dict | None:
         return dict(row) if row else None
 
 
+async def get_parked_row_by_id(row_id: int) -> dict | None:
+    """One parked row by its primary key (#1292 review round 3):
+    the drain's resume-event guard reads the row a `park:{row_id}`
+    event was produced for - the (conversation, call_id) pair is not
+    carried on the event row."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM parked_questions WHERE id = ?", (row_id,))
+        r = await cur.fetchone()
+        return dict(r) if r is not None else None
+
+
 async def get_parked_question_by_conv(conversation_id: int) -> dict | None:
     """The conversation's still-`parked` row (the card-hydration read):
     the newest parked row for the conversation, or None when nothing is
@@ -3326,23 +3354,151 @@ async def get_parked_questions(conversation_id: int) -> list[dict]:
         return [dict(r) for r in await cur.fetchall()]
 
 
+async def claim_parked_row(row_id: int, answer: str | None = None) -> dict | None:
+    """Flip a parked row to `claimed` (#1292 review) - the guarded
+    winner of a concurrent-answer race, taken BEFORE the resume event
+    is produced. The claim pins one submission as the row's answer:
+    competing answers and cancellations both match nothing here, and
+    the eventual settlement stamps the claimer's answer text beside the
+    event its own payload built - the retained text and the resume
+    payload can never come from different submissions.
+
+    The winning flip STAMPS the answer text in the SAME statement
+    (#1292 review round 2): an interruption between the claim and the
+    settle leaves a RECOVERABLE claim - the stranded row already
+    carries the answer, so the boot recovery can re-produce its resume
+    event without the text.
+
+    Round 6 (CodeRabbit): the claim also stamps `claim_at` - the
+    recovery grace window measures from the CLAIM, not the park time,
+    so an old question claimed by a live answer task is never
+    recovery-eligible inside the window. Returns the claimed row, or
+    None when this call lost the race."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE parked_questions SET status = 'claimed', answer = ?,"
+            " claim_at = datetime('now')"
+            " WHERE id = ? AND status = 'parked'",
+            (answer, row_id),
+        )
+        await db.commit()
+        if cur.rowcount == 0:
+            return None
+        cur = await db.execute(
+            "SELECT * FROM parked_questions WHERE id = ?", (row_id,))
+        r = await cur.fetchone()
+        return dict(r) if r is not None else None
+
+
+async def get_claimed_parked_questions(
+        older_than_seconds: int | None = None,
+    ) -> list[dict]:
+    """Every still-`claimed` parked row (#1292 review round 2) - the
+    stranded-claim surface the recovery sweeps: a claim whose process
+    died (or whose task was cancelled) between the claim commit and the
+    settle flip.
+
+    `older_than_seconds` (#1292 review round 5, CodeRabbit): the periodic
+    recovery sweep passes a grace window so a claim that is only seconds
+    old belongs to a LIVE answer task and is left alone - its own settle
+    (or its cancellation cleanup) owns the row. Round 6 (CodeRabbit):
+    the window measures from the CLAIM timestamp (`claim_at`), not the
+    park time - a question parked long ago whose claim committed moments
+    ago is not recovery-eligible, closing the claim-to-registration race.
+    The boot recovery passes None: at startup nothing can be live."""
+    where = "status = 'claimed'"
+    args: list = []
+    if older_than_seconds is not None:
+        where += (" AND answered_at IS NULL"
+                  " AND COALESCE(claim_at, created_at)"
+                  " <= datetime('now', ?)")
+        args.append(f"-{int(older_than_seconds)} seconds")
+    async with open_db() as db:
+        cur = await db.execute(
+            f"SELECT * FROM parked_questions WHERE {where} ORDER BY id", args)
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def settle_parked_row_answered(row_id: int, resume_event_id: int | None,
+                                     answer: str | None) -> bool:
+    """ONE-statement atomic settle of a `claimed` row to `answered`
+    (#1292 review round 4): status, timestamp, event pointer AND answer
+    text land in a SINGLE UPDATE guarded on status = 'claimed'. Two
+    callers need this shape:
+
+      - the drain-claim recovery (a cancel raced the answer's settle
+        AFTER the drain's row re-read - the answer is owed its resume
+        event; the flip and the pointer stamp cannot interleave with a
+        rival cancel), and
+      - the answer task's cancellation cleanup, which must settle the
+        row `answered` ONLY when it also knows the event state - a
+        plain settle without an event is what strands the answer.
+
+    Returns True when THIS call settled it (a rival cancel that already
+    retired the row matches nothing)."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE parked_questions SET status = 'answered',"
+            " answered_at = datetime('now'), resume_event_id = ?, answer = ?"
+            " WHERE id = ? AND status = 'claimed'",
+            (resume_event_id, answer, row_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def recover_claimed_parked_row(row_id: int,
+                                     resume_event_id: int | None = None) -> bool:
+    """Settle a stranded `claimed` row to `answered` WITHOUT touching
+    `answer` or `answered_at` (#1292 review round 2): the boot recovery
+    re-produces the resume event from the stamped answer first, and
+    only a successfully produced event settles the row - stamping the
+    event pointer the recovery just created. Guarded on
+    status = 'claimed' only - a row a live answerer is concurrently
+    settling is left to that settle."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE parked_questions SET status = 'answered',"
+            " resume_event_id = ?"
+            " WHERE id = ? AND status = 'claimed'",
+            (resume_event_id, row_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
 async def settle_parked_question(row_id: int, status: str,
-                                 resume_event_id: int | None = None) -> bool:
+                                 resume_event_id: int | None = None,
+                                 answer: str | None = None) -> bool:
     """Flip a parked row to `answered` / `cancelled` (guarded: only a
-    still-`parked` row moves, so two concurrent answers cannot both
-    claim the row). `answered_at` stamps on the flip. True when THIS
-    call settled it."""
+    still-`parked` or still-`claimed` row moves, so two concurrent
+    answers cannot both claim the row - `claimed` is the pre-event
+    winner's hold, see claim_parked_row). `answered_at` stamps on
+    the flip. `answer` (#1292)
+    durably stamps the answer text on an `answered` flip - the row is
+    then the durable record of question AND answer, not just a pointer
+    to the resume event's payload. True when THIS call settled it."""
     async with open_db() as db:
         if status == "answered":
             cur = await db.execute(
                 "UPDATE parked_questions SET status = ?, answered_at = datetime('now'),"
-                " resume_event_id = ?"
-                " WHERE id = ? AND status = 'parked'",
-                (status, resume_event_id, row_id),
+                " resume_event_id = ?, answer = ?"
+                " WHERE id = ? AND status IN ('parked', 'claimed')",
+                (status, resume_event_id, answer, row_id),
             )
         else:
+            # Round 5 (CodeRabbit): a cancelled flip retires STILL-PARKED
+            # rows only. A `claimed` row carries the claim-stamped answer -
+            # the user's answer already landed - and only the claim path
+            # knows whether its resume event exists, so a plain cancelled
+            # flip here would ERASE that answer (answer = NULL) and strand
+            # the resume. The claimed shape belongs to the claim path
+            # (the cancel sweep's preservation branch, or the tick's
+            # recovery sweep): this settle matches nothing on it and the
+            # row stays claimed with its stamped text.
             cur = await db.execute(
-                "UPDATE parked_questions SET status = ? WHERE id = ? AND status = 'parked'",
+                "UPDATE parked_questions SET status = ?, answer = NULL"
+                " WHERE id = ? AND status = 'parked'",
                 (status, row_id),
             )
         await db.commit()

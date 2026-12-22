@@ -47,6 +47,7 @@ from backend.db.database import (
     set_events_retry_after,
     settle_parked_arrivals,
     settle_pending_events,
+    settle_parked_row_answered,
     settle_timer,
     unclaim_agent_events,
     update_agent as _db_update_agent,
@@ -57,6 +58,7 @@ from backend.db.database import (
     get_agent_events,
     get_messages,
     get_parked_question,
+    get_parked_row_by_id,
 )
 
 
@@ -81,6 +83,14 @@ MAX_INTERVAL_MINUTES = 60 * 24 * 30
 
 # How often the scheduler wakes up to look for due agents.
 TICK_SECONDS = 30
+
+# #1292 review round 5 (CodeRabbit): grace window for the periodic
+# stranded-claim recovery. A claimed parked row younger than this may
+# still belong to a live answer task (its settle or cancellation
+# cleanup owns it - and the live-task registry skips it regardless);
+# an OLDER claimed row has no live task behind it, so the tick's
+# recovery sweep re-drives it without waiting for a restart.
+RECOVERY_GRACE_SECONDS = 120
 
 # #1262 decision 6: a timer whose target is busy postpones this long per
 # tick (unbounded, stays pending). Mirrors master's busy-postpone window.
@@ -925,6 +935,58 @@ async def run_now(agent: dict, one_shot: bool = False, rearm: bool = False) -> d
     return {"event": event, "queued": queued}
 
 
+async def _retire_cancelled_resume_events(
+        claimed: list[dict],
+) -> tuple[list[dict], list[int]]:
+    """#1292 review round 3 (CodeRabbit): a resume event can outlive the
+    row it answers. A cancel landing between the claim and the event
+    production leaves the event pending while the row sits
+    `cancelled` - without a guard the drain would blindly replay the
+    payload and resume a question the user cancelled.
+
+    Every `ask_answer` event carries its row's dedupe key
+    (`park:{row_id}`, #1261's producer-assigned shape). A guard pass
+    re-reads the row here: a `cancelled` (or gone) row retires its
+    event `dead` - the answer never lands, and the retired id never
+    reaches the run or the settlement. Other sources are untouched."""
+    if not claimed:
+        return claimed, []
+    keep: list[dict] = []
+    retired: list[int] = []
+    for e in claimed:
+        sid = str(e.get("source_id") or "")
+        if e.get("source") != "ask_answer":
+            keep.append(e)
+            continue
+        # The producer stamps the origin grant's prefix ahead of the
+        # dedupe key: `run_now:park:{id}` / `run_now_oneshot:park:{id}`.
+        tail = sid
+        for prefix in ("run_now_oneshot:", "run_now:"):
+            if tail.startswith(prefix):
+                tail = tail[len(prefix):]
+                break
+        if not tail.startswith("park:"):
+            keep.append(e)
+            continue
+        try:
+            row_id = int(tail[len("park:"):])
+        except ValueError:
+            keep.append(e)
+            continue
+        row = await get_parked_row_by_id(row_id)
+        if row is not None and row.get("status") != "cancelled":
+            keep.append(e)
+            continue
+        retired.append(e["id"])
+        log.info(
+            "retiring ask_answer event %s: parked row %s is %s",
+            e["id"], row_id, "gone" if row is None else row.get("status"),
+        )
+    if retired:
+        await settle_pending_events(retired, "dead")
+    return keep, retired
+
+
 async def _drain_prompt(agent: dict, events: list[dict]) -> str:
     """Build the effective prompt for one batched drain run."""
     prompt = agent["prompt"]
@@ -1038,6 +1100,15 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
             return
         claimed = await claim_pending_events(agent_id, oneshot)
         if not claimed:
+            return
+        # #1292 review round 3 (CodeRabbit): a resume event whose row was
+        # cancelled (or deleted) after production never runs - the event
+        # settles 'dead' here and drops out of the batch.
+        claimed, _retired_resume = await _retire_cancelled_resume_events(claimed)
+        if not claimed:
+            await _patch(agent_id, last_status="ok",
+                         last_finished_at=datetime.now().isoformat(
+                             timespec="seconds"))
             return
         one_shot_batch = all(
             str(e["source_id"]).startswith("run_now_oneshot:") for e in claimed
@@ -1464,7 +1535,28 @@ async def _tick():
         await produce_timer_fires()
     except Exception:  # noqa: BLE001 — keep the tick alive
         log.exception("timer fire pass failed")
+    # #1292 review round 5 (CodeRabbit): the stranded-claim recovery
+    # rides the SAME tick - a claim whose answer task was cancelled or
+    # died is re-driven while the server runs, not only at boot.
+    await _recover_parked_claims()
     await _drain_pass()
+
+
+async def _recover_parked_claims() -> int:
+    """The tick's stranded-claim recovery pass (#1292 round 5): rows
+    claimed longer than RECOVERY_GRACE_SECONDS ago have no live answer
+    task (the live-task registry and the grace window both guard the
+    younger shape), so their resume events are re-produced from the
+    stamped answer and the rows settle `answered`. Best-effort: a
+    failed pass never kills the tick (the next one retries)."""
+    from backend.agent import loop as loop_mod
+
+    try:
+        return await loop_mod.recover_stranded_claims(
+            grace_seconds=RECOVERY_GRACE_SECONDS)
+    except Exception:  # noqa: BLE001 - keep the tick alive
+        log.exception("stranded-claim recovery pass failed")
+        return 0
 
 
 async def _drain_pass():

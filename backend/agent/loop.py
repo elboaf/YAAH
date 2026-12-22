@@ -1483,6 +1483,115 @@ def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | 
 _remote_pending_answers: set[tuple[str, str]] = set()
 
 
+async def event_settled_drained(agent_id: str, event_id: int) -> bool:
+    """True when the agent's event has settled 'drained' (#1292 review
+    round 4): the cancellation cleanup uses this to tell "the answer
+    already ran" (settle the row plainly) from "the event exists but
+    never drained" (strand the CLAIM for recovery)."""
+    from backend.db.database import get_agent_events
+
+    for e in await get_agent_events(agent_id):
+        if e["id"] == event_id:
+            return e.get("state") == "drained"
+    return False
+
+
+# #1292 review round 5 (CodeRabbit): parked rows whose answer task is
+# LIVE in this process. The periodic recovery sweep skips these - the
+# task's own settle (or its cancellation cleanup) owns the row - and the
+# grace window covers a task that started after this process booted.
+# Round 9 (CodeRabbit): every update of the counter is a read-modify-
+# write, and the two answer endpoints are separate ASGI handlers -
+# nothing in the call chain pins them to one thread. Two attempts that
+# interleave between a read and its write can both store the SAME new
+# count: one attempt's registration is lost, and the loser's exit can
+# then un-register the winner (recovery settles the winner's claim
+# behind its back). A plain lock serialises the updates; it is held
+# only for dict operations - no await ever sits inside it.
+_LIVE_ANSWER_ROWS: dict[int, int] = {}
+_LIVE_ANSWER_ROWS_LOCK = threading.Lock()
+
+
+def _live_answer_register(row_id: int) -> None:
+    """This attempt now owns the row's registration (round 7: the
+    registration lands BEFORE the claim call)."""
+    with _LIVE_ANSWER_ROWS_LOCK:
+        _LIVE_ANSWER_ROWS[row_id] = _LIVE_ANSWER_ROWS.get(row_id, 0) + 1
+
+
+def _live_answer_unregister(row_id: int) -> None:
+    """This attempt ends (settled, lost, cancelled, or errored): drop
+    its own count. The entry leaves the registry only when the LAST
+    attempt out decrements it."""
+    with _LIVE_ANSWER_ROWS_LOCK:
+        remaining = _LIVE_ANSWER_ROWS.get(row_id, 0) - 1
+        if remaining > 0:
+            _LIVE_ANSWER_ROWS[row_id] = remaining
+        else:
+            _LIVE_ANSWER_ROWS.pop(row_id, None)
+
+
+async def recover_stranded_claims(
+        grace_seconds: int | None = None,
+) -> int:
+    """#1292 review round 2 (CodeRabbit): recovery for stranded
+    `claimed` rows. A process death or task cancellation between the
+    claim commit and the settle flip left the row `claimed` with no
+    resume event and no recovery path - every later answer refused it
+    (the claim guards `parked` only) and the cancel sweep skipped it
+    too.
+
+    Round 5 (CodeRabbit): recovery is not a restart-only path. The
+    scheduler's tick calls this periodically while the server runs
+    (`grace_seconds` set): a claimed row older than the grace window
+    has no live answer task behind it (its task was cancelled or died),
+    so the sweep re-drives it here. Rows with a live in-process answer
+    task (`_LIVE_ANSWER_ROWS`, a per-row attempt count - round 8) are
+    always skipped, and the grace window covers a task whose claim
+    committed moments ago. The boot call
+    passes no grace: at startup nothing can be live.
+
+    The claim stamps the answer text in the SAME statement, so a
+    stranded row is fully re-drivable: re-produce its resume event from
+    the stamped answer, then settle the row `answered` with the event
+    pointer. The event's dedupe key (`park:{row_id}`) makes a
+    double-produced event a no-op row, so a concurrent live settle of
+    the same row cannot double-resume. Best-effort per row; returns the
+    number of rows recovered."""
+    from backend.db.database import (
+        get_claimed_parked_questions,
+        recover_claimed_parked_row,
+    )
+
+    rows = await get_claimed_parked_questions(
+        older_than_seconds=grace_seconds)
+    recovered = 0
+    for r in rows:
+        if r["id"] in _LIVE_ANSWER_ROWS:
+            continue  # a live answer task owns this row (round 5)
+        agent_id = r.get("agent_id")
+        try:
+            if agent_id:
+                from backend.agent.scheduler import produce_resume_event
+                event = await produce_resume_event(
+                    agent_id, r["conversation_id"], r["id"],
+                    r["call_id"], r.get("answer") or "",
+                )
+                event_id = event.get("id")
+            else:
+                # A plain interactive chat's question never produced an
+                # event; the stamped answer settles it on its own.
+                event_id = None
+            if await recover_claimed_parked_row(r["id"], resume_event_id=event_id):
+                recovered += 1
+        except Exception:  # noqa: BLE001 - one bad row never blocks the sweep
+            logging.exception(
+                "stranded-claim recovery failed for parked row %s", r["id"])
+    if recovered:
+        log.warning("recovered %d stranded claimed parked row(s)", recovered)
+    return recovered
+
+
 async def _answer_parked_row(
     conversation_id: int, call_id: str, answer: str,
 ) -> bool:
@@ -1502,6 +1611,7 @@ async def _answer_parked_row(
     text - the one place the fixed profile's fresh-context rule yields
     (ruling 2)."""
     from backend.db.database import (
+        claim_parked_row,
         get_parked_question,
         settle_parked_question,
     )
@@ -1526,7 +1636,7 @@ async def _answer_parked_row(
     if not agent_id:
         # A plain interactive chat's question: settle the row but there
         # is no agent inbox to resume into. The answer is recorded.
-        settled = await settle_parked_question(row["id"], "answered")
+        settled = await settle_parked_question(row["id"], "answered", answer=answer)
         if settled:
             # Review round 6 (CodeRabbit): the mode flip is tied to a
             # SUCCESSFUL guarded settlement. A concurrent answer or
@@ -1536,14 +1646,127 @@ async def _answer_parked_row(
                 save_config({"access_mode": "full"})
                 note_access_mode_change("full")
         return settled
-    from backend.agent.scheduler import produce_resume_event
-    event = await produce_resume_event(
-        agent_id, conversation_id, row["id"], call_id, answer,
-    )
-    settled = await settle_parked_question(
-        row["id"], "answered", resume_event_id=event.get("id"),
-    )
-    if settled and _flips_mode:
+    # Round 7 (CodeRabbit): register BEFORE the claim, not after. The
+    # claim's guarded UPDATE commits the row `claimed`, then the claim
+    # call still awaits its row re-read - if the loop stalls past the
+    # grace window in that interval, a recovery sweep reading the
+    # unregistered claimed row would re-drive the row behind this task's
+    # back (the task's own guarded settle then matches nothing and the
+    # answer reports False though the answer landed). Registering first
+    # makes the claimed-but-unregistered interval EMPTY: the moment the
+    # claim commits, the row is already in the registry the sweep skips.
+    # Round 8 (CodeRabbit): the registry counts ATTEMPTS, not set
+    # membership - two attempts that read the row as parked both run
+    # the guarded claim, and a plain set's `discard` on the loser would
+    # remove the WINNER's still-live registration (recovery could then
+    # settle the winner's claim past the grace window). A per-row
+    # attempt counter keeps every attempt's registration alive until
+    # THAT attempt ends; only the last attempt out discards - after
+    # which nothing owns the row and recovery is right to pick it up.
+    # The registration is wrapped so a cancellation or an exception
+    # inside the claim call still drops it - a stale entry would block
+    # the recovery sweep for the claimed row until restart.
+    _live_answer_register(row["id"])
+    # #1292 review (CodeRabbit): claim the row BEFORE the resume event is
+    # produced. The guarded flip decides the winner first, so the event
+    # payload and the stamped answer text can never come from different
+    # submissions: the loser returns False here and never reaches the
+    # producer (its answer text would otherwise land beside a deduped
+    # event carrying the winner's payload).
+    try:
+        claimed = await claim_parked_row(row["id"], answer=answer)
+    except BaseException:
+        # Round 7's register-before-claim obligation, on the exception
+        # paths too: the cleanup covers cancellation inside the claim
+        # call, so the stale entry never blocks the recovery sweep.
+        _live_answer_unregister(row["id"])
+        raise
+    if claimed is None:
+        # Lost the race (a rival answer or a cancel took the row): this
+        # task never owned it - drop its own registration only.
+        _live_answer_unregister(row["id"])
+        return False
+    # #1292 review round 4 (CodeRabbit): the event-state bookkeeping the
+    # cancellation cleanup needs. `event_id` stays None until production
+    # SUCCEEDS; `event_settled` flips only once the resume event itself
+    # has run to completion (state 'drained'). A cancel before production
+    # leaves the row CLAIMED with the stamped answer - a recoverable
+    # shape the boot recovery re-drives from the stamped text.
+    event_id = None
+    event_settled = False
+    # Claimed-but-never-settled is a stranded park. Round 6 (CodeRabbit):
+    # a producer failure leaves the row CLAIMED with its stamped answer -
+    # the recoverable shape the tick recovery re-drives (re-produce the
+    # event from the stamped text) - instead of settling `answered` with
+    # a NULL event pointer, which recovery cannot retry (it selects
+    # `claimed` rows only) and which loses the resume event. The caller
+    # still sees the answer land: the row carries the answer text and the
+    # recovery pass owns the event.
+    try:
+        event_id = None
+        try:
+            from backend.agent.scheduler import produce_resume_event
+            event = await produce_resume_event(
+                agent_id, conversation_id, row["id"], call_id, answer,
+            )
+            event_id = event.get("id")
+        except Exception:  # noqa: BLE001 - never strand a claimed row
+            logging.exception(
+                "resume-event production failed for parked row %s; "
+                "leaving the row claimed for the recovery sweep",
+                row["id"])
+            return True
+        settled = await settle_parked_question(
+            row["id"], "answered", resume_event_id=event_id,
+            answer=answer,
+        )
+        if event_id is not None and await event_settled_drained(
+                agent_id, event_id
+        ):
+            event_settled = True
+    except asyncio.CancelledError:
+        # #1292 review round 3 (CodeRabbit): task cancellation between
+        # the claim and the settle used to strand the row until a cancel
+        # sweep or the next boot recovery. Round 4 (CodeRabbit) closed
+        # the event hole: settling `answered` with NO event was exactly
+        # the stranded shape the boot recovery cannot re-drive (it
+        # selects `claimed` rows only, and an `answered` row is invisible
+        # to it). The cleanup is now event-aware:
+        #   - event already drained -> the answer ran; settle `answered`
+        #     plainly with the event pointer (no re-production);
+        #   - otherwise -> leave the row CLAIMED with the stamped answer
+        #     so the boot recovery (or a drain-claim sweep) re-produces
+        #     the resume event from the stamped text. The dedupe key
+        #     (`park:{row_id}`) makes a re-produced event a no-op if the
+        #     original still drains. A rival cancel that already retired
+        #     the row simply matches nothing.
+        logging.warning(
+            "answer task cancelled mid-flight for parked row %s; "
+            "event_settled=%s event_id=%s",
+            row["id"], event_settled, event_id)
+        try:
+            if event_settled:
+                await asyncio.shield(settle_parked_question(
+                    row["id"], "answered", resume_event_id=event_id,
+                    answer=answer))
+            # else: the row stays `claimed` with the stamped answer -
+            # recoverable by construction; no settle here.
+        except BaseException:  # noqa: BLE001 - cleanup is best-effort
+            logging.exception(
+                "cancelled-answer cleanup failed for parked row %s",
+                row["id"])
+        raise
+    finally:
+        # Round 5: the task is done with the row however it ended -
+        # settled, cancelled, or settled-false (a rival settle won).
+        # Round 8: decrement this attempt's count; the entry leaves
+        # the registry only when the LAST attempt out discards.
+        _live_answer_unregister(row["id"])
+    if not settled:
+        # Only a cancellation can win here: the claim held competing
+        # answers back, so the guarded flip lost the row to a cancel.
+        return False
+    if _flips_mode:
         save_config({"access_mode": "full"})
         note_access_mode_change("full")
     return settled
@@ -1862,14 +2085,24 @@ def _schedule_parked_cancel(conversation_id: int) -> None:
     try:
         from backend.db.database import (
             get_parked_questions,
+            get_parked_row_by_id,
             settle_parked_question,
         )
 
         async def _settle() -> None:
             rows = await get_parked_questions(conversation_id)
             for r in rows:
-                if r["status"] == "parked":
-                    await settle_parked_question(r["id"], "cancelled")
+                # Round 5 (CodeRabbit): the sweep decides on the CURRENT
+                # row state. A snapshot that read `parked` and a claim
+                # that landed after it must NOT be cancelled by this
+                # sweep - the answer is mid-flight and owns the row: its
+                # own settle (or the tick's recovery sweep) settles it
+                # with the stamped text. The sweep retires STILL-PARKED
+                # rows only.
+                fresh0 = await get_parked_row_by_id(r["id"])
+                if fresh0 is None or fresh0["status"] != "parked":
+                    continue
+                await settle_parked_question(r["id"], "cancelled")
 
         loop = asyncio.get_running_loop()
         loop.create_task(_settle())
