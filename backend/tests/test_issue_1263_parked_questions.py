@@ -645,3 +645,92 @@ async def test_plan_park_retry_keeps_the_claimed_origin(
         assert any(e["type"] == "stopped" for e in events)
     finally:
         cfgmod.save_config(saved)
+
+
+# ---------------------------------------------------------------------------
+# 9. #1295: a scheduled park is a COMPLETION, not an admission refusal
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_parked_frame_carries_the_park_flag(
+        fake_model, _clean_park, tmp_path):
+    """#1295: the run's park frame carries "parked": True so a scheduled
+    drain can settle the arrival events like a completion instead of
+    unclaiming them as an admission refusal. A bare cooperative stop
+    keeps no flag (its refusal posture is unchanged)."""
+    cid = await create_conversation("1295 parkframe")
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    events = []
+    async for e in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        events.append(json.loads(e))
+
+    stopped = [e for e in events if e["type"] == "stopped"]
+    assert len(stopped) == 1
+    assert stopped[0]["parked"] is True
+    assert "question parked" in stopped[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_drain_settles_a_parked_batch_as_drained(monkeypatch):
+    """#1295: a scheduled run that parks a question mid-batch EXECUTED
+    (real work happened before the ask) - the arrival events retire
+    like a success, NOT the refusal posture (pending + uncharged retry).
+    The inbox holds the question until the answer's resume event."""
+    from backend.db.database import get_agent
+    from backend.tests.test_scheduler import queue_event
+
+    agent_row = await _agent_for_conv(
+        await create_conversation("1295 drainpark"))
+    event = await queue_event(agent_row)
+
+    async def park_run(cid, prompt, workspace, **kw):
+        yield json.dumps({"type": "stopped", "parked": True,
+                          "reason": "question parked"})
+
+    monkeypatch.setattr(loop_mod, "run_agent", park_run)
+    await scheduler_mod.drain_agent(agent_row["id"])
+
+    rows = await get_agent_events(agent_row["id"])
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[event["id"]]["state"] == "drained", (
+        "a parked batch retires like a success - the refusal posture "
+        "(pending, uncharged) would let the next scan re-run the batch "
+        "the inbox is already holding"
+    )
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "ok", (
+        "a park is not a failure - no failure toast"
+    )
+
+
+@pytest.mark.asyncio
+async def test_drain_refusal_posture_unchanged_for_bare_stop(monkeypatch):
+    """#1295 (guard): a bare cooperative stop (no "parked" flag) keeps
+    its #1261 refusal posture - the events stay pending and the claim
+    bump is returned uncharged."""
+    from backend.tests.test_scheduler import queue_event
+
+    agent_row = await _agent_for_conv(
+        await create_conversation("1295 barestop"))
+    event = await queue_event(agent_row)
+
+    async def bare_stop(cid, prompt, workspace, **kw):
+        yield json.dumps({"type": "stopped", "reason": "cancelled by user"})
+
+    monkeypatch.setattr(loop_mod, "run_agent", bare_stop)
+    await scheduler_mod.drain_agent(agent_row["id"])
+
+    rows = await get_agent_events(agent_row["id"])
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[event["id"]]["state"] == "pending", (
+        "a bare stop never executed the batch - the refusal posture holds"
+    )
+    assert by_id[event["id"]]["attempts"] == 0, (
+        "a refusal is not an attempt"
+    )

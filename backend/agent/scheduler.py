@@ -1072,6 +1072,7 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
             else 0
         )
         ok, error_text, refused = True, "", False
+        parked = False
         stream_finished = False
         own_buf: dict | None = None
         with _tape_lock:
@@ -1123,8 +1124,16 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                         continue
                     ok, error_text = False, str(event.get("message", "run failed"))
                 elif event.get("type") == "stopped":
-                    # A cooperative stop never executed the batch to
-                    # completion either: same refusal posture (#1261 review).
+                    # #1295: a PARK is a COMPLETION, not a refusal - the
+                    # run executed the batch's work and asked a question
+                    # mid-way (the frame carries "parked": True). The
+                    # arrival events retire like a successful run: the
+                    # inbox holds the question until the answer's resume
+                    # event continues it. A bare cooperative stop never
+                    # executed the batch: same refusal posture (#1261 review).
+                    if event.get("parked"):
+                        parked = True
+                        continue
                     refused = True
             # The stream ran to exhaustion without a fatal error or a
             # refusal: the batch executed. Only THIS retires the events.
@@ -1166,6 +1175,21 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
             # Drained semantics (#1261 decision 6): only a successful run
             # retires the batch.
             await settle_pending_events(event_ids, "drained")
+        elif parked:
+            # #1295: the run parked a question mid-batch - it EXECUTED
+            # (the work happened before the ask). The arrival events
+            # retire like a success; the inbox holds the parked question
+            # until the answer's resume event continues it. The run
+            # bookkeeping settles 'ok' below - no failure toast: the
+            # drain did not fail, the work is waiting on an answer.
+            await settle_pending_events(event_ids, "drained")
+            log.info(
+                "agent %s drained %d event(s), settled drained (source: "
+                "question parked mid-run - the inbox holds it until the "
+                "answer resumes)",
+                agent_id, len(claimed),
+            )
+            return
         elif one_shot_batch:
             # #199 carried into the spine: a one_shot's outcome never
             # schedules a retry - the paused agent's parked slot stays

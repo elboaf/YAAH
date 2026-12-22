@@ -8418,8 +8418,15 @@ async def _run_agent_claimed(
             await touch_updated_at(conversation_id)
         except Exception:  # noqa: BLE001
             pass
+        # #1295: the frame carries "parked": True so a scheduled drain
+        # can tell a PARK (the run executed the batch's work and asked a
+        # question - a COMPLETION whose arrival events retire) from a
+        # cooperative stop (the run never executed - an admission refusal
+        # whose events stay pending). Interactive runs read the same
+        # frame; the flag changes nothing for them.
         yield _ndjson({
             "type": "stopped",
+            "parked": True,
             "reason": f"question parked (conv={pq.conversation_id} "
                       f"call={pq.call_id}) - run ended mid-question",
         })
