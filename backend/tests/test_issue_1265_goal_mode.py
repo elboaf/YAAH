@@ -490,6 +490,13 @@ async def test_enabled_only_patch_leaves_the_goal_untouched():
         agent_id = created.json()["id"]
         await update_agent(agent_id, {"goal_completed": 1})
 
+        # A pending timer on the row: a goal edit (or a stale-goal resend)
+        # would cancel it as if the owner had edited the goal (#1291
+        # review: the regression check must prove the timers survive).
+        timer = await add_timer(agent_id, agent_id, _now_utc(), "check back")
+        pending_before = await list_pending_timers(agent_id)
+        assert any(t["id"] == timer["id"] for t in pending_before)
+
         # An enabled-only PATCH (no goal key in the body at all).
         patched = await c.patch(
             f"/api/agents/{agent_id}",
@@ -504,6 +511,11 @@ async def test_enabled_only_patch_leaves_the_goal_untouched():
         assert patched.json()["goal_completed"] is True
         row = await get_agent(agent_id)
         assert int(row["goal_completed"]) == 1
+        # The pending timer is untouched: still pending, same fire time.
+        timer_row = await get_timer(timer["id"])
+        assert timer_row["state"] == "pending"
+        assert timer_row["fire_at"] == timer["fire_at"]
+        assert await list_pending_timers(agent_id) == pending_before
 @pytest.mark.asyncio
 async def test_goal_tool_dispatches_through_a_real_autonomous_fire(
     fake_model, tmp_path,
