@@ -512,6 +512,64 @@ async def test_exit_plan_feedback_settles_the_row_and_keeps_plan_mode(fake_model
 
 
 @pytest.mark.asyncio
+async def test_parked_plan_flip_tied_to_successful_settlement(tmp_path, monkeypatch):
+    """Review round 6 (CodeRabbit): the parked plan approval's mode flip
+    is tied to a SUCCESSFUL guarded settlement. When a concurrent answer
+    or cancellation wins the row between the answer path's read and its
+    settlement, the loser reports False and must NOT touch the global
+    mode - the winner's flip is the only one that lands."""
+    from backend.agent import config as cfgmod
+    from backend.db import database as dbmod
+    from backend.db.database import (
+        create_conversation, get_parked_question, open_db,
+    )
+
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "cfg-race.json")
+
+    cfgmod.save_config({"access_mode": "plan"})
+    loop._pending_mode_changes.clear()
+    cid = await create_conversation("t-exit-plan-race")
+
+    # A parked kind-"plan" row with no agent (interactive shape).
+    async with open_db() as db:
+        cur = await db.execute(
+            "INSERT INTO parked_questions"
+            " (conversation_id, call_id, question, status)"
+            " VALUES (?, ?, ?, 'parked')",
+            (cid, "race1", json.dumps({"kind": "plan", "question": "go?"})),
+        )
+        await db.commit()
+        row_id = cur.lastrowid
+
+    # The concurrent winner: a cancellation settles the row first, so the
+    # approval answer's guarded UPDATE matches nothing.
+    assert await dbmod.settle_parked_question(row_id, "cancelled") is True
+
+    # The approval answer loses the race: False, and the mode is UNTOUCHED.
+    assert await loop._answer_parked_row(cid, "race1", "approve") is False
+    assert cfgmod.load_config()["access_mode"] == "plan"
+    assert loop._pending_mode_changes.get(0, {}).get("mode") != "full"
+
+    row = await get_parked_question(cid, "race1")
+    assert row["status"] == "cancelled"
+
+    # The winning path (fresh row, no competition) DOES flip, as pinned by
+    # test_exit_plan_parks_and_the_answer_settles_the_row.
+    async with open_db() as db:
+        cur = await db.execute(
+            "INSERT INTO parked_questions"
+            " (conversation_id, call_id, question, status)"
+            " VALUES (?, ?, ?, 'parked')",
+            (cid, "race2", json.dumps({"kind": "plan", "question": "go?"})),
+        )
+        await db.commit()
+
+    assert await loop._answer_parked_row(cid, "race2", "approve") is True
+    assert cfgmod.load_config()["access_mode"] == "full"
+    assert loop._pending_mode_changes.get(0, {}).get("mode") == "full"
+
+
+@pytest.mark.asyncio
 async def test_exit_plan_unit_paths(tmp_path, monkeypatch):
     """Unit: calling outside plan mode is an error; a blank plan is
     rejected; in plan mode the call PARKS (raises _ParkedQuestion) and

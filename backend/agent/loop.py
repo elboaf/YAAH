@@ -1513,15 +1513,21 @@ async def _answer_parked_row(
         _kind = json.loads(row["question"]).get("kind")
     except Exception:  # noqa: BLE001 - a raw/non-JSON question is not a plan
         pass
-    if _kind == "plan" and answer == "approve":
-        save_config({"access_mode": "full"})
-        note_access_mode_change("full")
+    _flips_mode = _kind == "plan" and answer == "approve"
     agent_id = row.get("agent_id")
     if not agent_id:
         # A plain interactive chat's question: settle the row but there
         # is no agent inbox to resume into. The answer is recorded.
-        await settle_parked_question(row["id"], "answered")
-        return True
+        settled = await settle_parked_question(row["id"], "answered")
+        if settled:
+            # Review round 6 (CodeRabbit): the mode flip is tied to a
+            # SUCCESSFUL guarded settlement. A concurrent answer or
+            # cancellation can win the row between the read above and
+            # this flip; the loser must NOT touch the global mode.
+            if _flips_mode:
+                save_config({"access_mode": "full"})
+                note_access_mode_change("full")
+        return settled
     from backend.agent.scheduler import produce_resume_event
     event = await produce_resume_event(
         agent_id, conversation_id, row["id"], call_id, answer,
@@ -1529,6 +1535,9 @@ async def _answer_parked_row(
     settled = await settle_parked_question(
         row["id"], "answered", resume_event_id=event.get("id"),
     )
+    if settled and _flips_mode:
+        save_config({"access_mode": "full"})
+        note_access_mode_change("full")
     return settled
 
 
