@@ -97,7 +97,23 @@ vi.mock('./api', async (importOriginal) => {
     ...orig,
     getAgentTape: vi.fn(async (_cid: number, after: number) => {
       const page = tapePages[Math.min(after, tapePages.length - 1)]
-      return page ?? { running: false, offset: after, events: [] }
+      if (!page) return { running: false, offset: after, events: [] }
+      // #1288 review round 5 (CodeRabbit, thread 8): mirror the real
+      // backend's cursor semantics - the events slice carries only the
+      // events AFTER `after` (scheduler.tape_snapshot's clamped resume
+      // window), while the terminal `outcome` rides every page
+      // independent of the cursor. A cursor past the last event returns
+      // an EMPTY slice with the outcome intact - the exact shape the
+      // final-pull guard must survive.
+      const events = (page.events ?? []).filter(
+        (ev) => (ev as { tape_seq?: number }).tape_seq !== undefined
+          ? (ev as { tape_seq: number }).tape_seq > after
+          : true,
+      )
+      // The real backend echoes the BUFFER's sequence as the offset
+      // (scheduler.tape_snapshot: offset = buf["seq"]), not the caller's
+      // cursor - the fixtures declare their true offsets.
+      return { ...page, events }
     }),
     getMessages: vi.fn(async () => []),
   }
@@ -286,11 +302,16 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
   // #1288 review round 3 (CodeRabbit, thread 8 follow-up): the final
   // tape pull (the unmount drain) must not clear a parked card - the
   // tape's terminal window carries the park.
+  // #1288 review round 5 (CodeRabbit, thread 8): the fixture carries
+  // the terminal `outcome` the real backend stamps (scheduler._tape_append
+  // keeps the latest terminal frame); the cursor-aware mock returns an
+  // empty slice once the cursor passes the stop, so the final pull is
+  // guarded by the outcome alone.
   it('the final tape pull keeps a parked card (AgentChatLiveFollow)', async () => {
     tapePages = [
       {
         running: false,
-        offset: 1,
+        offset: 3,
         events: [
           {
             type: 'tool_start',
@@ -302,6 +323,7 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
           { type: 'stopped', reason: 'question parked - run ended', tape_seq: 2 },
           { type: 'done', tape_seq: 3 },
         ],
+        outcome: { type: 'stopped', reason: 'question parked - run ended' },
       },
     ]
     vi.resetModules()
@@ -364,11 +386,17 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
   // pull then returns an EMPTY slice (cursor past the stop) while the
   // tape's terminal outcome still identifies the park. The card must
   // survive - the guard consults the outcome, not just the slice.
+  // #1288 review round 5 (CodeRabbit, thread 8): the fixture is the
+  // LOCAL run's real terminal shape - the park handler's `stopped`
+  // (park reason) is the run's LAST frame (no done tail: the backend
+  // test pins "done not in types"), so `_tape_append` stores it as the
+  // buffer's latest terminal outcome. The mock is cursor-aware, so the
+  // final pull genuinely returns an empty slice.
   it('the final pull past the parked stop keeps the card on the outcome', async () => {
     tapePages = [
       {
         running: false,
-        offset: 3,
+        offset: 2,
         events: [
           {
             type: 'tool_start',
@@ -378,10 +406,9 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
             tape_seq: 1,
           },
           { type: 'stopped', reason: 'question parked - run ended', tape_seq: 2 },
-          { type: 'done', tape_seq: 3 },
         ],
         // The backend's terminal event, carried on every page: the
-        // parked stop is the run's latest terminal frame.
+        // parked stopped frame is the run's latest terminal frame.
         outcome: { type: 'stopped', reason: 'question parked - run ended' },
       },
     ]
@@ -401,7 +428,7 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
       if (!q || q.callId !== 'q1') throw new Error('card not synced yet')
     })
     await waitFor(() => {
-      if (useAgent.getState().tapeContiguousSeq('42') < 3) {
+      if (useAgent.getState().tapeContiguousSeq('42') < 2) {
         throw new Error('cursor has not passed the parked stop yet')
       }
     })
