@@ -1500,7 +1500,7 @@ async def event_settled_drained(agent_id: str, event_id: int) -> bool:
 # LIVE in this process. The periodic recovery sweep skips these - the
 # task's own settle (or its cancellation cleanup) owns the row - and the
 # grace window covers a task that started after this process booted.
-_LIVE_ANSWER_ROWS: set[int] = set()
+_LIVE_ANSWER_ROWS: dict[int, int] = {}
 
 
 async def recover_stranded_claims(
@@ -1518,8 +1518,9 @@ async def recover_stranded_claims(
     (`grace_seconds` set): a claimed row older than the grace window
     has no live answer task behind it (its task was cancelled or died),
     so the sweep re-drives it here. Rows with a live in-process answer
-    task (`_LIVE_ANSWER_ROWS`) are always skipped, and the grace window
-    covers a task whose claim committed moments ago. The boot call
+    task (`_LIVE_ANSWER_ROWS`, a per-row attempt count - round 8) are
+    always skipped, and the grace window covers a task whose claim
+    committed moments ago. The boot call
     passes no grace: at startup nothing can be live.
 
     The claim stamps the answer text in the SAME statement, so a
@@ -1626,20 +1627,44 @@ async def _answer_parked_row(
     # answer reports False though the answer landed). Registering first
     # makes the claimed-but-unregistered interval EMPTY: the moment the
     # claim commits, the row is already in the registry the sweep skips.
-    # The loser of the race drops its registration - it never owned the
-    # row.
-    _LIVE_ANSWER_ROWS.add(row["id"])
+    # Round 8 (CodeRabbit): the registry counts ATTEMPTS, not set
+    # membership - two attempts that read the row as parked both run
+    # the guarded claim, and a plain set's `discard` on the loser would
+    # remove the WINNER's still-live registration (recovery could then
+    # settle the winner's claim past the grace window). A per-row
+    # attempt counter keeps every attempt's registration alive until
+    # THAT attempt ends; only the last attempt out discards - after
+    # which nothing owns the row and recovery is right to pick it up.
+    # The registration is wrapped so a cancellation or an exception
+    # inside the claim call still drops it - a stale entry would block
+    # the recovery sweep for the claimed row until restart.
+    _LIVE_ANSWER_ROWS[row["id"]] = _LIVE_ANSWER_ROWS.get(row["id"], 0) + 1
     # #1292 review (CodeRabbit): claim the row BEFORE the resume event is
     # produced. The guarded flip decides the winner first, so the event
     # payload and the stamped answer text can never come from different
     # submissions: the loser returns False here and never reaches the
     # producer (its answer text would otherwise land beside a deduped
     # event carrying the winner's payload).
-    claimed = await claim_parked_row(row["id"], answer=answer)
+    try:
+        claimed = await claim_parked_row(row["id"], answer=answer)
+    except BaseException:
+        # Round 7's register-before-claim obligation, on the exception
+        # paths too: the cleanup covers cancellation inside the claim
+        # call, so the stale entry never blocks the recovery sweep.
+        remaining = _LIVE_ANSWER_ROWS.get(row["id"], 0) - 1
+        if remaining > 0:
+            _LIVE_ANSWER_ROWS[row["id"]] = remaining
+        else:
+            _LIVE_ANSWER_ROWS.pop(row["id"], None)
+        raise
     if claimed is None:
         # Lost the race (a rival answer or a cancel took the row): this
-        # task never owned it - drop the speculative registration.
-        _LIVE_ANSWER_ROWS.discard(row["id"])
+        # task never owned it - drop its own registration only.
+        remaining = _LIVE_ANSWER_ROWS.get(row["id"], 0) - 1
+        if remaining > 0:
+            _LIVE_ANSWER_ROWS[row["id"]] = remaining
+        else:
+            _LIVE_ANSWER_ROWS.pop(row["id"], None)
         return False
     # #1292 review round 4 (CodeRabbit): the event-state bookkeeping the
     # cancellation cleanup needs. `event_id` stays None until production
@@ -1714,7 +1739,13 @@ async def _answer_parked_row(
     finally:
         # Round 5: the task is done with the row however it ended -
         # settled, cancelled, or settled-false (a rival settle won).
-        _LIVE_ANSWER_ROWS.discard(row["id"])
+        # Round 8: decrement this attempt's count; the entry leaves
+        # the registry only when the LAST attempt out discards.
+        remaining = _LIVE_ANSWER_ROWS.get(row["id"], 0) - 1
+        if remaining > 0:
+            _LIVE_ANSWER_ROWS[row["id"]] = remaining
+        else:
+            _LIVE_ANSWER_ROWS.pop(row["id"], None)
     if not settled:
         # Only a cancellation can win here: the claim held competing
         # answers back, so the guarded flip lost the row to a cancel.

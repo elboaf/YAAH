@@ -819,7 +819,8 @@ async def test_recovery_skips_rows_with_a_live_answer_task(
             "UPDATE parked_questions SET claim_at = datetime('now', '-5 "
             "minutes') WHERE id = ?", (row_id,))
         await db.commit()
-    loop_mod._LIVE_ANSWER_ROWS.add(row_id)
+    loop_mod._LIVE_ANSWER_ROWS[row_id] = (
+        loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) + 1)
     try:
         assert await scheduler_mod._recover_parked_claims() == 0
         row = await get_parked_question(cid, "q1")
@@ -828,7 +829,11 @@ async def test_recovery_skips_rows_with_a_live_answer_task(
         events = await dbmod.get_agent_events(agent_row["id"])
         assert not [e for e in events if e["source"] == "ask_answer"]
     finally:
-        loop_mod._LIVE_ANSWER_ROWS.discard(row_id)
+        remaining = loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) - 1
+        if remaining > 0:
+            loop_mod._LIVE_ANSWER_ROWS[row_id] = remaining
+        else:
+            loop_mod._LIVE_ANSWER_ROWS.pop(row_id, None)
 
     # Unregistered (the task ended), the same row recovers.
     assert await scheduler_mod._recover_parked_claims() == 1
@@ -863,7 +868,8 @@ async def test_claim_grace_window_outranks_park_age(
             "UPDATE parked_questions SET created_at = datetime('now', "
             "'-5 minutes') WHERE id = ?", (row_id,))
         await db.commit()
-    loop_mod._LIVE_ANSWER_ROWS.add(row_id)
+    loop_mod._LIVE_ANSWER_ROWS[row_id] = (
+        loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) + 1)
     try:
         assert await dbmod.claim_parked_row(row_id, answer="LIVE-CLAIM") \
             is not None
@@ -879,7 +885,11 @@ async def test_claim_grace_window_outranks_park_age(
         events = await dbmod.get_agent_events(agent_row["id"])
         assert not [e for e in events if e["source"] == "ask_answer"]
     finally:
-        loop_mod._LIVE_ANSWER_ROWS.discard(row_id)
+        remaining = loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) - 1
+        if remaining > 0:
+            loop_mod._LIVE_ANSWER_ROWS[row_id] = remaining
+        else:
+            loop_mod._LIVE_ANSWER_ROWS.pop(row_id, None)
 
     # Age the CLAIM past the window (task ended, nothing settled): the
     # same row is now recoverable - the stamped answer re-drives it.
@@ -1019,7 +1029,7 @@ async def test_delayed_claim_return_is_never_recovered_behind_the_task(
     # The recovery sweep runs while the claim is still in flight: the
     # row is claimed and its claim timestamp is fresh, and the registry
     # already carries it - it must NOT be re-driven behind the task.
-    assert row_id in loop_mod._LIVE_ANSWER_ROWS
+    assert row_id in loop_mod._LIVE_ANSWER_ROWS  # >= 1 live attempt
     assert await loop_mod.recover_stranded_claims(
         grace_seconds=scheduler_mod.RECOVERY_GRACE_SECONDS) == 0
     row = await get_parked_question(cid, "q1")
@@ -1043,3 +1053,146 @@ async def test_delayed_claim_return_is_never_recovered_behind_the_task(
     assert row["status"] == "answered"
     assert row["answer"] == "DELAYED-CLAIM"
     assert row_id not in loop_mod._LIVE_ANSWER_ROWS
+
+
+@pytest.mark.asyncio
+async def test_competing_answer_losing_does_not_drop_the_winner_registration(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 8 (CodeRabbit): two attempts read the row as parked
+    and both run the guarded claim. The loser's cleanup must NOT remove
+    the winner's still-live registration (the registry is a per-row
+    attempt count, not set membership): a plain-set `discard` on the
+    loser used to un-register the winner, and a recovery sweep past
+    the grace window could then settle the winner's claim behind its
+    back - the answer would report False though it landed. Pinned with
+    the real `_answer_parked_row`, the real registry, and the real
+    event producer: the answer result and the actual event outcome."""
+    cid = await create_conversation("1292 competing-registration")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row_id = (await dbmod.get_parked_questions(cid))[0]["id"]
+
+    # Interleave: the rival attempt starts while the winner is INSIDE
+    # its claim call - the claim has not returned, so the winner's
+    # registration is already in the registry (round 7: register
+    # before the claim). The rival reads the row as parked, runs the
+    # guarded claim and LOSES it: its loser-path cleanup must decrement
+    # only its OWN count and leave the winner's registration standing
+    # (the old set-style `discard` un-registered the winner - recovery
+    # past the grace window could then settle the winner's claim behind
+    # its back, and the answer would report False though it landed).
+    real_claim = dbmod.claim_parked_row
+    rival_fired = [False]
+
+    async def _claim_then_rival(row_id_, answer=None):
+        r = await real_claim(row_id_, answer=answer)
+        if not rival_fired[0]:
+            rival_fired[0] = True
+            # The rival attempt runs while the winner is still stalled
+            # inside its own (committed) claim call.
+            assert await loop_mod._answer_parked_row(cid, "q1", "RIVAL") \
+                is False
+            # The winner's registration survived the loser's exit.
+            assert loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) >= 1
+        return r
+
+    monkeypatch.setattr(dbmod, "claim_parked_row", _claim_then_rival)
+
+    assert await loop_mod._answer_parked_row(cid, "q1", "WINNER") is True
+    assert rival_fired[0]  # the rival interleaving actually ran
+
+    # The winner's own attempt ended: nothing owns the row.
+    assert row_id not in loop_mod._LIVE_ANSWER_ROWS
+
+    # The rival's exit must not have un-registered anyone mid-flight -
+    # pinned at the registry shape: the counter only leaves the
+    # registry when the LAST attempt out decrements it.
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "WINNER"
+    # The actual event outcome: exactly one resume event, carrying the
+    # winner's answer (the loser never reached the producer).
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["id"] == row["resume_event_id"]
+    assert "## Answer\nWINNER" in resume[0]["payload"]
+    assert "RIVAL" not in resume[0]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_inside_the_claim_call_cleans_up_and_recovers(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 8 (CodeRabbit): a cancellation landing INSIDE the
+    claim call used to leave a stale registry entry - the claim await
+    sat outside the finally block, so recovery skipped the row until
+    restart. The claim is now wrapped in try/except: the entry is
+    dropped on the exception path, and the aged row is recoverable.
+    Pinned with the real `_answer_parked_row`, the real registry, the
+    real event producer, and the real recovery sweep: the answer
+    result (CancelledError) and the event outcome (one event, recovered
+    from the stamped answer)."""
+    cid = await create_conversation("1292 cancel-in-claim")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row_id = (await dbmod.get_parked_questions(cid))[0]["id"]
+
+    real_claim = dbmod.claim_parked_row
+    committed = asyncio.Event()
+
+    async def _claim_then_cancel(row_id_, answer=None):
+        # The guarded claim COMMITS, then the cancellation lands before
+        # the call returns - the stale-registration window.
+        r = await real_claim(row_id_, answer=answer)
+        committed.set()
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(dbmod, "claim_parked_row", _claim_then_cancel)
+
+    task = asyncio.create_task(
+        loop_mod._answer_parked_row(cid, "q1", "CANCEL-IN-CLAIM"))
+    await asyncio.wait_for(committed.wait(), timeout=30)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=30)
+
+    # The cleanup ran: no stale entry blocks the recovery sweep.
+    assert row_id not in loop_mod._LIVE_ANSWER_ROWS
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "claimed"
+    assert row["answer"] == "CANCEL-IN-CLAIM"
+
+    # Age the claim past the grace window (the sweep's own semantics)
+    # and let the real sweep + real producer re-drive the row.
+    async with dbmod.open_db() as db:
+        await db.execute(
+            "UPDATE parked_questions SET claim_at = datetime('now', '-5 "
+            "minutes') WHERE id = ?", (row_id,))
+        await db.commit()
+    assert await scheduler_mod._recover_parked_claims() == 1
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "CANCEL-IN-CLAIM"
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["id"] == row["resume_event_id"]
+    assert "CANCEL-IN-CLAIM" in resume[0]["payload"]
