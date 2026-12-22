@@ -3126,28 +3126,28 @@ async def claim_parked_row(row_id: int, answer: str | None = None) -> dict | Non
         return dict(r) if r is not None else None
 
 
-async def get_claimed_parked_row_by_id(row_id: int) -> dict | None:
-    """One STILL-`claimed` parked row by id, or None (#1292 review
-    round 4): the cancel sweep's claim read. A row whose claim was
-    already settled (answered or cancelled) reads None - the guarded
-    UPDATE below re-checks the status anyway, so a rival settle between
-    this read and the flip simply matches nothing."""
-    async with open_db() as db:
-        cur = await db.execute(
-            "SELECT * FROM parked_questions WHERE id = ? AND status = 'claimed'",
-            (row_id,))
-        r = await cur.fetchone()
-        return dict(r) if r is not None else None
-
-
-async def get_claimed_parked_questions() -> list[dict]:
+async def get_claimed_parked_questions(
+        older_than_seconds: int | None = None,
+    ) -> list[dict]:
     """Every still-`claimed` parked row (#1292 review round 2) - the
-    stranded-claim surface the boot recovery sweeps: a claim whose
-    process died (or whose task was cancelled) between the claim commit
-    and the settle flip."""
+    stranded-claim surface the recovery sweeps: a claim whose process
+    died (or whose task was cancelled) between the claim commit and the
+    settle flip.
+
+    `older_than_seconds` (#1292 review round 5, CodeRabbit): the periodic
+    recovery sweep passes a grace window so a claim that is only seconds
+    old belongs to a LIVE answer task and is left alone - its own settle
+    (or its cancellation cleanup) owns the row. The boot recovery passes
+    None: at startup nothing can be live."""
+    where = "status = 'claimed'"
+    args: list = []
+    if older_than_seconds is not None:
+        where += (" AND answered_at IS NULL"
+                  " AND created_at <= datetime('now', ?)")
+        args.append(f"-{int(older_than_seconds)} seconds")
     async with open_db() as db:
         cur = await db.execute(
-            "SELECT * FROM parked_questions WHERE status = 'claimed' ORDER BY id")
+            f"SELECT * FROM parked_questions WHERE {where} ORDER BY id", args)
         return [dict(r) for r in await cur.fetchall()]
 
 
@@ -3219,12 +3219,18 @@ async def settle_parked_question(row_id: int, status: str,
                 (status, resume_event_id, answer, row_id),
             )
         else:
-            # `answer` clears on a cancelled flip (#1292 review round 2:
-            # the claim stamps text mid-flight; a cancelled row keeps the
-            # old invariant - its answer is NULL).
+            # Round 5 (CodeRabbit): a cancelled flip retires STILL-PARKED
+            # rows only. A `claimed` row carries the claim-stamped answer -
+            # the user's answer already landed - and only the claim path
+            # knows whether its resume event exists, so a plain cancelled
+            # flip here would ERASE that answer (answer = NULL) and strand
+            # the resume. The claimed shape belongs to the claim path
+            # (the cancel sweep's preservation branch, or the tick's
+            # recovery sweep): this settle matches nothing on it and the
+            # row stays claimed with its stamped text.
             cur = await db.execute(
                 "UPDATE parked_questions SET status = ?, answer = NULL"
-                " WHERE id = ? AND status IN ('parked', 'claimed')",
+                " WHERE id = ? AND status = 'parked'",
                 (status, row_id),
             )
         await db.commit()

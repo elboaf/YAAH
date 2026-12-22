@@ -83,6 +83,14 @@ MAX_INTERVAL_MINUTES = 60 * 24 * 30
 # How often the scheduler wakes up to look for due agents.
 TICK_SECONDS = 30
 
+# #1292 review round 5 (CodeRabbit): grace window for the periodic
+# stranded-claim recovery. A claimed parked row younger than this may
+# still belong to a live answer task (its settle or cancellation
+# cleanup owns it - and the live-task registry skips it regardless);
+# an OLDER claimed row has no live task behind it, so the tick's
+# recovery sweep re-drives it without waiting for a restart.
+RECOVERY_GRACE_SECONDS = 120
+
 # #1262 decision 6: a timer whose target is busy postpones this long per
 # tick (unbounded, stays pending). Mirrors master's busy-postpone window.
 BUSY_RETRY_SECONDS = 60
@@ -1456,7 +1464,28 @@ async def _tick():
         await produce_timer_fires()
     except Exception:  # noqa: BLE001 — keep the tick alive
         log.exception("timer fire pass failed")
+    # #1292 review round 5 (CodeRabbit): the stranded-claim recovery
+    # rides the SAME tick - a claim whose answer task was cancelled or
+    # died is re-driven while the server runs, not only at boot.
+    await _recover_parked_claims()
     await _drain_pass()
+
+
+async def _recover_parked_claims() -> int:
+    """The tick's stranded-claim recovery pass (#1292 round 5): rows
+    claimed longer than RECOVERY_GRACE_SECONDS ago have no live answer
+    task (the live-task registry and the grace window both guard the
+    younger shape), so their resume events are re-produced from the
+    stamped answer and the rows settle `answered`. Best-effort: a
+    failed pass never kills the tick (the next one retries)."""
+    from backend.agent import loop as loop_mod
+
+    try:
+        return await loop_mod.recover_stranded_claims(
+            grace_seconds=RECOVERY_GRACE_SECONDS)
+    except Exception:  # noqa: BLE001 - keep the tick alive
+        log.exception("stranded-claim recovery pass failed")
+        return 0
 
 
 async def _drain_pass():

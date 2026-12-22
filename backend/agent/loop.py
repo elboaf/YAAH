@@ -1496,13 +1496,31 @@ async def event_settled_drained(agent_id: str, event_id: int) -> bool:
     return False
 
 
-async def recover_stranded_claims() -> int:
-    """#1292 review round 2 (CodeRabbit): boot-time recovery for
-    stranded `claimed` rows. A process death or task cancellation
-    between the claim commit and the settle flip left the row
-    `claimed` with no resume event and no recovery path - every later
-    answer refused it (the claim guards `parked` only) and the cancel
-    sweep skipped it too.
+# #1292 review round 5 (CodeRabbit): parked rows whose answer task is
+# LIVE in this process. The periodic recovery sweep skips these - the
+# task's own settle (or its cancellation cleanup) owns the row - and the
+# grace window covers a task that started after this process booted.
+_LIVE_ANSWER_ROWS: set[int] = set()
+
+
+async def recover_stranded_claims(
+        grace_seconds: int | None = None,
+) -> int:
+    """#1292 review round 2 (CodeRabbit): recovery for stranded
+    `claimed` rows. A process death or task cancellation between the
+    claim commit and the settle flip left the row `claimed` with no
+    resume event and no recovery path - every later answer refused it
+    (the claim guards `parked` only) and the cancel sweep skipped it
+    too.
+
+    Round 5 (CodeRabbit): recovery is not a restart-only path. The
+    scheduler's tick calls this periodically while the server runs
+    (`grace_seconds` set): a claimed row older than the grace window
+    has no live answer task behind it (its task was cancelled or died),
+    so the sweep re-drives it here. Rows with a live in-process answer
+    task (`_LIVE_ANSWER_ROWS`) are always skipped, and the grace window
+    covers a task whose claim committed moments ago. The boot call
+    passes no grace: at startup nothing can be live.
 
     The claim stamps the answer text in the SAME statement, so a
     stranded row is fully re-drivable: re-produce its resume event from
@@ -1516,9 +1534,12 @@ async def recover_stranded_claims() -> int:
         recover_claimed_parked_row,
     )
 
-    rows = await get_claimed_parked_questions()
+    rows = await get_claimed_parked_questions(
+        older_than_seconds=grace_seconds)
     recovered = 0
     for r in rows:
+        if r["id"] in _LIVE_ANSWER_ROWS:
+            continue  # a live answer task owns this row (round 5)
         agent_id = r.get("agent_id")
         try:
             if agent_id:
@@ -1605,6 +1626,11 @@ async def _answer_parked_row(
     claimed = await claim_parked_row(row["id"], answer=answer)
     if claimed is None:
         return False
+    # Round 5 (CodeRabbit): the row is CLAIMED and this task owns it -
+    # register it so the periodic recovery sweep leaves it alone even
+    # inside the grace window (a slow event production must not be
+    # re-driven behind this task's back).
+    _LIVE_ANSWER_ROWS.add(row["id"])
     # #1292 review round 4 (CodeRabbit): the event-state bookkeeping the
     # cancellation cleanup needs. `event_id` stays None until production
     # SUCCEEDS; `event_settled` flips only once the resume event itself
@@ -1669,6 +1695,10 @@ async def _answer_parked_row(
                 "cancelled-answer cleanup failed for parked row %s",
                 row["id"])
         raise
+    finally:
+        # Round 5: the task is done with the row however it ended -
+        # settled, cancelled, or settled-false (a rival settle won).
+        _LIVE_ANSWER_ROWS.discard(row["id"])
     if not settled:
         # Only a cancellation can win here: the claim held competing
         # answers back, so the guarded flip lost the row to a cancel.
@@ -1978,65 +2008,24 @@ def _schedule_parked_cancel(conversation_id: int) -> None:
     block the cancel signal. A no-op when no row is parked."""
     try:
         from backend.db.database import (
-            get_claimed_parked_row_by_id,
             get_parked_questions,
+            get_parked_row_by_id,
             settle_parked_question,
-            settle_parked_row_answered,
         )
 
         async def _settle() -> None:
             rows = await get_parked_questions(conversation_id)
             for r in rows:
-                # `claimed` rows cancel too (#1292 review round 2): a
-                # cancel that lands while an answer is mid-flight (after
-                # the claim, before its settle) must retire the row -
-                # settle_parked_question is guarded on
-                # ('parked', 'claimed'), so the sweep matches both.
-                if r["status"] not in ("parked", "claimed"):
+                # Round 5 (CodeRabbit): the sweep decides on the CURRENT
+                # row state. A snapshot that read `parked` and a claim
+                # that landed after it must NOT be cancelled by this
+                # sweep - the answer is mid-flight and owns the row: its
+                # own settle (or the tick's recovery sweep) settles it
+                # with the stamped text. The sweep retires STILL-PARKED
+                # rows only.
+                fresh0 = await get_parked_row_by_id(r["id"])
+                if fresh0 is None or fresh0["status"] != "parked":
                     continue
-                if r["status"] == "claimed":
-                    # Round 4 (CodeRabbit): the claim STAMPED the answer
-                    # - the user's answer already landed. A plain
-                    # `cancelled` settle would erase it (answer = NULL)
-                    # and strand the resume: the drain guard re-reads
-                    # the row, a cancel that wins after the re-read
-                    # leaves a drained event and an erased answer that
-                    # nothing downstream can re-drive. The cancel here
-                    # PRESERVES the answer: re-produce the resume event
-                    # from the stamped text (the dedupe key makes a
-                    # live answer task's own production a no-op) and
-                    # settle the row `answered` atomically. A rival
-                    # settle that already retired the row matches
-                    # nothing and is simply skipped.
-                    try:
-                        fresh = await get_claimed_parked_row_by_id(r["id"])
-                        if fresh is None:
-                            continue
-                        agent_id = fresh.get("agent_id")
-                        if agent_id:
-                            from backend.agent.scheduler import (
-                                produce_resume_event,
-                            )
-                            event = await produce_resume_event(
-                                agent_id, fresh["conversation_id"],
-                                fresh["id"], fresh["call_id"],
-                                fresh.get("answer") or "",
-                            )
-                            event_id = event.get("id")
-                        else:
-                            event_id = None
-                        if await settle_parked_row_answered(
-                                fresh["id"], event_id, fresh.get("answer")):
-                            log.info(
-                                "cancel preserved claimed parked row %s's "
-                                "answer (resume event %s)",
-                                fresh["id"], event_id)
-                        continue
-                    except Exception:  # noqa: BLE001 - fall through: a
-                        # failed preservation must never block the cancel
-                        logging.exception(
-                            "cancel-time answer preservation failed for "
-                            "parked row %s; cancelling plainly", r["id"])
                 await settle_parked_question(r["id"], "cancelled")
 
         loop = asyncio.get_running_loop()
