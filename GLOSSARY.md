@@ -456,6 +456,34 @@ The inbox event an answer to a parked question enqueues (source
 agent's session with the question, the answer, and the replayed
 parked-run context as explicit prompt text. Drains are per-agent, so
 the event carries the agent id alongside the conversation.
+
+**Goal (agent goal column)**:
+The agent row's durable `goal` text - the owner- or agent-set intent every
+scheduled fire reads (#1265). Written by the editor form or the `set_goal`
+tool; empty goal = goal mode inactive and the fire prompt stays exactly as
+today. Independent of the conversation's `session_goal` (#844, the
+per-run objective): no coupling. Changing or clearing the goal text resets
+the completion flag and cancels the agent's pending timers and parked
+questions with transcript notes.
+_Avoid_: session_goal / goal card (that is the conversation's per-run
+objective, a different column with a different job); goal mode block (the
+rendered prompt text, not the stored column)
+
+**Goal mode block**:
+The delimited `<goal_mode>` block a scheduled fire of a goal-carrying agent
+reads: goal text + the session todo list as progress + the four-way
+decision line (act / set a timer / ask / report). Explicit prompt text -
+the same pattern as the drain block - never a narrow-read widening.
+_Avoid_: goal card (that is #844's conversation objective render); system
+prompt section (the block rides as a tail message, keeping the frozen head
+byte-stable)
+
+**Completion**:
+The `goal_completed` flag on the agent row, set by the separate
+`complete_goal` tool. The agent stays scheduled: completed fires are cheap
+no-op reports until a new goal is set - no auto-pause, no schedule change.
+_Avoid_: pause (completion never pauses the agent); goal tool flag (there
+is no flag on `set_goal` - completion is its own tool)
 _Avoid_: steering (a resume starts a NEW run; steering joins a live
 one); timer fire (a timer schedules future work; a resume answers
 work already parked)

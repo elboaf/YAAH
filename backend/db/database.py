@@ -258,6 +258,15 @@ CREATE TABLE IF NOT EXISTS agents (
     memory_enabled INTEGER NOT NULL DEFAULT 1,
     allow_ask_user INTEGER NOT NULL DEFAULT 0, -- #93: scheduled run may ask and wait
     retention INTEGER NOT NULL DEFAULT 0,     -- runs kept; 0 = unlimited
+    -- #1265: goal mode. The durable owner/agent intent, read as explicit
+    -- fire-prompt text; '' = goal mode inactive (the fire prompt stays
+    -- byte-identical to today). goal_completed marks the goal done via
+    -- the completion tool; completed fires are cheap no-op reports until
+    -- a new goal is set. Changing or clearing the goal text resets the
+    -- completion flag (update_agent enforces the reset). Independent of
+    -- the conversation's session_goal (#844) - no coupling.
+    goal TEXT NOT NULL DEFAULT '',
+    goal_completed INTEGER NOT NULL DEFAULT 0,
     notify_on_success INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
@@ -610,6 +619,15 @@ async def get_db() -> aiosqlite.Connection:
         # model-effort endpoint from the pinned chat's sub-agent picker,
         # same contract as model/effort.
         await db.execute("ALTER TABLE agents ADD COLUMN subagent_model TEXT NOT NULL DEFAULT ''")
+    if "goal" not in agent_cols:
+        # #1265: goal mode (see the agents table comment). Empty goal =
+        # goal mode inactive; the fire prompt stays byte-identical to
+        # today without one.
+        await db.execute("ALTER TABLE agents ADD COLUMN goal TEXT NOT NULL DEFAULT ''")
+    if "goal_completed" not in agent_cols:
+        await db.execute(
+            "ALTER TABLE agents ADD COLUMN goal_completed INTEGER NOT NULL DEFAULT 0"
+        )
     # #365: same in-place drop for the dead landing columns (#359).
     for col in sorted({"landing_mode", "landing_branch"} & agent_cols):
         await db.execute(f"ALTER TABLE agents DROP COLUMN {col}")
@@ -2581,6 +2599,9 @@ AGENT_FIELDS = (
     "allow_ask_user", "retention",
     "notify_on_success", "enabled", "conversation_id",
     "next_fire_at", "last_fired_at", "last_finished_at", "last_status",
+    # #1265: goal mode columns (goal_completed resets when the goal text
+    # changes - enforced in update_agent below).
+    "goal", "goal_completed",
 )
 
 
@@ -2633,20 +2654,62 @@ async def get_agent_for_conversation(conversation_id: int) -> dict | None:
 
 
 async def update_agent(agent_id: str, fields: dict) -> dict | None:
-    """Merge-update allowed columns; bumps updated_at. Returns the fresh row."""
+    """Merge-update allowed columns; bumps updated_at. Returns the fresh row.
+
+    #1265 settled decision 1: changing or clearing the goal TEXT resets
+    the completion flag - a new or different goal is open work again.
+    Writing goal_completed alone (the completion tool's path) never
+    resets it. #1291 review: the comparison happens INSIDE the UPDATE
+    (CASE WHEN goal != ?) against the STORED value - a pre-read here
+    could go stale between the read and the write (two concurrent
+    writers), and a stale read would keep goal_completed=1 from a
+    different goal. An explicit goal_completed in the same write wins
+    (the completion tool's path never resets)."""
     fields = {k: v for k, v in fields.items() if k in AGENT_FIELDS}
     if not fields:
         return await get_agent(agent_id)
-    sets = ", ".join(f"{k} = ?" for k in fields)
+    explicit_completed = "goal_completed" in fields
+    parts: list[str] = []
+    args: list = []
+    for key, value in fields.items():
+        if key == "goal" and not explicit_completed:
+            # The reset compares the STORED goal inside the UPDATE.
+            parts.append(
+                "goal = ?, goal_completed = "
+                "CASE WHEN goal != ? THEN 0 ELSE goal_completed END"
+            )
+            args.extend([value, value])
+        else:
+            parts.append(f"{key} = ?")
+            args.append(value)
+    sets = ", ".join(parts)
     async with open_db() as db:
         await db.execute(
             f"UPDATE agents SET {sets}, updated_at = datetime('now') WHERE id = ?",
-            (*fields.values(), agent_id),
+            (*args, agent_id),
         )
         await db.commit()
         cur = await db.execute("SELECT * FROM agents WHERE id = ?", (agent_id,))
         row = await cur.fetchone()
         return dict(row) if row else None
+
+
+async def complete_goal_if_unchanged(agent_id: str, goal_text: str) -> bool:
+    """Mark the goal completed ONLY while the stored goal still equals the
+    text the caller checked (#1291 review, Minor): a concurrent owner edit
+    between the read and this write would otherwise complete the
+    REPLACEMENT goal. The comparison lives in the UPDATE's WHERE clause,
+    so a stale completion refuses instead of marking wrong work done.
+    Returns True when the flag was set, False when the goal changed."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE agents SET goal_completed = 1,"
+            " updated_at = datetime('now')"
+            " WHERE id = ? AND goal = ?",
+            (agent_id, goal_text),
+        )
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def delete_agent(agent_id: str) -> bool:
