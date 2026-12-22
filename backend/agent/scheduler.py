@@ -45,6 +45,7 @@ from backend.db.database import (
     reconcile_exhausted_pending_events,
     set_events_manual_required,
     set_events_retry_after,
+    settle_parked_arrivals,
     settle_pending_events,
     settle_timer,
     unclaim_agent_events,
@@ -1079,6 +1080,7 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
             else 0
         )
         ok, error_text, refused = True, "", False
+        parked = False
         stream_finished = False
         own_buf: dict | None = None
         with _tape_lock:
@@ -1130,8 +1132,21 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                         continue
                     ok, error_text = False, str(event.get("message", "run failed"))
                 elif event.get("type") == "stopped":
-                    # A cooperative stop never executed the batch to
-                    # completion either: same refusal posture (#1261 review).
+                    # #1295: a PARK is a COMPLETION, not a refusal - the
+                    # run executed the batch's work and asked a question
+                    # mid-way (the frame carries "parked": True). The
+                    # arrival events retire like a successful run: the
+                    # inbox holds the question until the answer's resume
+                    # event continues it. A bare cooperative stop never
+                    # executed the batch: same refusal posture (#1261 review).
+                    if event.get("parked"):
+                        # #1298 review: the run ENDED at the ask - the
+                        # stream did NOT run to exhaustion, so this must
+                        # not count toward stream_finished (the success
+                        # branch would then settle the WHOLE batch
+                        # drained, retiring events the run never handled).
+                        parked = True
+                        continue
                     refused = True
             # The stream ran to exhaustion without a fatal error or a
             # refusal: the batch executed. Only THIS retires the events.
@@ -1167,6 +1182,55 @@ async def drain_agent(agent_id: str, manual: bool = False) -> None:
                 "agent %s drained %d event(s), settled ok (source: admission "
                 "refused - run not started; %d event(s) stay pending)",
                 agent_id, len(claimed), len(claimed),
+            )
+            return
+        # #1298 review: the PARK branch is checked FIRST. A park ENDS the
+        # run mid-stream, but the stream loop still exhausts normally
+        # afterwards - stream_finished would be True and the success
+        # branch below would settle the WHOLE batch drained, retiring
+        # events the run never handled (and making this branch dead).
+        if parked:
+            # #1295 + #1298 review: the run parked a question mid-batch -
+            # it EXECUTED (the work happened before the ask). But the
+            # park guarantees only ONE question's continuation: only the
+            # OLDEST arrival (the parked question's origin, stamped on
+            # the parked row) retires 'drained'. Events after it were
+            # never handled - the run ended at the ask - so they stay
+            # pending behind the spent-budget retry horizon (a new
+            # manual press re-admits them; no automatic scan double-runs
+            # them). The run bookkeeping settles 'ok' BEFORE the return
+            # (the refused branch's shape): a stream failure AFTER the
+            # park frame must not leave the row stuck on "running" -
+            # the startup roll-forward would then turn the crash
+            # leftover into an error with no requeue. No failure toast:
+            # the drain did not fail, the work waits on an answer.
+            # #1295 review (CodeRabbit round 8): the non-expiring
+            # manual-only gate is PER EVENT, not per batch. A MIXED
+            # batch (one_shot_batch False via `all(...)`) can still
+            # carry run_now_oneshot: arrivals - the batch claimed while
+            # the agent was enabled, and a pause can land before the
+            # park settles. A retained one-shot grant must never become
+            # an unattended retry when its 1440-minute horizon passes,
+            # whatever the batch shape says: the helper gates each kept
+            # arrival by its OWN source id.
+            kept_ids = await settle_parked_arrivals(
+                agent_id, event_ids,
+                oneshot_ids=[
+                    e["id"] for e in claimed
+                    if str(e["source_id"]).startswith("run_now_oneshot:")
+                ])
+            if not one_shot_batch:
+                await _ensure_future_slot(agent_id)
+            await _patch(
+                agent_id,
+                last_finished_at=now_iso,
+                last_status="ok",
+            )
+            log.info(
+                "agent %s drained %d event(s), settled drained (source: "
+                "question parked mid-run - the inbox holds it until the "
+                "answer resumes; %d later event(s) stay pending)",
+                agent_id, len(claimed), len(kept_ids),
             )
             return
         if stream_finished and ok:

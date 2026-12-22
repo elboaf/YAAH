@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import aiosqlite
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 
 log = logging.getLogger("yaah.db")
@@ -3156,6 +3156,96 @@ async def set_events_manual_required(event_ids: list[int]) -> None:
 
 
 # ------------------------------------------------- parked questions (#1263)
+
+
+async def settle_parked_arrivals(
+    agent_id: str, event_ids: list[int],
+    oneshot_ids: list[int] | None = None,
+) -> list[int]:
+    """#1298 review: settle a batch whose run PARKED a question
+    mid-batch. The run executed and asked ONE question - only the
+    OLDEST arrival (the parked question's origin) retires 'drained':
+    the answer's resume event continues THAT grant. Events after it
+    were never handled (the run ended at the ask) and are NOT retired:
+    they stay pending behind the spent-budget retry horizon, so a new
+    manual press re-admits them and no automatic scan double-runs work
+    the inbox is already holding.
+
+    The kept arrivals are UNHANDLED: their claim bump is returned (the
+    same unclaim_agent_events refund the refusal branch uses) - a park
+    is not an attempt against work the run never reached, and repeated
+    parks must not exhaust a kept arrival's budget into the cap where
+    manual renewal (which clears the retry gates but not `attempts`)
+    cannot bring it back.
+
+    `oneshot_ids` (#1298 review round 2 + #1295 review round 8): the
+    kept arrivals among these event ids ALSO carry the NON-EXPILING
+    manual_required gate - the same shape the one-shot failure path
+    uses. A 1440-minute `retry_after` alone would let the automatic
+    scan re-admit the event once the horizon passes; a spent one-shot
+    grant must never become an unattended retry. The gate is PER
+    EVENT: a MIXED batch (regular + one-shot arrivals) still gates
+    its retained one-shot arrivals by their own source ids - a pause
+    landing after the claim must never turn them into unattended
+    retries. The manual rearm (clear_events_retry_park) clears the
+    gate."""
+    if not event_ids:
+        return []
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM agent_events WHERE id IN (%s) ORDER BY id"
+            % ",".join("?" * len(event_ids)),
+            event_ids,
+        )
+        ordered = [int(r["id"]) for r in await cur.fetchall()]
+        if not ordered:
+            return []
+        origin, kept = ordered[0], ordered[1:]
+        await db.execute(
+            "UPDATE agent_events SET state = 'drained',"
+            " updated_at = datetime('now') WHERE id = ?",
+            (origin,),
+        )
+        if kept:
+            # SQLite-canonical 'YYYY-MM-DD HH:MM:SS' (space separator,
+            # UTC) - the same shape set_events_retry_after writes, so
+            # the due time sorts AFTER datetime('now') correctly.
+            due_iso = (datetime.now(timezone.utc)
+                       + timedelta(minutes=1440)).strftime(
+                           "%Y-%m-%d %H:%M:%S")
+            marks = ",".join("?" * len(kept))
+            await db.execute(
+                f"UPDATE agent_events SET retry_after = ?,"
+                f" updated_at = datetime('now')"
+                f" WHERE id IN ({marks}) AND state = 'pending'",
+                (due_iso, *kept),
+            )
+            # The claim bump is returned: the run never reached these
+            # arrivals, so the park does not spend their budget.
+            await db.execute(
+                f"UPDATE agent_events"
+                f" SET attempts = MAX(attempts - 1, 0)"
+                f" WHERE id IN ({marks}) AND state = 'pending'",
+                kept,
+            )
+            # Non-expiling manual-only gate, PER EVENT (#1295 review
+            # round 8): only the kept one-shot arrivals carry it - the
+            # automatic scan and claim never re-admit a spent one-shot
+            # grant, whatever the retry horizon says or what shape the
+            # rest of the batch had. A manual press clears it.
+            oneshot_kept = [
+                i for i in kept if oneshot_ids and i in oneshot_ids]
+            if oneshot_kept:
+                om = ",".join("?" * len(oneshot_kept))
+                await db.execute(
+                    f"UPDATE agent_events SET manual_required = 1,"
+                    f" updated_at = datetime('now')"
+                    f" WHERE id IN ({om}) AND state = 'pending'",
+                    oneshot_kept,
+                )
+        await db.commit()
+    return kept
+
 
 async def add_parked_question(
     conversation_id: int, agent_id: str | None, call_id: str,
