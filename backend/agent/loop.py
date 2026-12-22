@@ -2849,8 +2849,19 @@ async def _exit_plan(
                 conversation_id, call_id,
             )
         else:
+            # #1288 review round 3 (CodeRabbit, thread 11): the retry must
+            # carry the SAME origin the first write was given - omitting it
+            # lets the helper's newest-pending fallback stamp a newer
+            # regular event as the arrival, and the answer's resume event
+            # then gets a run_now: prefix a paused agent cannot claim.
+            # owner_id rides too (the retry's registration shape must match
+            # the first attempt's).
             row_id = await _park_question_row(
-                conversation_id, call_id, {"plan": plan, "kind": "plan"}
+                conversation_id, call_id, {"plan": plan, "kind": "plan"},
+                owner_id=owner_id,
+                origin_source_id=(
+                    str(claimed_source_ids[0]) if claimed_source_ids else None
+                ),
             )
             if row_id is None:
                 raise RuntimeError(

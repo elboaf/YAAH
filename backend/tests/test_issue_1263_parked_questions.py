@@ -573,3 +573,75 @@ async def test_park_origin_is_the_claimed_arrival_not_newest_pending(
         assert any(e["id"] == event["id"] for e in pending)
     finally:
         cfgmod.save_config(saved)
+
+
+@pytest.mark.asyncio
+async def test_plan_park_retry_keeps_the_claimed_origin(
+        fake_model, _clean_park, tmp_path, monkeypatch):
+    """#1288 review round 3 (CodeRabbit, thread 11): the _exit_plan
+    failed-write retry carries the SAME origin_source_id (and owner_id)
+    as the first attempt - a newer regular event pending no longer
+    steals the stamp, so the answer's resume keeps the claimed grant's
+    shape. Covers the retry path the direct-helper tests miss."""
+    from backend.agent import config as cfgmod
+    from backend.db.database import add_agent_event
+
+    saved = cfgmod.load_config()
+    cfgmod.save_config({"access_mode": "plan"})
+    try:
+        cid = await create_conversation("1263 planretry")
+        agent_row = await _agent_for_conv(cid, enabled=False)
+        arrival = await add_agent_event(
+            "run_now_oneshot",
+            f"run_now_oneshot:{agent_row['id']}:arrival",
+            agent_row["id"], "fire")
+        # A NEWER regular event pending: the retry's newest-pending
+        # fallback would stamp THIS if the origin is not threaded.
+        newer = await add_agent_event(
+            "run_now",
+            f"run_now:{agent_row['id']}:newer",
+            agent_row["id"], "fire")
+
+        calls = {"n": 0}
+        seen_origins = []
+
+        async def fail_then_succeed(conversation_id, call_id, args, **kw):
+            calls["n"] += 1
+            seen_origins.append(kw.get("origin_source_id"))
+            if calls["n"] == 1:
+                return None  # first write fails -> retry
+            # record the durable row manually (the real helper's write)
+            from backend.db.database import add_parked_question
+            row = await add_parked_question(
+                conversation_id, agent_row["id"], call_id,
+                json.dumps(args, ensure_ascii=False, default=str),
+                origin_source_id=kw.get("origin_source_id"))
+            return row["id"]
+
+        monkeypatch.setattr(loop_mod, "_park_question_row", fail_then_succeed)
+        fake_model.append([
+            {"type": "content", "text": "Here is the plan."},
+            {"type": "tool_calls", "tool_calls": [{
+                "id": "p1",
+                "type": "function",
+                "function": {
+                    "name": "exit_plan",
+                    "arguments": json.dumps({"plan": "Do the thing."}),
+                },
+            }]},
+            {"type": "finish"},
+        ])
+        events = []
+        async for e in loop_mod.run_agent(
+                cid, "go", str(tmp_path),
+                claimed_source_ids=[arrival["source_id"]]):
+            events.append(json.loads(e))
+        assert calls["n"] == 2
+        # BOTH attempts carry the claimed arrival as the origin.
+        assert seen_origins == [arrival["source_id"], arrival["source_id"]]
+        row = await get_parked_question(cid, "p1")
+        assert row["origin_source_id"] == arrival["source_id"]
+        assert row["origin_source_id"] != newer["source_id"]
+        assert any(e["type"] == "stopped" for e in events)
+    finally:
+        cfgmod.save_config(saved)
