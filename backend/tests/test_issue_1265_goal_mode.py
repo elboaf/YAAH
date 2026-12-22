@@ -37,6 +37,7 @@ from backend.db.database import (
     update_agent,
 )
 from backend.tests.test_scheduler import make_agent
+from backend.tests.test_agent import fake_model  # noqa: F401 - fixture
 
 
 def _now_utc() -> str:
@@ -503,3 +504,98 @@ async def test_enabled_only_patch_leaves_the_goal_untouched():
         assert patched.json()["goal_completed"] is True
         row = await get_agent(agent_id)
         assert int(row["goal_completed"]) == 1
+@pytest.mark.asyncio
+async def test_goal_tool_dispatches_through_a_real_autonomous_fire(
+    fake_model, tmp_path,
+):
+    """#1291 review (Major, bot's correction): the forwarding must be
+    proven on the REAL dispatch paths, not just a direct helper call.
+    The autonomous path (scheduler fires: policy="autonomous" -> mode
+    "full") runs set_goal through _execute_with_progress with the chat
+    id - the row write comes back, no "no pinned agent" error."""
+    import backend.agent.loop as loop_mod
+
+    agent = await _agent()
+    conv = agent["conversation_id"]
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "g1", "type": "function",
+            "function": {
+                "name": SET_GOAL_TOOL,
+                "arguments": json.dumps({"goal": "ship the demo"}),
+            },
+        }]},
+    ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
+
+    events = []
+    async for e in loop_mod.run_agent(
+        conv, "go", str(tmp_path), policy="autonomous",
+        include_history=False, scheduled=True,
+    ):
+        events.append(json.loads(e))
+    result = next(e for e in events if e["type"] == "tool_result")["result"]
+    assert "error" not in result, result
+    assert result["goal"] == "ship the demo"
+    row = await get_agent(agent["id"])
+    assert row["goal"] == "ship the demo"
+
+
+@pytest.mark.asyncio
+async def test_goal_tool_dispatches_through_the_approved_path(
+    fake_model, tmp_path, monkeypatch,
+):
+    """#1291 review (Major, bot's correction): the ask-mode APPROVED
+    re-exec path (the COMMON path for mutating tools under ask mode)
+    also carries the chat id - an approved set_goal lands the row write.
+    The approval is resolved through the real gate machinery."""
+    import asyncio
+
+    from backend.agent import config as cfgmod
+
+    import backend.agent.loop as loop_mod
+
+    # The suite runs access_mode=full (conftest); the approved re-exec
+    # path only exists under ask mode (test_access_modes.py's pattern).
+    cfgmod.save_config({"access_mode": "ask"})
+
+    agent = await _agent()
+    conv = agent["conversation_id"]
+    fake_model.append([
+        {"type": "tool_calls", "tool_calls": [{
+            "id": "g2", "type": "function",
+            "function": {
+                "name": SET_GOAL_TOOL,
+                "arguments": json.dumps({"goal": "tidy the workspace"}),
+            },
+        }]},
+    ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
+
+    run = loop_mod.run_agent(conv, "go", str(tmp_path))
+
+    async def approve_when_asked():
+        for _ in range(200):
+            if await loop_mod.resolve_answer(conv, "g2", "approve"):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("approval never became pending")
+
+    results = await asyncio.gather(_collect_all(run), approve_when_asked())
+    events = results[0]
+    types = [e["type"] for e in events]
+    assert "approval_request" in types and "approval_decision" in types
+    decision = next(e for e in events if e["type"] == "approval_decision")
+    assert decision["approved"] is True
+    result = next(e for e in events if e["type"] == "tool_result")["result"]
+    assert "error" not in result, result
+    assert result["goal"] == "tidy the workspace"
+    row = await get_agent(agent["id"])
+    assert row["goal"] == "tidy the workspace"
+
+
+async def _collect_all(agent_gen):
+    out = []
+    async for e in agent_gen:
+        out.append(json.loads(e))
+    return out
