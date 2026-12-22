@@ -1081,46 +1081,127 @@ async def test_competing_answer_losing_does_not_drop_the_winner_registration(
 
     row_id = (await dbmod.get_parked_questions(cid))[0]["id"]
 
-    # Interleave: the rival attempt starts while the winner is INSIDE
-    # its claim call - the claim has not returned, so the winner's
-    # registration is already in the registry (round 7: register
-    # before the claim). The rival reads the row as parked, runs the
-    # guarded claim and LOSES it: its loser-path cleanup must decrement
-    # only its OWN count and leave the winner's registration standing
-    # (the old set-style `discard` un-registered the winner - recovery
-    # past the grace window could then settle the winner's claim behind
-    # its back, and the answer would report False though it landed).
+    # Interleave (round 9 - the REPORTED race): BOTH attempts read
+    # the row as `parked` before either claim runs. The rival's
+    # read is staged on an event the winner fires after its own
+    # read, so the ordering is pinned, not hoped: winner reads ->
+    # rival reads -> winner claims (commits, then stalls INSIDE the
+    # claim call) -> rival claims (loses the guarded flip) -> the
+    # real recovery sweep runs against the aged row -> the winner
+    # is released. The sweep must find the winner's registration
+    # standing and skip it; the lock-serialised registration
+    # updates cannot lose a count to an interleaved read-modify-
+    # write (the round-9 thread-safety gap).
+    real_get = dbmod.get_parked_question
     real_claim = dbmod.claim_parked_row
-    rival_fired = [False]
 
-    async def _claim_then_rival(row_id_, answer=None):
+    winner_read = asyncio.Event()
+    rival_go = asyncio.Event()
+    attempt_reads = [0]
+
+    async def _gated_get(conversation_id, call_id):
+        row = await real_get(conversation_id, call_id)
+        attempt_reads[0] += 1
+        if attempt_reads[0] == 1:
+            # The winner's read: fire the rival's go signal.
+            winner_read.set()
+        elif attempt_reads[0] == 2:
+            # The rival's read: release it to continue.
+            await rival_go.wait()
+        # Reads 3+ (the producer's row re-read inside the
+        # winner's claim-to-produce window) pass through ungated.
+        return row
+
+    # The patch seam is the database module's attribute: the
+    # attempt path resolves its getter from it at call time, so
+    # the gate sees the attempts' reads.
+    monkeypatch.setattr(dbmod, "get_parked_question", _gated_get)
+
+    claim_committed = asyncio.Event()
+    claim_released = asyncio.Event()
+    sweep_recovered = [None]
+
+    async def _stalling_claim(row_id_, answer=None):
+        if answer == "WINNER":
+            # The winner's read is done: let the rival read too,
+            # THEN run the guarded claim (it commits - the rival is
+            # still between its read and its claim).
+            rival_go.set()
+            await winner_read.wait()  # no-op: already set
         r = await real_claim(row_id_, answer=answer)
-        if not rival_fired[0]:
-            rival_fired[0] = True
-            # The rival attempt runs while the winner is still stalled
-            # inside its own (committed) claim call.
-            assert await loop_mod._answer_parked_row(cid, "q1", "RIVAL") \
-                is False
-            # The winner's registration survived the loser's exit.
-            assert loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) >= 1
+        if answer == "WINNER" and r is not None:
+            # The winner's claim committed - stall it there. The
+            # rival loses the guarded claim (returns None) and
+            # must NOT stall: stalling on both sides deadlocks
+            # the pair.
+            claim_committed.set()
+            await claim_released.wait()
         return r
 
-    monkeypatch.setattr(dbmod, "claim_parked_row", _claim_then_rival)
+    async def _release_then_sweep():
+        # Once the rival's attempt has ended, age the winner's
+        # claim past the grace window (the sweep is then
+        # recovery-ELIGIBLE: the only thing that can skip the row
+        # is the winner's still-live registration) and run the
+        # REAL sweep against it.
+        async with dbmod.open_db() as db:
+            await db.execute(
+                "UPDATE parked_questions SET claim_at = "
+                "datetime('now', '-5 minutes') WHERE id = ?",
+                (row_id,))
+            await db.commit()
+        sweep_recovered[0] = await loop_mod.recover_stranded_claims(
+            grace_seconds=scheduler_mod.RECOVERY_GRACE_SECONDS)
+        claim_released.set()  # the stalled claim call returns
 
-    assert await loop_mod._answer_parked_row(cid, "q1", "WINNER") is True
-    assert rival_fired[0]  # the rival interleaving actually ran
+    monkeypatch.setattr(dbmod, "claim_parked_row", _stalling_claim)
+
+    winner = asyncio.create_task(
+        loop_mod._answer_parked_row(cid, "q1", "WINNER"))
+    rival = asyncio.create_task(
+        loop_mod._answer_parked_row(cid, "q1", "RIVAL"))
+
+    # Mid-flight shape, pinned BEFORE the pair resolves: the
+    # winner's claim committed and stalls inside the claim call,
+    # its registration stands, and the rival has read the row and
+    # is heading for its own (losing) claim. The rival's read is
+    # gated on rival_go (fired by the winner's claim entry), so at
+    # the commit point its second read may still be in flight -
+    # wait for it before pinning the both-reads shape.
+    await asyncio.wait_for(claim_committed.wait(), timeout=30)
+    for _ in range(600):
+        if attempt_reads[0] >= 2:
+            break
+        await asyncio.sleep(0.05)
+    assert attempt_reads[0] >= 2  # both attempts read the row
+    assert loop_mod._LIVE_ANSWER_ROWS.get(row_id, 0) >= 1
+    assert not winner.done()
+
+    # The rival loses the guarded claim (the winner's claim
+    # committed first) and its loser-path exit decrements ONLY
+    # its own count - the winner's registration survives.
+    assert await asyncio.wait_for(rival, timeout=30) is False
+    mid = await real_get(cid, "q1")
+    assert mid["status"] == "claimed"
+    assert not winner.done()
+
+    # The real recovery sweep runs while the winner is stalled:
+    # the aged row is eligible but registered - the sweep must
+    # skip it, not settle the winner's claim behind its back.
+    sweep = asyncio.create_task(_release_then_sweep())
+    await asyncio.wait_for(sweep, timeout=30)
+    assert sweep_recovered[0] == 0
+    await asyncio.wait_for(winner, timeout=30)
 
     # The winner's own attempt ended: nothing owns the row.
     assert row_id not in loop_mod._LIVE_ANSWER_ROWS
 
-    # The rival's exit must not have un-registered anyone mid-flight -
-    # pinned at the registry shape: the counter only leaves the
-    # registry when the LAST attempt out decrements it.
-    row = await get_parked_question(cid, "q1")
+    row = await real_get(cid, "q1")
     assert row["status"] == "answered"
     assert row["answer"] == "WINNER"
-    # The actual event outcome: exactly one resume event, carrying the
-    # winner's answer (the loser never reached the producer).
+    # The actual event outcome: exactly one resume event, carrying
+    # the winner's answer (the loser never reached the producer;
+    # the sweep produced nothing).
     events = await dbmod.get_agent_events(agent_row["id"])
     resume = [e for e in events if e["source"] == "ask_answer"]
     assert len(resume) == 1

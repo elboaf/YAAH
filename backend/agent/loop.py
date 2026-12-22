@@ -1500,7 +1500,35 @@ async def event_settled_drained(agent_id: str, event_id: int) -> bool:
 # LIVE in this process. The periodic recovery sweep skips these - the
 # task's own settle (or its cancellation cleanup) owns the row - and the
 # grace window covers a task that started after this process booted.
+# Round 9 (CodeRabbit): every update of the counter is a read-modify-
+# write, and the two answer endpoints are separate ASGI handlers -
+# nothing in the call chain pins them to one thread. Two attempts that
+# interleave between a read and its write can both store the SAME new
+# count: one attempt's registration is lost, and the loser's exit can
+# then un-register the winner (recovery settles the winner's claim
+# behind its back). A plain lock serialises the updates; it is held
+# only for dict operations - no await ever sits inside it.
 _LIVE_ANSWER_ROWS: dict[int, int] = {}
+_LIVE_ANSWER_ROWS_LOCK = threading.Lock()
+
+
+def _live_answer_register(row_id: int) -> None:
+    """This attempt now owns the row's registration (round 7: the
+    registration lands BEFORE the claim call)."""
+    with _LIVE_ANSWER_ROWS_LOCK:
+        _LIVE_ANSWER_ROWS[row_id] = _LIVE_ANSWER_ROWS.get(row_id, 0) + 1
+
+
+def _live_answer_unregister(row_id: int) -> None:
+    """This attempt ends (settled, lost, cancelled, or errored): drop
+    its own count. The entry leaves the registry only when the LAST
+    attempt out decrements it."""
+    with _LIVE_ANSWER_ROWS_LOCK:
+        remaining = _LIVE_ANSWER_ROWS.get(row_id, 0) - 1
+        if remaining > 0:
+            _LIVE_ANSWER_ROWS[row_id] = remaining
+        else:
+            _LIVE_ANSWER_ROWS.pop(row_id, None)
 
 
 async def recover_stranded_claims(
@@ -1638,7 +1666,7 @@ async def _answer_parked_row(
     # The registration is wrapped so a cancellation or an exception
     # inside the claim call still drops it - a stale entry would block
     # the recovery sweep for the claimed row until restart.
-    _LIVE_ANSWER_ROWS[row["id"]] = _LIVE_ANSWER_ROWS.get(row["id"], 0) + 1
+    _live_answer_register(row["id"])
     # #1292 review (CodeRabbit): claim the row BEFORE the resume event is
     # produced. The guarded flip decides the winner first, so the event
     # payload and the stamped answer text can never come from different
@@ -1651,20 +1679,12 @@ async def _answer_parked_row(
         # Round 7's register-before-claim obligation, on the exception
         # paths too: the cleanup covers cancellation inside the claim
         # call, so the stale entry never blocks the recovery sweep.
-        remaining = _LIVE_ANSWER_ROWS.get(row["id"], 0) - 1
-        if remaining > 0:
-            _LIVE_ANSWER_ROWS[row["id"]] = remaining
-        else:
-            _LIVE_ANSWER_ROWS.pop(row["id"], None)
+        _live_answer_unregister(row["id"])
         raise
     if claimed is None:
         # Lost the race (a rival answer or a cancel took the row): this
         # task never owned it - drop its own registration only.
-        remaining = _LIVE_ANSWER_ROWS.get(row["id"], 0) - 1
-        if remaining > 0:
-            _LIVE_ANSWER_ROWS[row["id"]] = remaining
-        else:
-            _LIVE_ANSWER_ROWS.pop(row["id"], None)
+        _live_answer_unregister(row["id"])
         return False
     # #1292 review round 4 (CodeRabbit): the event-state bookkeeping the
     # cancellation cleanup needs. `event_id` stays None until production
@@ -1741,11 +1761,7 @@ async def _answer_parked_row(
         # settled, cancelled, or settled-false (a rival settle won).
         # Round 8: decrement this attempt's count; the entry leaves
         # the registry only when the LAST attempt out discards.
-        remaining = _LIVE_ANSWER_ROWS.get(row["id"], 0) - 1
-        if remaining > 0:
-            _LIVE_ANSWER_ROWS[row["id"]] = remaining
-        else:
-            _LIVE_ANSWER_ROWS.pop(row["id"], None)
+        _live_answer_unregister(row["id"])
     if not settled:
         # Only a cancellation can win here: the claim held competing
         # answers back, so the guarded flip lost the row to a cancel.
