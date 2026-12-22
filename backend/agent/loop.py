@@ -47,6 +47,7 @@ from backend.agent.tools import (
     CONTEXT_TOOLS,
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
+    TIMER_TOOLS,
     execute_tool,
     get_schemas,
     memory_workspace_for,
@@ -1095,6 +1096,12 @@ def _default_system_prompt(workspace: str = "") -> str:
         "TodoWrite (break the objective into a checklist of sub-goals the goal "
         "card shows; pass the complete updated list)",
         "TodoRead (read the current multi-goal checklist the goal card shows)",
+        # #1262: the follow-up timers. Rode the schema set unconditionally
+        # (no OS/remote gating, like the todo tools), so the prose must name
+        # them -- the #181 drift guard fails on schema-without-mention.
+        "set_followup (schedule your own return: a durable one-shot timer "
+        "fires a follow-up run with your note; min 5 minutes)",
+        "list_timers", "cancel_timer",
     ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
@@ -3169,6 +3176,7 @@ async def _execute_with_progress(
     conversation_id: int | None = None,
     memory_workspace: str | None = None,
     user_text: str | None = None,
+    timer_depth: int = 0,
 ):
     """Run a tool, yielding tool_progress events with live output while it
     runs (only the shell executors actually stream; everything else emits
@@ -3207,6 +3215,16 @@ async def _execute_with_progress(
         # #439: the user's typed words this turn - injected for
         # image-gen tools (and only them) at the dispatch funnel.
         tool_kwargs["user_text"] = user_text
+    if name in TIMER_TOOLS:
+        # #1262 review: every timer tool resolves the creator from the
+        # calling conversation's pinned agent, so ALL THREE forward the
+        # chat id (the funnel injects it into the arguments - without it
+        # here the executor receives None and reports "no pinned agent").
+        tool_kwargs["conversation_id"] = conversation_id
+        if name == "set_followup":
+            # #1262 decision 4: the run's timer chain depth rides into the
+            # executor (the funnel forwards it into the arguments).
+            tool_kwargs["timer_depth"] = timer_depth
     task = asyncio.create_task(
         execute_tool(name, args, workspace, **tool_kwargs)
     )
@@ -3739,6 +3757,11 @@ async def run_agent(
     # the admission window hits the exact signal this run reads - a
     # marker discarded mid-claim can no longer be missed.
     cancel_event: "asyncio.Event | None" = None,
+    # #1262 decision 4: the run's timer chain depth. The scheduler passes
+    # the depth carried by the fire event that dispatched the drain; a
+    # human-initiated run carries 0. Rides into set_followup at the
+    # dispatch funnel so timer-created timers carry the chain forward.
+    timer_depth: int = 0,
     # #1229 review (Major): when set, the CLAIM VERDICT is recorded on it
     # before the first yield - set = the verdict is final (claimed = the
     # run body proceeds; refused = lease-held or busy). The endpoint's
@@ -3962,6 +3985,8 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
             cancel_event=cancel_event,
+            # #1262 decision 4: the run's timer chain depth.
+            timer_depth=timer_depth,
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
             claim_verdict=claim_verdict,
@@ -4091,6 +4116,10 @@ async def _run_agent_claimed(
     # user_text is NOT the user's own words, so it must not replace the
     # durable session goal (the completion verifier's objective).
     continuation: bool = False,
+    # #1262 decision 4: the run's timer chain depth (run_agent forwards
+    # it); 0 for a human-initiated run. Resolved once per turn into
+    # turn_timer_depth below and fed to set_followup at every dispatch.
+    timer_depth: int = 0,
     # #1223 review (Minor): the endpoint-reserved cancel signal - this
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
@@ -4154,6 +4183,10 @@ async def _run_agent_claimed(
     # disagree about the store. Remote namespacing rides along (the
     # remote:<host>:<path> string IS the key; memories stay client-local).
     memory_workspace = memory_workspace_for(str(workspace))
+    # #1262 decision 4: the run's timer chain depth, resolved once per turn
+    # (run_agent forwards the depth carried by the fire event that
+    # dispatched this run; a human-initiated run carries 0).
+    turn_timer_depth = int(timer_depth or 0)
     file_summary_emitted = False
     # #1086: the baseline snapshot is deferred to the first write-capable
     # tool call (_ensure_change_baseline, below) instead of every turn's
@@ -7163,6 +7196,7 @@ async def _run_agent_claimed(
                                     conversation_id=conversation_id,
                                     memory_workspace=memory_workspace,
                                     user_text=turn_user_text,
+                                    timer_depth=turn_timer_depth,
                                 ):
                                     _pqueue.put_nowait(_pev)
                             except Exception as _e:  # noqa: BLE001
@@ -7390,6 +7424,9 @@ async def _run_agent_claimed(
                                 # turn (the root message) - the LoRA
                                 # auto-matcher's only corpus.
                                 user_text=turn_user_text,
+                                # #1262 decision 4: the run's
+                                # timer chain depth.
+                                timer_depth=turn_timer_depth,
                             ):
                                 yield _ndjson(pev)
                             result = box.get("result")
@@ -7447,6 +7484,9 @@ async def _run_agent_claimed(
                                     # path (this is the COMMON path for
                                     # mutating tools under ask mode).
                                     user_text=turn_user_text,
+                                    # #1262 decision 4: the run's timer
+                                    # chain depth.
+                                    timer_depth=turn_timer_depth,
                                 ):
                                     yield _ndjson(pev)
                                 result = box.get("result")
@@ -7688,6 +7728,10 @@ async def _run_agent_claimed(
                         # #303: chat-scoped tools inside sub-agents resolve
                         # to this (the parent) conversation.
                         conversation_id=conversation_id,
+                        # #1262 review: the parent turn's timer chain depth
+                        # rides into every sub-agent (a delegated call must
+                        # not reset the chain to depth 0).
+                        timer_depth=turn_timer_depth,
                         # #346: sub-agent memory calls resolve to the same
                         # canonical root the parent's prompt block used.
                         memory_workspace=memory_workspace,

@@ -721,7 +721,6 @@ from backend.db.database import (
     move_conversation,
     touch_workspace,
     update_conversation,
-    delete_conversation,
     search_all_workspaces,
     upsert_workspace,
     upsert_remote_conversation,
@@ -1444,13 +1443,25 @@ async def api_move_conversation(conversation_id: int, body: ConversationMove):
 
 @app.delete("/api/conversations/{conversation_id}")
 async def api_delete_conversation(conversation_id: int):
+    # #1262 decision 12 (target death): cancel pending timers whose TARGET
+    # is this conversation BEFORE the row goes - the creators get one note
+    # each on their own transcript, and the timers are never delivered to a
+    # dead target.
+    from backend.db.database import delete_target_with_timer_cancel
+
+    # #1262 review: lease check + timer cancel + delete commit as ONE
+    # transaction - a lease refusal (423) leaves the timers pending, so
+    # nothing is cancelled-but-un-noted.
     try:
-        ok = await delete_conversation(conversation_id)
+        ok, doomed = await delete_target_with_timer_cancel(conversation_id)
     except RemoteProtocolError as error:
         raise _remote_protocol_error(error)
     if not ok:
-
         raise HTTPException(status_code=404, detail="conversation not found")
+    for timer in doomed:
+        from backend.agent.scheduler import _note_target_gone
+
+        await _note_target_gone(timer, "target conversation deleted")
     return {"ok": True}
 
 
@@ -2559,8 +2570,6 @@ from backend.db.database import (
     add_instruction,
     create_agent as db_create_agent,
     create_conversation,
-    delete_agent as db_delete_agent,
-    delete_conversation,
     delete_instruction,
     get_agent as db_get_agent,
     get_agent_for_conversation,
@@ -3120,10 +3129,25 @@ async def api_agents_remove(agent_id: str):
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    await db_delete_agent(agent_id)
-    conv_id = existing.get("conversation_id")
-    if conv_id:
-        await delete_conversation(conv_id)
+    # #1262 decision 12 + review: agent delete, target-timer cancel, and
+    # the pinned-chat delete share ONE transaction with the lease check
+    # inside it. A held lease refuses everything (423, timers stay
+    # pending); a conversation-cleanup failure still commits the agent
+    # delete + timer cancel, and the creators' notes are sent regardless -
+    # the target is already gone, so a retry would 404 and the notes would
+    # never land.
+    from backend.db.database import delete_agent_with_conv_cleanup
+
+    try:
+        deleted, doomed, _conv_failed = await delete_agent_with_conv_cleanup(agent_id)
+    except RemoteProtocolError as error:
+        raise _remote_protocol_error(error)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="agent not found")
+    for timer in doomed:
+        from backend.agent.scheduler import _note_target_gone
+
+        await _note_target_gone(timer, "target agent deleted")
     return {"ok": True}
 
 
