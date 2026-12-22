@@ -353,9 +353,11 @@ CREATE TABLE IF NOT EXISTS parked_questions (
     origin_source_id TEXT,                -- the arrival event's source_id that produced
                                           -- this park (#1263 review: the continuation's
                                           -- grant shape inherits its prefix)
-    answer TEXT                           -- #1292: the answer text, durably stamped on
+    answer TEXT,                          -- #1292: the answer text, durably stamped on
                                           -- the settle flip (was: lives only in the
                                           -- resume event's prompt payload)
+    claim_at TEXT                         -- #1292 round 6: when the claim committed -
+                                          -- the recovery grace window's anchor
 );
 CREATE INDEX IF NOT EXISTS idx_parked_questions_conv
     ON parked_questions (conversation_id, status);
@@ -502,6 +504,12 @@ async def get_db() -> aiosqlite.Connection:
         # #1292 (split out of PR #1288): answer-text retention.
         await db.execute(
             "ALTER TABLE parked_questions ADD COLUMN answer TEXT"
+        )
+    if "claim_at" not in pq_cols:
+        # #1292 review round 6 (CodeRabbit): claim-timestamp anchor for
+        # the recovery grace window (park age alone raced live claims).
+        await db.execute(
+            "ALTER TABLE parked_questions ADD COLUMN claim_at TEXT"
         )
     cur = await db.execute("PRAGMA table_info(conversations)")
     conv_cols = {r[1] for r in await cur.fetchall()}
@@ -3109,11 +3117,17 @@ async def claim_parked_row(row_id: int, answer: str | None = None) -> dict | Non
     (#1292 review round 2): an interruption between the claim and the
     settle leaves a RECOVERABLE claim - the stranded row already
     carries the answer, so the boot recovery can re-produce its resume
-    event without the text. Returns the claimed row, or None when this
-    call lost the race."""
+    event without the text.
+
+    Round 6 (CodeRabbit): the claim also stamps `claim_at` - the
+    recovery grace window measures from the CLAIM, not the park time,
+    so an old question claimed by a live answer task is never
+    recovery-eligible inside the window. Returns the claimed row, or
+    None when this call lost the race."""
     async with open_db() as db:
         cur = await db.execute(
-            "UPDATE parked_questions SET status = 'claimed', answer = ?"
+            "UPDATE parked_questions SET status = 'claimed', answer = ?,"
+            " claim_at = datetime('now')"
             " WHERE id = ? AND status = 'parked'",
             (answer, row_id),
         )
@@ -3137,13 +3151,17 @@ async def get_claimed_parked_questions(
     `older_than_seconds` (#1292 review round 5, CodeRabbit): the periodic
     recovery sweep passes a grace window so a claim that is only seconds
     old belongs to a LIVE answer task and is left alone - its own settle
-    (or its cancellation cleanup) owns the row. The boot recovery passes
-    None: at startup nothing can be live."""
+    (or its cancellation cleanup) owns the row. Round 6 (CodeRabbit):
+    the window measures from the CLAIM timestamp (`claim_at`), not the
+    park time - a question parked long ago whose claim committed moments
+    ago is not recovery-eligible, closing the claim-to-registration race.
+    The boot recovery passes None: at startup nothing can be live."""
     where = "status = 'claimed'"
     args: list = []
     if older_than_seconds is not None:
         where += (" AND answered_at IS NULL"
-                  " AND created_at <= datetime('now', ?)")
+                  " AND COALESCE(claim_at, created_at)"
+                  " <= datetime('now', ?)")
         args.append(f"-{int(older_than_seconds)} seconds")
     async with open_db() as db:
         cur = await db.execute(

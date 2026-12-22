@@ -1639,10 +1639,14 @@ async def _answer_parked_row(
     # shape the boot recovery re-drives from the stamped text.
     event_id = None
     event_settled = False
-    # Claimed-but-never-settled is a stranded park, so the settlement is
-    # guaranteed even if the producer raises: the row flips to `answered`
-    # carrying THIS answer text and a NULL event pointer, and the caller
-    # still sees the answer land (the base shape before #1263's event).
+    # Claimed-but-never-settled is a stranded park. Round 6 (CodeRabbit):
+    # a producer failure leaves the row CLAIMED with its stamped answer -
+    # the recoverable shape the tick recovery re-drives (re-produce the
+    # event from the stamped text) - instead of settling `answered` with
+    # a NULL event pointer, which recovery cannot retry (it selects
+    # `claimed` rows only) and which loses the resume event. The caller
+    # still sees the answer land: the row carries the answer text and the
+    # recovery pass owns the event.
     try:
         event_id = None
         try:
@@ -1654,7 +1658,9 @@ async def _answer_parked_row(
         except Exception:  # noqa: BLE001 - never strand a claimed row
             logging.exception(
                 "resume-event production failed for parked row %s; "
-                "settling without an event pointer", row["id"])
+                "leaving the row claimed for the recovery sweep",
+                row["id"])
+            return True
         settled = await settle_parked_question(
             row["id"], "answered", resume_event_id=event_id,
             answer=answer,

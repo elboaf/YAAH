@@ -758,11 +758,12 @@ async def test_tick_recovers_a_stranded_claim_without_a_restart(
         is not None
     assert await dbmod.get_claimed_parked_questions() != []
 
-    # Age the row past the grace window (simulating the passage of time
-    # without waiting for it).
+    # Age the CLAIM past the grace window (round 6: the window measures
+    # from claim_at, not the park time) - simulating the passage of time
+    # without waiting for it.
     async with dbmod.open_db() as db:
         await db.execute(
-            "UPDATE parked_questions SET created_at = datetime('now', '-5 "
+            "UPDATE parked_questions SET claim_at = datetime('now', '-5 "
             "minutes') WHERE id = ?", (row_id,))
         await db.commit()
 
@@ -815,7 +816,7 @@ async def test_recovery_skips_rows_with_a_live_answer_task(
     # Age past the grace window, then register the live task.
     async with dbmod.open_db() as db:
         await db.execute(
-            "UPDATE parked_questions SET created_at = datetime('now', '-5 "
+            "UPDATE parked_questions SET claim_at = datetime('now', '-5 "
             "minutes') WHERE id = ?", (row_id,))
         await db.commit()
     loop_mod._LIVE_ANSWER_ROWS.add(row_id)
@@ -831,3 +832,120 @@ async def test_recovery_skips_rows_with_a_live_answer_task(
 
     # Unregistered (the task ended), the same row recovers.
     assert await scheduler_mod._recover_parked_claims() == 1
+
+
+@pytest.mark.asyncio
+async def test_claim_grace_window_outranks_park_age(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 6 (CodeRabbit): the recovery grace window measures
+    from the CLAIM timestamp, not the park time. A question parked long
+    ago whose claim committed moments ago belongs to a LIVE answer task
+    (the registry skip alone cannot cover the claim-to-registration
+    interval) - the aged-claim filter must leave it alone."""
+    cid = await create_conversation("1292 claim-grace")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row_id = (await dbmod.get_parked_questions(cid))[0]["id"]
+
+    # Park the row long ago (the question is OLD), claim it NOW with a
+    # live answer task already registered.
+    async with dbmod.open_db() as db:
+        await db.execute(
+            "UPDATE parked_questions SET created_at = datetime('now', "
+            "'-5 minutes') WHERE id = ?", (row_id,))
+        await db.commit()
+    loop_mod._LIVE_ANSWER_ROWS.add(row_id)
+    try:
+        assert await dbmod.claim_parked_row(row_id, answer="LIVE-CLAIM") \
+            is not None
+
+        # The park age alone would qualify the row for recovery - the
+        # claim timestamp must veto it.
+        aged = await dbmod.get_claimed_parked_questions(
+            older_than_seconds=scheduler_mod.RECOVERY_GRACE_SECONDS)
+        assert not any(r["id"] == row_id for r in aged)
+        assert await scheduler_mod._recover_parked_claims() == 0
+        row = await get_parked_question(cid, "q1")
+        assert row["status"] == "claimed"
+        events = await dbmod.get_agent_events(agent_row["id"])
+        assert not [e for e in events if e["source"] == "ask_answer"]
+    finally:
+        loop_mod._LIVE_ANSWER_ROWS.discard(row_id)
+
+    # Age the CLAIM past the window (task ended, nothing settled): the
+    # same row is now recoverable - the stamped answer re-drives it.
+    async with dbmod.open_db() as db:
+        await db.execute(
+            "UPDATE parked_questions SET claim_at = datetime('now', "
+            "'-5 minutes') WHERE id = ?", (row_id,))
+        await db.commit()
+    assert await scheduler_mod._recover_parked_claims() == 1
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "LIVE-CLAIM"
+    assert row["resume_event_id"] is not None
+
+
+@pytest.mark.asyncio
+async def test_producer_failure_keeps_a_recoverable_claim(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 6 (CodeRabbit): a resume-event producer failure
+    must NOT settle the row `answered` with a NULL event pointer - that
+    shape is invisible to recovery (it selects `claimed` rows only) and
+    the resume event is lost forever. The row stays CLAIMED with its
+    stamped answer, the answer still lands for the caller, and the tick
+    recovery re-produces the event from the stamped text."""
+    cid = await create_conversation("1292 producer-fail")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row_id = (await dbmod.get_parked_questions(cid))[0]["id"]
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("producer down")
+
+    monkeypatch.setattr(scheduler_mod, "produce_resume_event", _boom)
+    result = await loop_mod._answer_parked_row(cid, "q1", "PRODUCER-FAIL")
+    assert result is True  # the answer lands; recovery owns the event
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "claimed"  # recoverable, not a dead settle
+    assert row["answer"] == "PRODUCER-FAIL"
+    assert row["resume_event_id"] is None
+    events = await dbmod.get_agent_events(agent_row["id"])
+    assert not [e for e in events if e["source"] == "ask_answer"]
+
+    # The recovery re-produces the event from the stamped answer (the
+    # claim is aged past the grace window - the sweep's own semantics).
+    monkeypatch.undo()  # restore the real producer before the sweep
+    async with dbmod.open_db() as db:
+        await db.execute(
+            "UPDATE parked_questions SET claim_at = datetime('now', '-5 "
+            "minutes') WHERE id = ?", (row_id,))
+        await db.commit()
+    assert await scheduler_mod._recover_parked_claims() == 1
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "PRODUCER-FAIL"
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["id"] == row["resume_event_id"]
+    assert "PRODUCER-FAIL" in resume[0]["payload"]
