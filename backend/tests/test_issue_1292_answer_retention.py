@@ -20,6 +20,8 @@ Pinned here:
      the resume event is produced - a concurrent answer loses the
      claim and its text never lands beside the winner's event payload.
 """
+import asyncio
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -308,17 +310,21 @@ async def test_cancel_after_claim_settles_the_claimed_row(
     row = await get_parked_question(cid, "q1")
     assert row["status"] == "cancelled"
     assert row["answer"] is None
-
-
 @pytest.mark.asyncio
 async def test_interruption_after_claim_settles_without_stranding(
     fake_model, _clean_park, tmp_path, monkeypatch
 ):
     """Review round 2 (CodeRabbit): a cancellation that fires BETWEEN
-    the claim and the settle flip does not strand the row - the
-    answer's settle still runs against the claimed row (the flip guard
-    admits it), the answer lands, and a later recovery sweep finds
-    nothing. The rival cancel's guarded flip loses."""
+    the claim and the settle flip does not strand the row - the rival
+    cancel wins the guarded flip, the answer's settle loses, and the
+    row retires `cancelled` with a NULL answer. A later recovery sweep
+    finds nothing.
+
+    Review round 3 (CodeRabbit): the rival cancel is gated on the
+    answer's OWN settle attempt - the previous shape gated on
+    `answer == "RIVAL"` while the test submitted "ANSWER", so the
+    cancel branch never ran and the assertions described a race that
+    never happened."""
     cid = await create_conversation("1292 interrupted")
     agent_row = await _agent_for_conv(cid)
     fake_model.append([
@@ -331,25 +337,144 @@ async def test_interruption_after_claim_settles_without_stranding(
         pass
 
     real_settle = dbmod.settle_parked_question
+    fired = [False]
 
     async def _cancel_between_claim_and_settle(row_id, status, **kw):
-        # The rival cancel races in first - but the row is already
-        # `claimed` and this flip is guarded, so whoever reaches the
-        # flip first wins it.
-        if kw.get("answer") == "RIVAL":
-            await real_settle(row_id, "cancelled")
+        # The rival cancel races in at the answer's settle attempt -
+        # the row is already `claimed`, and the flip guard admits both,
+        # so whoever reaches the flip first wins it. The cancel gets
+        # there first.
+        if status == "answered" and not fired[0]:
+            fired[0] = True
+            assert await real_settle(row_id, "cancelled") is True
         return await real_settle(row_id, status, **kw)
 
     monkeypatch.setattr(dbmod, "settle_parked_question",
                         _cancel_between_claim_and_settle)
 
-    # The answer path claims (stamping its text), then a rival cancel
-    # flips first; the answer's own settle still runs on the claimed row.
+    # The answer path claims (stamping its text); the rival cancel
+    # flips the row to `cancelled` first, so the answer's settle loses.
     result = await loop_mod._answer_parked_row(cid, "q1", "ANSWER")
-    assert result is True
+    assert fired[0] is True
+    assert result is False
 
     row = await get_parked_question(cid, "q1")
-    assert row["status"] == "answered"
-    assert row["answer"] == "ANSWER"
+    assert row["status"] == "cancelled"
+    assert row["answer"] is None
     # No stranded claim: a later sweep has nothing to recover.
+    assert await loop_mod.recover_stranded_claims() == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_between_claim_and_produce_never_resumes(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 3 (CodeRabbit): a cancellation that wins AFTER the
+    claim but before/during event production must not resume the
+    cancelled question. Two layers, pinned here:
+
+      1. the answer's settle loses to the rival cancel (the row stays
+         `cancelled`, its answer NULL), and
+      2. the drain guard retires the produced `ask_answer` event `dead`
+         - the cancelled row's payload never reaches a run."""
+    cid = await create_conversation("1292 cancel-produce")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    rows = await dbmod.get_parked_questions(cid)
+    assert rows[0]["status"] == "parked"
+    row_id = rows[0]["id"]
+
+    # Interleave: the answer claims the row; the rival cancel lands
+    # mid-production (the event already exists by then, and the row is
+    # `cancelled` before the answer's settle runs).
+    real_produce = scheduler_mod.produce_resume_event
+    real_settle = dbmod.settle_parked_question
+    state = {"cancelled": False}
+
+    async def _produce_then_cancel(*args, **kwargs):
+        ev = await real_produce(*args, **kwargs)
+        if not state["cancelled"]:
+            state["cancelled"] = True
+            assert await real_settle(row_id, "cancelled") is True
+        return ev
+
+    async def _settle_then_rival(row_id_, status, **kw):
+        if status == "answered" and not state["cancelled"]:
+            # Cancel wins the settle race even without production.
+            state["cancelled"] = True
+            assert await real_settle(row_id_, "cancelled") is True
+        return await real_settle(row_id_, status, **kw)
+
+    monkeypatch.setattr(scheduler_mod, "produce_resume_event",
+                        _produce_then_cancel)
+    monkeypatch.setattr(dbmod, "settle_parked_question",
+                        _settle_then_rival)
+
+    assert await loop_mod._answer_parked_row(cid, "q1", "RIVAL-WINNER") is False
+    assert state["cancelled"] is True
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "cancelled"
+    assert row["answer"] is None
+    assert await loop_mod.recover_stranded_claims() == 0
+
+    # The produced event is pending, but the drain retires it: the
+    # cancelled row's payload never runs.
+    await scheduler_mod.drain_agent(agent_row["id"])
+    events = await dbmod.get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    assert resume[0]["state"] == "dead"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_answer_task_settles_the_claim_without_restart(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 3 (CodeRabbit): a cancellation of the answer task
+    mid-flight (server stays running) must not strand the claim until
+    a cancel sweep or boot recovery. The cleanup settles the row
+    `answered` with the stamped text, and a later recovery sweep finds
+    nothing."""
+    cid = await create_conversation("1292 task-cancel")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    real_produce = scheduler_mod.produce_resume_event
+    fired = [False]
+
+    async def _produce_then_die(*args, **kwargs):
+        if not fired[0]:
+            fired[0] = True
+            raise asyncio.CancelledError()
+        return await real_produce(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler_mod, "produce_resume_event",
+                        _produce_then_die)
+
+    task = asyncio.create_task(
+        loop_mod._answer_parked_row(cid, "q1", "SURVIVOR"))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fired[0] is True
+    row = await get_parked_question(cid, "q1")
+    # The claim settled with the stamped answer - no stranded row.
+    assert row["status"] == "answered"
+    assert row["answer"] == "SURVIVOR"
     assert await loop_mod.recover_stranded_claims() == 0

@@ -1596,21 +1596,40 @@ async def _answer_parked_row(
     # guaranteed even if the producer raises: the row flips to `answered`
     # carrying THIS answer text and a NULL event pointer, and the caller
     # still sees the answer land (the base shape before #1263's event).
-    event_id = None
     try:
-        from backend.agent.scheduler import produce_resume_event
-        event = await produce_resume_event(
-            agent_id, conversation_id, row["id"], call_id, answer,
+        event_id = None
+        try:
+            from backend.agent.scheduler import produce_resume_event
+            event = await produce_resume_event(
+                agent_id, conversation_id, row["id"], call_id, answer,
+            )
+            event_id = event.get("id")
+        except Exception:  # noqa: BLE001 - never strand a claimed row
+            logging.exception(
+                "resume-event production failed for parked row %s; "
+                "settling without an event pointer", row["id"])
+        settled = await settle_parked_question(
+            row["id"], "answered", resume_event_id=event_id,
+            answer=answer,
         )
-        event_id = event.get("id")
-    except Exception:  # noqa: BLE001 - never strand a claimed row
-        logging.exception(
-            "resume-event production failed for parked row %s; "
-            "settling without an event pointer", row["id"])
-    settled = await settle_parked_question(
-        row["id"], "answered", resume_event_id=event_id,
-        answer=answer,
-    )
+    except asyncio.CancelledError:
+        # #1292 review round 3 (CodeRabbit): task cancellation between
+        # the claim and the settle used to strand the row until a cancel
+        # sweep or the next boot recovery. The claim already stamped the
+        # answer text, so settle it here (shielded: the cleanup survives
+        # the cancellation's delivery) and re-raise. A rival cancel that
+        # already retired the row simply matches nothing.
+        logging.warning(
+            "answer task cancelled mid-flight for parked row %s; "
+            "settling the claim before exiting", row["id"])
+        try:
+            await asyncio.shield(settle_parked_question(
+                row["id"], "answered", answer=answer))
+        except BaseException:  # noqa: BLE001 - cleanup is best-effort
+            logging.exception(
+                "cancelled-answer cleanup failed for parked row %s",
+                row["id"])
+        raise
     if not settled:
         # Only a cancellation can win here: the claim held competing
         # answers back, so the guarded flip lost the row to a cancel.

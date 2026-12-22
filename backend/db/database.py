@@ -3057,6 +3057,18 @@ async def get_parked_question(conversation_id, call_id: str) -> dict | None:
         return dict(row) if row else None
 
 
+async def get_parked_row_by_id(row_id: int) -> dict | None:
+    """One parked row by its primary key (#1292 review round 3):
+    the drain's resume-event guard reads the row a `park:{row_id}`
+    event was produced for - the (conversation, call_id) pair is not
+    carried on the event row."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM parked_questions WHERE id = ?", (row_id,))
+        r = await cur.fetchone()
+        return dict(r) if r is not None else None
+
+
 async def get_parked_question_by_conv(conversation_id: int) -> dict | None:
     """The conversation's still-`parked` row (the card-hydration read):
     the newest parked row for the conversation, or None when nothing is
