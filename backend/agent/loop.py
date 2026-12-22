@@ -1617,6 +1617,18 @@ async def _answer_parked_row(
                 save_config({"access_mode": "full"})
                 note_access_mode_change("full")
         return settled
+    # Round 7 (CodeRabbit): register BEFORE the claim, not after. The
+    # claim's guarded UPDATE commits the row `claimed`, then the claim
+    # call still awaits its row re-read - if the loop stalls past the
+    # grace window in that interval, a recovery sweep reading the
+    # unregistered claimed row would re-drive the row behind this task's
+    # back (the task's own guarded settle then matches nothing and the
+    # answer reports False though the answer landed). Registering first
+    # makes the claimed-but-unregistered interval EMPTY: the moment the
+    # claim commits, the row is already in the registry the sweep skips.
+    # The loser of the race drops its registration - it never owned the
+    # row.
+    _LIVE_ANSWER_ROWS.add(row["id"])
     # #1292 review (CodeRabbit): claim the row BEFORE the resume event is
     # produced. The guarded flip decides the winner first, so the event
     # payload and the stamped answer text can never come from different
@@ -1625,12 +1637,10 @@ async def _answer_parked_row(
     # event carrying the winner's payload).
     claimed = await claim_parked_row(row["id"], answer=answer)
     if claimed is None:
+        # Lost the race (a rival answer or a cancel took the row): this
+        # task never owned it - drop the speculative registration.
+        _LIVE_ANSWER_ROWS.discard(row["id"])
         return False
-    # Round 5 (CodeRabbit): the row is CLAIMED and this task owns it -
-    # register it so the periodic recovery sweep leaves it alone even
-    # inside the grace window (a slow event production must not be
-    # re-driven behind this task's back).
-    _LIVE_ANSWER_ROWS.add(row["id"])
     # #1292 review round 4 (CodeRabbit): the event-state bookkeeping the
     # cancellation cleanup needs. `event_id` stays None until production
     # SUCCEEDS; `event_settled` flips only once the resume event itself

@@ -949,3 +949,97 @@ async def test_producer_failure_keeps_a_recoverable_claim(
     assert len(resume) == 1
     assert resume[0]["id"] == row["resume_event_id"]
     assert "PRODUCER-FAIL" in resume[0]["payload"]
+
+@pytest.mark.asyncio
+async def test_delayed_claim_return_is_never_recovered_behind_the_task(
+    fake_model, _clean_park, tmp_path, monkeypatch
+):
+    """Review round 7 (CodeRabbit): the claim-to-registration race.
+    `claim_parked_row` commits the row `claimed`, then still awaits its
+    row re-read - a loop stall past the grace window in that interval
+    used to let the recovery sweep re-drive the row behind the live
+    task's back (the task's own guarded settle then matched nothing and
+    the answer reported False though it landed). The registration now
+    happens BEFORE the claim, so the claimed-but-unregistered interval
+    is empty: a delayed claim return never loses the race, and the test
+    exercises exactly that interval - the real `_answer_parked_row`,
+    the real registry, a claim whose return is delayed past the window.
+    """
+    cid = await create_conversation("1292 delayed-claim")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    row_id = (await dbmod.get_parked_questions(cid))[0]["id"]
+
+    # Park the row long ago: the PARK age alone would qualify it for
+    # recovery the moment the claim commits (round 6 anchors on
+    # claim_at; this exercises the interval AFTER that anchor lands).
+    async with dbmod.open_db() as db:
+        await db.execute(
+            "UPDATE parked_questions SET created_at = datetime('now', "
+            "'-5 minutes') WHERE id = ?", (row_id,))
+        await db.commit()
+
+    real_claim = dbmod.claim_parked_row
+    delayed = False
+    release = asyncio.Event()
+
+    async def _slow_return_claim(row_id_, answer=None):
+        """The delayed-return shape: the guarded claim COMMITS, then the
+        call's own awaits stall (the claim-to-registration interval,
+        now empty) until the test releases it."""
+        nonlocal delayed
+        r = await real_claim(row_id_, answer=answer)
+        delayed = True
+        await release.wait()
+        return r
+
+    monkeypatch.setattr(dbmod, "claim_parked_row", _slow_return_claim)
+    task = asyncio.create_task(
+        loop_mod._answer_parked_row(cid, "q1", "DELAYED-CLAIM"))
+
+    # Wait until the underlying claim has committed in the DB (the row
+    # is `claimed`) while the call has not returned yet.
+    for _ in range(200):
+        row = await get_parked_question(cid, "q1")
+        if row["status"] == "claimed":
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("the underlying claim never committed")
+    assert not task.done()  # the claim call has NOT returned yet
+
+    # The recovery sweep runs while the claim is still in flight: the
+    # row is claimed and its claim timestamp is fresh, and the registry
+    # already carries it - it must NOT be re-driven behind the task.
+    assert row_id in loop_mod._LIVE_ANSWER_ROWS
+    assert await loop_mod.recover_stranded_claims(
+        grace_seconds=scheduler_mod.RECOVERY_GRACE_SECONDS) == 0
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "claimed"
+    events = await dbmod.get_agent_events(agent_row["id"])
+    assert not [e for e in events if e["source"] == "ask_answer"]
+
+    # The claim finally returns: the answer lands through the task's
+    # own guarded settle - True, never a False from a stolen row. The
+    # producer's insert is stubbed (the event's CONTENTS are pinned by
+    # the sibling tests; this one pins the race outcome).
+    async def _stub_event(agent_id, conversation_id, row_id_, call_id, answer):
+        return {"id": 1}
+
+    monkeypatch.setattr(scheduler_mod, "produce_resume_event", _stub_event)
+    release.set()  # the stalled claim call finally returns
+    result = await asyncio.wait_for(task, timeout=30)
+    assert delayed
+    assert result is True
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answer"] == "DELAYED-CLAIM"
+    assert row_id not in loop_mod._LIVE_ANSWER_ROWS
