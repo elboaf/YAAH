@@ -7,7 +7,7 @@
 
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { render, waitFor, cleanup } from '@testing-library/react'
-import { tapeQuestionAction } from './store'
+import { tapeQuestionAction, gateActionForEvent, tapeHasParkedStop } from './store'
 
 // --- pure mapping: tape event -> card action ---------------------------------
 
@@ -44,6 +44,30 @@ describe('tapeQuestionAction', () => {
         convKey: '42',
       })
     }
+  })
+
+  it('#1263 review: a PARKED stopped keeps the card - only a genuine stop clears', () => {
+    // A stopped whose reason says the run parked a question is not a
+    // cancellation: the durable parked row is the truth.
+    expect(
+      tapeQuestionAction(
+        { type: 'stopped', name: 'ask_user', call_id: 'q1',
+          reason: 'question parked - run ended' },
+        '42',
+      ),
+    ).toBeNull()
+    // A genuine cancel stop still clears.
+    expect(
+      tapeQuestionAction(
+        { type: 'stopped', name: 'ask_user', call_id: 'q1',
+          reason: 'cancelled by user' },
+        '42',
+      ),
+    ).toEqual({ op: 'clear', convKey: '42' })
+    // done/error always clear (a parked run never ends on them).
+    expect(tapeQuestionAction({ type: 'done', name: 'ask_user' }, '42')).toEqual({
+      op: 'clear', convKey: '42',
+    })
   })
 
   it('ignores non-question events and other tools', () => {
@@ -150,5 +174,66 @@ describe('AgentChatLiveFollow question sync (#93)', () => {
     await waitFor(() => {
       if (useAgent.getState().pendingQuestions['42']) throw new Error('card still pending')
     })
+  })
+})
+
+describe('gateActionForEvent (#1263 review: parked stops keep the gate card)', () => {
+  it('a parked stopped does NOT clear the plan gate; a genuine stop does', () => {
+    expect(
+      gateActionForEvent(
+        { type: 'stopped', name: 'exit_plan', call_id: 'p1',
+          reason: 'plan parked - run ended' },
+        '42',
+      ),
+    ).toBeNull()
+    expect(
+      gateActionForEvent(
+        { type: 'stopped', name: 'exit_plan', call_id: 'p1',
+          reason: 'cancelled by user' },
+        '42',
+      ),
+    ).toEqual({ op: 'clear', convKey: '42' })
+  })
+})
+
+// --- #1263 review round 2: the done tail of a parked stop -------------
+
+describe('tapeHasParkedStop (#1263 review round 2: stopped+done parks)', () => {
+  it('detects a parked stop in the terminal event window', () => {
+    // The remote park's sequence: stopped (park reason) then done.
+    expect(tapeHasParkedStop([
+      { type: 'tool_start', name: 'ask_user', call_id: 'q1' },
+      { type: 'stopped', reason: 'question parked - run ended' },
+      { type: 'done' },
+    ])).toBe(true)
+    expect(tapeHasParkedStop([
+      { type: 'stopped', reason: 'plan parked - run ended' },
+      { type: 'done' },
+    ])).toBe(true)
+    // A genuine stop window is not a park.
+    expect(tapeHasParkedStop([
+      { type: 'stopped', reason: 'cancelled by user' },
+      { type: 'done' },
+    ])).toBe(false)
+    // Non-arrays and empty windows are safe.
+    expect(tapeHasParkedStop(undefined)).toBe(false)
+    expect(tapeHasParkedStop([])).toBe(false)
+  })
+
+  it('the pure reducers keep the card on the parked stopped frame', () => {
+    // The parked stop frame itself already keeps both lanes (round 1);
+    // round 2 pins the WINDOW scan the send/reconcile closures use to
+    // skip their terminal clears for the done tail that follows.
+    expect(tapeQuestionAction(
+      { type: 'stopped', reason: 'question parked - run ended' }, '42',
+    )).toBeNull()
+    const window = [
+      { type: 'stopped', reason: 'question parked - run ended' },
+      { type: 'done' },
+    ]
+    // The closure guards: window scanned -> skip the done-tail clear.
+    expect(tapeHasParkedStop(window)).toBe(true)
+    // A genuine window still clears (the done reducer contract stays).
+    expect(tapeHasParkedStop([{ type: 'done' }])).toBe(false)
   })
 })

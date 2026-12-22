@@ -410,11 +410,15 @@ def test_config_roundtrip_and_validation(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_exit_plan_approval_ends_plan_mode_and_resumes(fake_model, tmp_path, monkeypatch):
-    """The exit_plan call blocks the run; approving flips the saved access
-    mode to full and the SAME turn continues — the follow-up write_file
-    executes without another approval round-trip."""
+async def test_exit_plan_parks_and_the_answer_settles_the_row(fake_model, tmp_path, monkeypatch):
+    """#1263 ruling 5: exit_plan parks like ask_user — the run ENDS
+    mid-plan (stopped frame, no tool_result), the plan persists as a
+    durable parked_questions row (kind "plan"), and the approval answer
+    settles the row through the dual-path answer."""
     from backend.agent import config as cfgmod
+    from backend.db.database import (
+        create_conversation, get_parked_question, get_parked_questions,
+    )
 
     monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
@@ -432,53 +436,42 @@ async def test_exit_plan_approval_ends_plan_mode_and_resumes(fake_model, tmp_pat
             }],
         },
     ])
-    fake_model.append([
-        {
-            "type": "tool_calls",
-            "tool_calls": [{
-                "id": "w1",
-                "type": "function",
-                "function": {
-                    "name": "write_file",
-                    "arguments": json.dumps({"path": "a.txt", "content": "hi"}),
-                },
-            }],
-        },
-    ])
-    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
     cfgmod.save_config({"access_mode": "plan"})
-    from backend.db.database import create_conversation
-
     cid = await create_conversation("t-exit-plan")
 
-    agent = loop.run_agent(cid, "go", str(tmp_path))
-
-    async def approve_when_asked():
-        for _ in range(200):
-            if await loop.resolve_answer(cid, "p1", "approve"):
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("exit_plan never became pending")
-
-    results = await asyncio.gather(_collect(agent), approve_when_asked())
-    events = results[0]
-    plan_result = next(e for e in events if e["type"] == "tool_result" and e["name"] == "exit_plan")
-    assert plan_result["result"]["decision"] == "approved"
-    # The write executed in the same turn: no approval_request was ever
-    # needed (full mode passes the gate) and the file exists.
+    events = await _collect(loop.run_agent(cid, "go", str(tmp_path)))
     types = [e["type"] for e in events]
-    assert "approval_request" not in types
-    assert (tmp_path / "a.txt").exists()
-    # The saved mode is now full (backend-side, not just the store).
-    assert cfgmod.load_config()["access_mode"] == "full"
+    # The run ended mid-plan: stopped, no done, no tool_result for the plan.
+    assert "stopped" in types
+    assert "done" not in types
+    assert not any(e["type"] == "tool_result" and e["name"] == "exit_plan"
+                   for e in events)
+    assert not (tmp_path / "a.txt").exists()
+
+    # The plan is durable: one parked row, the plan text in it.
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+    assert rows[0]["call_id"] == "p1"
+    assert "I will write a.txt" in rows[0]["question"]
+
+    # The approval answer settles the row (dual-path: no live future).
+    assert await loop.resolve_answer(cid, "p1", "approve") is True
+    row = await get_parked_question(cid, "p1")
+    assert row["status"] == "answered"
+    # A second answer to the settled row is refused (409 shape).
+    assert await loop.resolve_answer(cid, "p1", "approve") is False
 
 
 @pytest.mark.asyncio
-async def test_exit_plan_feedback_keeps_plan_mode(fake_model, tmp_path, monkeypatch):
-    """Typed feedback resolves the call as a change request: plan mode stays
-    on and the model gets the feedback as the tool result."""
+async def test_exit_plan_feedback_settles_the_row_and_keeps_plan_mode(fake_model, tmp_path, monkeypatch):
+    """Typed feedback settles the parked plan row as a change request:
+    plan mode stays on (the answer path does not touch the mode) and the
+    row is answered."""
     from backend.agent import config as cfgmod
+    from backend.db.database import (
+        create_conversation, get_parked_question, get_parked_questions,
+    )
 
     monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
@@ -496,35 +489,32 @@ async def test_exit_plan_feedback_keeps_plan_mode(fake_model, tmp_path, monkeypa
             }],
         },
     ])
-    fake_model.append([{"type": "content", "text": "revised"}, {"type": "finish"}])
 
     cfgmod.save_config({"access_mode": "plan"})
-    from backend.db.database import create_conversation
-
     cid = await create_conversation("t-exit-plan2")
-    agent = loop.run_agent(cid, "go", str(tmp_path))
 
-    async def send_feedback():
-        for _ in range(200):
-            if await loop.resolve_answer(cid, "p1", "use less files"):
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("exit_plan never became pending")
+    events = await _collect(loop.run_agent(cid, "go", str(tmp_path)))
+    assert any(e["type"] == "stopped" for e in events)
 
-    results = await asyncio.gather(_collect(agent), send_feedback())
-    plan_result = next(
-        e for e in results[0] if e["type"] == "tool_result" and e["name"] == "exit_plan"
-    )
-    assert plan_result["result"]["decision"] == "revised"
-    assert plan_result["result"]["feedback"] == "use less files"
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+
+    # The feedback answer settles the row; plan mode is untouched.
+    assert await loop.resolve_answer(cid, "p1", "use less files") is True
+    row = await get_parked_question(cid, "p1")
+    assert row["status"] == "answered"
     assert cfgmod.load_config()["access_mode"] == "plan"
 
 
 @pytest.mark.asyncio
 async def test_exit_plan_unit_paths(tmp_path, monkeypatch):
-    """Unit: cancel unblocks; calling outside plan mode is an error; a blank
-    plan is rejected without blocking."""
+    """Unit: calling outside plan mode is an error; a blank plan is
+    rejected; in plan mode the call PARKS (raises _ParkedQuestion) and
+    registers the durable row + hydration record."""
     from backend.agent import config as cfgmod
+    from backend.db.database import (
+        create_conversation, get_parked_questions,
+    )
 
     monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
@@ -535,33 +525,23 @@ async def test_exit_plan_unit_paths(tmp_path, monkeypatch):
     assert not loop._pending_answers
 
     cfgmod.save_config({"access_mode": "plan"})
+    cid = await create_conversation("t-exit-plan-unit")
 
-    # Blank plan rejected without registering a future.
-    result = await loop._exit_plan(1, "c1", {}, asyncio.Event())
+    # Blank plan rejected without registering anything.
+    result = await loop._exit_plan(cid, "c1", {}, asyncio.Event())
     assert "error" in result
     assert not loop._pending_answers
 
-    # Cancel while blocked.
-    cancel = asyncio.Event()
-    task = asyncio.create_task(loop._exit_plan(1, "c2", {"plan": "p"}, cancel))
-    for _ in range(200):
-        if "1:c2" in loop._pending_answers:
-            break
-        await asyncio.sleep(0.01)
-    cancel.set()
-    result = await task
-    assert result["decision"] == "cancelled"
-
-    # Approve flips the saved mode before the caller resumes.
-    task = asyncio.create_task(loop._exit_plan(1, "c3", {"plan": "p"}, asyncio.Event()))
-    for _ in range(200):
-        if "1:c3" in loop._pending_answers:
-            break
-        await asyncio.sleep(0.01)
-    assert await loop.resolve_answer(1, "c3", "approve")
-    result = await task
-    assert result["decision"] == "approved"
-    assert cfgmod.load_config()["access_mode"] == "full"
+    # In plan mode with a real plan: the call PARKS - it raises
+    # _ParkedQuestion, writes the durable row, and registers the
+    # hydration record (kind "plan") for the card.
+    with pytest.raises(loop._ParkedQuestion):
+        await loop._exit_plan(cid, "c2", {"plan": "p"}, asyncio.Event())
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+    assert rows[0]["call_id"] == "c2"
+    rec = loop.pending_gate_record(cid)
+    assert rec is not None and rec["kind"] == "plan"
 
 
 def test_exit_plan_schema_only_injected_in_plan_mode(tmp_path, monkeypatch):

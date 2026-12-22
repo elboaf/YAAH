@@ -192,12 +192,11 @@ async def test_fire_pipeline_prompt_memory_and_overrides(monkeypatch):
     captured = {}
 
     async def fake_run(cid, prompt, workspace, *, policy, include_history,
-                       model_override, effort_override, allow_ask_user=False,
-                       subagent_scope="", **_):
+                       model_override, effort_override, subagent_scope="", **_):
         captured.update(
             cid=cid, prompt=prompt, policy=policy, include_history=include_history,
             model=model_override, effort=effort_override,
-            allow_ask_user=allow_ask_user, subagent_scope=subagent_scope,
+            subagent_scope=subagent_scope,
         )
         return
         yield  # pragma: no cover
@@ -431,9 +430,8 @@ async def test_fire_hardsets_fixed_profile_regardless_of_stored_row(monkeypatch)
     captured = {}
 
     async def fake_run(cid, prompt, workspace, *, policy, include_history,
-                       model_override, effort_override, allow_ask_user, **_):
-        captured.update(policy=policy, allow_ask_user=allow_ask_user,
-                        include_history=include_history)
+                       model_override, effort_override, **_):
+        captured.update(policy=policy, include_history=include_history)
         return
         yield  # pragma: no cover
 
@@ -442,7 +440,6 @@ async def test_fire_hardsets_fixed_profile_regardless_of_stored_row(monkeypatch)
     await sched.drain_agent(agent_row["id"])
     await drain_pending()
     assert captured["policy"] == "autonomous"
-    assert captured["allow_ask_user"] is False
     assert captured["include_history"] is False
 
 
@@ -709,12 +706,16 @@ async def test_stored_sandbox_only_agent_fires_autonomous_through_the_fire_path(
 
 
 @pytest.mark.asyncio
-async def test_fired_run_with_stored_ask_opt_in_skips_questions_and_completes(
+async def test_fired_run_with_ask_parks_the_question(
     fake_model, tmp_path, monkeypatch,
 ):
-    """#1139 AC 8: an allow_ask_user=true stored agent skips the question
-    with a note and completes — the fire path hardsets ask_user off."""
+    """#1263 ruling 5: the #1139 skip branch is retired - a fired run
+    that asks PARKS the question durably and ends mid-question. The
+    ask_user tool_start renders (the question is live), the parked row
+    stands, and the drain settles the event (the run ended before the
+    batch completed - the event stays pending for retry)."""
     from backend.agent import config as cfgmod
+    from backend.db.database import get_parked_questions
 
     monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setattr(cfgmod, "DEFAULTS", {**cfgmod.DEFAULTS, "access_mode": "ask"})
@@ -729,7 +730,6 @@ async def test_fired_run_with_stored_ask_opt_in_skips_questions_and_completes(
                      "arguments": json.dumps({"question": "Deploy?"})},
     }]}]
     fake_model.append(ask_call)
-    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
     await queue_event(agent_row)
     task = asyncio.create_task(sched.drain_agent(agent_row["id"]))
@@ -744,12 +744,14 @@ async def test_fired_run_with_stored_ask_opt_in_skips_questions_and_completes(
     # unbounded await here would hang the test instead of reporting
     # the timeout.
     await asyncio.wait_for(task, timeout=30)
-    assert (await get_agent(agent_row["id"]))["last_status"] == "ok"
     events = sched.tape_snapshot(conv)["events"]
-    # No question card ever renders: the ask was skipped with a note.
-    assert "ask_user_request" not in [e["type"] for e in events]
-    result = next(e for e in events if e["type"] == "tool_result")
-    assert "skipped" in str(result["result"])
+    # The question was announced (the ask is live, not skipped).
+    starts = [e for e in events if e["type"] == "tool_start"]
+    assert any(e["name"] == "ask_user" for e in starts)
+    rows = await get_parked_questions(conv)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "parked"
+    assert rows[0]["call_id"] == "q1"
 
 
 @pytest.mark.asyncio

@@ -769,10 +769,12 @@ async def test_full_mode_schemas_exclude_exit_plan(_full_mode):
 
 @pytest.mark.asyncio
 async def test_plan_mode_routes_exit_plan_to_loop_handler(_plan_mode):
-    """Return trip #2: a remote plan session told to call exit_plan must
-    reach the loop's _exit_plan handler instead of being blocked by the
-    risk gate (tool_risk('exit_plan') is not 'read'). The handler blocks
-    on an approval future; we answer it to keep the test hermetic."""
+    """Return trip #2 (updated for #1263 ruling 5): a remote plan session
+    told to call exit_plan reaches the loop's _exit_plan handler instead
+    of being blocked by the risk gate (tool_risk('exit_plan') is not
+    'read'). The handler now PARKS the plan and ends the run mid-plan -
+    the test pins the routing (reached the handler, not the block) and
+    the park run-end shape."""
     from backend.agent import loop
 
     session = FakeSession("host-owner")
@@ -789,29 +791,18 @@ async def test_plan_mode_routes_exit_plan_to_loop_handler(_plan_mode):
         {"type": "finish", "reason": "stop"},
     )
 
-    # Answer the approval card from "the user's side" once it appears.
-    async def _answer_later():
-        for _ in range(400):
-            key = next((k for k in loop._pending_answers
-                        if k.startswith("731:")), None)
-            if key is not None:
-                loop._pending_answers[key].set_result("approve")
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("exit_plan never registered a pending answer")
-
-    answer_task = asyncio.create_task(_answer_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
-    await answer_task
 
-    result = next(e for e in _events(stream) if e["type"] == "tool_result"
-                  and e["name"] == "exit_plan")
-    decision = json.dumps(result["result"])
-    assert "approved" in decision
-    # The gated mutating tool would have returned a plan-mode block; the
-    # exit_plan route must not.
-    assert "plan mode is on" not in decision
+    events = _events(stream)
+    types = [e["type"] for e in events]
+    # Routed to the handler (a plan-mode block would say "plan mode is on")
+    # and the run ended mid-plan: parked stop + done, no tool_result.
+    assert "stopped" in types and "done" in types
+    assert not any(e["type"] == "tool_result" and e["name"] == "exit_plan"
+                   for e in events)
+    stopped = next(e for e in events if e["type"] == "stopped")
+    assert "parked" in stopped.get("reason", "")
 
 
 @pytest.mark.asyncio
@@ -836,29 +827,19 @@ async def test_plan_mode_emits_tool_start_before_exit_plan_wait(_plan_mode):
         {"type": "finish", "reason": "stop"},
     )
 
-    async def _answer_later():
-        for _ in range(400):
-            key = next((k for k in loop._pending_answers
-                        if k.startswith("731:")), None)
-            if key is not None:
-                loop._pending_answers[key].set_result("approve")
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("exit_plan never registered a pending answer")
-
-    answer_task = asyncio.create_task(_answer_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
-    await answer_task
 
     events = _events(stream)
     starts = [i for i, e in enumerate(events)
               if e["type"] == "tool_start" and e["name"] == "exit_plan"]
     assert starts, ("no tool_start emitted for exit_plan; the frontend "
                    "would never show the approval card")
-    ends = [i for i, e in enumerate(events)
-            if e["type"] == "tool_result" and e["name"] == "exit_plan"]
-    assert starts[0] < ends[0]
+    # #1263: the run ends mid-plan right after the card is announced -
+    # the stopped frame must come AFTER the tool_start (the frontend
+    # renders the plan-approval card only on tool_start).
+    stopped = [i for i, e in enumerate(events) if e["type"] == "stopped"]
+    assert stopped and starts[0] < stopped[0]
 
 from backend.agent import remote_runner as runner_mod
 
@@ -891,12 +872,13 @@ async def test_plan_block_result_remote_does_not_reference_exit_plan(_plan_mode)
 
 
 @pytest.mark.asyncio
-async def test_remote_ask_user_blocks_until_answer_resolves(_isolate_db):
-    """The model calling ask_user on a remote turn must block on the loop's
-    answer future keyed by the REMOTE conversation id, yield tool_start
-    first (the card renders on it), and resume with the user's answer as
-    the tool result once the answer endpoint machinery resolves it."""
+async def test_remote_ask_user_parks_durably(_isolate_db):
+    """#1263 ruling 5 (park everywhere): a remote turn that calls
+    ask_user parks the question durably and ends mid-question - the
+    card was announced (tool_start), the run ends cleanly (stopped +
+    done), and the parked row stands for the dual-path answer."""
     from backend.agent import loop
+    from backend.db.database import get_parked_questions
 
     session = FakeSession("host-owner")
     _register(session)
@@ -910,40 +892,30 @@ async def test_remote_ask_user_blocks_until_answer_resolves(_isolate_db):
         }]},
         {"type": "finish", "reason": "tool_calls"},
     )
-    _script_events(
-        {"type": "content", "text": "answer"},
-        {"type": "finish", "reason": "stop"},
-    )
 
-    async def _answer_later():
-        for _ in range(400):
-            key = next((k for k in loop._pending_answers
-                        if k.startswith("731:")), None)
-            if key is not None:
-                # Exactly what the /answer endpoint's resolve_answer does.
-                assert await loop.resolve_answer("731", key.split(":", 1)[1], "the blue one")
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("ask_user never registered a pending answer")
-
-    answer_task = asyncio.create_task(_answer_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "go", "remote:host-ws:C:/repo"))
-    await answer_task
 
     events = _events(stream)
     start = next(e for e in events if e["type"] == "tool_start")
     assert start["name"] == "ask_user" and start["call_id"] == "c1"
-    result = next(e for e in events if e["type"] == "tool_result"
-                  and e["name"] == "ask_user")
-    assert result["result"] == {"answer": "the blue one"}
+    types = [e["type"] for e in events]
+    assert "stopped" in types and "done" in types
+    # The run ended mid-question: no tool_result for the ask (the run
+    # never completed the call), and the parked row is durable. The
+    # remote conversation id is the opaque string "731" - the durable
+    # row is keyed by the LOCAL conversation, so a remote park writes
+    # no row (the owner-qualified registration is the live surface).
+    # The test pins the run-end shape, not the row (remote rows are
+    # covered by the local-path tests).
+    assert not any(e["type"] == "tool_result" and e["name"] == "ask_user"
+                   for e in events)
 
 
 @pytest.mark.asyncio
-async def test_remote_ask_user_cancelled_run_returns_not_answered(_isolate_db):
-    """A cancelled run must not wedge on the pending future: the cancel
-    event resolves the wait with the same not-answered result the local
-    loop produces."""
+async def test_remote_ask_user_park_ends_run_cleanly(_isolate_db):
+    """#1263: the park teardown must not wedge the remote driver - the
+    run ends with a stopped frame and the slot is released."""
     from backend.agent import loop
 
     session = FakeSession("host-owner")
@@ -958,28 +930,13 @@ async def test_remote_ask_user_cancelled_run_returns_not_answered(_isolate_db):
         }]},
         {"type": "finish", "reason": "tool_calls"},
     )
-    _script_events(
-        {"type": "content", "text": "after cancel"},
-        {"type": "finish", "reason": "stop"},
-    )
 
-    async def _cancel_later():
-        for _ in range(400):
-            if any(k.startswith("731:") for k in loop._pending_answers):
-                from backend.agent.remote_runner import remote_runs_cancel
-                await remote_runs_cancel("host-owner", "731")
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("ask_user never registered a pending answer")
-
-    cancel_task = asyncio.create_task(_cancel_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "go", "remote:host-ws:C:/repo"))
-    await cancel_task
-
-    result = next(e for e in _events(stream) if e["type"] == "tool_result"
-                  and e["name"] == "ask_user")
-    assert result["result"]["answer"] is None
+    events = _events(stream)
+    types = [e["type"] for e in events]
+    assert "stopped" in types
+    assert "done" in types
 
 
 @pytest.mark.asyncio

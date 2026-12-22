@@ -99,18 +99,25 @@ def _cancel_scope_stub(*args, **kwargs):
 async def test_claim_released_when_both_teardown_awaits_are_cancelled(
     fake_model, tmp_path, monkeypatch
 ):
-    """The wedge, end to end through the REAL loop: a run parks at an
-    ask_user gate, the consumer is torn down, and BOTH teardown finallys
-    hit a CancelledError at their first best-effort await (file-change
+    """The wedge, end to end through the REAL loop: a run blocks on a
+    tool, the consumer is torn down, and BOTH teardown finallys hit a
+    CancelledError at their first best-effort await (file-change
     accounting in _run_agent_claimed's finally, interruption persistence
     in run_agent's finally). The claim - and the conversation's
-    reusability - must survive."""
+    reusability - must survive.
+
+    #1263: the blocker is a BLOCKING tool (a slow bash), not an ask_user -
+    the ask now ENDS the run (park), so an ask-flavored blocker never
+    holds the conversation for the teardown to fight over."""
     from backend.db.database import create_conversation
 
     cid = await create_conversation("wedge cancel-scope")
     fake_model.append([
         {"type": "content", "text": "Two last things before I wipe."},
-        {"type": "tool_calls", "tool_calls": [ask_call("q1")]},
+        {"type": "tool_calls", "tool_calls": [
+            {"id": "b1", "type": "function",
+             "function": {"name": "bash", "arguments": json.dumps({"command": "echo hi"})}},
+        ]},
         {"type": "finish"},
     ])
 
@@ -119,6 +126,15 @@ async def test_claim_released_when_both_teardown_awaits_are_cancelled(
     monkeypatch.setattr(loop, "_emit_file_changes", _cancel_scope_stub)
     monkeypatch.setattr(loop, "_persist_interruption", _cancel_scope_stub)
 
+    # A bash call that hangs keeps the run mid-flight (claim held).
+    started = asyncio.Event()
+
+    async def slow_bash(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()  # never returns
+
+    monkeypatch.setattr(loop, "execute_tool", slow_bash)
+
     gen = loop.run_agent(cid, "install gentoo", str(tmp_path))
 
     async def consume():
@@ -126,7 +142,7 @@ async def test_claim_released_when_both_teardown_awaits_are_cancelled(
             pass
 
     task = asyncio.create_task(consume())
-    await _wait_for(lambda: f"{cid}:q1" in loop._pending_answers)
+    await _wait_for(lambda: started.is_set())
 
     # Consumer disconnect: the driving task is cancelled, and the cancel
     # scope keeps re-raising into the generator's teardown awaits.

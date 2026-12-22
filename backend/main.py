@@ -2880,6 +2880,12 @@ async def api_agents_tape(conversation_id: int, after: int = 0, mode_only: bool 
     the save that a change is in flight and what to expect."""
     # An acknowledged live subscription needs the mode handshake only.
     result = {} if mode_only else scheduler_mod.tape_snapshot(conversation_id, after)
+    if not mode_only:
+        # #1263: the durable parked-row hydration (the card survives a
+        # restart - the run ended mid-question, the row is the truth).
+        result = await scheduler_mod.hydrate_parked_question(
+            result, conversation_id
+        )
     if access_mode:
         from backend.agent.loop import ack_access_mode
 

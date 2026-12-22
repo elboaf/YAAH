@@ -1,0 +1,575 @@
+"""Durable parked questions (issue #1263) - the eight settled tests.
+
+Acceptance criteria pinned here (the issue's grill-round rulings):
+
+  1. park-on-ask: a run calling ask_user ends cleanly mid-question with
+     the question persisted as a durable parked_questions row.
+  2. resume-on-answer: an answer (local endpoint) flips the row to
+     `answered` and enqueues an inbox resume event with the replayed
+     parked-run context; the drain restarts the session.
+  3. cancel-resolution: a run cancel settles the parked rows to
+     `cancelled`.
+  4. no-slot-held-while-parked: the run's claim is released when the
+     question parks (the wait holds no run slot).
+  5. card-from-durable-row after restart: the tape snapshot hydrates the
+     question card from the durable row when no live registration exists.
+  6. cascade-on-delete: a parked row dies with its conversation (FK).
+  7. dual-path answer (incl. 409 when neither exists): the answer
+     endpoint checks the live future first, then the parked row; a
+     question that is neither gets a 409.
+  8. interactive park survival across close: the park survives a client
+     disconnect (the run has no HTTP owner - #1201 shape).
+
+Shape: real run_agent turns with a scripted model at the model_client
+seam (the #1205 pattern), driven by the real start_server_run driver
+where the run-end shape matters.
+"""
+import asyncio
+import json
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from backend.agent import hub as hub_mod
+from backend.agent import loop as loop_mod
+from backend.agent import scheduler as scheduler_mod
+from backend.db.database import (
+    create_agent,
+    create_conversation,
+    delete_conversation,
+    get_agent_events,
+    get_parked_question,
+    get_parked_questions,
+)
+from backend.main import app
+from backend.tests.test_scheduler import make_agent
+
+
+class FakeStream:
+    """Async iterator over preset model events (the #1205 shape)."""
+
+    def __init__(self, events):
+        self._events = list(events)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._events:
+            raise StopAsyncIteration
+        return self._events.pop(0)
+
+
+@pytest.fixture
+def fake_model(monkeypatch):
+    scripts: list[list[dict]] = []
+
+    async def fake_chat(messages, tools=None, stream=True):
+        events = scripts.pop(0) if scripts else [{"type": "finish"}]
+        return FakeStream(events)
+
+    monkeypatch.setattr(loop_mod.model_client, "chat", fake_chat)
+    return scripts
+
+
+@pytest.fixture
+def _clean_park():
+    """Drop park/claim/driver/tape/hub state around every test."""
+    def _clear():
+        loop_mod._pending_answers.clear()
+        loop_mod._pending_answer_owners.clear()
+        loop_mod._pending_question_args.clear()
+        loop_mod._remote_pending_answers.clear()
+        loop_mod._running_convs.clear()
+        loop_mod._server_runs.clear()
+        loop_mod._run_loops.clear()
+        loop_mod._handoff_custody.clear()
+        hub_mod.reset()
+        with scheduler_mod._tape_lock:
+            scheduler_mod._tape_buffers.clear()
+
+    _clear()
+    yield
+    for entry in list(loop_mod._server_runs.values()):
+        task = entry.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+    _clear()
+
+
+def _ask_call(call_id: str = "q1", question: str = "How to test?") -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "arguments": json.dumps({
+                "question": question,
+                "options": [{"label": "VM harness"}, {"label": "Myself"}],
+            }),
+        },
+    }
+
+
+async def _answer_via_endpoint(cid: int, call_id: str, answer: str):
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://127.0.0.1:8765") as client:
+        r = await client.post(
+            f"/api/conversations/{cid}/answer",
+            json={"call_id": call_id, "answer": answer},
+        )
+    return r
+
+
+async def _agent_for_conv(conv: int, **kw):
+    return await create_agent(make_agent(
+        conversation_id=conv, workspace="C:/ws", **kw))
+
+
+# ---------------------------------------------------------------------------
+# 1. park-on-ask
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ask_parks_the_question_durable(
+        fake_model, _clean_park, tmp_path):
+    """AC 1: a run calling ask_user ends cleanly mid-question with the
+    question persisted as a parked_questions row."""
+    cid = await create_conversation("1263 park")
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    events = []
+    async for e in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        events.append(json.loads(e))
+
+    types = [e["type"] for e in events]
+    # The run ended mid-question: no done frame, the ask was announced.
+    assert "done" not in types
+    assert "tool_start" in types
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "parked"
+    assert rows[0]["call_id"] == "q1"
+    assert "How to test?" in rows[0]["question"]
+
+
+# ---------------------------------------------------------------------------
+# 2. resume-on-answer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_answer_resumes_via_inbox_event(
+        fake_model, _clean_park, tmp_path):
+    """AC 2: an answer flips the row to `answered` and enqueues an inbox
+    resume event (source ask_answer, source-ID park:{id}) with the
+    replayed parked-run context; the drain restarts the session."""
+    cid = await create_conversation("1263 resume")
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+
+    # The answer arrives through the real endpoint.
+    r = await _answer_via_endpoint(cid, "q1", "VM harness")
+    assert r.status_code == 200, r.text
+
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
+    assert row["answered_at"] is not None
+    assert row["resume_event_id"] is not None
+
+    # The resume event landed in the agent's inbox with the replayed
+    # context as explicit prompt text.
+    events = await get_agent_events(agent_row["id"])
+    resume = [e for e in events if e["source"] == "ask_answer"]
+    assert len(resume) == 1
+    # #1263 review: the continuation keeps the originating grant's
+    # shape - a regular arrival resumes as run_now:park:{id}.
+    assert resume[0]["source_id"] == f"run_now:park:{row['id']}"
+    assert "VM harness" in resume[0]["payload"]
+    assert "How to test?" in resume[0]["payload"]
+
+
+# ---------------------------------------------------------------------------
+# 3. cancel-resolution
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_run_cancel_resolves_parked_rows(
+        fake_model, _clean_park, tmp_path):
+    """AC 3: a run cancel settles the conversation's parked rows to
+    `cancelled` (the wait ends on cancel, same as the in-memory path)."""
+    cid = await create_conversation("1263 cancel")
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _ in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+
+    loop_mod.cancel_agent(cid)
+    # The settle is fire-and-forget: give the scheduled task a beat.
+    for _ in range(100):
+        rows = await get_parked_questions(cid)
+        if rows and rows[0]["status"] == "cancelled":
+            break
+        await asyncio.sleep(0.01)
+    assert rows[0]["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# 4. no-slot-held-while-parked
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_no_run_slot_held_while_parked(
+        fake_model, _clean_park, tmp_path):
+    """AC 4: the run's claim is released when the question parks - the
+    wait holds no run slot (the row waits indefinitely, not the run)."""
+    cid = await create_conversation("1263 slot")
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    task = loop_mod.start_server_run(
+        cid, loop_mod.run_agent(cid, "go", str(tmp_path)))
+    assert isinstance(task, asyncio.Task), task
+    await asyncio.wait_for(task, timeout=10)
+
+    # The run ended: the claim is released, the parked row stands.
+    assert cid not in loop_mod._running_convs
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+
+
+# ---------------------------------------------------------------------------
+# 5. card-from-durable-row after restart
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_card_hydrates_from_durable_row(_clean_park):
+    """AC 5: the tape snapshot hydrates the question card from the
+    durable row when no live registration exists (the card survives a
+    restart - the run ended mid-question, the row is the truth)."""
+    cid = await create_conversation("1263 hydrate")
+    row = await loop_mod._park_question_row(cid, "q1", {"question": "Which?"})
+    assert row is not None
+
+    snap = scheduler_mod.tape_snapshot(cid)
+    assert snap["pending_question"] is None  # no live registration
+    snap = await scheduler_mod.hydrate_parked_question(snap, cid)
+    assert snap["pending_question"] is not None
+    assert snap["pending_question"]["call_id"] == "q1"
+    assert snap["pending_question"]["args"]["question"] == "Which?"
+
+
+# ---------------------------------------------------------------------------
+# 6. cascade-on-delete
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_parked_row_dies_with_conversation(_clean_park):
+    """AC 6: a parked row dies with its conversation (FK cascade)."""
+    cid = await create_conversation("1263 cascade")
+    row = await loop_mod._park_question_row(cid, "q1", {"question": "Which?"})
+    assert row is not None
+    await delete_conversation(cid)
+    assert await get_parked_questions(cid) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. dual-path answer (incl. 409 when neither exists)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dual_path_answer_and_409(_clean_park):
+    """AC 7: the answer endpoint checks the live future first, then the
+    parked row; a question that is neither gets a 409."""
+    cid = await create_conversation("1263 dual")
+
+    # Neither a live future nor a parked row: 409.
+    r = await _answer_via_endpoint(cid, "nope", "answer")
+    assert r.status_code == 409, r.text
+
+    # A parked row: the dual path settles it (no agent -> no resume
+    # event, but the row flips to answered).
+    row = await loop_mod._park_question_row(cid, "q2", {"question": "Q2?"})
+    assert row is not None
+    r = await _answer_via_endpoint(cid, "q2", "the answer")
+    assert r.status_code == 200, r.text
+    settled = await get_parked_question(cid, "q2")
+    assert settled["status"] == "answered"
+
+
+# ---------------------------------------------------------------------------
+# 8. interactive park survival across close
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_interactive_park_survives_client_close(
+        fake_model, _clean_park, tmp_path):
+    """AC 8: the park survives a client disconnect - the run has no HTTP
+    owner (#1201 shape); the driver consumes the generator and the
+    parked row stands after every subscriber is gone."""
+    cid = await create_conversation("1263 survive")
+    # The agent must exist BEFORE the ask: the park resolves the row's
+    # agent_id from the conversation's pinned agent, and the answer
+    # enqueues the resume event into that agent's inbox.
+    agent_row = await _agent_for_conv(cid)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    task = loop_mod.start_server_run(
+        cid, loop_mod.run_agent(cid, "go", str(tmp_path)))
+    assert isinstance(task, asyncio.Task), task
+    await asyncio.wait_for(task, timeout=10)
+
+    # Every subscriber gone; the run already ended (it parks, it does
+    # not wait). The row is durable.
+    hub_mod.reset()
+    for _ in range(10):
+        await asyncio.sleep(0.01)
+        assert task.done()
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+
+    # The answer still arrives and resumes through the inbox.
+    r = await _answer_via_endpoint(cid, "q1", "Myself")
+    assert r.status_code == 200, r.text
+    events = await get_agent_events(agent_row["id"])
+    assert any(e["source"] == "ask_answer" for e in events)
+
+# ---------------------------------------------------------------------------
+# Review round (CodeRabbit, 2026-12-21): quick-win fixes pinned here.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_failed_park_write_never_reports_a_clean_park(
+        fake_model, _clean_park, tmp_path, monkeypatch):
+    """Review fix: a failed durable write is retried once, then the run
+    surfaces an error - never a clean park it could not answer (#1263
+    review, loop.py _ask_user)."""
+    cid = await create_conversation("1263 writefail")
+    calls = {"n": 0}
+
+    async def always_fails(conversation_id, call_id, args, **kw):
+        calls["n"] += 1
+        return None  # both attempts fail
+
+    monkeypatch.setattr(loop_mod, "_park_question_row", always_fails)
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+    events = []
+    async for e in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        events.append(json.loads(e))
+    # Two attempts, both failed: the run surfaces an ERROR - never a
+    # clean park (no parked row, no stopped-park frame) it could not
+    # answer.
+    assert calls["n"] == 2
+    types = [e["type"] for e in events]
+    assert "error" in types
+    assert not any(e["type"] == "stopped" for e in events)
+    rows = await get_parked_questions(cid)
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_stop_during_park_insert_settles_the_row(
+        fake_model, _clean_park, tmp_path, monkeypatch):
+    """Review fix: Stop landing during the park insert is re-checked
+    after the commit - the row settles to `cancelled`, never stays
+    answerable (#1263 review, loop.py _ask_user)."""
+    cid = await create_conversation("1263 stopduring")
+    ev = asyncio.Event()
+
+    # Let the real insert run, then set the cancel event (Stop landing
+    # during the insert window) before the re-check reads it.
+    real = loop_mod._park_question_row
+
+    async def park_and_set(conversation_id, call_id, args, **kw):
+        row_id = await real(conversation_id, call_id, args, **kw)
+        ev.set()  # Stop lands during the insert window
+        return row_id
+
+    monkeypatch.setattr(loop_mod, "_park_question_row", park_and_set)
+    # Drive _ask_user directly with the pre-set event (the run path's
+    # cancel reservation shape).
+    with pytest.raises(loop_mod._ParkedQuestion):
+        await loop_mod._ask_user(cid, "q1", {"question": "Q?"}, ev)
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_parked_plan_hydrates_as_plan_gate(_clean_park):
+    """Review fix: a parked plan row hydrates through the plan-gate lane
+    (pending_gate.kind === 'plan'), never the question lane (#1263
+    review, scheduler.hydrate_parked_question)."""
+    cid = await create_conversation("1263 plangate")
+    await loop_mod._park_question_row(
+        cid, "p1", {"plan": "Do the thing.", "kind": "plan"})
+    snap = {"pending_question": None}
+    out = await scheduler_mod.hydrate_parked_question(snap, cid)
+    assert out.get("pending_question") is None
+    gate = out.get("pending_gate")
+    assert gate is not None and gate.get("kind") == "plan"
+    assert gate["args"]["plan"] == "Do the thing."
+
+
+@pytest.mark.asyncio
+async def test_one_shot_continuation_keeps_its_grant(_clean_park):
+    """Review fix: a one-shot arrival's parked answer continues under the
+    SAME grant - the resume event keeps the run_now_oneshot: prefix, so
+    a paused agent's drain still claims it (#1263 review,
+    scheduler.produce_resume_event)."""
+    from backend.db.database import add_parked_question, get_pending_events
+
+    cid = await create_conversation("1263 oneshot")
+    agent_row = await _agent_for_conv(cid, enabled=False)
+    fake_row = await add_parked_question(
+        cid, agent_row["id"], "q1", '{"question": "Q?"}',
+        origin_source_id=f"run_now_oneshot:{agent_row['id']}:abc")
+    assert fake_row is not None
+    event = await scheduler_mod.produce_resume_event(
+        agent_row["id"], cid, fake_row["id"], "q1", "the answer")
+    assert event["source_id"] == f"run_now_oneshot:park:{fake_row['id']}"
+    # The paused agent's one-shot-only selection claims it.
+    pending = await get_pending_events(agent_row["id"], 3, oneshot=True)
+    assert any(e["id"] == event["id"] for e in pending)
+
+
+@pytest.mark.asyncio
+async def test_park_row_records_origin_source_id(_clean_park):
+    """Review fix: the parked row remembers the arrival event that
+    produced it (origin_source_id), stamped at park time."""
+    cid = await create_conversation("1263 origin")
+    agent_row = await _agent_for_conv(cid)
+    from backend.db.database import add_agent_event
+    arrival = await add_agent_event(
+        "run_now", f"run_now:{agent_row['id']}:xyz", agent_row["id"], "fire")
+    await loop_mod._park_question_row(cid, "q1", {"question": "Q?"})
+    row = await get_parked_question(cid, "q1")
+    assert row["origin_source_id"] == arrival["source_id"]
+
+
+@pytest.mark.asyncio
+async def test_failed_plan_write_never_reports_a_clean_park(
+        fake_model, _clean_park, tmp_path, monkeypatch):
+    """Review round 2 fix: _exit_plan carries the SAME failed-write
+    discipline as _ask_user - a failed durable plan write is retried
+    once, then the run surfaces an error, never a clean park with no
+    row to approve (#1263 review round 2, CodeRabbit)."""
+    from backend.agent import config as cfgmod
+
+    saved = cfgmod.load_config()
+    cfgmod.save_config({"access_mode": "plan"})
+    try:
+        cid = await create_conversation("1263 planwritefail")
+        calls = {"n": 0}
+
+        async def always_fails(conversation_id, call_id, args, **kw):
+            calls["n"] += 1
+            return None  # both attempts fail
+
+        monkeypatch.setattr(loop_mod, "_park_question_row", always_fails)
+        fake_model.append([
+            {"type": "content", "text": "Here is the plan."},
+            {"type": "tool_calls", "tool_calls": [{
+                "id": "p1",
+                "type": "function",
+                "function": {
+                    "name": "exit_plan",
+                    "arguments": json.dumps({"plan": "Do the thing."}),
+                },
+            }]},
+            {"type": "finish"},
+        ])
+        events = []
+        async for e in loop_mod.run_agent(cid, "go", str(tmp_path)):
+            events.append(json.loads(e))
+        assert calls["n"] == 2
+        types = [e["type"] for e in events]
+        assert "error" in types
+        assert not any(e["type"] == "stopped" for e in events)
+        rows = await get_parked_questions(cid)
+        assert rows == []
+    finally:
+        cfgmod.save_config(saved)
+
+
+@pytest.mark.asyncio
+async def test_park_origin_is_the_claimed_arrival_not_newest_pending(
+        _clean_park):
+    """Review round 2 fix: the drain threads its CLAIMED batch into the
+    run; the park row's origin_source_id is the actual arrival event
+    (oldest claimed id), never a "newest pending" guess - a newer regular
+    event claimed in another batch no longer steals the stamp, so the
+    answer's resume keeps the one-shot grant a paused agent's drain can
+    claim (#1263 review round 2, CodeRabbit)."""
+    from backend.agent import config as cfgmod
+    from backend.db.database import add_agent_event, get_pending_events
+
+    saved = cfgmod.load_config()
+    cfgmod.save_config({"access_mode": "ask"})
+    try:
+        cid = await create_conversation("1263 originthread")
+        agent_row = await _agent_for_conv(cid, enabled=False)
+        arrival = await add_agent_event(
+            "run_now_oneshot",
+            f"run_now_oneshot:{agent_row['id']}:arrival",
+            agent_row["id"], "fire")
+        # A NEWER regular event lands after the one-shot arrival (both
+        # pending - the round-1 newest-pending guess would stamp THIS).
+        newer = await add_agent_event(
+            "run_now",
+            f"run_now:{agent_row['id']}:newer",
+            agent_row["id"], "fire")
+        row_id = await loop_mod._park_question_row(
+            cid, "q1", {"question": "Q?"},
+            origin_source_id=arrival["source_id"])
+        row = await get_parked_question(cid, "q1")
+        assert row["origin_source_id"] == arrival["source_id"]
+        assert row["origin_source_id"] != newer["source_id"]
+        # The answer's resume inherits the ONE-SHOT grant.
+        event = await scheduler_mod.produce_resume_event(
+            agent_row["id"], cid, row_id, "q1", "the answer")
+        assert event["source_id"] == f"run_now_oneshot:park:{row_id}"
+        pending = await get_pending_events(agent_row["id"], 3, oneshot=True)
+        assert any(e["id"] == event["id"] for e in pending)
+    finally:
+        cfgmod.save_config(saved)

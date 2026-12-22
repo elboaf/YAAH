@@ -1475,6 +1475,48 @@ def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | 
 _remote_pending_answers: set[tuple[str, str]] = set()
 
 
+async def _answer_parked_row(
+    conversation_id: int, call_id: str, answer: str,
+) -> bool:
+    """#1263 ruling 6: the parked-row half of the dual-path answer.
+
+    Flip the conversation's still-`parked` row for `call_id` to
+    `answered` and enqueue the inbox resume event that restarts the
+    session with the replayed parked-run context. True when THIS call
+    settled the row (the guarded flip means a concurrent answer loses);
+    False when no parked row exists for the call (the question was
+    already answered, cancelled, or never parked).
+
+    The resume event carries the agent id (drains are per-agent) and
+    the dedupe key `park:{row_id}` (#1261's producer-assigned dedupe:
+    a replayed answer is a no-op row). The payload is the question +
+    the answer + the replayed parked-run messages as explicit prompt
+    text - the one place the fixed profile's fresh-context rule yields
+    (ruling 2)."""
+    from backend.db.database import (
+        get_parked_question,
+        settle_parked_question,
+    )
+
+    row = await get_parked_question(conversation_id, call_id)
+    if row is None or row["status"] != "parked":
+        return False
+    agent_id = row.get("agent_id")
+    if not agent_id:
+        # A plain interactive chat's question: settle the row but there
+        # is no agent inbox to resume into. The answer is recorded.
+        await settle_parked_question(row["id"], "answered")
+        return True
+    from backend.agent.scheduler import produce_resume_event
+    event = await produce_resume_event(
+        agent_id, conversation_id, row["id"], call_id, answer,
+    )
+    settled = await settle_parked_question(
+        row["id"], "answered", resume_event_id=event.get("id"),
+    )
+    return settled
+
+
 async def resolve_answer(conversation_id: int, call_id: str, answer: str):
     """Deliver a user answer to a pending ask_user call or approval request.
 
@@ -1490,49 +1532,62 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
       never apply this answer after the caller has been told the
       delivery was not confirmed (so a retry cannot race a late
       apply). The run's own teardown still pops the future.
-    - False - no pending question, or a same-loop race lost it before
-      the deadline (confirmed gone; the question is retired).
+    - False - no pending question (neither a live future nor a parked
+      row), or a same-loop race lost it before the deadline (confirmed
+      gone; the question is retired).
     A late answer to a question that already timed out stays refused
     (first-refusal policy); the deadline only stops a wedged owner
-    loop from parking the caller's request forever."""
+    loop from parking the caller's request forever.
+
+    #1263 ruling 6 (dual-path): with no live future, the parked-row
+    path settles the durable row (`answered`) and enqueues the inbox
+    resume event; a True return means THIS delivery settled it (live
+    future OR parked row), so two concurrent answers cannot both claim
+    the question."""
     key = f"{conversation_id}:{call_id}"
     deadline = time.monotonic() + _DELIVERY_TIMEOUT
     fut = _pending_answers.get(key)
-    if fut is None or fut.done():
+    if fut is not None and not fut.done():
+        # Bot correction (thread 4796833143, round 4): an UNCONFIRMED
+        # delivery's callback can still be queued on the owner loop - if it
+        # ran later it would apply an answer the caller was told was not
+        # applied, and a retry would race it. The callback is wrapped so it
+        # applies ONLY while this delivery attempt is still the live one:
+        # a timed-out attempt is disarmed before the 503 is returned, so
+        # its late execution is a verified no-op (InvalidStateError-free:
+        # the future is never touched after disarm).
+        armed = [True]
+
+        def _apply():
+            if armed[0]:
+                fut.set_result(answer)
+
+        try:
+            delivered = await asyncio.wait_for(
+                marshal_delivery_async(conversation_id, _apply),
+                timeout=max(deadline - time.monotonic(), 0.001),
+            )
+        except asyncio.TimeoutError:
+            armed[0] = False  # disarm BEFORE reporting: a late run is a no-op
+            log.warning(
+                "answer delivery unconfirmed within %.1fs (conversation %s)",
+                _DELIVERY_TIMEOUT, conversation_id,
+            )
+            return None
+        if delivered:
+            return True
+        # Confirmed not-delivered. Re-check under the deadline: the delivery
+        # round trip itself consumed time, and 'did not deliver' must mean
+        # 'within the deadline', not 'at some instant'.
+        if time.monotonic() >= deadline:
+            _pending_answers.pop(key, None)
         return False
-    # Bot correction (thread 4796833143, round 4): an UNCONFIRMED
-    # delivery's callback can still be queued on the owner loop - if it
-    # ran later it would apply an answer the caller was told was not
-    # applied, and a retry would race it. The callback is wrapped so it
-    # applies ONLY while this delivery attempt is still the live one:
-    # a timed-out attempt is disarmed before the 503 is returned, so
-    # its late execution is a verified no-op (InvalidStateError-free:
-    # the future is never touched after disarm).
-    armed = [True]
-
-    def _apply():
-        if armed[0]:
-            fut.set_result(answer)
-
-    try:
-        delivered = await asyncio.wait_for(
-            marshal_delivery_async(conversation_id, _apply),
-            timeout=max(deadline - time.monotonic(), 0.001),
-        )
-    except asyncio.TimeoutError:
-        armed[0] = False  # disarm BEFORE reporting: a late run is a no-op
-        log.warning(
-            "answer delivery unconfirmed within %.1fs (conversation %s)",
-            _DELIVERY_TIMEOUT, conversation_id,
-        )
-        return None
-    if delivered:
+    # #1263 ruling 6 (dual-path answer): no live future - the question
+    # is a PARKED row (the run already ended mid-question). Flip the
+    # row to `answered` and enqueue the inbox resume event that
+    # restarts the session with the replayed parked-run context.
+    if await _answer_parked_row(conversation_id, call_id, answer):
         return True
-    # Confirmed not-delivered. Re-check under the deadline: the delivery
-    # round trip itself consumed time, and 'did not deliver' must mean
-    # 'within the deadline', not 'at some instant'.
-    if time.monotonic() >= deadline:
-        _pending_answers.pop(key, None)
     return False
 
 
@@ -1630,26 +1685,230 @@ async def remote_pending_running_convs(owner_id: str) -> list[str]:
     ]
 
 
+class _ParkedQuestion(Exception):
+    """#1263: the run-body signal that a question parked and the run
+    ends mid-question. Caught by the run body, which settles the turn
+    as a clean stop (never surfaces to the caller as an error)."""
+
+    def __init__(self, conversation_id: int, call_id: str, row_id: int | None,
+                 owner_id: str | None = None):
+        super().__init__(f"question parked (conv={conversation_id} call={call_id})")
+        self.conversation_id = conversation_id
+        self.call_id = call_id
+        self.row_id = row_id
+        self.owner_id = owner_id
+
+
+def _drop_park_registration(pq: "_ParkedQuestion") -> None:
+    """Drop the in-memory registration a park made: the future, its
+    ownership record, the hydration note and the remote-owned pair.
+    The durable row is the truth from here on, and a stale registration
+    would let the answer's LIVE path resolve a question whose row stays
+    `parked` (and a leaked remote pair keeps the backend-truth poller
+    reporting the conversation as parked forever). Shared by the local
+    run body's handler and the remote runner's park catch - both end the
+    run at the park and both owe the drop."""
+    key = f"{pq.conversation_id}:{pq.call_id}"
+    _pending_answers.pop(key, None)
+    _pending_answer_owners.pop(key, None)
+    clear_pending_question(pq.conversation_id, pq.call_id, pq.owner_id)
+    if pq.owner_id is not None:
+        _remote_pending_answers.discard((pq.owner_id, str(pq.conversation_id)))
+
+
+async def _park_question_row(
+    conversation_id: int, call_id: str, args: dict,
+    owner_id: str | None = None,
+    origin_source_id: str | None = None,
+) -> int | None:
+    """Write the durable parked_questions row for one ask_user call
+    (#1263 ruling 1/4). Best-effort by contract: a failed write must
+    never kill the run - the in-memory wait still works, and a missing
+    row only costs the crash-recovery path. Returns the row id or None.
+
+    The agent id is resolved from the conversation's pinned agent when
+    one exists (the resume event needs it: drains are per-agent); a
+    plain interactive chat parks with agent_id NULL - its answer
+    resolves the row but enqueues no resume event (there is no agent
+    inbox to drain into)."""
+    try:
+        from backend.db.database import (
+            add_parked_question,
+            get_agent_for_conversation,
+            get_db,
+        )
+        agent = await get_agent_for_conversation(conversation_id)
+        agent_id = (agent or {}).get("id")
+        # #1263 review round 2 (CodeRabbit): the arrival event whose
+        # drain produced this park is recorded, so the answer's resume
+        # event inherits the grant's shape (a paused agent's one-shot-only
+        # drain still claims the continuation). Round 1 GUESSED the
+        # arrival as the newest pending event for the agent - wrong when
+        # a newer regular event was claimed in the same or a later batch
+        # (the answer then got a run_now: prefix the paused agent cannot
+        # drain). The caller now threads the claimed grant: the drain
+        # passes its batch's source ids and the oldest is the arrival;
+        # the newest-pending fallback stays ONLY for interactive parks
+        # (no drain claim exists there - the best single guess).
+        if origin_source_id is None and agent_id:
+            try:
+                db = await get_db()
+                try:
+                    cur = await db.execute(
+                        "SELECT source_id FROM agent_events"
+                        " WHERE agent_id = ? AND state = 'pending'"
+                        " ORDER BY id DESC LIMIT 1",
+                        (agent_id,),
+                    )
+                    orow = await cur.fetchone()
+                    origin_source_id = str(orow[0]) if orow else None
+                finally:
+                    await db.close()
+            except Exception:  # noqa: BLE001 - the origin is a hint
+                origin_source_id = None
+        row = await add_parked_question(
+            conversation_id,
+            agent_id,
+            call_id,
+            json.dumps(args, ensure_ascii=False, default=str),
+            origin_source_id=origin_source_id,
+        )
+        return row["id"]
+    except Exception as e:  # noqa: BLE001 - the park record is durable, not fatal
+        log.warning(
+            "parked_question_write_failed conv=%s call=%s: %s",
+            conversation_id, call_id, e,
+        )
+        return None
+
+
+def _schedule_parked_cancel(conversation_id: int) -> None:
+    """#1263 ruling 4: settle the conversation's parked rows to
+    `cancelled` from the cancel path. Best-effort fire-and-forget: the
+    cancel endpoint returns no verdict, and a failed settle must never
+    block the cancel signal. A no-op when no row is parked."""
+    try:
+        from backend.db.database import (
+            get_parked_questions,
+            settle_parked_question,
+        )
+
+        async def _settle() -> None:
+            rows = await get_parked_questions(conversation_id)
+            for r in rows:
+                if r["status"] == "parked":
+                    await settle_parked_question(r["id"], "cancelled")
+
+        loop = asyncio.get_running_loop()
+        loop.create_task(_settle())
+    except RuntimeError:
+        # No running loop (sync caller / test teardown): nothing to
+        # schedule; the rows stay parked for the next answer or cancel.
+        pass
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "parked_cancel_schedule_failed conv=%s: %s",
+            conversation_id, e,
+        )
+
+
 async def _ask_user(
     conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event,
     owner_id: str | None = None,
+    claimed_source_ids: list | None = None,
 ) -> dict:
-    """Block the loop until the user answers (or the run is cancelled).
-    The stream stays open and other conversations keep running.
+    """Park the question durably and END the run (#1263).
 
-    owner_id, when supplied, marks this wait as belonging to a remote-owned
-    turn so backend_pending_running_convs can report it (issue #457)."""
-    try:
-        fut = await _wait_answer(
-            conversation_id, call_id, cancel_ev, owner_id=owner_id, args=args
-        )
-    except asyncio.CancelledError as exc:
-        # Stream teardown (cancel_ev not set) propagates; user stop
-        # produces the not-answered result.
-        if cancel_ev.is_set():
-            return {"answer": None, "note": "user did not answer (run stopped)"}
-        raise exc
-    return {"answer": fut.result()}
+    The ask no longer blocks the loop: the question persists as a
+    parked_questions row (written BEFORE the run ends, so a crash
+    mid-park still leaves the card answerable), the run ends cleanly
+    mid-question, and the answer arrives later as an inbox resume event
+    (the dual-path answer endpoint flips the row and enqueues it; the
+    drain restarts the session with the replayed parked-run context).
+    No run slot is held while waiting and there is no timeout - the row
+    waits indefinitely (ruling 1).
+
+    The in-memory wait is STILL registered while the run is live
+    (#1205 discipline): a live client's card hydrates from the tape
+    snapshot, and the answer endpoint's live-run path can still resolve
+    it. But the run does not wait on it - it raises the stream teardown
+    (cancel_ev unset), which ends the run through the existing
+    cancelled-error path. The teardown's cleanup drops the future, the
+    hydration record and the remote pair; the durable row is the truth
+    from here on. Never returns - the raise ends the run."""
+    # #1263 review round 2 (CodeRabbit): the drain threads its claimed
+    # batch's source ids; the oldest IS the arrival event this park came
+    # from (the resume event must inherit THAT grant, not a newer
+    # event's). Interactive runs pass nothing - the helper's fallback
+    # guesses for them.
+    origin_source_id = (
+        str(claimed_source_ids[0])
+        if claimed_source_ids else None
+    )
+    row_id = await _park_question_row(
+        conversation_id, call_id, args, owner_id=owner_id,
+        origin_source_id=origin_source_id,
+    )
+    if row_id is None:
+        # #1263 review (CodeRabbit): the durable write FAILED. Reporting
+        # a clean park anyway would strand the question - no row to
+        # answer and no live wait (the run ends mid-question), so a
+        # later answer 409s. Retry once; still failing, raise (the run
+        # body's error path), never a successful park. REMOTE exception:
+        # a remote conversation's opaque id has no local conversations
+        # row, so the insert fails by design until owner-qualified
+        # persistence lands (#1263 review, the remote-persistence
+        # finding) - a remote park stays best-effort and ends cleanly.
+        if owner_id is not None:
+            log.warning(
+                "remote park write failed (best-effort until owner-qualified "
+                "persistence lands) conv=%s call=%s",
+                conversation_id, call_id,
+            )
+        else:
+            row_id = await _park_question_row(
+                conversation_id, call_id, args, owner_id=owner_id,
+                origin_source_id=origin_source_id,
+            )
+            if row_id is None:
+                raise RuntimeError(
+                    "parked question write failed twice "
+                    f"(conv={conversation_id} call={call_id})"
+                )
+    # #1263 review (CodeRabbit): Stop can land DURING the insert above -
+    # the cancel sweep may have read before the row committed, settling
+    # nothing and leaving the row `parked` for a run the user stopped.
+    # Re-check after the commit: a set cancel settles the row here.
+    if cancel_ev is not None and cancel_ev.is_set():
+        from backend.db.database import settle_parked_question
+
+        await settle_parked_question(row_id, "cancelled")
+    # Register the in-memory wait + hydration record exactly like the
+    # live-wait shape, so a client that is watching sees the card and
+    # the answer endpoint reports the conversation as parked. The wait
+    # is NEVER awaited: the run ends mid-question right after this
+    # returns, and the parked row is the durable truth from here on.
+    key = f"{conversation_id}:{call_id}"
+    fut: asyncio.Future = asyncio.get_running_loop().create_future()
+    _pending_answers[key] = fut
+    _pending_answer_owners[key] = owner_id
+    if args:
+        note_pending_question(conversation_id, call_id, args, owner_id)
+    parked = (owner_id, str(conversation_id)) if owner_id is not None else None
+    if parked is not None:
+        _remote_pending_answers.add(parked)
+    # The call is answered BY THE PARK: drop it from the in-flight set
+    # so the run's teardown never writes an "interrupted" placeholder
+    # row for it (the parked_questions row IS its record - #1056's
+    # double-record discipline).
+    _track_tool_end(conversation_id, call_id)
+    # The run ENDS mid-question: raise the dedicated park signal. The
+    # run body catches it and settles the turn as a clean stop (the
+    # parked row is the durable truth); the generator's finally
+    # releases the claim and drops the in-memory wait. The owner_id
+    # rides the exception so the handler can drop the remote pair too
+    # (the _wait_answer finally's discipline, without the wait).
+    raise _ParkedQuestion(conversation_id, call_id, row_id, owner_id=owner_id)
 
 
 # #1223 review (Minor): the per-run cancel reservation. The endpoint
@@ -1699,7 +1958,13 @@ def cancel_agent(conversation_id: int):
     #1223 review (Minor): a RESERVED run signal (endpoint reservation,
     before the claim) outranks the marker - the run adopts its reserved
     event, so setting it directly closes the marker's discard window.
+
+    #1263 ruling 4: a run cancel also resolves the conversation's
+    durable parked questions to `cancelled` (best-effort, fire-and-
+    forget): the wait ends on cancel exactly like the in-memory path,
+    and the transcript stays self-describing.
     """
+    _schedule_parked_cancel(conversation_id)
     ev = _cancel_events.get(conversation_id)
     if ev is not None:
         marshal_shared(conversation_id, ev.set)
@@ -2543,7 +2808,9 @@ def _plan_block_result(name: str) -> dict:
 
 
 async def _exit_plan(
-    conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event
+    conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event,
+    claimed_source_ids: list | None = None,
+    owner_id: str | None = None,
 ) -> dict:
     """Block the loop until the user approves the plan, requests changes, or
     the run is cancelled. Approval flips the saved access mode to full BEFORE
@@ -2554,25 +2821,53 @@ async def _exit_plan(
     plan = str(args.get("plan") or "").strip()
     if not plan:
         return {"error": "exit_plan requires a non-empty `plan` argument"}
-    try:
-        # #1229 review round 16: the plan gate hydrates like the others
-        # (kind "plan"; args.plan is the payload the card renders).
-        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
-                                 args={"plan": plan}, kind="plan")
-    except asyncio.CancelledError as exc:
-        if cancel_ev.is_set():
-            return {"decision": "cancelled", "note": "user did not answer (run stopped)"}
-        raise exc
-    answer = fut.result()
-    if answer == "approve":
-        save_config({"access_mode": "full"})
-        # #1101 round 2: the same pending-change hold as a settings save -
-        # the approving client mirrors 'full' locally, other clients learn
-        # through the sync poll and ack it.
-        note_access_mode_change("full")
-        return {"decision": "approved", "note": "plan approved; plan mode is OFF — execute the plan now"}
-    # Free text = a change request; stay in plan mode and let the model revise.
-    return {"decision": "revised", "feedback": answer}
+    # #1263 ruling 5 (park everywhere): the plan gate parks like the ask
+    # gate for every run kind. The unattended-skip branch is retired with
+    # ask_user's (one behaviour, no dead parameter): the plan is written
+    # as a durable parked_questions row (kind "plan") and the run ENDS
+    # mid-plan; the approval arrives later through the answer path.
+    row_id = await _park_question_row(
+        conversation_id, call_id, {"plan": plan, "kind": "plan"},
+        origin_source_id=(
+            str(claimed_source_ids[0]) if claimed_source_ids else None
+        ),
+    )
+    # #1263 review round 2 (CodeRabbit): the same failed-write discipline
+    # as _ask_user - reporting a clean park when the durable write failed
+    # strands the plan (no row to approve, no live wait: the run ends
+    # mid-plan and a later approval 409s). Retry once; still failing,
+    # raise (the run's error path), never a clean park. REMOTE exception
+    # (identical to _ask_user's): a remote conversation's opaque id has
+    # no local conversations row, so the insert fails by design until
+    # owner-qualified persistence lands - a remote plan park stays
+    # best-effort and ends cleanly.
+    if row_id is None:
+        if owner_id is not None:
+            log.warning(
+                "remote plan park write failed (best-effort until "
+                "owner-qualified persistence lands) conv=%s call=%s",
+                conversation_id, call_id,
+            )
+        else:
+            row_id = await _park_question_row(
+                conversation_id, call_id, {"plan": plan, "kind": "plan"}
+            )
+            if row_id is None:
+                raise RuntimeError(
+                    "parked plan write failed twice "
+                    f"(conv={conversation_id} call={call_id})"
+                )
+    key = f"{conversation_id}:{call_id}"
+    fut: asyncio.Future = asyncio.get_running_loop().create_future()
+    _pending_answers[key] = fut
+    _pending_answer_owners[key] = owner_id
+    note_pending_question(
+        conversation_id, call_id, {"plan": plan}, owner_id, kind="plan"
+    )
+    if owner_id is not None:
+        _remote_pending_answers.add((owner_id, str(conversation_id)))
+    _track_tool_end(conversation_id, call_id)
+    raise _ParkedQuestion(conversation_id, call_id, row_id, owner_id=owner_id)
 
 
 async def _await_approval(
@@ -3731,7 +4026,6 @@ async def run_agent(
     attachments: list | None = None,
     persist_user: bool = True,
     policy: str | None = None,
-    allow_ask_user: bool = False,
     include_history: bool = True,
     model_override: str = "",
     effort_override: str | None = None,
@@ -3790,6 +4084,13 @@ async def run_agent(
     # entry under "entry"). Accepted and forwarded to the inner call
     # below.
     driver_entry: "dict | list | None" = None,
+    # #1263 review round 2 (CodeRabbit): the drain's claimed event
+    # source ids. A run that PARKS a question stamps the park row's
+    # origin with the OLDEST claimed id - the arrival event this run's
+    # answer must resume under (a guessed origin can carry the wrong
+    # grant's prefix, and a paused agent's one-shot-only drain then
+    # never claims the continuation).
+    claimed_source_ids: "list | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -3974,7 +4275,6 @@ async def run_agent(
             attachments=attachments,
             persist_user=persist_user,
             policy=policy,
-            allow_ask_user=allow_ask_user,
             include_history=include_history,
             model_override=model_override,
             effort_override=effort_override,
@@ -4001,6 +4301,7 @@ async def run_agent(
             # gap the review flagged (the stub must fail without the
             # connection).
             driver_entry=_channel,
+            claimed_source_ids=claimed_source_ids,
         ):
             # Record before publishing so socket and catch-up share the same
             # sequence. Never modify the initiating client's NDJSON line.
@@ -4103,7 +4404,6 @@ async def _run_agent_claimed(
     attachments: list | None = None,
     persist_user: bool = True,
     policy: str | None = None,
-    allow_ask_user: bool = False,
     include_history: bool = True,
     model_override: str = "",
     effort_override: str | None = None,
@@ -4136,6 +4436,9 @@ async def _run_agent_claimed(
     # entry under "entry") - run_agent's arm writes the tape handle
     # through it.
     driver_entry: "dict | list | None" = None,
+    # #1263 review round 2: threaded to the ask/plan park handlers (see
+    # run_agent's parameter note).
+    claimed_source_ids: "list | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -4154,10 +4457,6 @@ async def _run_agent_claimed(
     "sandbox-only" (gated tools skip with a note) or "autonomous"
     (everything auto-approved); None = normal chat turn driven by the
     global access mode.
-    allow_ask_user: agent-level opt-in (issue #93) — a scheduled run may
-    block on ask_user when someone is watching its chat. False keeps the
-    unattended contract: ask_user (and exit_plan) never wait; the model is
-    told to decide itself and note the open question.
     include_history: False = fresh context each fire (the agent's memory
     toggle off) — the system prompt is built, but prior transcript rows
     are not replayed into model context.
@@ -7317,45 +7616,29 @@ async def _run_agent_claimed(
                         }
                         duration_ms = 0
                     elif name == "ask_user":
-                        if policy is not None and not allow_ask_user:
-                            # Scheduled run without the ask opt-in (#93): no
-                            # user is guaranteed to be watching, and an
-                            # unattended wait would wedge the turn until
-                            # max_steps — for ANY policy (the autonomous
-                            # path used to block here forever).
-                            result = {
-                                "answer": None,
-                                "note": (
-                                    "skipped: approval required — no user is "
-                                    "available to answer (scheduled unattended "
-                                    "run); decide yourself or note the open "
-                                    "question in your report"
-                                ),
-                            }
-                        else:
-                            # Interactive turn, or a scheduled run whose
-                            # agent opted into questions (#93): the card
-                            # renders in the pinned chat (tape → store) and
-                            # the answer resolves the wait.
-                            result = await _ask_user(
-                                conversation_id, tc.get("id", ""), args, cancel_ev
-                            )
+                        # #1263 ruling 5 (park everywhere): asking is THE
+                        # ask behaviour for every run kind - scheduled and
+                        # interactive alike. The question parks durably
+                        # (the parked_questions row + the inbox resume
+                        # event) and the run ENDS mid-question; the
+                        # `allow_ask_user` gate and its "skipped: approval
+                        # required" branch are gone (#93's opt-in is
+                        # retired; #1139 already disclaimed the column for
+                        # v2). _ask_user parks and raises the stream
+                        # teardown - the run never reaches the result tail.
+                        result = await _ask_user(
+                            conversation_id, tc.get("id", ""), args, cancel_ev,
+                            claimed_source_ids=claimed_source_ids,
+                        )
                     elif name == "exit_plan":
-                        if policy is not None and not allow_ask_user:
-                            # Same unattended-wedge hole as ask_user (#93):
-                            # nobody is watching to approve a plan.
-                            result = {
-                                "error": (
-                                    "skipped: plan approval is unavailable in an "
-                                    "unattended scheduled run — do not present a "
-                                    "plan; act autonomously within your policy "
-                                    "or note the proposed plan in your report"
-                                )
-                            }
-                        else:
-                            result = await _exit_plan(
-                                conversation_id, tc.get("id", ""), args, cancel_ev
-                            )
+                        # #1263 ruling 5: the plan gate parks like the ask
+                        # gate for every run kind - the unattended-skip
+                        # branch is retired with ask_user's (one behaviour,
+                        # no dead parameter).
+                        result = await _exit_plan(
+                            conversation_id, tc.get("id", ""), args, cancel_ev,
+                            claimed_source_ids=claimed_source_ids,
+                        )
                     elif name == "load_skill":
                         result = await _load_skill(
                             conversation_id,
@@ -7986,6 +8269,34 @@ async def _run_agent_claimed(
         if remaining and not cancel_ev.is_set():
             yield _ndjson({"type": "queued_autosend", "items": remaining})
 
+    except _ParkedQuestion as pq:
+        # #1263: the question parked mid-run (ask_user wrote the durable
+        # row and raised). The run ENDS cleanly here — no "turn failed"
+        # row, no queue autosend, no error frame. The parked row is the
+        # durable truth: the answer path (dual-path endpoint) flips it
+        # and the inbox resume event restarts the session later. The
+        # run's finally releases the claim and drops the in-memory wait.
+        # Drop the in-memory registration the park made FIRST (the future,
+        # its ownership record, the hydration note and the remote-owned
+        # pair): the durable row is the truth from here on, and a stale
+        # future would let the answer's LIVE path resolve it while the
+        # row stayed `parked` - the awaits below open a window where a
+        # concurrent answer would settle a future nobody reads and the
+        # answer would be lost. Shared helper: the remote runner's park
+        # catch drops the same registration (it never reaches this handler).
+        _drop_park_registration(pq)
+        async for _fev in _finalize_file_changes():
+            yield _fev
+        # #388: bump updated_at once per run.
+        try:
+            await touch_updated_at(conversation_id)
+        except Exception:  # noqa: BLE001
+            pass
+        yield _ndjson({
+            "type": "stopped",
+            "reason": f"question parked (conv={pq.conversation_id} "
+                      f"call={pq.call_id}) - run ended mid-question",
+        })
     except model_client.ModelCancelled:
         # Stop mid-call (#389): the turn ends as a user stop, not a
         # failure — no "turn failed" row, no queue autosend (a hard Stop

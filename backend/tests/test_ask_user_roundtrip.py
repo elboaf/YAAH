@@ -58,12 +58,14 @@ async def collect(agent_gen):
 
 @pytest.mark.asyncio
 async def test_emissions_stream_and_persist_through_an_ask_user_roundtrip(fake_model, tmp_path):
-    from backend.db.database import create_conversation, get_messages
+    from backend.db.database import create_conversation, get_messages, get_parked_questions
 
     cid = await create_conversation("ask-emission repro")
 
     # Turn shape mirroring the incident: preamble text, a couple of tool
-    # rounds, then an ask_user, then post-answer text and tools, then done.
+    # rounds, then an ask_user. Under #1263 the ask PARKS: the run ends
+    # mid-question and the answer arrives later through the parked-row
+    # path (a plain chat has no inbox, so no resume event fires).
     fake_model.append(
         [
             {"type": "content", "text": "I'll write the report to the temp dir via shell."},
@@ -85,39 +87,27 @@ async def test_emissions_stream_and_persist_through_an_ask_user_roundtrip(fake_m
             {"type": "finish"},
         ]
     )
-    fake_model.append(
-        [
-            {"type": "content", "text": "Sounds good - it's all yours. Everything is committed on master."},
-            {"type": "finish"},
-        ]
-    )
 
-    async def answer_soon():
-        # Wait until the run is actually blocked on the question (the
-        # pending-answer future exists), then answer like POST /answer does.
-        for _ in range(500):
-            if f"{cid}:q1" in loop._pending_answers:
-                break
-            await asyncio.sleep(0.01)
-        assert f"{cid}:q1" in loop._pending_answers, "run never registered the question"
-        assert await loop.resolve_answer(cid, "q1", "I'll test it myself")
+    events = await collect(loop.run_agent(cid, "go", str(tmp_path)))
 
-    events, _ = await asyncio.gather(
-        collect(loop.run_agent(cid, "go", str(tmp_path))),
-        answer_soon(),
-    )
-
+    # The run ended mid-question: every emission BEFORE the ask streamed
+    # and persisted; the post-answer text belongs to the resumed run.
     texts = [e.get("text", "") for e in events if e["type"] == "text"]
     joined = "\n".join(texts)
     assert "I'll write the report to the temp dir via shell." in joined, texts
     assert "Need your call on how to test this." in joined, texts
-    assert "Sounds good - it's all yours." in joined, texts
+    assert any(e["type"] == "stopped" for e in events)
 
-    # And the persisted transcript must carry all three emissions.
     rows = await get_messages(cid)
     assistant_text = "\n".join(
         r["content"] or "" for r in rows if r["role"] == "assistant"
     )
     assert "I'll write the report" in assistant_text
     assert "Need your call" in assistant_text
-    assert "Sounds good" in assistant_text
+
+    # The question is durable and the answer settles it (dual-path).
+    parked = await get_parked_questions(cid)
+    assert len(parked) == 1 and parked[0]["status"] == "parked"
+    assert await loop.resolve_answer(cid, "q1", "I'll test it myself") is True
+    parked = await get_parked_questions(cid)
+    assert parked[0]["status"] == "answered"

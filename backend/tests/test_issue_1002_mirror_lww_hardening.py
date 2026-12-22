@@ -192,22 +192,34 @@ async def _drain_hub(frames: list) -> None:
             quiet = 0
 
 
-async def _wait_parked(cid: int, call_id: str = "q1") -> None:
-    """Block until the run parks on its ask_user question.
-
-    The claim alone is no proof the run is mid-flight: it is taken early
-    in setup, so a test that acts on the claim alone can outrun the run -
-    a Stop then lands before the step loop's first boundary check and the
-    run exits "stopped" without ever calling the model - or trail it, if
-    the scripted run finishes on its own. Parked on ask_user is the stable
-    window where the claim, the cancel event and the steer flag are held.
-    """
-    key = f"{cid}:{call_id}"
-    for _ in range(500):
-        if key in loop_mod._pending_answers:
+async def _wait_for(predicate, timeout: float = 5.0) -> None:
+    """Block until the predicate holds (bounded)."""
+    for _ in range(int(timeout / 0.01)):
+        if predicate():
             return
         await asyncio.sleep(0.01)
-    raise AssertionError(f"the run never parked on the question ({key})")
+    raise AssertionError("condition never met")
+
+
+async def _wait_parked(cid: int, call_id: str = "q1") -> None:
+    """Block until the run has registered its ask_user question.
+
+    #1263: the ask no longer BLOCKS - the run registers the question and
+    the in-memory future, then ENDS mid-question. The registration window
+    is short, so this waits for the durable parked row instead (the stable
+    mid-question state: the row stands until an answer or cancel settles
+    it). The claim alone is no proof the run is mid-flight: it is taken
+    early in setup, so a test that acts on the claim alone can outrun the
+    run. The parked row is the stable window where the card, the answer
+    path and the cancel path all have something to act on.
+    """
+    from backend.db.database import get_parked_question_by_conv
+
+    for _ in range(500):
+        if await get_parked_question_by_conv(cid) is not None:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"the run never parked on the question (conv={cid})")
 
 
 # --------------------------------------------------------------------------
@@ -255,25 +267,33 @@ async def test_a_phone_started_turn_streams_back_on_the_phone_seam(_clean, fake_
                for r in rows)
 
 
-async def test_stop_and_queue_from_either_surface_act_on_the_same_run(_clean, fake_model):
+async def test_stop_and_queue_from_either_surface_act_on_the_same_run(_clean, fake_model, monkeypatch):
     """Stop, queue and steer are conversation-scoped: a run started on one
     surface is controlled from the other. Driven through the real loop
-    state (claim, cancel event, queue, steer flag) - not sentinels."""
+    state (claim, cancel event, queue, steer flag) - not sentinels.
+
+    #1263: the mid-flight window is a BLOCKING tool (a slow bash), not an
+    ask_user - the ask now ENDS the run (park), releasing the claim, so an
+    ask-flavored blocker would not hold the conversation anymore."""
     cid = await _conversation("mirror-control")
-    # A run that blocks on ask_user keeps the claim, the cancel event and
-    # the steer flag alive - exactly the mid-flight window both surfaces
-    # can act in.
+    # A bash call that hangs keeps the run mid-flight (claim held).
     fake_model.append([
         {"type": "tool_calls", "tool_calls": [
-            {"id": "q1", "type": "function",
-             "function": {"name": "ask_user",
-                          "arguments": json.dumps({"question": "which one?"})}},
+            {"id": "b1", "type": "function",
+             "function": {"name": "bash", "arguments": json.dumps({"command": "echo hi"})}},
         ]},
         {"type": "finish"},
     ])
+    started = asyncio.Event()
+
+    async def slow_bash(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()  # never returns
+
+    monkeypatch.setattr(loop_mod, "execute_tool", slow_bash)
 
     task, events = await _run_in_background(cid, "start on the desktop")
-    await _wait_parked(cid)
+    await _wait_for(lambda: started.is_set())
 
     # --- queue from the PHONE surface, against the desktop's run --------
     token = await _pair("mirror-phone")
@@ -309,10 +329,7 @@ async def test_stop_and_queue_from_either_surface_act_on_the_same_run(_clean, fa
         stopped = await c.post(f"/api/agent/{cid}/cancel")
         assert stopped.status_code == 200
 
-    # Stop releases the parked question on its own: the wait raises on the
-    # cancel event and ask_user settles as not-answered, so there is no
-    # question left to resolve. The run ends at the step boundary and the
-    # claim releases.
+    # Stop ends the run at the tool boundary and the claim releases.
     await asyncio.wait_for(task, timeout=10)
     assert not loop_mod.agent_is_running(cid), "the claim must release after stop"
     assert events[-1]["type"] == "stopped"
@@ -325,25 +342,36 @@ async def test_stop_and_queue_from_either_surface_act_on_the_same_run(_clean, fa
 # --------------------------------------------------------------------------
 
 
-async def test_a_second_turn_is_refused_409_and_the_row_lands_once(_clean, fake_model):
+async def test_a_second_turn_is_refused_409_and_the_row_lands_once(_clean, fake_model, monkeypatch):
     """Two surfaces send against one running conversation: the guard
     refuses the second turn (409), and the persisted transcript carries
-    the user row EXACTLY ONCE - no duplicate, no corruption."""
+    the user row EXACTLY ONCE - no duplicate, no corruption.
+
+    #1263: the mid-flight window is a BLOCKING tool (a slow bash), not an
+    ask_user - the ask now ENDS the run (park), releasing the claim, so an
+    ask-flavored blocker would not hold the conversation anymore."""
+    from backend.db.database import get_messages
+
     cid = await _conversation("lww")
-    # The first run parks on ask_user, so it still holds the claim when
-    # both second-turn attempts below are made.
+    # A bash call that hangs keeps the run mid-flight (claim held).
     fake_model.append([
         {"type": "content", "text": "working on it"},
         {"type": "tool_calls", "tool_calls": [
-            {"id": "q1", "type": "function",
-             "function": {"name": "ask_user",
-                          "arguments": json.dumps({"question": "Keep going?"})}},
+            {"id": "b1", "type": "function",
+             "function": {"name": "bash", "arguments": json.dumps({"command": "echo hi"})}},
         ]},
         {"type": "finish"},
     ])
+    started = asyncio.Event()
+
+    async def slow_bash(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()  # never returns
+
+    monkeypatch.setattr(loop_mod, "execute_tool", slow_bash)
 
     task, events = await _run_in_background(cid, "first writer")
-    await _wait_parked(cid)
+    await _wait_for(lambda: started.is_set())
 
     # The second surface's turn is refused up front...
     async with _desktop_client() as c:
@@ -359,10 +387,9 @@ async def test_a_second_turn_is_refused_409_and_the_row_lands_once(_clean, fake_
         busy_events.append(json.loads(line))
     assert any(e["type"] == "error" and e.get("kind") == "busy" for e in busy_events)
 
-    # Release the parked run, let it finish, then inspect the transcript.
-    assert await loop_mod.resolve_answer(cid, "q1", "yes") is True
+    # Release the run, let it settle, then inspect the transcript.
+    loop_mod.cancel_agent(cid)
     await asyncio.wait_for(task, timeout=10)
-    from backend.db.database import get_messages
 
     rows = await get_messages(cid)
     user_rows = [r for r in rows if r["role"] == "user"]
@@ -379,9 +406,15 @@ async def test_phone_started_run_answered_mid_flight_through_the_bridge(
     _clean, fake_model, monkeypatch
 ):
     """The M8 bridge + marshal path end to end: a phone-started turn runs
-    on the PRIMARY loop (the bridge), blocks on ask_user, and an answer
-    delivered from the OTHER surface mid-flight resolves the wait - the
-    run completes and the answer rides into the transcript.
+    on the PRIMARY loop (the bridge), parks on ask_user, and an answer
+    delivered from the OTHER surface settles the durable parked row
+    through the dual-path answer.
+
+    #1263: the ask no longer blocks - the run ENDS mid-question, so the
+    bridged run's end shape is the park (stopped, no done) and the answer
+    rides the parked-row path (a plain chat has no inbox, so no resume
+    event fires). The bridge + marshal contract this test pins is the
+    CROSS-LOOP delivery: the answer lands on the primary loop's store.
 
     The primary loop is a separate event loop in a worker thread, exactly
     as production delivers it (the LAN listener's loop is not the primary);
@@ -389,7 +422,7 @@ async def test_phone_started_run_answered_mid_flight_through_the_bridge(
     onto the owner loop."""
     import threading
 
-    from backend.db.database import get_messages
+    from backend.db.database import get_messages, get_parked_question
 
     cid = await _conversation("bridge-answer")
     fake_model.append([
@@ -399,10 +432,6 @@ async def test_phone_started_run_answered_mid_flight_through_the_bridge(
              "function": {"name": "ask_user",
                           "arguments": json.dumps({"question": "How to test?"})}},
         ]},
-        {"type": "finish"},
-    ])
-    fake_model.append([
-        {"type": "content", "text": "Answer applied - finishing."},
         {"type": "finish"},
     ])
 
@@ -439,23 +468,25 @@ async def test_phone_started_run_answered_mid_flight_through_the_bridge(
                 assert res.status_code == 200, res.text
                 assert res.json() == {"run_started": True}, res.text
 
-            # Wait until the run is parked on the question (registered on the
-            # PRIMARY loop's pending-answer store).
+            # Wait until the run has parked: the durable row stands (the
+            # run ENDED mid-question, so the row is the stable state).
+            from backend.db.database import get_parked_question_by_conv
             for _ in range(1000):
-                if f"{cid}:q1" in loop_mod._pending_answers:
+                if await get_parked_question_by_conv(cid) is not None:
                     break
                 await asyncio.sleep(0.01)
-            assert f"{cid}:q1" in loop_mod._pending_answers, \
-                "the bridged run never registered the question"
+            assert await get_parked_question_by_conv(cid) is not None, \
+                "the bridged run never parked the question"
 
-            # The answer arrives from the OTHER surface, mid-flight. This is
-            # the same call POST /answer makes; resolve_answer marshals the
-            # settlement onto the owner (primary) loop and reports truthfully.
+            # The answer arrives from the OTHER surface. This is the same
+            # call POST /answer makes; resolve_answer marshals the
+            # settlement onto the owner (primary) loop and reports
+            # truthfully - the parked-row path settles the durable row.
             verdict = await loop_mod.resolve_answer(cid, "q1", "I'll test it myself")
-            assert verdict is True, f"the mid-flight answer must settle: {verdict!r}"
+            assert verdict is True, f"the answer must settle: {verdict!r}"
 
             # The driver is published synchronously before the POST returns;
-            # it is parked (question held), so the entry is live. Poll its
+            # the run ended at the park, so the entry is done. Poll its
             # done flag from here, then drain the hub's deliveries.
             task = loop_mod.server_run_task(cid)
             for _ in range(1500):
@@ -474,14 +505,15 @@ async def test_phone_started_run_answered_mid_flight_through_the_bridge(
 
     events = [f["event"] for f in frames]
     types = [e["type"] for e in events]
-    assert "done" in types, events
+    # The park shape: the run ended mid-question (stopped, no done).
+    assert "stopped" in types, events
+    assert "done" not in types, events
     texts = [e.get("text", "") for e in events if e["type"] == "text"]
-    assert any("Answer applied" in t for t in texts), texts
+    assert any("I need your call." in t for t in texts), texts
 
-    # The answer rode into the transcript as the tool result.
-    rows = await get_messages(cid)
-    tool_rows = [r for r in rows if r["role"] == "tool"]
-    assert any("test it myself" in (r["content"] or "") for r in tool_rows), rows
+    # The question is durable and the answer settled it.
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
 
 
 # --------------------------------------------------------------------------

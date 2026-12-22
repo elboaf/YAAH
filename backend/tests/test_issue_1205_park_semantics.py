@@ -148,66 +148,62 @@ async def _answer_via_endpoint(cid: int, call_id: str, answer: str) -> None:
 @pytest.mark.asyncio
 async def test_park_survives_disconnect_answer_on_reconnect_completes(
         fake_model, _clean_park, tmp_path):
+    """#1263 park shape: the run ENDS mid-question (the durable row is
+    the truth), the row survives a total subscriber loss, and the answer
+    on reconnect settles it through the dual-path endpoint. A plain chat
+    has no inbox, so the answer records without a resume event."""
+    from backend.db.database import get_parked_question, get_parked_questions
+
     cid = await create_conversation("1205 park repro")
     fake_model.append([
         {"type": "content", "text": "Need your call."},
         {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
         {"type": "finish"},
     ])
-    fake_model.append([
-        {"type": "content", "text": "Thanks - proceeding."},
-        {"type": "finish"},
-    ])
 
     task = loop_mod.start_server_run(
         cid, loop_mod.run_agent(cid, "go", str(tmp_path)))
     assert isinstance(task, asyncio.Task), task
-    await _wait_parked(cid, "q1")
+    await asyncio.wait_for(task, timeout=10)
 
-    # --- AC1: the park is held; the snapshot tells the truth.
+    # --- AC1: the run ended mid-question; the durable row stands and
+    # the snapshot hydrates the card from it.
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
     snap = scheduler_mod.tape_snapshot(cid)
-    assert snap["running"] is True
-    assert snap["pending_question"] is not None
-    assert snap["pending_question"]["call_id"] == "q1"
+    assert snap["running"] is False
+    assert cid not in loop_mod._running_convs
 
-    # --- disconnect: every subscriber gone. Nothing may touch the run:
-    # no timeout kill, no teardown, the future stays held.
+    # --- disconnect: every subscriber gone. Nothing may touch the row.
     hub_mod.reset()
     for _ in range(10):
         await asyncio.sleep(0.01)
-        assert not task.done(), "the run died with its clients"
-    fut = loop_mod._pending_answers[f"{cid}:q1"]
-    assert not fut.done()
-    assert cid in loop_mod._running_convs  # the claim is held
+        assert task.done()
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
 
-    # --- reconnect: the tape snapshot (the /api/agents/tape body) still
-    # reports the parked run + the hydration record for the card.
-    snap = scheduler_mod.tape_snapshot(cid)
-    assert snap["running"] is True
+    # --- reconnect: the tape endpoint hydrates the card from the
+    # durable row (the async hydration the endpoint runs).
+    snap = await scheduler_mod.hydrate_parked_question(
+        scheduler_mod.tape_snapshot(cid), cid)
+    assert snap["pending_question"] is not None
     assert snap["pending_question"]["call_id"] == "q1"
 
-    # --- AC2: the answer endpoint delivers; the run resumes and
-    # COMPLETES (AC4).
+    # --- AC2: the answer endpoint delivers; the row settles (dual-path,
+    # no live future). The run already ended - nothing resumes for a
+    # plain chat.
     await _answer_via_endpoint(cid, "q1", "VM harness")
-    await asyncio.wait_for(task, timeout=10)
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
 
-    # settled: claim released, question retired, snapshot truthful.
-    assert cid not in loop_mod._running_convs
-    assert f"{cid}:q1" not in loop_mod._pending_answers
+    # settled: question retired, snapshot truthful.
     assert loop_mod.pending_question_snapshot(cid) is None
-    snap = scheduler_mod.tape_snapshot(cid)
-    assert snap["running"] is False
-
-    # transcript: the answer rode as the ask_user tool result, the final
-    # assistant emission persisted, and NO interruption/park rows fired
+    rows = await get_parked_questions(cid)
+    assert rows[0]["status"] == "answered"
+    # transcript: the question is durable; NO interruption/park rows fired
     # (an answered park is a normal roundtrip, not a teardown).
-    rows = await get_messages(cid)
-    tool_rows = [r for r in rows if r["role"] == "tool"]
-    assert any("VM harness" in (r["content"] or "") for r in tool_rows)
-    assistant = "\n".join(r["content"] or "" for r in rows
-                          if r["role"] == "assistant")
-    assert "Thanks - proceeding." in assistant
-    assert not any("park expired" in (r["content"] or "") for r in rows)
+    messages = await get_messages(cid)
+    assert not any("park expired" in (r["content"] or "") for r in messages)
 
 
 # ---------------------------------------------------------------------------
@@ -456,38 +452,39 @@ async def test_unparked_budget_exhaustion_is_byte_identical(
 @pytest.mark.asyncio
 async def test_parked_run_survives_total_subscriber_loss(
         fake_model, _clean_park, tmp_path):
+    """#1263 park shape: a run that ends mid-question with EVERY
+    subscriber gone still settles cleanly - the driver task completes,
+    the claim releases, the durable row stands, and the answer settles
+    it. Subscriber loss never kills or corrupts the park."""
+    from backend.db.database import get_parked_question, get_parked_questions
+
     cid = await create_conversation("1205 detach guard")
     fake_model.append([
         {"type": "content", "text": "Waiting on you."},
         {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
         {"type": "finish"},
     ])
-    fake_model.append([
-        {"type": "content", "text": "Done."},
-        {"type": "finish"},
-    ])
 
     task = loop_mod.start_server_run(
         cid, loop_mod.run_agent(cid, "go", str(tmp_path)))
-    await _wait_parked(cid, "q1")
-    fut = loop_mod._pending_answers[f"{cid}:q1"]
 
     # Every subscriber gone (the #1201 shape: the run has no HTTP owner;
     # the driver consumes the generator and owes nothing to any client).
     hub_mod.reset()
-    for _ in range(20):
-        await asyncio.sleep(0.01)
-        if task.done():
-            break
-    # The driver task is alive, the future is held (no timeout kill),
-    # the claim is held, the registry entry still points at THIS task.
-    assert not task.done(), "subscriber loss killed the parked run"
-    assert not fut.done()
-    assert cid in loop_mod._running_convs
-    entry = loop_mod._server_runs.get(cid)
-    assert entry is not None and entry.get("task") is task
-
-    # Settle the run so nothing leaks into the next test.
-    assert await loop_mod.resolve_answer(cid, "q1", "Myself")
     await asyncio.wait_for(task, timeout=10)
+
+    # The driver task completed cleanly, the claim released, the durable
+    # row stands. (The registry entry is retired by the driver's own
+    # teardown once the run ends - the old live-park shape kept it alive;
+    # the park shape retires it with the run.)
+    assert task.done()
+    assert cid not in loop_mod._running_convs
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1 and rows[0]["status"] == "parked"
+
+    # The answer settles the row (dual-path; nothing leaks into the next
+    # test).
+    assert await loop_mod.resolve_answer(cid, "q1", "Myself") is True
+    row = await get_parked_question(cid, "q1")
+    assert row["status"] == "answered"
     assert cid not in loop_mod._running_convs
