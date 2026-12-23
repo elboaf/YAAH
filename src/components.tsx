@@ -118,7 +118,7 @@ import { IS_LAN_PAGE } from './lanPairGate'
 import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, hubWakeSettled, remoteHubKey } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
-import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, tapeHasParkedStop, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
+import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, tapeHasParkedStop, tapeOutcomeIsPark, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 import { useTts, splitSentences, liveProse, spokenLine, setKokoroShaping } from './speech'
@@ -929,6 +929,16 @@ export function tapeChunkForEvent(ev: AgentEvent, elapsed?: string): string | nu
     return seg ? oneLine(seg) + '    ' : ''
   }
   return null
+}
+
+/** #1316: a live `stopped` event frame is the park's own stop - the
+ *  structured `"parked": true` flag (#1295) decides, the reason
+ *  substring is the older-backend fallback (mirrors store.ts's
+ *  stoppedIsPark; components.tsx frames arrive typed, so the
+ *  type check is the caller's). */
+function stoppedIsParkFrame(ev: { parked?: unknown; reason?: unknown }): boolean {
+  if (ev.parked === true || ev.parked === 'true') return true
+  return String(ev.reason ?? '').includes('parked')
 }
 
 /** Drain one tape response into the telemetry tape store and the ask_user
@@ -3534,7 +3544,7 @@ export function RemoteTranscriptDialog({
     useAgent.getState().setStatus(remoteKey, 'thinking')
     setComposerText('')
     const ac = new AbortController()
-    const applyEvent = (ev: { type: string; text?: string; say?: string; name?: string; result?: unknown; args?: unknown; call_id?: string }) => {
+    const applyEvent = (ev: { type: string; text?: string; say?: string; name?: string; result?: unknown; args?: unknown; call_id?: string; parked?: boolean; reason?: string }) => {
       if (ev.type === 'text' && ev.text) {
         useAgent.getState().appendTextDelta(remoteKey, asstId, ev.text)
       } else if (ev.type === 'say') {
@@ -3670,8 +3680,7 @@ export function RemoteTranscriptDialog({
         // the closure sweep below must not wipe the card. The live
         // terminal frame carries the park reason itself (the tape-
         // recovery path sets the same flag from its window scan).
-        if (ev.type === 'stopped'
-            && String((ev as { reason?: string }).reason ?? '').includes('parked')) {
+        if (ev.type === 'stopped' && stoppedIsParkFrame(ev)) {
           remoteParkedStop = true
         }
         // #1229 review round 18 (CodeRabbit major): the CONFIRMED terminal event
@@ -3879,8 +3888,7 @@ export function RemoteTranscriptDialog({
                 // tape - the window scan (and the recorded outcome) keep
                 // the closure sweep from wiping the parked card.
                 if (tapeHasParkedStop(tape?.events)
-                    || String((tape?.outcome as { reason?: string } | null | undefined)?.reason ?? '')
-                      .includes('parked')) {
+                    || tapeOutcomeIsPark(tape?.outcome as { type?: string; parked?: boolean; reason?: string } | null | undefined)) {
                   remoteParkedStop = true
                 }
                 reconciling = false
@@ -7297,8 +7305,7 @@ export function RunHubMirror() {
         // #1263 review (CodeRabbit): a PARKED stop keeps the cards -
         // the durable parked row is the truth (mirrors the tape lane's
         // parked-stop guard); only a genuine terminal clears here.
-        const mirrorParkedStop = ev.type === 'stopped'
-          && String((ev as { reason?: string }).reason ?? '').includes('parked')
+        const mirrorParkedStop = ev.type === 'stopped' && stoppedIsParkFrame(ev)
         if (!mirrorParkedStop) {
           st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
           st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
@@ -7939,9 +7946,9 @@ export function RunHubMirror() {
             // SLICE can be empty when the cursor has passed the parked
             // stop - the outcome (or the stopped frame's reason) still
             // identifies the park, so the guard consults both.
-            const outcomeParked = String(
-              (outcome as { reason?: string } | null | undefined)?.reason ?? '',
-            ).includes('parked')
+            const outcomeParked = tapeOutcomeIsPark(
+              outcome as { type?: string; parked?: boolean; reason?: string } | null | undefined,
+            )
             if (!tapeHasParkedStop(events) && !outcomeParked) {
               st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
               st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
@@ -8071,9 +8078,9 @@ export function AgentChatLiveFollow() {
       // can be empty while the tape's terminal `outcome` still
       // identifies the park - the guard consults the outcome too (the
       // finished-run reconcile uses the same pair).
-      const outcomeParked = String(
-        (res.outcome as { reason?: string } | null | undefined)?.reason ?? '',
-      ).includes('parked')
+      const outcomeParked = tapeOutcomeIsPark(
+        res.outcome as { type?: string; parked?: boolean; reason?: string } | null | undefined,
+      )
       if (!res.running && !tapeHasParkedStop(res.events) && !outcomeParked) {
         useAgent.getState().setPendingQuestion((q) =>
           q && q.convKey === String(conversationId) ? null : q,
@@ -11376,8 +11383,7 @@ export function Composer({
       // is the truth and the card must survive the terminal frame (the
       // tape's durable hydration restores it on the next poll). Only a
       // genuine stop/cancel clears the cards here.
-      const parkedStop = String((ev as { reason?: string }).reason ?? '')
-        .includes('parked')
+      const parkedStop = stoppedIsParkFrame(ev)
       if (!parkedStop) {
         setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
         setPendingApproval((a) => (a && a.convKey === bufKey ? null : a))
@@ -12255,7 +12261,10 @@ export function Composer({
       flushTextBufferSafe(bufKey)
       if (useAgent.getState().statusByConv[bufKey] !== 'error') setStatus(bufKey, 'idle')
     } catch (e) {
-      setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
+      // #1316: the send path's EXIT (POST failure, wait throw) is not a
+      // terminal frame - it must never retire a live parked card (the
+      // durable row is the truth; the terminal reconcile retires a dead
+      // card scoped to the drained identity).
       if ((e as Error).name === 'AbortError') {
         flushTextBufferSafe(bufKey)
         setStatus(bufKey, 'idle')
@@ -12407,7 +12416,9 @@ export function Composer({
       flushTextBufferSafe(bufKey)
       if (useAgent.getState().statusByConv[bufKey] !== 'error') setStatus(bufKey, 'idle')
     } catch (e) {
-      setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
+      // #1316: the send path's EXIT is not a terminal frame - it must
+      // never retire a live parked card (the durable row is the truth;
+      // the terminal reconcile retires a dead card). Mirrors send().
       if ((e as Error).name === 'AbortError') {
         flushTextBufferSafe(bufKey)
         setStatus(bufKey, 'idle')

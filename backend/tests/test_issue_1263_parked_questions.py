@@ -80,6 +80,13 @@ def _clean_park():
         loop_mod._pending_answer_owners.clear()
         loop_mod._pending_question_args.clear()
         loop_mod._remote_pending_answers.clear()
+        # #1316: cancel any deferred park-registration window handles
+        # (the grace-window timer would otherwise fire into the next
+        # test's cleared state).
+        for _key, (_rk, _handle) in list(
+                loop_mod._park_registration_windows.items()):
+            _handle.cancel()
+        loop_mod._park_registration_windows.clear()
         loop_mod._running_convs.clear()
         loop_mod._server_runs.clear()
         loop_mod._run_loops.clear()
@@ -1466,3 +1473,87 @@ async def test_snapshot_commit_refuses_an_idless_message_with_a_stamp(
             {"id": 1, "role": "user", "content": "plain message"},
         ])
     assert result2["ok"]
+
+
+# ---------------------------------------------------------------------------
+# #1316: the park-registration window - the presentation lane's grace
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_park_keeps_its_registration_through_the_window(
+        fake_model, _clean_park, tmp_path):
+    """#1316: the park's run-end no longer drops the answer registration
+    instantly - the tape-snapshot hydration serves the card only while
+    the hydration record stands, and a client whose present-frame
+    recovery read lands after the run's end must still see it. The
+    registration survives the run's end until the window lapses."""
+    cid = await create_conversation("1316 window")
+    fake_model.append([
+        {"type": "content", "text": "Need your call."},
+        {"type": "tool_calls", "tool_calls": [_ask_call("q1")]},
+        {"type": "finish"},
+    ])
+
+    async for _e in loop_mod.run_agent(cid, "go", str(tmp_path)):
+        pass
+
+    # The run ended mid-question; the durable row is parked.
+    rows = await get_parked_questions(cid)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "parked"
+    # The registration window is armed for the conversation. The key
+    # rides the caller's own key type (run_agent normalizes to int).
+    assert int(cid) in loop_mod._park_registration_windows
+    # The snapshot still serves the card through the window.
+    snap = scheduler_mod.tape_snapshot(cid)
+    assert snap["pending_question"] is not None
+    assert snap["pending_question"]["call_id"] == "q1"
+
+
+@pytest.mark.asyncio
+async def test_release_window_keeps_a_still_parked_registration(_clean_park):
+    """#1316: the run's lifecycle finally releases the window; a row
+    that is STILL `parked` is a real parked question - the release
+    re-arms the window and the registration keeps serving the
+    presentation lane (the timer's expiry drop owns the eventual
+    cleanup)."""
+    cid = await create_conversation("1316 release")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Which?"})
+    assert row_id is not None
+    # The registration the defer keeps is the one _wait_answer/_ask_user
+    # made - mirror it here (the park row alone carries no registration).
+    loop_mod._pending_answers[f"{cid}:q1"] = asyncio.get_running_loop().create_future()
+    loop_mod._pending_answer_owners[f"{cid}:q1"] = None
+    loop_mod.note_pending_question(cid, "q1", {"question": "Which?"}, None)
+    pq = loop_mod._ParkedQuestion(cid, "q1", row_id)
+    loop_mod._defer_park_registration_drop(pq)
+    assert int(cid) in loop_mod._park_registration_windows
+    assert loop_mod.pending_question_snapshot(cid) is not None
+
+    await loop_mod._release_park_registration_window(cid)
+    # Still parked: the window stands (re-armed), the registration stays.
+    assert int(cid) in loop_mod._park_registration_windows
+    assert loop_mod.pending_question_snapshot(cid) is not None
+
+
+@pytest.mark.asyncio
+async def test_release_window_drops_a_cancelled_registration(
+        _clean_park):
+    """#1316 mirror: with the row settled to `cancelled`, the release
+    drops the registration NOW - nothing left to present."""
+    cid = await create_conversation("1316 cancel")
+    row_id = await loop_mod._park_question_row(cid, "q1", {"question": "Which?"})
+    assert row_id is not None
+    loop_mod._pending_answers[f"{cid}:q1"] = asyncio.get_running_loop().create_future()
+    loop_mod._pending_answer_owners[f"{cid}:q1"] = None
+    loop_mod.note_pending_question(cid, "q1", {"question": "Which?"}, None)
+    pq = loop_mod._ParkedQuestion(cid, "q1", row_id)
+    loop_mod._defer_park_registration_drop(pq)
+
+    from backend.db.database import settle_parked_question
+    await settle_parked_question(row_id, "cancelled")
+
+    await loop_mod._release_park_registration_window(cid)
+    assert int(cid) not in loop_mod._park_registration_windows
+    assert loop_mod.pending_question_snapshot(cid) is None

@@ -1846,6 +1846,27 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
                 # reports a parked conversation forever.
                 _remote_pending_answers.discard((owner,
                                                  str(conversation_id)))
+            else:
+                # #1316: a LOCAL park's answer lands inside the
+                # registration window - the run already ended, so no
+                # teardown will drop the registration. Retire the
+                # window now (the deferred timer is disarmed) and drop
+                # the registration: the question is answered, nothing
+                # is left to present. The DURABLE row is deliberately
+                # untouched here - the parked-row dual path below owns
+                # it (claim -> resume event -> settle `answered`);
+                # flipping it in this branch would strand the resume
+                # event with a NULL pointer.
+                entry = _park_registration_windows.pop(
+                    _park_window_key(conversation_id), None)
+                if entry is not None:
+                    entry[1].cancel()
+                    _call_id = entry[0].split(":", 1)[1]
+                    _drop_park_registration(
+                        _ParkedQuestion(conversation_id, _call_id, None))
+                if await _answer_parked_row(conversation_id, call_id, answer):
+                    return True
+                return False
             return True
         # Confirmed not-delivered. Re-check under the deadline: the delivery
         # round trip itself consumed time, and 'did not deliver' must mean
@@ -1996,6 +2017,93 @@ def _drop_park_registration(pq: "_ParkedQuestion") -> None:
     _pending_answers.pop(key, None)
     _pending_answer_owners.pop(key, None)
     clear_pending_question(pq.conversation_id, pq.call_id, pq.owner_id)
+
+
+# #1316: how long a LOCAL park keeps its answer registration after the
+# park ends the run. The window covers the presentation-lane gap between
+# the ask's tool_start frame and the park's own `stopped` frame on the
+# CLIENT: the frame path could be missed live (subscribe race, fan-out
+# gap) and the next tape-snapshot hydration reads `pending_question`
+# only while the registration stands (the hydration record dies with
+# the drop, and the durable row stops hydrating the moment the answer
+# flips it). The run's lifecycle finally releases the window early for
+# any exit other than the park itself; the answer path is unchanged
+# (a live future first, then the durable row). One second covers the
+# frame-present gap many times over; the answer-during-window path is
+# the designed dual-path live half. This is PRESENTATION ONLY: the
+# backend-truth parked reporting reads the REMOTE tracker only, and a
+# local registration never fed it.
+_PARK_REGISTRATION_WINDOW_S = 1.0
+
+# conversation_id -> (registration key, the call_later handle). One
+# window per conversation - a conversation parks one question per run.
+_park_registration_windows: dict[int, tuple] = {}
+
+
+def _park_window_key(conversation_id) -> int:
+    """The window registry's key: the conversation's id as int (the
+    registry is written by the run's finally and read by the answer
+    path - both must land on the same key regardless of the caller's
+    key type)."""
+    try:
+        return int(conversation_id)
+    except (TypeError, ValueError):
+        return conversation_id
+
+
+def _defer_park_registration_drop(pq: "_ParkedQuestion") -> None:
+    """Keep a LOCAL park's answer registration through the grace window
+    (#1316) instead of dropping it at the park instant. The run has
+    already ended mid-question - nothing reads the future in the run's
+    own control flow anymore - but the SNAPSHOT hydration does: a
+    client whose present-frame recovery read lands after the run's end
+    must still see `pending_question` until its card is up (or the
+    window lapses). Remote parks keep the exemption shape (the
+    registration IS their answer surface - nothing to defer)."""
+    if pq.owner_id is not None:
+        _drop_park_registration(pq)
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # No running loop (sync teardown in a test): drop now, as before.
+        _drop_park_registration(pq)
+        return
+    handle = loop.call_later(_PARK_REGISTRATION_WINDOW_S, _drop_park_registration, pq)
+    _park_registration_windows[_park_window_key(pq.conversation_id)] = (
+        f"{pq.conversation_id}:{pq.call_id}", handle,
+    )
+
+
+async def _release_park_registration_window(conversation_id: int) -> None:
+    """Release the parked question's registration window NOW (#1316).
+
+    Called from the run's lifecycle finally. The registration drops
+    immediately ONLY when the durable row is no longer `parked`
+    (cancelled/answered: nothing to present) or the row is unreadable
+    (nothing to present from). A still-`parked` row is a real parked
+    question - the run ended mid-question - so the window KEEPS
+    serving the client's present-frame recovery and the normal timer
+    expiry drop follows (the handle stays armed)."""
+    entry = _park_registration_windows.pop(_park_window_key(conversation_id), None)
+    if entry is None:
+        return
+    _key, handle = entry
+    call_id = _key.split(":", 1)[1]
+    try:
+        from backend.db.database import get_parked_question
+        row = await get_parked_question(conversation_id, call_id)
+    except Exception:  # noqa: BLE001 - unreadable row: nothing to keep
+        row = None
+    if row is not None and row.get("status") == "parked":
+        # Still parked: re-arm the window - its timer drop stands and
+        # the registration keeps serving the presentation lane.
+        _park_registration_windows[_park_window_key(conversation_id)] = (_key, handle)
+        return
+    handle.cancel()
+    _drop_park_registration(
+        _ParkedQuestion(conversation_id, call_id,
+                        row["id"] if row else None))
 
 
 async def _park_question_row(
@@ -4674,6 +4782,16 @@ async def run_agent(
         scheduler_mod.settle_interactive_tape(conversation_id)
         unregister_run_loop(conversation_id)
         _cancel_events.pop(conversation_id, None)
+        # #1316: release the parked question's registration window when
+        # the run exited for any reason OTHER than its own park (a
+        # cancel racing the park insert, a teardown the park exception
+        # did not own). The release drops the registration immediately
+        # ONLY when the durable row is no longer `parked` - a
+        # still-`parked` row is a real parked question and keeps its
+        # window (the normal expiry drop follows). Awaited: the run is
+        # over; a stale window past the lifecycle must not outlive the
+        # run that armed it.
+        await _release_park_registration_window(conversation_id)
         # #1223 review (Minor, residual): the endpoint's reserved cancel
         # signal dies WITH the run. A stale entry would be re-adopted by
         # the NEXT turn's reservation (cancel_event_for_run reuses it) -
@@ -8656,7 +8774,12 @@ async def _run_agent_claimed(
         # concurrent answer would settle a future nobody reads and the
         # answer would be lost. Shared helper: the remote runner's park
         # catch drops the same registration (it never reaches this handler).
-        _drop_park_registration(pq)
+        # #1316: the drop is DEFERRED through the registration window -
+        # the run ends here, but the client's present-frame recovery
+        # (the tape snapshot) hydrates the card only while the
+        # hydration record stands. The lifecycle finally releases the
+        # window early for any non-park exit.
+        _defer_park_registration_drop(pq)
         async for _fev in _finalize_file_changes():
             yield _fev
         # #388: bump updated_at once per run.
