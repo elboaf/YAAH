@@ -11641,40 +11641,13 @@ export function Composer({
         } else if (existing && !questionSnapshotStale) {
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === key ? null : q))
         }
-        // #1316 (recurrence): a SNAPSHOT whose parked stop is in its
-        // window restores the card even while the run still reports
-        // live. The registration drops INSTANTLY on the park (#1263
-        // contract), so a poll that read the snapshot mid-park carries
-        // pq null AND running true - the live branch above would treat
-        // the null as "answered" and clear the card the live tool_start
-        // had just installed. When the window carries the park's own
-        // stopped frame (structured flag, #1295), the durable row owns
-        // the card - reinstall it here, after the live branch's clear,
-        // guarded by the same stale-read rule (a card a newer live
-        // write installed wins).
-        if (
-          !pq &&
-          !questionSnapshotStale &&
-          tapeHasParkedStop(res.events)
-        ) {
-          const askStart = [...res.events]
-            .reverse()
-            .find(
-              (e) => e.type === 'tool_start' && e.name === 'ask_user',
-            )
-          if (askStart) {
-            const a = (askStart.args ?? {}) as {
-              question?: string
-              options?: Array<{ label: string; description?: string }>
-            }
-            useAgent.getState().setPendingQuestion({
-              callId: askStart.call_id ?? '',
-              question: a.question ?? '',
-              options: normalizeAskOptions(a.options),
-              convKey: key,
-            })
-          }
-        }
+        // #1316 (recurrence): a snapshot whose window carries the
+        // park's own stopped frame reads TERMINAL (tapeResponseIsTerminal
+        // scans the events) - the mid-park read routes to the terminal
+        // branch above, where the drain's parked-window guard and the
+        // parked-stop guards own the card. A restoration block here was
+        // unreachable: this branch runs only when the window scan is
+        // false (#1320 review, Minor).
         // #1229 review round 16: the pending APPROVAL/PLAN gate hydrates
         // its own lane - a missed approval_request left the run parked
         // with no card to answer (the finding's scenario). Installs carry
