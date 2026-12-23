@@ -1466,3 +1466,5 @@ async def test_snapshot_commit_refuses_an_idless_message_with_a_stamp(
             {"id": 1, "role": "user", "content": "plain message"},
         ])
     assert result2["ok"]
+
+

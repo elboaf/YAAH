@@ -7,7 +7,7 @@
 
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { render, waitFor, cleanup } from '@testing-library/react'
-import { tapeQuestionAction, gateActionForEvent, tapeHasParkedStop } from './store'
+import { tapeQuestionAction, gateActionForEvent, tapeHasParkedStop, tapeOutcomeIsPark } from './store'
 
 // --- pure mapping: tape event -> card action ---------------------------------
 
@@ -441,5 +441,72 @@ describe('drainTapeEvents (#1288 review round 3: parked cards survive the done t
       callId: 'q1',
       convKey: '42',
     })
+  })
+})
+
+// #1316: the parked-stop guards read the backend's STRUCTURED park flag
+// (#1295's "parked": true), not just the reason wording - a reworded
+// park reason must never turn the park's own stop into a cancellation
+// that wipes the card. The reason substring stays as the fallback for
+// frames an older backend emitted without the flag.
+
+describe('parked-stop detection (#1316: structured flag, not wording)', () => {
+  it('detects the park from the structured flag with any reason wording', () => {
+    expect(tapeHasParkedStop([
+      { type: 'stopped', parked: true, reason: 'run ended mid-question' },
+      { type: 'done' },
+    ])).toBe(true)
+    // A reworded reason WITH the flag is still the park.
+    expect(tapeHasParkedStop([
+      { type: 'stopped', parked: true, reason: 'awaiting your answer' },
+    ])).toBe(true)
+    // The flag alone decides even when the reason says nothing.
+    expect(tapeHasParkedStop([
+      { type: 'stopped', parked: true },
+    ])).toBe(true)
+    // Without the flag, the reason substring fallback still works
+    // (older backends).
+    expect(tapeHasParkedStop([
+      { type: 'stopped', reason: 'question parked - run ended' },
+    ])).toBe(true)
+    // A genuine stop is never a park - flag absent or false.
+    expect(tapeHasParkedStop([
+      { type: 'stopped', parked: false, reason: 'cancelled by user' },
+    ])).toBe(false)
+  })
+
+  it('the question reducer keeps the card on a flagged park with a reworded reason', () => {
+    expect(tapeQuestionAction(
+      { type: 'stopped', parked: true, reason: 'run ended mid-question' }, '42',
+    )).toBeNull()
+    // A genuine stop still clears (the flag does not lie about parks).
+    expect(tapeQuestionAction(
+      { type: 'stopped', parked: false, reason: 'cancelled by user' }, '42',
+    )).toEqual({ op: 'clear', convKey: '42' })
+  })
+
+  it('the gate reducer keeps the gate card on a flagged park', () => {
+    expect(gateActionForEvent(
+      { type: 'stopped', parked: true, reason: 'run ended mid-question' }, '42',
+    )).toBeNull()
+    expect(gateActionForEvent(
+      { type: 'stopped', parked: false, reason: 'cancelled by user' }, '42',
+    )).toEqual({ op: 'clear', convKey: '42' })
+  })
+
+  it('tapeOutcomeIsPark reads the snapshot outcome the same way', () => {
+    expect(tapeOutcomeIsPark({ type: 'stopped', parked: true })).toBe(true)
+    expect(tapeOutcomeIsPark(
+      { type: 'stopped', parked: true, reason: 'run ended mid-question' },
+    )).toBe(true)
+    // The older-backend fallback.
+    expect(tapeOutcomeIsPark(
+      { type: 'stopped', reason: 'question parked - run ended' },
+    )).toBe(true)
+    // Non-park outcomes are not parks.
+    expect(tapeOutcomeIsPark({ type: 'stopped', reason: 'cancelled by user' })).toBe(false)
+    expect(tapeOutcomeIsPark({ type: 'done' })).toBe(false)
+    expect(tapeOutcomeIsPark(null)).toBe(false)
+    expect(tapeOutcomeIsPark(undefined)).toBe(false)
   })
 })

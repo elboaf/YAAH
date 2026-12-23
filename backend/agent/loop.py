@@ -1998,6 +1998,8 @@ def _drop_park_registration(pq: "_ParkedQuestion") -> None:
     clear_pending_question(pq.conversation_id, pq.call_id, pq.owner_id)
 
 
+
+
 async def _park_question_row(
     conversation_id: int, call_id: str, args: dict,
     owner_id: str | None = None,
@@ -8655,7 +8657,11 @@ async def _run_agent_claimed(
         # row stayed `parked` - the awaits below open a window where a
         # concurrent answer would settle a future nobody reads and the
         # answer would be lost. Shared helper: the remote runner's park
-        # catch drops the same registration (it never reaches this handler).
+        # catch drops the same registration (it never reaches this
+        # handler). #1316: the drop stays INSTANT - the #1263 test
+        # contract pins the registry clean the moment the run ends
+        # (#811), and the card's post-run recovery rides the durable
+        # row (hydrate_parked_question), not this record.
         _drop_park_registration(pq)
         async for _fev in _finalize_file_changes():
             yield _fev
