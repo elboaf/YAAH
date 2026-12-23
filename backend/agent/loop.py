@@ -1847,16 +1847,17 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
                 _remote_pending_answers.discard((owner,
                                                  str(conversation_id)))
             else:
-                # #1316: a LOCAL park's answer lands inside the
-                # registration window - the run already ended, so no
-                # teardown will drop the registration. Retire the
-                # window now (the deferred timer is disarmed) and drop
-                # the registration: the question is answered, nothing
-                # is left to present. The DURABLE row is deliberately
-                # untouched here - the parked-row dual path below owns
-                # it (claim -> resume event -> settle `answered`);
-                # flipping it in this branch would strand the resume
-                # event with a NULL pointer.
+                # #1316: a LOCAL answer landed while the registration
+                # window held the future. Two shapes share this branch:
+                # (a) a parked ask_user - the window keeps its future
+                # registered past the run's end, so the durable row
+                # must still flip + resume HERE (skipping it would
+                # settle a future nobody reads and lose the answer);
+                # (b) a LIVE approval gate mid-run - no row exists,
+                # the future result IS the delivery. The row's
+                # existence decides the resume, never the verdict:
+                # this delivery settled the future, which is what a
+                # True return means (round-2 S11).
                 entry = _park_registration_windows.pop(
                     _park_window_key(conversation_id), None)
                 if entry is not None:
@@ -1866,7 +1867,10 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
                         _ParkedQuestion(conversation_id, _call_id, None))
                 if await _answer_parked_row(conversation_id, call_id, answer):
                     return True
-                return False
+                # No durable row: a live gate (or the row attempt lost
+                # a concurrent claim that owns the resume). The
+                # delivery above settled the future - report ok.
+                return True
             return True
         # Confirmed not-delivered. Re-check under the deadline: the delivery
         # round trip itself consumed time, and 'did not deliver' must mean
