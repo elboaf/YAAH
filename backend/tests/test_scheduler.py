@@ -1354,41 +1354,47 @@ async def test_admission_refusal_stays_owed_not_settled_ok(monkeypatch, tmp_path
     sched._tape_buffers.pop(conv, None)
     loop._running_convs.discard(conv)
 
-    outcome = await sched.fire_agent(await get_agent(agent_row["id"]))
-    assert outcome == "started"
-    assert claimed["done"], "the claim interleaving fired"
-    # The reservation was SKIPPED (a live non-scheduled claim, no tape):
-    # no scheduled buffer was created for this conversation.
-    assert conv not in sched._tape_buffers, (
-        "a claimed conversation without a tape must not get a scheduled "
-        "reservation")
-    # Release the claim (unregister_run_loop only drops the loop map).
-    loop._running_convs.discard(conv)
+    try:
+        outcome = await sched.fire_agent(await get_agent(agent_row["id"]))
+        assert outcome == "started"
+        assert claimed["done"], "the claim interleaving fired"
 
-    async def wait_settle():
-        while (await get_agent(agent_row["id"]))["last_status"] == "running":
-            await asyncio.sleep(0.02)
+        async def wait_settle():
+            while (
+                (await get_agent(agent_row["id"]))["last_status"] == "running"
+            ):
+                await asyncio.sleep(0.02)
 
-    await asyncio.wait_for(wait_settle(), timeout=10)
-    row = await get_agent(agent_row["id"])
-    # The refused fire is not a failure (no false toast).
-    assert row["last_status"] == "ok"
-    assert agent_row["id"] in sched._retry_state, (
-        "a refused fire must stay owed for the retry tick")
-    # #1319 review round 2: the due slot moves to the busy-postponement
-    # horizon - _tick selects agents by next_fire_at, so keeping the
-    # regular (far-future) slot would strand the owed fire until the
-    # regular slot. The regular slot itself stays parked in _retry_state.
-    retry_at = datetime.fromisoformat(row["next_fire_at"])
-    regular_slot = datetime.fromisoformat(
-        sched._retry_state[agent_row["id"]]["scheduled_next"])
-    horizon = datetime.now() + timedelta(seconds=sched.BUSY_RETRY_SECONDS)
-    assert retry_at <= horizon, (
-        "a refused fire must be due again on the busy-postponement "
-        "clock, not the regular slot")
-    assert retry_at < regular_slot, (
-        "the retry clock must precede the parked regular slot")
-    loop.unregister_run_loop(conv)
+        await asyncio.wait_for(wait_settle(), timeout=10)
+        # The claim is held UNTIL settlement: the reservation ran while
+        # the conversation was claimed without a tape, so it was SKIPPED
+        # - no scheduled buffer was created for this conversation, and
+        # the identity-guarded settle did not raise.
+        assert conv not in sched._tape_buffers, (
+            "a claimed conversation without a tape must not get a "
+            "scheduled reservation")
+        row = await get_agent(agent_row["id"])
+        # The refused fire is not a failure (no false toast).
+        assert row["last_status"] == "ok"
+        assert agent_row["id"] in sched._retry_state, (
+            "a refused fire must stay owed for the retry tick")
+    finally:
+        # Release the claim (unregister_run_loop only drops the loop map).
+        loop._running_convs.discard(conv)
+        # #1319 review round 2: the due slot moves to the busy-
+        # postponement horizon - _tick selects agents by next_fire_at,
+        # so keeping the regular (far-future) slot would strand the owed
+        # fire until the regular slot. The regular slot itself stays
+        # parked in _retry_state.
+        retry_at = datetime.fromisoformat(row["next_fire_at"])
+        regular_slot = datetime.fromisoformat(
+            sched._retry_state[agent_row["id"]]["scheduled_next"])
+        horizon = datetime.now() + timedelta(seconds=sched.BUSY_RETRY_SECONDS)
+        assert retry_at <= horizon, (
+            "a refused fire must be due again on the busy-postponement "
+            "clock, not the regular slot")
+        assert retry_at < regular_slot, (
+            "the retry clock must precede the parked regular slot")
 
 
 @pytest.mark.asyncio
