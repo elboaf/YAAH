@@ -2752,14 +2752,16 @@ async def _flush_inner(
         # save, so upserting into it and writing would REPLACE the
         # file with a snapshot missing the fresh pin (removing a first
         # pin or restoring the previous slot). Reread after the action
-        # succeeded, exactly like the BASE-save path does - a failed
-        # reread degrades to the stale snapshot (the pin survives in
-        # the file; the checkpoint write may still lag one write, the
-        # same best-effort discipline as every other ledger touch).
+        # succeeded, exactly like the BASE-save path does. On a FAILED
+        # reread the checkpoint write is skipped outright: a failed
+        # read returns {} (never raises OSError), and writing that
+        # empty ledger would erase the freshly banked pin anyway - the
+        # pin survives in the file and the next flush rereads it.
         try:
             ledger = read_ledger(api_base, preset)
-        except OSError as e:  # noqa: BLE001 - best-effort reread
+        except OSError as e:  # noqa: BLE001 - defensive; read_ledger swallows
             log.warning("slotcache: ledger reread failed: %s", e)
+            return
         ledger = _upsert_bin(ledger, entry)
         # Issue #963: keep the conv-bin set bounded (issue #953's disk
         # motivation). Prune BEFORE writing so a single atomic write both
