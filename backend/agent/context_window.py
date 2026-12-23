@@ -179,62 +179,169 @@ async def _from_llamacpp_router(api_base: str, api_key: str, model: str) -> int 
     /v1/models entries (status.args / status.preset); the --ctx-size value
     there is the loaded server's real n_ctx (#578). The /props endpoint on
     a router reports the ROUTER's n_ctx (0), not the models', so the
-    catalog is the only reliable source. Non-router bases (no status.args
-    shape) just miss; any failure means 'unknown'."""
+    catalog is the first source. Non-router bases (no status.args shape)
+    just miss; any failure means 'unknown'.
+
+    #1307: a status-less catalog entry (same flat shape #1304 lives on)
+    used to bail here and return None, so every window probe missed and
+    the compaction drip never fired proactively. Fallbacks below the
+    launch-args path, in order:
+
+    1. /slots -> the first slot's n_ctx: the per-slot window a single
+       request actually gets, the #1156 lesson read from the runtime.
+       First because it outranks any pool-level number: a server that
+       splits --ctx-size across --parallel slots reports the split here,
+       so no division is ever applied to it and it never double-applies.
+    2. meta.n_ctx on the /v1/models entry - the status-less shape carries
+       it; no --parallel division applies (it is a runtime value).
+    3. /props -> default_generation_settings.n_ctx, the router's
+       per-request default.
+
+    Any doubt -> None, never guess: a missing field falls through to the
+    next source, and the learned-from-rejection cache stays the backstop."""
     now = time.monotonic()
     key = _cache_key(api_base, model)
     if key in _router_cache and now - _router_cached_at.get(key, 0) < _SHOW_TTL:
         return _router_cache[key]
     result: int | None = None
+    meta_ctx: int | None = None
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        url = api_base.rstrip("/")
-        if not url.endswith("/models"):
-            url += "/models"
         async with httpx.AsyncClient(timeout=2.0) as client:
-            r = await client.get(
-                url,
-                headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
-            )
-        if r.status_code == 200:
-            payload = r.json()
-            # Shape-validate before field access (#579 review): a 200 with
-            # a JSON array or {"data": [null]} must read as 'unknown', not
-            # raise AttributeError past the except tuple.
-            entries = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(entries, list):
-                for entry in entries:
-                    if not isinstance(entry, dict) or entry.get("id") != model:
-                        continue
-                    status = entry.get("status")
-                    if not isinstance(status, dict):
+            url = api_base.rstrip("/")
+            if not url.endswith("/models"):
+                url += "/models"
+            r = await client.get(url, headers=headers)
+            if r.status_code == 200:
+                payload = r.json()
+                # Shape-validate before field access (#579 review): a 200 with
+                # a JSON array or {"data": [null]} must read as 'unknown', not
+                # raise AttributeError past the except tuple.
+                entries = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if not isinstance(entry, dict) or entry.get("id") != model:
+                            continue
+                        status = entry.get("status")
+                        if isinstance(status, dict):
+                            result = _ctx_size_from_argv(status.get("args"))
+                            if result is None:
+                                result = _ctx_size_from_ini(status.get("preset"))
+                            if result is not None:
+                                # #1156: --ctx-size is the TOTAL pool; --parallel N
+                                # splits it across N slots, so a single request runs
+                                # n_ctx = ctx-size / N. Slot count: argv first, the
+                                # preset body only when argv supplies NO applicable
+                                # value (an explicit --parallel 1 must win over a
+                                # preset), and 1 when neither has one - a server
+                                # without the flag runs a single slot.
+                                parallel = _parallel_from_argv(status.get("args"))
+                                if parallel is None:
+                                    parallel = _parallel_from_ini(status.get("preset"))
+                                result = _per_slot_ctx(result, parallel or 1)
+                        if result is None:
+                            # #1307 fallback 2: the status-less shape carries the
+                            # runtime n_ctx on meta (no division - it is not the
+                            # --ctx-size pool). Held back while /slots gets its
+                            # chance: the per-slot value outranks it (#1156).
+                            meta = entry.get("meta")
+                            if isinstance(meta, dict):
+                                meta_ctx = _positive_int(meta.get("n_ctx"))
                         break
-                    result = _ctx_size_from_argv(status.get("args"))
-                    if result is None:
-                        result = _ctx_size_from_ini(status.get("preset"))
-                    if result is not None:
-                        # #1156: --ctx-size is the TOTAL pool; --parallel N
-                        # splits it across N slots, so a single request runs
-                        # n_ctx = ctx-size / N. Slot count: argv first, the
-                        # preset body only when argv supplies NO applicable
-                        # value (an explicit --parallel 1 must win over a
-                        # preset), and 1 when neither has one - a server
-                        # without the flag runs a single slot.
-                        parallel = _parallel_from_argv(status.get("args"))
-                        if parallel is None:
-                            parallel = _parallel_from_ini(status.get("preset"))
-                        result = _per_slot_ctx(result, parallel or 1)
-                    break
+            if result is None:
+                # #1307 fallback 1: the per-slot value a single request
+                # actually gets. A non-router base answers 404/405 here and
+                # reads as a miss, as before.
+                result = _slots_n_ctx(await _get_json(client, _slots_url(api_base), headers))
+            if result is None:
+                result = meta_ctx
+            if result is None:
+                # #1307 fallback 3: the router's per-request default.
+                result = _props_n_ctx(await _get_json(client, _props_url(api_base), headers))
     except (httpx.HTTPError, ValueError, TypeError):
         result = None
     _router_cache[key] = result
     _router_cached_at[key] = now
     if result:
         log.info(
-            "context window for %s from router /v1/models args: %d (per-slot, #1156)",
+            "context window for %s from router probe: %d (per-slot, #1156/#1307)",
             model,
             result,
         )
     return result
+
+
+def _native_base(api_base: str) -> str:
+    """The server root behind an OpenAI-style base (strip a trailing
+    /v1[N]) - llama.cpp's server endpoints (/slots, /props) live at the
+    root, not under /v1. Mirrors _from_ollama's split('/v1')[0] rule."""
+    return api_base.split("/v1")[0]
+
+
+def _slots_url(api_base: str) -> str:
+    return _native_base(api_base).rstrip("/") + "/slots"
+
+
+def _props_url(api_base: str) -> str:
+    return _native_base(api_base).rstrip("/") + "/props"
+
+
+def _positive_int(value) -> int | None:
+    """A positive int out of a JSON value, or None. The never-guess
+    contract: garbage, zero, and negative all read as 'unknown'."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+async def _get_json(client: httpx.AsyncClient, url: str, headers: dict):
+    """GET a JSON body, or None on anything but a 200 with valid JSON
+    (#1307: a router-less base answers 404/405 and must read as a miss,
+    not raise past the caller's except tuple)."""
+    try:
+        r = await client.get(url, headers=headers)
+    except httpx.HTTPError:
+        return None
+    if r.status_code != 200:
+        return None
+    try:
+        return r.json()
+    except (ValueError, TypeError):
+        return None
+
+
+def _slots_n_ctx(payload) -> int | None:
+    """The per-slot n_ctx from a /slots payload (#1307): the window a
+    single request actually gets, the #1156 lesson read from the runtime.
+    The first slot with a positive n_ctx wins; a server that splits
+    --ctx-size across --parallel slots reports the split here, so no
+    pool-level division is ever applied to it."""
+    if not isinstance(payload, dict):
+        return None
+    slots = payload.get("slots")
+    if not isinstance(slots, list):
+        return None
+    for slot in slots:
+        if isinstance(slot, dict):
+            n = _positive_int(slot.get("n_ctx"))
+            if n is not None:
+                return n
+    return None
+
+
+def _props_n_ctx(payload) -> int | None:
+    """The router's default per-request window from a /props payload
+    (#1307, default_generation_settings.n_ctx). Last probe resort: it is
+    server-level, not model-level, so it only runs when the catalog entry
+    carried no window at all."""
+    if not isinstance(payload, dict):
+        return None
+    dgs = payload.get("default_generation_settings")
+    if not isinstance(dgs, dict):
+        return None
+    return _positive_int(dgs.get("n_ctx"))
 
 
 def _cache_key(api_base: str, model: str) -> str:
