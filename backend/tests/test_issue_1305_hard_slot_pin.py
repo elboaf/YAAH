@@ -415,3 +415,60 @@ async def test_action_without_conversation_id_banks_nothing(
         API.rstrip("/"), PRESET, 2, "save", filename="sys-x.bin",
     )
     assert sc._read_pin(API.rstrip("/"), PRESET, 5) is None
+
+@pytest.mark.asyncio
+async def test_flush_checkpoint_write_preserves_the_banked_pin(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1305 review: the successful save banks the target pin through
+    _slot_action's OWN ledger write. _flush_inner read the ledger
+    BEFORE the save; writing that stale snapshot back would erase the
+    fresh pin (or restore the previous slot). The checkpoint write now
+    rereads the ledger after the action, so the pin survives it."""
+    router = _Router()
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    led = tmp_path / "led.json"
+
+    # Seed: conv 42's old checkpoint (slot 3) and its OLD pin (slot 3).
+    sc._write_ledger(API.rstrip("/"), PRESET, {
+        "bins": [{
+            "file": sc.conv_bin_name(42), "kind": "turn",
+            "conversation_id": 42, "n_tokens": 900, "n_written": 900,
+            "boot": sc.boot_fingerprint(router.models["data"][0]),
+            "id_task_at_save": 5, "prompt_key": "old",
+            "slot_target": 3, "ts": 1,
+        }],
+        "pins": {"42": {"slot": 3, "ts": 1}},
+    })
+
+    # The turn ran on slot 2: the in-process memory (the gate's own
+    # action record for THIS conversation, THIS child) names it, and
+    # the slot's observed size matches the usage measurement, so the
+    # desk is attributable and the flush saves.
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    boot = sc.boot_fingerprint(router.models["data"][0])
+    sc._SLOT_STATE[key] = {
+        "boot": boot, "conversation_id": 42, "id_task": 5,
+        "prompt_key": None, "slot": 2,
+    }
+    router.slot[2]["n_prompt_tokens"] = 1234
+
+    await sc.flush(
+        model="", effort="", conversation_id=42, system_prompt=SP,
+        usage={"prompt_tokens": 1234}, tools=TOOLS, history=[],
+    )
+
+    assert _slots_of(router.posts) == ["2"], (
+        f"the flush must save on the conversation's desk (slot 2), "
+        f"got {router.posts}"
+    )
+    ledger = json.loads(led.read_text("utf-8"))
+    assert ledger["pins"]["42"]["slot"] == 2, (
+        "the checkpoint write must not clobber the pin the save just "
+        f"banked - got {ledger['pins']}"
+    )
+    entry = next(b for b in ledger["bins"]
+                 if b["file"] == sc.conv_bin_name(42))
+    assert entry["slot_target"] == 2 and entry["n_tokens"] == 900

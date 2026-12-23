@@ -2747,6 +2747,19 @@ async def _flush_inner(
         chain = chain_key_of(history)
         if chain is not None:
             entry["chain_key"], entry["chain_len"] = chain
+        # #1305 review: the save above BANKED the target pin through
+        # _slot_action's ledger write. `ledger` was read BEFORE the
+        # save, so upserting into it and writing would REPLACE the
+        # file with a snapshot missing the fresh pin (removing a first
+        # pin or restoring the previous slot). Reread after the action
+        # succeeded, exactly like the BASE-save path does - a failed
+        # reread degrades to the stale snapshot (the pin survives in
+        # the file; the checkpoint write may still lag one write, the
+        # same best-effort discipline as every other ledger touch).
+        try:
+            ledger = read_ledger(api_base, preset)
+        except OSError as e:  # noqa: BLE001 - best-effort reread
+            log.warning("slotcache: ledger reread failed: %s", e)
         ledger = _upsert_bin(ledger, entry)
         # Issue #963: keep the conv-bin set bounded (issue #953's disk
         # motivation). Prune BEFORE writing so a single atomic write both
