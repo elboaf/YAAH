@@ -1333,6 +1333,12 @@ async def test_admission_refusal_stays_owed_not_settled_ok(monkeypatch, tmp_path
     monkeypatch.setattr(sched, "get_retry_settings", lambda: (3, 5))
     sched._retry_state.pop(agent_row["id"], None)
     sched._pending_oneshots.discard(agent_row["id"])
+    # #1319 review round 2 (CodeRabbit): a competing run has claimed the
+    # conversation but NOT armed a tape - the reservation is skipped
+    # (own_buf None) and the identity check must not raise TypeError
+    # before the refusal branch schedules the retry.
+    loop.register_run_loop(conv)
+    sched._tape_buffers.pop(conv, None)
 
     outcome = await sched.fire_agent(await get_agent(agent_row["id"]))
     assert outcome == "started"
@@ -1360,6 +1366,7 @@ async def test_admission_refusal_stays_owed_not_settled_ok(monkeypatch, tmp_path
         "clock, not the regular slot")
     assert retry_at < regular_slot, (
         "the retry clock must precede the parked regular slot")
+    loop.unregister_run_loop(conv)
 
 
 @pytest.mark.asyncio

@@ -1696,8 +1696,12 @@ async def _run_and_settle(
         # #1319 review: identity-guarded settle - only THIS fire's buffer
         # is retired, so a refused fire (or any buffer a newer run
         # replaced) never flips a live run's running flag.
+        # #1319 review round 2 (CodeRabbit): own_buf is None when the
+        # reservation was skipped (a competing live tape) - the identity
+        # check must guard None first, or the settle raises TypeError
+        # before the refusal branch schedules the retry.
         with _tape_lock:
-            if _tape_buffers.get(conv_id) is own_buf:
+            if own_buf is not None and _tape_buffers.get(conv_id) is own_buf:
                 own_buf["running"] = False
                 own_buf["settled"] = True
 
