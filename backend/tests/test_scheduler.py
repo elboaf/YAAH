@@ -1677,6 +1677,12 @@ async def test_direct_fire_reservation_never_replaces_interactive_tape(
             "Never call set_goal; use `TodoRead()` to inspect the "
             "checklist.",
         ),
+        # Removing a withheld entry never rewrites a supported tool's
+        # annotation - a nested "()" inside it survives verbatim.
+        (
+            "You have tools: read_file (use helper()), set_goal, TodoRead.",
+            "You have tools: read_file (use helper()), TodoRead.",
+        ),
         (
             "set_goal is unavailable; use TodoRead to inspect the "
             "checklist.",
