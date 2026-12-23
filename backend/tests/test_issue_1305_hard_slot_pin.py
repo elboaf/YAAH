@@ -300,12 +300,11 @@ async def test_two_conversations_keep_own_slots_across_turns(
     )
 
     # --- Conv 77's gate: erase + restore must target slot 1. ---
-    # The in-process memory is SHARED per (api_base, preset) - it names
-    # the desk the LAST action touched (conv 42's slot 3), not this
-    # conversation's desk. A sibling gate must not be shadowed by the
-    # previous conversation's memory: clear it (what a real second
-    # worker/process start looks like) so conv 77 selects by its own pin.
-    sc.reset_state()
+    # NO reset_state() here: the in-process memory is SHARED per
+    # (api_base, preset) and still names conv 42's slot 3 from the gate
+    # above (consecutive gates, no restart). The memory belongs to
+    # another conversation, so it must NOT outrank conv 77's pin
+    # (#1305 review): conv 77 selects by its own pin (slot 1).
     router.posts.clear()
     await sc.gate(
         model="", effort="", conversation_id=77,

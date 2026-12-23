@@ -869,10 +869,23 @@ def _probe_pin(
     # The memory's trust boundary is the CURRENT child's boot
     # fingerprint: a child swap invalidates it (biggest-desk instead).
     # #1305: the ledger's pin sits between the two - after the
-    # in-process memory, before biggest-desk."""
+    # in-process memory, before biggest-desk. The memory is SHARED per
+    # (api_base, preset): it names the desk the LAST action touched,
+    # which may be a SIBLING conversation's desk. It outranks the pin
+    # only when it belongs to THIS conversation (conversation match);
+    # otherwise the selection falls to the pin, so a sibling's memory
+    # can never drag this conversation onto - and re-pin it on - a
+    # stranger's desk (#1305 review)."""
+    state = _SLOT_STATE.get(_state_key(api_base, preset))
+    if (
+        state is not None
+        and conversation_id is not None
+        and state.get("conversation_id") != conversation_id
+    ):
+        state = None
     slot = _select_slot(
         slots,
-        _SLOT_STATE.get(_state_key(api_base, preset)),
+        state,
         boot_fingerprint(entry),
         pin=(
             _read_pin(api_base, preset, conversation_id)
