@@ -1673,6 +1673,10 @@ async def test_direct_fire_reservation_never_replaces_interactive_tape(
             "Use set_followup for a return; use TodoRead for the checklist.",
         ),
         (
+            "Never call set_goal, use TodoRead instead.",
+            "Never call set_goal, use TodoRead instead.",
+        ),
+        (
             "set_goal is unavailable; use TodoRead to inspect the "
             "checklist.",
             "set_goal is unavailable; use TodoRead to inspect the checklist.",

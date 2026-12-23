@@ -1054,13 +1054,18 @@ _V1_ENTRY = _V1_NAME + r"(?: \([^()]*\))?"
 # A line that is ONLY a withheld entry (bullet dash optional) - nothing
 # else on the line but the entry and separators.
 _V1_ONLY_ENTRY_RE = re.compile(r"^[-*\u2022]?\s*" + _V1_ENTRY + r"\s*\.?\s*$")
-# An ENTRY occurrence: a comma-joined entry (with its separator), or a
-# standalone entry that is the WHOLE line content (bullet dash optional).
-# A standalone entry followed by more text is a mid-sentence MENTION
-# ("set_goal is unavailable; use TodoRead") and keeps its text.
+# An ENTRY occurrence is a LIST position, matched with its separator:
+#  - ", entry" before a list terminator (, . ; :) or end of line;
+#  - "entry, " at the HEAD of the join: line start, after ", ", or after
+#    a "tools:" label (the tools line's first entry);
+#  - a standalone entry that is the WHOLE line content (bullet dash
+#    optional).
+# A mid-sentence mention ("Never call set_goal, use TodoRead instead")
+# matches none of these and keeps its text - the executor guard is the
+# gate, not the prose.
 _V1_ENTRY_SUB_RE = re.compile(
     r"(?:,\s*" + _V1_ENTRY + r"(?=\s*[,.;:])"
-    r"|" + _V1_ENTRY + r"\s*,\s*"
+    r"|(?:(?<=^)|(?<=,\s)|(?<=tools:\s))" + _V1_ENTRY + r"\s*,\s*"
     r"|(?:(?<=^)|(?<=,\s))" + _V1_ENTRY + r"(?=\s*\.?\s*$))"
 )
 
