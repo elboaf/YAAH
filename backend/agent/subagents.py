@@ -455,7 +455,11 @@ def index_for_prompt() -> str:
 # ------------------------------------------------------------------ runner
 
 
-def _resolve_tools(defn: AgentDef, workspace: str | None = None) -> list[dict]:
+def _resolve_tools(
+    defn: AgentDef,
+    workspace: str | None = None,
+    v1_fixed_profile: bool = False,
+) -> list[dict]:
     """Tool schemas for a sub-agent: built-ins minus always-excluded and
     computer-use, then the definition's allow/deny lists applied.
 
@@ -463,12 +467,21 @@ def _resolve_tools(defn: AgentDef, workspace: str | None = None) -> list[dict]:
     workspace's OWN host (remote namespaced -> that host; otherwise the
     legacy active host / local machine) — the same resolution execute_tool
     uses, so the schemas and the prompt's env line can never describe two
-    different hosts."""
+    different hosts.
+
+    #1319 review: v1_fixed_profile withholds the timer tools too (the
+    goal tools are already in _ALWAYS_EXCLUDED) - the parent's v1 fire
+    cannot leak them back through delegation."""
     schemas = get_schemas(workspace=workspace)
+    withheld: set[str] = set()
+    if v1_fixed_profile:
+        from backend.agent.tools import TIMER_TOOLS
+
+        withheld = set(TIMER_TOOLS)
     allowed: dict[str, dict] = {}
     for s in schemas:
         n = s["function"]["name"]
-        if n in _ALWAYS_EXCLUDED:
+        if n in _ALWAYS_EXCLUDED or n in withheld:
             continue
         allowed[n] = s
     if defn.tools is not None:
@@ -483,6 +496,7 @@ def _sub_agent_system_prompt(
     workspace: str,
     workspace_notes: str = "",
     memory_workspace: str | None = None,
+    v1_fixed_profile: bool = False,
 ) -> str:
     """System prompt for a sub-agent run: its definition body plus the
     same environment grounding the parent gets (env line, workspace
@@ -517,7 +531,9 @@ def _sub_agent_system_prompt(
     # with. The only prose-only names are the shell line's annotations.
     from backend.agent.tools import tool_prose_list
 
-    resolved = _resolve_tools(defn, workspace=workspace)
+    resolved = _resolve_tools(
+        defn, workspace=workspace, v1_fixed_profile=v1_fixed_profile
+    )
     tools_ann = {"bash": "shell commands"}
     if host is not None and host.windows:
         tools_ann["powershell"] = "Windows PowerShell"
@@ -872,6 +888,10 @@ async def run_sub_agent(
     # #1262 review: the parent turn's timer chain depth - a delegated
     # set_followup must carry the parent's depth, never reset to 0.
     timer_depth: int = 0,
+    # #1319 review: the parent turn's v1 fixed profile - withholds the
+    # timer tools from the sub's schema selection and refuses any
+    # dispatched timer call at execute_tool (the parent's guard).
+    v1_fixed_profile: bool = False,
 ) -> dict:
     """Run one sub-agent to completion. Returns the tool-result dict for
     the parent: final message, status, and a transcript snapshot.
@@ -929,6 +949,10 @@ async def run_sub_agent(
                 # turn's chain depth (the funnel injects it only into
                 # set_followup).
                 timer_depth=timer_depth,
+                # #1319 review: the parent's v1 fixed profile refuses a
+                # delegated timer call at dispatch (the schema leg already
+                # withholds it - the guard is the twin).
+                v1_fixed_profile=v1_fixed_profile,
             )
         result = await execute(name, args, run_workspace)
         return result
@@ -940,11 +964,14 @@ async def run_sub_agent(
                 defn, workspace,
                 workspace_notes=workspace_notes,
                 memory_workspace=memory_workspace,
+                v1_fixed_profile=v1_fixed_profile,
             ),
         },
         {"role": "user", "content": prompt},
     ]
-    tools = _resolve_tools(defn, workspace=run_workspace)
+    tools = _resolve_tools(
+        defn, workspace=run_workspace, v1_fixed_profile=v1_fixed_profile
+    )
     loaded_skills: list[str] = []
     transcript: list[dict] = []
     # #1245: the sub's own billed spend — OpenRouter reports per-call
@@ -1354,6 +1381,12 @@ async def spawn_batch(
     # #1262 review: the parent turn's timer chain depth, handed to every
     # sub-agent of the batch (delegation must not reset the chain).
     timer_depth: int = 0,
+    # #1319 review: the parent turn's v1 fixed profile - a delegated run
+    # of a v1 scheduled fire applies the SAME tool restrictions (timer
+    # tools withheld from schema selection and refused at dispatch), so
+    # the profile cannot leak back through delegation. False by default:
+    # non-v1 delegations keep today's behavior.
+    v1_fixed_profile: bool = False,
 ) -> dict[str, dict]:
     """Run every spawn_agent call in one parent turn in parallel (capped
     by MAX_CONCURRENT via a semaphore). Returns {call_id: result}.
@@ -1449,6 +1482,8 @@ async def spawn_batch(
                 chat_scope=chat_scope,
                 # #1262 review: the parent's timer chain depth rides down.
                 timer_depth=timer_depth,
+                # #1319 review: the parent's v1 fixed profile rides down.
+                v1_fixed_profile=v1_fixed_profile,
             )
             if on_event:
                 on_event(

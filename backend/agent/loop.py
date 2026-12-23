@@ -1037,12 +1037,40 @@ _V1_DROP_PROSE = (
     "set_followup", "list_timers", "cancel_timer", "set_goal", "complete_goal",
 )
 
+# #1319 review: the withheld tools' names as they appear in a rendered
+# entry - the tools line carries bare names ("set_followup, list_timers")
+# and the annotation lines carry "name (" prefixes ("set_followup (schedule").
+# Both shapes must strip without taking the rest of the line with them.
+_V1_WITHHELD_NAMES_RE = re.compile(
+    r"(?:^|, )(" + "|".join(map(re.escape, _V1_DROP_PROSE)) + r")( \()?"
+)
+
+
+def _v1_strip_withheld(text: str) -> str:
+    """Remove every withheld tool NAME (with its optional ' (' annotation
+    opener) from one rendered string, then clean the separators a removal
+    leaves behind. The rest of the line ALWAYS survives - the tools line
+    names the supported tools too, so dropping the whole line took their
+    inventory with it (#1319 review)."""
+    stripped = _V1_WITHHELD_NAMES_RE.sub("", text)
+    # A comma-join entry removal can leave ", , " / leading ", " / ",." or
+    # a lone "," before the sentence end; collapse those.
+    stripped = re.sub(r",\s*,", ",", stripped)
+    stripped = re.sub(r"(^|,\s*),", r"\1", stripped)
+    stripped = stripped.replace(", .", ".").replace(",]", "]")
+    return stripped.rstrip()
+
 
 def _v1_prompt(prompt: str) -> str:
-    kept = [
-        line for line in prompt.splitlines()
-        if not any(name in line for name in _V1_DROP_PROSE)
-    ]
+    kept = []
+    for line in prompt.splitlines():
+        # Dedicated timer/goal guidance lines (a whole bullet about a
+        # withheld tool) drop entirely - they carry no other content.
+        if any(
+            name in line for name in _V1_DROP_PROSE
+        ) and _V1_WITHHELD_NAMES_RE.match(line.strip()):
+            continue
+        kept.append(_v1_strip_withheld(line))
     return chr(10).join(kept)
 
 
@@ -8472,6 +8500,11 @@ async def _run_agent_claimed(
                         # #383: this chat's pinned sub-agent scope — every
                         # delegation of the turn streams there ('' = auto).
                         chat_scope=subagent_scope,
+                        # #1319 review: the v1 fixed profile rides into
+                        # every delegation of the turn - a v1 scheduled
+                        # fire's sub-agents apply the same tool
+                        # restrictions (schema selection + executor guard).
+                        v1_fixed_profile=v1_fixed_profile,
                     )
                 )
 

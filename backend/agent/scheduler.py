@@ -846,13 +846,46 @@ async def produce_timer_fires() -> int:
                 timer["id"], target_id, event["id"], timer["depth"],
             )
             continue
+        # #1319 review: the note must not claim the target conversation is
+        # gone - the v1 retirement runs the agent directly, so the message
+        # is reason-neutral (no false "deleted, no action needed") while
+        # the cancellation itself stays the decision.
         await settle_timer(timer["id"], "cancelled")
-        await _note_target_gone(
+        await _note_timer_retired(
             timer, "target agent runs on the v1 direct-fire path (no inbox)")
         continue
     if fired:
         notify_arrival()
     return fired
+
+
+async def _note_timer_retired(timer: dict, reason: str) -> None:
+    """#1319 review: the v1 timer-retirement note. Same best-effort shape
+    as _note_target_gone, but the wording is reason-neutral: the target
+    conversation is NOT gone (the v1 fire path runs the agent directly),
+    so the creator is told the follow-up simply will not happen - never a
+    false 'the target conversation is gone, no action needed'."""
+    log.warning(
+        "timer %s retired: %s (creator %s)",
+        timer["id"], reason, timer["creator_agent_id"],
+    )
+    conv_id = 0
+    creator = await get_agent(timer["creator_agent_id"])
+    if creator:
+        conv_id = creator.get("conversation_id") or 0
+    if not conv_id:
+        return
+    try:
+        from backend.db.database import add_message
+
+        await add_message(
+            conv_id, "user",
+            f"[follow-up timer {timer['id']} cancelled: {reason}. "
+            "The scheduled follow-up will not run.]",
+            meta={"agent_prompt": True},
+        )
+    except Exception:  # noqa: BLE001 - the note is best-effort
+        log.exception("could not note timer retirement for timer %s", timer["id"])
 
 
 async def _note_target_gone(timer: dict, reason: str) -> None:
@@ -1378,6 +1411,26 @@ def _split_by_cap(claimed: list[dict]) -> tuple[list[int], list[int]]:
 
 # ---- firing -----------------------------------------------------------------
 
+# #1319 review: a busy one-shot press keeps its grant OUT of the retired
+# inbox (the v1 contract) - an in-memory set of agent ids whose one-shot
+# press is still owed because the conversation was mid-turn. The busy
+# postponement (~60s) is the re-pickup clock; for a PAUSED agent the tick
+# normally skips it, so _tick consumes the pending grants explicitly.
+_pending_oneshots: set[str] = set()
+
+
+def _scheduler_busy(conv_id: int) -> bool:
+    """Live check for the pending one-shot pickup: is this conversation's
+    run loop in flight? (Deferred import - loop pulls scheduler at module
+    level in places.)"""
+    from backend.agent import loop as loop_mod
+
+    try:
+        return loop_mod.agent_is_running(conv_id)
+    except Exception:  # noqa: BLE001 - a failed check keeps the grant owed
+        return True
+
+
 def _is_due(agent: dict, now: datetime) -> bool:
     if not agent.get("enabled") or not (agent.get("prompt") or "").strip():
         return False
@@ -1424,11 +1477,22 @@ async def fire_agent(
     parked = one_shot
     if loop_mod.agent_is_running(conv_id):
         # Postpone instead of losing the run to the per-conversation lock.
-        await _patch(
-            aid, next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
-            .isoformat(timespec="seconds")
-        )
+        if one_shot:
+            # #1319 review: a one-shot press must never move the recurring
+            # schedule (#199) - the route promises the one-shot leaves
+            # next_fire_at untouched. The grant stays owed (the pending
+            # set) and the postponement drives the RETRY clock only for an
+            # enabled agent, whose due tick re-picks it up; a paused agent
+            # keeps its parked slot exactly as it was and _tick consumes
+            # the pending grant directly when the conversation goes idle.
+            _pending_oneshots.add(aid)
+        else:
+            await _patch(
+                aid, next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
+                .isoformat(timespec="seconds")
+            )
         return "busy"
+    _pending_oneshots.discard(aid)
 
     now = datetime.now()
     state = _retry_state.get(aid)
@@ -1533,7 +1597,22 @@ async def _run_and_settle(
     from backend.agent.loop import run_agent
 
     ok, error_text = True, ""
-    _tape_buffers[conv_id] = {"seq": 0, "running": True, "events": []}
+    refused = False
+    # #1319 review: the fire reserves its tape buffer BEFORE run_agent
+    # (run_agent's rearm hands the driver the buffer object this run
+    # owns), so the reservation must carry the drain's ownership
+    # discipline: locked, sequence carried forward (a fresh zero seq
+    # would collide with the consumers' watermark and the hub cursor
+    # never rewinds), owner-stamped, and identity-guarded on append and
+    # settle - an unconditional assignment could replace a competing
+    # interactive run's live tape before this fire's claim even lands.
+    with _tape_lock:
+        _prev = _tape_buffers.get(conv_id)
+        own_buf = {
+            "seq": _prev["seq"] if _prev is not None else 0,
+            "running": True, "events": [], "owner": "scheduled",
+        }
+        _tape_buffers[conv_id] = own_buf
     try:
         async for line in run_agent(
             conv_id,
@@ -1572,23 +1651,46 @@ async def _run_and_settle(
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(event, dict):
-                _tape_append(conv_id, event)
-            if event.get("type") == "error" and event.get("fatal", True):
+            # #1319 review: ONE tape writer for a scheduled run - the
+            # claimed run_agent records and sequences its own events (it
+            # holds this same buffer object via rearm). A second append
+            # here would write every streamed event twice with different
+            # sequence numbers, and catch-up consumers cannot dedupe
+            # those copies. The scheduler only classifies the stream.
+            if event.get("type") == "error":
+                if not event.get("fatal", True):
+                    # #1319 review: a NON-fatal error is an admission
+                    # refusal (claim_refused / busy), not a completed run
+                    # (#243 posture): the fire is OWED, not settled. The
+                    # retry re-enters through the due tick like any other
+                    # failure, but is never charged as a failed attempt
+                    # (the refusal is not the agent's execution failing).
+                    refused = True
+                    continue
                 ok, error_text = False, str(event.get("message", "run failed"))
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
         ok, error_text = False, str(exc)
     finally:
-        if conv_id in _tape_buffers:
-            _tape_buffers[conv_id]["running"] = False
+        # #1319 review: identity-guarded settle - only THIS fire's buffer
+        # is retired, so a refused fire (or any buffer a newer run
+        # replaced) never flips a live run's running flag.
+        with _tape_lock:
+            if _tape_buffers.get(conv_id) is own_buf:
+                own_buf["running"] = False
+                own_buf["settled"] = True
 
     if one_shot:
         # #199: a one-shot's outcome never touches the schedule — no retry
         # slot, no roll-forward — the paused agent's parked next_fire_at
         # stays exactly as it was. Only the run bookkeeping settles.
         _retry_state.pop(aid, None)
+        if refused:
+            # #1319 review: the run never executed (admission refusal), so
+            # the grant stays owed - the busy postponement re-picks it up
+            # (enabled agent: due tick; paused agent: _tick's pending set).
+            _pending_oneshots.add(aid)
         status = "ok" if ok else ("error_quiet" if _is_rate_limit(error_text) else "error")
         log.info(
             "agent %s one-shot settled %s (source: %s)", aid, status,
@@ -1604,6 +1706,24 @@ async def _run_and_settle(
         # #1139: no retention trim for scheduled agents — every run stays.
         return
 
+    if refused:
+        # #1319 review: the run never EXECUTED (admission refusal - a
+        # remote edit lease or a competing turn won the claim after the
+        # busy check). Settling 'ok' with the schedule kept would drop
+        # the requested run silently: the fire stays OWED and re-enters
+        # through the due tick like any retry. A failure on the same
+        # stream is never charged as a failed attempt - the refusal is
+        # not the agent's execution failing.
+        log.info(
+            "agent %s fire refused after a fatal stream end (%s): owed, "
+            "not charged", aid, error_text,
+        )
+        await _patch(
+            aid,
+            last_finished_at=datetime.now().isoformat(timespec="seconds"),
+            last_status="ok",
+        )
+        return
     if not ok:
         log.warning("scheduled agent %s fire failed: %s", aid, error_text)
         state = _retry_state.get(aid)
@@ -1696,6 +1816,39 @@ async def _tick():
     for them."""
     now = datetime.now()
     reset_arrival()
+    # #1319 review: consume pending one-shot grants (a busy one-shot press
+    # whose conversation has gone idle). The due loop below must NOT pick
+    # them up - for a PAUSED agent _is_due refuses (the enabled gate is
+    # load-bearing) and for an enabled agent it would fire the RECURRING
+    # schedule instead of the one-shot grant. They run here, first, with
+    # one_shot=True (the schedule stays untouched per #199).
+    if _pending_oneshots:
+        agents_by_id = {a["id"]: a for a in await list_agents()}
+        convs_by_id = {
+            a["id"]: (a.get("conversation_id") or 0) for a in agents_by_id.values()
+        }
+        for aid in list(_pending_oneshots):
+            agent = agents_by_id.get(aid)
+            if agent is None:
+                _pending_oneshots.discard(aid)  # deleted while owed
+                continue
+            # #1319 review: only fire when the conversation is actually
+            # idle - a busy agent keeps its grant owed WITHOUT re-stamping
+            # the postponed slot (the busy branch of fire_agent leaves
+            # next_fire_at untouched for a one_shot, so a re-fire here
+            # would spin at tick rate).
+            conv = convs_by_id.get(aid) or 0
+            if conv and _scheduler_busy(conv):
+                continue
+            try:
+                outcome = await fire_agent(agent, one_shot=True)
+            except Exception:  # noqa: BLE001 — keep the tick alive
+                log.exception("failed to fire pending one-shot for agent %s", aid)
+                continue
+            if outcome == "started":
+                _pending_oneshots.discard(aid)
+            # 'busy' keeps the grant owed (fire_agent re-stamped the owed
+            # set); 'gone' disables the row - the grant dies with it.
     for agent in await list_agents():
         if not _is_due(agent, now):
             continue

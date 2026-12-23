@@ -1071,14 +1071,18 @@ async def test_one_shot_still_postpones_when_busy(fake_model, tmp_path):
     while not loop.agent_is_running(conv):
         await asyncio.sleep(0.05)
 
-    # #1314: a busy one-shot press POSTPONES - the direct fire answers
-    # 'busy' and the slot moves ~60s out (no lost run, no inbox event).
+    # #1319 review: a busy one-shot press NEVER moves the recurring
+    # schedule (#199) - the grant stays owed in the pending set and the
+    # slot is untouched (no busy postponement for a one_shot).
+    sched._pending_oneshots.discard(agent_row["id"])
     agent = await get_agent(agent_row["id"])
+    slot_before = agent["next_fire_at"]
     outcome = await sched.fire_agent(agent, one_shot=True)
     assert outcome == "busy"
+    assert agent_row["id"] in sched._pending_oneshots
     row = await get_agent(agent_row["id"])
-    assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now(), (
-        "the busy one-shot must postpone the slot")
+    assert row["next_fire_at"] == slot_before, (
+        "the busy one-shot must leave the recurring schedule untouched")
     hang.set()
 
     async def wait_settle():
@@ -1086,13 +1090,15 @@ async def test_one_shot_still_postpones_when_busy(fake_model, tmp_path):
             await asyncio.sleep(0.02)
 
     await asyncio.wait_for(wait_settle(), timeout=10)
-    # The postponed one-shot re-enters through the due tick like any fire.
-    await update_agent(agent_row["id"], {"next_fire_at": (
-        datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds")})
+    # The pending one-shot rides the tick's pending-grant pickup (the
+    # due loop would fire the RECURRING schedule instead).
     await sched._tick()
     await asyncio.wait_for(wait_settle(), timeout=10)
     row = await get_agent(agent_row["id"])
-    assert row["last_status"] == "ok", "the postponed one-shot must run once free"
+    assert row["last_status"] == "ok", "the pending one-shot must run once free"
+    assert agent_row["id"] not in sched._pending_oneshots
+    assert row["next_fire_at"] == slot_before, (
+        "the one-shot pickup must not advance the recurring schedule")
 
 
 @pytest.mark.asyncio
@@ -1295,3 +1301,149 @@ async def test_bare_fire_runs_in_the_tree_without_landing_settings(fake_model, t
     summary = _json.loads(summaries[-1]["content"])["file_changes"]
     assert summary["commit"] is None  # uncommitted: the agent chose not to
     assert "worktree" not in _json.dumps(summary)
+
+
+# ------------------------------------------- #1319 review round (CodeRabbit)
+
+
+@pytest.mark.asyncio
+async def test_admission_refusal_stays_owed_not_settled_ok(monkeypatch, tmp_path):
+    """#1319 review: a NON-fatal error event is an admission refusal, not
+    a completed run - the fire must NOT settle 'ok' with the schedule
+    kept; it stays owed for the due tick (retry posture, uncharged)."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv))
+    # A known due slot: the refusal must not roll it forward. The slot
+    # must be a FUTURE slot - fire_agent's regular-fire bookkeeping
+    # parks the NEXT computed slot in _retry_state and writes it, and
+    # the refusal settle must leave exactly that slot (no retry push,
+    # no roll).
+    due_slot = (datetime.now() - timedelta(minutes=1)).isoformat(
+        timespec="seconds")
+    await update_agent(agent_row["id"], {"next_fire_at": due_slot})
+
+    async def refuse_run(cid, prompt, workspace, **kw):
+        yield json.dumps({
+            "type": "error", "message": "a turn is already running in this "
+            "conversation", "fatal": False, "kind": "busy",
+        })
+
+    monkeypatch.setattr(loop, "run_agent", refuse_run)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (3, 5))
+    sched._retry_state.pop(agent_row["id"], None)
+    sched._pending_oneshots.discard(agent_row["id"])
+
+    outcome = await sched.fire_agent(await get_agent(agent_row["id"]))
+    assert outcome == "started"
+
+    async def wait_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_settle(), timeout=10)
+    row = await get_agent(agent_row["id"])
+    # The refused fire is not a failure (no false toast) and the regular
+    # schedule slot stays parked for the retry - not rolled forward.
+    assert row["last_status"] == "ok"
+    assert agent_row["id"] in sched._retry_state, (
+        "a refused fire must stay owed for the retry tick")
+    assert row["next_fire_at"] == (
+        sched._retry_state[agent_row["id"]]["scheduled_next"]), (
+        "a refused fire must keep the regular schedule slot, not a "
+        "retry push or a roll-forward")
+    assert agent_row["id"] in sched._retry_state, (
+        "a refused fire must stay owed for the retry tick")
+
+
+@pytest.mark.asyncio
+async def test_busy_paused_one_shot_stays_pending_until_idle(monkeypatch, tmp_path):
+    """#1319 review: a busy one_shot press of a PAUSED agent keeps the
+    recurring slot untouched and stays owed in the pending set; the tick
+    picks it up with one_shot=True when the conversation goes idle."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv, enabled=0))
+    past = (datetime.now() - timedelta(hours=1)).isoformat(timespec="seconds")
+    await update_agent(agent_row["id"], {"next_fire_at": past})
+    sched._retry_state.pop(agent_row["id"], None)
+
+    hang = asyncio.Event()
+
+    async def hang_chat(messages, tools=None, stream=True, model="", effort=""):
+        await hang.wait()
+        return FakeStream([{"type": "finish"}])
+
+    monkeypatch.setattr(loop.model_client, "chat", hang_chat)
+    # An interactive turn holds the conversation busy (the paused agent
+    # itself cannot be the busy holder - its own one_shot fire is the
+    # one under test; a one_shot fire ignores the enabled gate).
+    outcome = await sched.fire_agent(
+        await get_agent(agent_row["id"]), one_shot=True)
+    assert outcome == "started"
+    while not loop.agent_is_running(conv):
+        await asyncio.sleep(0.05)
+
+    sched._pending_oneshots.discard(agent_row["id"])
+    # The paused one-shot press lands busy: grant owed, slot untouched.
+    outcome = await sched.fire_agent(
+        await get_agent(agent_row["id"]), one_shot=True)
+    assert outcome == "busy"
+    assert agent_row["id"] in sched._pending_oneshots
+    row = await get_agent(agent_row["id"])
+    assert row["next_fire_at"] == past, (
+        "the busy one-shot must not resurrect or move the parked slot")
+
+    # The tick while still busy: the grant stays owed, no fire.
+    await sched._tick()
+    assert agent_row["id"] in sched._pending_oneshots
+
+    hang.set()
+
+    async def wait_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    # Wait for the interactive turn to release the conversation.
+    while loop.agent_is_running(conv):
+        await asyncio.sleep(0.05)
+    # The tick picks the pending grant up (the paused agent is otherwise
+    # invisible to the due loop - the enabled gate refuses it).
+    await sched._tick()
+    await asyncio.wait_for(wait_settle(), timeout=10)
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "ok"
+    assert row["enabled"] == 0, "the one-shot must not re-enable the agent"
+    assert agent_row["id"] not in sched._pending_oneshots
+
+
+@pytest.mark.asyncio
+async def test_v1_profile_withholds_timer_tools_from_delegation(tmp_path):
+    """#1319 review: the v1 fixed profile rides into delegation - a
+    sub-agent's schema selection withholds the timer tools (the goal
+    tools are already always-excluded), and the executor guard refuses a
+    delegated timer call with the same v1 error."""
+    from backend.agent.subagents import _resolve_tools, get_agent_def
+
+    defn = get_agent_def("general-purpose")
+    assert defn is not None
+    plain = {s["function"]["name"] for s in _resolve_tools(defn)}
+    v1 = {
+        s["function"]["name"]
+        for s in _resolve_tools(defn, v1_fixed_profile=True)
+    }
+    from backend.agent.tools import TIMER_TOOLS
+
+    assert set(TIMER_TOOLS) & plain, "sanity: timer tools exist un-profiled"
+    assert not (set(TIMER_TOOLS) & v1), (
+        "the v1 profile must withhold the timer tools from sub-agents")
+    assert plain - v1 <= set(TIMER_TOOLS)
+
+    # The executor leg: a delegated timer call refuses with the v1 note.
+    from backend.agent.tools import SET_FOLLOWUP_TOOL, execute_tool
+
+    res = await execute_tool(
+        SET_FOLLOWUP_TOOL, {"minutes": 30, "note": "x"}, str(tmp_path),
+        conversation_id=1, v1_fixed_profile=True,
+    )
+    assert "error" in res and "v1 scheduled agent" in res["error"]

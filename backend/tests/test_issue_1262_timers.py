@@ -187,6 +187,10 @@ async def test_due_timer_cancels_with_the_creator_note():
     messages = await get_messages(agent_row["conversation_id"])
     assert any("v1 direct-fire path" in (m.get("content") or "")
                for m in messages)
+    # #1319 review: the retirement note never claims the target
+    # conversation is gone - the agent's chat is alive (v1 direct fire).
+    assert not any("conversation is gone" in (m.get("content") or "")
+                   for m in messages)
 
 
 @pytest.mark.asyncio

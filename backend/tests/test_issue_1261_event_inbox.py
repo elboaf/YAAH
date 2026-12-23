@@ -247,6 +247,19 @@ async def test_busy_run_now_postpones_and_answers_queued(monkeypatch):
     rows = await get_agent_events(agent_row["id"])
     assert rows == []  # no inbox event for a created agent
 
+    # #1319 review: a busy ONE-SHOT press keeps the recurring schedule
+    # untouched (#199) and stays owed in the pending set instead.
+    sched._pending_oneshots.discard(agent_row["id"])
+    slot_before = (await get_agent(agent_row["id"]))["next_fire_at"]
+    outcome = await sched.fire_agent(await get_agent(agent_row["id"]),
+                                     one_shot=True)
+    assert outcome == "busy"
+    assert agent_row["id"] in sched._pending_oneshots
+    row = await get_agent(agent_row["id"])
+    assert row["next_fire_at"] == slot_before, (
+        "the busy one-shot must leave the recurring schedule untouched")
+    sched._pending_oneshots.discard(agent_row["id"])
+
     # The API returns ok + queued (never the 409).
     from httpx import ASGITransport, AsyncClient
 
