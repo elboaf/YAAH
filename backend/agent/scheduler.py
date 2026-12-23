@@ -1607,12 +1607,32 @@ async def _run_and_settle(
     # settle - an unconditional assignment could replace a competing
     # interactive run's live tape before this fire's claim even lands.
     with _tape_lock:
+        from backend.agent.loop import agent_is_running
+        # #1319 review round 2: the reservation must NOT replace a
+        # competing LIVE tape. run_agent's claim lands after this stamp
+        # (and after fire_agent's busy check), so an interactive run can
+        # claim and rearm its buffer inside that window - an
+        # unconditional assignment here would replace that live buffer
+        # before the fire's own claim is even refused. The drain's
+        # reservation carries the same guard: when the conversation is
+        # running or a live NON-scheduled buffer exists, this fire
+        # reserves NOTHING - its run_agent is refused on the claim (the
+        # refusal branch keeps the fire owed) and the winner's tape
+        # stays untouched.
         _prev = _tape_buffers.get(conv_id)
-        own_buf = {
-            "seq": _prev["seq"] if _prev is not None else 0,
-            "running": True, "events": [], "owner": "scheduled",
-        }
-        _tape_buffers[conv_id] = own_buf
+        _live_other = (
+            agent_is_running(conv_id)
+            or (_prev is not None and _prev.get("running")
+                and _prev.get("owner") != "scheduled")
+        )
+        if _live_other:
+            own_buf = None
+        else:
+            own_buf = {
+                "seq": _prev["seq"] if _prev is not None else 0,
+                "running": True, "events": [], "owner": "scheduled",
+            }
+            _tape_buffers[conv_id] = own_buf
     try:
         async for line in run_agent(
             conv_id,
@@ -1714,12 +1734,26 @@ async def _run_and_settle(
         # through the due tick like any retry. A failure on the same
         # stream is never charged as a failed attempt - the refusal is
         # not the agent's execution failing.
+        # #1319 review round 2: the retry re-enters through _tick's due
+        # SELECT, which reads next_fire_at - the regular slot parked at
+        # fire time is the NEXT computed slot, far in the future, so a
+        # plain _retry_state entry would leave the owed fire waiting
+        # until the regular slot. The due slot moves to the busy
+        # postponement horizon: a refusal is an admission problem (the
+        # conversation was mid-turn), not a failed execution, so the
+        # retry rides the SAME re-pickup clock the busy branch stamps
+        # (BUSY_RETRY_SECONDS) instead of consuming the failure backoff.
+        # The regular slot stays parked in _retry_state for the retry
+        # fire to reuse.
         log.info(
             "agent %s fire refused after a fatal stream end (%s): owed, "
             "not charged", aid, error_text,
         )
+        retry_at = (datetime.now() + timedelta(
+            seconds=BUSY_RETRY_SECONDS)).isoformat(timespec="seconds")
         await _patch(
             aid,
+            next_fire_at=retry_at,
             last_finished_at=datetime.now().isoformat(timespec="seconds"),
             last_status="ok",
         )

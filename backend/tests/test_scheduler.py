@@ -1343,17 +1343,23 @@ async def test_admission_refusal_stays_owed_not_settled_ok(monkeypatch, tmp_path
 
     await asyncio.wait_for(wait_settle(), timeout=10)
     row = await get_agent(agent_row["id"])
-    # The refused fire is not a failure (no false toast) and the regular
-    # schedule slot stays parked for the retry - not rolled forward.
+    # The refused fire is not a failure (no false toast).
     assert row["last_status"] == "ok"
     assert agent_row["id"] in sched._retry_state, (
         "a refused fire must stay owed for the retry tick")
-    assert row["next_fire_at"] == (
-        sched._retry_state[agent_row["id"]]["scheduled_next"]), (
-        "a refused fire must keep the regular schedule slot, not a "
-        "retry push or a roll-forward")
-    assert agent_row["id"] in sched._retry_state, (
-        "a refused fire must stay owed for the retry tick")
+    # #1319 review round 2: the due slot moves to the busy-postponement
+    # horizon - _tick selects agents by next_fire_at, so keeping the
+    # regular (far-future) slot would strand the owed fire until the
+    # regular slot. The regular slot itself stays parked in _retry_state.
+    retry_at = datetime.fromisoformat(row["next_fire_at"])
+    regular_slot = datetime.fromisoformat(
+        sched._retry_state[agent_row["id"]]["scheduled_next"])
+    horizon = datetime.now() + timedelta(seconds=sched.BUSY_RETRY_SECONDS)
+    assert retry_at <= horizon, (
+        "a refused fire must be due again on the busy-postponement "
+        "clock, not the regular slot")
+    assert retry_at < regular_slot, (
+        "the retry clock must precede the parked regular slot")
 
 
 @pytest.mark.asyncio
@@ -1447,3 +1453,158 @@ async def test_v1_profile_withholds_timer_tools_from_delegation(tmp_path):
         conversation_id=1, v1_fixed_profile=True,
     )
     assert "error" in res and "v1 scheduled agent" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_refused_regular_fire_retries_through_tick(monkeypatch, tmp_path):
+    """#1319 review round 2: the refused fire's retry must actually re-enter
+    through _tick - the due select reads next_fire_at, so the owed fire is
+    stamped onto the retry clock BEFORE the regular slot. A _tick driven
+    before that regular slot must re-fire the agent (the stub refuses again,
+    so the owed state simply persists - the re-fire IS the assertion)."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv))
+    sched._retry_state.pop(agent_row["id"], None)
+    sched._pending_oneshots.discard(agent_row["id"])
+
+    calls = []
+
+    async def refuse_run(cid, prompt, workspace, **kw):
+        calls.append(cid)
+        yield json.dumps({
+            "type": "error", "message": "busy conversation",
+            "fatal": False, "kind": "busy",
+        })
+
+    monkeypatch.setattr(loop, "run_agent", refuse_run)
+
+    # Fire 1: refused on admission - owed, retry clock stamped.
+    assert await sched.fire_agent(await get_agent(agent_row["id"])) == "started"
+
+    async def wait_settle():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_settle(), timeout=10)
+    assert len(calls) == 1
+    row = await get_agent(agent_row["id"])
+    assert agent_row["id"] in sched._retry_state
+    retry_at = datetime.fromisoformat(row["next_fire_at"])
+    regular_slot = datetime.fromisoformat(
+        sched._retry_state[agent_row["id"]]["scheduled_next"])
+    assert retry_at < regular_slot
+
+    # Fire 2: the tick's due select must pick the owed fire up BEFORE the
+    # regular slot. The retry clock (BUSY_RETRY_SECONDS) is in the
+    # future, so drive it due the way time would - the assertion is that
+    # the OWED state re-enters through the due select, not the regular
+    # slot. (A real tick 60s later reads exactly this slot.)
+    await update_agent(agent_row["id"], {
+        "next_fire_at": (datetime.now() - timedelta(seconds=1)
+                         ).isoformat(timespec="seconds")})
+    await sched._tick()
+    assert len(calls) == 2, (
+        "the refused fire must retry through _tick before the regular "
+        "slot, not wait for the regular slot")
+    await asyncio.wait_for(wait_settle(), timeout=10)
+    # Still owed and uncharged after the second refusal (attempts stay 0).
+    assert sched._retry_state[agent_row["id"]]["attempts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_direct_fire_reservation_never_replaces_interactive_tape(
+    monkeypatch, tmp_path
+):
+    """#1319 review round 2 (CodeRabbit re-check): an interactive run that
+    claims and arms its tape between the fire's busy check and the tape
+    reservation must NOT have its live tape replaced by the scheduled
+    stamp. The reservation carries the drain's guard: a live
+    NON-scheduled buffer (or a running conversation) means the fire
+    reserves nothing - it loses the claim, stays owed, and the winner's
+    tape keeps its identity, owner and sequence."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path), conversation_id=conv))
+    sched._retry_state.pop(agent_row["id"], None)
+    sched._pending_oneshots.discard(agent_row["id"])
+    sched._tape_buffers.pop(conv, None)
+
+    armed = {}
+    calls = []
+
+    async def refuse_run(cid, prompt, workspace, **kw):
+        calls.append(cid)
+        yield json.dumps({
+            "type": "error", "message": "a turn is already running in this "
+            "conversation", "fatal": False, "kind": "claim_refused",
+        })
+
+    # Phase 1 - the bot's exact race: the interactive winner claims and
+    # arms its tape BEFORE the scheduled reservation. The fire must
+    # reserve NOTHING: a live non-scheduled buffer means the winner's
+    # tape keeps its identity, owner and running flag.
+    own = sched.rearm_interactive_tape(conv, scheduled=False)
+    loop.register_run_loop(conv)
+    try:
+        monkeypatch.setattr(loop, "run_agent", refuse_run)
+        sched._retry_state.pop(agent_row["id"], None)
+        assert await sched.fire_agent(await get_agent(agent_row["id"])) == "started"
+
+        async def wait_settle():
+            while (await get_agent(agent_row["id"]))["last_status"] == "running":
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(wait_settle(), timeout=10)
+        assert len(calls) == 1, "the fire's run_agent ran (and was refused)"
+        assert sched._tape_buffers.get(conv) is own, (
+            "the scheduled reservation must not replace a live "
+            "non-scheduled buffer")
+        assert own["running"] is True and not own.get("settled"), (
+            "the refused fire's settle must not flip the live "
+            "interactive buffer")
+        assert own["owner"] == "interactive"
+        # The fire stayed owed, not settled-ok-with-schedule-kept.
+        assert agent_row["id"] in sched._retry_state
+    finally:
+        loop.unregister_run_loop(conv)
+        own["running"] = False
+        own["settled"] = True
+
+    # Phase 2 - the same race seen from the fire's side: the fire stamps
+    # first (conversation idle), then the interactive winner claims and
+    # rearms inside the window. The rearm retires the fire's scheduled
+    # stamp (a live scheduled buffer at an interactive rearm is a lost
+    # race - round 13) and the winner's buffer holds the map. The stub
+    # rearms inside run_agent, like the claimed body does.
+    calls.clear()
+    armed.clear()
+    stamps = []
+
+    async def rearm_then_refuse(cid, prompt, workspace, **kw):
+        calls.append(cid)
+        stamps.append(dict(sched._tape_buffers.get(conv) or {}))
+        armed["buf"] = sched.rearm_interactive_tape(cid, scheduled=False)
+        yield json.dumps({
+            "type": "error", "message": "busy conversation",
+            "fatal": False, "kind": "busy",
+        })
+
+    monkeypatch.setattr(loop, "run_agent", rearm_then_refuse)
+    sched._retry_state.pop(agent_row["id"], None)
+    sched._tape_buffers.pop(conv, None)
+    assert await sched.fire_agent(await get_agent(agent_row["id"])) == "started"
+    await asyncio.wait_for(wait_settle(), timeout=10)
+    own2 = armed["buf"]
+    assert own2["owner"] == "interactive"
+    assert sched._tape_buffers.get(conv) is own2, (
+        "the winner's buffer holds the map after its rearm")
+    # The fire DID stamp before its run_agent ran (the race window is
+    # real): the pre-rearm snapshot shows the scheduled stamp.
+    assert stamps and stamps[0].get("owner") == "scheduled", (
+        "the fire reserves its tape before run_agent claims")
+    # The rearm retired that stamp and armed its own; the fire's
+    # identity-guarded settle must not flip the winner's live buffer.
+    assert stamps[0]["running"] is True
+    assert own2["running"] is True and not own2.get("settled"), (
+        "the fire's settle must not flip the winner's live buffer")
