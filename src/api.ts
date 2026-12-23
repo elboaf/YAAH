@@ -1170,7 +1170,7 @@ export const runAgentNow = (
   ]
     .filter(Boolean)
     .join('&')
-  return api<{ ok: boolean; queued?: boolean }>(
+  return api<{ ok: boolean; queued?: boolean; paused?: boolean }>(
     `/api/agents/${encodeURIComponent(id)}/run${qs ? `?${qs}` : ''}`,
     { method: 'POST' },
   )

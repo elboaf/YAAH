@@ -260,7 +260,8 @@ async def test_busy_run_now_postpones_and_answers_queued(monkeypatch):
         "the busy one-shot must leave the recurring schedule untouched")
     sched._pending_oneshots.discard(agent_row["id"])
 
-    # The API returns ok + queued (never the 409).
+    # The API returns ok + queued (never the 409), with the paused flag
+    # honest (#1319 review: an enabled agent's queued fire is NOT paused).
     from httpx import ASGITransport, AsyncClient
 
     from backend.main import app
@@ -270,6 +271,7 @@ async def test_busy_run_now_postpones_and_answers_queued(monkeypatch):
         assert r.status_code == 200
         body = r.json()
         assert body["ok"] is True and body["queued"] is True
+        assert body["paused"] is False
 
 
 # ---------------------------------------------------------------- wake bridge

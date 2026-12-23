@@ -4678,9 +4678,14 @@ export function ConversationList({
     runAgentNow(a.id, { oneShot: a.enabled === false })
       .then((res) => {
         if (res?.queued) {
+          // #1319 review: a paused agent's queued one-shot is owed and
+          // picked up by the scheduler tick when the turn ends - never
+          // claim "starts when it finishes" for a paused schedule.
           setNotice({
             title: `"${a.name}" queued`,
-            message: 'The agent is mid-turn - the run is queued and starts when it finishes.',
+            message: res.paused
+              ? 'The agent is mid-turn - the paused agent\u2019s run stays queued and the scheduler picks it up when the turn ends.'
+              : 'The agent is mid-turn - the run is queued and starts when it finishes.',
           })
         }
         return refreshAgents()
@@ -6634,10 +6639,13 @@ export function AgentsDialog({
         oneShot: a.enabled === false,
       })
       if (res?.queued) {
+        // #1319 review: same paused-agent wording as the sidebar bolt.
         pushToast({
           kind: 'info',
           title: `"${a.name}" queued`,
-          body: 'The agent is mid-turn - the run is queued and starts when it finishes.',
+          body: res.paused
+            ? 'The agent is mid-turn - the paused agent\u2019s run stays queued and the scheduler picks it up when the turn ends.'
+            : 'The agent is mid-turn - the run is queued and starts when it finishes.',
         })
       }
       await refreshAgents()

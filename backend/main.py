@@ -3220,7 +3220,15 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
         raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
     # 'busy' keeps the queued posture (the slot was postponed ~60s, not
     # lost); 'started' is an immediate fire.
-    return {"ok": True, "queued": outcome == "busy"}
+    # #1319 review: a PAUSED agent's queued one-shot is picked up by the
+    # scheduler tick (the enabled gate hides it from the due loop), so
+    # the queued toast must not promise "starts when it finishes" for it
+    # - the paused flag lets the UI say the truth.
+    return {
+        "ok": True,
+        "queued": outcome == "busy",
+        "paused": outcome == "busy" and not agent.get("enabled"),
+    }
 
 
 class InstructionBody(BaseModel):
