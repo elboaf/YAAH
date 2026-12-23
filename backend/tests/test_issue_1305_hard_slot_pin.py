@@ -1,0 +1,418 @@
+"""Issue #1305: hard-pin each conversation to a dedicated slot.
+
+The slotcache's slot selection was soft (#1148): in-process memory when
+it is boot-valid, otherwise the biggest-desk guess - which can land a
+conversation on a SIBLING's desk. This issue makes the address stable:
+every successful slot action (save/restore) banks the targeted desk as
+the conversation's PIN in the ledger; the probe selects the pinned desk
+(when idle) before falling back to biggest-desk. The pin lives in the
+ledger file, so it survives a backend restart, and it only names a desk
+that exists in the observed snapshot, so a re-spawned child with fewer
+slots never targets a phantom.
+
+Occupied-pin policy (documented in _select_slot, tested here): a busy
+pin desk is left alone - the selection degrades to the biggest idle desk
+exactly like a missing pin. Evicting a sibling's mid-flight state is
+destructive and never happens silently.
+
+No network: every server touch is faked (same discipline as
+test_issue_1148_slotcache_targeting.py).
+"""
+
+import json
+
+import pytest
+
+from backend.agent import slotcache as sc
+
+TOOLS = [{"type": "function", "function": {"name": "bash"}}]
+
+API = "http://h:8080/v1"
+PRESET = "x4.m"
+SP = "S" * 2000
+
+
+class _FakeResp:
+    """Minimal httpx-response stand-in (same shape as the #1148 file's)."""
+
+    def __init__(self, status_code, payload=None):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+def _models_payload():
+    return {
+        "data": [
+            {
+                "id": "x4.m",
+                "status": {"value": "loaded", "args": ["--port", "1"]},
+            }
+        ]
+    }
+
+
+def _slots_4(id_task=5, n_prompts=(309, 55936, 800, 21)):
+    return [
+        {"id": i, "is_processing": False, "id_task": id_task,
+         "n_prompt_tokens": n}
+        for i, n in enumerate(n_prompts)
+    ]
+
+
+class _Router:
+    """Scriptable stand-in for a 4-slot router: serves canned slot
+    snapshots, records every action POST (url + filename), bumps only
+    the targeted slot's id_task (same discipline as #1148's fake)."""
+
+    def __init__(self, n_slots=4):
+        self.models = _models_payload()
+        self.slot = _slots_4()
+        self.posts: list[tuple[str, str]] = []
+        self.n_saved = 120
+        self.n_slots = n_slots
+
+    async def get(self, url, **kw):
+        if "/v1/models" in url:
+            return _FakeResp(200, self.models)
+        if "/slots?" in url:
+            return _FakeResp(200, self.slot)
+        return _FakeResp(404)
+
+    async def post(self, url, json=None, **kw):
+        fname = (json or {}).get("filename", "")
+        self.posts.append((url, fname))
+        target = int(url.split("/slots/")[1].split("?")[0])
+        self.slot = [
+            dict(s, id_task=(s.get("id_task") or 0) + 1)
+            if s.get("id") == target else dict(s)
+            for s in self.slot
+        ]
+        return _FakeResp(200, {"id_slot": target, "n_saved": self.n_saved,
+                               "n_written": 4096})
+
+    def install(self, monkeypatch):
+        async def _get(base, path, timeout, api_key=None):
+            resp = await self.get(f"{base}{path}")
+            if resp.status_code != 200:
+                raise sc._Degraded(f"HTTP {resp.status_code} for {path}")
+            return resp.json()
+
+        async def _post(base, id_slot, action, model, filename="",
+                        api_key=None):
+            resp = await self.post(
+                f"{base}/slots/{id_slot}?action={action}",
+                json={"model": model, "filename": filename},
+            )
+            if resp.status_code != 200:
+                raise sc._Degraded(f"HTTP {resp.status_code} for {action}")
+            return resp.json()
+
+        monkeypatch.setattr(sc, "_get_json", _get)
+        monkeypatch.setattr(sc, "_post_action", _post)
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    sc.reset_state()
+    yield
+    sc.reset_state()
+
+
+@pytest.fixture
+def router_cfg(monkeypatch):
+    cfg = {
+        "api_base": API,
+        "api_key": "",
+        "model": PRESET,
+        "reasoning_effort": "",
+        "active_provider": "llamacpp",
+        "providers": {
+            "llamacpp": {"api_base": API, "api_key": "", "model": PRESET}
+        },
+    }
+    monkeypatch.setattr("backend.agent.config.load_config", lambda: cfg)
+    monkeypatch.setattr("backend.agent.model_client.load_config", lambda: cfg)
+
+
+def _actions(posts):
+    return [u.split("action=")[1] for u, _ in posts]
+
+
+def _slots_of(posts):
+    return [u.split("/slots/")[1].split("?")[0] for u, _ in posts]
+
+
+# ---------------------------------------------------------------------------
+# Pure selection: the pin sits between the memory and biggest-desk
+# ---------------------------------------------------------------------------
+
+
+def test_select_slot_pin_wins_over_biggest_desk():
+    """The pin outranks biggest-desk: the conversation's desk is its
+    own address, not the desk with the most tokens on it."""
+    slots = _slots_4()
+    # Pin slot 3 (21 tokens - the SMALLEST desk); slot 1 is biggest.
+    assert sc._select_slot(slots, None, "", pin=3)["id"] == 3
+
+
+def test_select_slot_memory_still_outranks_pin():
+    """A boot-valid in-process memory is the FRESHER observation and
+    still wins over the pin."""
+    slots = _slots_4()
+    state = {"boot": "bootA", "slot": 2}
+    assert sc._select_slot(slots, state, "bootA", pin=3)["id"] == 2
+
+
+def test_select_slot_busy_pin_degrades_to_biggest_desk():
+    """Occupied-pin policy: the pinned desk is mid-task (a sibling's
+    completion is in flight). It is NOT evicted and NOT waited on - the
+    selection degrades to the biggest idle desk, exactly like a missing
+    pin."""
+    slots = _slots_4()
+    slots[3]["is_processing"] = True
+    assert sc._select_slot(slots, None, "", pin=3)["id"] == 1
+
+
+def test_select_slot_missing_pin_desk_degrades():
+    """A pin naming a desk the child does not have (re-spawned with
+    fewer slots) is ignored - never a phantom target."""
+    slots = _slots_4(n_prompts=(309, 55936))  # only slots 0-1 exist
+    assert sc._select_slot(slots, None, "", pin=3)["id"] == 1
+
+
+def test_select_slot_no_pin_anything_falls_back():
+    """pin=None keeps the pre-#1305 behavior (biggest-desk)."""
+    slots = _slots_4()
+    assert sc._select_slot(slots, None, "")["id"] == 1
+    assert sc._select_slot(slots, None, "", pin=None)["id"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Bank/read round trip (pure ledger, no HTTP)
+# ---------------------------------------------------------------------------
+
+
+def test_bank_and_read_pin_round_trip(monkeypatch, tmp_path):
+    path = tmp_path / "led.json"
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: path)
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) is None
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 3
+    # Re-banking the SAME desk is a no-op (no rewrite churn)...
+    before = path.read_text("utf-8")
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+    assert path.read_text("utf-8") == before
+    # ...but a move re-banks (the pin tracks the conversation's home).
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 1)
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 1
+
+
+def test_pin_survives_a_backend_restart(monkeypatch, tmp_path):
+    """The pin lives in the ledger FILE: clearing the in-process state
+    (a backend restart) does not lose it."""
+    path = tmp_path / "led.json"
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: path)
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 2)
+    sc.reset_state()
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 2
+
+
+def test_read_pin_tolerates_malformed_shapes(monkeypatch, tmp_path):
+    path = tmp_path / "led.json"
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: path)
+    path.write_text(json.dumps({"pins": "nope"}), "utf-8")
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) is None
+    path.write_text(
+        json.dumps({"pins": {"42": {"slot": "3"}}}), "utf-8",
+    )
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 3  # str digit ok
+    path.write_text(json.dumps({"pins": {"42": "junk"}}), "utf-8")
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) is None
+
+
+def test_bank_pin_write_failure_never_raises(monkeypatch, tmp_path, caplog):
+    """Best-effort by contract: an unwritable ledger path degrades to a
+    warning, never an exception (the turn must not break)."""
+    def _boom(a, m):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(sc, "_ledger_path", _boom)
+    with caplog.at_level("WARNING", logger="backend.agent.slotcache"):
+        sc._bank_pin(API.rstrip("/"), PRESET, 42, 1)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# The gate: two conversations keep their own desks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_two_conversations_keep_own_slots_across_turns(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """THE acceptance criterion: two conversations on a 4-slot router
+    each keep their own desk. Conv 42 banks slot 3 through its own
+    bootstrap; conv 77 banks slot 1 (biggest-desk attribution); after a
+    simulated backend restart (memory cleared), conv 42's next gate
+    restores onto slot 3 - not onto slot 1 (biggest-desk), which is the
+    sibling's desk."""
+    router = _Router()
+    router.n_saved = 900  # a BASE-sized save, distinct from conv bins
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # Seed a BASE bin so conv 42's gate takes the RESTORE path (the
+    # interesting one): the pin must direct the restore.
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    sc._write_ledger(API.rstrip("/"), PRESET, {
+        "bins": [dict(
+            file=base_name, kind="base", n_tokens=900, n_written=900,
+            boot=sc.boot_fingerprint(router.models["data"][0]),
+            id_task_at_save=5, prompt_key=base_name, ts=1,
+        )],
+    })
+
+    hist42 = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i} " * 20}
+        for i in range(8)
+    ]
+    # Conv 42 is pinned to slot 3 (its desk, the smallest one).
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+    # Conv 77 is pinned to slot 1 (the biggest desk).
+    sc._bank_pin(API.rstrip("/"), PRESET, 77, 1)
+
+    key = sc._state_key(API.rstrip("/"), PRESET)
+
+    # --- Conv 42's gate: erase + restore must target slot 3. ---
+    router.posts.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=hist42,
+    )
+    assert _actions(router.posts) == ["erase", "restore"], router.posts
+    assert _slots_of(router.posts) == ["3", "3"], (
+        f"conv 42's erase + restore must both target ITS pin (slot 3), "
+        f"got {router.posts}"
+    )
+
+    # --- Conv 77's gate: erase + restore must target slot 1. ---
+    # The in-process memory is SHARED per (api_base, preset) - it names
+    # the desk the LAST action touched (conv 42's slot 3), not this
+    # conversation's desk. A sibling gate must not be shadowed by the
+    # previous conversation's memory: clear it (what a real second
+    # worker/process start looks like) so conv 77 selects by its own pin.
+    sc.reset_state()
+    router.posts.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=77,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=hist42,
+    )
+    assert _actions(router.posts) == ["erase", "restore"], router.posts
+    assert _slots_of(router.posts) == ["1", "1"], (
+        f"conv 77's erase + restore must both target ITS pin (slot 1), "
+        f"got {router.posts}"
+    )
+
+    # --- Backend restart: the in-process memory dies. ---
+    sc.reset_state()
+    assert key not in sc._SLOT_STATE
+
+    # --- Conv 42's next gate still lands on slot 3, never slot 1. ---
+    router.posts.clear()
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=hist42,
+    )
+    assert _actions(router.posts) == ["erase", "restore"], router.posts
+    assert _slots_of(router.posts) == ["3", "3"], (
+        f"after a restart conv 42 must restore from the LEDGER pin "
+        f"(slot 3), not biggest-desk (slot 1 - the sibling's), "
+        f"got {router.posts}"
+    )
+    # The ledger still carries both pins, unmoved.
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert ledger["pins"]["42"]["slot"] == 3
+    assert ledger["pins"]["77"]["slot"] == 1
+
+
+@pytest.mark.asyncio
+async def test_gate_occupied_pin_falls_back_not_evicts(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """The pinned desk is mid-task: the gate must NOT erase/restore on
+    it (eviction of a sibling's in-flight state) - it degrades to the
+    biggest idle desk instead."""
+    router = _Router()
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    sc._write_ledger(API.rstrip("/"), PRESET, {
+        "bins": [dict(
+            file=base_name, kind="base", n_tokens=900, n_written=900,
+            boot=sc.boot_fingerprint(router.models["data"][0]),
+            id_task_at_save=5, prompt_key=base_name, ts=1,
+        )],
+    })
+    # Conv 42 pinned to slot 3, but slot 3 is BUSY (sibling in flight).
+    router.slot = _slots_4()
+    router.slot[3]["is_processing"] = True
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    hist = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i} " * 20}
+        for i in range(8)
+    ]
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=hist,
+    )
+    assert _slots_of(router.posts) == ["1", "1"], (
+        f"a busy pin desk must never be touched; the gate degrades to "
+        f"biggest-desk (slot 1) for both the erase and the restore, "
+        f"got {router.posts}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_slot_action_banks_pin_on_every_action(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Every successful save/restore banks its target desk as the pin -
+    the pin tracks the conversation's real home, not a one-time choice."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    await sc._slot_action(
+        API.rstrip("/"), PRESET, 2, "save", filename="conv-5.bin",
+        conversation_id=5,
+    )
+    assert sc._read_pin(API.rstrip("/"), PRESET, 5) == 2
+    # A later action on another desk moves the pin.
+    await sc._slot_action(
+        API.rstrip("/"), PRESET, 0, "restore", filename="conv-5.bin",
+        conversation_id=5,
+    )
+    assert sc._read_pin(API.rstrip("/"), PRESET, 5) == 0
+
+
+@pytest.mark.asyncio
+async def test_action_without_conversation_id_banks_nothing(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """An action with no conversation_id (a persona-wide call) banks no
+    pin - the pin is per-conversation, never global."""
+    router = _Router()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    await sc._slot_action(
+        API.rstrip("/"), PRESET, 2, "save", filename="sys-x.bin",
+    )
+    assert sc._read_pin(API.rstrip("/"), PRESET, 5) is None

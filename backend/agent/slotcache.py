@@ -240,6 +240,68 @@ def _ledger_path(api_base: str, model: str) -> Path:
     return root / "slotcache" / _slug(api_base) / f"{_slug(model)}.json"
 
 
+def _bank_pin(api_base: str, model: str, conversation_id: int,
+              slot_id: int) -> None:
+    """Issue #1305: record the conversation's HARD PIN in the ledger.
+
+    The pin is the slot the conversation's last successful slot action
+    (save/restore) targeted. Every gate that lands an action on a desk
+    re-banks it, so the pin tracks the conversation's real home; the
+    next gate's probe selects the pinned desk (when idle) instead of
+    guessing with biggest-desk - and because the pin lives in the
+    ledger file it survives a backend restart.
+
+    The pin dies with a server boot change on its own: a boot swap
+    invalidates the in-process memory (boot fingerprint), and a pin
+    recorded while the router showed a DIFFERENT slot count names a
+    desk that may no longer exist - the probe ignores a pin outside the
+    observed snapshot's id range, so a re-spawned child with fewer
+    slots never targets a phantom desk. Bins are per-boot on the
+    router's disk; the pin only names the desk, never the bin, so a
+    stale pin can at worst misdirect a restore onto a desk holding a
+    sibling's leftovers - and the erase-then-restore path bounds that
+    damage to one cold prefill (the sibling's bin is untouched on the
+    router's disk).
+
+    Best-effort by contract: a ledger write failure never breaks the
+    turn (same discipline as every other ledger touch in this module)."""
+    try:
+        ledger = read_ledger(api_base, model)
+        pins = ledger.get("pins")
+        if not isinstance(pins, dict):
+            pins = {}
+        entry = pins.get(str(conversation_id))
+        if isinstance(entry, dict) and entry.get("slot") == slot_id:
+            return  # already pinned here - no rewrite churn
+        pins[str(conversation_id)] = {"slot": slot_id, "ts": time.time()}
+        ledger = dict(ledger)
+        ledger["pins"] = pins
+        _write_ledger(api_base, model, ledger)
+    except OSError as e:  # noqa: BLE001 - best-effort, never fatal
+        log.warning("slotcache: pin ledger write failed: %s", e)
+
+
+def _read_pin(api_base: str, model: str, conversation_id: int) -> int | None:
+    """Issue #1305: the conversation's pin, or None when absent/malformed.
+    Read-only and cheap; a failed read degrades to None (no pin, no harm)."""
+    try:
+        ledger = read_ledger(api_base, model)
+    except Exception:  # noqa: BLE001 - a pin read never raises
+        return None
+    pins = ledger.get("pins")
+    if not isinstance(pins, dict):
+        return None
+    entry = pins.get(str(conversation_id))
+    if not isinstance(entry, dict):
+        return None
+    slot = entry.get("slot")
+    if isinstance(slot, int):
+        return slot
+    if isinstance(slot, str) and slot.isdigit():
+        return int(slot)
+    return None
+
+
 def read_ledger(api_base: str, model: str) -> dict:
     """Read the persona's ledger. Issue #1122: a ledger that fails to
     parse is QUARANTINED, not silently replaced. The old reader returned
@@ -726,11 +788,11 @@ async def _post_action(base: str, id_slot: int, action: str, model: str,
     return data
 
 
-async def _probe(api_base: str, preset: str, api_key: str | None = None):
-    """/v1/models + /slots, with the unloaded-model hang avoidance: the
-    router's /slots never autoloads and HANGS on an unloaded preset, so
-    /v1/models is consulted first and an unloaded model degrades before
-    the /slots call (issue #557 item 4)."""
+async def _probe(api_base: str, preset: str, api_key: str | None = None,
+                 conversation_id: int | None = None):
+    """One probe round: /v1/models + /slots, with the unloaded-model
+    hang avoidance (issue #557 item 4). ``conversation_id`` threads the
+    #1305 pin into the slot selection (see ``_probe_pin``)."""
     # The ROUTER surface, not the OpenAI-style api_base: /v1/models and
     # /slots live at the root, so an api_base of http://host:8080/v1 must
     # not be prepended again (round-3 review: the doubled /v1/v1/ prefix
@@ -782,9 +844,20 @@ async def _probe(api_base: str, preset: str, api_key: str | None = None):
     slots = [s for s in snapshot if isinstance(s, dict)]
     if not slots:
         return None
-    # The full snapshot rides along: callers that target an explicit
-    # slot need to verify that slot against the SAME observation
-    # (#1148 review round 2 - _record_post_task).
+    return _probe_pin(
+        api_base, preset, entry, slots, conversation_id, api_key=api_key,
+    )
+
+
+def _probe_pin(
+    api_base: str, preset: str, entry: dict, slots: list,
+    conversation_id: int | None, api_key: str | None = None,
+):
+    """Resolve the probe's slot selection (#1148, #1305).
+
+    The full snapshot rides along: callers that target an explicit
+    slot need to verify that slot against the SAME observation
+    (#1148 review round 2 - _record_post_task).
     # #1148: the conversation's slot, not snapshot[0]. On a --parallel 2
     # child /slots returns every slot and the router parks requests
     # wherever it likes (the small aux completions land on slot 0, the
@@ -795,10 +868,16 @@ async def _probe(api_base: str, preset: str, api_key: str | None = None):
     # growth-gate), so it must be the conversation's slot, not slot 0.
     # The memory's trust boundary is the CURRENT child's boot
     # fingerprint: a child swap invalidates it (biggest-desk instead).
+    # #1305: the ledger's pin sits between the two - after the
+    # in-process memory, before biggest-desk."""
     slot = _select_slot(
         slots,
         _SLOT_STATE.get(_state_key(api_base, preset)),
         boot_fingerprint(entry),
+        pin=(
+            _read_pin(api_base, preset, conversation_id)
+            if conversation_id is not None else None
+        ),
     )
     if slot is None:
         # Every slot of the child is mid-task: probing now would read a
@@ -809,14 +888,25 @@ async def _probe(api_base: str, preset: str, api_key: str | None = None):
 
 def _select_slot(
     slots: list, state: dict | None, boot_now: str | None = "",
+    pin: int | None = None,
 ) -> dict | None:
-    """Pick the slot the conversation owns (#1148).
+    """Pick the slot the conversation owns (#1148, #1305).
 
     1. The in-process memory (the slot the last save/restore observed)
        while it is valid: the record's boot fingerprint must match the
        CURRENT child (``boot_now`` - a child swap invalidates it) and
        the remembered slot must exist in the snapshot and be idle.
-    2. Biggest-desk fallback: the idle slot with the largest
+    2. The HARD PIN (#1305): the ledger's slot pin for this
+       conversation, trusted while the router's slot count is unchanged
+       and the pinned desk exists and is idle. The pin outranks the
+       biggest-desk heuristic - the heuristic is a guess and can land
+       on a sibling's desk; the pin is the conversation's own address.
+       Occupied-pin policy: an idle check, NOT an eviction - a busy pin
+       desk is left alone (its sibling's completion is in flight) and
+       the selection degrades to the biggest idle desk, exactly like a
+       missing pin. Evicting a sibling's mid-flight state is
+       destructive and never happens silently (#1305 spec).
+    3. Biggest-desk fallback: the idle slot with the largest
        n_prompt_tokens. The #1148 live shape is the aux leftovers on
        slot 0 (309 tokens) vs the conversation on slot 1 (55936); with
        no other signal, the biggest desk holds the conversation.
@@ -834,6 +924,10 @@ def _select_slot(
         for s in idle:
             if s.get("id") == state.get("slot"):
                 return s
+    if pin is not None:
+        for s in idle:
+            if s.get("id") == pin:
+                return s
     def _nprompt(s):
         try:
             return int(s.get("n_prompt_tokens") or 0)
@@ -844,16 +938,22 @@ def _select_slot(
 
 async def _slot_action(
     api_base: str, preset: str, id_slot: int, action: str, filename: str = "",
-    api_key: str | None = None,
+    api_key: str | None = None, conversation_id: int | None = None,
 ) -> dict:
     """POST a slot action at the TARGETED slot (#1148) and remember the
     conversation's slot on success: every save/restore observation
     re-anchors the in-process memory (and the post-task id_task record
-    _record_post_task writes right after carries the same slot)."""
+    _record_post_task writes right after carries the same slot).
+
+    ``conversation_id`` (#1305) also BANKS the pin: the successful
+    action's slot becomes the conversation's ledger pin, so the next
+    gate - even after a backend restart - restores onto the same desk."""
     data = await _post_action(
         _router_base(api_base), id_slot, action, preset, filename=filename,
         api_key=api_key,
     )
+    if conversation_id is not None:
+        _bank_pin(api_base, preset, conversation_id, id_slot)
     key = _state_key(api_base, preset)
     prev = _SLOT_STATE.get(key) or {}
     if prev.get("boot") is not None:
@@ -1233,7 +1333,9 @@ async def _gate_inner(
         log.info("slotcache: %s gate busy, proceeding ungated", preset)
         return
     async with lock:
-        probed = await _probe(api_base, preset, api_key=api_key)
+        probed = await _probe(
+            api_base, preset, api_key=api_key, conversation_id=conversation_id,
+        )
         base_name = base_bin_name(api_base, preset, system_prompt, tools)
         if probed is None:
             # A router restart / idle-unload leaves the preset unloaded
@@ -1302,7 +1404,10 @@ async def _gate_inner(
             except Exception as e:  # noqa: BLE001 - degrade, never raise
                 log.warning("slotcache: warm-up failed: %s", e)
                 return
-            probed = await _probe(api_base, preset, api_key=api_key)
+            probed = await _probe(
+                api_base, preset, api_key=api_key,
+                conversation_id=conversation_id,
+            )
             if probed is None:
                 return
         models_entry, slot, _slots_snapshot = probed
@@ -1358,9 +1463,12 @@ async def _gate_inner(
             for cand in candidates:
                 try:
                     # #1148: restore onto the conversation's slot.
+                    # #1305: the restore target IS the pin - banking it
+                    # keeps the desk stable across restarts.
                     await _slot_action(
                         api_base, preset, target_slot, "restore",
                         filename=cand, api_key=api_key,
+                        conversation_id=conversation_id,
                     )
                     restored = cand
                     break
@@ -1527,7 +1635,12 @@ async def _gate_inner(
             post_boot = None
             post_boot_checked = False
             try:
-                post = await _probe(api_base, preset, api_key=api_key)
+                # #1305: pin-aware like every other probe - the post-probe
+                # selects this conversation's desk, not a sibling's.
+                post = await _probe(
+                    api_base, preset, api_key=api_key,
+                    conversation_id=conversation_id,
+                )
                 if post is not None:
                     post_slots = post[2]
                     boot_observed = post[1]
@@ -1971,9 +2084,12 @@ async def _gate_inner(
                 # #1148: the aux prefill above ran under the router's
                 # placement; the BASE is saved from the OBSERVED slot,
                 # not hardcoded 0 and not the pre-call guess.
+                # #1305: the observed landing becomes the pin - the
+                # attribution machinery below established WHERE this
+                # conversation's prefill actually is.
                 save_resp = await _slot_action(
                     api_base, preset, boot_slot, "save", filename=base_name,
-                    api_key=api_key,
+                    api_key=api_key, conversation_id=conversation_id,
                 )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: base save %s failed: %s", base_name, e)
@@ -2205,13 +2321,19 @@ async def _flush_inner(
         # pre-lock check above is then stale. Re-read fresh.
         if (_SLOT_STATE.get(key) or {}).get("conversation_id") != conversation_id:
             return
-        probed = await _probe(api_base, preset, api_key=api_key)
+        probed = await _probe(
+            api_base, preset, api_key=api_key,
+            conversation_id=conversation_id,
+        )
         if probed is None:
             # ROUND5: one bounded retry - a transient probe blip must not
             # erase a save this turn earned (live: conv-1047's 08:13:35
             # save only survived because its gate record did).
             await asyncio.sleep(0.5)
-            probed = await _probe(api_base, preset, api_key=api_key)
+            probed = await _probe(
+                api_base, preset, api_key=api_key,
+                conversation_id=conversation_id,
+            )
             if probed is None:
                 return
         models_entry, slot, _slots_snapshot = probed
@@ -2550,9 +2672,11 @@ async def _flush_inner(
             # #1148: save the TARGETED slot (the conversation's), not
             # hardcoded slot 0 - the aux completions that ran before the
             # flush park their leftovers elsewhere.
+            # #1305: the flush's save target becomes the pin too - the
+            # desk the completed turn actually ran on.
             save_resp = await _slot_action(
                 api_base, preset, slot.get("id"), "save", filename=bin_name,
-                api_key=api_key,
+                api_key=api_key, conversation_id=conversation_id,
             )
         except (_Degraded, httpx.HTTPError) as e:
             # #965 review: the SAVE is best-effort, the bookkeeping is
@@ -2645,8 +2769,16 @@ async def _record_post_task(
     #1148: ``slot_target`` is the slot the just-finished action targeted
     (the conversation's desk). The record carries it so the NEXT gate's
     probe selects the same desk (in-process memory, boot-trusted)
-    instead of falling back to biggest-desk on every turn."""
-    probed = await _probe(api_base, preset, api_key=api_key)
+    instead of falling back to biggest-desk on every turn.
+
+    #1305: the re-probe is pin-aware - when the action targeted a desk,
+    the pin names that desk and the re-probe must select the SAME desk
+    (an explicit slot_target wins over the pin below, exactly like the
+    in-process memory does), so the record and the pin can never
+    disagree about the conversation's home."""
+    probed = await _probe(
+        api_base, preset, api_key=api_key, conversation_id=conversation_id,
+    )
     if probed is None:
         # Keep any prior record: popping it discarded the hotness
         # bookkeeping for this conversation. A stale record is harmless -
