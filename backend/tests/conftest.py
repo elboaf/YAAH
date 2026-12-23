@@ -86,11 +86,33 @@ def _restore_global_config():
 def _reset_access_mode_state():
     from backend.agent import loop as _loop
 
+    # #1310: the pending-question hydration registry has the same leak
+    # shape. test_access_modes' exit-plan unit parks a real registration
+    # (kind "plan", call_id "c2") and never clears it; under the release
+    # gate's xdist run the shared suite DB handed that conversation
+    # numeric id 8, and the 1182 hub isolation test - which asserts the
+    # registry is empty after its own teardown - read the foreign
+    # (None, 8) record as its own leak. Snapshot/restore the whole gate
+    # state around EVERY test: a test that parks without settling can
+    # never poison a sibling, whatever conversation id it happened to
+    # mint.
     _loop._pending_mode_changes.clear()
     _loop._in_flight_tools.clear()
+    snap_args = dict(_loop._pending_question_args)
+    snap_answers = dict(_loop._pending_answers)
+    snap_owners = dict(_loop._pending_answer_owners)
+    snap_remote = set(_loop._remote_pending_answers)
     yield
     _loop._pending_mode_changes.clear()
     _loop._in_flight_tools.clear()
+    _loop._pending_question_args.clear()
+    _loop._pending_question_args.update(snap_args)
+    _loop._pending_answers.clear()
+    _loop._pending_answers.update(snap_answers)
+    _loop._pending_answer_owners.clear()
+    _loop._pending_answer_owners.update(snap_owners)
+    _loop._remote_pending_answers.clear()
+    _loop._remote_pending_answers.update(snap_remote)
 
 
 @pytest.fixture(autouse=True)
