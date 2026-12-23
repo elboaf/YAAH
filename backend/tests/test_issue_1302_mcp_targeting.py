@@ -25,9 +25,17 @@ def cfg(tmp_path, monkeypatch):
 
     importlib.reload(config)
     yield config
+    # Drop the env override BEFORE restoring: the old final reload re-ran the
+    # module body, which re-read YAAH_CONFIG_PATH - with the override still
+    # set (monkeypatch.undo runs AFTER fixture teardown), CONFIG_PATH rebound
+    # to THIS test's tmp_path and every later test in the worker read/wrote
+    # config through a deleted temp dir (test_remote's device tests died with
+    # KeyError 'remote_devices' behind exactly this leak, the rc.3 release
+    # gate). delenv + the saved-attribute restore, the teardown shape
+    # test_issue_169/340/341 already use - no reload needed.
+    monkeypatch.delenv("YAAH_CONFIG_PATH")
     config.__dict__.clear()
     config.__dict__.update(saved)
-    importlib.reload(config)
 
 
 def _host_tail(cfg, monkeypatch) -> str:
