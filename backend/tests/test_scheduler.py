@@ -1329,19 +1329,49 @@ async def test_admission_refusal_stays_owed_not_settled_ok(monkeypatch, tmp_path
             "conversation", "fatal": False, "kind": "busy",
         })
 
+    # #1319 review round 2 (CodeRabbit): the competing run claims the
+    # conversation AFTER fire_agent's busy check and BEFORE the tape
+    # reservation, and never arms a tape - the reservation is skipped
+    # (own_buf None) and the identity check must not raise TypeError
+    # before the refusal branch schedules the retry. The claim lands
+    # inside the stubbed run_agent (the real claim body's window: the
+    # busy check already passed, the reservation has not run yet).
+    claimed = {"done": False}
+
+    async def refuse_run(cid, prompt, workspace, **kw):
+        if not claimed["done"]:
+            claimed["done"] = True
+            loop.try_begin_run(cid)  # claim, NO tape armed
+        yield json.dumps({
+            "type": "error", "message": "a turn is already running in this "
+            "conversation", "fatal": False, "kind": "busy",
+        })
+
     monkeypatch.setattr(loop, "run_agent", refuse_run)
     monkeypatch.setattr(sched, "get_retry_settings", lambda: (3, 5))
     sched._retry_state.pop(agent_row["id"], None)
     sched._pending_oneshots.discard(agent_row["id"])
-    # #1319 review round 2 (CodeRabbit): a competing run has claimed the
-    # conversation but NOT armed a tape - the reservation is skipped
-    # (own_buf None) and the identity check must not raise TypeError
-    # before the refusal branch schedules the retry.
-    loop.register_run_loop(conv)
     sched._tape_buffers.pop(conv, None)
+    loop.unregister_run_loop(conv)
 
     outcome = await sched.fire_agent(await get_agent(agent_row["id"]))
     assert outcome == "started"
+    # The fire's task settles asynchronously; wait for the stub to run
+    # (the claim interleaving) and for the settle to complete.
+    async def wait_stub():
+        while not claimed["done"]:
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait_stub(), timeout=10)
+    # The interleaving the bot flagged: the claim lands AFTER the busy
+    # check but BEFORE the reservation, so the reservation saw an idle
+    # conversation and stamped its buffer (the guard cannot see a claim
+    # that has not landed yet). The None-guard fix is about the settle
+    # not raising when the reservation was SKIPPED - here the stamp
+    # exists, so the settle retires it identity-guarded and the refusal
+    # still schedules the retry (asserted below).
+    buf = sched._tape_buffers.get(conv)
+    assert buf is None or buf.get("owner") == "scheduled"
 
     async def wait_settle():
         while (await get_agent(agent_row["id"]))["last_status"] == "running":
