@@ -7817,7 +7817,12 @@ export function RunHubMirror() {
             // landing time.
             const qReadAt = readStartedAt
             const questionSnapshotStale = (useAgent.getState().questionLaneAt[key] ?? 0) > qReadAt
-            if (pq === null) {
+            // #1316 (recurrence): the clear rides the SAME stale guard as
+            // the replace. A read that began before this client's last
+            // question-lane write must not retire a newer live card - the
+            // comment above the guard has always said "skip both the
+            // replace and the clear", but the clear branch ran unguarded.
+            if (pq === null && !questionSnapshotStale) {
               st2.setPendingQuestion((q) => q?.convKey === key ? null : q)
             }
             if (pq && typeof pq.call_id === 'string' && pq.call_id) {
@@ -11489,9 +11494,27 @@ export function Composer({
    *  the recovery must treat it as a terminal read instead of draining an
    *  empty tail off a finished run. */
   const tapeResponseIsTerminal = (
-    res: { running?: boolean; outcome?: { type?: string } | null },
+    res: {
+      running?: boolean
+      outcome?: { type?: string; parked?: boolean; reason?: string } | null
+      events?: AgentTapeEvent[]
+    },
   ): boolean =>
     res.running === false ||
+    // #1316 (recurrence): a PARKED stop is the park's own terminal
+    // truth - the run ended mid-question. Without this, a snapshot read
+    // mid-park (registration already dropped, running flag not yet
+    // cleared by the run's finally) read as NON-terminal and the live
+    // branch's pq-null clear wiped the card; the terminal branch takes
+    // the parked window's durable-row restoration instead. Mirrors the
+    // mirror lane's outcomeParked guard (tapeOutcomeIsPark + the
+    // parked-stop window scan). The window scan reads EVERY event the
+    // response carries - a resume cursor past the parked stop leaves
+    // the slice empty, which is why the scan is conservative here (the
+    // mirror lane's narrower window exists because IT tracks the
+    // terminal position separately).
+    tapeOutcomeIsPark(res.outcome) ||
+    tapeHasParkedStop(res.events ?? []) ||
     res.outcome?.type === 'done' ||
     res.outcome?.type === 'stopped' ||
     res.outcome?.type === 'error'
@@ -11592,6 +11615,16 @@ export function Composer({
         // the #1182 mid-run subscriber contract).
         const pq = res.pending_question
         const existing = useAgent.getState().pendingQuestions[key]
+        // #1316 (recurrence): the clear rides the stale guard here too.
+        // A park's snapshot carries the registration while the run is
+        // live; the poll can land its response AFTER the run parked
+        // (registration dropped instantly on the park - #1263 contract
+        // - and the durable-row hydration only runs on a read taken
+        // after the park). Such a read reports pq null for a question
+        // that is still parked: without the guard this lane wiped the
+        // card the live tool_start had installed - the third
+        // "card disappears immediately" surface (the reconcile's clear
+        // is guarded; this one was not).
         // #1229 review round 16 (bot additional comment, 3444): a
         // snapshot read that began BEFORE this client's last
         // question-lane write is stale - it must not replace or clear
@@ -11607,6 +11640,40 @@ export function Composer({
           }
         } else if (existing && !questionSnapshotStale) {
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+        }
+        // #1316 (recurrence): a SNAPSHOT whose parked stop is in its
+        // window restores the card even while the run still reports
+        // live. The registration drops INSTANTLY on the park (#1263
+        // contract), so a poll that read the snapshot mid-park carries
+        // pq null AND running true - the live branch above would treat
+        // the null as "answered" and clear the card the live tool_start
+        // had just installed. When the window carries the park's own
+        // stopped frame (structured flag, #1295), the durable row owns
+        // the card - reinstall it here, after the live branch's clear,
+        // guarded by the same stale-read rule (a card a newer live
+        // write installed wins).
+        if (
+          !pq &&
+          !questionSnapshotStale &&
+          tapeHasParkedStop(res.events)
+        ) {
+          const askStart = [...res.events]
+            .reverse()
+            .find(
+              (e) => e.type === 'tool_start' && e.name === 'ask_user',
+            )
+          if (askStart) {
+            const a = (askStart.args ?? {}) as {
+              question?: string
+              options?: Array<{ label: string; description?: string }>
+            }
+            useAgent.getState().setPendingQuestion({
+              callId: askStart.call_id ?? '',
+              question: a.question ?? '',
+              options: normalizeAskOptions(a.options),
+              convKey: key,
+            })
+          }
         }
         // #1229 review round 16: the pending APPROVAL/PLAN gate hydrates
         // its own lane - a missed approval_request left the run parked

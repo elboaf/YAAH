@@ -1402,5 +1402,75 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     // the identity scoping the conversation-wide clear deletes this card.
     expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('successor-1')
   }, 30000)
+  // #1316 (recurrence): the park's registration drops INSTANTLY (#1263
+  // contract) and the running flag clears in the run's finally - a
+  // recovery poll whose read lands in that window carries pq null with
+  // running STILL true. The live branch read that null as "answered"
+  // and cleared the card the live tool_start had installed: the card
+  // popped up and disappeared immediately. The parked stop frame in the
+  // snapshot's window is the park's terminal truth - the response no
+  // longer reads as non-terminal, and the terminal branch's parked-stop
+  // guard keeps the card instead of clearing it.
+  it('a mid-park snapshot (pq null, still live) keeps the parked card', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    // Read #1 answers the recovery poll's first read mid-park: the
+    // registration is already dropped, the durable row is not hydrated
+    // on this read, and the running flag has not cleared yet.
+    const tapeReleases: Array<(v: unknown) => void> = []
+    vi.mocked(getAgentTape).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          tapeReleases.push(resolve)
+        }) as never,
+    )
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
+    await act(async () => {
+      tapeReleases.shift()!({
+        running: true,
+        offset: 0,
+        events: [
+          askStart(1, 'call-1', 'Which option?'),
+          {
+            type: 'stopped',
+            parked: true,
+            reason: 'question parked (conv=9 call=call-1) - run ended mid-question',
+            tape_seq: 2,
+          },
+        ],
+        pending_question: null,
+        outcome: { type: 'stopped', parked: true, reason: 'question parked (conv=9 call=call-1)' },
+      })
+    })
+    // The drain installed the card from the missed tool_start...
+    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'call-1', 8000)
+    // ...and the mid-park read did NOT clear it: the snapshot's parked
+    // stop makes the response terminal, so the pq-null live-branch
+    // clear never runs. (The bug shape: the clear lands within the same
+    // flush as the install - give it room.)
+    await new Promise((r) => setTimeout(r, 150))
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('call-1')
+
+    // Settle the run so the test does not leave a poll running.
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
+    vi.advanceTimersByTime(5100)
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 2, 8000)
+    await act(async () => {
+      tapeReleases.shift()!({
+        running: false,
+        offset: 2,
+        events: [],
+        outcome: { type: 'done' },
+        pending_question: null,
+      })
+    })
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+  }, 30000)
+
 })
 
