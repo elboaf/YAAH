@@ -656,13 +656,19 @@ async def test_exit_plan_unit_paths(tmp_path, monkeypatch):
     # In plan mode with a real plan: the call PARKS - it raises
     # _ParkedQuestion, writes the durable row, and registers the
     # hydration record (kind "plan") for the card.
-    with pytest.raises(loop._ParkedQuestion):
-        await loop._exit_plan(cid, "c2", {"plan": "p"}, asyncio.Event())
-    rows = await get_parked_questions(cid)
-    assert len(rows) == 1 and rows[0]["status"] == "parked"
-    assert rows[0]["call_id"] == "c2"
-    rec = loop.pending_gate_record(cid)
-    assert rec is not None and rec["kind"] == "plan"
+    try:
+        with pytest.raises(loop._ParkedQuestion):
+            await loop._exit_plan(cid, "c2", {"plan": "p"}, asyncio.Event())
+        rows = await get_parked_questions(cid)
+        assert len(rows) == 1 and rows[0]["status"] == "parked"
+        assert rows[0]["call_id"] == "c2"
+        rec = loop.pending_gate_record(cid)
+        assert rec is not None and rec["kind"] == "plan"
+    finally:
+        # #1310: drop the hydration registration this test parked - a
+        # module-global leak that poisoned the 1182 hub isolation test
+        # under the release gate's parallel run.
+        loop.clear_pending_question(cid)
 
 
 def test_exit_plan_schema_only_injected_in_plan_mode(tmp_path, monkeypatch):
