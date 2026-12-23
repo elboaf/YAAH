@@ -1084,14 +1084,19 @@ def _v1_prompt(prompt: str) -> str:
             # withheld tool) drops entirely - it carries no other content.
             continue
         if any(name in line for name in _V1_DROP_PROSE):
-            line = _V1_ENTRY_SUB_RE.sub("", line)
-            # An entry removal can leave ", ," / a leading "," / ", ." or
-            # a lone "," before the sentence end; collapse those.
-            line = re.sub(r",\s*,", ",", line)
-            line = re.sub(r"(^|,\s*),", r"\1", line)
-            line = line.replace(", .", ".").replace(",]", "]")
-            line = re.sub(r"\(\s*\)", "", line)
-            line = line.rstrip()
+            stripped_line = _V1_ENTRY_SUB_RE.sub("", line)
+            if stripped_line != line:
+                # An entry was actually removed: collapse the separator
+                # remnants it leaves (", ," / a leading "," / ", ." /
+                # a lone "," before the sentence end) and any empty
+                # "()" an annotated entry left behind.
+                stripped_line = re.sub(r",\s*,", ",", stripped_line)
+                stripped_line = re.sub(r"(^|,\s*),", r"\1", stripped_line)
+                stripped_line = stripped_line.replace(", .", ".").replace(
+                    ",]", "]")
+                stripped_line = re.sub(r"\(\s*\)", "", stripped_line)
+                stripped_line = stripped_line.rstrip()
+            line = stripped_line
         kept.append(line)
     return chr(10).join(kept)
 

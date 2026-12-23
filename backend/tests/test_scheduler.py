@@ -1676,6 +1676,15 @@ async def test_direct_fire_reservation_never_replaces_interactive_tape(
             "Never call set_goal, use TodoRead instead.",
             "Never call set_goal, use TodoRead instead.",
         ),
+        # A line that mentions a withheld tool but removes NO entry keeps
+        # its parentheses untouched (the cleanup only runs when an entry
+        # was actually removed).
+        (
+            "Never call set_goal; use `TodoRead()` to inspect the "
+            "checklist.",
+            "Never call set_goal; use `TodoRead()` to inspect the "
+            "checklist.",
+        ),
         (
             "set_goal is unavailable; use TodoRead to inspect the "
             "checklist.",
