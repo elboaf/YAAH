@@ -1608,3 +1608,104 @@ async def test_direct_fire_reservation_never_replaces_interactive_tape(
     assert stamps[0]["running"] is True
     assert own2["running"] is True and not own2.get("settled"), (
         "the fire's settle must not flip the winner's live buffer")
+
+
+# --------------------------------------------- #1319 review round 2: v1 prose
+
+
+@pytest.mark.parametrize(
+    "prompt,expected",
+    [
+        # The default tools line keeps its supported-tool inventory; every
+        # withheld entry leaves whole (bare or annotated), no mangled
+        # remnant.
+        (
+            "You have tools: bash, TodoWrite, set_followup (schedule your "
+            "own return: a durable one-shot timer fires a follow-up run "
+            "with your note; min 5 minutes), list_timers, cancel_timer, "
+            "set_goal (set or replace your agent's durable goal; the fire "
+            "prompt's Goal mode block reads it), complete_goal (mark the "
+            "current goal completed; you stay scheduled and completed "
+            "fires are cheap no-op reports).",
+            "You have tools: bash, TodoWrite.",
+        ),
+        # A mid-sentence MENTION survives verbatim - the executor guard
+        # is the gate, not the prose.
+        (
+            "Use set_followup for a return; use TodoRead for the checklist.",
+            "Use set_followup for a return; use TodoRead for the checklist.",
+        ),
+        (
+            "set_goal is unavailable; use TodoRead to inspect the "
+            "checklist.",
+            "set_goal is unavailable; use TodoRead to inspect the checklist.",
+        ),
+        (
+            "Use complete_goal to finish. Note: set_followup schedules a "
+            "return.",
+            "Use complete_goal to finish. Note: set_followup schedules a "
+            "return.",
+        ),
+        # A dedicated withheld bullet drops whole.
+        ("- set_followup (schedule your own return)", ""),
+        ("- set_goal (set or replace your agent's durable goal)", ""),
+        ("set_goal", ""),
+        ("set_followup (a note about timers).", ""),
+        # Entry shapes at the join's head / tail.
+        ("You have tools: bash, set_followup.", "You have tools: bash."),
+        ("You have tools: set_followup (a), bash.", "You have tools: bash."),
+        ("You have tools: bash, complete_goal.", "You have tools: bash."),
+        (
+            "You have tools: set_followup, bash, list_timers.",
+            "You have tools: bash.",
+        ),
+        (
+            "You have tools: bash, set_goal (x), TodoRead.",
+            "You have tools: bash, TodoRead.",
+        ),
+        # A whole line that is only the tools line with one withheld
+        # entry stays (the inventory survives); a bare withheld name
+        # alone does not.
+        ("You have tools: set_goal.", "You have tools: set_goal."),
+        ("You have tools: set_followup (a).", "You have tools: set_followup (a)."),
+        ("set_followup, bash", "bash"),
+        ("set_followup (note), bash", "bash"),
+        ("set_goal.", ""),
+        # An un-spaced annotation is a mention shape, not an entry.
+        (
+            "Use set_followup(min 5) to schedule a return.",
+            "Use set_followup(min 5) to schedule a return.",
+        ),
+        ("Use (set_followup) here.", "Use (set_followup) here."),
+    ],
+)
+def test_v1_prompt_filter_shapes(prompt, expected):
+    """#1319 review round 2: the v1 prose filter removes COMPLETE withheld
+    entries and keeps unrelated guidance - no mangled remnants, no
+    whole-line dropping of lines that merely mention a withheld tool."""
+    assert loop._v1_prompt(prompt) == expected
+
+
+def test_v1_prompt_filter_covers_all_three_call_paths():
+    """#1319 review round 2 (bot's learning): the filter runs on the
+    DEFAULT prompt, the system_prompt_override path, and the frozen-head
+    replay - one filter, three call sites (loop.py's _v1_prompt calls)."""
+    default = loop._default_system_prompt("/tmp/ws")
+    out_default = loop._v1_prompt(default)
+    assert "set_followup (" not in out_default
+    assert "set_goal (" not in out_default
+    # The supported inventory survives on the default tools line.
+    assert "You have tools:" in out_default
+    # An override carrying a withheld entry is filtered the same way.
+    override = (
+        "Custom prompt.\nYou have tools: bash, set_followup (x), "
+        "list_timers.\n- set_goal (y)\nUse set_followup for a return."
+    )
+    out_override = loop._v1_prompt(override)
+    assert "set_followup (x)" not in out_override
+    assert "- set_goal (y)" not in out_override
+    assert "Use set_followup for a return." in out_override
+    assert "You have tools: bash." in out_override
+    # A frozen head replaying the same bytes filters identically (the
+    # filter is a pure function of the prompt text).
+    assert loop._v1_prompt(default) == out_default

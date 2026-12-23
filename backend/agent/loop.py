@@ -1037,40 +1037,57 @@ _V1_DROP_PROSE = (
     "set_followup", "list_timers", "cancel_timer", "set_goal", "complete_goal",
 )
 
-# #1319 review: the withheld tools' names as they appear in a rendered
-# entry - the tools line carries bare names ("set_followup, list_timers")
-# and the annotation lines carry "name (" prefixes ("set_followup (schedule").
-# Both shapes must strip without taking the rest of the line with them.
-_V1_WITHHELD_NAMES_RE = re.compile(
-    r"(?:^|, )(" + "|".join(map(re.escape, _V1_DROP_PROSE)) + r")( \()?"
+# #1319 review round 2 (CodeRabbit): the withheld tools' names as they
+# appear in a rendered entry - the tools line carries bare names
+# ("set_followup, list_timers") and the annotation lines carry "name ("
+# prefixes ("set_followup (schedule"). The filter removes COMPLETE
+# entries and keeps unrelated guidance:
+#   - a comma-joined entry (bare name, or name + parenthesised annotation)
+#     leaves the whole entry out, never a mangled remnant;
+#   - a bullet line whose content is ONLY a withheld entry drops whole;
+#   - any other line survives verbatim - a guidance sentence that merely
+#     MENTIONS a withheld tool ("set_goal is unavailable; use TodoRead")
+#     keeps its text (the executor guard is the gate, not the prose).
+_V1_NAME = "(?:" + "|".join(map(re.escape, _V1_DROP_PROSE)) + ")"
+# A full tools-line entry: bare name, or name + parenthesised annotation.
+_V1_ENTRY = _V1_NAME + r"(?: \([^()]*\))?"
+# A line that is ONLY a withheld entry (bullet dash optional) - nothing
+# else on the line but the entry and separators.
+_V1_ONLY_ENTRY_RE = re.compile(r"^[-*\u2022]?\s*" + _V1_ENTRY + r"\s*\.?\s*$")
+# An ENTRY occurrence: a comma-joined entry (with its separator), or a
+# standalone entry that is the WHOLE line content (bullet dash optional).
+# A standalone entry followed by more text is a mid-sentence MENTION
+# ("set_goal is unavailable; use TodoRead") and keeps its text.
+_V1_ENTRY_SUB_RE = re.compile(
+    r"(?:,\s*" + _V1_ENTRY + r"(?=\s*[,.;:])"
+    r"|" + _V1_ENTRY + r"\s*,\s*"
+    r"|(?:(?<=^)|(?<=,\s))" + _V1_ENTRY + r"(?=\s*\.?\s*$))"
 )
 
 
-def _v1_strip_withheld(text: str) -> str:
-    """Remove every withheld tool NAME (with its optional ' (' annotation
-    opener) from one rendered string, then clean the separators a removal
-    leaves behind. The rest of the line ALWAYS survives - the tools line
-    names the supported tools too, so dropping the whole line took their
-    inventory with it (#1319 review)."""
-    stripped = _V1_WITHHELD_NAMES_RE.sub("", text)
-    # A comma-join entry removal can leave ", , " / leading ", " / ",." or
-    # a lone "," before the sentence end; collapse those.
-    stripped = re.sub(r",\s*,", ",", stripped)
-    stripped = re.sub(r"(^|,\s*),", r"\1", stripped)
-    stripped = stripped.replace(", .", ".").replace(",]", "]")
-    return stripped.rstrip()
-
-
 def _v1_prompt(prompt: str) -> str:
+    """Remove the withheld tools' entries from a rendered prompt, keeping
+    every other line and every unrelated mention intact (#1319 review
+    round 2): the tools line keeps its supported-tool inventory, a
+    dedicated withheld bullet drops whole, and guidance that merely names
+    a withheld tool survives verbatim."""
     kept = []
     for line in prompt.splitlines():
-        # Dedicated timer/goal guidance lines (a whole bullet about a
-        # withheld tool) drop entirely - they carry no other content.
-        if any(
-            name in line for name in _V1_DROP_PROSE
-        ) and _V1_WITHHELD_NAMES_RE.match(line.strip()):
+        stripped = line.strip()
+        if _V1_ONLY_ENTRY_RE.match(stripped):
+            # A dedicated timer/goal guidance line (a whole bullet about a
+            # withheld tool) drops entirely - it carries no other content.
             continue
-        kept.append(_v1_strip_withheld(line))
+        if any(name in line for name in _V1_DROP_PROSE):
+            line = _V1_ENTRY_SUB_RE.sub("", line)
+            # An entry removal can leave ", ," / a leading "," / ", ." or
+            # a lone "," before the sentence end; collapse those.
+            line = re.sub(r",\s*,", ",", line)
+            line = re.sub(r"(^|,\s*),", r"\1", line)
+            line = line.replace(", .", ".").replace(",]", "]")
+            line = re.sub(r"\(\s*\)", "", line)
+            line = line.rstrip()
+        kept.append(line)
     return chr(10).join(kept)
 
 
