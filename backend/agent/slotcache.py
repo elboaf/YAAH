@@ -2468,25 +2468,33 @@ async def _flush_inner(
                 api_base, preset, conversation_id, None, api_key=api_key
             )
             return
-        elif measured is None and boot is None:
+        elif (
+            boot is None
+            and identified is None
+            and (measured is None or record_slot == slot.get("id"))
+        ):
             # Issue #1304 review (minor, turn-end flush): a
             # status-less router carries no child identity, and
             # two missing fingerprints are not same-child
             # evidence - None equals None in the memory and
-            # ledger checks above. When the child changed after
-            # the gate, the flush still owns this conversation,
-            # no unique completion measurement identifies its
-            # desk, and the earlier numeric slot agrees with
-            # the probe's idle selection: the agreement proves
+            # ledger checks above. When the flush still owns this
+            # conversation, no unique completion measurement
+            # identifies its desk (no measurement at all - usage
+            # absent, or a measurement that matches ZERO desks or
+            # SEVERAL), and no in-process memory pins the desk to
+            # a different slot than the probe's selection: with a
+            # measurement present but unmatched, or none at all
+            # while the earlier numeric slot agrees with the
+            # probe's idle selection, the agreement proves
             # nothing about WHERE the completion ran, and the
             # recorded task id was never compared. Saving the
             # probe's pick could overwrite the conversation's
-            # bin with another request's slot. Retain the
-            # previous checkpoint instead (a stale bin still
-            # prefix-matches; a wrong bin is worse than none),
-            # with no prompt head published on the retain - the
-            # same rule as the other unattributable retains
-            # (round 15).
+            # bin with another request's slot after a child
+            # replacement. Retain the previous checkpoint instead
+            # (a stale bin still prefix-matches; a wrong bin is
+            # worse than none), with no prompt head published on
+            # the retain - the same rule as the other
+            # unattributable retains (round 15).
             log.info(
                 "slotcache: conv %s on a status-less router with "
                 "no desk matching the measurement - the "
