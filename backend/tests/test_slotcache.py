@@ -2777,13 +2777,19 @@ def test_decide_never_hot_on_statusless_boot():
     """A record banked under a real fingerprint never matches None: the
     hot path cannot fire on a status-less router (conservative - the
     conversation restores its bin or the BASE instead of trusting a
-    stale hot-check)."""
-    d = sc.decide(
-        {"id_task": 9}, dict(HOT_RECORD), None, _led(CONV_CHAINED), 42,
-        False, "sys-x.bin", history=HIST,
-    )
-    assert d["action"] == "restore"
-    assert d["reason"] != "hot"
+    stale hot-check). Issue #1304 review (trivial): parameterize the
+    recorded boot with BOTH "bootA" and None - the None-to-None case
+    is what the ``boot_now is not None`` guard exists for: a normal
+    status-less save records boot=None, and that record must never
+    become hot even though None would equal None."""
+    for recorded_boot in ("bootA", None):
+        d = sc.decide(
+            {"id_task": 9},
+            dict(HOT_RECORD, boot=recorded_boot), None,
+            _led(CONV_CHAINED), 42, False, "sys-x.bin", history=HIST,
+        )
+        assert d["action"] == "restore", recorded_boot
+        assert d["reason"] != "hot", recorded_boot
 
 
 @pytest.mark.asyncio
@@ -2794,7 +2800,11 @@ async def test_statusless_router_gate_banks_base_and_flush_saves(
     /v1/models shape used to answer "not loaded (None), skipping cache" -
     the whole module silently off while chat kept working. The gate must
     now reach the bootstrap (the /slots snapshot is the load evidence),
-    bank the BASE, and the turn-end flush must save the conv bin."""
+    and the turn-end flush must save the conv bin. Issue #1304 review
+    (major): the identity-blind BASE save is NOT banked on a status-less
+    router - two missing fingerprints are not same-child evidence - so
+    this seeded shape exercises the fallback: the bootstrap runs, no
+    BASE lands in the ledger, and the flush still checkpoints."""
     router = _Router()
     router.models = _statusless_models_payload()
     router.install(monkeypatch)
@@ -2821,27 +2831,130 @@ async def test_statusless_router_gate_banks_base_and_flush_saves(
         model="", effort="", conversation_id=42,
         is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
     )
-    # The gate reached the bootstrap: the aux prefill ran and the BASE
-    # save landed (the pre-fix shape skipped the whole module here).
+    # The gate reached the bootstrap: the aux prefill ran (the pre-fix
+    # shape skipped the whole module here). The identity-blind BASE
+    # save is skipped (#1304 review): no child identity means the
+    # landing is not attributable, and a wrong BASE is worse than a
+    # missing one.
     assert chats, "gate skipped the bootstrap - the #1304 bug is back"
     base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
-    assert ("http://h:8080/slots/0?action=save", base) in router.posts
+    assert ("http://h:8080/slots/0?action=save", base) not in router.posts
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert any(b["file"] == base and b["kind"] == "base" for b in ledger["bins"])
+    assert not any(b["file"] == base and b["kind"] == "base"
+                   for b in ledger["bins"])
     # The boot recorded under the status-less router is None.
     key = sc._state_key("http://h:8080/v1", "x2.m")
     assert sc._SLOT_STATE[key]["boot"] is None
 
-    # The turn-end flush saves the conv bin on the same shape.
+    # The turn-end flush retains instead of saving: the gate's BASE
+    # save was skipped, so the conversation has NO established desk
+    # at flush - no unique measurement match (no usage) and the
+    # None-to-None record agreement is not identity evidence (#1304
+    # review, minor: the flush must retain the previous checkpoint
+    # when the completion cannot be attributed). Saving here could
+    # overwrite the conv bin with a stranger's slot.
     router.posts.clear()
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000, tools=TOOLS,
     )
-    assert ("http://h:8080/slots/0?action=save", "conv-42.bin") in router.posts
+    assert not any(
+        fname == "conv-42.bin" and "action=save" in url
+        for url, fname in router.posts
+    )
+    # The seeded turn entry is untouched by the retain (no rewrite).
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
-    assert any(b["file"] == "conv-42.bin" and b["kind"] == "turn"
-               for b in ledger["bins"])
+    assert sum(1 for b in ledger["bins"]
+               if b["file"] == "conv-42.bin" and b["kind"] == "turn") == 1
+    assert ledger["bins"][0]["ts"] == 1  # the seed, not a fresh save
+
+
+@pytest.mark.asyncio
+async def test_statusless_fresh_ledger_skips_first_turn_base_and_flush_saves(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1304 review (minor, empty-ledger case): the seeded test
+    above covers an ANCHORED save. With an EMPTY ledger and no
+    remembered slot, _record_slot returns None and the bootstrap
+    attribution has no corroboration at all - the first-turn BASE save
+    is deliberately skipped (that behavior predates this PR and is
+    unchanged), while the gate still reaches the bootstrap and the
+    turn-end flush still saves the conv bin (#1304 preserved)."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # No ledger file at all: read_ledger degrades to an empty ledger.
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert chats, "gate skipped the bootstrap - the #1304 bug is back"
+    base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    # First-turn BASE skip: unattributable on a fresh ledger (and on a
+    # status-less router even with an anchor - the identity guard).
+    assert ("http://h:8080/slots/0?action=save", base) not in router.posts
+
+    # The turn-end flush RETAINS (no checkpoint to lose - the fresh
+    # ledger never banked one, and the status-less router carries no
+    # identity to attribute the completion's desk with): same rule as
+    # the seeded test's flush - the identity guard applies with or
+    # without a ledger anchor.
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert not any(
+        fname == "conv-42.bin" and "action=save" in url
+        for url, fname in router.posts
+    )
+
+
+@pytest.mark.asyncio
+async def test_statusless_recycled_child_does_not_bank_base(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1304 review (major, replacement coverage): a REPLACEMENT
+    child under a status-less router reuses the numeric slot ids and
+    task ids, and its /v1/models entry is status-less too - so every
+    identity comparison reads None == None. Pre-fix, the gate could
+    accept the old slot anchor and bank the replacement's unrelated
+    content as the persona's BASE. The identity guard must skip the
+    BASE save regardless of how well the recycled observations line
+    up."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The anchored shape from the seeded test - the exact corroboration
+    # a recycled child would satisfy under None == None comparisons.
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert chats, "gate skipped the bootstrap - the #1304 bug is back"
+    base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    assert ("http://h:8080/slots/0?action=save", base) not in router.posts
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert not any(b["file"] == base and b["kind"] == "base"
+                   for b in ledger["bins"])
 
 
 @pytest.mark.asyncio

@@ -1693,6 +1693,34 @@ async def _gate_inner(
                 )
                 _own_gate()
                 return
+            # Issue #1304 review (major, "two missing fingerprints"): a
+            # status-less router carries NO child identity, and two
+            # missing fingerprints are not same-child evidence - None
+            # equals None. The memory and ledger checks below compare
+            # records banked under the CURRENT (None) boot, and a
+            # REPLACEMENT child reuses the router's numeric slot ids
+            # and task ids: with a recycled identity the "sole size
+            # change on the tracked desk" could be the replacement's
+            # own load, banked as the persona's BASE - a wrong BASE is
+            # published to every later conversation. The identity
+            # re-reads above cannot see a status-less swap either (the
+            # replacement's entry is status-less too, so its fingerprint
+            # is None as well). Require POSITIVE child continuity for
+            # the attribution: without a fingerprint, skip the BASE save
+            # while preserving gate ownership (the bootstrap ran; the
+            # turn-end flush still checkpoints the conversation, and a
+            # later turn's gate re-bootstraps under whatever child is
+            # alive then). Simply rejecting every status-less save would
+            # defeat #1304 - the gate and the flush keep working, only
+            # the identity-blind BASE save is skipped.
+            if boot is None:
+                log.info(
+                    "slotcache: status-less router (no child identity) - "
+                    "the bootstrap landing is not attributable; skipping "
+                    "the BASE save (#1304 review)"
+                )
+                _own_gate()
+                return
             remembered = (
                 state.get("slot")
                 if state.get("boot") == boot and state.get("slot") is not None
@@ -2436,6 +2464,37 @@ async def _flush_inner(
             # Round 15 (finding 5): no prompt head on the retain - the
             # conversation's slot is not established, so the record
             # must not mark any desk hot for this prompt head.
+            await _record_post_task(
+                api_base, preset, conversation_id, None, api_key=api_key
+            )
+            return
+        elif measured is None and boot is None:
+            # Issue #1304 review (minor, turn-end flush): a
+            # status-less router carries no child identity, and
+            # two missing fingerprints are not same-child
+            # evidence - None equals None in the memory and
+            # ledger checks above. When the child changed after
+            # the gate, the flush still owns this conversation,
+            # no unique completion measurement identifies its
+            # desk, and the earlier numeric slot agrees with
+            # the probe's idle selection: the agreement proves
+            # nothing about WHERE the completion ran, and the
+            # recorded task id was never compared. Saving the
+            # probe's pick could overwrite the conversation's
+            # bin with another request's slot. Retain the
+            # previous checkpoint instead (a stale bin still
+            # prefix-matches; a wrong bin is worse than none),
+            # with no prompt head published on the retain - the
+            # same rule as the other unattributable retains
+            # (round 15).
+            log.info(
+                "slotcache: conv %s on a status-less router with "
+                "no desk matching the measurement - the "
+                "completion's desk is not attributable; "
+                "retaining the previous checkpoint (#1304 "
+                "review)",
+                conversation_id,
+            )
             await _record_post_task(
                 api_base, preset, conversation_id, None, api_key=api_key
             )
