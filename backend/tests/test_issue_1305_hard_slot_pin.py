@@ -472,3 +472,96 @@ async def test_flush_checkpoint_write_preserves_the_banked_pin(
     entry = next(b for b in ledger["bins"]
                  if b["file"] == sc.conv_bin_name(42))
     assert entry["slot_target"] == 2 and entry["n_tokens"] == 900
+
+
+@pytest.mark.asyncio
+async def test_flush_skips_checkpoint_write_on_failed_reread(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1305 review round: read_ledger never raises - it swallows
+    OSError/ValueError into {}. The except-OSError guard around the
+    flush reread therefore never fired, and a failed reread (file
+    unreadable at that instant) passed {} into _upsert_bin: the
+    subsequent _write_ledger REPLACED the file with the single-entry
+    snapshot, erasing the freshly banked pin and every other entry
+    even though the file on disk still held them. The flush now
+    treats an empty reread as unsafe and skips the checkpoint write:
+    the banked pin and the old ledger stay untouched on disk."""
+    router = _Router()
+    router.n_saved = 900
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    led = tmp_path / "led.json"
+
+    # Seed: conv 42's banked pin (slot 2) and an old entry for conv 9.
+    sc._write_ledger(API.rstrip("/"), PRESET, {
+        "bins": [{
+            "file": sc.conv_bin_name(9), "kind": "turn",
+            "conversation_id": 9, "n_tokens": 300, "n_written": 300,
+            "boot": sc.boot_fingerprint(router.models["data"][0]),
+            "id_task_at_save": 5, "prompt_key": "old",
+            "slot_target": 1, "ts": 1,
+        }],
+        "pins": {"42": {"slot": 2, "ts": 1}},
+    })
+    before = led.read_text("utf-8")
+
+    # The save succeeds (pin banked), but the flush's reread FAILS:
+    # the read is made unreadable after the banked-pin write landed.
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    boot = sc.boot_fingerprint(router.models["data"][0])
+    sc._SLOT_STATE[key] = {
+        "boot": boot, "conversation_id": 42, "id_task": 5,
+        "prompt_key": None, "slot": 2,
+    }
+    router.slot[2]["n_prompt_tokens"] = 1234
+
+    # Fail the FIRST ledger read that happens AFTER the save action
+    # landed (the pin bank and the pre-save reads work normally):
+    # that read is the flush's checkpoint-write reread.
+    real_read_ledger = sc.read_ledger
+    state = {"armed": False, "failed": False}
+    real_slot_action = sc._slot_action
+    real_write_ledger = sc._write_ledger
+    async def armed_slot_action(*a, **kw):
+        resp = await real_slot_action(*a, **kw)
+        state["armed"] = True
+        return resp
+    def flaky_read_ledger(api_base_, model_):
+        # Simulate read_ledger's OWN swallow: a failed read returns
+        # {} (that is the real contract - the except-OSError guard in
+        # _flush_inner never fires on it).
+        if state["armed"] and not state["failed"]:
+            state["failed"] = True
+            return {}
+        return real_read_ledger(api_base_, model_)
+    def armed_write_ledger(api_base_, model_, ledger_):
+        if state["armed"]:
+            state["wrote"] = ledger_
+        return real_write_ledger(api_base_, model_, ledger_)
+    monkeypatch.setattr(sc, "_slot_action", armed_slot_action)
+    monkeypatch.setattr(sc, "read_ledger", flaky_read_ledger)
+    monkeypatch.setattr(sc, "_write_ledger", armed_write_ledger)
+
+    await sc.flush(
+        model="", effort="", conversation_id=42, system_prompt=SP,
+        usage={"prompt_tokens": 1234}, tools=TOOLS, history=[],
+    )
+
+    # The ledger file is byte-identical: the failed reread skipped the
+    # checkpoint write, so the pin and the conv-9 entry survive.
+    assert led.read_text("utf-8") == before, (
+        "a failed reread must skip the checkpoint write - the "
+        "single-entry snapshot must not replace the on-disk ledger"
+    )
+    ledger = json.loads(before)
+    assert ledger["pins"]["42"]["slot"] == 2
+    assert any(b.get("conversation_id") == 9 for b in ledger["bins"])
+    # The failure really landed on the flush's reread: the save
+    # action ran, the armed read failed exactly once, and no ledger
+    # write happened afterwards (the checkpoint write was skipped).
+    assert state["armed"], "the save action never ran"
+    assert state["failed"], "the armed reread never failed"
+    assert state.get("wrote") is None, (
+        "no ledger write may follow an empty reread"
+    )

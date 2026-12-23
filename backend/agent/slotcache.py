@@ -2752,15 +2752,31 @@ async def _flush_inner(
         # save, so upserting into it and writing would REPLACE the
         # file with a snapshot missing the fresh pin (removing a first
         # pin or restoring the previous slot). Reread after the action
-        # succeeded, exactly like the BASE-save path does. On a FAILED
-        # reread the checkpoint write is skipped outright: a failed
-        # read returns {} (never raises OSError), and writing that
-        # empty ledger would erase the freshly banked pin anyway - the
-        # pin survives in the file and the next flush rereads it.
+        # succeeded, exactly like the BASE-save path does. A failed
+        # read returns {} and never raises OSError, so the except
+        # branch is only a defensive floor: the REAL guard is the
+        # empty-reread check below. Writing a checkpoint from a failed
+        # reread would REPLACE the file with the upserted single-entry
+        # snapshot and erase the freshly banked pin plus every other
+        # ledger entry (the file still holds them) - so an empty
+        # reread skips the write outright. The pin survives in the
+        # file and the next flush rereads it.
         try:
             ledger = read_ledger(api_base, preset)
         except OSError as e:  # noqa: BLE001 - defensive; read_ledger swallows
             log.warning("slotcache: ledger reread failed: %s", e)
+            return
+        if not ledger:
+            # Empty reread = failed or vanished read (read_ledger
+            # swallows OSError/ValueError into {}). The file on disk
+            # may still hold the banked pin and older entries; do not
+            # overwrite it with the single-entry snapshot.
+            log.warning(
+                "slotcache: ledger reread for conv %s came back empty - "
+                "skipping the checkpoint write so the on-disk ledger "
+                "(pin included) is not replaced",
+                conversation_id,
+            )
             return
         ledger = _upsert_bin(ledger, entry)
         # Issue #963: keep the conv-bin set bounded (issue #953's disk
