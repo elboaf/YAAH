@@ -978,9 +978,9 @@ export interface ScheduledAgent {
   workspace: string
   name: string
   prompt: string
-  /** #1265: the durable goal ('' = goal mode inactive). */
+  /** #1314: dead columns kept on the row (the v1 restoration left goal
+   *  mode off the created surface); the editor never reads or writes them. */
   goal: string
-  /** #1265: the goal's completion flag (the complete_goal tool writes it). */
   goal_completed: boolean
   schedule_type: AgentScheduleType
   schedule_spec: AgentScheduleSpec
@@ -1009,22 +1009,20 @@ export interface AgentsPayload {
 /** The edit/create form payload — the dialogue edits the whole record.
  *  #1139: approval_policy / say_mode / memory_enabled / allow_ask_user /
  *  retention are retired from the payload — the API rejects them (400).
- *  #1265: goal_completed is server-owned (the complete_goal tool writes
- *  it; the editor never does) — it stays out of the body. */
+ *  #1314: goal / goal_completed joined the retired set with the v1
+ *  restoration — sending either 400s (the API forbids extra fields). */
 export type AgentBody = Omit<
   ScheduledAgent,
   'id' | 'schedule_spec' | 'schedule_text' | 'running' | 'instructions' | 'chat_title' |
     'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status' |
-    'goal_completed'
+    'goal' | 'goal_completed'
 > & { schedule_spec: AgentScheduleSpec }
 
 /** #1291 review: an ENABLED-only partial write (the pause/resume row
- *  buttons). The backend writes `goal` only when the body explicitly
- *  sends it (model_fields_set), so a partial body must OMIT the goal:
- *  resending the row's cached goal would roll a concurrently-changed
- *  goal back, reset completion, and cancel pending timers. The edit
- *  form and the create flow keep the full AgentBody. */
-export type AgentEnabledBody = Omit<AgentBody, 'goal'>
+ *  buttons). #1314: the goal left AgentBody with the v1 restoration, so
+ *  the partial and the full body are the same field set now — the alias
+ *  stays for the call-site contract. */
+export type AgentEnabledBody = AgentBody
 
 export const listAgents = () => api<AgentsPayload>('/api/agents')
 
@@ -1160,20 +1158,15 @@ export const updateAgentModelEffort = (
 export const deleteAgent = (id: string) =>
   api<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
-// #1261: run-now is admission-only - the backend appends a durable inbox
-// event and returns. `queued: true` means the agent was mid-turn: the
-// press is safe (it survives a crash) and drains when the run lock frees.
+// #1314: run-now is the restored v1 direct fire - the POST runs the turn
+// now. `queued: true` means the agent was mid-turn: the fire postponed
+// its slot ~60s and runs when the lock frees.
 export const runAgentNow = (
   id: string,
-  opts?: { oneShot?: boolean; rearm?: boolean },
+  opts?: { oneShot?: boolean },
 ) => {
-  // #1261 review: rearm clears the retry park and manual-only gate on
-  // previously failed one-shot events (one_shot AND rearm only). Without
-  // it the fresh event carries no park and is eligible immediately, while
-  // the earlier failed one-shot stays gated.
   const qs = [
     opts?.oneShot ? 'one_shot=true' : '',
-    opts?.rearm ? 'rearm=true' : '',
   ]
     .filter(Boolean)
     .join('&')

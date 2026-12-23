@@ -1,5 +1,13 @@
 """Follow-up timers (issue #1262) - the nine acceptance criteria settled in
-the grill round:
+the grill round.
+
+#1314 re-scope: the CREATED agent surface no longer drains an inbox, so
+the timer->inbox fire path is retired for created agents (a due timer
+cancels with the creator's note). The fire ADMIT machinery
+(fire_timer_event + the dormant admission branch in produce_timer_fires)
+stays for #1318's attendant surface; the tests below pin the NEW
+posture, and the dormant machinery's own depth/dedupe contracts stay
+covered through the producer helpers directly.
 
 - cap enforcement (11th refused, run continues)
 - min-interval refusal
@@ -22,6 +30,11 @@ import pytest
 
 from backend.agent import scheduler as sched
 from backend.agent.scheduler import timer_source_id
+from backend.agent.scheduler import (
+    timer_fire_payload,
+    timer_event_meta,
+)
+from backend.db.database import fire_timer_event
 from backend.agent.tools import (
     CANCEL_TIMER_TOOL,
     LIST_TIMERS_TOOL,
@@ -141,16 +154,16 @@ async def test_non_agent_chat_has_no_timer_surface():
 
 
 @pytest.mark.asyncio
-async def test_timer_fires_via_the_tick_into_the_inbox():
-    """AC: the timer persists and fires via the tick into the inbox - one
-    event (source 'timer') lands in the target's inbox and the row flips
-    to 'done'."""
+async def test_due_timer_cancels_with_the_creator_note():
+    """#1314 re-scope: a created agent has no inbox, so a due timer does
+    NOT fire an event - it cancels and the creator gets the note (the
+    dead-target posture). The timer row flips to 'cancelled'."""
     agent_row = await _agent()
     res = await _set_followup(
         agent_row["conversation_id"], minutes=5, note="come back to this"
     )
     timer_id = res["timer_id"]
-    # Not due yet: no fire.
+    # Not due yet: nothing happens.
     assert await get_due_timers(_now_utc()) == []
     # Force due: the fire pass reads fire_at <= now.
     from backend.db import database
@@ -162,23 +175,25 @@ async def test_timer_fires_via_the_tick_into_the_inbox():
         )
         await db.commit()
     fired = await sched.produce_timer_fires()
-    assert fired == 1
+    assert fired == 0  # nothing fires into a created agent's inbox
     row = await get_timer(timer_id)
-    assert row["state"] == "done"
-    events = await get_agent_events(agent_row["id"])
-    timer_events = [e for e in events if e["source"] == "timer"]
-    assert len(timer_events) == 1
-    payload = timer_events[0]["payload"]
-    assert "come back to this" in payload  # note verbatim (decision 7)
-    assert "depth 0" in payload
-    # The dedupe key is the timer's own identity (decision 5).
-    assert timer_events[0]["source_id"] == f"timer:{timer_id}"
+    assert row["state"] == "cancelled"
+    events = [
+        e for e in await get_agent_events(agent_row["id"])
+        if e["source"] == "timer"
+    ]
+    assert events == []  # no inbox event for a created agent
+    # The creator's transcript carries the note.
+    messages = await get_messages(agent_row["conversation_id"])
+    assert any("v1 direct-fire path" in (m.get("content") or "")
+               for m in messages)
 
 
 @pytest.mark.asyncio
-async def test_busy_target_postpones_and_fires_on_next_free_tick(monkeypatch):
-    """AC: a busy target postpones fire_at +60s (BUSY_RETRY_SECONDS), stays
-    pending, and fires on the next free tick - never double-fires."""
+async def test_due_timer_cancels_even_when_the_target_is_busy(monkeypatch):
+    """#1314 re-scope: the busy-postpone posture rode the inbox fire - a
+    created agent's due timer cancels regardless of busyness (nothing
+    would ever drain the event anyway)."""
     agent_row = await _agent()
     res = await _set_followup(
         agent_row["conversation_id"], minutes=5, note="while busy"
@@ -192,46 +207,20 @@ async def test_busy_target_postpones_and_fires_on_next_free_tick(monkeypatch):
             (("2000-01-01 00:00:00"), timer_id),
         )
         await db.commit()
-    # The target is busy: postpone, stay pending, no event.
+    # Even with the target busy, the due timer cancels - no postpone
+    # (the busy branch of the producer pass is dormant machinery now).
     monkeypatch.setattr(
         "backend.agent.loop.agent_is_running", lambda cid: True
     )
     fired = await sched.produce_timer_fires()
     assert fired == 0
     row = await get_timer(timer_id)
-    assert row["state"] == "pending"
-    # fire_at pushed ~60s forward from now.
-    pushed = datetime.strptime(row["fire_at"], "%Y-%m-%d %H:%M:%S")
-    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-    delta = (pushed - now_utc).total_seconds()
-    assert 30 < delta <= 90  # ~BUSY_RETRY_SECONDS, not lost
-    assert await get_agent_events(agent_row["id"]) == [] or not [
-        e for e in await get_agent_events(agent_row["id"])
-        if e["source"] == "timer"
-    ]
-    # Next free tick: fires exactly once. The postpone pushed fire_at
-    # ~60s forward, so force it due again (the tick's due scan is the
-    # only gate).
-    from backend.db import database
-
-    async with database.open_db() as db:
-        await db.execute(
-            "UPDATE timers SET fire_at = ? WHERE id = ?",
-            (("2000-01-01 00:00:00"), timer_id),
-        )
-        await db.commit()
-    monkeypatch.setattr(
-        "backend.agent.loop.agent_is_running", lambda cid: False
-    )
-    fired = await sched.produce_timer_fires()
-    assert fired == 1
-    row = await get_timer(timer_id)
-    assert row["state"] == "done"
+    assert row["state"] == "cancelled"
     events = [
         e for e in await get_agent_events(agent_row["id"])
         if e["source"] == "timer"
     ]
-    assert len(events) == 1
+    assert events == []
 
 
 @pytest.mark.asyncio
@@ -302,21 +291,17 @@ async def test_depth_carries_row_to_event_and_through_dispatched_run():
         ),
         "deep timer", depth=2,
     )
-    # Row -> event: the fire payload carries the depth.
-    from backend.db import database
-
-    async with database.open_db() as db:
-        await db.execute(
-            "UPDATE timers SET fire_at = ? WHERE id = ?",
-            (("2000-01-01 00:00:00"), timer["id"]),
-        )
-        await db.commit()
-    await sched.produce_timer_fires()
-    events = [
-        e for e in await get_agent_events(agent_row["id"])
-        if e["source"] == "timer"
-    ]
-    assert len(events) == 1
+    # Row -> event: the fire payload carries the depth. #1314: the tick
+    # cancels a created agent's timer, so the event is produced through
+    # the dormant admission machinery directly (the contract #1318 will
+    # reuse) - fire_timer_event + the payload/meta helpers.
+    event = await fire_timer_event(
+        timer["id"], timer_source_id(timer["id"]), agent_row["id"],
+        timer_fire_payload(timer, agent_row),
+        meta=timer_event_meta(timer),
+    )
+    assert event is not None
+    events = [event]
     assert "depth 2" in events[0]["payload"]
     # Event -> batch depth: the drain's batch resolver reads the RAW carry
     # back; the +1 hop advance happens in drain_agent, not in the resolver.
@@ -390,15 +375,16 @@ async def test_depth_chain_terminates_at_max_depth():
                 (("2000-01-01 00:00:00"), timer["id"]),
             )
             await db.commit()
-        await sched.produce_timer_fires()
-        # The next drain's batch: the fire event this hop produced. The
-        # drain selects PENDING events and batches by maximum carry; the
-        # just-fired event IS the batch's timer event.
-        pending = [
-            e for e in await get_agent_events(agent_row["id"])
-            if e["source"] == "timer" and e["source_id"] == timer_source_id(timer["id"])
-        ]
-        assert pending, "fire event must exist for the hop"
+        # #1314: the hop's fire goes through the dormant admission
+        # machinery directly (the tick cancels a created agent's timer;
+        # the machinery contract is what the chain pins).
+        event = await fire_timer_event(
+            timer["id"], timer_source_id(timer["id"]), agent_row["id"],
+            timer_fire_payload(timer, agent_row),
+            meta=timer_event_meta(timer),
+        )
+        assert event is not None, "fire event must exist for the hop"
+        pending = [event]
         raw = sched._batch_timer_depth(pending[-1:])
         # The drain's hop math (drain_agent): a batch holding a timer
         # event dispatches its run at carry + 1 (presence-based: a
@@ -444,12 +430,15 @@ async def test_cross_agent_targeting_event_in_target_inbox_creator_cap_charged()
             (("2000-01-01 00:00:00"), row["id"]),
         )
         await db.commit()
-    await sched.produce_timer_fires()
-    target_events = [
-        e for e in await get_agent_events(target["id"])
-        if e["source"] == "timer"
-    ]
-    assert len(target_events) == 1
+    # #1314: the fire goes through the dormant admission machinery
+    # directly (the tick cancels a created agent's timer).
+    event = await fire_timer_event(
+        row["id"], timer_source_id(row["id"]), target["id"],
+        timer_fire_payload(row, creator),
+        meta=timer_event_meta(row),
+    )
+    assert event is not None
+    target_events = [event]
     assert "ping the target" in target_events[0]["payload"]
     # The source agent is recorded in the payload (decision 7).
     assert creator["name"] in target_events[0]["payload"]
@@ -721,15 +710,19 @@ async def test_fire_event_carries_depth_meta_row_to_event():
             (("2000-01-01 00:00:00"), timer["id"]),
         )
         await db.commit()
-    await sched.produce_timer_fires()
-    events = [
-        e for e in await get_agent_events(agent_row["id"])
-        if e["source"] == "timer"
-    ]
-    assert len(events) == 1
+    # #1314: the fire goes through the dormant admission machinery
+    # directly (the tick cancels a created agent's timer).
+    event = await fire_timer_event(
+        timer["id"], timer_source_id(timer["id"]), agent_row["id"],
+        timer_fire_payload(timer, agent_row),
+        meta=timer_event_meta(timer),
+    )
+    assert event is not None
+    events = [event]
     assert json.loads(events[0]["meta"]) == {"timer_depth": 3}
     assert sched._batch_timer_depth(events) == 3
     row = await get_timer(timer["id"])
+    # fire_timer_event admits and settles atomically (decision 5).
     assert row["state"] == "done"
 
 

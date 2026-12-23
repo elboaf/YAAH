@@ -1,9 +1,6 @@
-// #1261 review (bot): the UI one-shot press must re-arm the failed
-// one-shot's manual-only gate. A paused agent's "run now" is the only
-// manual re-press path; if runAgentNow drops the rearm flag, the renewed
-// grant stays gated (retry park + manual_required) while the fresh grant
-// is eligible immediately - the press looks successful but the failed one
-// never runs.
+// #1314: the restored v1 direct fire - runAgentNow keeps the one-shot
+// flag and drops #1261's rearm (the inbox admission path that needed a
+// manual re-arm gate is retired for created agents; a fire is a fire).
 // Run: npx vitest run src/issue1261RunNowRearm.test.tsx
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runAgentNow } from './api'
@@ -27,31 +24,21 @@ function requestedUrl(): string {
   return String(fetchMock.mock.calls[0][0])
 }
 
-describe('#1261 runAgentNow request path', () => {
-  it('a one-shot press sends rearm=true - the UI re-press re-arms the gate', async () => {
+describe('#1314 runAgentNow request path', () => {
+  it('a one-shot press sends only one_shot=true', async () => {
     stubOk()
-    await runAgentNow('a1', { oneShot: true, rearm: true })
+    await runAgentNow('a1', { oneShot: true })
     const url = requestedUrl()
     expect(url).toContain('/api/agents/a1/run')
     expect(url).toContain('one_shot=true')
-    expect(url).toContain('rearm=true')
+    expect(url).not.toContain('rearm=')
   })
 
-  it('a regular (non-one-shot) press sends no rearm', async () => {
+  it('a regular (non-one-shot) press sends no query', async () => {
     stubOk()
     await runAgentNow('a1')
     const url = requestedUrl()
     expect(url).toContain('/api/agents/a1/run')
-    expect(url).not.toContain('rearm=')
-    expect(url).not.toContain('one_shot=')
-  })
-
-  it('a one-shot press without rearm keeps the old shape (no stray query)', async () => {
-    stubOk()
-    await runAgentNow('a1', { oneShot: true })
-    const url = requestedUrl()
-    expect(url).toContain('one_shot=true')
-    expect(url).not.toContain('rearm=')
-    expect(url).not.toContain('?&')
+    expect(url).not.toContain('?')
   })
 })

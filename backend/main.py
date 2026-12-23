@@ -2655,12 +2655,12 @@ class AgentBody(BaseModel):
     subagent_model: str = ""
     notify_on_success: bool = False
     enabled: bool = True
-    # #1265: goal mode. '' (the default) = goal mode inactive - the fire
-    # prompt stays byte-identical to today. The user (editor) and the
-    # agent (set_goal tool) both write this text; a changed or cleared
-    # goal resets goal_completed (database.update_agent) and cancels the
-    # agent's pending timers and parked questions (decision 6).
-    goal: str = ""
+    # #1314: `goal` left this body with the v1 restoration - the created
+    # surface fires as the #1139 fixed profile (no goal mode). A client
+    # still sending one is rejected by extra="forbid" (mapped to the 400
+    # retired-field contract); the stored goal/goal_completed columns stay
+    # as dead data, like the #1139 retired knobs. The goal machinery
+    # (goal.py / goal_tools.py / the tools) survives for #1318's surface.
 
 
 # ---- #1182: the run event hub's WebSocket surface -------------------------
@@ -2940,6 +2940,9 @@ async def api_agents():
 _RETIRED_AGENT_FIELDS = frozenset({
     "approval_policy", "say_mode", "memory_enabled", "allow_ask_user",
     "retention",
+    # #1314: goal mode left the created agent surface with the v1
+    # restoration (the machinery stays for #1318's inbox surface).
+    "goal",
 })
 
 
@@ -3042,9 +3045,8 @@ async def api_agents_add(request: Request):
         "enabled": int(body.enabled),
         "conversation_id": conv_id,
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
-        # #1265: the goal column starts as the editor's text ('' = goal
-        # mode inactive); goal_completed starts 0 (schema default).
-        "goal": body.goal.strip(),
+        # #1314: no goal write - the created surface is the v1 fixed
+        # profile; the goal columns keep their schema defaults (dead data).
     })
     await scheduler_mod.ensure_scheduled()
     return await _agent_view(record)
@@ -3138,30 +3140,10 @@ async def api_agents_update(agent_id: str, request: Request):
         # A schedule edit restarts the clock from now (never immediate).
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
     }
-    # #1265: the editor writes the goal text. A changed or cleared
-    # goal resets goal_completed (update_agent) and cancels the
-    # agent's pending work below (decision 6). #1291 review (Minor):
-    # the goal joins the write ONLY when the body explicitly sends it -
-    # an enabled-only partial PATCH (the pause/resume row buttons) must
-    # never resend a cached goal: a stale row would roll the goal back,
-    # and the rollback would reset completion and cancel the pending
-    # timers as if the owner had edited it.
-    if "goal" in body.model_fields_set:
-        fields["goal"] = body.goal.strip()
+    # #1314: no goal write on the created surface (the field left
+    # AgentBody with the v1 restoration); a full-record replace leaves
+    # the stored goal columns untouched, like the other dead data.
     record = await db_update_agent(agent_id, fields)
-    old_goal = (existing.get("goal") or "")
-    if "goal" in fields and fields["goal"] != old_goal:
-        # Decision 6: editing or clearing the goal cancels the agent's
-        # pending timers with a transcript note. Parked questions (#1263)
-        # join the same cancellation when that surface lands - until then
-        # there is no parked-question table to cancel, and the hook stays
-        # timers-only (no silent no-op pretending otherwise).
-        from backend.agent.goal_tools import _note_goal_change_cancels
-
-        await _note_goal_change_cancels(
-            agent_id,
-            "cleared" if not (fields.get("goal") or "") else "edited",
-        )
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
         await update_conversation(existing["conversation_id"], title=record["name"])
@@ -3207,36 +3189,38 @@ async def api_agents_remove(agent_id: str):
 
 
 @app.post("/api/agents/{agent_id}/run")
-async def api_agents_run(
-    agent_id: str, one_shot: bool = False, rearm: bool = False
-):
+async def api_agents_run(agent_id: str, one_shot: bool = False):
     """Run an agent right now ("Run now" covers testing; the regular
     schedule advances from this fire).
 
-    #1261 decision 10: admission-only. The POST appends a fire event into
-    the durable inbox and returns immediately (ADR-0036 shape) - the
-    arrival trigger makes it feel identical to a direct fire, but the run
-    survives a crash before the tick. A busy agent keeps the event pending
-    and the response carries `queued: true` (durable work - today's 409
-    "agent chat is mid-turn" loss posture is retired for run-now).
+    #1314: the restored v1 direct fire - fire_agent runs the turn NOW
+    (the same posture as a due tick: a busy agent busy-postpones its slot
+    ~60s and answers 200 with queued=true; a paused agent answers 409
+    unless one_shot). The #1261 admission-only inbox append is retired
+    for created agents; the inbox machinery stays for #1318's surface.
 
     one_shot=true (#199): a deliberate single run of a paused or enabled
     agent that NEVER advances (or resurrects) next_fire_at - the schedule
     is only moved by due ticks and by the resume path. A paused agent
-    stays paused. rearm=true (#1261 review): a re-press of a failed
-    one-shot clears its manual-only gate so the renewed grant is
-    eligible immediately - the automatic paths never re-admit it."""
+    stays paused."""
     agent = await db_get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
     if not agent.get("enabled") and not one_shot:
-        # A paused agent's inbox must not resurrect: the run-now event is
-        # never appended, so the disabled gate stays a hard gate.
+        # Defense in depth: fire_agent's disabled gate agrees, but the
+        # 409 answers BEFORE any slot bookkeeping happens.
         raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
-    outcome = await scheduler_mod.run_now(
-        agent, one_shot=one_shot, rearm=rearm
+    outcome = await scheduler_mod.fire_agent(
+        agent, is_retry=agent_id in scheduler_mod._retry_state,
+        one_shot=one_shot,
     )
-    return {"ok": True, "queued": outcome["queued"]}
+    if outcome == "gone":
+        raise HTTPException(status_code=404, detail="agent conversation is gone")
+    if outcome == "disabled":
+        raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
+    # 'busy' keeps the queued posture (the slot was postponed ~60s, not
+    # lost); 'started' is an immediate fire.
+    return {"ok": True, "queued": outcome == "busy"}
 
 
 class InstructionBody(BaseModel):

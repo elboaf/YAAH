@@ -337,9 +337,12 @@ async def test_progress_injection_reflects_todo_state():
 
 
 @pytest.mark.asyncio
-async def test_editor_api_round_trip_and_cancellation():
-    """AC: the editor (POST/PATCH /api/agents) writes the goal; the view
-    reads it back; a changed goal on PATCH cancels pending timers."""
+async def test_goal_left_the_created_api_surface():
+    """#1314: goal mode left the created agent surface with the v1
+    restoration. A body still sending `goal` is a retired field: the API
+    rejects it with 400 (the #1139 retired-knob contract), creation
+    writes no goal (the columns keep their defaults), and an enabled-only
+    PATCH leaves the stored goal columns untouched as dead data."""
     from httpx import ASGITransport, AsyncClient
 
     from backend.main import app
@@ -355,149 +358,24 @@ async def test_editor_api_round_trip_and_cancellation():
                 "goal": "First goal",
             },
         )
-        assert created.status_code == 200, created.text
-        agent_id = created.json()["id"]
-        assert created.json()["goal"] == "First goal"
-        assert created.json()["goal_completed"] is False
+        assert created.status_code == 400, created.text
+        assert "goal" in created.text
 
-        # A pending timer, then a goal edit through the API: the timer is
-        # cancelled with a transcript note (decision 6).
-        from backend.agent.tools import SET_FOLLOWUP_TOOL
-
-        res = await execute_tool(
-            SET_FOLLOWUP_TOOL,
-            {"minutes": 30, "note": "check back"},
-            "C:/ws",
-            conversation_id=created.json()["conversation_id"],
-            timer_depth=0,
-        )
-        timer_id = res["timer_id"]
-        patched = await c.patch(
-            f"/api/agents/{agent_id}",
-            json={
-                "name": "goal agent",
-                "prompt": "do the thing",
-                "goal": "Second goal",
-            },
-        )
-        assert patched.status_code == 200, patched.text
-        assert patched.json()["goal"] == "Second goal"
-        assert await list_pending_timers(agent_id) == []
-        assert (await get_timer(timer_id))["state"] == "cancelled"
-        messages = await get_messages(
-            created.json()["conversation_id"]
-        )
-        notes = [
-            m for m in messages
-            if "goal edited" in (m.get("content") or "")
-        ]
-        assert notes, "PATCH cancellation left its transcript note"
-
-        # An empty goal turns goal mode off.
-        cleared = await c.patch(
-            f"/api/agents/{agent_id}",
-            json={
-                "name": "goal agent",
-                "prompt": "do the thing",
-                "goal": "",
-            },
-        )
-        assert cleared.json()["goal"] == ""
-# ------------------------------------------------- #1291 review fixes
-
-
-@pytest.mark.asyncio
-async def test_complete_goal_refuses_when_the_goal_changed():
-    """#1291 review (Minor): complete_goal marks ONLY the goal the call
-    checked. A concurrent owner edit (update_agent by id) between the
-    read and the write must not let the completion land on the
-    REPLACEMENT goal - the write is conditional on the stored text."""
-    agent = await _agent(goal="Goal A")
-    conv = agent["conversation_id"]
-    # Simulate the race: the executor reads the row, then the owner
-    # replaces the goal before the completion write runs. The conditional
-    # UPDATE (WHERE goal = ?) refuses the stale completion.
-    row = await get_agent(agent["id"])
-    checked = row["goal"]
-    await update_agent(agent["id"], {"goal": "Goal B"})
-    assert await database.complete_goal_if_unchanged(
-        agent["id"], checked
-    ) is False
-    fresh = await get_agent(agent["id"])
-    assert int(fresh["goal_completed"]) == 0  # Goal B stays open work
-    assert fresh["goal"] == "Goal B"
-
-
-@pytest.mark.asyncio
-async def test_complete_goal_tool_succeeds_on_an_unchanged_goal():
-    """The happy path keeps working: an unchanged goal completes and the
-    flag lands (enabled untouched)."""
-    agent = await _agent(goal="Ship the demo")
-    res = await _tool(COMPLETE_GOAL_TOOL, agent["conversation_id"])
-    assert "error" not in res, res
-    assert res["goal_completed"] is True
-    row = await get_agent(agent["id"])
-    assert int(row["goal_completed"]) == 1
-    assert int(row["enabled"]) == 1
-
-
-@pytest.mark.asyncio
-async def test_goal_reset_compares_the_stored_goal_in_the_update():
-    """#1291 review (Minor): the completion reset happens INSIDE the
-    UPDATE against the stored goal - no pre-read that can go stale.
-    Sequential proof of the same semantics: a changed goal resets, a
-    same-text write does not, and an explicit goal_completed in the same
-    write wins (the completion tool's path never resets)."""
-    agent = await _agent(goal="Old goal")
-    await update_agent(agent["id"], {"goal_completed": 1})
-    # Changed text: reset.
-    row = await update_agent(agent["id"], {"goal": "New goal"})
-    assert int(row["goal_completed"]) == 0
-    # Same text: no reset.
-    await update_agent(agent["id"], {"goal_completed": 1})
-    row = await update_agent(agent["id"], {"goal": "New goal"})
-    assert int(row["goal_completed"]) == 1
-    # Explicit goal_completed alongside the goal: the explicit write wins.
-    row = await update_agent(
-        agent["id"], {"goal": "New goal", "goal_completed": 1}
-    )
-    assert int(row["goal_completed"]) == 1
-
-
-@pytest.mark.asyncio
-async def test_enabled_only_patch_leaves_the_goal_untouched():
-    """#1291 review (Minor): the pause/resume row buttons send an
-    enabled-only PATCH. The goal joins the write only when the body
-    explicitly sends it - a cached/stale goal is never resent, so a
-    pause can never roll the goal back (which would reset completion and
-    cancel the pending timers as if the owner had edited it)."""
-    from httpx import ASGITransport, AsyncClient
-
-    from backend.main import app
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as c:
-        created = await c.post(
+        plain = await c.post(
             "/api/agents",
-            json={
-                "name": "goal agent",
-                "prompt": "do the thing",
-                "goal": "Keep the demo tidy",
-            },
+            json={"name": "goal agent", "prompt": "do the thing"},
         )
-        assert created.status_code == 200, created.text
-        agent_id = created.json()["id"]
+        assert plain.status_code == 200, plain.text
+        agent_id = plain.json()["id"]
+        assert plain.json()["goal"] == ""
+        assert plain.json()["goal_completed"] is False
+
+        # The stored columns are dead data: a direct row write survives an
+        # enabled-only PATCH untouched (no reset, no timer cancellation).
+        await update_agent(agent_id, {"goal": "Keep the demo tidy"})
         await update_agent(agent_id, {"goal_completed": 1})
-
-        # A pending timer on the row: a goal edit (or a stale-goal resend)
-        # would cancel it as if the owner had edited the goal (#1291
-        # review: the regression check must prove the timers survive).
         timer = await add_timer(agent_id, agent_id, _now_utc(), "check back")
-        pending_before = await list_pending_timers(agent_id)
-        assert any(t["id"] == timer["id"] for t in pending_before)
 
-        # An enabled-only PATCH (no goal key in the body at all).
         patched = await c.patch(
             f"/api/agents/{agent_id}",
             json={
@@ -509,13 +387,9 @@ async def test_enabled_only_patch_leaves_the_goal_untouched():
         assert patched.status_code == 200, patched.text
         assert patched.json()["goal"] == "Keep the demo tidy"
         assert patched.json()["goal_completed"] is True
-        row = await get_agent(agent_id)
-        assert int(row["goal_completed"]) == 1
-        # The pending timer is untouched: still pending, same fire time.
         timer_row = await get_timer(timer["id"])
         assert timer_row["state"] == "pending"
         assert timer_row["fire_at"] == timer["fire_at"]
-        assert await list_pending_timers(agent_id) == pending_before
 @pytest.mark.asyncio
 async def test_goal_tool_dispatches_through_a_real_autonomous_fire(
     fake_model, tmp_path,

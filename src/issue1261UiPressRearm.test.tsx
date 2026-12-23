@@ -1,16 +1,12 @@
-// #1261 review (bot correction on the one-shot thread): the manual-only
-// rearm must be proven through BOTH paused-agent UI press paths, not just
-// through runAgentNow's options. If a press site stopped passing rearm
-// alongside one_shot, the fresh event is eligible immediately (it carries
-// no park); without rearm the earlier failed one-shot keeps its retry park
-// and manual-only gate and stays gated - the press looks successful but
-// nothing ever runs. The existing issue1261RunNowRearm test covers the request
-// builder only; this test drives the real UI actions:
+// #1314 re-scope of #1261 review (bot correction on the one-shot thread):
+// BOTH paused-agent UI press paths must carry one_shot=true through the
+// restored v1 direct fire (the press is the only manual fire path for a
+// paused agent), and the enabled-agent press must NOT carry the flag
+// (schedule-advancing run now). #1261's rearm flag is gone with the inbox
+// admission path - a direct fire needs no manual-only gate. Drives the
+// real UI actions:
 //   1. sidebar bolt ("Run once now") on a paused agent row
 //   2. AgentsDialog "run now" on a paused agent row
-// Both must produce a POST to /api/agents/{id}/run carrying
-// one_shot=true AND rearm=true. The enabled-agent press must NOT carry
-// either flag (schedule-advancing run now).
 // Run: npx vitest run src/issue1261UiPressRearm.test.tsx
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -157,8 +153,8 @@ afterEach(() => {
   })
 })
 
-describe('#1261 paused-agent UI press re-arms the manual-only gate', () => {
-  it('sidebar bolt on a paused agent sends one_shot=true AND rearm=true', async () => {
+describe('#1314 paused-agent UI press carries one_shot', () => {
+  it('sidebar bolt on a paused agent sends one_shot=true', async () => {
     await mountSidebar(agent({ enabled: false }))
 
     fireEvent.click(screen.getByLabelText('Run once now'))
@@ -166,7 +162,6 @@ describe('#1261 paused-agent UI press re-arms the manual-only gate', () => {
     await waitFor(() => expect(runPostUrl()).toBeTruthy())
     const url = runPostUrl()!
     expect(url).toContain('one_shot=true')
-    expect(url).toContain('rearm=true')
   })
 
   it('sidebar bolt on an ENABLED agent sends no one_shot and no rearm', async () => {
@@ -180,7 +175,7 @@ describe('#1261 paused-agent UI press re-arms the manual-only gate', () => {
     expect(url).not.toContain('rearm=')
   })
 
-  it('AgentsDialog run now on a paused agent sends one_shot=true AND rearm=true', async () => {
+  it('AgentsDialog run now on a paused agent sends one_shot=true', async () => {
     await mountSidebar(agent({ enabled: false }))
 
     // Open the workspace's agents dialog (the silhouette button on the
@@ -193,7 +188,6 @@ describe('#1261 paused-agent UI press re-arms the manual-only gate', () => {
     await waitFor(() => expect(runPostUrl()).toBeTruthy())
     const url = runPostUrl()!
     expect(url).toContain('one_shot=true')
-    expect(url).toContain('rearm=true')
   })
 
   it('AgentsDialog run now on an ENABLED agent sends no one_shot and no rearm', async () => {
