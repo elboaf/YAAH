@@ -2270,7 +2270,8 @@ async def test_unloaded_cold_warmup_fails_degrades(monkeypatch, tmp_path, clean_
     _fake_chat(monkeypatch, chats, router=router)
     probe_calls = {"n": 0}
 
-    async def always_unloaded(api_base, preset, api_key=None):
+    async def always_unloaded(api_base, preset, api_key=None,
+                              conversation_id=None):
         probe_calls["n"] += 1
         # The child never comes up.
 
