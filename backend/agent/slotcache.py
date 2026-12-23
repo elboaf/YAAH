@@ -757,9 +757,17 @@ async def _probe(api_base: str, preset: str, api_key: str | None = None):
     if entry is None:
         return None
     status = entry.get("status") or {}
-    if status.get("value") != "loaded":
+    if status.get("value") not in (None, "loaded"):
         # Do NOT touch /slots here: on this router it hangs instead of
         # erroring, and the caller would rather proceed ungated.
+        # Issue #1304: a status-LESS entry (no "status" key at all - the
+        # router's flat OpenAI-style /v1/models shape) is NOT "unloaded":
+        # value is None, and the pre-fix ``!= "loaded"`` test rejected
+        # every turn of a status-less router, silently switching the whole
+        # module off (chat kept working - different code path - so nothing
+        # looked broken). A missing status carries no load information, so
+        # the /slots snapshot below is the load evidence: slots present
+        # means loaded; an empty snapshot degrades exactly as before.
         log.info("slotcache: %s not loaded (%s), skipping cache", preset, status.get("value"))
         return None
     try:
@@ -800,7 +808,7 @@ async def _probe(api_base: str, preset: str, api_key: str | None = None):
 
 
 def _select_slot(
-    slots: list, state: dict | None, boot_now: str = "",
+    slots: list, state: dict | None, boot_now: str | None = "",
 ) -> dict | None:
     """Pick the slot the conversation owns (#1148).
 
@@ -898,14 +906,34 @@ async def _preset_not_loaded(api_base: str, preset: str,
     return False
 
 
-def boot_fingerprint(models_entry: dict) -> str:
+def boot_fingerprint(models_entry: dict) -> str | None:
     """Child identity: hash of the spawn args from /v1/models status - the
     only per-child signal the router exposes (no pid; issue #557 item 7).
     Weak in isolation (cold presets carry template args), but we only
     fingerprint LOADED children, whose args include the real spawned port;
     combined with id_task equality and a conservative default it is the
-    best available restart signal."""
-    args = (models_entry.get("status") or {}).get("args") or []
+    best available restart signal.
+
+    Issue #1304: a status-LESS entry (the router's flat OpenAI-style
+    /v1/models shape - no "status" key, so no args) has NO child identity
+    to fingerprint. The old ``or []`` fallback hashed the empty list to a
+    constant: every status-less router shared one "boot", so an in-process
+    slot memory anchored under it survived a real child swap (the swap
+    guard - boot equality - could never fire), and pre-#1304 ledger
+    entries banked under a REAL fingerprint never matched it (the
+    conversation looked permanently cold). ``None`` is the honest answer:
+    callers treat it as "no identity signal" - the in-process memory is
+    not trusted across it, ledger entries under a real fingerprint do not
+    match it, and the child-swap re-reads never launder (a constant never
+    mismatches, and None never equals one). The trust boundary degrades to
+    the observations themselves (id_task equality, biggest-desk), which is
+    the conservative direction the module was built on."""
+    status = models_entry.get("status")
+    if not isinstance(status, dict):
+        return None
+    args = status.get("args")
+    if args is None:
+        return None
     return hash10(json.dumps(args))
 
 
@@ -914,7 +942,7 @@ def boot_fingerprint(models_entry: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _record_slot(ledger: dict, conversation_id: int, boot: str):
+def _record_slot(ledger: dict, conversation_id: int, boot: str | None):
     """The desk the last #971 post-task record pinned for THIS
     conversation under the CURRENT child, or None when no record
     exists. The record is the only corroboration available when the
@@ -982,7 +1010,7 @@ def _record_slot(ledger: dict, conversation_id: int, boot: str):
 def decide(
     slot: dict | None,
     recorded: dict | None,
-    boot_now: str,
+    boot_now: str | None,
     ledger: dict,
     conversation_id: int,
     is_new_conversation: bool,
@@ -1014,12 +1042,19 @@ def decide(
     (pre-#1179 save, no keyable history) degrades to the BASE - never a
     conv restore. The BASE is always a valid prefix; the conv bin is
     only provably one after the chain check.
+
+    Issue #1304: ``boot_now`` may be None (a status-less router carries
+    no child identity). A record banked under a real fingerprint never
+    matches None, so the hot path simply never fires on a status-less
+    router - the conservative direction (the conversation restores its
+    bin or the BASE instead of trusting a stale hot-check).
     """
     if slot is None:
         return {"action": "skip", "bin": None, "reason": "no-slot-info"}
     id_task = slot.get("id_task")
     if (
         recorded
+        and boot_now is not None
         and recorded.get("boot") == boot_now
         and recorded.get("conversation_id") == conversation_id
         and recorded.get("prompt_key") == base_name
@@ -1655,6 +1690,34 @@ async def _gate_inner(
                 log.info(
                     "slotcache: child replaced during the bootstrap - "
                     "dropping the bootstrap observations (#1148)"
+                )
+                _own_gate()
+                return
+            # Issue #1304 review (major, "two missing fingerprints"): a
+            # status-less router carries NO child identity, and two
+            # missing fingerprints are not same-child evidence - None
+            # equals None. The memory and ledger checks below compare
+            # records banked under the CURRENT (None) boot, and a
+            # REPLACEMENT child reuses the router's numeric slot ids
+            # and task ids: with a recycled identity the "sole size
+            # change on the tracked desk" could be the replacement's
+            # own load, banked as the persona's BASE - a wrong BASE is
+            # published to every later conversation. The identity
+            # re-reads above cannot see a status-less swap either (the
+            # replacement's entry is status-less too, so its fingerprint
+            # is None as well). Require POSITIVE child continuity for
+            # the attribution: without a fingerprint, skip the BASE save
+            # while preserving gate ownership (the bootstrap ran; the
+            # turn-end flush still checkpoints the conversation, and a
+            # later turn's gate re-bootstraps under whatever child is
+            # alive then). Simply rejecting every status-less save would
+            # defeat #1304 - the gate and the flush keep working, only
+            # the identity-blind BASE save is skipped.
+            if boot is None:
+                log.info(
+                    "slotcache: status-less router (no child identity) - "
+                    "the bootstrap landing is not attributable; skipping "
+                    "the BASE save (#1304 review)"
                 )
                 _own_gate()
                 return
@@ -2401,6 +2464,45 @@ async def _flush_inner(
             # Round 15 (finding 5): no prompt head on the retain - the
             # conversation's slot is not established, so the record
             # must not mark any desk hot for this prompt head.
+            await _record_post_task(
+                api_base, preset, conversation_id, None, api_key=api_key
+            )
+            return
+        elif (
+            boot is None
+            and identified is None
+            and (measured is None or record_slot == slot.get("id"))
+        ):
+            # Issue #1304 review (minor, turn-end flush): a
+            # status-less router carries no child identity, and
+            # two missing fingerprints are not same-child
+            # evidence - None equals None in the memory and
+            # ledger checks above. When the flush still owns this
+            # conversation, no unique completion measurement
+            # identifies its desk (no measurement at all - usage
+            # absent, or a measurement that matches ZERO desks or
+            # SEVERAL), and no in-process memory pins the desk to
+            # a different slot than the probe's selection: with a
+            # measurement present but unmatched, or none at all
+            # while the earlier numeric slot agrees with the
+            # probe's idle selection, the agreement proves
+            # nothing about WHERE the completion ran, and the
+            # recorded task id was never compared. Saving the
+            # probe's pick could overwrite the conversation's
+            # bin with another request's slot after a child
+            # replacement. Retain the previous checkpoint instead
+            # (a stale bin still prefix-matches; a wrong bin is
+            # worse than none), with no prompt head published on
+            # the retain - the same rule as the other
+            # unattributable retains (round 15).
+            log.info(
+                "slotcache: conv %s on a status-less router with "
+                "no desk matching the measurement - the "
+                "completion's desk is not attributable; "
+                "retaining the previous checkpoint (#1304 "
+                "review)",
+                conversation_id,
+            )
             await _record_post_task(
                 api_base, preset, conversation_id, None, api_key=api_key
             )

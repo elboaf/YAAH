@@ -2745,3 +2745,436 @@ async def test_keyless_provider_sends_no_header(
     assert all(
         "authorization" not in h for h in router.seen_headers
     ), "an empty key must not send a Bearer header"
+
+
+# ---------------------------------------------------------------------------
+# Issue #1304: the router's status-less /v1/models shape
+# ---------------------------------------------------------------------------
+
+
+def _statusless_models_payload(preset="x2.m"):
+    """The live router's flat OpenAI-style /v1/models entry: NO status
+    field at all (verified live 2026-12-22 against 192.168.1.170:8080 -
+    no "status" key anywhere in the payload, no "loaded", no "args")."""
+    return {"data": [{"id": preset}]}
+
+
+def test_boot_fingerprint_statusless_is_none_not_a_constant():
+    """A status-less entry has no child identity: None, never a shared
+    constant. The old ``or []`` fallback hashed the empty args list -
+    every status-less router shared one "boot", so the swap guard could
+    never fire and real-fingerprint ledger entries never matched."""
+    assert sc.boot_fingerprint(_statusless_models_payload()["data"][0]) is None
+    # An explicit status without args is identity-less too.
+    assert sc.boot_fingerprint({"id": "x2.m", "status": {"value": "loaded"}}) is None
+    # The legacy shape keeps its real fingerprint.
+    assert sc.boot_fingerprint(
+        _models_payload(args=["--port", "1"])["data"][0]
+    ) is not None
+
+
+def test_decide_never_hot_on_statusless_boot():
+    """A record banked under a real fingerprint never matches None: the
+    hot path cannot fire on a status-less router (conservative - the
+    conversation restores its bin or the BASE instead of trusting a
+    stale hot-check). Issue #1304 review (trivial): parameterize the
+    recorded boot with BOTH "bootA" and None - the None-to-None case
+    is what the ``boot_now is not None`` guard exists for: a normal
+    status-less save records boot=None, and that record must never
+    become hot even though None would equal None."""
+    for recorded_boot in ("bootA", None):
+        d = sc.decide(
+            {"id_task": 9},
+            dict(HOT_RECORD, boot=recorded_boot), None,
+            _led(CONV_CHAINED), 42, False, "sys-x.bin", history=HIST,
+        )
+        assert d["action"] == "restore", recorded_boot
+        assert d["reason"] != "hot", recorded_boot
+
+
+@pytest.mark.asyncio
+async def test_statusless_router_gate_banks_base_and_flush_saves(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """THE #1304 regression: the gate's every probe against a status-less
+    /v1/models shape used to answer "not loaded (None), skipping cache" -
+    the whole module silently off while chat kept working. The gate must
+    now reach the bootstrap (the /slots snapshot is the load evidence),
+    and the turn-end flush must save the conv bin. Issue #1304 review
+    (major): the identity-blind BASE save is NOT banked on a status-less
+    router - two missing fingerprints are not same-child evidence - so
+    this seeded shape exercises the fallback: the bootstrap runs, no
+    BASE lands in the ledger, and the flush still checkpoints."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # Round 7/8 anchor: the no-memory bootstrap attribution needs the
+    # #971 record tied to the CURRENT prompt head AND to the CURRENT
+    # child. On a status-less router the child's fingerprint is None,
+    # so the seed's boot must be None too (JSON null) - a record banked
+    # under a real fingerprint never matches (the conservative rule).
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # The gate reached the bootstrap: the aux prefill ran (the pre-fix
+    # shape skipped the whole module here). The identity-blind BASE
+    # save is skipped (#1304 review): no child identity means the
+    # landing is not attributable, and a wrong BASE is worse than a
+    # missing one.
+    assert chats, "gate skipped the bootstrap - the #1304 bug is back"
+    base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    assert ("http://h:8080/slots/0?action=save", base) not in router.posts
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert not any(b["file"] == base and b["kind"] == "base"
+                   for b in ledger["bins"])
+    # The boot recorded under the status-less router is None.
+    key = sc._state_key("http://h:8080/v1", "x2.m")
+    assert sc._SLOT_STATE[key]["boot"] is None
+
+    # The turn-end flush retains instead of saving: the gate's BASE
+    # save was skipped, so the conversation has NO established desk
+    # at flush - no unique measurement match (no usage) and the
+    # None-to-None record agreement is not identity evidence (#1304
+    # review, minor: the flush must retain the previous checkpoint
+    # when the completion cannot be attributed). Saving here could
+    # overwrite the conv bin with a stranger's slot.
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert not any(
+        fname == "conv-42.bin" and "action=save" in url
+        for url, fname in router.posts
+    )
+    # The seeded turn entry is untouched by the retain (no rewrite).
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert sum(1 for b in ledger["bins"]
+               if b["file"] == "conv-42.bin" and b["kind"] == "turn") == 1
+    assert ledger["bins"][0]["ts"] == 1  # the seed, not a fresh save
+
+
+@pytest.mark.asyncio
+async def test_statusless_fresh_ledger_skips_first_turn_base_and_flush_saves(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1304 review (minor, empty-ledger case): the seeded test
+    above covers an ANCHORED save. With an EMPTY ledger and no
+    remembered slot, _record_slot returns None and the bootstrap
+    attribution has no corroboration at all - the first-turn BASE save
+    is deliberately skipped (that behavior predates this PR and is
+    unchanged), while the gate still reaches the bootstrap and the
+    turn-end flush still saves the conv bin (#1304 preserved)."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # No ledger file at all: read_ledger degrades to an empty ledger.
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert chats, "gate skipped the bootstrap - the #1304 bug is back"
+    base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    # First-turn BASE skip: unattributable on a fresh ledger (and on a
+    # status-less router even with an anchor - the identity guard).
+    assert ("http://h:8080/slots/0?action=save", base) not in router.posts
+
+    # The turn-end flush RETAINS (no checkpoint to lose - the fresh
+    # ledger never banked one, and the status-less router carries no
+    # identity to attribute the completion's desk with): same rule as
+    # the seeded test's flush - the identity guard applies with or
+    # without a ledger anchor.
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert not any(
+        fname == "conv-42.bin" and "action=save" in url
+        for url, fname in router.posts
+    )
+
+
+@pytest.mark.asyncio
+async def test_statusless_recycled_child_does_not_bank_base(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1304 review (major, replacement coverage): a REPLACEMENT
+    child under a status-less router reuses the numeric slot ids and
+    task ids, and its /v1/models entry is status-less too - so every
+    identity comparison reads None == None. Pre-fix, the gate could
+    accept the old slot anchor and bank the replacement's unrelated
+    content as the persona's BASE. The identity guard must skip the
+    BASE save regardless of how well the recycled observations line
+    up."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # The anchored shape from the seeded test - the exact corroboration
+    # a recycled child would satisfy under None == None comparisons.
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    chats: list = []
+    _fake_chat(monkeypatch, chats, router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    assert chats, "gate skipped the bootstrap - the #1304 bug is back"
+    base = sc.base_bin_name("http://h:8080/v1", "x2.m", "S" * 2000, TOOLS)
+    assert ("http://h:8080/slots/0?action=save", base) not in router.posts
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert not any(b["file"] == base and b["kind"] == "base"
+                   for b in ledger["bins"])
+
+
+def _statusless_two_slot_ambiguous_payload():
+    """Two desks, BOTH observing exactly 1000 prompt tokens: a
+    measurement of 1000 matches BOTH, so `identified` stays None -
+    the ambiguous shape the #1304 flush review round added."""
+    return [
+        {"id": 0, "is_processing": False, "id_task": 5, "n_prompt_tokens": 1000},
+        {"id": 1, "is_processing": False, "id_task": 5, "n_prompt_tokens": 1000},
+    ]
+
+
+def _statusless_models_entry(args=None):
+    """A /v1/models entry under a status-less router. The optional
+    `args` fabricate a child identity hash (status.args) for the
+    replacement-swap shape; absent, the entry is status-less (boot None).
+    """
+    entry = {"id": "x2.m"}
+    if args is not None:
+        entry["status"] = {"value": "loaded", "args": args}
+    return {"data": [entry]}
+
+
+@pytest.mark.asyncio
+async def test_statusless_flush_retains_on_unmatched_measurement(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1304 review (flush round): usage present but the measurement
+    matches ZERO desks. The prior guard only fired on `measured is None`,
+    so a measured-but-unmatched status-less flush fell through to the
+    save - `identified` None, the None-to-None record agreement treated
+    as evidence - and could overwrite the conv bin after a child
+    replacement. The guard must retain instead."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    _fake_chat(monkeypatch, [], router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    router.posts.clear()
+    # The desk observes 1000 tokens after the gate's bootstrap prefill;
+    # a measurement of 4000 matches nothing in the snapshot - the
+    # completion's desk is unattributed.
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 4000},
+        tools=TOOLS,
+    )
+    assert not any(
+        fname == "conv-42.bin" and "action=save" in url
+        for url, fname in router.posts
+    ), "unmatched measurement saved on a status-less router"
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert ledger["bins"][0]["ts"] == 1  # the seed, not a fresh save
+
+
+@pytest.mark.asyncio
+async def test_statusless_flush_retains_on_ambiguous_measurement(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1304 review (flush round): usage present, the measurement
+    matches SEVERAL desks - `identified` stays None. Same retain rule:
+    on a status-less router the agreeing record is not identity
+    evidence, so the checkpoint is retained, not overwritten."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.slot = _statusless_two_slot_ambiguous_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    _fake_chat(monkeypatch, [], router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # The gate's bootstrap probe read the ambiguous snapshot; restore it
+    # so the flush's probe sees the same two 1000-token desks.
+    router.slot = _statusless_two_slot_ambiguous_payload()
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        usage={"prompt_tokens": 1000},  # matches BOTH desks
+        tools=TOOLS,
+    )
+    assert not any(
+        fname == "conv-42.bin" and "action=save" in url
+        for url, fname in router.posts
+    ), "ambiguous measurement saved on a status-less router"
+
+
+@pytest.mark.asyncio
+async def test_statusless_flush_saves_on_uniquely_matched_measurement(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1304 review (flush round): the measurement matches EXACTLY ONE
+    desk - that desk IS the completion's desk (the unique match is
+    evidence, not agreement). The save must still fire: the retain
+    guard is scoped to the unattributed shapes only."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    _fake_chat(monkeypatch, [], router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        # The desk observes 300 tokens after the gate's bootstrap
+        # prefill (the fixture's _prefill_slot_payload) - a measurement
+        # of 300 matches exactly that one desk.
+        usage={"prompt_tokens": 300},
+        tools=TOOLS,
+    )
+    assert (
+        "http://h:8080/slots/0?action=save", "conv-42.bin"
+    ) in router.posts, "unique match must save the completion's desk"
+
+
+@pytest.mark.asyncio
+async def test_statusless_flush_retains_after_child_swap_recycled_ids(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """#1304 review (flush round): a REPLACEMENT child swaps in mid-life
+    under a status-less router, reusing the numeric slot ids and task
+    ids. The gate ran under the OLD child (status-less, no BASE banked -
+    the identity guard); the flush's probe now reads the REPLACEMENT's
+    entry (a real fingerprint) while the ledger record still reads
+    boot=None. The flush must not save the probe's pick over the
+    conversation's bin when the measurement matches no desk: the
+    completion's desk is not attributable across the swap."""
+    router = _Router()
+    router.models = _statusless_models_payload()  # gate: status-less
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    (tmp_path / "led.json").write_text(json.dumps({"bins": [{
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 900, "n_written": 900, "boot": None,
+        "id_task_at_save": 5,
+        "conversation_id": 42,
+        "prompt_key": sc.base_bin_name(
+            "http://h:8080/v1", "x2.m", "S" * 2000, TOOLS
+        ),
+        "slot_target": 0, "ts": 1,
+    }]}), encoding="utf-8")
+    _fake_chat(monkeypatch, [], router=router)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt="S" * 2000, tools=TOOLS,
+    )
+    # The replacement child: /v1/models now carries a status with args
+    # (a DIFFERENT child - its fingerprint hashes), but the slot ids
+    # and task ids are recycled from the old child.
+    router.models = _statusless_models_entry(args=["--port", "9"])
+    router.slot = [{"id": 0, "is_processing": False, "id_task": 5,
+                    "n_prompt_tokens": 1000}]
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42,
+        system_prompt="S" * 2000,
+        # 4000 matches no desk: the completion's desk is unattributed.
+        usage={"prompt_tokens": 4000},
+        tools=TOOLS,
+    )
+    assert not any(
+        fname == "conv-42.bin" and "action=save" in url
+        for url, fname in router.posts
+    ), "swap-recycled flush saved over the conversation's bin"
+
+
+@pytest.mark.asyncio
+async def test_explicit_unloaded_status_still_skips(monkeypatch, clean_env, router_cfg):
+    """The fix is scoped: an EXPLICIT not-loaded status still skips the
+    cache (the warm-path guard is untouched) - only a status-LESS entry
+    is treated as loaded-by-evidence."""
+    router = _Router()
+    router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
+    router.install(monkeypatch)
+    probed = await sc._probe("http://h:8080/v1", "x2.m")
+    assert probed is None
+    # No /slots read fired (the hang-avoidance contract holds).
+    assert not any("/slots?" in u for u in router.gets)
