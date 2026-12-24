@@ -5287,11 +5287,8 @@ async def _run_agent_claimed(
     # the model is never invited to call a tool that would refuse. The
     # prose gate (_default_system_prompt) agrees; the executor guard is the
     # backstop. Sub-agents never see them either (the parent's pin does not
-    # ride into a delegated run - they refuse at dispatch today anyway).
-    # #1315: the timer/goal tools are schema-gated on the chat's pinned
-    # agent - a plain chat never sees them, so the model is never invited
-    # to call a tool that would refuse. The prose gate
-    # (_default_system_prompt) agrees; the executor guard is the backstop.
+    # ride into a delegated run - the delegated set excludes the whole
+    # agent-scoped set unconditionally, #1321 round-2 review).
     # #1314: a v1 fixed-profile fire withholds them too - the pin alone
     # must not re-advertise tools the v1 profile retires.
     if not pinned_agent or v1_fixed_profile:

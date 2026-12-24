@@ -618,12 +618,21 @@ async def test_wrapper_forwards_conversation_id_for_all_timer_tools(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_sub_agent_timer_calls_carry_parent_depth(monkeypatch, tmp_path):
-    """Review finding: the parent turn's timer chain depth must ride
+    """#1262 built the delegated timer leg: the parent's chain depth rode
     spawn_batch -> run_sub_agent -> the child's execute_tool, so a
-    delegated set_followup cannot reset the chain to depth 0."""
+    delegated set_followup could not reset the chain to depth 0.
+
+    #1321 round-2 review (issue ruling 5) withdrew that surface: the
+    delegated schema set never carries the timer tools, and the #188
+    execution-time allowlist refuses a scripted or replayed call BEFORE
+    execute_tool - a delegated timer call can never execute, so it can
+    never mint a timer on the parent's forwarded conversation_id. The
+    depth plumbing stays wired for a future re-advertisement; this test
+    guards the retirement."""
     from backend.agent import subagents
 
     seen: dict = {}
+    captured: list = []
 
     async def fake_execute(name, arguments, workspace, **kwargs):
         seen[name] = kwargs
@@ -642,6 +651,8 @@ async def test_sub_agent_timer_calls_carry_parent_depth(monkeypatch, tmp_path):
     ]
 
     async def fake_chat(messages, tools=None, stream=True):
+        captured.append(list(messages))
+
         class _S:
             def __init__(self, events):
                 self._events = list(events)
@@ -665,7 +676,13 @@ async def test_sub_agent_timer_calls_carry_parent_depth(monkeypatch, tmp_path):
         str(tmp_path), timer_depth=4,
     )
     assert result["status"] == "completed"
-    assert seen[SET_FOLLOWUP_TOOL].get("timer_depth") == 4
+    # The call never reached execute_tool: no timer, no depth forward.
+    assert SET_FOLLOWUP_TOOL not in seen
+    # The transcript's tool result is the #188 allowlist refusal, not a
+    # timer payload.
+    dump = json.dumps(captured, default=str)
+    assert "not in agent" in dump
+    assert "timer_id" not in dump
 
 
 # ------------------------------------------- review round 2 (atomicity + meta)
