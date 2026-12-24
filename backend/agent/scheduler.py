@@ -25,13 +25,13 @@ import json
 import logging
 import threading
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
     MAX_EVENT_ATTEMPTS,
     add_agent_event,
+    retire_pending_events,
     claim_pending_events,
     fire_timer_event,
     get_agent,
@@ -97,6 +97,14 @@ RECOVERY_GRACE_SECONDS = 120
 BUSY_RETRY_SECONDS = 60
 
 _task: asyncio.Task | None = None
+
+# #1314: per-fire retry bookkeeping for the RESTORED v1 direct-fire path
+# (in-memory on purpose, the 1297557e posture: a restart resets retry
+# attempts - the schedule itself survives, attempts don't). The v2 inbox
+# machinery keeps its own DB-side bookkeeping (agent_events.attempts);
+# nothing produces inbox events for created agents anymore, so the two
+# never meet. agent_id -> {"attempts": int, "scheduled_next": iso}
+_retry_state: dict[str, dict] = {}
 
 # #1261: in-flight drain batches, so the arrival trigger never starts a
 # second concurrent drain for the same agent. agent_id -> {"started": mono}
@@ -642,34 +650,6 @@ def reset_arrival() -> None:
         _arrival_event.clear()
 
 
-def slot_source_id(agent_id: str, next_fire_at: str) -> str:
-    """The producer-assigned dedupe key for a clock-slot fire (#1261
-    decision 2): the slot itself, so a re-queued slot is never appended
-    twice and a crashed drain replay cannot double-process."""
-    return f"slot:{agent_id}:{next_fire_at}"
-
-
-async def produce_slot_fire(agent: dict) -> dict:
-    """The tick's producer half: a due clock slot appends a fire event like
-    any other producer and parks the next slot AT PRODUCE TIME (the event
-    carries the slot's own identity as its dedupe key). Returns the event
-    row."""
-    now = datetime.now()
-    now_iso = now.isoformat(timespec="seconds")
-    source_id = slot_source_id(agent["id"], agent.get("next_fire_at") or now_iso)
-    event = await add_agent_event(
-        "slot", source_id, agent["id"], agent.get("prompt") or ""
-    )
-    # Slot bookkeeping: the slot parks its next fire at produce time (a
-    # retry re-enters through the due tick like any other produce - the
-    # retry slot the drain parked IS this agent's next_fire_at now).
-    await _patch(agent["id"], next_fire_at=compute_next_fire(
-        agent["schedule_type"], agent["schedule_spec"], now
-    ).isoformat(timespec="seconds"))
-    notify_arrival()
-    return event
-
-
 async def produce_wake_event(agent_id: str, source_id: str, payload: str) -> dict:
     """The wake bridge's producer half (#1261 decision 8): one debounced
     wake appends one event; the bridge never fires turns itself anymore."""
@@ -762,21 +742,6 @@ async def _parked_run_context(conversation_id: int, row: dict | None) -> str:
 
 
 
-async def produce_run_now_event(
-    agent: dict, source_id: str, payload: str = ""
-) -> dict:
-    """The run-now producer half (#1261 decision 10): admission-only. The
-    POST appends the pending event and returns; the arrival trigger makes
-    it feel immediate, but the fire survives a crash before the tick. A
-    busy agent keeps the event pending (durable work - the 409 loss
-    posture is retired); the drain stays pending until the run lock frees."""
-    event = await add_agent_event(
-        "run_now", source_id, agent["id"], payload or agent.get("prompt") or ""
-    )
-    notify_arrival()
-    return event
-
-
 def timer_source_id(timer_id: int) -> str:
     """The producer-assigned dedupe key for a timer fire (#1262 decision 5):
     the timer row's own identity, so a crash between fire and settle can
@@ -808,11 +773,12 @@ def timer_event_meta(timer: dict) -> str:
 
 
 async def produce_timer_fires() -> int:
-    """The tick's timer producer half (#1262): every due pending timer
-    appends ONE fire event into its TARGET agent's inbox and flips to
-    'done'. A busy target postpones instead (+BUSY_RETRY_SECONDS per pass,
-    unbounded, stays pending - decision 6: never double-fires). Returns the
-    number of timers fired (postponed timers are not counted)."""
+    """The tick's timer producer half (#1262), retired for created agents
+    by #1314: every agent row fires on the restored v1 direct-fire path
+    with no inbox, so a due timer cancels with the creator's note instead
+    of queueing an undrainable event. The producer body stays dormant for
+    #1318's attendant surface. Returns the number of timers fired (always
+    0 while every target is a created agent)."""
     from backend.agent import loop as loop_mod
 
     now = datetime.now()
@@ -829,15 +795,21 @@ async def produce_timer_fires() -> int:
             await _note_target_gone(timer, "target agent deleted")
             continue
         conv_id = target.get("conversation_id") or 0
-        if conv_id and loop_mod.agent_is_running(conv_id):
-            # Busy posture (decision 6): postpone fire_at +60s, stay pending.
-            await postpone_timer(
-                timer["id"],
-                (now + timedelta(seconds=BUSY_RETRY_SECONDS))
-                .astimezone(timezone.utc)
-                .strftime("%Y-%m-%d %H:%M:%S"),
-            )
-            continue
+        # #1314: the busy-postpone posture rode the inbox fire (a pending
+        # event waits for the drain); with the fire path direct and the
+        # inbox retired for created agents, a due timer cancels regardless
+        # of busyness - nothing would ever drain the event anyway. The
+        # postpone branch below stays dormant machinery for #1318.
+        if False:  # pragma: no cover - dormant until #1318 rewires this pass
+            if conv_id and loop_mod.agent_is_running(conv_id):
+                # Busy posture (decision 6): postpone fire_at +60s.
+                await postpone_timer(
+                    timer["id"],
+                    (now + timedelta(seconds=BUSY_RETRY_SECONDS))
+                    .astimezone(timezone.utc)
+                    .strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                continue
         if not conv_id or await get_conversation_meta(conv_id) is None:
             # #1262 review: the target has NO live conversation - deleted
             # after the timer was created (the FK's SET NULL leaves
@@ -847,28 +819,73 @@ async def produce_timer_fires() -> int:
             await settle_timer(timer["id"], "cancelled")
             await _note_target_gone(timer, "target conversation deleted")
             continue
-        creator = await get_agent(timer["creator_agent_id"])
-        # #1262 review: admission is ONE transaction (pending re-check +
-        # event insert + settle share the write lock), so a cancellation
-        # committing after the due scan can no longer slip an executable
-        # event past the cancel. The depth rides as structured meta.
-        event = await fire_timer_event(
-            timer["id"], timer_source_id(timer["id"]), target_id,
-            timer_fire_payload(timer, creator),
-            meta=timer_event_meta(timer),
-        )
-        if event is None:
-            # Cancelled between the scan and admission: nothing queued,
-            # nothing to note (the canceller owns the notification).
+        # #1314: every agent row is a created v1 agent (there is no
+        # creation surface for inbox workers - #1318 speccs that
+        # separately), so a due timer must not queue an undrainable
+        # event: cancel it with the creator's note (the dead-target
+        # posture), same as a gone target. The fire_timer_event admission
+        # below stays dormant machinery for #1318's attendant surface -
+        # it is unreachable while every target is a created agent, and
+        # #1318 re-wires the producer when the inbox gets a real drainer.
+        # (The `if False` keeps the admission reachable-looking for the
+        # dormant path without inventing a flag no surface sets yet.)
+        if False:  # pragma: no cover - dormant until #1318 rewires this pass
+            creator = await get_agent(timer["creator_agent_id"])
+            event = await fire_timer_event(
+                timer["id"], timer_source_id(timer["id"]), target_id,
+                timer_fire_payload(timer, creator),
+                meta=timer_event_meta(timer),
+            )
+            if event is None:
+                # Cancelled between the scan and admission: nothing queued,
+                # nothing to note (the canceller owns the notification).
+                continue
+            fired += 1
+            log.info(
+                "timer %s fired into agent %s inbox (event %s, depth %d)",
+                timer["id"], target_id, event["id"], timer["depth"],
+            )
             continue
-        fired += 1
-        log.info(
-            "timer %s fired into agent %s inbox (event %s, depth %d)",
-            timer["id"], target_id, event["id"], timer["depth"],
-        )
+        # #1319 review: the note must not claim the target conversation is
+        # gone - the v1 retirement runs the agent directly, so the message
+        # is reason-neutral (no false "deleted, no action needed") while
+        # the cancellation itself stays the decision.
+        await settle_timer(timer["id"], "cancelled")
+        await _note_timer_retired(
+            timer, "target agent runs on the v1 direct-fire path (no inbox)")
+        continue
     if fired:
         notify_arrival()
     return fired
+
+
+async def _note_timer_retired(timer: dict, reason: str) -> None:
+    """#1319 review: the v1 timer-retirement note. Same best-effort shape
+    as _note_target_gone, but the wording is reason-neutral: the target
+    conversation is NOT gone (the v1 fire path runs the agent directly),
+    so the creator is told the follow-up simply will not happen - never a
+    false 'the target conversation is gone, no action needed'."""
+    log.warning(
+        "timer %s retired: %s (creator %s)",
+        timer["id"], reason, timer["creator_agent_id"],
+    )
+    conv_id = 0
+    creator = await get_agent(timer["creator_agent_id"])
+    if creator:
+        conv_id = creator.get("conversation_id") or 0
+    if not conv_id:
+        return
+    try:
+        from backend.db.database import add_message
+
+        await add_message(
+            conv_id, "user",
+            f"[follow-up timer {timer['id']} cancelled: {reason}. "
+            "The scheduled follow-up will not run.]",
+            meta={"agent_prompt": True},
+        )
+    except Exception:  # noqa: BLE001 - the note is best-effort
+        log.exception("could not note timer retirement for timer %s", timer["id"])
 
 
 async def _note_target_gone(timer: dict, reason: str) -> None:
@@ -897,42 +914,6 @@ async def _note_target_gone(timer: dict, reason: str) -> None:
         )
     except Exception:  # noqa: BLE001 - the note is best-effort
         log.exception("could not note target death for timer %s", timer["id"])
-
-
-async def run_now(agent: dict, one_shot: bool = False, rearm: bool = False) -> dict:
-    """POST /run's new body: append the fire event, return its shape.
-
-    'queued' reports the busy posture (the agent is mid-turn; the event
-    stays pending until the drain can claim it) so the UI can show queued
-    state. Returns {"event": row, "queued": bool}.
-
-    one_shot (#199 + #1261): the event lands in its own source_id family
-    ('run_now_oneshot:'), so a paused agent's drain claims ONLY one_shot
-    events - the regular inbox never resurrects a paused agent, and the
-    one_shot event leaves the schedule untouched (the drain skips the
-    slot bookkeeping for one_shot batches)."""
-    from backend.agent import loop as loop_mod
-
-    prefix = "run_now_oneshot" if one_shot else "run_now"
-    # Per-request unique suffix (#1261 review): a clock reading is not a
-    # producer-stable key - Windows' coarse clock makes two admissions
-    # within ~15 ms collide on UNIQUE(agent_id, source_id), and the second
-    # request would be reported admitted without its own event. The
-    # run_now/run_now_oneshot PREFIXES stay: the drain's batch shapes
-    # filter on them.
-    source_id = f"{prefix}:{agent['id']}:{uuid.uuid4().hex}"
-    if one_shot and rearm:
-        # A manual one_shot re-press RE-ARMS a retry-parked one-shot
-        # (#1261 review): a failed one-shot stays pending but the
-        # AUTOMATIC scan - and any expiry of the park - must never retry
-        # it on its own. The re-press clears the park so the renewed
-        # grant is eligible immediately. A FIRST press of a fresh
-        # family needs no clear (only failed one-shots carry a park).
-        await clear_events_retry_park(agent["id"], oneshot_only=True)
-    event = await produce_run_now_event(agent, source_id)
-    conv_id = agent.get("conversation_id") or 0
-    queued = bool(conv_id) and loop_mod.agent_is_running(conv_id)
-    return {"event": event, "queued": queued}
 
 
 async def _retire_cancelled_resume_events(
@@ -1430,6 +1411,26 @@ def _split_by_cap(claimed: list[dict]) -> tuple[list[int], list[int]]:
 
 # ---- firing -----------------------------------------------------------------
 
+# #1319 review: a busy one-shot press keeps its grant OUT of the retired
+# inbox (the v1 contract) - an in-memory set of agent ids whose one-shot
+# press is still owed because the conversation was mid-turn. The busy
+# postponement (~60s) is the re-pickup clock; for a PAUSED agent the tick
+# normally skips it, so _tick consumes the pending grants explicitly.
+_pending_oneshots: set[str] = set()
+
+
+def _scheduler_busy(conv_id: int) -> bool:
+    """Live check for the pending one-shot pickup: is this conversation's
+    run loop in flight? (Deferred import - loop pulls scheduler at module
+    level in places.)"""
+    from backend.agent import loop as loop_mod
+
+    try:
+        return loop_mod.agent_is_running(conv_id)
+    except Exception:  # noqa: BLE001 - a failed check keeps the grant owed
+        return True
+
+
 def _is_due(agent: dict, now: datetime) -> bool:
     if not agent.get("enabled") or not (agent.get("prompt") or "").strip():
         return False
@@ -1440,6 +1441,110 @@ def _is_due(agent: dict, now: datetime) -> bool:
         return datetime.fromisoformat(nxt) <= now
     except ValueError:
         return False
+
+
+async def fire_agent(
+    agent: dict, is_retry: bool = False, one_shot: bool = False
+) -> str:
+    """Trigger one run of `agent` now. Returns 'started' | 'busy' | 'gone'.
+
+    Schedule advance happens here, at fire time, from `now` — so "Run now"
+    (API) and a due tick behave identically. A retry fire keeps the regular
+    slot already parked in _retry_state instead of pushing it out again.
+
+    one_shot (#199): a deliberate single run that ignores the enabled gate —
+    a paused agent fires once and STAYS paused. Its parked next_fire_at is
+    left untouched (no resurrection, no roll-forward, no retry slot); only
+    the resume path (enable PATCH) rolls a stale slot. The busy postpone
+    still applies: the per-conversation lock is load-bearing either way."""
+    from backend.agent import loop as loop_mod
+
+    aid = agent["id"]
+    conv_id = agent.get("conversation_id") or 0
+    # #1116: the fire path reads only workspace + existence - narrow read.
+    conv = await get_conversation_meta(conv_id) if conv_id else None
+    if conv is None:
+        log.warning("agent %s: conversation is gone; disabling", aid)
+        await _patch(aid, enabled=False, last_status="error",
+                           last_finished_at=datetime.now().isoformat(timespec="seconds"))
+        _retry_state.pop(aid, None)
+        return "gone"
+    if not agent.get("enabled") and not one_shot:
+        # Defense in depth: the tick already skips disabled agents, but a
+        # run-now on a paused agent must not start (or resurrect a past slot)
+        # either. Any stale next_fire_at stays stale until the agent resumes.
+        return "disabled"
+    parked = one_shot
+    if loop_mod.agent_is_running(conv_id):
+        # Postpone instead of losing the run to the per-conversation lock.
+        if one_shot:
+            # #1319 review: a one-shot press must never move the recurring
+            # schedule (#199) - the route promises the one-shot leaves
+            # next_fire_at untouched. The grant stays owed (the pending
+            # set) and the postponement drives the RETRY clock only for an
+            # enabled agent, whose due tick re-picks it up; a paused agent
+            # keeps its parked slot exactly as it was and _tick consumes
+            # the pending grant directly when the conversation goes idle.
+            _pending_oneshots.add(aid)
+        else:
+            await _patch(
+                aid, next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
+                .isoformat(timespec="seconds")
+            )
+        return "busy"
+    _pending_oneshots.discard(aid)
+
+    now = datetime.now()
+    state = _retry_state.get(aid)
+    if not is_retry:
+        # Regular fire: park the schedule's next slot; retries reuse it.
+        state = {"attempts": 0,
+                 "scheduled_next": compute_next_fire(
+                     agent["schedule_type"], agent["schedule_spec"], now
+                 ).isoformat(timespec="seconds")}
+        _retry_state[aid] = state
+    fire_fields = {
+        "last_fired_at": now.isoformat(timespec="seconds"),
+        "last_status": "running",
+    }
+    if not parked:
+        # A one-shot never advances (or resurrects) the schedule slot.
+        fire_fields["next_fire_at"] = (
+            state["scheduled_next"] if state else compute_next_fire(
+                agent["schedule_type"], agent["schedule_spec"], now
+            ).isoformat(timespec="seconds")
+        )
+    await _patch(aid, **fire_fields)
+
+    # Effective prompt (issue #41): the user's prompt verbatim + standing
+    # instructions. No auto-prepended context, no template variables.
+    instructions = await list_instructions(aid)
+    prompt = agent["prompt"]
+    if instructions:
+        lines = "\n".join(f"- {i['content']}" for i in instructions)
+        prompt = f"{prompt}\n\n# Standing instructions\n\n{lines}"
+
+    task = asyncio.create_task(
+        _run_and_settle(
+            aid,
+            conv_id,
+            prompt,
+            conv.get("workspace") or "",
+            # #132: qualify a legacy bare id at the fire site too — the
+            # repair pass normally handles old rows at boot, but a boot
+            # where providers were unreachable retries NEXT boot; a fire
+            # in that window must not drift to ambient active_provider.
+            qualify_model_scope(agent.get("model") or ""),
+            agent.get("effort") or "",
+            one_shot=one_shot,
+            # #383: fire through the agent's own sub-agent pin (qualified
+            # like model — same #132 bare-id reasoning as above).
+            subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
+        )
+    )
+    _fire_tasks.add(task)
+    task.add_done_callback(_fire_tasks.discard)
+    return "started"
 
 
 def _is_rate_limit(error_text: str) -> bool:
@@ -1469,6 +1574,230 @@ def _settle_source(ok: bool, error_text: str) -> str:
         return f"in-band error event: {error_text[:200]}" if not _is_rate_limit(
             error_text) else f"rate limit: {error_text[:200]}"
     return "exception with empty message"
+
+
+async def _run_and_settle(
+    aid: str,
+    conv_id: int,
+    prompt: str,
+    workspace: str,
+    model: str,
+    effort: str,
+    one_shot: bool = False,
+    # #383: the agent's pinned sub-agent scope ('' = sub-agent: auto).
+    subagent_model: str = "",
+):
+    """Consume one fire's run to completion, then settle the outcome:
+    status recording (the toast source) and global retry scheduling.
+
+    #1139: v1 fires as a fixed profile — autonomous, no questions, fresh
+    context every fire, all runs kept. The per-fire knobs (policy, memory,
+    retention trim, ask-user) are hardset below and the stored columns are
+    dead data; the trim machinery itself stays for v2."""
+    from backend.agent.loop import run_agent
+
+    ok, error_text = True, ""
+    refused = False
+    # #1319 review: the fire reserves its tape buffer BEFORE run_agent
+    # (run_agent's rearm hands the driver the buffer object this run
+    # owns), so the reservation must carry the drain's ownership
+    # discipline: locked, sequence carried forward (a fresh zero seq
+    # would collide with the consumers' watermark and the hub cursor
+    # never rewinds), owner-stamped, and identity-guarded on append and
+    # settle - an unconditional assignment could replace a competing
+    # interactive run's live tape before this fire's claim even lands.
+    with _tape_lock:
+        from backend.agent.loop import agent_is_running
+        # #1319 review round 2: the reservation must NOT replace a
+        # competing LIVE tape. run_agent's claim lands after this stamp
+        # (and after fire_agent's busy check), so an interactive run can
+        # claim and rearm its buffer inside that window - an
+        # unconditional assignment here would replace that live buffer
+        # before the fire's own claim is even refused. The drain's
+        # reservation carries the same guard: when the conversation is
+        # running or a live NON-scheduled buffer exists, this fire
+        # reserves NOTHING - its run_agent is refused on the claim (the
+        # refusal branch keeps the fire owed) and the winner's tape
+        # stays untouched.
+        _prev = _tape_buffers.get(conv_id)
+        _live_other = (
+            agent_is_running(conv_id)
+            or (_prev is not None and _prev.get("running")
+                and _prev.get("owner") != "scheduled")
+        )
+        if _live_other:
+            own_buf = None
+        else:
+            own_buf = {
+                "seq": _prev["seq"] if _prev is not None else 0,
+                "running": True, "events": [], "owner": "scheduled",
+            }
+            _tape_buffers[conv_id] = own_buf
+    try:
+        async for line in run_agent(
+            conv_id,
+            prompt,
+            workspace,
+            # #1139 fixed profile: everything auto-approves unattended;
+            # questions are skipped with a note (the run never blocks);
+            # the prompt starts fresh — no replayed transcript history.
+            policy="autonomous",
+            include_history=False,
+            model_override=model,
+            effort_override=effort,
+            # #1314: the ask posture rides v1_fixed_profile (the run's
+            # ask/plan branches skip with a note) - run_agent no longer
+            # takes an allow_ask_user kwarg (#1263 retired it).
+            subagent_scope=subagent_model,
+            # #1182: a scheduled fire keeps the scheduler's tape ownership
+            # (the restored v1 fire rides the same tape discipline as the
+            # inbox drain).
+            scheduled=True,
+            # #1314: the restored v1 fixed profile - ask/plan skip with a
+            # note; the timer/goal tools are withheld from the fire.
+            v1_fixed_profile=True,
+            # #198: tag the persisted effective-prompt row so the UI can
+            # collapse it to a chip; content stays the model input verbatim.
+            user_meta={"agent_prompt": True},
+        ):
+            # The loop persists the transcript itself; here we only relay
+            # the events into the per-conversation tape buffer so the open
+            # chat can poll them for its live telemetry. An in-band FATAL
+            # error event (e.g. provider failure that ended the turn) counts
+            # as a failed fire just like a raised exception; non-fatal ones
+            # (claim refusal / busy conversation, #243) end the stream
+            # without the run having failed — settled 'ok', logged below.
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            # #1319 review: ONE tape writer for a scheduled run - the
+            # claimed run_agent records and sequences its own events (it
+            # holds this same buffer object via rearm). A second append
+            # here would write every streamed event twice with different
+            # sequence numbers, and catch-up consumers cannot dedupe
+            # those copies. The scheduler only classifies the stream.
+            if event.get("type") == "error":
+                if not event.get("fatal", True):
+                    # #1319 review: a NON-fatal error is an admission
+                    # refusal (claim_refused / busy), not a completed run
+                    # (#243 posture): the fire is OWED, not settled. The
+                    # retry re-enters through the due tick like any other
+                    # failure, but is never charged as a failed attempt
+                    # (the refusal is not the agent's execution failing).
+                    refused = True
+                    continue
+                ok, error_text = False, str(event.get("message", "run failed"))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
+        ok, error_text = False, str(exc)
+    finally:
+        # #1319 review: identity-guarded settle - only THIS fire's buffer
+        # is retired, so a refused fire (or any buffer a newer run
+        # replaced) never flips a live run's running flag.
+        # #1319 review round 2 (CodeRabbit): own_buf is None when the
+        # reservation was skipped (a competing live tape) - the identity
+        # check must guard None first, or the settle raises TypeError
+        # before the refusal branch schedules the retry.
+        with _tape_lock:
+            if own_buf is not None and _tape_buffers.get(conv_id) is own_buf:
+                own_buf["running"] = False
+                own_buf["settled"] = True
+
+    if one_shot:
+        # #199: a one-shot's outcome never touches the schedule — no retry
+        # slot, no roll-forward — the paused agent's parked next_fire_at
+        # stays exactly as it was. Only the run bookkeeping settles.
+        _retry_state.pop(aid, None)
+        if refused:
+            # #1319 review: the run never executed (admission refusal), so
+            # the grant stays owed - the busy postponement re-picks it up
+            # (enabled agent: due tick; paused agent: _tick's pending set).
+            _pending_oneshots.add(aid)
+        status = "ok" if ok else ("error_quiet" if _is_rate_limit(error_text) else "error")
+        log.info(
+            "agent %s one-shot settled %s (source: %s)", aid, status,
+            _settle_source(ok, error_text),
+        )
+        if not ok:
+            log.warning("scheduled agent %s one-shot failed: %s", aid, error_text)
+        await _patch(
+            aid,
+            last_finished_at=datetime.now().isoformat(timespec="seconds"),
+            last_status=status,
+        )
+        # #1139: no retention trim for scheduled agents — every run stays.
+        return
+
+    if refused:
+        # #1319 review: the run never EXECUTED (admission refusal - a
+        # remote edit lease or a competing turn won the claim after the
+        # busy check). Settling 'ok' with the schedule kept would drop
+        # the requested run silently: the fire stays OWED and re-enters
+        # through the due tick like any retry. A failure on the same
+        # stream is never charged as a failed attempt - the refusal is
+        # not the agent's execution failing.
+        # #1319 review round 2: the retry re-enters through _tick's due
+        # SELECT, which reads next_fire_at - the regular slot parked at
+        # fire time is the NEXT computed slot, far in the future, so a
+        # plain _retry_state entry would leave the owed fire waiting
+        # until the regular slot. The due slot moves to the busy
+        # postponement horizon: a refusal is an admission problem (the
+        # conversation was mid-turn), not a failed execution, so the
+        # retry rides the SAME re-pickup clock the busy branch stamps
+        # (BUSY_RETRY_SECONDS) instead of consuming the failure backoff.
+        # The regular slot stays parked in _retry_state for the retry
+        # fire to reuse.
+        log.info(
+            "agent %s fire refused after a fatal stream end (%s): owed, "
+            "not charged", aid, error_text,
+        )
+        retry_at = (datetime.now() + timedelta(
+            seconds=BUSY_RETRY_SECONDS)).isoformat(timespec="seconds")
+        await _patch(
+            aid,
+            next_fire_at=retry_at,
+            last_finished_at=datetime.now().isoformat(timespec="seconds"),
+            last_status="ok",
+        )
+        return
+    if not ok:
+        log.warning("scheduled agent %s fire failed: %s", aid, error_text)
+        state = _retry_state.get(aid)
+        attempts = (state or {}).get("attempts", 0) + 1
+        retry_count, backoff = get_retry_settings()
+        if state is not None and attempts <= retry_count:
+            state["attempts"] = attempts
+            # The retry re-enters through the due-tick at now+backoff; the
+            # regular schedule slot stays parked in _retry_state.
+            retry_at = (datetime.now() + timedelta(minutes=backoff)).isoformat(
+                timespec="seconds"
+            )
+            # Rate-limit fires (429 / quota exhausted) are transient provider
+            # outages, not agent failures: record them as 'error_quiet' — the
+            # toast watcher only fires on exact 'error' — so one outage
+            # doesn't spam the user with a toast per retry fire. The final
+            # failure after retries are exhausted still settles 'error'.
+            status = "error_quiet" if _is_rate_limit(error_text) else "error"
+            await _patch(
+                aid,
+                next_fire_at=retry_at,
+                last_finished_at=datetime.now().isoformat(timespec="seconds"),
+                last_status=status,
+            )
+            return
+    # Success, or retries exhausted: the parked slot becomes the schedule.
+    _retry_state.pop(aid, None)
+    await _ensure_future_slot(aid)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    status = "ok" if ok else "error"
+    log.info(
+        "agent %s settled %s (source: %s)", aid, status,
+        _settle_source(ok, error_text),
+    )
+    await _patch(aid, last_finished_at=now_iso, last_status=status)
+    # #1139: no retention trim for scheduled agents — every run stays.
 
 
 async def _ensure_future_slot(aid: str):
@@ -1508,26 +1837,63 @@ def cancel_agent_run(conversation_id: int):
 
 
 def clear_retry_state(agent_id: str):
-    """No-op kept for API compatibility: retry bookkeeping lives in the DB
-    now (#1261 - agent_events.attempts + the parked retry slot), so a
-    pause/delete needs no in-memory cleanup. The paused agent's drain
-    simply skips (its inbox stays pending until it resumes)."""
+    """#1314: a v1 fire's retry bookkeeping is in-memory again (the
+    restored direct-fire path's _retry_state), so a pause/delete DOES
+    need the in-memory cleanup: a stale retry slot would otherwise
+    re-enter through the due tick after the agent was paused."""
+    _retry_state.pop(agent_id, None)
     return None
 
 
 async def _tick():
-    """One pass of the single spine (#1261): every due clock slot appends
-    a fire event, every agent with pending work drains as its own task
-    (agents run in parallel with each other and with the user's turn)."""
+    """One pass of the tick (#1314): every due agent FIRES DIRECTLY on the
+    restored v1 path (fire_agent). The v2 inbox machinery keeps riding the
+    same tick — the timer producer pass and the drain pass stay in place
+    for the inbox surface (#1318 will drive them) — but nothing produces
+    inbox events for created agents anymore, so the drain pass is a no-op
+    for them."""
     now = datetime.now()
     reset_arrival()
+    # #1319 review: consume pending one-shot grants (a busy one-shot press
+    # whose conversation has gone idle). The due loop below must NOT pick
+    # them up - for a PAUSED agent _is_due refuses (the enabled gate is
+    # load-bearing) and for an enabled agent it would fire the RECURRING
+    # schedule instead of the one-shot grant. They run here, first, with
+    # one_shot=True (the schedule stays untouched per #199).
+    if _pending_oneshots:
+        agents_by_id = {a["id"]: a for a in await list_agents()}
+        convs_by_id = {
+            a["id"]: (a.get("conversation_id") or 0) for a in agents_by_id.values()
+        }
+        for aid in list(_pending_oneshots):
+            agent = agents_by_id.get(aid)
+            if agent is None:
+                _pending_oneshots.discard(aid)  # deleted while owed
+                continue
+            # #1319 review: only fire when the conversation is actually
+            # idle - a busy agent keeps its grant owed WITHOUT re-stamping
+            # the postponed slot (the busy branch of fire_agent leaves
+            # next_fire_at untouched for a one_shot, so a re-fire here
+            # would spin at tick rate).
+            conv = convs_by_id.get(aid) or 0
+            if conv and _scheduler_busy(conv):
+                continue
+            try:
+                outcome = await fire_agent(agent, one_shot=True)
+            except Exception:  # noqa: BLE001 — keep the tick alive
+                log.exception("failed to fire pending one-shot for agent %s", aid)
+                continue
+            if outcome == "started":
+                _pending_oneshots.discard(aid)
+            # 'busy' keeps the grant owed (fire_agent re-stamped the owed
+            # set); 'gone' disables the row - the grant dies with it.
     for agent in await list_agents():
         if not _is_due(agent, now):
             continue
         try:
-            await produce_slot_fire(agent)
+            await fire_agent(agent, is_retry=agent["id"] in _retry_state)
         except Exception:  # noqa: BLE001 — keep the tick alive
-            log.exception("failed to queue slot fire for agent %s", agent.get("id"))
+            log.exception("failed to fire agent %s", agent.get("id"))
     # #1262: the timer producer pass rides the SAME 30s tick - no new
     # background service. Due timers append their fire events here; the
     # drain pass below picks them up in the same tick.
@@ -1561,13 +1927,36 @@ async def _recover_parked_claims() -> int:
 
 async def _drain_pass():
     """Drain every agent that has pending events (or was busy-postponed
-    past its dead window). Each agent drains as its own task."""
+    past its dead window). Each agent drains as its own task.
+
+    #1314: created agents fire DIRECTLY on the restored v1 path - their
+    inbox is not a live surface, so the automatic scan skips them and
+    retires any legacy pending rows quiet (a drain run would carry the v2
+    posture the v1 contract forbids). The drain machinery itself stays
+    untouched for #1318's attendant surface, which drives it directly."""
     from backend.agent import loop as loop_mod
 
     for agent in await list_agents():
         aid = agent["id"]
         if aid in _draining:
             continue
+        # #1314: every row is a created agent today (the only creation
+        # surface); #1318's worker rows re-scope this skip when they land.
+        # The retire is best-effort and never blocks the scan.
+        try:
+            stale = await retire_pending_events(aid)
+            if stale:
+                log.info(
+                    "agent %s: retired %d legacy pending event(s) without "
+                    "draining (created agents fire directly, #1314)",
+                    aid, stale,
+                )
+        except Exception:  # noqa: BLE001 - keep the scan alive
+            log.exception("legacy-event retire scan failed for agent %s", aid)
+        continue
+    # (the loop body above skips every created agent - the drain task
+    # spawn below is reached only by rows #1314's predicate admits, which
+    # is none today; #1318's worker rows land here.)
         conv_id = agent.get("conversation_id") or 0
         try:
             if loop_mod.agent_is_running(conv_id):

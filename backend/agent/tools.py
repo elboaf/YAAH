@@ -4176,6 +4176,10 @@ async def execute_tool(
     user_text: str | None = None,
     skip_prepr: bool = False,
     timer_depth: int = 0,
+    # #1314: True for the restored v1 direct fire - the v2-only tools
+    # (timers, goal) refuse here with an honest error (the schema set
+    # withholds them too; this is the defense-in-depth twin).
+    v1_fixed_profile: bool = False,
 ) -> dict:
     """Execute a tool by name with a dict of arguments. Never raises.
 
@@ -4201,6 +4205,16 @@ async def execute_tool(
     human-initiated run.
 
 """
+    if v1_fixed_profile:
+        from backend.agent import goal_tools as _goal_tools_mod
+
+        _v1_note = (
+            "unavailable on a v1 scheduled agent: the fire path carries no "
+            "inbox, timers, or goal mode (#1314)"
+        )
+        if name in TIMER_TOOLS or name in _goal_tools_mod.GOAL_TOOLS:
+            return {"error": f"{name} is {_v1_note}"}
+
     from backend.agent import remote as remote_mod
 
     namespaced = remote_mod.parse_ns(workspace)

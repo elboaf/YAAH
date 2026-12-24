@@ -3110,6 +3110,26 @@ async def settle_pending_events(event_ids: list[int], state: str) -> None:
         await db.commit()
 
 
+async def retire_pending_events(agent_id: str) -> int:
+    """#1314: retire EVERY pending event of an agent without draining -
+    returns the count retired. Created agents fire on the restored v1
+    direct-fire path, so their inbox is not a live surface: legacy rows
+    produced before the restoration (and any producer aimed at a created
+    agent) settle 'dead' quiet here instead of draining under the v2
+    posture. The drain machinery itself is untouched for #1318."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM agent_events"
+            " WHERE agent_id = ? AND state = 'pending'",
+            (agent_id,),
+        )
+        ids = [r["id"] for r in await cur.fetchall()]
+    if not ids:
+        return 0
+    await settle_pending_events(ids, "dead")
+    return len(ids)
+
+
 async def set_events_retry_after(event_ids: list[int], due: datetime) -> None:
     """Park events behind a per-event retry due time (#1261 review): the
     automatic scan (get_pending_events / claim_pending_events) skips them

@@ -4673,16 +4673,19 @@ export function ConversationList({
   const runAgentOnce = (c: { id: number }) => {
     const a = agentByConv.get(c.id)
     if (!a) return
-    // #1261: run-now is admission-only. A queued press (agent mid-turn)
-    // is durable work - say so instead of letting it look lost.
-    // #1261 review: a one_shot press re-arms a failed one-shot's
-    // manual-only gate, so the re-press is eligible immediately.
-    runAgentNow(a.id, { oneShot: a.enabled === false, rearm: a.enabled === false })
+    // #1314: the restored v1 direct fire. A queued press (agent mid-turn)
+    // postponed the fire ~60s - say so instead of letting it look lost.
+    runAgentNow(a.id, { oneShot: a.enabled === false })
       .then((res) => {
         if (res?.queued) {
+          // #1319 review: a paused agent's queued one-shot is owed and
+          // picked up by the scheduler tick when the turn ends - never
+          // claim "starts when it finishes" for a paused schedule.
           setNotice({
             title: `"${a.name}" queued`,
-            message: 'The agent is mid-turn - the run is queued and starts when it finishes.',
+            message: res.paused
+              ? 'The agent is mid-turn - the paused agent\u2019s run stays queued and the scheduler picks it up when the turn ends.'
+              : 'The agent is mid-turn - the run is queued and starts when it finishes.',
           })
         }
         return refreshAgents()
@@ -6256,17 +6259,8 @@ export function AgentForm({
   const [subagentTouched, setSubagentTouched] = useState(false)
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
-  // #1265: the durable goal. '' = goal mode inactive. The editor writes
-  // the goal text; a changed or cleared goal resets completion and
-  // cancels pending timers (backend, decision 6).
-  const [goal, setGoal] = useState(agent?.goal ?? '')
-  // #1265 review: the draft only owns the goal once the user edits it.
-  // An untouched save sends the LIVE stored goal (the record may have
-  // been refreshed while the form stayed open), never the mount copy -
-  // the same preserve-on-edit rule the subagentTouched selector uses.
-  // A stale copy sent as the goal would roll a concurrent edit back,
-  // reset completion, and cancel pending timers (backend, decision 6).
-  const [goalTouched, setGoalTouched] = useState(false)
+  // #1314: the goal left the created surface with the v1 restoration -
+  // the editor has no goal field (the row's goal columns are dead data).
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   // Model list across every configured provider, grouped per provider for the
@@ -6357,12 +6351,8 @@ export function AgentForm({
         // fields would 400 (the API forbids extra fields).
         notify_on_success: notify,
         enabled,
-        // #1265: the goal text ('' = goal mode inactive). goal_completed
-        // is server-owned and never sent (extra=forbid would reject it).
-        // #1265 review: untouched field sends the LIVE stored goal - a
-        // refresh while the form was open must not reverse a newer goal;
-        // an edited (or cleared) draft is submitted as written.
-        goal: (goalTouched ? goal : agent?.goal ?? '').trim(),
+        // #1314: no goal in the body - the field left AgentBody with the
+        // v1 restoration; sending it would 400 (extra=forbid).
       }
       const saved = agent ? await updateAgent(agent.id, body) : await addAgent(body)
       await refreshAgents()
@@ -6400,21 +6390,8 @@ export function AgentForm({
           onChange={(e) => setPrompt(e.target.value)}
         />
       </label>
-      {/* #1265: goal mode. Empty = inactive (the fire prompt stays as it
-          is today). A non-empty goal rides every scheduled fire as the
-          delimited Goal mode block: goal + todo-list progress + the
-          act / timer / ask / report decision line. */}
-      <label className="block">
-        <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">
-          Goal — optional durable goal every fire reads (empty = off)
-        </span>
-        <textarea
-          className={`w-full ${agentInputCls} min-h-[48px] resize-y`}
-          value={goal}
-          onChange={(e) => { setGoalTouched(true); setGoal(e.target.value) }}
-          placeholder="e.g. keep the demo workspace tidy and report weekly"
-        />
-      </label>
+      {/* #1314: the Goal field left the editor with the v1 restoration -
+          the created surface fires as the #1139 fixed profile. */}
       <div className="flex flex-wrap items-end gap-2">
         <label>
           <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Schedule</span>
@@ -6656,19 +6633,19 @@ export function AgentsDialog({
       // #199: same semantics as the sidebar's bolt — enabled agents get the
       // schedule-advancing "run now"; paused agents get a one-shot fire that
       // leaves the schedule parked.
-      // #1261: admission-only - a queued press (agent mid-turn) is durable
-      // work; the toast names it so the press never looks lost.
-      // #1261 review: a one_shot press re-arms a failed one-shot's
-      // manual-only gate (see runAgentNow).
+      // #1314: the restored v1 direct fire - a queued press postponed the
+      // fire ~60s; the toast names it so the press never looks lost.
       const res = await runAgentNow(a.id, {
         oneShot: a.enabled === false,
-        rearm: a.enabled === false,
       })
       if (res?.queued) {
+        // #1319 review: same paused-agent wording as the sidebar bolt.
         pushToast({
           kind: 'info',
           title: `"${a.name}" queued`,
-          body: 'The agent is mid-turn - the run is queued and starts when it finishes.',
+          body: res.paused
+            ? 'The agent is mid-turn - the paused agent\u2019s run stays queued and the scheduler picks it up when the turn ends.'
+            : 'The agent is mid-turn - the run is queued and starts when it finishes.',
         })
       }
       await refreshAgents()
@@ -6844,11 +6821,10 @@ export function AgentsDialog({
 }
 
 /** Shared helpers for dialog rows (kept tiny on purpose). */
-/** #1291 review: the pause/resume payload is ENABLED-only - it omits
- *  `goal` entirely, so the backend (model_fields_set) never treats the
- *  row's cached goal as an edit. A stale row resending its goal would
- *  roll a concurrently-changed goal back, reset completion, and cancel
- *  pending timers. The full-record write stays in the edit form only. */
+/** #1291 review: the pause/resume payload is ENABLED-only. #1314: the
+ *  goal left the body with the v1 restoration, so this is now the same
+ *  field set as the full write. The full-record write stays in the edit
+ *  form only. */
 function agentToBody(a: ScheduledAgent, enabled: boolean): AgentEnabledBody {
   return {
     workspace: a.workspace || '',

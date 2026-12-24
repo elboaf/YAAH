@@ -1029,6 +1029,76 @@ def _build_spoken_briefing_block() -> str:
     return "\n\n---\n\n" + text
 
 
+# #1314: the v1 fixed profile's prose tail - the timer/goal bullets leave
+# the tool list (the schema set withholds them at the turn-build site), so
+# the prose must drop them too. Matched on the rendered bullet text; a miss
+# is quiet (the prose is guidance, the executor guard is the gate).
+_V1_DROP_PROSE = (
+    "set_followup", "list_timers", "cancel_timer", "set_goal", "complete_goal",
+)
+
+# #1319 review round 2 (CodeRabbit): the withheld tools' names as they
+# appear in a rendered entry - the tools line carries bare names
+# ("set_followup, list_timers") and the annotation lines carry "name ("
+# prefixes ("set_followup (schedule"). The filter removes COMPLETE
+# entries and keeps unrelated guidance:
+#   - a comma-joined entry (bare name, or name + parenthesised annotation)
+#     leaves the whole entry out, never a mangled remnant;
+#   - a bullet line whose content is ONLY a withheld entry drops whole;
+#   - any other line survives verbatim - a guidance sentence that merely
+#     MENTIONS a withheld tool ("set_goal is unavailable; use TodoRead")
+#     keeps its text (the executor guard is the gate, not the prose).
+_V1_NAME = "(?:" + "|".join(map(re.escape, _V1_DROP_PROSE)) + ")"
+# A full tools-line entry: bare name, or name + parenthesised annotation.
+_V1_ENTRY = _V1_NAME + r"(?: \([^()]*\))?"
+# A line that is ONLY a withheld entry (bullet dash optional) - nothing
+# else on the line but the entry and separators.
+_V1_ONLY_ENTRY_RE = re.compile(r"^[-*\u2022]?\s*" + _V1_ENTRY + r"\s*\.?\s*$")
+# An ENTRY occurrence is a LIST position, matched with its separator:
+#  - ", entry" before a list terminator (, . ; :) or end of line;
+#  - "entry, " at the HEAD of the join: line start, after ", ", or after
+#    a "tools:" label (the tools line's first entry);
+#  - a standalone entry that is the WHOLE line content (bullet dash
+#    optional).
+# A mid-sentence mention ("Never call set_goal, use TodoRead instead")
+# matches none of these and keeps its text - the executor guard is the
+# gate, not the prose.
+_V1_ENTRY_SUB_RE = re.compile(
+    r"(?:,\s*" + _V1_ENTRY + r"(?=\s*[,.;:])"
+    r"|(?:(?<=^)|(?<=,\s)|(?<=tools:\s))" + _V1_ENTRY + r"\s*,\s*"
+    r"|(?:(?<=^)|(?<=,\s))" + _V1_ENTRY + r"(?=\s*\.?\s*$))"
+)
+
+
+def _v1_prompt(prompt: str) -> str:
+    """Remove the withheld tools' entries from a rendered prompt, keeping
+    every other line and every unrelated mention intact (#1319 review
+    round 2): the tools line keeps its supported-tool inventory, a
+    dedicated withheld bullet drops whole, and guidance that merely names
+    a withheld tool survives verbatim."""
+    kept = []
+    for line in prompt.splitlines():
+        stripped = line.strip()
+        if _V1_ONLY_ENTRY_RE.match(stripped):
+            # A dedicated timer/goal guidance line (a whole bullet about a
+            # withheld tool) drops entirely - it carries no other content.
+            continue
+        if any(name in line for name in _V1_DROP_PROSE):
+            # Remove the withheld entries FIRST, then collapse the
+            # separator remnants the removals leave (", ," / a leading
+            # "," / ", ." / a lone "," before the sentence end). The
+            # cleanup only ever touches separator whitespace - it never
+            # rewrites a supported tool's annotation (a nested "()" in
+            # "read_file (use helper())" survives verbatim).
+            line = _V1_ENTRY_SUB_RE.sub("", line)
+            line = re.sub(r",\s*,", ",", line)
+            line = re.sub(r"(^|,\s*),", r"\1", line)
+            line = line.replace(", .", ".").replace(",]", "]")
+            line = line.rstrip()
+        kept.append(line)
+    return chr(10).join(kept)
+
+
 def _default_system_prompt(workspace: str = "") -> str:
     """SYSTEM_PROMPT adapted to the current EXECUTION TARGET: the tool list
     and the runtime-environment line must match what execute_tool can
@@ -3797,6 +3867,9 @@ async def _execute_with_progress(
     memory_workspace: str | None = None,
     user_text: str | None = None,
     timer_depth: int = 0,
+    # #1314: forwarded to execute_tool (the v1 fixed profile withholds
+    # the timer/goal tools at the executor too).
+    v1_fixed_profile: bool = False,
 ):
     """Run a tool, yielding tool_progress events with live output while it
     runs (only the shell executors actually stream; everything else emits
@@ -3813,7 +3886,7 @@ async def _execute_with_progress(
     def on_chunk(text: str) -> None:
         queue.put_nowait(text)
 
-    tool_kwargs = {"on_chunk": on_chunk}
+    tool_kwargs = {"on_chunk": on_chunk, "v1_fixed_profile": v1_fixed_profile}
     if name in CONTEXT_TOOLS:
         # Per-tool context: history search scopes to this conversation;
         # branch_select stores the chat's own selector (#277). The
@@ -4375,6 +4448,13 @@ async def run_agent(
     # SCHEDULED FIRE is consuming this run (scheduler.drain_agent).
     # Scheduled runs keep the tape buffer reserved by the scheduler.
     scheduled: bool = False,
+    # #1314: True for the RESTORED v1 direct fire (scheduler.fire_agent):
+    # the #1139 fixed profile's ask posture - questions and plan approvals
+    # SKIP with an in-band note instead of parking durably (an unattended
+    # v1 run must never wedge on a card nobody answers), and the v2-only
+    # tools (timers, goal) are withheld from the turn. The inbox drain
+    # keeps the #1263 park-everywhere posture.
+    v1_fixed_profile: bool = False,
     # #1223 review (Minor): the run's cancel signal, reserved by the
     # endpoint BEFORE the run's first await. When present, this run uses
     # THAT event everywhere (its own cancel event, the pre-admission-stop
@@ -4620,6 +4700,8 @@ async def run_agent(
             timer_depth=timer_depth,
             # #1265: goal mode reads scheduled fires only.
             scheduled=scheduled,
+            # #1314: the v1 fixed profile's ask posture + tool withholding.
+            v1_fixed_profile=v1_fixed_profile,
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
             claim_verdict=claim_verdict,
@@ -4757,6 +4839,10 @@ async def _run_agent_claimed(
     # (scheduler.drain_agent forwards it). Goal mode reads only scheduled
     # fires - an interactive turn never sees the Goal mode block.
     scheduled: bool = False,
+    # #1314: the restored v1 direct fire's fixed profile (run_agent
+    # forwards it) - ask/plan skip with a note; timers + goal tools
+    # withheld; goal mode never reads.
+    v1_fixed_profile: bool = False,
     # #1223 review (Minor): the endpoint-reserved cancel signal - this
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
@@ -4980,6 +5066,11 @@ async def _run_agent_claimed(
     conv = await get_conversation(conversation_id)
     conv = conv or {}
     system_prompt = conv.get("system_prompt_override") or _default_system_prompt(workspace)
+    if v1_fixed_profile:
+        # #1314: the v1 fixed profile withholds the timer/goal tools, so
+        # the prose must not name them either (the #181 drift discipline
+        # runs both ways).
+        system_prompt = _v1_prompt(system_prompt)
 
     # Static system prompt is now unconditional for all providers
     # (issue #390): always freeze the head on the first model call and
@@ -5006,6 +5097,11 @@ async def _run_agent_claimed(
         and frozen_gate == ("1" if _kokoro_ear() else "0")
         else None
     )
+    if v1_fixed_profile and frozen_prompt:
+        # #1314: a v1 fire never replays a frozen head that names the
+        # withheld timer/goal tools (the agent chat freezes once; the
+        # freeze is workspace+voice-gated but not profile-gated).
+        frozen_prompt = _v1_prompt(frozen_prompt)
     frozen_turn = static_mode and bool(frozen_prompt)
     # Persisted load_skill tail: the byte-exact "# Loaded skill" tail
     # message(s) this conversation accumulated through the load_skill tool
@@ -5052,6 +5148,8 @@ async def _run_agent_claimed(
                 conv.get("system_prompt_override")
                 or _default_system_prompt(workspace)
             )
+            if v1_fixed_profile:
+                system_prompt = _v1_prompt(system_prompt)
 
     # Explicitly invoked skills (/s name or a chip): their instruction
     # bodies are appended to the system prompt for THIS turn only — never
@@ -5158,6 +5256,17 @@ async def _run_agent_claimed(
         tools = [
             schema for schema in tools
             if schema["function"]["name"] != "search_conversation_history"
+        ]
+    if v1_fixed_profile:
+        # #1314: the v1 fixed profile withholds the v2-only tools (timers,
+        # goal) from the turn's schema set too - the prose drops them
+        # (_v1_prompt) and the executor refuses them (execute_tool's
+        # v1_fixed_profile guard); this is the schema-set leg of the
+        # three-leg withholding.
+        _v1_withheld = set(TIMER_TOOLS) | set(goal_tools_mod.GOAL_TOOLS)
+        tools = [
+            schema for schema in tools
+            if schema["function"]["name"] not in _v1_withheld
         ]
     # exit_plan exists only while plan mode is on (the schema is how the
     # model learns it can ask for approval at all).
@@ -5371,7 +5480,7 @@ async def _run_agent_claimed(
     # inactive: the block is None and the prompt stays byte-identical to
     # today (opt-in per agent). Kept OUT of the frozen head so the prefix
     # cache stays byte-stable (same posture as the objective/todo tails).
-    if scheduled and not include_history:
+    if scheduled and not include_history and not v1_fixed_profile:
         try:
             from backend.agent import todo as todo_mod
 
@@ -7870,6 +7979,7 @@ async def _run_agent_claimed(
                                     memory_workspace=memory_workspace,
                                     user_text=turn_user_text,
                                     timer_depth=turn_timer_depth,
+                                    v1_fixed_profile=v1_fixed_profile,
                                 ):
                                     _pqueue.put_nowait(_pev)
                             except Exception as _e:  # noqa: BLE001
@@ -7990,29 +8100,47 @@ async def _run_agent_claimed(
                         }
                         duration_ms = 0
                     elif name == "ask_user":
-                        # #1263 ruling 5 (park everywhere): asking is THE
-                        # ask behaviour for every run kind - scheduled and
-                        # interactive alike. The question parks durably
-                        # (the parked_questions row + the inbox resume
-                        # event) and the run ENDS mid-question; the
-                        # `allow_ask_user` gate and its "skipped: approval
-                        # required" branch are gone (#93's opt-in is
-                        # retired; #1139 already disclaimed the column for
-                        # v2). _ask_user parks and raises the stream
-                        # teardown - the run never reaches the result tail.
-                        result = await _ask_user(
-                            conversation_id, tc.get("id", ""), args, cancel_ev,
-                            claimed_source_ids=claimed_source_ids,
-                        )
+                        # #1314: the RESTORED v1 direct fire keeps the
+                        # #1139 fixed profile's ask posture - no user is
+                        # guaranteed to be watching, so the question skips
+                        # with an in-band note and the run CONTINUES (the
+                        # exact #41/#93 wording). Every other run kind keeps
+                        # #1263 ruling 5 (park everywhere): the question
+                        # parks durably and the run ENDS mid-question.
+                        if v1_fixed_profile:
+                            result = {
+                                "answer": None,
+                                "note": (
+                                    "skipped: approval required — no user is "
+                                    "available to answer (scheduled unattended "
+                                    "run); decide yourself or note the open "
+                                    "question in your report"
+                                ),
+                            }
+                        else:
+                            result = await _ask_user(
+                                conversation_id, tc.get("id", ""), args, cancel_ev,
+                                claimed_source_ids=claimed_source_ids,
+                            )
                     elif name == "exit_plan":
                         # #1263 ruling 5: the plan gate parks like the ask
-                        # gate for every run kind - the unattended-skip
-                        # branch is retired with ask_user's (one behaviour,
-                        # no dead parameter).
-                        result = await _exit_plan(
-                            conversation_id, tc.get("id", ""), args, cancel_ev,
-                            claimed_source_ids=claimed_source_ids,
-                        )
+                        # gate for every run kind - except the restored v1
+                        # direct fire (#1314), whose unattended-skip branch
+                        # comes back with ask_user's.
+                        if v1_fixed_profile:
+                            result = {
+                                "error": (
+                                    "skipped: plan approval is unavailable in an "
+                                    "unattended scheduled run — do not present a "
+                                    "plan; act autonomously within your policy "
+                                    "or note the proposed plan in your report"
+                                )
+                            }
+                        else:
+                            result = await _exit_plan(
+                                conversation_id, tc.get("id", ""), args, cancel_ev,
+                                claimed_source_ids=claimed_source_ids,
+                            )
                     elif name == "load_skill":
                         result = await _load_skill(
                             conversation_id,
@@ -8084,6 +8212,7 @@ async def _run_agent_claimed(
                                 # #1262 decision 4: the run's
                                 # timer chain depth.
                                 timer_depth=turn_timer_depth,
+                                    v1_fixed_profile=v1_fixed_profile,
                             ):
                                 yield _ndjson(pev)
                             result = box.get("result")
@@ -8144,6 +8273,7 @@ async def _run_agent_claimed(
                                     # #1262 decision 4: the run's timer
                                     # chain depth.
                                     timer_depth=turn_timer_depth,
+                                    v1_fixed_profile=v1_fixed_profile,
                                 ):
                                     yield _ndjson(pev)
                                 result = box.get("result")
@@ -8395,6 +8525,11 @@ async def _run_agent_claimed(
                         # #383: this chat's pinned sub-agent scope — every
                         # delegation of the turn streams there ('' = auto).
                         chat_scope=subagent_scope,
+                        # #1319 review: the v1 fixed profile rides into
+                        # every delegation of the turn - a v1 scheduled
+                        # fire's sub-agents apply the same tool
+                        # restrictions (schema selection + executor guard).
+                        v1_fixed_profile=v1_fixed_profile,
                     )
                 )
 

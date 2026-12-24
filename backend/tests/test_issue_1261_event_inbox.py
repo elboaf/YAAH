@@ -70,10 +70,14 @@ async def test_events_are_durable_rows_with_the_settled_schema():
 
 
 @pytest.mark.asyncio
-async def test_events_survive_a_restart_and_drain_at_the_next_tick(monkeypatch):
+async def test_events_survive_a_restart_and_drain(monkeypatch):
     """ADR-0038: inbox events are WORK - they survive a restart (the rows
-    outlive the process) and drain at the next tick. Clock slots keep
-    #41's skip-missed posture (covered in test_scheduler)."""
+    outlive the process) and the drain machinery picks them up.
+
+    #1314 re-scope: the AUTOMATIC tick no longer drains created agents
+    (they fire directly, and the tick's scan retires their legacy rows);
+    the drain MACHINERY itself is untouched and stays the surface #1318's
+    attendant worker drives. This test pins the machinery, not the tick."""
     agent_row = await _agent()
     await queue_event(agent_row, payload="survive me")
     # "Restart": the in-memory drain state is gone; the rows are not.
@@ -85,10 +89,10 @@ async def test_events_survive_a_restart_and_drain_at_the_next_tick(monkeypatch):
         yield '{"type": "done"}'
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
-    # The next tick's drain pass picks the pending event up.
-    await sched._tick()
+    # The drain machinery picks the pending event up.
+    await sched.drain_agent(agent_row["id"])
     await drain_pending()
-    assert calls, "the tick's drain never ran"
+    assert calls, "the drain never ran"
     assert any("survive me" in c for c in calls)
     rows = await get_agent_events(agent_row["id"])
     assert rows[0]["state"] == "drained"
@@ -167,93 +171,97 @@ async def test_narrow_read_is_preserved(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_tick_produces_slot_fire_events_and_advances_the_slot(monkeypatch):
-    """Decision 2: the tick keeps owning slot evaluation but due slots
-    append fire events (source-ID slot:{agent}:{next_fire_at}) like any
-    other producer."""
+async def test_tick_fires_due_agents_directly_and_advances_the_slot(monkeypatch):
+    """#1314 re-scope of #1261 decision 2: the tick keeps owning slot
+    evaluation, but a due agent FIRES DIRECTLY (fire_agent) - no inbox
+    event is produced for a created agent anymore. (The slot-dedupe test
+    that rode the retired producer went with it: the direct fire's
+    crash posture is the in-memory _retry_state, covered in
+    test_scheduler's retry tests.)"""
     past = (datetime.now() - timedelta(minutes=1)).isoformat(timespec="seconds")
     agent_row = await _agent(next_fire_at=past)
-    slot = agent_row["next_fire_at"]
+
+    calls = []
 
     async def fake_run(cid, prompt, workspace, **kw):
+        calls.append(prompt)
         yield '{"type": "done"}'
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
     await sched._tick()
     await drain_pending()
 
+    assert calls, "the tick never fired the due agent"
+    # No inbox event was produced for the created agent.
     rows = await get_agent_events(agent_row["id"])
-    assert len(rows) == 1
-    assert rows[0]["source"] == "slot"
-    assert rows[0]["source_id"] == f"slot:{agent_row['id']}:{slot}"
-    # The slot advanced at produce time (skip-missed posture intact).
+    assert rows == []
+    # The slot advanced at fire time (skip-missed posture intact).
     row = await get_agent(agent_row["id"])
     assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now()
-    assert rows[0]["state"] == "drained"
-
-
-@pytest.mark.asyncio
-async def test_slot_dedupe_prevents_double_processing(monkeypatch):
-    """A crashed drain replay must not double-process: the slot's dedupe
-    key makes a re-queue a no-op row."""
-    past = (datetime.now() - timedelta(minutes=1)).isoformat(timespec="seconds")
-    agent_row = await _agent(next_fire_at=past)
-    slot = agent_row["next_fire_at"]
-    agent = await get_agent(agent_row["id"])
-
-    first = await sched.produce_slot_fire(agent)
-    # The same slot produced again (e.g. a replay after a crash): the
-    # UNIQUE (agent_id, source_id) key dedupes it.
-    agent2 = dict(agent, next_fire_at=slot)
-    second = await sched.produce_slot_fire(agent2)
-    assert first["id"] == second["id"]
-    rows = await get_agent_events(agent_row["id"])
-    assert len(rows) == 1
 
 
 # ---------------------------------------------------------------- run-now
 
 
 @pytest.mark.asyncio
-async def test_run_now_is_admission_only_and_survives_a_crash(monkeypatch):
-    """Decision 10: the POST appends a fire event and returns immediately;
-    the fire survives a crash before the tick (the row is durable)."""
+async def test_run_now_fires_directly(monkeypatch):
+    """#1314 re-scope of #1261 decision 10: run-now is the restored v1
+    DIRECT fire again - fire_agent runs the turn now; no inbox event is
+    appended for a created agent."""
     agent_row = await _agent()
 
+    calls = []
+
     async def fake_run(cid, prompt, workspace, **kw):
+        calls.append(prompt)
         yield '{"type": "done"}'
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
     agent = await get_agent(agent_row["id"])
-    outcome = await sched.run_now(agent)
-    assert outcome["queued"] is False
+    outcome = await sched.fire_agent(agent)
+    assert outcome == "started"
+    # The direct fire is an asyncio task (fire_agent returns after the
+    # spawn): yield the loop so _run_and_settle runs to completion.
+    for _ in range(200):
+        if calls:
+            break
+        await asyncio.sleep(0.01)
+    assert calls, "the direct fire never ran"
     rows = await get_agent_events(agent_row["id"])
-    assert len(rows) == 1
-    assert rows[0]["source"] == "run_now"
-    assert rows[0]["state"] == "pending"  # admission-only: not yet run
+    assert rows == []  # no inbox event for a created agent
 
 
 @pytest.mark.asyncio
-async def test_busy_run_now_queues_durably_with_the_queued_flag(monkeypatch):
-    """The owner's busy ruling: a mid-turn press appends the pending event
-    anyway (durable work) and returns queued=True - the 409 loss posture
-    is retired for run-now."""
+async def test_busy_run_now_postpones_and_answers_queued(monkeypatch):
+    """#1314: a mid-turn press busy-POSTPONES the slot (~60s out, the run
+    is not lost) and the API answers 200 with queued=True."""
     agent_row = await _agent()
-    conv_id = agent_row["conversation_id"]
 
-    async def fake_run(cid, prompt, workspace, **kw):
-        yield '{"type": "done"}'
-
-    monkeypatch.setattr(loop, "run_agent", fake_run)
     monkeypatch.setattr(loop, "agent_is_running", lambda cid: True)
 
     agent = await get_agent(agent_row["id"])
-    outcome = await sched.run_now(agent)
-    assert outcome["queued"] is True
+    outcome = await sched.fire_agent(agent)
+    assert outcome == "busy"
+    row = await get_agent(agent_row["id"])
+    assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now()
     rows = await get_agent_events(agent_row["id"])
-    assert len(rows) == 1 and rows[0]["state"] == "pending"
+    assert rows == []  # no inbox event for a created agent
 
-    # The API returns ok + queued (never the 409).
+    # #1319 review: a busy ONE-SHOT press keeps the recurring schedule
+    # untouched (#199) and stays owed in the pending set instead.
+    sched._pending_oneshots.discard(agent_row["id"])
+    slot_before = (await get_agent(agent_row["id"]))["next_fire_at"]
+    outcome = await sched.fire_agent(await get_agent(agent_row["id"]),
+                                     one_shot=True)
+    assert outcome == "busy"
+    assert agent_row["id"] in sched._pending_oneshots
+    row = await get_agent(agent_row["id"])
+    assert row["next_fire_at"] == slot_before, (
+        "the busy one-shot must leave the recurring schedule untouched")
+    sched._pending_oneshots.discard(agent_row["id"])
+
+    # The API returns ok + queued (never the 409), with the paused flag
+    # honest (#1319 review: an enabled agent's queued fire is NOT paused).
     from httpx import ASGITransport, AsyncClient
 
     from backend.main import app
@@ -263,6 +271,7 @@ async def test_busy_run_now_queues_durably_with_the_queued_flag(monkeypatch):
         assert r.status_code == 200
         body = r.json()
         assert body["ok"] is True and body["queued"] is True
+        assert body["paused"] is False
 
 
 # ---------------------------------------------------------------- wake bridge
@@ -414,8 +423,14 @@ async def test_paused_agent_drains_only_its_one_shot_events(monkeypatch):
     assert rows[0]["state"] == "pending"
 
     # The one_shot press drains - and the stale slot stays stale.
-    agent = await get_agent(agent_row["id"])
-    await sched.run_now(agent, one_shot=True)
+    # #1314: the press fires directly now; the inbox one_shot shape is
+    # produced here directly (the machinery's own admission path).
+    from backend.db.database import add_agent_event
+
+    await add_agent_event(
+        "run_now", f"run_now_oneshot:{agent_row['id']}:t1",
+        agent_row["id"], "one-shot work",
+    )
     await sched.drain_agent(agent_row["id"])
     rows = await get_agent_events(agent_row["id"])
     by_source = {r["source"]: r for r in rows}
@@ -579,8 +594,14 @@ async def test_failed_one_shot_is_not_retried_by_the_automatic_scan(monkeypatch)
     AUTOMATIC scan must not re-admit it - a new manual press re-arms it.
     A paused agent's one grant must not become unattended retries."""
     agent_row = await _agent(enabled=0)
-    agent = await get_agent(agent_row["id"])
-    await sched.run_now(agent, one_shot=True)
+    # #1314: the one_shot grant is produced directly (the machinery's own
+    # admission path - the API press fires directly now).
+    from backend.db.database import add_agent_event
+
+    await add_agent_event(
+        "run_now", f"run_now_oneshot:{agent_row['id']}:t1",
+        agent_row["id"], "one-shot work",
+    )
 
     async def always_fail(cid, prompt, workspace, **kw):
         raise RuntimeError("provider 502")
@@ -598,9 +619,11 @@ async def test_failed_one_shot_is_not_retried_by_the_automatic_scan(monkeypatch)
     assert await get_pending_events(
         agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
     ) == []
-    # A NEW manual re-press (rearm) re-arms the grant.
-    agent = await get_agent(agent_row["id"])
-    await sched.run_now(agent, one_shot=True, rearm=True)
+    # A manual re-press clears the park at the producer (#1261 review):
+    # the machinery's clear path re-arms the grant directly.
+    from backend.db.database import clear_events_retry_park
+
+    await clear_events_retry_park(agent_row["id"], oneshot_only=True)
     rows = await get_agent_events(agent_row["id"])
     gated = [r for r in rows if r["manual_required"] == 1]
     assert gated == [], "the manual re-press cleared the gate"
@@ -681,8 +704,14 @@ async def test_expired_one_shot_park_never_re_admits_by_itself(monkeypatch):
     one-shot: the run count and attempt count do not change. Only a
     manual re-press (API rearm) re-admits it."""
     agent_row = await _agent(enabled=0)
-    agent = await get_agent(agent_row["id"])
-    await sched.run_now(agent, one_shot=True)
+    # #1314: the one_shot grant is produced directly (the machinery's own
+    # admission path - the API press fires directly now).
+    from backend.db.database import add_agent_event
+
+    await add_agent_event(
+        "run_now", f"run_now_oneshot:{agent_row['id']}:t1",
+        agent_row["id"], "one-shot work",
+    )
 
     calls = []
 
@@ -726,24 +755,16 @@ async def test_expired_one_shot_park_never_re_admits_by_itself(monkeypatch):
         agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
     ) == []
 
-    # A manual re-press through the API (rearm=true) re-admits it: the
-    # gate clears, the renewed grant is eligible, and the next automatic
-    # drain runs it.
-    from httpx import ASGITransport, AsyncClient
+    # A manual re-press clears the park at the producer (#1261 review):
+    # the machinery's clear path re-arms the grant directly.
+    from backend.db.database import clear_events_retry_park
 
-    from backend.main import app
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        r = await c.post(
-            f"/api/agents/{agent_row['id']}/run"
-            f"?one_shot=true&rearm=true"
-        )
-        assert r.status_code == 200
+    await clear_events_retry_park(agent_row["id"], oneshot_only=True)
     rows = await get_agent_events(agent_row["id"])
     gated = [r for r in rows if r["manual_required"] == 1]
-    assert gated == [], "the API re-press cleared the manual-only gate"
+    assert gated == [], "the manual re-press cleared the manual-only gate"
     eligible = await get_pending_events(
         agent_row["id"], MAX_EVENT_ATTEMPTS, oneshot=True
     )
-    # The failed grant and the renewed press are both eligible.
-    assert len(eligible) == 2
+    # The failed grant is eligible again after the clear.
+    assert len(eligible) == 1
