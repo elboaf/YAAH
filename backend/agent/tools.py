@@ -3830,13 +3830,9 @@ async def _set_followup_executor(
 
     creator = await _timer_creator(conversation_id)
     if creator is None:
-        return {
-            "error": (
-                "set_followup is an agent tool: it needs a scheduled agent's "
-                "conversation. This chat has no pinned agent, so the timer "
-                "has nowhere durable to fire into."
-            )
-        }
+        # #1315: the refusal names the remediation tool and exactly what
+        # to pass; never auto-creates (creation stays deliberate).
+        return {"error": agent_chat_remediation(SET_FOLLOWUP_TOOL)}
     try:
         minutes = float(arguments.get("minutes"))
     except (TypeError, ValueError):
@@ -3980,7 +3976,8 @@ async def _cancel_timer_executor(
 
     creator = await _timer_creator(conversation_id)
     if creator is None:
-        return {"error": "cancel_timer is an agent tool: no pinned agent here."}
+        # #1315: same remediation as set_followup's refusal.
+        return {"error": agent_chat_remediation(CANCEL_TIMER_TOOL)}
     try:
         timer_id = int(arguments.get("id"))
     except (TypeError, ValueError):
@@ -4003,6 +4000,295 @@ TIMER_EXECUTORS = {
 }
 
 TIMER_SCHEMAS = [SET_FOLLOWUP_SCHEMA, LIST_TIMERS_SCHEMA, CANCEL_TIMER_SCHEMA]
+
+# #1315: the tools whose schemas ride the conversation's pinned agent -
+# get_schemas() withholds them from a chat without one.
+from backend.agent import goal_tools as _goal_tools_mod_for_gate
+
+AGENT_SCOPED_TOOL_NAMES = frozenset(TIMER_TOOLS) | frozenset(
+    _goal_tools_mod_for_gate.GOAL_TOOLS
+)
+
+
+# ------------------------------------------------------------- #1315 agent_chat
+# The supported surface for "this chat needs agent powers": create a
+# scheduled agent + its pinned chat through the SAME normalized write path
+# as POST /api/agents (db.create_agent_pair - normalize_workspace and the
+# agent/chat pair invariant live there in code). A session that needs
+# durable scheduling (set_followup, goal tools) calls this instead of
+# hand-writing SQLite - the incident this issue exists for. The helper
+# acts ONLY in the calling conversation's workspace and never attaches an
+# agent to a chat it doesn't own (no promote/attach surface exists by
+# design; promotion happens only by creating the pair).
+
+AGENT_CHAT_TOOL = "agent_chat"
+
+# #1315: the helper rides the schema set unconditionally (like the todo
+# tools) - it is how a plain chat GETS a pinned agent - but it is
+# conversation-scoped, so the dispatch funnel injects the chat id.
+AGENT_CHAT_TOOLS = (AGENT_CHAT_TOOL,)
+
+AGENT_CHAT_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": AGENT_CHAT_TOOL,
+        "description": (
+            "Create a scheduled agent chat (an agent + its pinned chat, "
+            "created together through the supported write path). Use it "
+            "when a task needs agent powers this chat does not have - "
+            "durable scheduling (set_followup) or goal mode. Also lists "
+            "the workspace's agents and disables one (its timers are "
+            "cancelled; its chat stays). Timer and goal calls must be made "
+            "from the agent conversation create returns - this chat stays "
+            "unpinned, and target_agent does not bypass that. The agent's "
+            "own run fires on its schedule."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "list", "disable"],
+                    "description": (
+                        "create: make the agent + pinned chat. list: the "
+                        "workspace's agents. disable: stand one down."
+                    ),
+                },
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Required for create: the agent's name (also the "
+                        "pinned chat's title)."
+                    ),
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": (
+                        "Required for create: the agent's run prompt - the "
+                        "instructions every fire of that agent reads."
+                    ),
+                },
+                "agent_id": {
+                    "type": "string",
+                    "description": (
+                        "Required for disable: the agent's id (from list, "
+                        "or the create result)."
+                    ),
+                },
+                "minutes": {
+                    "type": "number",
+                    "description": (
+                        "Optional for create: the agent's recurring "
+                        "schedule interval in minutes (default 60, clamped "
+                        "to the scheduler minimum; the first fire is never "
+                        "immediate)."
+                    ),
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional for create (default true): false parks "
+                        "the agent - it exists but never fires."
+                    ),
+                },
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+HELP_DOCS[AGENT_CHAT_TOOL] = (
+    "The supported way to give a task powers. create makes a "
+    "scheduled agent and its pinned chat in one step through the same "
+    "write path as the UI's agent creation (workspace normalization and "
+    "the agent/chat pair are enforced in code - never hand-write SQLite). "
+    "It acts only in the calling conversation's own workspace; there is "
+    "no attach-to-existing-chat action. Returns {ok, agent_id, "
+    "conversation_id, name, schedule} on create; list returns the "
+    "workspace's agents; disable cancels the agent's pending timers and "
+    "parks it (enabled=false) - its chat stays. Creating an agent does NOT "
+    "pin this chat: timer and goal calls (set_followup, set_goal) must be "
+    "made from the agent conversation create returns, and target_agent does "
+    "not bypass that requirement. On the current scheduler a due timer "
+    "cancels with a note on its creator's transcript - it does not start "
+    "a follow-up run yet. Disabling the target agent cancels its timers."
+)
+
+# #1315 grill ruling (defaults, owner-directed implement): the helper's
+# create defaults - interval 60 minutes through the same normalize_schedule
+# clamp as the API path, first fire one full interval out (the "never
+# immediate on save" rule inherited from api_agents_add).
+_AGENT_CHAT_DEFAULT_INTERVAL_MINUTES = 60
+
+
+def agent_chat_remediation(tool_name: str) -> str:
+    """The refusal remediation shared by the timer/goal executors (#1315):
+    name the helper tool and exactly what to pass. Never auto-creates -
+    creation stays a deliberate, reviewable call."""
+    return (
+        f"{tool_name} is an agent tool: it needs a scheduled agent's "
+        "conversation. This chat has no pinned agent. To create one, call "
+        "agent_chat with action='create', a name, and a prompt (the agent "
+        "runs on its own schedule in this workspace). Timer and goal calls "
+        "must then be made FROM the agent conversation agent_chat returns - "
+        "creating an agent does not pin this chat, and target_agent does not "
+        "bypass that requirement. On the current scheduler a due one-shot "
+        "timer cancels with a note (the follow-up run arrives with #1318), "
+        "so do not promise delivery. Never hand-write SQLite rows: this "
+        "tool is the supported write path."
+    )
+
+
+def _agent_chat_new_id() -> str:
+    import uuid
+
+    return uuid.uuid4().hex[:12]
+
+
+async def _agent_chat_executor(
+    workspace: str, conversation_id: int | None = None, **arguments
+) -> dict:
+    from backend.db import database
+
+    if conversation_id is None:
+        return {
+            "error": (
+                "agent_chat needs a conversation context - it is dispatched "
+                "from a chat run, which always carries its conversation id."
+            )
+        }
+    conv = await database.get_conversation_meta(conversation_id)
+    if conv is None:
+        return {"error": f"Conversation {conversation_id} no longer exists."}
+    # #1315 ruling 4: the helper acts ONLY in the calling conversation's
+    # workspace - the chat's own normalized workspace rides through, never
+    # a caller-supplied path.
+    ws = (conv.get("workspace") or "").strip() or None
+    action = str(arguments.get("action") or "").strip()
+
+    if action == "list":
+        # #1321 review: a Default chat (ws=None) must see ONLY the Default
+        # workspace's agents - list_agents(None) drops the filter and would
+        # list every workspace (ruling 4: the helper acts only in the
+        # calling conversation's own workspace). Default agents store ''.
+        agents = await database.list_agents(ws if ws is not None else "")
+        return {
+            "agents": [
+                {
+                    "id": a.get("id"),
+                    "name": a.get("name"),
+                    "enabled": bool(a.get("enabled")),
+                    "conversation_id": a.get("conversation_id"),
+                    "schedule": a.get("schedule_type"),
+                    "next_fire_at": a.get("next_fire_at"),
+                    "last_status": a.get("last_status"),
+                }
+                for a in agents
+            ],
+        }
+
+    if action == "disable":
+        agent_id = str(arguments.get("agent_id") or "").strip()
+        if not agent_id:
+            return {
+                "error": (
+                    "disable needs an 'agent_id' (from list, or the "
+                    "create result)."
+                )
+            }
+        agent = await database.get_agent(agent_id)
+        if agent is None:
+            return {"error": f"No agent with id '{agent_id}'."}
+        # #1321 review (ruling 4): disable is workspace-bound - get_agent
+        # searches globally, so a caller in workspace A must not park an
+        # agent in workspace B. NULL/empty normalize to the same Default.
+        if (agent.get("workspace") or "").strip() != (ws or ""):
+            return {
+                "error": (
+                    f"Agent '{agent_id}' lives in another workspace - this "
+                    "helper only acts in the calling conversation's own "
+                    "workspace."
+                )
+            }
+        # Stand-down: pending timers cancel (their target row parks), then
+        # the agent parks. The chat stays.
+        cancelled = 0
+        for row in await database.list_pending_timers(agent_id):
+            if await database.cancel_timer(row["id"], agent_id):
+                cancelled += 1
+        await database.update_agent(agent_id, {"enabled": 0})
+        return {
+            "ok": True,
+            "disabled": agent_id,
+            "timers_cancelled": cancelled,
+            "note": (
+                "The agent is parked (enabled=false) and will not fire; "
+                "its chat stays."
+            ),
+        }
+
+    if action == "create":
+        name = str(arguments.get("name") or "").strip()
+        prompt = str(arguments.get("prompt") or "").strip()
+        if not name:
+            return {"error": "create needs a 'name' for the agent."}
+        if not prompt:
+            return {"error": "create needs a 'prompt' for the agent."}
+        try:
+            minutes = (
+                float(arguments.get("minutes"))
+                if arguments.get("minutes") is not None
+                else float(_AGENT_CHAT_DEFAULT_INTERVAL_MINUTES)
+            )
+        except (TypeError, ValueError):
+            return {"error": "create's 'minutes' must be a number."}
+        enabled = arguments.get("enabled")
+        enabled = True if enabled is None else bool(enabled)
+
+        from backend.agent import scheduler as scheduler_mod
+
+        stype, spec = scheduler_mod.normalize_schedule(
+            "interval", {"minutes": int(minutes)}
+        )
+        record = await database.create_agent_pair({
+            "id": _agent_chat_new_id(),
+            "workspace": ws,
+            "name": name,
+            "prompt": prompt,
+            "schedule_type": stype,
+            "schedule_spec": spec,
+            "model": "",
+            "effort": "",
+            "subagent_model": "",
+            "notify_on_success": 0,
+            "enabled": int(enabled),
+            "next_fire_at": scheduler_mod.compute_next_fire(
+                stype, spec
+            ).isoformat(timespec="seconds"),
+        }, title=name)
+        # #1321 review: ensure_scheduled is async - the API path awaits it
+        # (POST /api/agents); an un-awaited coroutine here is discarded and
+        # the first agent's fire cannot run until another path starts the
+        # scheduler.
+        await scheduler_mod.ensure_scheduled()
+        return {
+            "ok": True,
+            "agent_id": record["id"],
+            "conversation_id": record["conversation_id"],
+            "name": record["name"],
+            "enabled": bool(record["enabled"]),
+            "schedule": scheduler_mod.describe_schedule(
+                record["schedule_type"], record["schedule_spec"]
+            ),
+            "next_fire_at": record["next_fire_at"],
+        }
+
+    return {
+        "error": (
+            f"Unknown action '{action}' for agent_chat - use create, list, "
+            "or disable."
+        )
+    }
 
 
 EXECUTORS = {
@@ -4063,6 +4349,13 @@ TOOLS_SCHEMA += [todo_mod.TODO_WRITE_SCHEMA, todo_mod.TODO_READ_SCHEMA]
 # schemas ride TOOLS_SCHEMA unconditionally.
 TOOLS_SCHEMA += TIMER_SCHEMAS
 EXECUTORS.update(TIMER_EXECUTORS)
+
+# #1315: the agent_chat helper - the supported "this chat needs agent
+# powers" surface. Rides the schema set unconditionally (like the todo
+# tools); the schemas gate on the pinned agent only for the timer/goal
+# tools (AGENT_SCOPED_TOOL_NAMES, applied in get_schemas).
+TOOLS_SCHEMA += [AGENT_CHAT_SCHEMA]
+EXECUTORS[AGENT_CHAT_TOOL] = _agent_chat_executor
 
 # Windows Sandbox tools (disposable test VMs + persistent dev toolkit,
 # see backend/agent/sandbox.py): Windows-only for the same reason, and
@@ -4291,6 +4584,10 @@ async def execute_tool(
         # pass its own conversation id, and every dispatch path (direct,
         # gate-approved re-exec, sub-agent) funnels through execute_tool.
         arguments = {**arguments, "conversation_id": conversation_id}
+    if name in AGENT_CHAT_TOOLS:
+        # #1315: the helper resolves the calling conversation's workspace -
+        # same injection point and shape as CONTEXT_TOOLS (#303).
+        arguments = {**arguments, "conversation_id": conversation_id}
     if name in ("TodoWrite", "TodoRead"):
         # #855: the checklist is conversation-scoped state (the conversation
         # row's `session_todos`). execute_tool's `conversation_id` parameter
@@ -4485,4 +4782,9 @@ def get_schemas(workspace: str | None = None) -> list:
         schemas = [
             s for s in schemas if s["function"]["name"] not in _SANDBOX_NAMES
         ]
+    # #1315: the timer/goal tools are the PINNED AGENT's surface. The pin
+    # gate lives at the turn-build site in loop.py (the resolver is async;
+    # get_schemas stays sync for the direct renders and the drift guards) -
+    # a plain chat never sees their schemas, and the executor guard is the
+    # backstop.
     return schemas

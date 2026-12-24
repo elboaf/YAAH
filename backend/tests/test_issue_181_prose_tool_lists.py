@@ -136,7 +136,11 @@ def test_parent_prose_names_match_its_schema_set():
     — collect prose names from both the core "You have tools:" line and
     the sandbox section.
     """
-    prompt = loop._default_system_prompt("")
+    # #1315: the timer/goal tools are schema-gated on the chat's pinned
+    # agent, so the drift guard compares the PINNED shape (the prose and
+    # the schema set both carry them). The unpinned shape's twin invariant
+    # (plain prose names nothing withheld) is pinned in the #1315 suite.
+    prompt = loop._default_system_prompt("", pinned_agent=True)
     core_names = _prose_names(prompt)
     # Extract sandbox tool names from the sandbox section (lines that
     # start with "Boot with `sandbox_test`" etc.). The sandbox section
@@ -171,7 +175,9 @@ def test_parent_prose_mentions_no_phantom_tools():
     """Inverse drift guard: nothing in the parent prose line may lack a
     schema, except the bare conditional names (powershell on non-Windows
     test hosts, install_git)."""
-    prompt = loop._default_system_prompt("")
+    # #1315: the pinned shape - the prose must not name anything the
+    # schema set lacks (the unpinned twin is pinned in the #1315 suite).
+    prompt = loop._default_system_prompt("", pinned_agent=True)
     prose = _prose_names(prompt)
     schema_names = {
         s["function"]["name"] for s in tools.get_schemas()

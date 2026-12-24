@@ -1463,7 +1463,14 @@ async def test_v1_profile_withholds_timer_tools_from_delegation(tmp_path):
     """#1319 review: the v1 fixed profile rides into delegation - a
     sub-agent's schema selection withholds the timer tools (the goal
     tools are already always-excluded), and the executor guard refuses a
-    delegated timer call with the same v1 error."""
+    delegated timer call with the same v1 error.
+
+    #1321 round-2 review: the delegated set withholds the WHOLE
+    agent-scoped set now (ruling 5 - the delegated dispatcher forwards
+    the parent's conversation_id, so a delegate of a pinned parent
+    resolved the timers' pin check against the parent), so the v1
+    profile no longer changes the delegated schema set; the executor's
+    v1 guard stays."""
     from backend.agent.subagents import _resolve_tools, get_agent_def
 
     defn = get_agent_def("general-purpose")
@@ -1475,10 +1482,10 @@ async def test_v1_profile_withholds_timer_tools_from_delegation(tmp_path):
     }
     from backend.agent.tools import TIMER_TOOLS
 
-    assert set(TIMER_TOOLS) & plain, "sanity: timer tools exist un-profiled"
-    assert not (set(TIMER_TOOLS) & v1), (
-        "the v1 profile must withhold the timer tools from sub-agents")
-    assert plain - v1 <= set(TIMER_TOOLS)
+    assert not (set(TIMER_TOOLS) & plain), (
+        "the delegated set never carries the timer tools (#1321 round 2)")
+    assert plain == v1, (
+        "the v1 flag no longer changes the delegated schema set")
 
     # The executor leg: a delegated timer call refuses with the v1 note.
     from backend.agent.tools import SET_FOLLOWUP_TOOL, execute_tool

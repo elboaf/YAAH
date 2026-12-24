@@ -612,6 +612,15 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN frozen_voice_gate TEXT"
         )
+    if "frozen_pinned_agent" not in conv_cols:
+        # #1315: the pin state the freeze was made under ("1" the chat had
+        # a pinned agent / "0" not). The head advertises the timer/goal
+        # tools only for a pinned chat, so a pin landing after the freeze
+        # must refreeze, not replay stale bytes. NULL (pre-#1315 rows)
+        # never matches "1" = one refreeze on the next turn, then stable.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN frozen_pinned_agent TEXT"
+        )
     if "session_goal" not in conv_cols:
         # #844: the conversation's durable objective (the ycode "goal card").
         # The root user prompt of each turn is stored here and re-injected
@@ -1476,6 +1485,7 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "frozen_system_prompt",
         "frozen_system_prompt_ws",
         "frozen_voice_gate",
+        "frozen_pinned_agent",
         "persisted_skill_tail",
         "persisted_skill_tail_ws",
         "session_goal",
@@ -2804,6 +2814,79 @@ AGENT_FIELDS = (
 )
 
 
+async def create_agent_pair(agent_fields: dict, *, title: str | None = None) -> dict:
+    """#1315: create the agent row AND its pinned chat as ONE unit.
+
+    The write-path invariants (#382 normalize_workspace, the agent/chat
+    pair, chat_type='agent') live HERE, in code - the only supported way
+    to produce an agent+chat pair. Both callers (POST /api/agents and the
+    agent_chat helper tool) go through this, so no surface can reintroduce
+    the ghost-workspace failure mode (a hand-written workspace write that
+    vanishes the chat from the sidebar).
+
+    `agent_fields` must carry the agent columns EXCEPT conversation_id
+    (that is set here from the new chat row); `workspace` is normalized
+    identically on both rows before either insert. `title` defaults to the
+    agent's name (the pinned chat's title).
+
+    Returns the fresh agent row. On failure nothing commits (the chat
+    insert precedes the agent insert inside one transaction)."""
+    from backend.agent.config import qualify_model_scope
+
+    # The two rows carry the workspace differently, exactly as
+    # api_agents_add did before this helper existed: the CONVERSATIONS
+    # row stores the #382-normalized value (NULL = Default, the sidebar
+    # contract), the AGENTS row stores '' for Default (its workspace
+    # column is NOT NULL; '' is the Default pseudo-workspace there).
+    workspace = normalize_workspace(agent_fields.get("workspace"))
+    # #1321 review: qualify a bare model/subagent_model scope HERE - the
+    # helper is the single enforcement point for the write-path invariants,
+    # so both rows get complete-or-empty scopes before either insert (the
+    # API path qualified them at its caller before this helper existed).
+    # qualify_model_scope returns a bare id when no active provider is
+    # configured, so the scope is complete whenever a provider exists.
+    agent_fields = {
+        **agent_fields,
+        "workspace": workspace if workspace is not None else "",
+        "model": qualify_model_scope(agent_fields.get("model") or ""),
+        "subagent_model": qualify_model_scope(
+            agent_fields.get("subagent_model") or ""
+        ),
+        "conversation_id": None,  # set below; never from the caller
+    }
+    title = (title or agent_fields.get("name") or "").strip() or "Agent Chat"
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cur = await db.execute(
+                "INSERT INTO conversations (title, workspace, chat_type, model, effort, subagent_model)"
+                " VALUES (?, ?, 'agent', ?, ?, ?)",
+                (
+                    title,
+                    workspace,
+                    agent_fields.get("model") or "",
+                    agent_fields.get("effort") or "",
+                    qualify_model_scope(agent_fields.get("subagent_model") or ""),
+                ),
+            )
+            conv_id = cur.lastrowid
+            agent_fields["conversation_id"] = conv_id
+            allowed = {"id", *AGENT_FIELDS}
+            fields = {k: v for k, v in agent_fields.items() if k in allowed}
+            cols = ", ".join(fields)
+            marks = ", ".join("?" for _ in fields)
+            await db.execute(
+                f"INSERT INTO agents ({cols}) VALUES ({marks})",
+                tuple(fields.values()),
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+        cur = await db.execute("SELECT * FROM agents WHERE id = ?", (fields["id"],))
+        return dict(await cur.fetchone())
+
+
 async def create_agent(fields: dict) -> dict:
     """Insert one agent row; returns it as a dict. `id` is required."""
     allowed = {"id", *AGENT_FIELDS}
@@ -2850,6 +2933,25 @@ async def get_agent_for_conversation(conversation_id: int) -> dict | None:
         )
         row = await cur.fetchone()
         return dict(row) if row else None
+
+
+async def conversation_has_pinned_agent(conversation_id: int | None) -> bool:
+    """#1315: does this conversation carry a pinned agent? The schema-side
+    gate for the timer/goal tools - a plain chat (or a sub-agent run) never
+    sees their schemas, so the model is never invited to call a tool that
+    would refuse. Best-effort by contract: an unreadable row resolves to
+    False (the executor guard is the gate, not this read)."""
+    if conversation_id is None:
+        return False
+    try:
+        async with open_db() as db:
+            cur = await db.execute(
+                "SELECT 1 FROM agents WHERE conversation_id = ? LIMIT 1",
+                (conversation_id,),
+            )
+            return (await cur.fetchone()) is not None
+    except Exception:
+        return False
 
 
 async def update_agent(agent_id: str, fields: dict) -> dict | None:

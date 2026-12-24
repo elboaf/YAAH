@@ -129,12 +129,10 @@ async def _set_goal_executor(
 
     agent = await _goal_agent(conversation_id)
     if agent is None:
-        return {
-            "error": (
-                "set_goal is an agent tool: it needs a scheduled agent's "
-                "conversation. This chat has no pinned agent."
-            )
-        }
+        # #1315: name the remediation tool + exactly what to pass.
+        from backend.agent.tools import agent_chat_remediation
+
+        return {"error": agent_chat_remediation(SET_GOAL_TOOL)}
     goal = arguments.get("goal")
     if not isinstance(goal, str):
         return {"error": "set_goal needs a string 'goal' argument."}
@@ -168,12 +166,10 @@ async def _complete_goal_executor(
 
     agent = await _goal_agent(conversation_id)
     if agent is None:
-        return {
-            "error": (
-                "complete_goal is an agent tool: it needs a scheduled "
-                "agent's conversation. This chat has no pinned agent."
-            )
-        }
+        # #1315: name the remediation tool + exactly what to pass.
+        from backend.agent.tools import agent_chat_remediation
+
+        return {"error": agent_chat_remediation(COMPLETE_GOAL_TOOL)}
     checked_goal = (agent.get("goal") or "")
     if not checked_goal.strip():
         return {

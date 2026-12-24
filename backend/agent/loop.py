@@ -45,6 +45,7 @@ from backend.agent.imagedata import load_data_url
 from backend.agent import skills as skill_registry
 from backend.agent import subagents as subagents_mod
 from backend.agent.tools import (
+    AGENT_SCOPED_TOOL_NAMES,
     CONTEXT_TOOLS,
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
@@ -78,6 +79,7 @@ from backend.db.database import (
     add_conversation_cost,
     add_message,
     assert_no_active_remote_edit_lease,
+    conversation_has_pinned_agent,
     get_conversation,
     get_conversation_meta,
     get_db,
@@ -1099,7 +1101,7 @@ def _v1_prompt(prompt: str) -> str:
     return chr(10).join(kept)
 
 
-def _default_system_prompt(workspace: str = "") -> str:
+def _default_system_prompt(workspace: str = "", pinned_agent: bool = False) -> str:
     """SYSTEM_PROMPT adapted to the current EXECUTION TARGET: the tool list
     and the runtime-environment line must match what execute_tool can
     actually do where tools run — the remote host while one is connected,
@@ -1161,26 +1163,37 @@ def _default_system_prompt(workspace: str = "") -> str:
         "request; creates it when missing)",
         "memory_save", "memory_read", "memory_search", "memory_delete",
         "search_conversation_history",
+        # #1315: the supported "this chat needs agent powers" surface -
+        # always advertised (it is how a plain chat gets a pinned agent).
+        "agent_chat (create/list/disable a scheduled agent chat for this "
+        "workspace; the supported way to get agent powers)",
         # #855: the multi-goal checklist. TodoWrite updates the checklist the
         # goal card renders; TodoRead returns it. Both must be named here so
         # the #181 prose/schema drift guard stays green.
         "TodoWrite (break the objective into a checklist of sub-goals the goal "
         "card shows; pass the complete updated list)",
         "TodoRead (read the current multi-goal checklist the goal card shows)",
-        # #1262: the follow-up timers. Rode the schema set unconditionally
-        # (no OS/remote gating, like the todo tools), so the prose must name
-        # them -- the #181 drift guard fails on schema-without-mention.
+        # #1315: the timer/goal tools are schema-gated on the chat's pinned
+        # agent (the turn-build site withholds them from the schema set),
+        # so the prose is gated on the SAME flag - the #181 drift guard
+        # runs both ways. A plain chat never sees them (it uses agent_chat
+        # to get an agent).
         "set_followup (schedule your own return: a durable one-shot timer "
         "fires a follow-up run with your note; min 5 minutes)",
         "list_timers", "cancel_timer",
-        # #1265: goal mode. The schemas ride TOOLS_SCHEMA unconditionally
-        # (no OS/remote gating, like the timer tools), so the prose must
-        # name them -- the #181 drift guard fails on schema-without-mention.
+        # #1265: goal mode. Same pin gate as the timer tools.
         "set_goal (set or replace your agent's durable goal; the fire "
         "prompt's Goal mode block reads it)",
         "complete_goal (mark the current goal completed; you stay "
         "scheduled and completed fires are cheap no-op reports)",
     ]
+    if not pinned_agent:
+        core_tools = [
+            t for t in core_tools
+            if t.split(" ")[0] not in (
+                set(TIMER_TOOLS) | set(goal_tools_mod.GOAL_TOOLS)
+            )
+        ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
     prompt = _build_fixed_core(env, core_tools)
@@ -5065,7 +5078,14 @@ async def _run_agent_claimed(
     # one.
     conv = await get_conversation(conversation_id)
     conv = conv or {}
-    system_prompt = conv.get("system_prompt_override") or _default_system_prompt(workspace)
+    # #1315: the pin state the head and the schema set gate on - the
+    # timer/goal tools ride the schemas only for a chat with a pinned
+    # agent, and the prose must agree (the #181 drift discipline).
+    pinned_agent = await conversation_has_pinned_agent(conversation_id)
+    system_prompt = (
+        conv.get("system_prompt_override")
+        or _default_system_prompt(workspace, pinned_agent=pinned_agent)
+    )
     if v1_fixed_profile:
         # #1314: the v1 fixed profile withholds the timer/goal tools, so
         # the prose must not name them either (the #181 drift discipline
@@ -5085,6 +5105,10 @@ async def _run_agent_claimed(
     # replay stale bytes. A missing/stale freeze means THIS turn builds the
     # head and freezes it.
     frozen_ws = conv.get("frozen_system_prompt_ws")
+    # #1315: the head also embeds the pin gate (the timer/goal tools'
+    # advertisement), so a freeze is valid only for the pin state it was
+    # made under - a pin landing after the freeze refreezes next turn
+    # instead of replaying a head that disagrees with the schema set.
     # #451 (review): the head embeds the ear-writing rules, which are
     # Kokoro-family-only - a freeze is valid only for the voice gate it was
     # made under, so a voice change refreezes instead of replaying stale
@@ -5095,6 +5119,12 @@ async def _run_agent_claimed(
         if static_mode
         and frozen_ws == (workspace or "")
         and frozen_gate == ("1" if _kokoro_ear() else "0")
+        # #1321 review: NO `or "0"` coalesce - a pre-#1315 freeze carries
+        # NULL and its head advertises the timer/goal tools the schema
+        # gate now hides (and lacks the agent_chat inventory entry). An
+        # unstamped freeze must refreeze once; the write site always
+        # stamps "0"/"1", so later replays stay byte-stable.
+        and conv.get("frozen_pinned_agent") == ("1" if pinned_agent else "0")
         else None
     )
     if v1_fixed_profile and frozen_prompt:
@@ -5146,7 +5176,7 @@ async def _run_agent_claimed(
             frozen_turn = False
             system_prompt = (
                 conv.get("system_prompt_override")
-                or _default_system_prompt(workspace)
+                or _default_system_prompt(workspace, pinned_agent=pinned_agent)
             )
             if v1_fixed_profile:
                 system_prompt = _v1_prompt(system_prompt)
@@ -5252,6 +5282,20 @@ async def _run_agent_claimed(
     # unbound name (F821) that the pass's bare except swallowed, silently
     # killing every turn-start fold.
     tools = get_schemas(workspace=workspace)
+    # #1315: the timer/goal tools are schema-gated on the chat's pinned
+    # agent - a plain chat (or any chat without a pin) never sees them, so
+    # the model is never invited to call a tool that would refuse. The
+    # prose gate (_default_system_prompt) agrees; the executor guard is the
+    # backstop. Sub-agents never see them either (the parent's pin does not
+    # ride into a delegated run - the delegated set excludes the whole
+    # agent-scoped set unconditionally, #1321 round-2 review).
+    # #1314: a v1 fixed-profile fire withholds them too - the pin alone
+    # must not re-advertise tools the v1 profile retires.
+    if not pinned_agent or v1_fixed_profile:
+        tools = [
+            schema for schema in tools
+            if schema["function"]["name"] not in AGENT_SCOPED_TOOL_NAMES
+        ]
     if not include_history:
         tools = [
             schema for schema in tools
@@ -5617,6 +5661,7 @@ async def _run_agent_claimed(
                 frozen_system_prompt=system_prompt,
                 frozen_system_prompt_ws=workspace or "",
                 frozen_voice_gate="1" if _kokoro_ear() else "0",
+                frozen_pinned_agent="1" if pinned_agent else "0",
             )
         except Exception as e:  # noqa: BLE001 — freezing must not break the turn
             log.warning("frozen_system_prompt_write_failed: %s", e)
