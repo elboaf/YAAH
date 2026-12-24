@@ -4161,7 +4161,11 @@ async def _agent_chat_executor(
     action = str(arguments.get("action") or "").strip()
 
     if action == "list":
-        agents = await database.list_agents(ws)
+        # #1321 review: a Default chat (ws=None) must see ONLY the Default
+        # workspace's agents - list_agents(None) drops the filter and would
+        # list every workspace (ruling 4: the helper acts only in the
+        # calling conversation's own workspace). Default agents store ''.
+        agents = await database.list_agents(ws if ws is not None else "")
         return {
             "agents": [
                 {
@@ -4189,6 +4193,17 @@ async def _agent_chat_executor(
         agent = await database.get_agent(agent_id)
         if agent is None:
             return {"error": f"No agent with id '{agent_id}'."}
+        # #1321 review (ruling 4): disable is workspace-bound - get_agent
+        # searches globally, so a caller in workspace A must not park an
+        # agent in workspace B. NULL/empty normalize to the same Default.
+        if (agent.get("workspace") or "").strip() != (ws or ""):
+            return {
+                "error": (
+                    f"Agent '{agent_id}' lives in another workspace - this "
+                    "helper only acts in the calling conversation's own "
+                    "workspace."
+                )
+            }
         # Stand-down: pending timers cancel (their target row parks), then
         # the agent parks. The chat stays.
         cancelled = 0
@@ -4245,7 +4260,11 @@ async def _agent_chat_executor(
                 stype, spec
             ).isoformat(timespec="seconds"),
         }, title=name)
-        scheduler_mod.ensure_scheduled()
+        # #1321 review: ensure_scheduled is async - the API path awaits it
+        # (POST /api/agents); an un-awaited coroutine here is discarded and
+        # the first agent's fire cannot run until another path starts the
+        # scheduler.
+        await scheduler_mod.ensure_scheduled()
         return {
             "ok": True,
             "agent_id": record["id"],

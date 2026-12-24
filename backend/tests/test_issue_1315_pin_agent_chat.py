@@ -227,6 +227,58 @@ async def test_agent_chat_list_is_scoped_to_the_workspace():
     sched_mod.stop_scheduler()
 
 
+async def test_agent_chat_list_default_chat_sees_only_default_workspace():
+    """#1321 review: a Default chat (workspace=None) previously listed
+    EVERY workspace's agents (list_agents(None) drops the filter). The
+    Default pseudo-workspace on the agents row is ''."""
+    default_conv = await create_conversation("default chat")
+    ws_conv = await create_conversation("ws chat", workspace="C:/ws-x")
+    await execute_tool(
+        AGENT_CHAT_TOOL,
+        {"action": "create", "name": "in-default", "prompt": "p"},
+        None, conversation_id=default_conv,
+    )
+    await execute_tool(
+        AGENT_CHAT_TOOL,
+        {"action": "create", "name": "in-ws-x", "prompt": "p"},
+        "C:/ws-x", conversation_id=ws_conv,
+    )
+    result = await execute_tool(
+        AGENT_CHAT_TOOL, {"action": "list"}, None, conversation_id=default_conv
+    )
+    names = [a["name"] for a in result["agents"]]
+    assert "in-default" in names
+    assert "in-ws-x" not in names
+    sched_mod.stop_scheduler()
+
+
+async def test_agent_chat_disable_refuses_cross_workspace_agent():
+    """#1321 review (ruling 4): disable is workspace-bound - get_agent
+    searches globally, so a caller in workspace A must not park an agent
+    in workspace B. NULL/empty normalize to the same Default workspace."""
+    ws_conv = await create_conversation("ws chat", workspace="C:/ws-a")
+    default_conv = await create_conversation("default chat")
+    created = await execute_tool(
+        AGENT_CHAT_TOOL,
+        {"action": "create", "name": "in-ws-a", "prompt": "p"},
+        "C:/ws-a", conversation_id=ws_conv,
+    )
+    result = await execute_tool(
+        AGENT_CHAT_TOOL, {"action": "disable", "agent_id": created["agent_id"]},
+        None, conversation_id=default_conv,
+    )
+    assert "error" in result
+    agent = await get_agent(created["agent_id"])
+    assert agent["enabled"] == 1  # untouched
+    # Same-workspace disable still works (the check binds, it does not block).
+    result = await execute_tool(
+        AGENT_CHAT_TOOL, {"action": "disable", "agent_id": created["agent_id"]},
+        "C:/ws-a", conversation_id=ws_conv,
+    )
+    assert result["ok"] is True
+    sched_mod.stop_scheduler()
+
+
 async def test_agent_chat_disable_parks_and_cancels_timers():
     """disable exists so a session can stand its helper down without raw
     SQL: pending timers cancel, the row parks, the chat stays."""
