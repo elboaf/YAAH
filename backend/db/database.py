@@ -2839,9 +2839,19 @@ async def create_agent_pair(agent_fields: dict, *, title: str | None = None) -> 
     # contract), the AGENTS row stores '' for Default (its workspace
     # column is NOT NULL; '' is the Default pseudo-workspace there).
     workspace = normalize_workspace(agent_fields.get("workspace"))
+    # #1321 review: qualify a bare model/subagent_model scope HERE - the
+    # helper is the single enforcement point for the write-path invariants,
+    # so both rows get complete-or-empty scopes before either insert (the
+    # API path qualified them at its caller before this helper existed).
+    # qualify_model_scope returns a bare id when no active provider is
+    # configured, so the scope is complete whenever a provider exists.
     agent_fields = {
         **agent_fields,
         "workspace": workspace if workspace is not None else "",
+        "model": qualify_model_scope(agent_fields.get("model") or ""),
+        "subagent_model": qualify_model_scope(
+            agent_fields.get("subagent_model") or ""
+        ),
         "conversation_id": None,  # set below; never from the caller
     }
     title = (title or agent_fields.get("name") or "").strip() or "Agent Chat"

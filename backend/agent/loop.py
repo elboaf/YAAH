@@ -5119,7 +5119,12 @@ async def _run_agent_claimed(
         if static_mode
         and frozen_ws == (workspace or "")
         and frozen_gate == ("1" if _kokoro_ear() else "0")
-        and (conv.get("frozen_pinned_agent") or "0") == ("1" if pinned_agent else "0")
+        # #1321 review: NO `or "0"` coalesce - a pre-#1315 freeze carries
+        # NULL and its head advertises the timer/goal tools the schema
+        # gate now hides (and lacks the agent_chat inventory entry). An
+        # unstamped freeze must refreeze once; the write site always
+        # stamps "0"/"1", so later replays stay byte-stable.
+        and conv.get("frozen_pinned_agent") == ("1" if pinned_agent else "0")
         else None
     )
     if v1_fixed_profile and frozen_prompt:

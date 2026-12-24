@@ -439,10 +439,36 @@ async def test_frozen_head_carries_the_pin_gate():
     assert await conversation_has_pinned_agent(conv) is True
 
     fresh = await get_conversation(conv)
-    gate = (fresh.get("frozen_pinned_agent") or "0") == (
+    # #1321 review: the read-site gate does NOT coalesce NULL to "0" -
+    # an unstamped (pre-#1315) freeze never matches either pin state and
+    # refreezes once.
+    assert fresh.get("frozen_pinned_agent") == "0"
+    gate = fresh.get("frozen_pinned_agent") == (
         "1" if await conversation_has_pinned_agent(conv) else "0"
     )
     assert gate is False  # stale freeze -> the loop refreezes
+
+
+async def test_frozen_head_null_stamp_refreezes_once():
+    """#1321 review: a pre-#1315 freeze carries frozen_pinned_agent=NULL
+    (the migration added the column without backfilling). The old gate
+    coalesced NULL to "0" and replayed such a head for an unpinned chat -
+    its bytes advertise timer tools the schema gate now hides. The gate
+    must NOT coalesce: NULL never matches, so the head refreezes once."""
+    conv = await create_conversation("legacy", workspace="C:/ws")
+    await update_conversation(
+        conv,
+        frozen_system_prompt="old head bytes",
+        frozen_system_prompt_ws="C:/ws",
+        frozen_voice_gate="0",
+        # frozen_pinned_agent left NULL (pre-#1315 row)
+    )
+    fresh = await get_conversation(conv)
+    assert fresh.get("frozen_pinned_agent") is None
+    gate = fresh.get("frozen_pinned_agent") == (
+        "1" if await conversation_has_pinned_agent(conv) else "0"
+    )
+    assert gate is False  # unstamped freeze -> refreeze, even unpinned
 
 
 async def test_api_agents_add_qualifies_a_bare_model_on_both_rows(
@@ -481,6 +507,50 @@ async def test_api_agents_add_qualifies_a_bare_model_on_both_rows(
         conv = await get_conversation(agent["conversation_id"])
         assert agent["model"] == "groq::llama-3.3-70b"
         assert conv["model"] == "groq::llama-3.3-70b"
+    finally:
+        sched_mod.stop_scheduler()
+
+
+async def test_create_agent_pair_qualifies_bare_model_itself(
+    monkeypatch, tmp_path
+):
+    """#1321 review: create_agent_pair qualifies a bare model/subagent_model
+    scope ITSELF (the helper is the write-path invariant point - a future
+    caller passing a bare id gets a complete scope on BOTH rows, not only
+    the conversation's subagent_model)."""
+    from backend.agent import config as config_mod
+
+    monkeypatch.setattr(config_mod, "CONFIG_PATH", tmp_path / "config.json")
+    config_mod.CONFIG_PATH.write_text(
+        json.dumps({
+            "active_provider": "groq",
+            "providers": {"groq": {"model": "llama-3.3-70b"}},
+        }),
+        encoding="utf-8",
+    )
+    try:
+        record = await create_agent_pair(
+            {
+                "id": "qual123456",
+                "workspace": "",
+                "name": "bare",
+                "prompt": "p",
+                "schedule_type": "interval",
+                "schedule_spec": json.dumps({"minutes": 60}),
+                "model": "llama-3.3-70b",
+                "effort": "",
+                "subagent_model": "llama-3.3-70b",
+                "notify_on_success": 0,
+                "enabled": 0,
+                "next_fire_at": None,
+            },
+            title="bare",
+        )
+        conv = await get_conversation(record["conversation_id"])
+        assert record["model"] == "groq::llama-3.3-70b"
+        assert record["subagent_model"] == "groq::llama-3.3-70b"
+        assert conv["model"] == "groq::llama-3.3-70b"
+        assert conv["subagent_model"] == "groq::llama-3.3-70b"
     finally:
         sched_mod.stop_scheduler()
 

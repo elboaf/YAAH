@@ -4038,9 +4038,10 @@ AGENT_CHAT_SCHEMA = {
             "when a task needs agent powers this chat does not have - "
             "durable scheduling (set_followup) or goal mode. Also lists "
             "the workspace's agents and disables one (its timers are "
-            "cancelled; its chat stays). The agent's own run fires on its "
-            "schedule; a timer you set with set_followup fires into the "
-            "AGENT you created, not this chat."
+            "cancelled; its chat stays). Timer and goal calls must be made "
+            "from the agent conversation create returns - this chat stays "
+            "unpinned, and target_agent does not bypass that. The agent's "
+            "own run fires on its schedule."
         ),
         "parameters": {
             "type": "object",
@@ -4105,10 +4106,12 @@ HELP_DOCS[AGENT_CHAT_TOOL] = (
     "no attach-to-existing-chat action. Returns {ok, agent_id, "
     "conversation_id, name, schedule} on create; list returns the "
     "workspace's agents; disable cancels the agent's pending timers and "
-    "parks it (enabled=false) - its chat stays. A set_followup timer you "
-    "set while THIS chat has no agent fires into the agent you created "
-    "here (target_agent = its name); it does not fire into this chat. "
-    "Disabling the target agent cancels its timers."
+    "parks it (enabled=false) - its chat stays. Creating an agent does NOT "
+    "pin this chat: timer and goal calls (set_followup, set_goal) must be "
+    "made from the agent conversation create returns, and target_agent does "
+    "not bypass that requirement. On the current scheduler a due timer "
+    "cancels with a note on its creator's transcript - it does not start "
+    "a follow-up run yet. Disabling the target agent cancels its timers."
 )
 
 # #1315 grill ruling (defaults, owner-directed implement): the helper's
@@ -4126,10 +4129,13 @@ def agent_chat_remediation(tool_name: str) -> str:
         f"{tool_name} is an agent tool: it needs a scheduled agent's "
         "conversation. This chat has no pinned agent. To create one, call "
         "agent_chat with action='create', a name, and a prompt (the agent "
-        "runs on its own schedule in this workspace); a timer you then set "
-        "with set_followup fires into that agent - pass target_agent = its "
-        "name. Never hand-write SQLite rows: this tool is the supported "
-        "write path."
+        "runs on its own schedule in this workspace). Timer and goal calls "
+        "must then be made FROM the agent conversation agent_chat returns - "
+        "creating an agent does not pin this chat, and target_agent does not "
+        "bypass that requirement. On the current scheduler a due one-shot "
+        "timer cancels with a note (the follow-up run arrives with #1318), "
+        "so do not promise delivery. Never hand-write SQLite rows: this "
+        "tool is the supported write path."
     )
 
 
