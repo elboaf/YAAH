@@ -186,9 +186,6 @@ function agentRow() {
     workspace: WS_PATH,
     name: 'nightly',
     prompt: 'do the thing',
-
-    goal: '',
-    goal_completed: false,
     schedule_type: 'daily' as const,
     schedule_spec: { time: '09:00' },
     schedule_text: 'daily at 09:00',

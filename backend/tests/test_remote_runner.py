@@ -122,24 +122,6 @@ def _clean_remote():
     _SCRIPTED_TURNS.clear()
 
 
-@pytest.fixture
-def _clean_park_reg():
-    """Drop the loop's park-registration state around tests that park
-    (the exemption keeps the remote registration live by design)."""
-    from backend.agent import loop
-
-    def _clear():
-        loop._pending_answers.clear()
-        loop._pending_answer_owners.clear()
-        loop._pending_question_args.clear()
-        loop._remote_pending_answers.clear()
-        loop._run_loops.clear()
-
-    _clear()
-    yield
-    _clear()
-
-
 @pytest.fixture(autouse=True)
 def _patch_model(monkeypatch):
     """Serve scripted model streams; the runner imports model_client lazily."""
@@ -787,12 +769,10 @@ async def test_full_mode_schemas_exclude_exit_plan(_full_mode):
 
 @pytest.mark.asyncio
 async def test_plan_mode_routes_exit_plan_to_loop_handler(_plan_mode):
-    """Return trip #2 (updated for #1263 ruling 5): a remote plan session
-    told to call exit_plan reaches the loop's _exit_plan handler instead
-    of being blocked by the risk gate (tool_risk('exit_plan') is not
-    'read'). The handler now PARKS the plan and ends the run mid-plan -
-    the test pins the routing (reached the handler, not the block) and
-    the park run-end shape."""
+    """Return trip #2: a remote plan session told to call exit_plan must
+    reach the loop's _exit_plan handler instead of being blocked by the
+    risk gate (tool_risk('exit_plan') is not 'read'). The handler blocks
+    on an approval future; we answer it to keep the test hermetic."""
     from backend.agent import loop
 
     session = FakeSession("host-owner")
@@ -809,18 +789,29 @@ async def test_plan_mode_routes_exit_plan_to_loop_handler(_plan_mode):
         {"type": "finish", "reason": "stop"},
     )
 
+    # Answer the approval card from "the user's side" once it appears.
+    async def _answer_later():
+        for _ in range(400):
+            key = next((k for k in loop._pending_answers
+                        if k.startswith("731:")), None)
+            if key is not None:
+                loop._pending_answers[key].set_result("approve")
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("exit_plan never registered a pending answer")
+
+    answer_task = asyncio.create_task(_answer_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
+    await answer_task
 
-    events = _events(stream)
-    types = [e["type"] for e in events]
-    # Routed to the handler (a plan-mode block would say "plan mode is on")
-    # and the run ended mid-plan: parked stop + done, no tool_result.
-    assert "stopped" in types and "done" in types
-    assert not any(e["type"] == "tool_result" and e["name"] == "exit_plan"
-                   for e in events)
-    stopped = next(e for e in events if e["type"] == "stopped")
-    assert "parked" in stopped.get("reason", "")
+    result = next(e for e in _events(stream) if e["type"] == "tool_result"
+                  and e["name"] == "exit_plan")
+    decision = json.dumps(result["result"])
+    assert "approved" in decision
+    # The gated mutating tool would have returned a plan-mode block; the
+    # exit_plan route must not.
+    assert "plan mode is on" not in decision
 
 
 @pytest.mark.asyncio
@@ -845,19 +836,29 @@ async def test_plan_mode_emits_tool_start_before_exit_plan_wait(_plan_mode):
         {"type": "finish", "reason": "stop"},
     )
 
+    async def _answer_later():
+        for _ in range(400):
+            key = next((k for k in loop._pending_answers
+                        if k.startswith("731:")), None)
+            if key is not None:
+                loop._pending_answers[key].set_result("approve")
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("exit_plan never registered a pending answer")
+
+    answer_task = asyncio.create_task(_answer_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
+    await answer_task
 
     events = _events(stream)
     starts = [i for i, e in enumerate(events)
               if e["type"] == "tool_start" and e["name"] == "exit_plan"]
     assert starts, ("no tool_start emitted for exit_plan; the frontend "
                    "would never show the approval card")
-    # #1263: the run ends mid-plan right after the card is announced -
-    # the stopped frame must come AFTER the tool_start (the frontend
-    # renders the plan-approval card only on tool_start).
-    stopped = [i for i, e in enumerate(events) if e["type"] == "stopped"]
-    assert stopped and starts[0] < stopped[0]
+    ends = [i for i, e in enumerate(events)
+            if e["type"] == "tool_result" and e["name"] == "exit_plan"]
+    assert starts[0] < ends[0]
 
 from backend.agent import remote_runner as runner_mod
 
@@ -890,13 +891,12 @@ async def test_plan_block_result_remote_does_not_reference_exit_plan(_plan_mode)
 
 
 @pytest.mark.asyncio
-async def test_remote_ask_user_parks_durably(_isolate_db):
-    """#1263 ruling 5 (park everywhere): a remote turn that calls
-    ask_user parks the question durably and ends mid-question - the
-    card was announced (tool_start), the run ends cleanly (stopped +
-    done), and the parked row stands for the dual-path answer."""
+async def test_remote_ask_user_blocks_until_answer_resolves(_isolate_db):
+    """The model calling ask_user on a remote turn must block on the loop's
+    answer future keyed by the REMOTE conversation id, yield tool_start
+    first (the card renders on it), and resume with the user's answer as
+    the tool result once the answer endpoint machinery resolves it."""
     from backend.agent import loop
-    from backend.db.database import get_parked_questions
 
     session = FakeSession("host-owner")
     _register(session)
@@ -910,30 +910,40 @@ async def test_remote_ask_user_parks_durably(_isolate_db):
         }]},
         {"type": "finish", "reason": "tool_calls"},
     )
+    _script_events(
+        {"type": "content", "text": "answer"},
+        {"type": "finish", "reason": "stop"},
+    )
 
+    async def _answer_later():
+        for _ in range(400):
+            key = next((k for k in loop._pending_answers
+                        if k.startswith("731:")), None)
+            if key is not None:
+                # Exactly what the /answer endpoint's resolve_answer does.
+                assert await loop.resolve_answer("731", key.split(":", 1)[1], "the blue one")
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("ask_user never registered a pending answer")
+
+    answer_task = asyncio.create_task(_answer_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "go", "remote:host-ws:C:/repo"))
+    await answer_task
 
     events = _events(stream)
     start = next(e for e in events if e["type"] == "tool_start")
     assert start["name"] == "ask_user" and start["call_id"] == "c1"
-    types = [e["type"] for e in events]
-    assert "stopped" in types and "done" in types
-    # The run ended mid-question: no tool_result for the ask (the run
-    # never completed the call), and the parked row is durable. The
-    # remote conversation id is the opaque string "731" - the durable
-    # row is keyed by the LOCAL conversation, so a remote park writes
-    # no row (the owner-qualified registration is the live surface).
-    # The test pins the run-end shape, not the row (remote rows are
-    # covered by the local-path tests).
-    assert not any(e["type"] == "tool_result" and e["name"] == "ask_user"
-                   for e in events)
+    result = next(e for e in events if e["type"] == "tool_result"
+                  and e["name"] == "ask_user")
+    assert result["result"] == {"answer": "the blue one"}
 
 
 @pytest.mark.asyncio
-async def test_remote_ask_user_park_ends_run_cleanly(_isolate_db):
-    """#1263: the park teardown must not wedge the remote driver - the
-    run ends with a stopped frame and the slot is released."""
+async def test_remote_ask_user_cancelled_run_returns_not_answered(_isolate_db):
+    """A cancelled run must not wedge on the pending future: the cancel
+    event resolves the wait with the same not-answered result the local
+    loop produces."""
     from backend.agent import loop
 
     session = FakeSession("host-owner")
@@ -948,202 +958,28 @@ async def test_remote_ask_user_park_ends_run_cleanly(_isolate_db):
         }]},
         {"type": "finish", "reason": "tool_calls"},
     )
+    _script_events(
+        {"type": "content", "text": "after cancel"},
+        {"type": "finish", "reason": "stop"},
+    )
 
+    async def _cancel_later():
+        for _ in range(400):
+            if any(k.startswith("731:") for k in loop._pending_answers):
+                from backend.agent.remote_runner import remote_runs_cancel
+                await remote_runs_cancel("host-owner", "731")
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("ask_user never registered a pending answer")
+
+    cancel_task = asyncio.create_task(_cancel_later())
     stream = await _collect(run_remote_turn(
         "host-owner", "731", "go", "remote:host-ws:C:/repo"))
-    events = _events(stream)
-    types = [e["type"] for e in events]
-    assert "stopped" in types
-    assert "done" in types
+    await cancel_task
 
-
-@pytest.mark.asyncio
-async def test_remote_park_writes_no_row_and_answers_live(_isolate_db, _clean_park_reg):
-    """#1294 exemption ruling (PR #1288 review round 9): a remote park
-    writes NO parked_questions row - the blind insert against the local
-    conversations FK can collide with an unrelated LOCAL conversation
-    when the opaque remote id matches a numeric local id. The live
-    in-memory registration is the answer surface instead: resolve_answer
-    settles the registered future and drops the records (no leak in the
-    backend-truth set)."""
-    from backend.agent import loop
-    from backend.db.database import get_parked_questions
-
-    session = FakeSession("host-owner")
-    _register(session)
-    host_ws = FakeSession("host-ws")
-    _register(host_ws)
-    _script_events(
-        {"type": "tool_calls", "tool_calls": [{
-            "id": "c1", "type": "function",
-            "function": {"name": "ask_user",
-                         "arguments": json.dumps({"question": "which?"})},
-        }]},
-        {"type": "finish", "reason": "tool_calls"},
-    )
-
-    stream = await _collect(run_remote_turn(
-        "host-owner", "731", "go", "remote:host-ws:C:/repo"))
-    events = _events(stream)
-    assert "stopped" in [e["type"] for e in events]
-
-    # No durable row was written - not for "731", and not for a local
-    # conversation whose numeric id coincides with the remote one.
-    assert await get_parked_questions("731") == []
-    assert await get_parked_questions(731) == []
-
-    # The live registration stands and the answer path resolves it.
-    key = "731:c1"
-    fut = loop._pending_answers.get(key)
-    assert fut is not None and not fut.done()
-    verdict = await loop.resolve_answer("731", "c1", "the answer")
-    assert verdict is True
-    assert fut.done() and fut.result() == "the answer"
-    # The registration is settled: no leak in the backend-truth set.
-    assert ("host-owner", "731") not in loop._remote_pending_answers
-
-
-@pytest.mark.asyncio
-async def test_remote_plan_park_writes_no_row(_plan_mode, _isolate_db,
-                                               _clean_park_reg):
-    """#1294 exemption ruling: the remote exit_plan park writes NO row
-    either (same collision reasoning as ask_user) and the live plan
-    registration answers through resolve_answer."""
-    from backend.agent import loop
-    from backend.db.database import get_parked_questions
-
-    session = FakeSession("host-owner")
-    _register(session)
-    host_ws = FakeSession("host-ws")
-    _register(host_ws)
-    _script_events(
-        {"type": "tool_calls", "tool_calls": [{
-            "id": "p1", "type": "function",
-            "function": {"name": "exit_plan",
-                         "arguments": json.dumps({"plan": "do the thing"})},
-        }]},
-        {"type": "finish", "reason": "tool_calls"},
-    )
-
-    stream = await _collect(run_remote_turn(
-        "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
-    events = _events(stream)
-    assert "stopped" in [e["type"] for e in events]
-
-    assert await get_parked_questions("731") == []
-    assert await get_parked_questions(731) == []
-    key = "731:p1"
-    fut = loop._pending_answers.get(key)
-    assert fut is not None and not fut.done()
-    verdict = await loop.resolve_answer("731", "p1", "approve")
-    assert verdict is True
-
-
-@pytest.mark.asyncio
-async def test_remote_ask_answer_delivered_end_to_end(_isolate_db, _clean_park_reg):
-    """#1294 exemption, delivery half (PR #1288 review round 10): the
-    exemption keeps the remote park's live registration as the answer
-    surface - so the test must prove the ANSWER actually reaches a
-    consumer after the run has ended, not just that resolve_answer
-    returns True. This drives the whole chain: a remote ask parks and
-    the run ends (stopped + done), the phone's answer arrives through
-    the remote answer ENDPOINT (api_remote_device_turn_answer - the
-    route the LAN twin uses), and the registered future carries the
-    answer text out to the waiting consumer."""
-    from backend.agent import loop
-    from backend.main import api_remote_device_turn_answer, AnswerBody
-
-    session = FakeSession("host-owner")
-    _register(session)
-    host_ws = FakeSession("host-ws")
-    _register(host_ws)
-    _script_events(
-        {"type": "tool_calls", "tool_calls": [{
-            "id": "c1", "type": "function",
-            "function": {"name": "ask_user",
-                         "arguments": json.dumps({"question": "which?"})},
-        }]},
-        {"type": "finish", "reason": "tool_calls"},
-    )
-
-    # The run ends mid-question (park shape).
-    stream = await _collect(run_remote_turn(
-        "host-owner", "731", "go", "remote:host-ws:C:/repo"))
-    events = _events(stream)
-    types = [e["type"] for e in events]
-    assert "stopped" in types and "done" in types
-
-    # Capture the registered future BEFORE answering: delivery settles
-    # it AND pops the registration (the exemption's settle-on-delivery).
-    fut = loop._pending_answers.get("731:c1")
-    assert fut is not None and not fut.done()
-
-    # The answer goes through the endpoint - the same route the LAN
-    # phone uses - and the future the park registered carries it.
-    result = await api_remote_device_turn_answer(
-        "host-owner", "731",
-        AnswerBody(call_id="c1", answer="the answer"))
-    assert result == {"ok": True}
-    assert fut.done() and fut.result() == "the answer"
-    # The records settle on delivery: no poller leak, no stale wait.
-    assert ("host-owner", "731") not in loop._remote_pending_answers
-    assert "731:c1" not in loop._pending_answers
-    assert "731:c1" not in loop._pending_answer_owners
-
-
-@pytest.mark.asyncio
-async def test_remote_plan_answer_delivered_end_to_end(_plan_mode, _isolate_db,
-                                                       _clean_park_reg):
-    """The exit_plan twin of the delivery test: the remote plan park's
-    answer reaches the waiting consumer through the remote answer
-    endpoint after the run ended, and the plan card stays readable for
-    the answering client (the owner-qualified hydration record)."""
-    from backend.agent import loop, scheduler
-    from backend.agent.config import load_config
-    from backend.agent.hub import remote_hub_key
-    from backend.main import api_remote_device_turn_answer, AnswerBody
-
-    session = FakeSession("host-owner")
-    _register(session)
-    host_ws = FakeSession("host-ws")
-    _register(host_ws)
-    _script_events(
-        {"type": "tool_calls", "tool_calls": [{
-            "id": "p1", "type": "function",
-            "function": {"name": "exit_plan",
-                         "arguments": json.dumps({"plan": "do the thing"})},
-        }]},
-        {"type": "finish", "reason": "tool_calls"},
-    )
-
-    stream = await _collect(run_remote_turn(
-        "host-owner", "731", "present plan", "remote:host-ws:C:/repo"))
-    events = _events(stream)
-    types = [e["type"] for e in events]
-    assert "stopped" in types and "done" in types
-
-    # The plan card is readable through the remote tape's hydration
-    # record while the question waits (owner-qualified key).
-    hub_key = remote_hub_key("host-owner", "731")
-    gate = scheduler.tape_snapshot(hub_key)["pending_gate"]
-    assert gate is not None and gate.get("kind") == "plan"
-
-    # Capture the registered future BEFORE answering (delivery pops it).
-    fut = loop._pending_answers.get("731:p1")
-    assert fut is not None and not fut.done()
-
-    # The approval reaches the consumer through the endpoint.
-    result = await api_remote_device_turn_answer(
-        "host-owner", "731",
-        AnswerBody(call_id="p1", answer="approve"))
-    assert result == {"ok": True}
-    assert fut.done() and fut.result() == "approve"
-    # The registration settled: no poller leak.
-    assert ("host-owner", "731") not in loop._remote_pending_answers
-    # Plan mode was NOT flipped by the raw delivery: the mode flip is
-    # the durable parked-row path's job (#1263 decision 7 has no remote
-    # row); the remote approval only settles the live registration.
-    assert load_config().get("access_mode") != "full"
+    result = next(e for e in _events(stream) if e["type"] == "tool_result"
+                  and e["name"] == "ask_user")
+    assert result["result"]["answer"] is None
 
 
 @pytest.mark.asyncio

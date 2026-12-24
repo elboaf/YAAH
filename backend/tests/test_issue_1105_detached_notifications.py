@@ -13,7 +13,7 @@ posture the wake bridge (#688) settled. Plus:
 - schema/get_help prompting tells the model to detach and continue.
 
 The delivery half is driven through a patched ``_deliver`` (like the wake
-bridge tests patch ``_produce_wake``), except the busy-queue and gone-target
+bridge tests patch ``_fire_wake``), except the busy-queue and gone-target
 tests which let the real ``_deliver`` run against stubbed modules.
 """
 import asyncio

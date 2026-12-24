@@ -1228,13 +1228,9 @@ async def test_web_fetch_block_marker(monkeypatch):
 # ---------------------------------------------------------------- ask_user
 
 @pytest.mark.asyncio
-async def test_ask_user_parks_and_the_answer_resumes_loop(fake_model, tmp_path):
-    """#1263: the run ENDS mid-question (park shape); the answer arrives
-    later through resolve_answer's parked-row path, settles the row, and
-    enqueues the inbox resume event. No blocking, no live future."""
-    from backend.db.database import (
-        create_conversation, get_parked_question, get_parked_questions,
-    )
+async def test_ask_user_answer_resumes_loop(fake_model, tmp_path):
+    """The loop blocks at ask_user until resolve_answer delivers the answer."""
+    from backend.db.database import create_conversation, get_messages
 
     cid = await create_conversation("t3")
     fake_model.append([
@@ -1253,34 +1249,34 @@ async def test_ask_user_parks_and_the_answer_resumes_loop(fake_model, tmp_path):
             }],
         },
     ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
-    events = await collect(loop.run_agent(cid, "go", str(tmp_path)))
+    import asyncio
+    agent = loop.run_agent(cid, "go", str(tmp_path))
+
+    async def answer_when_asked():
+        for _ in range(200):
+            if await loop.resolve_answer(cid, "q1", "React"):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("question never became pending")
+
+    results = await asyncio.gather(collect(agent), answer_when_asked())
+    events = results[0]
     types = [e["type"] for e in events]
-    assert "done" not in types
-    assert "stopped" in types
-    assert "tool_start" in types
+    assert types == ["tool_start", "tool_result", "text", "say", "done"]
+    assert events[1]["name"] == "ask_user"
+    assert events[1]["result"] == {"answer": "React"}
 
-    rows = await get_parked_questions(cid)
-    assert len(rows) == 1 and rows[0]["status"] == "parked"
-
-    # The answer arrives after the run ended: the parked-row path of
-    # resolve_answer settles it (no live future exists).
-    assert await loop.resolve_answer(cid, "q1", "React") is True
-    row = await get_parked_question(cid, "q1")
-    assert row["status"] == "answered"
-
-    # A second answer to the same settled row is refused (409 shape).
-    assert await loop.resolve_answer(cid, "q1", "Svelte") is False
+    msgs = await get_messages(cid)
+    tool_row = [m for m in msgs if m["role"] == "tool"][0]
+    assert json.loads(tool_row["content"]) == {"answer": "React"}
 
 
 @pytest.mark.asyncio
 async def test_ask_user_cancel_records_no_answer(fake_model, tmp_path):
     """Stopping the run while a question is pending records 'not answered'."""
     from backend.db.database import create_conversation, get_messages
-
-    from backend.db.database import (
-        create_conversation, get_parked_questions,
-    )
 
     cid = await create_conversation("t4")
     fake_model.append([
@@ -1297,25 +1293,28 @@ async def test_ask_user_cancel_records_no_answer(fake_model, tmp_path):
         },
     ])
 
-    events = await collect(loop.run_agent(cid, "go", str(tmp_path)))
-    types = [e["type"] for e in events]
-    assert "stopped" in types
-    assert "done" not in types
-
-    rows = await get_parked_questions(cid)
-    assert len(rows) == 1 and rows[0]["status"] == "parked"
-
-    # The cancel settles the durable row to `cancelled` (#1263 ruling 4:
-    # the wait ends on cancel exactly like the in-memory path, and the
-    # record stays self-describing).
     import asyncio
-    loop.cancel_agent(cid)
-    for _ in range(100):
-        rows = await get_parked_questions(cid)
-        if rows and rows[0]["status"] == "cancelled":
-            break
-        await asyncio.sleep(0.01)
-    assert rows[0]["status"] == "cancelled"
+    agent = loop.run_agent(cid, "go", str(tmp_path))
+
+    async def cancel_when_asked():
+        for _ in range(200):
+            key = f"{cid}:q2"
+            if key in loop._pending_answers:
+                loop.cancel_agent(cid)
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("question never became pending")
+
+    results = await asyncio.gather(collect(agent), cancel_when_asked())
+    events = results[0]
+    result = next(e for e in events if e["type"] == "tool_result")["result"]
+    assert result["answer"] is None
+    assert "did not answer" in result["note"]
+    # and the turn ends as stopped, with the tool result persisted
+    assert events[-1]["type"] == "stopped"
+    msgs = await get_messages(cid)
+    tool_row = [m for m in msgs if m["role"] == "tool"][0]
+    assert json.loads(tool_row["content"])["answer"] is None
 
 
 @pytest.mark.asyncio
@@ -1555,11 +1554,12 @@ async def test_chat_provider_model_override(monkeypatch):
 # ---------------------------------------------------- scheduled ask_user (#93)
 
 @pytest.mark.asyncio
-async def test_scheduled_run_ask_parks_instead_of_skipping(fake_model, tmp_path):
-    """#1263 ruling 5 (park everywhere): the #93 skip branch is GONE - a
-    scheduled run that calls ask_user parks the question durably and ends
-    the run mid-question. No "skipped: approval required" note, no wedge."""
-    from backend.db.database import create_conversation, get_parked_questions
+async def test_scheduled_run_skips_ask_user_without_opt_in(fake_model, tmp_path):
+    """#93: a scheduled run (ANY policy) that has not opted into questions
+    must never block on ask_user. The autonomous wedge: _wait_answer waited
+    on the answer future alone, so an unattended run sat mid-step forever
+    with no card (nothing renders for backend-initiated questions)."""
+    from backend.db.database import create_conversation
 
     cid = await create_conversation("t-sched-a")
     fake_model.append([
@@ -1571,31 +1571,24 @@ async def test_scheduled_run_ask_parks_instead_of_skipping(fake_model, tmp_path)
             },
         }]},
     ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
     events = await collect(loop.run_agent(
         cid, "go", str(tmp_path), policy="autonomous"
     ))
     types = [e["type"] for e in events]
-    # The run ended mid-question: no tool_result with a skip note, no done.
-    assert "done" not in types
-    assert not any(
-        e["type"] == "tool_result" and "skipped" in str(e.get("result", ""))
-        for e in events
-    )
-    rows = await get_parked_questions(cid)
-    assert len(rows) == 1
-    assert rows[0]["status"] == "parked"
-    assert rows[0]["call_id"] == "q9"
+    assert types == ["tool_start", "tool_result", "text", "say", "done"]
+    result = events[1]["result"]
+    assert result["answer"] is None
+    assert "no user is available" in result["note"]
+    assert "decide yourself" in result["note"]
 
 
 @pytest.mark.asyncio
-async def test_scheduled_run_parks_ask_user_durable(fake_model, tmp_path):
-    """#1263 ruling 5 (park everywhere): a scheduled run that calls
-    ask_user ENDS mid-question with the question persisted as a durable
-    parked_questions row. No skip note, no wedge, no blocked slot."""
-    from backend.db.database import (
-        create_conversation, get_parked_questions,
-    )
+async def test_scheduled_run_with_opt_in_waits_for_answer(fake_model, tmp_path):
+    """#93: the agent-level allow_ask_user opt-in lets a scheduled run ask
+    and block exactly like an interactive turn — the answer resolves it."""
+    from backend.db.database import create_conversation
 
     cid = await create_conversation("t-sched-b")
     fake_model.append([
@@ -1610,38 +1603,31 @@ async def test_scheduled_run_parks_ask_user_durable(fake_model, tmp_path):
             },
         }]},
     ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
-    events = await collect(loop.run_agent(
-        cid, "go", str(tmp_path), policy="autonomous"
-    ))
-    types = [e["type"] for e in events]
-    # The run ended mid-question: no "done" (the run did not complete),
-    # the question card was announced (tool_start), and no skip note.
-    assert "done" not in types
-    assert "tool_start" in types
-    rows = await get_parked_questions(cid)
-    assert len(rows) == 1
-    assert rows[0]["status"] == "parked"
-    assert rows[0]["call_id"] == "q3"
-    assert "Proceed?" in rows[0]["question"]
+    import asyncio
+    agent = loop.run_agent(
+        cid, "go", str(tmp_path), policy="autonomous", allow_ask_user=True
+    )
+
+    async def answer_when_asked():
+        for _ in range(200):
+            if await loop.resolve_answer(cid, "q3", "Yes"):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("question never became pending")
+
+    results = await asyncio.gather(collect(agent), answer_when_asked())
+    events = results[0]
+    assert events[1]["result"] == {"answer": "Yes"}
+    assert events[-1]["type"] == "done"
 
 
 @pytest.mark.asyncio
-async def test_scheduled_exit_plan_parks_durable(
-        fake_model, tmp_path, monkeypatch):
-    """#1263 ruling 5: exit_plan parks like ask_user for every run kind -
-    the unattended-skip branch is retired with it."""
-    from backend.agent import config as cfgmod
-    from backend.db.database import (
-        create_conversation, get_parked_questions,
-    )
-
-    # exit_plan is plan-mode only: the park must happen inside plan mode.
-    monkeypatch.setattr(cfgmod, "CONFIG_PATH", tmp_path / "config.json")
-    monkeypatch.setattr(
-        cfgmod, "DEFAULTS", {**cfgmod.DEFAULTS, "access_mode": "plan"}
-    )
-    monkeypatch.setattr(loop, "load_config", cfgmod.load_config)
+async def test_scheduled_exit_plan_never_waits_without_opt_in(fake_model, tmp_path):
+    """#93 (same hole): exit_plan under a scheduled policy blocked on the
+    answer future forever — an unattended run cannot present a plan."""
+    from backend.db.database import create_conversation
 
     cid = await create_conversation("t-sched-c")
     fake_model.append([
@@ -1653,16 +1639,15 @@ async def test_scheduled_exit_plan_parks_durable(
             },
         }]},
     ])
+    fake_model.append([{"type": "content", "text": "done"}, {"type": "finish"}])
 
     events = await collect(loop.run_agent(
         cid, "go", str(tmp_path), policy="autonomous"
     ))
-    types = [e["type"] for e in events]
-    assert "done" not in types
-    rows = await get_parked_questions(cid)
-    # exit_plan parks through the same machinery (kind "plan").
-    assert len(rows) == 1
-    assert rows[0]["status"] == "parked"
+    result = next(e for e in events if e["type"] == "tool_result")["result"]
+    assert "error" in result
+    assert "unattended" in result["error"]
+    assert events[-1]["type"] == "done"
 
 
 

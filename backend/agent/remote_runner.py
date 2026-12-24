@@ -724,60 +724,28 @@ async def _run_claimed(
                     # approval awaits a local conversation_id a remote turn
                     # never owns — flagged for a maintainer decision.)
                     from backend.agent.loop import (
-                        _exit_plan, _plan_block_result, _ParkedQuestion,
-                        current_access_mode,
+                        _exit_plan, _plan_block_result, current_access_mode,
                     )
                     from backend.agent.tools import tool_risk
 
                     if name == "ask_user":
-                        # Remote ask_user (#1263 park everywhere): the tool
-                        # parks the question durably (the owner-qualified
-                        # registration + the parked_questions row) and the
-                        # run ENDS mid-question. The owner's remote answer
-                        # endpoint resolves it through the dual path; the
-                        # card renders in the remote transcript dialog.
-                        # Handled BEFORE the plan-mode gate: asking the user
-                        # a question is not a mutating action (mirrors the
-                        # local loop).
+                        # Remote ask_user (issue #308 follow-up): the tool is
+                        # client-local, so it blocks on the loop's answer-future
+                        # machinery exactly like exit_plan below — the owner's
+                        # remote answer endpoint resolves it and the card
+                        # renders in the remote transcript dialog. Handled
+                        # BEFORE the plan-mode gate: asking the user a question
+                        # is not a mutating action (mirrors the local loop).
                         yield _ndjson({"type": "tool_start", "name": name,
                                        "args": args, "call_id": tc.get("id", "")})
-                        from backend.agent.loop import _ask_user, _drop_park_registration
+                        from backend.agent.loop import _ask_user
                         # #457: owner_id marks this wait so the backend-truth
                         # poller can report the conversation as parked on a
                         # pending ask_user, even though no window streamed it.
-                        try:
-                            result = await _ask_user(
-                                conversation_id, tc.get("id", ""), args,
-                                cancel_event, owner_id=owner_id,
-                            )
-                        except _ParkedQuestion as pq:
-                            # #1263: the question parked - the run ends
-                            # mid-question. The registration drop is a
-                            # no-op for this remote park (the #1294
-                            # exemption keeps the live future as the
-                            # answer surface); settle the turn as a clean
-                            # stop.
-                            _drop_park_registration(pq)
-                            # #1263 review (CodeRabbit): the pre-park
-                            # progress (user message, tool results) must
-                            # be durable before the run ends - route the
-                            # transcript through the commit tail so a
-                            # reconnect can replay it. Completion (done)
-                            # only after the transcript is retained.
-                            _keep_interrupted_step()
-                            try:
-                                await _commit_via_owner(turn, transcript)
-                            except RemoteTurnError as exc:
-                                yield _ndjson({
-                                    "type": "remote_commit_pending",
-                                    "message": f"commit deferred: {exc}",
-                                })
-                            yield _ndjson({
-                                "type": "stopped",
-                                "reason": "question parked - run ended",
-                            })
-                            yield _ndjson({"type": "done"})
-                            return
+                        result = await _ask_user(
+                            conversation_id, tc.get("id", ""), args, cancel_event,
+                            owner_id=owner_id,
+                        )
                     elif name == "exit_plan":
                         # Route to the loop's handler BEFORE the risk gate
                         # (issue #178 return trip #2): tool_risk("exit_plan")
@@ -787,38 +755,11 @@ async def _run_claimed(
                         # frontend renders the plan-approval card only on
                         # tool_start for exit_plan, and _exit_plan blocks
                         # below until the user answers it.
-                        from backend.agent.loop import _drop_park_registration
                         yield _ndjson({"type": "tool_start", "name": name,
                                        "args": args, "call_id": tc.get("id", "")})
-                        # #1263 ruling 5: exit_plan parks like ask_user -
-                        # the run ends mid-plan (stopped + done). The
-                        # in-memory registration is dropped by the shared
-                        # helper (the local run body's handler never sees
-                        # a remote park).
-                        try:
-                            result = await _exit_plan(
-                                conversation_id, tc.get("id", ""), args,
-                                cancel_event, owner_id=owner_id,
-                            )
-                        except _ParkedQuestion as pq:
-                            _drop_park_registration(pq)
-                            # #1263 review (CodeRabbit): same commit tail
-                            # as the ask park - pre-park progress durable
-                            # before the run ends; done after retention.
-                            _keep_interrupted_step()
-                            try:
-                                await _commit_via_owner(turn, transcript)
-                            except RemoteTurnError as exc:
-                                yield _ndjson({
-                                    "type": "remote_commit_pending",
-                                    "message": f"commit deferred: {exc}",
-                                })
-                            yield _ndjson({
-                                "type": "stopped",
-                                "reason": "plan parked - run ended",
-                            })
-                            yield _ndjson({"type": "done"})
-                            return
+                        result = await _exit_plan(
+                            conversation_id, tc.get("id", ""), args, cancel_event
+                        )
                     elif (current_access_mode() == "plan"
                             and tool_risk(name) != "read"):
                         result = _plan_block_result(name)

@@ -37,7 +37,6 @@ from backend.agent.imagedata import load_data_url
 from backend.db.database import add_conversation_cost
 import yaml
 from backend.agent.tools import (
-    AGENT_SCOPED_TOOL_NAMES,
     MEMORY_TOOLS,
     execute_tool,
     get_schemas,
@@ -166,11 +165,6 @@ _ALWAYS_EXCLUDED = {
     "generate_image",
     "edit_image",
     "upscale_image",
-    # #1265 review: the goal tools are the AGENT's surface - they resolve
-    # the creator from the calling conversation's pinned agent, and the
-    # sub-agent dispatcher forwards the PARENT's conversation_id, so a
-    # delegated call would mutate the parent's goal and cancel its timers.
-    "set_goal", "complete_goal",
 }
 
 _EXPLORE_TOOLS = {
@@ -456,11 +450,7 @@ def index_for_prompt() -> str:
 # ------------------------------------------------------------------ runner
 
 
-def _resolve_tools(
-    defn: AgentDef,
-    workspace: str | None = None,
-    v1_fixed_profile: bool = False,
-) -> list[dict]:
+def _resolve_tools(defn: AgentDef, workspace: str | None = None) -> list[dict]:
     """Tool schemas for a sub-agent: built-ins minus always-excluded and
     computer-use, then the definition's allow/deny lists applied.
 
@@ -468,24 +458,12 @@ def _resolve_tools(
     workspace's OWN host (remote namespaced -> that host; otherwise the
     legacy active host / local machine) — the same resolution execute_tool
     uses, so the schemas and the prompt's env line can never describe two
-    different hosts.
-
-    #1321 round-2 review: the agent-scoped tools (timer, goal) never ride
-    a delegated schema set, regardless of the parent's pin or profile.
-    The goal tools were already always-excluded (#1265); the timer tools
-    were withheld only on v1 fires (#1319). But the delegated dispatcher
-    forwards the PARENT's conversation_id, so a delegate of a pinned
-    parent resolved the timer executors' pin/workspace checks against
-    the parent - it could mint a timer on the parent's authority. Issue
-    ruling 5: sub-agents lose the timer/goal schemas too; this makes the
-    whole set unconditional (the v1 leg is subsumed - it was the strict
-    subset)."""
+    different hosts."""
     schemas = get_schemas(workspace=workspace)
-    withheld: set[str] = AGENT_SCOPED_TOOL_NAMES
     allowed: dict[str, dict] = {}
     for s in schemas:
         n = s["function"]["name"]
-        if n in _ALWAYS_EXCLUDED or n in withheld:
+        if n in _ALWAYS_EXCLUDED:
             continue
         allowed[n] = s
     if defn.tools is not None:
@@ -500,7 +478,6 @@ def _sub_agent_system_prompt(
     workspace: str,
     workspace_notes: str = "",
     memory_workspace: str | None = None,
-    v1_fixed_profile: bool = False,
 ) -> str:
     """System prompt for a sub-agent run: its definition body plus the
     same environment grounding the parent gets (env line, workspace
@@ -535,9 +512,7 @@ def _sub_agent_system_prompt(
     # with. The only prose-only names are the shell line's annotations.
     from backend.agent.tools import tool_prose_list
 
-    resolved = _resolve_tools(
-        defn, workspace=workspace, v1_fixed_profile=v1_fixed_profile
-    )
+    resolved = _resolve_tools(defn, workspace=workspace)
     tools_ann = {"bash": "shell commands"}
     if host is not None and host.windows:
         tools_ann["powershell"] = "Windows PowerShell"
@@ -889,13 +864,6 @@ async def run_sub_agent(
     # "provider::model" or "" = no pin). Empty falls through to the global
     # subagent_provider setting, then the parent's model.
     chat_scope: str = "",
-    # #1262 review: the parent turn's timer chain depth - a delegated
-    # set_followup must carry the parent's depth, never reset to 0.
-    timer_depth: int = 0,
-    # #1319 review: the parent turn's v1 fixed profile - withholds the
-    # timer tools from the sub's schema selection and refuses any
-    # dispatched timer call at execute_tool (the parent's guard).
-    v1_fixed_profile: bool = False,
 ) -> dict:
     """Run one sub-agent to completion. Returns the tool-result dict for
     the parent: final message, status, and a transcript snapshot.
@@ -949,14 +917,6 @@ async def run_sub_agent(
                 # canonical root (handed down pre-rebind); the funnel
                 # ignores the kwarg for every other tool.
                 memory_workspace=sub_memory_workspace,
-                # #1262 review: delegated timer calls carry the parent
-                # turn's chain depth (the funnel injects it only into
-                # set_followup).
-                timer_depth=timer_depth,
-                # #1319 review: the parent's v1 fixed profile refuses a
-                # delegated timer call at dispatch (the schema leg already
-                # withholds it - the guard is the twin).
-                v1_fixed_profile=v1_fixed_profile,
             )
         result = await execute(name, args, run_workspace)
         return result
@@ -968,14 +928,11 @@ async def run_sub_agent(
                 defn, workspace,
                 workspace_notes=workspace_notes,
                 memory_workspace=memory_workspace,
-                v1_fixed_profile=v1_fixed_profile,
             ),
         },
         {"role": "user", "content": prompt},
     ]
-    tools = _resolve_tools(
-        defn, workspace=run_workspace, v1_fixed_profile=v1_fixed_profile
-    )
+    tools = _resolve_tools(defn, workspace=run_workspace)
     loaded_skills: list[str] = []
     transcript: list[dict] = []
     # #1245: the sub's own billed spend — OpenRouter reports per-call
@@ -1382,15 +1339,6 @@ async def spawn_batch(
     # parent turn; handed to every sub-agent of the batch. Empty = no pin
     # (the sub resolves global > inherit).
     chat_scope: str = "",
-    # #1262 review: the parent turn's timer chain depth, handed to every
-    # sub-agent of the batch (delegation must not reset the chain).
-    timer_depth: int = 0,
-    # #1319 review: the parent turn's v1 fixed profile - a delegated run
-    # of a v1 scheduled fire applies the SAME tool restrictions (timer
-    # tools withheld from schema selection and refused at dispatch), so
-    # the profile cannot leak back through delegation. False by default:
-    # non-v1 delegations keep today's behavior.
-    v1_fixed_profile: bool = False,
 ) -> dict[str, dict]:
     """Run every spawn_agent call in one parent turn in parallel (capped
     by MAX_CONCURRENT via a semaphore). Returns {call_id: result}.
@@ -1484,10 +1432,6 @@ async def spawn_batch(
                 memory_workspace=memory_workspace,
                 # #383: the spawning chat's sub-agent model pin.
                 chat_scope=chat_scope,
-                # #1262 review: the parent's timer chain depth rides down.
-                timer_depth=timer_depth,
-                # #1319 review: the parent's v1 fixed profile rides down.
-                v1_fixed_profile=v1_fixed_profile,
             )
             if on_event:
                 on_event(

@@ -29,15 +29,6 @@ GitHub shares one number space across issues and PRs, so a bare `#42` may be eit
 
 Create a GitHub issue.
 
-## Grill-round canon: body > comment > glossary
-
-Issue **bodies** are the canonical spec. After a grilling / grill-with-docs
-round settles rulings, fold them into the issue body in the same session:
-mark superseded text as superseded (keep it, with the superseding ruling and
-date) rather than deleting it, then post the raw-record comment. Comments are
-the round's raw record, never the place a decision lives. GLOSSARY.md carries
-vocabulary only — update it in the same round when a ruling changes terms.
-
 ## When a skill says "fetch the relevant ticket"
 
 Run `gh issue view <number> --comments`.

@@ -48,20 +48,6 @@ async def lifespan(app: FastAPI):
     _repair = await repair_bare_model_scopes()
     if _repair.get("repaired") or _repair.get("error"):
         log.info("model-scope repair: %s", _repair)
-    # #1292 review round 2 (CodeRabbit): sweep stranded `claimed` parked
-    # rows - a claim whose process died or whose task was cancelled
-    # between the claim and the settle flip. The claim stamped the
-    # answer text, so each stranded row's resume event is re-produced
-    # from it. Best-effort: a failed sweep never blocks boot (a later
-    # boot retries).
-    from backend.agent.loop import recover_stranded_claims
-
-    try:
-        _stranded = await recover_stranded_claims()
-        if _stranded:
-            log.info("stranded-claim recovery: %d row(s)", _stranded)
-    except Exception as e:  # noqa: BLE001
-        log.warning("stranded-claim recovery failed: %s", e)
     # #364 one-time residue pass: removes the dead isolation design's
     # chat worktrees and merged run/wip branches, once per database (the
     # marker row is recorded in the DB, so it can never run twice).
@@ -735,6 +721,7 @@ from backend.db.database import (
     move_conversation,
     touch_workspace,
     update_conversation,
+    delete_conversation,
     search_all_workspaces,
     upsert_workspace,
     upsert_remote_conversation,
@@ -1457,25 +1444,13 @@ async def api_move_conversation(conversation_id: int, body: ConversationMove):
 
 @app.delete("/api/conversations/{conversation_id}")
 async def api_delete_conversation(conversation_id: int):
-    # #1262 decision 12 (target death): cancel pending timers whose TARGET
-    # is this conversation BEFORE the row goes - the creators get one note
-    # each on their own transcript, and the timers are never delivered to a
-    # dead target.
-    from backend.db.database import delete_target_with_timer_cancel
-
-    # #1262 review: lease check + timer cancel + delete commit as ONE
-    # transaction - a lease refusal (423) leaves the timers pending, so
-    # nothing is cancelled-but-un-noted.
     try:
-        ok, doomed = await delete_target_with_timer_cancel(conversation_id)
+        ok = await delete_conversation(conversation_id)
     except RemoteProtocolError as error:
         raise _remote_protocol_error(error)
     if not ok:
-        raise HTTPException(status_code=404, detail="conversation not found")
-    for timer in doomed:
-        from backend.agent.scheduler import _note_target_gone
 
-        await _note_target_gone(timer, "target conversation deleted")
+        raise HTTPException(status_code=404, detail="conversation not found")
     return {"ok": True}
 
 
@@ -2582,8 +2557,10 @@ async def api_interceptor_links_delete():
 from backend.agent import scheduler as scheduler_mod
 from backend.db.database import (
     add_instruction,
-    create_agent_pair as db_create_agent_pair,
+    create_agent as db_create_agent,
     create_conversation,
+    delete_agent as db_delete_agent,
+    delete_conversation,
     delete_instruction,
     get_agent as db_get_agent,
     get_agent_for_conversation,
@@ -2617,9 +2594,6 @@ async def _agent_view(agent: dict) -> dict:
         "enabled": bool(agent.get("enabled")),
         "memory_enabled": bool(agent.get("memory_enabled")),
         "allow_ask_user": bool(agent.get("allow_ask_user")),
-        # #1265: goal mode surfaces to the editor / API clients as JSON
-        # booleans, like the other SQLite-int columns above.
-        "goal_completed": bool(agent.get("goal_completed")),
         "notify_on_success": bool(agent.get("notify_on_success")),
         "retention": int(agent.get("retention") or 0),
         # #296: fire-time speech policy surfaces to the editor verbatim.
@@ -2655,12 +2629,6 @@ class AgentBody(BaseModel):
     subagent_model: str = ""
     notify_on_success: bool = False
     enabled: bool = True
-    # #1314: `goal` left this body with the v1 restoration - the created
-    # surface fires as the #1139 fixed profile (no goal mode). A client
-    # still sending one is rejected by extra="forbid" (mapped to the 400
-    # retired-field contract); the stored goal/goal_completed columns stay
-    # as dead data, like the #1139 retired knobs. The goal machinery
-    # (goal.py / goal_tools.py / the tools) survives for #1318's surface.
 
 
 # ---- #1182: the run event hub's WebSocket surface -------------------------
@@ -2903,12 +2871,6 @@ async def api_agents_tape(conversation_id: int, after: int = 0, mode_only: bool 
     the save that a change is in flight and what to expect."""
     # An acknowledged live subscription needs the mode handshake only.
     result = {} if mode_only else scheduler_mod.tape_snapshot(conversation_id, after)
-    if not mode_only:
-        # #1263: the durable parked-row hydration (the card survives a
-        # restart - the run ended mid-question, the row is the truth).
-        result = await scheduler_mod.hydrate_parked_question(
-            result, conversation_id
-        )
     if access_mode:
         from backend.agent.loop import ack_access_mode
 
@@ -2940,9 +2902,6 @@ async def api_agents():
 _RETIRED_AGENT_FIELDS = frozenset({
     "approval_policy", "say_mode", "memory_enabled", "allow_ask_user",
     "retention",
-    # #1314: goal mode left the created agent surface with the v1
-    # restoration (the machinery stays for #1318's inbox surface).
-    "goal",
 })
 
 
@@ -3021,11 +2980,14 @@ async def api_agents_add(request: Request):
     # above (mapped to a 400); the stored columns keep their schema
     # defaults (dead data).
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
-    # #1315: the agent+chat pair is created through ONE code path
-    # (db.create_agent_pair) - normalize_workspace and the pair invariant
-    # live there. Direct world (#361): the pinned chat has no branch of
-    # its own - it runs in the workspace tree.
-    record = await db_create_agent_pair({
+    # Direct world (#361): the pinned chat has no branch of its own - it runs
+    # in the workspace tree.
+    conv_id = await create_conversation(
+        title=body.name.strip(),
+        workspace=body.workspace or None,
+        chat_type="agent",
+    )
+    record = await db_create_agent({
         "id": _new_agent_id(),
         "workspace": body.workspace,
         "name": body.name.strip(),
@@ -3040,10 +3002,9 @@ async def api_agents_add(request: Request):
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
+        "conversation_id": conv_id,
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
-        # #1314: no goal write - the created surface is the v1 fixed
-        # profile; the goal columns keep their schema defaults (dead data).
-    }, title=body.name.strip())
+    })
     await scheduler_mod.ensure_scheduled()
     return await _agent_view(record)
 
@@ -3136,9 +3097,6 @@ async def api_agents_update(agent_id: str, request: Request):
         # A schedule edit restarts the clock from now (never immediate).
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
     }
-    # #1314: no goal write on the created surface (the field left
-    # AgentBody with the v1 restoration); a full-record replace leaves
-    # the stored goal columns untouched, like the other dead data.
     record = await db_update_agent(agent_id, fields)
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
@@ -3162,25 +3120,10 @@ async def api_agents_remove(agent_id: str):
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    # #1262 decision 12 + review: agent delete, target-timer cancel, and
-    # the pinned-chat delete share ONE transaction with the lease check
-    # inside it. A held lease refuses everything (423, timers stay
-    # pending); a conversation-cleanup failure still commits the agent
-    # delete + timer cancel, and the creators' notes are sent regardless -
-    # the target is already gone, so a retry would 404 and the notes would
-    # never land.
-    from backend.db.database import delete_agent_with_conv_cleanup
-
-    try:
-        deleted, doomed, _conv_failed = await delete_agent_with_conv_cleanup(agent_id)
-    except RemoteProtocolError as error:
-        raise _remote_protocol_error(error)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="agent not found")
-    for timer in doomed:
-        from backend.agent.scheduler import _note_target_gone
-
-        await _note_target_gone(timer, "target agent deleted")
+    await db_delete_agent(agent_id)
+    conv_id = existing.get("conversation_id")
+    if conv_id:
+        await delete_conversation(conv_id)
     return {"ok": True}
 
 
@@ -3189,42 +3132,21 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
     """Run an agent right now ("Run now" covers testing; the regular
     schedule advances from this fire).
 
-    #1314: the restored v1 direct fire - fire_agent runs the turn NOW
-    (the same posture as a due tick: a busy agent busy-postpones its slot
-    ~60s and answers 200 with queued=true; a paused agent answers 409
-    unless one_shot). The #1261 admission-only inbox append is retired
-    for created agents; the inbox machinery stays for #1318's surface.
-
     one_shot=true (#199): a deliberate single run of a paused or enabled
-    agent that NEVER advances (or resurrects) next_fire_at - the schedule
+    agent that NEVER advances (or resurrects) next_fire_at — the schedule
     is only moved by due ticks and by the resume path. A paused agent
     stays paused."""
     agent = await db_get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    if not agent.get("enabled") and not one_shot:
-        # Defense in depth: fire_agent's disabled gate agrees, but the
-        # 409 answers BEFORE any slot bookkeeping happens.
-        raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
-    outcome = await scheduler_mod.fire_agent(
-        agent, is_retry=agent_id in scheduler_mod._retry_state,
-        one_shot=one_shot,
-    )
+    outcome = await scheduler_mod.fire_agent(agent, one_shot=one_shot)
     if outcome == "gone":
-        raise HTTPException(status_code=404, detail="agent conversation is gone")
+        raise HTTPException(status_code=409, detail="agent chat was deleted")
     if outcome == "disabled":
         raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
-    # 'busy' keeps the queued posture (the slot was postponed ~60s, not
-    # lost); 'started' is an immediate fire.
-    # #1319 review: a PAUSED agent's queued one-shot is picked up by the
-    # scheduler tick (the enabled gate hides it from the due loop), so
-    # the queued toast must not promise "starts when it finishes" for it
-    # - the paused flag lets the UI say the truth.
-    return {
-        "ok": True,
-        "queued": outcome == "busy",
-        "paused": outcome == "busy" and not agent.get("enabled"),
-    }
+    if outcome == "busy":
+        raise HTTPException(status_code=409, detail="agent chat is mid-turn")
+    return {"ok": True}
 
 
 class InstructionBody(BaseModel):

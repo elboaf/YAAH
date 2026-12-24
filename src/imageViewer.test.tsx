@@ -327,52 +327,6 @@ describe('the lightbox itself (#50)', () => {
     expect(useAgent.getState().lightboxSrc).toBeNull()
   })
 
-  it('a right-click on the image at fit opens the menu without zooming (#1289)', () => {
-    useAgent.setState({ lightboxSrc: 'screenshots/rc-fit.png' })
-    const { container } = render(<ImageLightbox />)
-    const img = container.querySelector('img[alt="full-size image"]') as HTMLElement
-    // Right-click's pointer-down must not zoom the image under the menu.
-    fireEvent.pointerDown(img, { target: img, button: 2 })
-    expect(container.textContent).toContain('1x')
-    expect(img.getAttribute('style')).toBeNull()
-    // The contextmenu bubbles to the scrim: the menu opens over the fit image.
-    fireEvent.contextMenu(img)
-    expect(screen.getByRole('menu')).toBeTruthy()
-  })
-
-  it('a right-click on the image at fit opens the menu without zooming (#1289)', () => {
-    useAgent.setState({ lightboxSrc: 'screenshots/rc-fit.png' })
-    const { container } = render(<ImageLightbox />)
-    const img = container.querySelector('img[alt="full-size image"]') as HTMLElement
-    // Right-click's pointer-down must not zoom the image under the menu
-    // (fit stays fit - the bug's first surface).
-    fireEvent.pointerDown(img, { target: img, button: 2 })
-    expect(container.textContent).toContain('1x')
-    expect(img.getAttribute('style')).toBeNull()
-    // The contextmenu bubbles to the scrim: the menu opens over the fit image.
-    fireEvent.contextMenu(img)
-    expect(screen.getByRole('menu')).toBeTruthy()
-  })
-
-  it('a right-click on a zoomed image arms no pan drag (#1289)', () => {
-    useAgent.setState({ lightboxSrc: 'screenshots/rc-zoom.png' })
-    const { container } = render(<ImageLightbox />)
-    const img = container.querySelector('img[alt="full-size image"]') as HTMLElement
-    // Zoom to 2x via the pill button - no drag armed this way.
-    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }))
-    expect(container.textContent).toContain('2x')
-    // Right-click's pointer-down must not arm a pan drag: a later release
-    // near the start must NOT toggle back to fit. If the right-click had
-    // armed the drag, the release would toggle (dragged < 4px).
-    fireEvent.pointerDown(img, { target: img, button: 2 })
-    fireEvent.pointerMove(img, { clientX: 2, clientY: 0 })
-    fireEvent.pointerUp(img, { button: 0, clientX: 2, clientY: 0 })
-    expect(container.textContent).toContain('2x')
-    // The contextmenu still bubbles to the scrim: the menu opens.
-    fireEvent.contextMenu(img)
-    expect(screen.getByRole('menu')).toBeTruthy()
-  })
-
   it('a drag that returns to its start does not toggle back to fit', () => {
     useAgent.setState({ lightboxSrc: 'screenshots/drag-return.png' })
     const { container } = render(<ImageLightbox />)

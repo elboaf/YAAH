@@ -978,10 +978,6 @@ export interface ScheduledAgent {
   workspace: string
   name: string
   prompt: string
-  /** #1314: dead columns kept on the row (the v1 restoration left goal
-   *  mode off the created surface); the editor never reads or writes them. */
-  goal: string
-  goal_completed: boolean
   schedule_type: AgentScheduleType
   schedule_spec: AgentScheduleSpec
   schedule_text: string
@@ -1008,21 +1004,12 @@ export interface AgentsPayload {
 
 /** The edit/create form payload — the dialogue edits the whole record.
  *  #1139: approval_policy / say_mode / memory_enabled / allow_ask_user /
- *  retention are retired from the payload — the API rejects them (400).
- *  #1314: goal / goal_completed joined the retired set with the v1
- *  restoration — sending either 400s (the API forbids extra fields). */
+ *  retention are retired from the payload — the API rejects them (400). */
 export type AgentBody = Omit<
   ScheduledAgent,
   'id' | 'schedule_spec' | 'schedule_text' | 'running' | 'instructions' | 'chat_title' |
-    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status' |
-    'goal' | 'goal_completed'
+    'conversation_id' | 'next_fire_at' | 'last_fired_at' | 'last_finished_at' | 'last_status'
 > & { schedule_spec: AgentScheduleSpec }
-
-/** #1291 review: an ENABLED-only partial write (the pause/resume row
- *  buttons). #1314: the goal left AgentBody with the v1 restoration, so
- *  the partial and the full body are the same field set now — the alias
- *  stays for the call-site contract. */
-export type AgentEnabledBody = AgentBody
 
 export const listAgents = () => api<AgentsPayload>('/api/agents')
 
@@ -1130,10 +1117,7 @@ export const addAgent = (body: AgentBody) =>
     body: JSON.stringify(body),
   })
 
-/** The edit form sends the full record; the pause/resume row buttons
- *  send the goal-omitted partial (#1291 review) - both are valid PATCH
- *  bodies: the backend writes `goal` only when the body carries it. */
-export const updateAgent = (id: string, body: AgentBody | AgentEnabledBody) =>
+export const updateAgent = (id: string, body: AgentBody) =>
   api<ScheduledAgent>(`/api/agents/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -1158,23 +1142,14 @@ export const updateAgentModelEffort = (
 export const deleteAgent = (id: string) =>
   api<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
-// #1314: run-now is the restored v1 direct fire - the POST runs the turn
-// now. `queued: true` means the agent was mid-turn: the fire postponed
-// its slot ~60s and runs when the lock frees.
 export const runAgentNow = (
   id: string,
   opts?: { oneShot?: boolean },
-) => {
-  const qs = [
-    opts?.oneShot ? 'one_shot=true' : '',
-  ]
-    .filter(Boolean)
-    .join('&')
-  return api<{ ok: boolean; queued?: boolean; paused?: boolean }>(
-    `/api/agents/${encodeURIComponent(id)}/run${qs ? `?${qs}` : ''}`,
+) =>
+  api<{ ok: boolean }>(
+    `/api/agents/${encodeURIComponent(id)}/run${opts?.oneShot ? '?one_shot=true' : ''}`,
     { method: 'POST' },
   )
-}
 
 // Standing instructions: typed messages in an agent chat become these; they
 // never trigger a run — they ride along with the prompt at every fire.

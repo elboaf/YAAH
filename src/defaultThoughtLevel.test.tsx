@@ -156,8 +156,6 @@ describe('composer rail lockstep (#685): picks move the default', () => {
         workspace: '',
         name: 'nightly',
         prompt: 'p',
-        goal: '',
-        goal_completed: false,
         schedule_type: 'daily',
         schedule_spec: { time: '09:00' },
         schedule_text: 'daily at 09:00',
@@ -184,7 +182,7 @@ describe('composer rail lockstep (#685): picks move the default', () => {
 
     // The agent's own scope is updated. #1027 (CodeRabbit round): 'high'
     // resets — a blind rung does not confirm, on every path.
-    await waitFor(() => expect(updateAgentModelEffort).toHaveBeenCalledWith('a1', 'groq::llama-3.3-70b', '', ''))
+    await waitFor(() => expect(updateAgentModelEffort).toHaveBeenCalledWith('a1', 'groq::llama-3.3-70b', ''))
     // Q5 exemption: no default write leaves an agent chat.
     expect(setActiveModel).not.toHaveBeenCalled()
     expect(updateConfig).not.toHaveBeenCalled()

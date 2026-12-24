@@ -647,44 +647,6 @@ export type TapeGateAction =
   | { op: 'set-plan'; callId: string; plan: string; convKey: string; tapeSeq?: number; epoch?: string }
   | { op: 'clear'; convKey: string }
 
-/** #1263 review round 2 (CodeRabbit): the remote runner ends a parked
- *  run with `stopped` (park reason) THEN `done` - a done trailing a
- *  parked stop in the same event window is not a cancellation: the
- *  durable parked row is the truth, so the terminal clear must not
- *  wipe the card the parked stop kept. */
-export function tapeHasParkedStop(events: unknown): boolean {
-  if (!Array.isArray(events)) return false
-  return events.some((ev) => stoppedIsPark(ev))
-}
-
-// #1316: ONE park detector for every parked-stop guard on this client.
-// The backend's park frame carries the structured `"parked": true`
-// flag (#1295) ALONGSIDE the reason text; the reason substring alone
-// made the guard a wording dependency - any rewording of
-// "question parked ..." would turn every parked stop into a
-// cancellation and wipe the card the park kept. The structured flag
-// is the truth; the substring stays as a fallback for frames an
-// older backend emitted without the flag.
-function stoppedIsPark(ev: unknown): boolean {
-  if ((ev as { type?: string } | null | undefined)?.type !== 'stopped') return false
-  const e = ev as { parked?: unknown; reason?: unknown }
-  if (e.parked === true || e.parked === 'true') return true
-  return String(e.reason ?? '').includes('parked')
-}
-
-/** #1316: a terminal tape RESPONSE outcome (the snapshot's recorded
- *  terminal event, independent of the resume cursor) that is the
- *  park's own stopped frame - the structured flag first, the reason
- *  substring as the older-backend fallback. Same detector shape as
- *  stoppedIsPark for event arrays. */
-export function tapeOutcomeIsPark(
-  outcome: { type?: string; parked?: unknown; reason?: unknown } | null | undefined,
-): boolean {
-  if (!outcome || outcome.type !== 'stopped') return false
-  if (outcome.parked === true || outcome.parked === 'true') return true
-  return String(outcome.reason ?? '').includes('parked')
-}
-
 export function tapeQuestionAction(
   ev: {
     type?: string
@@ -695,23 +657,12 @@ export function tapeQuestionAction(
     result?: unknown
     chunk?: string
     message?: string
-    reason?: string
-    /** #1316: the backend's structured park flag (#1295). */
-    parked?: boolean | string
   },
   convKey: string,
 ): TapeQuestionAction | null {
   // Turn-terminal events close any card for this conversation, even one
-  // whose tool_result was lost to a crash mid-question. #1263 review
-  // (CodeRabbit): a `stopped` whose reason says the run PARKED a question
-  // is not a cancellation - the durable parked row is the truth, so the
-  // card survives (the tape's durable hydration restores it on reopen).
+  // whose tool_result was lost to a crash mid-question.
   if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
-    // #1316: the structured `"parked": true` flag (#1295) decides,
-    // the reason substring is the older-backend fallback.
-    if (ev.type === 'stopped' && stoppedIsPark(ev)) {
-      return null
-    }
     return { op: 'clear', convKey }
   }
   if (ev.name !== 'ask_user') return null
@@ -749,9 +700,6 @@ export function gateActionForEvent(
     args?: unknown
     tape_seq?: number
     epoch?: string
-    reason?: string
-    /** #1316: the backend's structured park flag (#1295). */
-    parked?: boolean | string
   },
   convKey: string,
 ): TapeGateAction | null {
@@ -769,12 +717,6 @@ export function gateActionForEvent(
   const tapeSeq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
   const epoch = typeof ev.epoch === 'string' && ev.epoch ? ev.epoch : undefined
   if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
-    // #1263 review (CodeRabbit): a parked stop keeps the gate card -
-    // the durable parked row is the truth (mirrors tapeQuestionAction).
-    // #1316: structured flag first, reason substring as fallback.
-    if (ev.type === 'stopped' && stoppedIsPark(ev)) {
-      return null
-    }
     return { op: 'clear', convKey }
   }
   if (ev.type === 'tool_start' && ev.name === 'exit_plan') {

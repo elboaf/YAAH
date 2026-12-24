@@ -38,18 +38,15 @@ from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
 from backend.agent import goal as goal_mod
-from backend.agent import goal_tools as goal_tools_mod
 from backend.agent import loop_guard as _loop_guard
 from backend.agent.config import load_config, save_config
 from backend.agent.imagedata import load_data_url
 from backend.agent import skills as skill_registry
 from backend.agent import subagents as subagents_mod
 from backend.agent.tools import (
-    AGENT_SCOPED_TOOL_NAMES,
     CONTEXT_TOOLS,
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
-    TIMER_TOOLS,
     execute_tool,
     get_schemas,
     memory_workspace_for,
@@ -79,7 +76,6 @@ from backend.db.database import (
     add_conversation_cost,
     add_message,
     assert_no_active_remote_edit_lease,
-    conversation_has_pinned_agent,
     get_conversation,
     get_conversation_meta,
     get_db,
@@ -1031,77 +1027,7 @@ def _build_spoken_briefing_block() -> str:
     return "\n\n---\n\n" + text
 
 
-# #1314: the v1 fixed profile's prose tail - the timer/goal bullets leave
-# the tool list (the schema set withholds them at the turn-build site), so
-# the prose must drop them too. Matched on the rendered bullet text; a miss
-# is quiet (the prose is guidance, the executor guard is the gate).
-_V1_DROP_PROSE = (
-    "set_followup", "list_timers", "cancel_timer", "set_goal", "complete_goal",
-)
-
-# #1319 review round 2 (CodeRabbit): the withheld tools' names as they
-# appear in a rendered entry - the tools line carries bare names
-# ("set_followup, list_timers") and the annotation lines carry "name ("
-# prefixes ("set_followup (schedule"). The filter removes COMPLETE
-# entries and keeps unrelated guidance:
-#   - a comma-joined entry (bare name, or name + parenthesised annotation)
-#     leaves the whole entry out, never a mangled remnant;
-#   - a bullet line whose content is ONLY a withheld entry drops whole;
-#   - any other line survives verbatim - a guidance sentence that merely
-#     MENTIONS a withheld tool ("set_goal is unavailable; use TodoRead")
-#     keeps its text (the executor guard is the gate, not the prose).
-_V1_NAME = "(?:" + "|".join(map(re.escape, _V1_DROP_PROSE)) + ")"
-# A full tools-line entry: bare name, or name + parenthesised annotation.
-_V1_ENTRY = _V1_NAME + r"(?: \([^()]*\))?"
-# A line that is ONLY a withheld entry (bullet dash optional) - nothing
-# else on the line but the entry and separators.
-_V1_ONLY_ENTRY_RE = re.compile(r"^[-*\u2022]?\s*" + _V1_ENTRY + r"\s*\.?\s*$")
-# An ENTRY occurrence is a LIST position, matched with its separator:
-#  - ", entry" before a list terminator (, . ; :) or end of line;
-#  - "entry, " at the HEAD of the join: line start, after ", ", or after
-#    a "tools:" label (the tools line's first entry);
-#  - a standalone entry that is the WHOLE line content (bullet dash
-#    optional).
-# A mid-sentence mention ("Never call set_goal, use TodoRead instead")
-# matches none of these and keeps its text - the executor guard is the
-# gate, not the prose.
-_V1_ENTRY_SUB_RE = re.compile(
-    r"(?:,\s*" + _V1_ENTRY + r"(?=\s*[,.;:])"
-    r"|(?:(?<=^)|(?<=,\s)|(?<=tools:\s))" + _V1_ENTRY + r"\s*,\s*"
-    r"|(?:(?<=^)|(?<=,\s))" + _V1_ENTRY + r"(?=\s*\.?\s*$))"
-)
-
-
-def _v1_prompt(prompt: str) -> str:
-    """Remove the withheld tools' entries from a rendered prompt, keeping
-    every other line and every unrelated mention intact (#1319 review
-    round 2): the tools line keeps its supported-tool inventory, a
-    dedicated withheld bullet drops whole, and guidance that merely names
-    a withheld tool survives verbatim."""
-    kept = []
-    for line in prompt.splitlines():
-        stripped = line.strip()
-        if _V1_ONLY_ENTRY_RE.match(stripped):
-            # A dedicated timer/goal guidance line (a whole bullet about a
-            # withheld tool) drops entirely - it carries no other content.
-            continue
-        if any(name in line for name in _V1_DROP_PROSE):
-            # Remove the withheld entries FIRST, then collapse the
-            # separator remnants the removals leave (", ," / a leading
-            # "," / ", ." / a lone "," before the sentence end). The
-            # cleanup only ever touches separator whitespace - it never
-            # rewrites a supported tool's annotation (a nested "()" in
-            # "read_file (use helper())" survives verbatim).
-            line = _V1_ENTRY_SUB_RE.sub("", line)
-            line = re.sub(r",\s*,", ",", line)
-            line = re.sub(r"(^|,\s*),", r"\1", line)
-            line = line.replace(", .", ".").replace(",]", "]")
-            line = line.rstrip()
-        kept.append(line)
-    return chr(10).join(kept)
-
-
-def _default_system_prompt(workspace: str = "", pinned_agent: bool = False) -> str:
+def _default_system_prompt(workspace: str = "") -> str:
     """SYSTEM_PROMPT adapted to the current EXECUTION TARGET: the tool list
     and the runtime-environment line must match what execute_tool can
     actually do where tools run — the remote host while one is connected,
@@ -1163,37 +1089,13 @@ def _default_system_prompt(workspace: str = "", pinned_agent: bool = False) -> s
         "request; creates it when missing)",
         "memory_save", "memory_read", "memory_search", "memory_delete",
         "search_conversation_history",
-        # #1315: the supported "this chat needs agent powers" surface -
-        # always advertised (it is how a plain chat gets a pinned agent).
-        "agent_chat (create/list/disable a scheduled agent chat for this "
-        "workspace; the supported way to get agent powers)",
         # #855: the multi-goal checklist. TodoWrite updates the checklist the
         # goal card renders; TodoRead returns it. Both must be named here so
         # the #181 prose/schema drift guard stays green.
         "TodoWrite (break the objective into a checklist of sub-goals the goal "
         "card shows; pass the complete updated list)",
         "TodoRead (read the current multi-goal checklist the goal card shows)",
-        # #1315: the timer/goal tools are schema-gated on the chat's pinned
-        # agent (the turn-build site withholds them from the schema set),
-        # so the prose is gated on the SAME flag - the #181 drift guard
-        # runs both ways. A plain chat never sees them (it uses agent_chat
-        # to get an agent).
-        "set_followup (schedule your own return: a durable one-shot timer "
-        "fires a follow-up run with your note; min 5 minutes)",
-        "list_timers", "cancel_timer",
-        # #1265: goal mode. Same pin gate as the timer tools.
-        "set_goal (set or replace your agent's durable goal; the fire "
-        "prompt's Goal mode block reads it)",
-        "complete_goal (mark the current goal completed; you stay "
-        "scheduled and completed fires are cheap no-op reports)",
     ]
-    if not pinned_agent:
-        core_tools = [
-            t for t in core_tools
-            if t.split(" ")[0] not in (
-                set(TIMER_TOOLS) | set(goal_tools_mod.GOAL_TOOLS)
-            )
-        ]
 
     # 1-3. Fixed core: identity + env + tools + guidelines + ask-user.
     prompt = _build_fixed_core(env, core_tools)
@@ -1566,295 +1468,6 @@ def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | 
 _remote_pending_answers: set[tuple[str, str]] = set()
 
 
-async def event_settled_drained(agent_id: str, event_id: int) -> bool:
-    """True when the agent's event has settled 'drained' (#1292 review
-    round 4): the cancellation cleanup uses this to tell "the answer
-    already ran" (settle the row plainly) from "the event exists but
-    never drained" (strand the CLAIM for recovery)."""
-    from backend.db.database import get_agent_events
-
-    for e in await get_agent_events(agent_id):
-        if e["id"] == event_id:
-            return e.get("state") == "drained"
-    return False
-
-
-# #1292 review round 5 (CodeRabbit): parked rows whose answer task is
-# LIVE in this process. The periodic recovery sweep skips these - the
-# task's own settle (or its cancellation cleanup) owns the row - and the
-# grace window covers a task that started after this process booted.
-# Round 9 (CodeRabbit): every update of the counter is a read-modify-
-# write, and the two answer endpoints are separate ASGI handlers -
-# nothing in the call chain pins them to one thread. Two attempts that
-# interleave between a read and its write can both store the SAME new
-# count: one attempt's registration is lost, and the loser's exit can
-# then un-register the winner (recovery settles the winner's claim
-# behind its back). A plain lock serialises the updates; it is held
-# only for dict operations - no await ever sits inside it.
-_LIVE_ANSWER_ROWS: dict[int, int] = {}
-_LIVE_ANSWER_ROWS_LOCK = threading.Lock()
-
-
-def _live_answer_register(row_id: int) -> None:
-    """This attempt now owns the row's registration (round 7: the
-    registration lands BEFORE the claim call)."""
-    with _LIVE_ANSWER_ROWS_LOCK:
-        _LIVE_ANSWER_ROWS[row_id] = _LIVE_ANSWER_ROWS.get(row_id, 0) + 1
-
-
-def _live_answer_unregister(row_id: int) -> None:
-    """This attempt ends (settled, lost, cancelled, or errored): drop
-    its own count. The entry leaves the registry only when the LAST
-    attempt out decrements it."""
-    with _LIVE_ANSWER_ROWS_LOCK:
-        remaining = _LIVE_ANSWER_ROWS.get(row_id, 0) - 1
-        if remaining > 0:
-            _LIVE_ANSWER_ROWS[row_id] = remaining
-        else:
-            _LIVE_ANSWER_ROWS.pop(row_id, None)
-
-
-async def recover_stranded_claims(
-        grace_seconds: int | None = None,
-) -> int:
-    """#1292 review round 2 (CodeRabbit): recovery for stranded
-    `claimed` rows. A process death or task cancellation between the
-    claim commit and the settle flip left the row `claimed` with no
-    resume event and no recovery path - every later answer refused it
-    (the claim guards `parked` only) and the cancel sweep skipped it
-    too.
-
-    Round 5 (CodeRabbit): recovery is not a restart-only path. The
-    scheduler's tick calls this periodically while the server runs
-    (`grace_seconds` set): a claimed row older than the grace window
-    has no live answer task behind it (its task was cancelled or died),
-    so the sweep re-drives it here. Rows with a live in-process answer
-    task (`_LIVE_ANSWER_ROWS`, a per-row attempt count - round 8) are
-    always skipped, and the grace window covers a task whose claim
-    committed moments ago. The boot call
-    passes no grace: at startup nothing can be live.
-
-    The claim stamps the answer text in the SAME statement, so a
-    stranded row is fully re-drivable: re-produce its resume event from
-    the stamped answer, then settle the row `answered` with the event
-    pointer. The event's dedupe key (`park:{row_id}`) makes a
-    double-produced event a no-op row, so a concurrent live settle of
-    the same row cannot double-resume. Best-effort per row; returns the
-    number of rows recovered."""
-    from backend.db.database import (
-        get_claimed_parked_questions,
-        recover_claimed_parked_row,
-    )
-
-    rows = await get_claimed_parked_questions(
-        older_than_seconds=grace_seconds)
-    recovered = 0
-    for r in rows:
-        if r["id"] in _LIVE_ANSWER_ROWS:
-            continue  # a live answer task owns this row (round 5)
-        agent_id = r.get("agent_id")
-        try:
-            if agent_id:
-                from backend.agent.scheduler import produce_resume_event
-                event = await produce_resume_event(
-                    agent_id, r["conversation_id"], r["id"],
-                    r["call_id"], r.get("answer") or "",
-                )
-                event_id = event.get("id")
-            else:
-                # A plain interactive chat's question never produced an
-                # event; the stamped answer settles it on its own.
-                event_id = None
-            if await recover_claimed_parked_row(r["id"], resume_event_id=event_id):
-                recovered += 1
-        except Exception:  # noqa: BLE001 - one bad row never blocks the sweep
-            logging.exception(
-                "stranded-claim recovery failed for parked row %s", r["id"])
-    if recovered:
-        log.warning("recovered %d stranded claimed parked row(s)", recovered)
-    return recovered
-
-
-async def _answer_parked_row(
-    conversation_id: int, call_id: str, answer: str,
-) -> bool:
-    """#1263 ruling 6: the parked-row half of the dual-path answer.
-
-    Flip the conversation's still-`parked` row for `call_id` to
-    `answered` and enqueue the inbox resume event that restarts the
-    session with the replayed parked-run context. True when THIS call
-    settled the row (the guarded flip means a concurrent answer loses);
-    False when no parked row exists for the call (the question was
-    already answered, cancelled, or never parked).
-
-    The resume event carries the agent id (drains are per-agent) and
-    the dedupe key `park:{row_id}` (#1261's producer-assigned dedupe:
-    a replayed answer is a no-op row). The payload is the question +
-    the answer + the replayed parked-run messages as explicit prompt
-    text - the one place the fixed profile's fresh-context rule yields
-    (ruling 2)."""
-    from backend.db.database import (
-        claim_parked_row,
-        get_parked_question,
-        settle_parked_question,
-    )
-
-    row = await get_parked_question(conversation_id, call_id)
-    if row is None or row["status"] != "parked":
-        return False
-    # Owner ruling (PR #1288 review round 5): a parked PLAN approval
-    # flips the saved access mode to full, exactly as the old blocking
-    # _exit_plan did before the run ended mid-plan. Only the "approve"
-    # answer flips - typed text is a change request and plan mode stays
-    # on. The hold record mirrors a settings save (#1101): the approving
-    # client mirrors 'full' locally (the plan card already does), other
-    # clients learn through the sync poll and ack it.
-    _kind = None
-    try:
-        _kind = json.loads(row["question"]).get("kind")
-    except Exception:  # noqa: BLE001 - a raw/non-JSON question is not a plan
-        pass
-    _flips_mode = _kind == "plan" and answer == "approve"
-    agent_id = row.get("agent_id")
-    if not agent_id:
-        # A plain interactive chat's question: settle the row but there
-        # is no agent inbox to resume into. The answer is recorded.
-        settled = await settle_parked_question(row["id"], "answered", answer=answer)
-        if settled:
-            # Review round 6 (CodeRabbit): the mode flip is tied to a
-            # SUCCESSFUL guarded settlement. A concurrent answer or
-            # cancellation can win the row between the read above and
-            # this flip; the loser must NOT touch the global mode.
-            if _flips_mode:
-                save_config({"access_mode": "full"})
-                note_access_mode_change("full")
-        return settled
-    # Round 7 (CodeRabbit): register BEFORE the claim, not after. The
-    # claim's guarded UPDATE commits the row `claimed`, then the claim
-    # call still awaits its row re-read - if the loop stalls past the
-    # grace window in that interval, a recovery sweep reading the
-    # unregistered claimed row would re-drive the row behind this task's
-    # back (the task's own guarded settle then matches nothing and the
-    # answer reports False though the answer landed). Registering first
-    # makes the claimed-but-unregistered interval EMPTY: the moment the
-    # claim commits, the row is already in the registry the sweep skips.
-    # Round 8 (CodeRabbit): the registry counts ATTEMPTS, not set
-    # membership - two attempts that read the row as parked both run
-    # the guarded claim, and a plain set's `discard` on the loser would
-    # remove the WINNER's still-live registration (recovery could then
-    # settle the winner's claim past the grace window). A per-row
-    # attempt counter keeps every attempt's registration alive until
-    # THAT attempt ends; only the last attempt out discards - after
-    # which nothing owns the row and recovery is right to pick it up.
-    # The registration is wrapped so a cancellation or an exception
-    # inside the claim call still drops it - a stale entry would block
-    # the recovery sweep for the claimed row until restart.
-    _live_answer_register(row["id"])
-    # #1292 review (CodeRabbit): claim the row BEFORE the resume event is
-    # produced. The guarded flip decides the winner first, so the event
-    # payload and the stamped answer text can never come from different
-    # submissions: the loser returns False here and never reaches the
-    # producer (its answer text would otherwise land beside a deduped
-    # event carrying the winner's payload).
-    try:
-        claimed = await claim_parked_row(row["id"], answer=answer)
-    except BaseException:
-        # Round 7's register-before-claim obligation, on the exception
-        # paths too: the cleanup covers cancellation inside the claim
-        # call, so the stale entry never blocks the recovery sweep.
-        _live_answer_unregister(row["id"])
-        raise
-    if claimed is None:
-        # Lost the race (a rival answer or a cancel took the row): this
-        # task never owned it - drop its own registration only.
-        _live_answer_unregister(row["id"])
-        return False
-    # #1292 review round 4 (CodeRabbit): the event-state bookkeeping the
-    # cancellation cleanup needs. `event_id` stays None until production
-    # SUCCEEDS; `event_settled` flips only once the resume event itself
-    # has run to completion (state 'drained'). A cancel before production
-    # leaves the row CLAIMED with the stamped answer - a recoverable
-    # shape the boot recovery re-drives from the stamped text.
-    event_id = None
-    event_settled = False
-    # Claimed-but-never-settled is a stranded park. Round 6 (CodeRabbit):
-    # a producer failure leaves the row CLAIMED with its stamped answer -
-    # the recoverable shape the tick recovery re-drives (re-produce the
-    # event from the stamped text) - instead of settling `answered` with
-    # a NULL event pointer, which recovery cannot retry (it selects
-    # `claimed` rows only) and which loses the resume event. The caller
-    # still sees the answer land: the row carries the answer text and the
-    # recovery pass owns the event.
-    try:
-        event_id = None
-        try:
-            from backend.agent.scheduler import produce_resume_event
-            event = await produce_resume_event(
-                agent_id, conversation_id, row["id"], call_id, answer,
-            )
-            event_id = event.get("id")
-        except Exception:  # noqa: BLE001 - never strand a claimed row
-            logging.exception(
-                "resume-event production failed for parked row %s; "
-                "leaving the row claimed for the recovery sweep",
-                row["id"])
-            return True
-        settled = await settle_parked_question(
-            row["id"], "answered", resume_event_id=event_id,
-            answer=answer,
-        )
-        if event_id is not None and await event_settled_drained(
-                agent_id, event_id
-        ):
-            event_settled = True
-    except asyncio.CancelledError:
-        # #1292 review round 3 (CodeRabbit): task cancellation between
-        # the claim and the settle used to strand the row until a cancel
-        # sweep or the next boot recovery. Round 4 (CodeRabbit) closed
-        # the event hole: settling `answered` with NO event was exactly
-        # the stranded shape the boot recovery cannot re-drive (it
-        # selects `claimed` rows only, and an `answered` row is invisible
-        # to it). The cleanup is now event-aware:
-        #   - event already drained -> the answer ran; settle `answered`
-        #     plainly with the event pointer (no re-production);
-        #   - otherwise -> leave the row CLAIMED with the stamped answer
-        #     so the boot recovery (or a drain-claim sweep) re-produces
-        #     the resume event from the stamped text. The dedupe key
-        #     (`park:{row_id}`) makes a re-produced event a no-op if the
-        #     original still drains. A rival cancel that already retired
-        #     the row simply matches nothing.
-        logging.warning(
-            "answer task cancelled mid-flight for parked row %s; "
-            "event_settled=%s event_id=%s",
-            row["id"], event_settled, event_id)
-        try:
-            if event_settled:
-                await asyncio.shield(settle_parked_question(
-                    row["id"], "answered", resume_event_id=event_id,
-                    answer=answer))
-            # else: the row stays `claimed` with the stamped answer -
-            # recoverable by construction; no settle here.
-        except BaseException:  # noqa: BLE001 - cleanup is best-effort
-            logging.exception(
-                "cancelled-answer cleanup failed for parked row %s",
-                row["id"])
-        raise
-    finally:
-        # Round 5: the task is done with the row however it ended -
-        # settled, cancelled, or settled-false (a rival settle won).
-        # Round 8: decrement this attempt's count; the entry leaves
-        # the registry only when the LAST attempt out discards.
-        _live_answer_unregister(row["id"])
-    if not settled:
-        # Only a cancellation can win here: the claim held competing
-        # answers back, so the guarded flip lost the row to a cancel.
-        return False
-    if _flips_mode:
-        save_config({"access_mode": "full"})
-        note_access_mode_change("full")
-    return settled
-
-
 async def resolve_answer(conversation_id: int, call_id: str, answer: str):
     """Deliver a user answer to a pending ask_user call or approval request.
 
@@ -1870,78 +1483,49 @@ async def resolve_answer(conversation_id: int, call_id: str, answer: str):
       never apply this answer after the caller has been told the
       delivery was not confirmed (so a retry cannot race a late
       apply). The run's own teardown still pops the future.
-    - False - no pending question (neither a live future nor a parked
-      row), or a same-loop race lost it before the deadline (confirmed
-      gone; the question is retired).
+    - False - no pending question, or a same-loop race lost it before
+      the deadline (confirmed gone; the question is retired).
     A late answer to a question that already timed out stays refused
     (first-refusal policy); the deadline only stops a wedged owner
-    loop from parking the caller's request forever.
-
-    #1263 ruling 6 (dual-path): with no live future, the parked-row
-    path settles the durable row (`answered`) and enqueues the inbox
-    resume event; a True return means THIS delivery settled it (live
-    future OR parked row), so two concurrent answers cannot both claim
-    the question."""
+    loop from parking the caller's request forever."""
     key = f"{conversation_id}:{call_id}"
     deadline = time.monotonic() + _DELIVERY_TIMEOUT
     fut = _pending_answers.get(key)
-    if fut is not None and not fut.done():
-        # Bot correction (thread 4796833143, round 4): an UNCONFIRMED
-        # delivery's callback can still be queued on the owner loop - if it
-        # ran later it would apply an answer the caller was told was not
-        # applied, and a retry would race it. The callback is wrapped so it
-        # applies ONLY while this delivery attempt is still the live one:
-        # a timed-out attempt is disarmed before the 503 is returned, so
-        # its late execution is a verified no-op (InvalidStateError-free:
-        # the future is never touched after disarm).
-        armed = [True]
-
-        def _apply():
-            if armed[0]:
-                fut.set_result(answer)
-
-        try:
-            delivered = await asyncio.wait_for(
-                marshal_delivery_async(conversation_id, _apply),
-                timeout=max(deadline - time.monotonic(), 0.001),
-            )
-        except asyncio.TimeoutError:
-            armed[0] = False  # disarm BEFORE reporting: a late run is a no-op
-            log.warning(
-                "answer delivery unconfirmed within %.1fs (conversation %s)",
-                _DELIVERY_TIMEOUT, conversation_id,
-            )
-            return None
-        if delivered:
-            # #1294 exemption: a REMOTE park has no durable row - the
-            # registered future IS the question. Settle the in-memory
-            # records here (the run that made them has already ended, so
-            # no teardown will): drop the future, its ownership record,
-            # the hydration note and the backend-truth pair. Without
-            # this the pair leaks and the poller reports the parked
-            # conversation forever.
-            owner = _pending_answer_owners.pop(key, None)
-            if owner is not None:
-                _pending_answers.pop(key, None)
-                clear_pending_question(conversation_id, call_id, owner)
-                # The exemption's live surface settles with the answer:
-                # the backend-truth pair leaves too, or the poller
-                # reports a parked conversation forever.
-                _remote_pending_answers.discard((owner,
-                                                 str(conversation_id)))
-            return True
-        # Confirmed not-delivered. Re-check under the deadline: the delivery
-        # round trip itself consumed time, and 'did not deliver' must mean
-        # 'within the deadline', not 'at some instant'.
-        if time.monotonic() >= deadline:
-            _pending_answers.pop(key, None)
+    if fut is None or fut.done():
         return False
-    # #1263 ruling 6 (dual-path answer): no live future - the question
-    # is a PARKED row (the run already ended mid-question). Flip the
-    # row to `answered` and enqueue the inbox resume event that
-    # restarts the session with the replayed parked-run context.
-    if await _answer_parked_row(conversation_id, call_id, answer):
+    # Bot correction (thread 4796833143, round 4): an UNCONFIRMED
+    # delivery's callback can still be queued on the owner loop - if it
+    # ran later it would apply an answer the caller was told was not
+    # applied, and a retry would race it. The callback is wrapped so it
+    # applies ONLY while this delivery attempt is still the live one:
+    # a timed-out attempt is disarmed before the 503 is returned, so
+    # its late execution is a verified no-op (InvalidStateError-free:
+    # the future is never touched after disarm).
+    armed = [True]
+
+    def _apply():
+        if armed[0]:
+            fut.set_result(answer)
+
+    try:
+        delivered = await asyncio.wait_for(
+            marshal_delivery_async(conversation_id, _apply),
+            timeout=max(deadline - time.monotonic(), 0.001),
+        )
+    except asyncio.TimeoutError:
+        armed[0] = False  # disarm BEFORE reporting: a late run is a no-op
+        log.warning(
+            "answer delivery unconfirmed within %.1fs (conversation %s)",
+            _DELIVERY_TIMEOUT, conversation_id,
+        )
+        return None
+    if delivered:
         return True
+    # Confirmed not-delivered. Re-check under the deadline: the delivery
+    # round trip itself consumed time, and 'did not deliver' must mean
+    # 'within the deadline', not 'at some instant'.
+    if time.monotonic() >= deadline:
+        _pending_answers.pop(key, None)
     return False
 
 
@@ -2039,275 +1623,26 @@ async def remote_pending_running_convs(owner_id: str) -> list[str]:
     ]
 
 
-class _ParkedQuestion(Exception):
-    """#1263: the run-body signal that a question parked and the run
-    ends mid-question. Caught by the run body, which settles the turn
-    as a clean stop (never surfaces to the caller as an error)."""
-
-    def __init__(self, conversation_id: int, call_id: str, row_id: int | None,
-                 owner_id: str | None = None):
-        super().__init__(f"question parked (conv={conversation_id} call={call_id})")
-        self.conversation_id = conversation_id
-        self.call_id = call_id
-        self.row_id = row_id
-        self.owner_id = owner_id
-
-
-def _drop_park_registration(pq: "_ParkedQuestion") -> None:
-    """Drop the in-memory registration a park made: the future, its
-    ownership record, the hydration note and the remote-owned pair.
-    Locally the durable row is the truth from here on, and a stale
-    registration would let the answer's LIVE path resolve a question
-    whose row stays `parked`.
-
-    REMOTE parks are the exception (#1294 exemption ruling): the park
-    wrote NO durable row, so this registration IS the live answer
-    surface - the future and its records STAY. Dropping them would
-    leave an unpersisted question with no future to answer, and the
-    backend-truth poller must keep reporting the conversation as
-    parked while the question waits. The remote answer and cancel
-    paths settle the registration itself (resolve_answer /
-    _schedule_parked_cancel); what remains is the leak guard for a
-    question that is never answered."""
-    key = f"{pq.conversation_id}:{pq.call_id}"
-    if pq.owner_id is not None:
-        # Exemption: the durable row never existed, so the registration
-        # stays. The backend-truth poller reads _remote_pending_answers -
-        # the pair stays while the question waits; resolve_answer
-        # settles it on the live delivery.
-        return
-    _pending_answers.pop(key, None)
-    _pending_answer_owners.pop(key, None)
-    clear_pending_question(pq.conversation_id, pq.call_id, pq.owner_id)
-
-
-
-
-async def _park_question_row(
-    conversation_id: int, call_id: str, args: dict,
-    owner_id: str | None = None,
-    origin_source_id: str | None = None,
-) -> int | None:
-    """Write the durable parked_questions row for one ask_user call
-    (#1263 ruling 1/4). Best-effort by contract: a failed write must
-    never kill the run - the in-memory wait still works, and a missing
-    row only costs the crash-recovery path. Returns the row id or None.
-
-    The agent id is resolved from the conversation's pinned agent when
-    one exists (the resume event needs it: drains are per-agent); a
-    plain interactive chat parks with agent_id NULL - its answer
-    resolves the row but enqueues no resume event (there is no agent
-    inbox to drain into)."""
-    try:
-        from backend.db.database import (
-            add_parked_question,
-            get_agent_for_conversation,
-            get_db,
-            get_messages,
-        )
-        agent = await get_agent_for_conversation(conversation_id)
-        agent_id = (agent or {}).get("id")
-        # #1296: stamp the park-time message boundary so the answer-time
-        # replay is bounded to the parked run's own messages (#1263
-        # ruling 2). Best-effort: a failed read leaves the stamp NULL and
-        # the replay falls back to the current unbounded tail.
-        cutoff: int | None = None
-        try:
-            rows = await get_messages(conversation_id)
-            if rows:
-                cutoff = max(int(r["id"]) for r in rows)
-        except Exception:  # noqa: BLE001 - the boundary is a hint
-            cutoff = None
-        # #1263 review round 2 (CodeRabbit): the arrival event whose
-        # drain produced this park is recorded, so the answer's resume
-        # event inherits the grant's shape (a paused agent's one-shot-only
-        # drain still claims the continuation). Round 1 GUESSED the
-        # arrival as the newest pending event for the agent - wrong when
-        # a newer regular event was claimed in the same or a later batch
-        # (the answer then got a run_now: prefix the paused agent cannot
-        # drain). The caller now threads the claimed grant: the drain
-        # passes its batch's source ids and the oldest is the arrival;
-        # the newest-pending fallback stays ONLY for interactive parks
-        # (no drain claim exists there - the best single guess).
-        if origin_source_id is None and agent_id:
-            try:
-                db = await get_db()
-                try:
-                    cur = await db.execute(
-                        "SELECT source_id FROM agent_events"
-                        " WHERE agent_id = ? AND state = 'pending'"
-                        " ORDER BY id DESC LIMIT 1",
-                        (agent_id,),
-                    )
-                    orow = await cur.fetchone()
-                    origin_source_id = str(orow[0]) if orow else None
-                finally:
-                    await db.close()
-            except Exception:  # noqa: BLE001 - the origin is a hint
-                origin_source_id = None
-        row = await add_parked_question(
-            conversation_id,
-            agent_id,
-            call_id,
-            json.dumps(args, ensure_ascii=False, default=str),
-            origin_source_id=origin_source_id,
-            context_cutoff_message_id=cutoff,
-        )
-        return row["id"]
-    except Exception as e:  # noqa: BLE001 - the park record is durable, not fatal
-        log.warning(
-            "parked_question_write_failed conv=%s call=%s: %s",
-            conversation_id, call_id, e,
-        )
-        return None
-
-
-def _schedule_parked_cancel(conversation_id: int) -> None:
-    """#1263 ruling 4: settle the conversation's parked rows to
-    `cancelled` from the cancel path. Best-effort fire-and-forget: the
-    cancel endpoint returns no verdict, and a failed settle must never
-    block the cancel signal. A no-op when no row is parked."""
-    try:
-        from backend.db.database import (
-            get_parked_questions,
-            get_parked_row_by_id,
-            settle_parked_question,
-        )
-
-        async def _settle() -> None:
-            rows = await get_parked_questions(conversation_id)
-            for r in rows:
-                # Round 5 (CodeRabbit): the sweep decides on the CURRENT
-                # row state. A snapshot that read `parked` and a claim
-                # that landed after it must NOT be cancelled by this
-                # sweep - the answer is mid-flight and owns the row: its
-                # own settle (or the tick's recovery sweep) settles it
-                # with the stamped text. The sweep retires STILL-PARKED
-                # rows only.
-                fresh0 = await get_parked_row_by_id(r["id"])
-                if fresh0 is None or fresh0["status"] != "parked":
-                    continue
-                await settle_parked_question(r["id"], "cancelled")
-
-        loop = asyncio.get_running_loop()
-        loop.create_task(_settle())
-    except RuntimeError:
-        # No running loop (sync caller / test teardown): nothing to
-        # schedule; the rows stay parked for the next answer or cancel.
-        pass
-    except Exception as e:  # noqa: BLE001
-        log.warning(
-            "parked_cancel_schedule_failed conv=%s: %s",
-            conversation_id, e,
-        )
-
-
 async def _ask_user(
     conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event,
     owner_id: str | None = None,
-    claimed_source_ids: list | None = None,
 ) -> dict:
-    """Park the question durably and END the run (#1263).
+    """Block the loop until the user answers (or the run is cancelled).
+    The stream stays open and other conversations keep running.
 
-    The ask no longer blocks the loop: the question persists as a
-    parked_questions row (written BEFORE the run ends, so a crash
-    mid-park still leaves the card answerable), the run ends cleanly
-    mid-question, and the answer arrives later as an inbox resume event
-    (the dual-path answer endpoint flips the row and enqueues it; the
-    drain restarts the session with the replayed parked-run context).
-    No run slot is held while waiting and there is no timeout - the row
-    waits indefinitely (ruling 1).
-
-    The in-memory wait is STILL registered while the run is live
-    (#1205 discipline): a live client's card hydrates from the tape
-    snapshot, and the answer endpoint's live-run path can still resolve
-    it. But the run does not wait on it - it raises the stream teardown
-    (cancel_ev unset), which ends the run through the existing
-    cancelled-error path. The teardown's cleanup drops the future, the
-    hydration record and the remote pair; the durable row is the truth
-    from here on. Never returns - the raise ends the run."""
-    # #1263 review round 2 (CodeRabbit): the drain threads its claimed
-    # batch's source ids; the oldest IS the arrival event this park came
-    # from (the resume event must inherit THAT grant, not a newer
-    # event's). Interactive runs pass nothing - the helper's fallback
-    # guesses for them.
-    origin_source_id = (
-        str(claimed_source_ids[0])
-        if claimed_source_ids else None
-    )
-    # #1263 owner ruling (decision 7 amendment, #1294 exemption, PR
-    # #1288 review round 9): remote-owned parks are an EXEMPTION - the
-    # durable row is local-conversation-scoped and there is no owner-
-    # qualified persistence, so a remote park writes NO row at all.
-    # The write is skipped by design, not left to fail best-effort: a
-    # remote conversation's opaque id can COINCIDE with a local
-    # conversation's numeric id, and the blind insert would then park
-    # the question against an unrelated local conversation - answerable
-    # from the wrong chat. The in-memory registration below IS the live
-    # answer surface for remote parks: the answer endpoint resolves the
-    # registered future while the registration stands (the run ends
-    # mid-question; a question that outlives the run stays unanswerable
-    # by design - the exemption trades crash recovery for correctness).
-    row_id = None
-    if owner_id is None:
-        row_id = await _park_question_row(
-            conversation_id, call_id, args, owner_id=owner_id,
-            origin_source_id=origin_source_id,
+    owner_id, when supplied, marks this wait as belonging to a remote-owned
+    turn so backend_pending_running_convs can report it (issue #457)."""
+    try:
+        fut = await _wait_answer(
+            conversation_id, call_id, cancel_ev, owner_id=owner_id, args=args
         )
-        if row_id is None:
-            # #1263 review (CodeRabbit): the durable write FAILED.
-            # Reporting a clean park anyway would strand the question -
-            # no row to answer and no live wait (the run ends mid-
-            # question), so a later answer 409s. Retry once; still
-            # failing, raise (the run body's error path), never a
-            # successful park.
-            row_id = await _park_question_row(
-                conversation_id, call_id, args, owner_id=owner_id,
-                origin_source_id=origin_source_id,
-            )
-            if row_id is None:
-                raise RuntimeError(
-                    "parked question write failed twice "
-                    f"(conv={conversation_id} call={call_id})"
-                )
-        # #1263 review (CodeRabbit): Stop can land DURING the insert
-        # above - the cancel sweep may have read before the row
-        # committed, settling nothing and leaving the row `parked` for
-        # a run the user stopped. Re-check after the commit: a set
-        # cancel settles the row here.
-        if cancel_ev is not None and cancel_ev.is_set():
-            from backend.db.database import settle_parked_question
-
-            await settle_parked_question(row_id, "cancelled")
-    # Register the in-memory wait + hydration record exactly like the
-    # live-wait shape, so a client that is watching sees the card and
-    # the answer endpoint reports the conversation as parked. The wait
-    # is NEVER awaited: the run ends mid-question right after this
-    # returns. Locally the parked row is the durable truth from here
-    # on; for a REMOTE park (the exemption, above) this registration IS
-    # the only truth - it is kept until an answer or cancel resolves
-    # it (see the remote branch below).
-    key = f"{conversation_id}:{call_id}"
-    fut: asyncio.Future = asyncio.get_running_loop().create_future()
-    _pending_answers[key] = fut
-    _pending_answer_owners[key] = owner_id
-    if args:
-        note_pending_question(conversation_id, call_id, args, owner_id)
-    parked = (owner_id, str(conversation_id)) if owner_id is not None else None
-    if parked is not None:
-        _remote_pending_answers.add(parked)
-    # The call is answered BY THE PARK: drop it from the in-flight set
-    # so the run's teardown never writes an "interrupted" placeholder
-    # row for it (the parked_questions row IS its record - #1056's
-    # double-record discipline).
-    _track_tool_end(conversation_id, call_id)
-    # The run ENDS mid-question: raise the dedicated park signal. The
-    # run body catches it and settles the turn as a clean stop. The
-    # owner_id rides the exception so the handler can branch: a LOCAL
-    # park drops the registration (the parked row is the truth); a
-    # REMOTE park KEEPS it (the exemption - the live future is the
-    # answer surface until an answer or cancel settles it).
-    raise _ParkedQuestion(conversation_id, call_id, row_id, owner_id=owner_id)
+    except asyncio.CancelledError as exc:
+        # Stream teardown (cancel_ev not set) propagates; user stop
+        # produces the not-answered result.
+        if cancel_ev.is_set():
+            return {"answer": None, "note": "user did not answer (run stopped)"}
+        raise exc
+    return {"answer": fut.result()}
 
 
 # #1223 review (Minor): the per-run cancel reservation. The endpoint
@@ -2357,13 +1692,7 @@ def cancel_agent(conversation_id: int):
     #1223 review (Minor): a RESERVED run signal (endpoint reservation,
     before the claim) outranks the marker - the run adopts its reserved
     event, so setting it directly closes the marker's discard window.
-
-    #1263 ruling 4: a run cancel also resolves the conversation's
-    durable parked questions to `cancelled` (best-effort, fire-and-
-    forget): the wait ends on cancel exactly like the in-memory path,
-    and the transcript stays self-describing.
     """
-    _schedule_parked_cancel(conversation_id)
     ev = _cancel_events.get(conversation_id)
     if ev is not None:
         marshal_shared(conversation_id, ev.set)
@@ -3207,9 +2536,7 @@ def _plan_block_result(name: str) -> dict:
 
 
 async def _exit_plan(
-    conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event,
-    claimed_source_ids: list | None = None,
-    owner_id: str | None = None,
+    conversation_id: int, call_id: str, args: dict, cancel_ev: asyncio.Event
 ) -> dict:
     """Block the loop until the user approves the plan, requests changes, or
     the run is cancelled. Approval flips the saved access mode to full BEFORE
@@ -3220,62 +2547,25 @@ async def _exit_plan(
     plan = str(args.get("plan") or "").strip()
     if not plan:
         return {"error": "exit_plan requires a non-empty `plan` argument"}
-    # #1263 ruling 5 (park everywhere): the plan gate parks like the ask
-    # gate for every run kind. The unattended-skip branch is retired with
-    # ask_user's (one behaviour, no dead parameter): the plan is written
-    # as a durable parked_questions row (kind "plan") and the run ENDS
-    # mid-plan; the approval arrives later through the answer path.
-    # #1263 owner ruling (decision 7 amendment, #1294 exemption): remote
-    # plan parks write NO durable row - the exemption is identical to
-    # _ask_user's (see its comment): the blind insert against the local
-    # conversations FK can collide with an unrelated local conversation
-    # when the opaque remote id matches a numeric local id. The
-    # in-memory registration below is the live answer surface.
-    row_id = None
-    if owner_id is None:
-        row_id = await _park_question_row(
-            conversation_id, call_id, {"plan": plan, "kind": "plan"},
-            origin_source_id=(
-                str(claimed_source_ids[0]) if claimed_source_ids else None
-            ),
-        )
-        # #1263 review round 2 (CodeRabbit): the same failed-write
-        # discipline as _ask_user - reporting a clean park when the
-        # durable write failed strands the plan (no row to approve, no
-        # live wait: the run ends mid-plan and a later approval 409s).
-        # Retry once; still failing, raise (the run's error path), never
-        # a clean park.
-        if row_id is None:
-            # #1288 review round 3 (CodeRabbit, thread 11): the retry must
-            # carry the SAME origin the first write was given - omitting it
-            # lets the helper's newest-pending fallback stamp a newer
-            # regular event as the arrival, and the answer's resume event
-            # then gets a run_now: prefix a paused agent cannot claim.
-            # owner_id rides too (the retry's registration shape must match
-            # the first attempt's).
-            row_id = await _park_question_row(
-                conversation_id, call_id, {"plan": plan, "kind": "plan"},
-                owner_id=owner_id,
-                origin_source_id=(
-                    str(claimed_source_ids[0]) if claimed_source_ids else None
-                ),
-            )
-            if row_id is None:
-                raise RuntimeError(
-                    "parked plan write failed twice "
-                    f"(conv={conversation_id} call={call_id})"
-                )
-    key = f"{conversation_id}:{call_id}"
-    fut: asyncio.Future = asyncio.get_running_loop().create_future()
-    _pending_answers[key] = fut
-    _pending_answer_owners[key] = owner_id
-    note_pending_question(
-        conversation_id, call_id, {"plan": plan}, owner_id, kind="plan"
-    )
-    if owner_id is not None:
-        _remote_pending_answers.add((owner_id, str(conversation_id)))
-    _track_tool_end(conversation_id, call_id)
-    raise _ParkedQuestion(conversation_id, call_id, row_id, owner_id=owner_id)
+    try:
+        # #1229 review round 16: the plan gate hydrates like the others
+        # (kind "plan"; args.plan is the payload the card renders).
+        fut = await _wait_answer(conversation_id, call_id, cancel_ev,
+                                 args={"plan": plan}, kind="plan")
+    except asyncio.CancelledError as exc:
+        if cancel_ev.is_set():
+            return {"decision": "cancelled", "note": "user did not answer (run stopped)"}
+        raise exc
+    answer = fut.result()
+    if answer == "approve":
+        save_config({"access_mode": "full"})
+        # #1101 round 2: the same pending-change hold as a settings save -
+        # the approving client mirrors 'full' locally, other clients learn
+        # through the sync poll and ack it.
+        note_access_mode_change("full")
+        return {"decision": "approved", "note": "plan approved; plan mode is OFF — execute the plan now"}
+    # Free text = a change request; stay in plan mode and let the model revise.
+    return {"decision": "revised", "feedback": answer}
 
 
 async def _await_approval(
@@ -3879,10 +3169,6 @@ async def _execute_with_progress(
     conversation_id: int | None = None,
     memory_workspace: str | None = None,
     user_text: str | None = None,
-    timer_depth: int = 0,
-    # #1314: forwarded to execute_tool (the v1 fixed profile withholds
-    # the timer/goal tools at the executor too).
-    v1_fixed_profile: bool = False,
 ):
     """Run a tool, yielding tool_progress events with live output while it
     runs (only the shell executors actually stream; everything else emits
@@ -3899,7 +3185,7 @@ async def _execute_with_progress(
     def on_chunk(text: str) -> None:
         queue.put_nowait(text)
 
-    tool_kwargs = {"on_chunk": on_chunk, "v1_fixed_profile": v1_fixed_profile}
+    tool_kwargs = {"on_chunk": on_chunk}
     if name in CONTEXT_TOOLS:
         # Per-tool context: history search scopes to this conversation;
         # branch_select stores the chat's own selector (#277). The
@@ -3921,22 +3207,6 @@ async def _execute_with_progress(
         # #439: the user's typed words this turn - injected for
         # image-gen tools (and only them) at the dispatch funnel.
         tool_kwargs["user_text"] = user_text
-    if name in TIMER_TOOLS:
-        # #1262 review: every timer tool resolves the creator from the
-        # calling conversation's pinned agent, so ALL THREE forward the
-        # chat id (the funnel injects it into the arguments - without it
-        # here the executor receives None and reports "no pinned agent").
-        tool_kwargs["conversation_id"] = conversation_id
-        if name == "set_followup":
-            # #1262 decision 4: the run's timer chain depth rides into the
-            # executor (the funnel forwards it into the arguments).
-            tool_kwargs["timer_depth"] = timer_depth
-    if name in goal_tools_mod.GOAL_TOOLS:
-        # #1265 review: same posture as the timer tools - the goal tools
-        # resolve the agent from the calling conversation's pinned agent,
-        # so the chat id must ride through this helper (without it here
-        # the executor receives None and reports "no pinned agent").
-        tool_kwargs["conversation_id"] = conversation_id
     task = asyncio.create_task(
         execute_tool(name, args, workspace, **tool_kwargs)
     )
@@ -4443,6 +3713,7 @@ async def run_agent(
     attachments: list | None = None,
     persist_user: bool = True,
     policy: str | None = None,
+    allow_ask_user: bool = False,
     include_history: bool = True,
     model_override: str = "",
     effort_override: str | None = None,
@@ -4458,16 +3729,9 @@ async def run_agent(
     # continuation, not a superseding user run -- no generation stamp.
     is_wake: bool = False,
     # #1182 review round 14 (independent verification): True when a
-    # SCHEDULED FIRE is consuming this run (scheduler.drain_agent).
+    # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
     # Scheduled runs keep the tape buffer reserved by the scheduler.
     scheduled: bool = False,
-    # #1314: True for the RESTORED v1 direct fire (scheduler.fire_agent):
-    # the #1139 fixed profile's ask posture - questions and plan approvals
-    # SKIP with an in-band note instead of parking durably (an unattended
-    # v1 run must never wedge on a card nobody answers), and the v2-only
-    # tools (timers, goal) are withheld from the turn. The inbox drain
-    # keeps the #1263 park-everywhere posture.
-    v1_fixed_profile: bool = False,
     # #1223 review (Minor): the run's cancel signal, reserved by the
     # endpoint BEFORE the run's first await. When present, this run uses
     # THAT event everywhere (its own cancel event, the pre-admission-stop
@@ -4475,11 +3739,6 @@ async def run_agent(
     # the admission window hits the exact signal this run reads - a
     # marker discarded mid-claim can no longer be missed.
     cancel_event: "asyncio.Event | None" = None,
-    # #1262 decision 4: the run's timer chain depth. The scheduler passes
-    # the depth carried by the fire event that dispatched the drain; a
-    # human-initiated run carries 0. Rides into set_followup at the
-    # dispatch funnel so timer-created timers carry the chain forward.
-    timer_depth: int = 0,
     # #1229 review (Major): when set, the CLAIM VERDICT is recorded on it
     # before the first yield - set = the verdict is final (claimed = the
     # run body proceeds; refused = lease-held or busy). The endpoint's
@@ -4508,13 +3767,6 @@ async def run_agent(
     # entry under "entry"). Accepted and forwarded to the inner call
     # below.
     driver_entry: "dict | list | None" = None,
-    # #1263 review round 2 (CodeRabbit): the drain's claimed event
-    # source ids. A run that PARKS a question stamps the park row's
-    # origin with the OLDEST claimed id - the arrival event this run's
-    # answer must resume under (a guessed origin can carry the wrong
-    # grant's prefix, and a paused agent's one-shot-only drain then
-    # never claims the continuation).
-    claimed_source_ids: "list | None" = None,
 ) -> AsyncIterator[str]:
     """Claim a conversation and always release it when its stream ends."""
     try:
@@ -4699,6 +3951,7 @@ async def run_agent(
             attachments=attachments,
             persist_user=persist_user,
             policy=policy,
+            allow_ask_user=allow_ask_user,
             include_history=include_history,
             model_override=model_override,
             effort_override=effort_override,
@@ -4709,12 +3962,6 @@ async def run_agent(
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
             cancel_event=cancel_event,
-            # #1262 decision 4: the run's timer chain depth.
-            timer_depth=timer_depth,
-            # #1265: goal mode reads scheduled fires only.
-            scheduled=scheduled,
-            # #1314: the v1 fixed profile's ask posture + tool withholding.
-            v1_fixed_profile=v1_fixed_profile,
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
             claim_verdict=claim_verdict,
@@ -4729,7 +3976,6 @@ async def run_agent(
             # gap the review flagged (the stub must fail without the
             # connection).
             driver_entry=_channel,
-            claimed_source_ids=claimed_source_ids,
         ):
             # Record before publishing so socket and catch-up share the same
             # sequence. Never modify the initiating client's NDJSON line.
@@ -4832,6 +4078,7 @@ async def _run_agent_claimed(
     attachments: list | None = None,
     persist_user: bool = True,
     policy: str | None = None,
+    allow_ask_user: bool = False,
     include_history: bool = True,
     model_override: str = "",
     effort_override: str | None = None,
@@ -4844,18 +4091,6 @@ async def _run_agent_claimed(
     # user_text is NOT the user's own words, so it must not replace the
     # durable session goal (the completion verifier's objective).
     continuation: bool = False,
-    # #1262 decision 4: the run's timer chain depth (run_agent forwards
-    # it); 0 for a human-initiated run. Resolved once per turn into
-    # turn_timer_depth below and fed to set_followup at every dispatch.
-    timer_depth: int = 0,
-    # #1265: True when a SCHEDULED FIRE is consuming this run
-    # (scheduler.drain_agent forwards it). Goal mode reads only scheduled
-    # fires - an interactive turn never sees the Goal mode block.
-    scheduled: bool = False,
-    # #1314: the restored v1 direct fire's fixed profile (run_agent
-    # forwards it) - ask/plan skip with a note; timers + goal tools
-    # withheld; goal mode never reads.
-    v1_fixed_profile: bool = False,
     # #1223 review (Minor): the endpoint-reserved cancel signal - this
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
@@ -4872,9 +4107,6 @@ async def _run_agent_claimed(
     # entry under "entry") - run_agent's arm writes the tape handle
     # through it.
     driver_entry: "dict | list | None" = None,
-    # #1263 review round 2: threaded to the ask/plan park handlers (see
-    # run_agent's parameter note).
-    claimed_source_ids: "list | None" = None,
 ) -> AsyncIterator[str]:
     """Execute one user turn. Yields JSON-line event strings.
 
@@ -4893,6 +4125,10 @@ async def _run_agent_claimed(
     "sandbox-only" (gated tools skip with a note) or "autonomous"
     (everything auto-approved); None = normal chat turn driven by the
     global access mode.
+    allow_ask_user: agent-level opt-in (issue #93) — a scheduled run may
+    block on ask_user when someone is watching its chat. False keeps the
+    unattended contract: ask_user (and exit_plan) never wait; the model is
+    told to decide itself and note the open question.
     include_history: False = fresh context each fire (the agent's memory
     toggle off) — the system prompt is built, but prior transcript rows
     are not replayed into model context.
@@ -4918,10 +4154,6 @@ async def _run_agent_claimed(
     # disagree about the store. Remote namespacing rides along (the
     # remote:<host>:<path> string IS the key; memories stay client-local).
     memory_workspace = memory_workspace_for(str(workspace))
-    # #1262 decision 4: the run's timer chain depth, resolved once per turn
-    # (run_agent forwards the depth carried by the fire event that
-    # dispatched this run; a human-initiated run carries 0).
-    turn_timer_depth = int(timer_depth or 0)
     file_summary_emitted = False
     # #1086: the baseline snapshot is deferred to the first write-capable
     # tool call (_ensure_change_baseline, below) instead of every turn's
@@ -5078,19 +4310,7 @@ async def _run_agent_claimed(
     # one.
     conv = await get_conversation(conversation_id)
     conv = conv or {}
-    # #1315: the pin state the head and the schema set gate on - the
-    # timer/goal tools ride the schemas only for a chat with a pinned
-    # agent, and the prose must agree (the #181 drift discipline).
-    pinned_agent = await conversation_has_pinned_agent(conversation_id)
-    system_prompt = (
-        conv.get("system_prompt_override")
-        or _default_system_prompt(workspace, pinned_agent=pinned_agent)
-    )
-    if v1_fixed_profile:
-        # #1314: the v1 fixed profile withholds the timer/goal tools, so
-        # the prose must not name them either (the #181 drift discipline
-        # runs both ways).
-        system_prompt = _v1_prompt(system_prompt)
+    system_prompt = conv.get("system_prompt_override") or _default_system_prompt(workspace)
 
     # Static system prompt is now unconditional for all providers
     # (issue #390): always freeze the head on the first model call and
@@ -5105,10 +4325,6 @@ async def _run_agent_claimed(
     # replay stale bytes. A missing/stale freeze means THIS turn builds the
     # head and freezes it.
     frozen_ws = conv.get("frozen_system_prompt_ws")
-    # #1315: the head also embeds the pin gate (the timer/goal tools'
-    # advertisement), so a freeze is valid only for the pin state it was
-    # made under - a pin landing after the freeze refreezes next turn
-    # instead of replaying a head that disagrees with the schema set.
     # #451 (review): the head embeds the ear-writing rules, which are
     # Kokoro-family-only - a freeze is valid only for the voice gate it was
     # made under, so a voice change refreezes instead of replaying stale
@@ -5119,19 +4335,8 @@ async def _run_agent_claimed(
         if static_mode
         and frozen_ws == (workspace or "")
         and frozen_gate == ("1" if _kokoro_ear() else "0")
-        # #1321 review: NO `or "0"` coalesce - a pre-#1315 freeze carries
-        # NULL and its head advertises the timer/goal tools the schema
-        # gate now hides (and lacks the agent_chat inventory entry). An
-        # unstamped freeze must refreeze once; the write site always
-        # stamps "0"/"1", so later replays stay byte-stable.
-        and conv.get("frozen_pinned_agent") == ("1" if pinned_agent else "0")
         else None
     )
-    if v1_fixed_profile and frozen_prompt:
-        # #1314: a v1 fire never replays a frozen head that names the
-        # withheld timer/goal tools (the agent chat freezes once; the
-        # freeze is workspace+voice-gated but not profile-gated).
-        frozen_prompt = _v1_prompt(frozen_prompt)
     frozen_turn = static_mode and bool(frozen_prompt)
     # Persisted load_skill tail: the byte-exact "# Loaded skill" tail
     # message(s) this conversation accumulated through the load_skill tool
@@ -5176,10 +4381,8 @@ async def _run_agent_claimed(
             frozen_turn = False
             system_prompt = (
                 conv.get("system_prompt_override")
-                or _default_system_prompt(workspace, pinned_agent=pinned_agent)
+                or _default_system_prompt(workspace)
             )
-            if v1_fixed_profile:
-                system_prompt = _v1_prompt(system_prompt)
 
     # Explicitly invoked skills (/s name or a chip): their instruction
     # bodies are appended to the system prompt for THIS turn only — never
@@ -5282,35 +4485,10 @@ async def _run_agent_claimed(
     # unbound name (F821) that the pass's bare except swallowed, silently
     # killing every turn-start fold.
     tools = get_schemas(workspace=workspace)
-    # #1315: the timer/goal tools are schema-gated on the chat's pinned
-    # agent - a plain chat (or any chat without a pin) never sees them, so
-    # the model is never invited to call a tool that would refuse. The
-    # prose gate (_default_system_prompt) agrees; the executor guard is the
-    # backstop. Sub-agents never see them either (the parent's pin does not
-    # ride into a delegated run - the delegated set excludes the whole
-    # agent-scoped set unconditionally, #1321 round-2 review).
-    # #1314: a v1 fixed-profile fire withholds them too - the pin alone
-    # must not re-advertise tools the v1 profile retires.
-    if not pinned_agent or v1_fixed_profile:
-        tools = [
-            schema for schema in tools
-            if schema["function"]["name"] not in AGENT_SCOPED_TOOL_NAMES
-        ]
     if not include_history:
         tools = [
             schema for schema in tools
             if schema["function"]["name"] != "search_conversation_history"
-        ]
-    if v1_fixed_profile:
-        # #1314: the v1 fixed profile withholds the v2-only tools (timers,
-        # goal) from the turn's schema set too - the prose drops them
-        # (_v1_prompt) and the executor refuses them (execute_tool's
-        # v1_fixed_profile guard); this is the schema-set leg of the
-        # three-leg withholding.
-        _v1_withheld = set(TIMER_TOOLS) | set(goal_tools_mod.GOAL_TOOLS)
-        tools = [
-            schema for schema in tools
-            if schema["function"]["name"] not in _v1_withheld
         ]
     # exit_plan exists only while plan mode is on (the schema is how the
     # model learns it can ask for approval at all).
@@ -5517,43 +4695,6 @@ async def _run_agent_claimed(
     # so the prefix cache stays byte-stable; a per-turn objective only costs a
     # tail re-prefill, like growing history.
     messages.extend(history)
-    # #1265: goal mode. A scheduled fire of an agent whose row carries a
-    # non-empty goal reads the delimited Goal mode block - goal text +
-    # session_todos progress + the act/timer/ask/report decision line -
-    # as a tail message after the fire prompt. Empty goal = goal mode
-    # inactive: the block is None and the prompt stays byte-identical to
-    # today (opt-in per agent). Kept OUT of the frozen head so the prefix
-    # cache stays byte-stable (same posture as the objective/todo tails).
-    if scheduled and not include_history and not v1_fixed_profile:
-        try:
-            from backend.agent import todo as todo_mod
-
-            _agent_row = await database.get_agent_for_conversation(
-                conversation_id
-            )
-            _goal = (_agent_row or {}).get("goal") or ""
-            if _goal.strip():
-                _todos_raw = conv.get("session_todos")
-                _goal_todos: list[dict] = []
-                if _todos_raw:
-                    try:
-                        _parsed_t = json.loads(_todos_raw)
-                        if isinstance(_parsed_t, list):
-                            _goal_todos = [
-                                t for t in _parsed_t
-                                if todo_mod._normalize_item(t) is not None
-                            ]
-                    except (TypeError, ValueError):
-                        _goal_todos = []
-                _block = goal_mod.goal_mode_block(
-                    _goal,
-                    todos=_goal_todos,
-                    completed=bool((_agent_row or {}).get("goal_completed")),
-                )
-                if _block:
-                    messages.append({"role": "user", "content": _block})
-        except Exception:  # noqa: BLE001 - goal mode is an anchor, not a gate
-            log.warning("goal_mode_tail_failed")
     # #1190: the index where the replayed conversation ends and the TAIL
     # messages begin (objective, todo, host connection, skill block) - the
     # mid-turn rebuild keeps the head and re-appends everything from here.
@@ -5661,7 +4802,6 @@ async def _run_agent_claimed(
                 frozen_system_prompt=system_prompt,
                 frozen_system_prompt_ws=workspace or "",
                 frozen_voice_gate="1" if _kokoro_ear() else "0",
-                frozen_pinned_agent="1" if pinned_agent else "0",
             )
         except Exception as e:  # noqa: BLE001 — freezing must not break the turn
             log.warning("frozen_system_prompt_write_failed: %s", e)
@@ -8023,8 +7163,6 @@ async def _run_agent_claimed(
                                     conversation_id=conversation_id,
                                     memory_workspace=memory_workspace,
                                     user_text=turn_user_text,
-                                    timer_depth=turn_timer_depth,
-                                    v1_fixed_profile=v1_fixed_profile,
                                 ):
                                     _pqueue.put_nowait(_pev)
                             except Exception as _e:  # noqa: BLE001
@@ -8145,14 +7283,12 @@ async def _run_agent_claimed(
                         }
                         duration_ms = 0
                     elif name == "ask_user":
-                        # #1314: the RESTORED v1 direct fire keeps the
-                        # #1139 fixed profile's ask posture - no user is
-                        # guaranteed to be watching, so the question skips
-                        # with an in-band note and the run CONTINUES (the
-                        # exact #41/#93 wording). Every other run kind keeps
-                        # #1263 ruling 5 (park everywhere): the question
-                        # parks durably and the run ENDS mid-question.
-                        if v1_fixed_profile:
+                        if policy is not None and not allow_ask_user:
+                            # Scheduled run without the ask opt-in (#93): no
+                            # user is guaranteed to be watching, and an
+                            # unattended wait would wedge the turn until
+                            # max_steps — for ANY policy (the autonomous
+                            # path used to block here forever).
                             result = {
                                 "answer": None,
                                 "note": (
@@ -8163,16 +7299,17 @@ async def _run_agent_claimed(
                                 ),
                             }
                         else:
+                            # Interactive turn, or a scheduled run whose
+                            # agent opted into questions (#93): the card
+                            # renders in the pinned chat (tape → store) and
+                            # the answer resolves the wait.
                             result = await _ask_user(
-                                conversation_id, tc.get("id", ""), args, cancel_ev,
-                                claimed_source_ids=claimed_source_ids,
+                                conversation_id, tc.get("id", ""), args, cancel_ev
                             )
                     elif name == "exit_plan":
-                        # #1263 ruling 5: the plan gate parks like the ask
-                        # gate for every run kind - except the restored v1
-                        # direct fire (#1314), whose unattended-skip branch
-                        # comes back with ask_user's.
-                        if v1_fixed_profile:
+                        if policy is not None and not allow_ask_user:
+                            # Same unattended-wedge hole as ask_user (#93):
+                            # nobody is watching to approve a plan.
                             result = {
                                 "error": (
                                     "skipped: plan approval is unavailable in an "
@@ -8183,8 +7320,7 @@ async def _run_agent_claimed(
                             }
                         else:
                             result = await _exit_plan(
-                                conversation_id, tc.get("id", ""), args, cancel_ev,
-                                claimed_source_ids=claimed_source_ids,
+                                conversation_id, tc.get("id", ""), args, cancel_ev
                             )
                     elif name == "load_skill":
                         result = await _load_skill(
@@ -8254,10 +7390,6 @@ async def _run_agent_claimed(
                                 # turn (the root message) - the LoRA
                                 # auto-matcher's only corpus.
                                 user_text=turn_user_text,
-                                # #1262 decision 4: the run's
-                                # timer chain depth.
-                                timer_depth=turn_timer_depth,
-                                    v1_fixed_profile=v1_fixed_profile,
                             ):
                                 yield _ndjson(pev)
                             result = box.get("result")
@@ -8315,10 +7447,6 @@ async def _run_agent_claimed(
                                     # path (this is the COMMON path for
                                     # mutating tools under ask mode).
                                     user_text=turn_user_text,
-                                    # #1262 decision 4: the run's timer
-                                    # chain depth.
-                                    timer_depth=turn_timer_depth,
-                                    v1_fixed_profile=v1_fixed_profile,
                                 ):
                                     yield _ndjson(pev)
                                 result = box.get("result")
@@ -8560,21 +7688,12 @@ async def _run_agent_claimed(
                         # #303: chat-scoped tools inside sub-agents resolve
                         # to this (the parent) conversation.
                         conversation_id=conversation_id,
-                        # #1262 review: the parent turn's timer chain depth
-                        # rides into every sub-agent (a delegated call must
-                        # not reset the chain to depth 0).
-                        timer_depth=turn_timer_depth,
                         # #346: sub-agent memory calls resolve to the same
                         # canonical root the parent's prompt block used.
                         memory_workspace=memory_workspace,
                         # #383: this chat's pinned sub-agent scope — every
                         # delegation of the turn streams there ('' = auto).
                         chat_scope=subagent_scope,
-                        # #1319 review: the v1 fixed profile rides into
-                        # every delegation of the turn - a v1 scheduled
-                        # fire's sub-agents apply the same tool
-                        # restrictions (schema selection + executor guard).
-                        v1_fixed_profile=v1_fixed_profile,
                     )
                 )
 
@@ -8823,45 +7942,6 @@ async def _run_agent_claimed(
         if remaining and not cancel_ev.is_set():
             yield _ndjson({"type": "queued_autosend", "items": remaining})
 
-    except _ParkedQuestion as pq:
-        # #1263: the question parked mid-run (ask_user wrote the durable
-        # row and raised). The run ENDS cleanly here — no "turn failed"
-        # row, no queue autosend, no error frame. The parked row is the
-        # durable truth: the answer path (dual-path endpoint) flips it
-        # and the inbox resume event restarts the session later. The
-        # run's finally releases the claim and drops the in-memory wait.
-        # Drop the in-memory registration the park made FIRST (the future,
-        # its ownership record, the hydration note and the remote-owned
-        # pair): the durable row is the truth from here on, and a stale
-        # future would let the answer's LIVE path resolve it while the
-        # row stayed `parked` - the awaits below open a window where a
-        # concurrent answer would settle a future nobody reads and the
-        # answer would be lost. Shared helper: the remote runner's park
-        # catch drops the same registration (it never reaches this
-        # handler). #1316: the drop stays INSTANT - the #1263 test
-        # contract pins the registry clean the moment the run ends
-        # (#811), and the card's post-run recovery rides the durable
-        # row (hydrate_parked_question), not this record.
-        _drop_park_registration(pq)
-        async for _fev in _finalize_file_changes():
-            yield _fev
-        # #388: bump updated_at once per run.
-        try:
-            await touch_updated_at(conversation_id)
-        except Exception:  # noqa: BLE001
-            pass
-        # #1295: the frame carries "parked": True so a scheduled drain
-        # can tell a PARK (the run executed the batch's work and asked a
-        # question - a COMPLETION whose arrival events retire) from a
-        # cooperative stop (the run never executed - an admission refusal
-        # whose events stay pending). Interactive runs read the same
-        # frame; the flag changes nothing for them.
-        yield _ndjson({
-            "type": "stopped",
-            "parked": True,
-            "reason": f"question parked (conv={pq.conversation_id} "
-                      f"call={pq.call_id}) - run ended mid-question",
-        })
     except model_client.ModelCancelled:
         # Stop mid-call (#389): the turn ends as a user stop, not a
         # failure — no "turn failed" row, no queue autosend (a hard Stop

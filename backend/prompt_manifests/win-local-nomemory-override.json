@@ -126,21 +126,6 @@
       "sha256": "bfa81deeea6cadb3171b590b40b651981833d95baf5f7dcaf5b2e9ec7b2e0641"
     },
     {
-      "name": "set_followup",
-      "bytes": 1137,
-      "sha256": "b0bd3c8d88c7d07718b70d3cb6f71c80770a9951dc7d53378244c65be1004987"
-    },
-    {
-      "name": "list_timers",
-      "bytes": 285,
-      "sha256": "bfe57c44193c76a482393548a01f1f5e88dee69ab4b2cca426b8c8e1425eeea8"
-    },
-    {
-      "name": "cancel_timer",
-      "bytes": 426,
-      "sha256": "fa270a48e1a04c4ed050cf3a2c3898cf8596a68beeabbd11dde3da7aef8fb100"
-    },
-    {
       "name": "sandbox_test",
       "bytes": 657,
       "sha256": "8bfd3aac420d263df924e7aa066427d5d7e0bc2801868191467b98f4dba1b142"

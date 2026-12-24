@@ -53,7 +53,6 @@ import {
   type ScheduledAgent,
   type AgentScheduleType,
   type AgentBody,
-  type AgentEnabledBody,
   type AgentInstruction,
   uploadAttachment,
   transcribeStatus,
@@ -118,7 +117,7 @@ import { IS_LAN_PAGE } from './lanPairGate'
 import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconnect, hubOnAck, hubWakeSettled, remoteHubKey } from './runHub'
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
-import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, tapeHasParkedStop, tapeOutcomeIsPark, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
+import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 import { useTts, splitSentences, liveProse, spokenLine, setKokoroShaping } from './speech'
@@ -931,16 +930,6 @@ export function tapeChunkForEvent(ev: AgentEvent, elapsed?: string): string | nu
   return null
 }
 
-/** #1316: a live `stopped` event frame is the park's own stop - the
- *  structured `"parked": true` flag (#1295) decides, the reason
- *  substring is the older-backend fallback (mirrors store.ts's
- *  stoppedIsPark; components.tsx frames arrive typed, so the
- *  type check is the caller's). */
-function stoppedIsParkFrame(ev: { parked?: unknown; reason?: unknown }): boolean {
-  if (ev.parked === true || ev.parked === 'true') return true
-  return String(ev.reason ?? '').includes('parked')
-}
-
 /** Drain one tape response into the telemetry tape store and the ask_user
  *  card lane - the SAME writes AgentChatLiveFollow's poll and the live
  *  mirror make, from the catch-up source instead of the live socket.
@@ -968,12 +957,6 @@ export function drainTapeEvents(
   onClaimOnly?: (seq: number) => void,
 ): void {
   const st = useAgent.getState()
-  // #1288 review round 3 (CodeRabbit, thread 8): a parked stop's done
-  // tail is the park's own sequence end, not a cancellation - the
-  // durable parked row is the truth, so the terminal clear that follows
-  // a parked stop in the SAME window must not wipe the card (the
-  // window scan is the same one the send/reconcile closures use).
-  const parkedStopWindow = tapeHasParkedStop(events)
   for (const ev of events) {
     const seq = typeof ev.tape_seq === 'number' ? ev.tape_seq : undefined
     if (seq !== undefined && liveDeliveredThrough && seq <= liveDeliveredThrough()) {
@@ -1004,10 +987,8 @@ export function drainTapeEvents(
       // chunk lands on the tape.
       const chunk = tapeChunkForEvent(ev as AgentEvent)
       if (chunk) st.appendTape(convKey, chunk)
-      if (syncQuestions && !(parkedStopWindow && ev.type === 'done')) {
-        st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
-        st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
-      }
+      if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+      if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
       continue
     }
     if (seq !== undefined && onSeq && !onSeq(seq)) {
@@ -1015,10 +996,8 @@ export function drainTapeEvents(
     }
     const chunk = tapeChunkForEvent(ev as AgentEvent)
     if (chunk) st.appendTape(convKey, chunk)
-    if (syncQuestions && !(parkedStopWindow && ev.type === 'done')) {
-      st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
-      st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
-    }
+    if (syncQuestions) st.syncTapeQuestion(tapeQuestionAction(ev as AgentEvent, convKey))
+    if (syncQuestions) st.syncTapeGate(gateActionForEvent(ev as AgentEvent, convKey))
   }
 }
 
@@ -2628,11 +2607,6 @@ export function ImageLightbox() {
               : undefined
           }
           onPointerDown={(e) => {
-            // Non-primary buttons do nothing here (#1289): the scrim and the
-            // stage wrapper guard the same way, so a right-click's pointer-down
-            // flows through to the scrim's onContextMenu instead of zooming
-            // the image or arming a pan drag under the menu.
-            if (e.button !== 0) return
             e.stopPropagation()
             if (!zoomed) {
               setZoom(1)
@@ -3524,12 +3498,6 @@ export function RemoteTranscriptDialog({
     // keeps its seat).
     let recoveredGateCallId: string | null = null
     const openedQuestionCallIds = new Set<string>()
-    // #1263 review round 2 (CodeRabbit): the remote park ends the run
-    // with `stopped` (park reason) THEN `done` - the closure sweep must
-    // not treat the done tail as a cancellation and wipe the parked
-    // card the tape recovery restored. Set when a terminal read sees a
-    // parked stop frame in its window.
-    let remoteParkedStop = false
     const workspace = remoteConversationWorkspace ?? ""
     useAgent.setState((s) => ({
       messagesByConv: {
@@ -3544,7 +3512,7 @@ export function RemoteTranscriptDialog({
     useAgent.getState().setStatus(remoteKey, 'thinking')
     setComposerText('')
     const ac = new AbortController()
-    const applyEvent = (ev: { type: string; text?: string; say?: string; name?: string; result?: unknown; args?: unknown; call_id?: string; parked?: boolean; reason?: string }) => {
+    const applyEvent = (ev: { type: string; text?: string; say?: string; name?: string; result?: unknown; args?: unknown; call_id?: string }) => {
       if (ev.type === 'text' && ev.text) {
         useAgent.getState().appendTextDelta(remoteKey, asstId, ev.text)
       } else if (ev.type === 'say') {
@@ -3675,14 +3643,6 @@ export function RemoteTranscriptDialog({
         // fires on it. The tap-era remote_turn_closed / overflow
         // markers are gone with the tap.
         turnClosedCleanly = true
-        // #1288 review round 3 (CodeRabbit, thread 8): a PARKED stop is
-        // not a cancellation - the durable parked row is the truth, so
-        // the closure sweep below must not wipe the card. The live
-        // terminal frame carries the park reason itself (the tape-
-        // recovery path sets the same flag from its window scan).
-        if (ev.type === 'stopped' && stoppedIsParkFrame(ev)) {
-          remoteParkedStop = true
-        }
         // #1229 review round 18 (CodeRabbit major): the CONFIRMED terminal event
         // releases this send's seat directly and settles the status - with the
         // dialog unmounted the wait loop is gone; the store must not strand at
@@ -3883,14 +3843,6 @@ export function RemoteTranscriptDialog({
                 }
                 recoveredFromTape = true
                 turnClosedCleanly = true
-                // #1288 review round 3 (CodeRabbit, thread 8): a hub drop
-                // can miss the parked `stopped` frame but still read the
-                // tape - the window scan (and the recorded outcome) keep
-                // the closure sweep from wiping the parked card.
-                if (tapeHasParkedStop(tape?.events)
-                    || tapeOutcomeIsPark(tape?.outcome as { type?: string; parked?: boolean; reason?: string } | null | undefined)) {
-                  remoteParkedStop = true
-                }
                 reconciling = false
                 hubDroppedDuringSend = false
                 window.clearInterval(check)
@@ -4069,10 +4021,6 @@ export function RemoteTranscriptDialog({
                     // the (incomplete) live buffer.
                     recoveredFromTape = true
                     turnClosedCleanly = true
-                    // #1263 review round 2: a parked stop in the terminal
-                    // window keeps the restored card (the done tail that
-                    // follows is the park's own sequence end).
-                    if (tapeHasParkedStop(tape?.events)) remoteParkedStop = true
                   })
                   // #1229 review round 6: a failed fetch keeps the wait
                   // alive - the recovery cadence fires again instead of
@@ -4092,11 +4040,7 @@ export function RemoteTranscriptDialog({
       // send opened): a live question of a newer turn (a different call
       // id) survives; an answered card (deleted from the set on
       // tool_result delivery) is a no-op.
-      // #1263 review round 2 (CodeRabbit): a PARKED terminal stop is not
-      // a retirement - the remote park's stopped(park)+done sequence
-      // ends the run with the durable parked row as the truth, so the
-      // restored card and gate survive the closure sweep.
-      if (turnClosedCleanly && !remoteParkedStop && openedQuestionCallIds.size > 0) {
+      if (turnClosedCleanly && openedQuestionCallIds.size > 0) {
         useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && openedQuestionCallIds.has(q.callId) ? null : q))
       }
       // #1229 review round 16: a gate card the recovery installed
@@ -4104,7 +4048,7 @@ export function RemoteTranscriptDialog({
       // #1245 round 21 (CodeRabbit minor): the retire runs whenever a
       // recovered card exists - a gate-only run (no question lanes
       // opened) must not strand it behind the question-set block.
-      if (turnClosedCleanly && !remoteParkedStop && recoveredGateCallId !== null) {
+      if (turnClosedCleanly && recoveredGateCallId !== null) {
         useAgent.getState().setPendingApproval((a) => (a && a.convKey === remoteKey && a.callId === recoveredGateCallId ? null : a))
         useAgent.getState().setPendingPlanApproval((pl) => (pl && pl.convKey === remoteKey && pl.callId === recoveredGateCallId ? null : pl))
         recoveredGateCallId = null
@@ -4673,23 +4617,8 @@ export function ConversationList({
   const runAgentOnce = (c: { id: number }) => {
     const a = agentByConv.get(c.id)
     if (!a) return
-    // #1314: the restored v1 direct fire. A queued press (agent mid-turn)
-    // postponed the fire ~60s - say so instead of letting it look lost.
     runAgentNow(a.id, { oneShot: a.enabled === false })
-      .then((res) => {
-        if (res?.queued) {
-          // #1319 review: a paused agent's queued one-shot is owed and
-          // picked up by the scheduler tick when the turn ends - never
-          // claim "starts when it finishes" for a paused schedule.
-          setNotice({
-            title: `"${a.name}" queued`,
-            message: res.paused
-              ? 'The agent is mid-turn - the paused agent\u2019s run stays queued and the scheduler picks it up when the turn ends.'
-              : 'The agent is mid-turn - the run is queued and starts when it finishes.',
-          })
-        }
-        return refreshAgents()
-      })
+      .then(() => refreshAgents())
       .catch((e) =>
         setNotice({
           title: `Could not run "${a.name}"`,
@@ -5658,14 +5587,10 @@ export function ModelOptions({
           ))}
         </optgroup>
       ))}
-      {/* value isn't in any group (provider down / removed): keep it visible+selectable.
-          #1264 review: the guard matches the COMPLETE provider::model pair - a stored
-          'old::shared' pin must stay offered even when another provider lists 'shared',
-          or the selector shows Auto while save still sends the old pin. */}
-      {value !== '' &&
-        !Object.entries(byProvider).some(([name, pm]) => pm.models.includes(modelId) && `${name}::${modelId}` === value) && (
-          <option value={value}>{modelId}</option>
-        )}
+      {/* value isn't in any group (provider down / removed): keep it visible+selectable */}
+      {value !== '' && !Object.values(byProvider).some((pm) => pm.models.includes(modelId)) && (
+        <option value={value}>{modelId}</option>
+      )}
       {Object.keys(byProvider).length === 0 && (
         <option value={value}>No provider configured — open Settings</option>
       )}
@@ -6249,18 +6174,8 @@ export function AgentForm({
   const [weekday, setWeekday] = useState(String(agent?.schedule_spec?.weekday ?? 0))
   const [model, setModel] = useState(agent?.model ?? '')
   const [effort, setEffort] = useState(agent?.effort ?? '')
-  // #1264: the agent's pinned sub-agent scope (ADR-0018: COMPLETE
-  // "provider::model" or EMPTY = auto). The editor exposes the selector;
-  // the API already accepts the field.
-  const [subagentModel, setSubagentModel] = useState(agent?.subagent_model ?? '')
-  // #1264 review: the draft only owns the pin once the user touches the
-  // selector. An untouched save sends the LIVE stored pin (the record may
-  // have been refreshed while the form stayed open), never the mount copy.
-  const [subagentTouched, setSubagentTouched] = useState(false)
   const [notify, setNotify] = useState(agent?.notify_on_success ?? false)
   const [enabled, setEnabled] = useState(agent?.enabled ?? true)
-  // #1314: the goal left the created surface with the v1 restoration -
-  // the editor has no goal field (the row's goal columns are dead data).
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   // Model list across every configured provider, grouped per provider for the
@@ -6340,19 +6255,14 @@ export function AgentForm({
               : { weekday: parseInt(weekday, 10) || 0, time },
         model: model.trim(),
         effort,
-        // #1264: the editor's sub-agent selector writes the stored scope
-        // (#383's preserve-on-edit placeholder is gone). The backend
-        // qualifies a bare id at the write (complete-or-empty, ADR-0018).
-        // Untouched selector: send the live record's pin - a refresh while
-        // the form was open must not reverse a newer routing decision.
-        subagent_model: (subagentTouched ? subagentModel : agent?.subagent_model ?? '').trim(),
+        // #383: the editor form has no sub-agent field yet — an edit
+        // preserves the agent's stored scope (AgentBody requires it).
+        subagent_model: agent?.subagent_model ?? '',
         // #1139: no approval-policy / voice / memory / retention /
         // ask-user knobs — v1 fires as a fixed profile; sending the old
         // fields would 400 (the API forbids extra fields).
         notify_on_success: notify,
         enabled,
-        // #1314: no goal in the body - the field left AgentBody with the
-        // v1 restoration; sending it would 400 (extra=forbid).
       }
       const saved = agent ? await updateAgent(agent.id, body) : await addAgent(body)
       await refreshAgents()
@@ -6390,8 +6300,6 @@ export function AgentForm({
           onChange={(e) => setPrompt(e.target.value)}
         />
       </label>
-      {/* #1314: the Goal field left the editor with the v1 restoration -
-          the created surface fires as the #1139 fixed profile. */}
       <div className="flex flex-wrap items-end gap-2">
         <label>
           <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Schedule</span>
@@ -6503,33 +6411,6 @@ export function AgentForm({
             ))}
           </select>
         </label>
-        {/* #1264: the sub-agent selector rides the same surface (grill
-            ruling 2: the agent editor form only; the row keeps its single
-            inline model dropdown). Writes are complete "provider::model"
-            or '' = sub-agent: auto (ADR-0018). No save-time validation:
-            a dead pin fails loudly at fire, never silently (#1264 grill
-            ruling 3), so the stored value stays visible via ModelOptions'
-            orphan branch even when no provider hosts it. */}
-        <label>
-          <span className="mb-0.5 block text-[10px] uppercase tracking-wider text-zinc-500">Sub-agent</span>
-          <select
-            className={agentInputCls}
-            value={subagentModel}
-            onChange={(e) => {
-              setSubagentModel(e.target.value)
-              setSubagentTouched(true)
-            }}
-            aria-label="Sub-agent model override"
-            title={
-              subagentModel
-                ? `Sub-agents this agent spawns run at ${subagentModel}.`
-                : SUBAGENT_SCOPE_HINT
-            }
-          >
-            <option value="">{SUBAGENT_AUTO_LABEL}</option>
-            <ModelOptions byProvider={byProvider} value={subagentModel} />
-          </select>
-        </label>
       </div>
       <div className="flex flex-wrap gap-4 text-[11px] text-zinc-400">
         <label className="flex items-center gap-1.5">
@@ -6576,7 +6457,7 @@ const AGENT_DLG_OVERLAY =
 /** The agents dialogue for one workspace: list of that workspace's agents +
  *  "New agent", each with run-now / pause / edit / delete (delete removes the
  *  pinned chat after a confirm). */
-export function AgentsDialog({
+function AgentsDialog({
   wsPath,
   editAgentId,
   onClose,
@@ -6633,21 +6514,7 @@ export function AgentsDialog({
       // #199: same semantics as the sidebar's bolt — enabled agents get the
       // schedule-advancing "run now"; paused agents get a one-shot fire that
       // leaves the schedule parked.
-      // #1314: the restored v1 direct fire - a queued press postponed the
-      // fire ~60s; the toast names it so the press never looks lost.
-      const res = await runAgentNow(a.id, {
-        oneShot: a.enabled === false,
-      })
-      if (res?.queued) {
-        // #1319 review: same paused-agent wording as the sidebar bolt.
-        pushToast({
-          kind: 'info',
-          title: `"${a.name}" queued`,
-          body: res.paused
-            ? 'The agent is mid-turn - the paused agent\u2019s run stays queued and the scheduler picks it up when the turn ends.'
-            : 'The agent is mid-turn - the run is queued and starts when it finishes.',
-        })
-      }
+      await runAgentNow(a.id, { oneShot: a.enabled === false })
       await refreshAgents()
     } catch (e) {
       pushToast({ kind: 'error', title: `Could not run "${a.name}"`, body: String((e as { message?: string }).message ?? e) })
@@ -6673,7 +6540,7 @@ export function AgentsDialog({
     if (value === a.model || savingModelId) return
     setSavingModelId(a.id)
     try {
-      await updateAgentModelEffort(a.id, value, a.effort, a.subagent_model)
+      await updateAgentModelEffort(a.id, value, a.effort)
       await refreshAgents()
     } catch (e) {
       pushToast({ kind: 'error', title: `Could not change model for "${a.name}"`, body: String((e as { message?: string }).message ?? e) })
@@ -6722,12 +6589,9 @@ export function AgentsDialog({
                     </span>
                     <span className="truncate font-mono text-xs text-zinc-200">{a.name}</span>
                     <span className="flex-1 truncate font-mono text-[10px] text-zinc-600">
-                      {/* #1139: schedule, model and effort only — the
-                          approval policy (and the old say_mode piece) are
-                          gone. #1264: the effort pick rides the label;
-                          empty effort shows nothing extra (inherits). */}
+                      {/* #1139: schedule and model only — the approval
+                          policy (and the old say_mode piece) are gone. */}
                       {a.schedule_text} · <span title={a.model || 'default (inherit active model)'}>{rowModelLabel(a)}</span>
-                      {a.effort ? ` · ${a.effort === 'off' ? 'Off' : a.effort.charAt(0).toUpperCase() + a.effort.slice(1)}` : ''}
                       {a.next_fire_at && a.enabled ? ` · next ${relTime(a.next_fire_at)}` : ''}
                     </span>
                   </div>
@@ -6821,11 +6685,7 @@ export function AgentsDialog({
 }
 
 /** Shared helpers for dialog rows (kept tiny on purpose). */
-/** #1291 review: the pause/resume payload is ENABLED-only. #1314: the
- *  goal left the body with the v1 restoration, so this is now the same
- *  field set as the full write. The full-record write stays in the edit
- *  form only. */
-function agentToBody(a: ScheduledAgent, enabled: boolean): AgentEnabledBody {
+function agentToBody(a: ScheduledAgent, enabled: boolean): AgentBody {
   return {
     workspace: a.workspace || '',
     name: a.name,
@@ -7278,15 +7138,9 @@ export function RunHubMirror() {
         // round 14, "Clear stale errors when reconciling a later
         // successful run" - a viewer who MISSED this terminal frame
         // must not keep the strip through the next run.)
-        // #1263 review (CodeRabbit): a PARKED stop keeps the cards -
-        // the durable parked row is the truth (mirrors the tape lane's
-        // parked-stop guard); only a genuine terminal clears here.
-        const mirrorParkedStop = ev.type === 'stopped' && stoppedIsParkFrame(ev)
-        if (!mirrorParkedStop) {
-          st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
-          st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
-          st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
-        }
+        st.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+        st.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+        st.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
         // Reset the run-local placeholder BEFORE the reload: loadHistory
         // replaces the temporary row with the persisted ones, so a later
         // run in the same conversation must open a NEW row - streaming
@@ -7817,12 +7671,7 @@ export function RunHubMirror() {
             // landing time.
             const qReadAt = readStartedAt
             const questionSnapshotStale = (useAgent.getState().questionLaneAt[key] ?? 0) > qReadAt
-            // #1316 (recurrence): the clear rides the SAME stale guard as
-            // the replace. A read that began before this client's last
-            // question-lane write must not retire a newer live card - the
-            // comment above the guard has always said "skip both the
-            // replace and the clear", but the clear branch ran unguarded.
-            if (pq === null && !questionSnapshotStale) {
+            if (pq === null) {
               st2.setPendingQuestion((q) => q?.convKey === key ? null : q)
             }
             if (pq && typeof pq.call_id === 'string' && pq.call_id) {
@@ -7919,22 +7768,9 @@ export function RunHubMirror() {
             // handler runs). A mirror that missed the decision AND the
             // terminal frame must not keep showing a gate for a
             // finished run.
-            // #1263 review round 2 (CodeRabbit): a PARKED stop is not a
-            // retirement - the terminal event window carries the park's
-            // stopped frame, and the durable parked row is the truth:
-            // the cards survive (the tape hydration restored them).
-            // #1288 review round 3 (CodeRabbit, thread 8): the event
-            // SLICE can be empty when the cursor has passed the parked
-            // stop - the outcome (or the stopped frame's reason) still
-            // identifies the park, so the guard consults both.
-            const outcomeParked = tapeOutcomeIsPark(
-              outcome as { type?: string; parked?: boolean; reason?: string } | null | undefined,
-            )
-            if (!tapeHasParkedStop(events) && !outcomeParked) {
-              st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
-              st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
-              st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
-            }
+            st2.setPendingQuestion((q) => (q && q.convKey === key ? null : q))
+            st2.setPendingApproval((a) => (a && a.convKey === key ? null : a))
+            st2.setPendingPlanApproval((p) => (p && p.convKey === key ? null : p))
             // #1182 review round 14: the finished verdict's load carries
             // the release - the run ended, the persisted rows replace
             // the mirrored tail, and the marker prune below follows.
@@ -8050,19 +7886,7 @@ export function AgentChatLiveFollow() {
       drainSharedTape(key, res.events, after)
       // Run over: the final pull must still have cleared any card the run
       // left behind (the tape's closing events do this; belt-and-braces).
-      // #1288 review round 3 (CodeRabbit, thread 8): a PARKED stop is not
-      // a retirement - the tape's terminal window carries the park, and
-      // the durable parked row is the truth (the same guard the
-      // finished-run reconciliation uses).
-      // #1288 review round 4 (CodeRabbit, thread 8 follow-up): the
-      // cursor may already be PAST the parked stop, so the event slice
-      // can be empty while the tape's terminal `outcome` still
-      // identifies the park - the guard consults the outcome too (the
-      // finished-run reconcile uses the same pair).
-      const outcomeParked = tapeOutcomeIsPark(
-        res.outcome as { type?: string; parked?: boolean; reason?: string } | null | undefined,
-      )
-      if (!res.running && !tapeHasParkedStop(res.events) && !outcomeParked) {
+      if (!res.running) {
         useAgent.getState().setPendingQuestion((q) =>
           q && q.convKey === String(conversationId) ? null : q,
         )
@@ -9149,7 +8973,7 @@ export function ChatScopePickers() {
     }
     setSavingModel(true)
     const write = isAgentChat
-      ? updateAgentModelEffort(owner.id, newModel, nextEffort, owner.subagent_model)
+      ? updateAgentModelEffort(owner.id, newModel, nextEffort)
       : updateConversation(conversationId, { model: newModel, effort: nextEffort })
     write
       .then(() => {
@@ -9190,7 +9014,7 @@ export function ChatScopePickers() {
     }
     setSavingEffort(true)
     const write = isAgentChat
-      ? updateAgentModelEffort(owner.id, model, e, owner.subagent_model)
+      ? updateAgentModelEffort(owner.id, model, e)
       : updateConversation(conversationId, { effort: e })
     write
       .then(() => {
@@ -11359,17 +11183,9 @@ export function Composer({
       setSteerFlag(bufKey, false)
       appendTextDelta(bufKey, curId, '\n[stopped]')
       settleSubAgents(bufKey, curId)
-      // #1263 review (CodeRabbit): a `stopped` whose reason says the run
-      // PARKED a question is not a cancellation - the durable parked row
-      // is the truth and the card must survive the terminal frame (the
-      // tape's durable hydration restores it on the next poll). Only a
-      // genuine stop/cancel clears the cards here.
-      const parkedStop = stoppedIsParkFrame(ev)
-      if (!parkedStop) {
-        setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
-        setPendingApproval((a) => (a && a.convKey === bufKey ? null : a))
-        setPendingPlanApproval((p) => (p && p.convKey === bufKey ? null : p))
-      }
+      setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
+      setPendingApproval((a) => (a && a.convKey === bufKey ? null : a))
+      setPendingPlanApproval((p) => (p && p.convKey === bufKey ? null : p))
       // Hard Stop holds the queue (#7): the queued echoes stay in the
       // transcript marked queued until the user sends or discards them.
       // No count state - the pill renders from queueEchoByConv.
@@ -11494,27 +11310,9 @@ export function Composer({
    *  the recovery must treat it as a terminal read instead of draining an
    *  empty tail off a finished run. */
   const tapeResponseIsTerminal = (
-    res: {
-      running?: boolean
-      outcome?: { type?: string; parked?: boolean; reason?: string } | null
-      events?: AgentTapeEvent[]
-    },
+    res: { running?: boolean; outcome?: { type?: string } | null },
   ): boolean =>
     res.running === false ||
-    // #1316 (recurrence): a PARKED stop is the park's own terminal
-    // truth - the run ended mid-question. Without this, a snapshot read
-    // mid-park (registration already dropped, running flag not yet
-    // cleared by the run's finally) read as NON-terminal and the live
-    // branch's pq-null clear wiped the card; the terminal branch takes
-    // the parked window's durable-row restoration instead. Mirrors the
-    // mirror lane's outcomeParked guard (tapeOutcomeIsPark + the
-    // parked-stop window scan). The window scan reads EVERY event the
-    // response carries - a resume cursor past the parked stop leaves
-    // the slice empty, which is why the scan is conservative here (the
-    // mirror lane's narrower window exists because IT tracks the
-    // terminal position separately).
-    tapeOutcomeIsPark(res.outcome) ||
-    tapeHasParkedStop(res.events ?? []) ||
     res.outcome?.type === 'done' ||
     res.outcome?.type === 'stopped' ||
     res.outcome?.type === 'error'
@@ -11615,16 +11413,6 @@ export function Composer({
         // the #1182 mid-run subscriber contract).
         const pq = res.pending_question
         const existing = useAgent.getState().pendingQuestions[key]
-        // #1316 (recurrence): the clear rides the stale guard here too.
-        // A park's snapshot carries the registration while the run is
-        // live; the poll can land its response AFTER the run parked
-        // (registration dropped instantly on the park - #1263 contract
-        // - and the durable-row hydration only runs on a read taken
-        // after the park). Such a read reports pq null for a question
-        // that is still parked: without the guard this lane wiped the
-        // card the live tool_start had installed - the third
-        // "card disappears immediately" surface (the reconcile's clear
-        // is guarded; this one was not).
         // #1229 review round 16 (bot additional comment, 3444): a
         // snapshot read that began BEFORE this client's last
         // question-lane write is stale - it must not replace or clear
@@ -11641,13 +11429,6 @@ export function Composer({
         } else if (existing && !questionSnapshotStale) {
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === key ? null : q))
         }
-        // #1316 (recurrence): a snapshot whose window carries the
-        // park's own stopped frame reads TERMINAL (tapeResponseIsTerminal
-        // scans the events) - the mid-park read routes to the terminal
-        // branch above, where the drain's parked-window guard and the
-        // parked-stop guards own the card. A restoration block here was
-        // unreachable: this branch runs only when the window scan is
-        // false (#1320 review, Minor).
         // #1229 review round 16: the pending APPROVAL/PLAN gate hydrates
         // its own lane - a missed approval_request left the run parked
         // with no card to answer (the finding's scenario). Installs carry
@@ -11794,21 +11575,9 @@ export function Composer({
       // gate card recovered for it retires with it. Recency-scoped:
       // a card installed AFTER this read began belongs to a successor
       // run and survives (a live card without a stamp counts newer).
-      // #1263 review (CodeRabbit): a PARKED stop is not a retirement -
-      // the durable parked row is the truth and the tape hydration
-      // above restored the card; the clear must not wipe it.
       const st = useAgent.getState()
-      // #1263 review round 2 (CodeRabbit): the outcome alone is not the
-      // whole window - a remote-style stopped+done tail ends on `done`,
-      // so the terminal event window is checked too.
-      const parkedStop = String(
-        (res.outcome as { reason?: string } | null | undefined)?.reason ?? '',
-      ).includes('parked')
-        || tapeHasParkedStop(res.events)
-      if (!parkedStop) {
-        st.setPendingApproval((a) => (a && a.convKey === key && (a.openedAt ?? Infinity) <= resReadAt ? null : a))
-        st.setPendingPlanApproval((pl) => (pl && pl.convKey === key && (pl.openedAt ?? Infinity) <= resReadAt ? null : pl))
-      }
+      st.setPendingApproval((a) => (a && a.convKey === key && (a.openedAt ?? Infinity) <= resReadAt ? null : a))
+      st.setPendingPlanApproval((pl) => (pl && pl.convKey === key && (pl.openedAt ?? Infinity) <= resReadAt ? null : pl))
       // #1245 (CodeRabbit): the question-lane clear runs AFTER the
       // drain - the drain can replay a missed ask frame and
       // syncTapeQuestion would reinstall a card the live done
@@ -11817,14 +11586,7 @@ export function Composer({
       // #1245 (CodeRabbit review): identity-scoped - the clear retires
       // only the identity the drain left behind (drainedQuestionCallId);
       // a successor's card installed during the history reads survives.
-      // #1288 review round 3 (CodeRabbit, thread 8): the parked-stop
-      // guard covers this lane too - the identity clear is belt-and-
-      // braces for the parkedStop check above (the park's own
-      // registration is already dropped, so the identity cannot match a
-      // parked card, but the guard keeps the invariant local).
-      if (!parkedStop) {
-        st.setPendingQuestion((q) => (q && q.convKey === key && q.callId === drainedQuestionCallId ? null : q))
-      }
+      st.setPendingQuestion((q) => (q && q.convKey === key && q.callId === drainedQuestionCallId ? null : q))
       // #1229 review round 16 (CodeRabbit, components.tsx:10765): apply
       // the terminal OUTCOME the missed frames carried - a fatal error
       // missed live still restores its message and the Resume action
@@ -12277,10 +12039,7 @@ export function Composer({
       flushTextBufferSafe(bufKey)
       if (useAgent.getState().statusByConv[bufKey] !== 'error') setStatus(bufKey, 'idle')
     } catch (e) {
-      // #1316: the send path's EXIT (POST failure, wait throw) is not a
-      // terminal frame - it must never retire a live parked card (the
-      // durable row is the truth; the terminal reconcile retires a dead
-      // card scoped to the drained identity).
+      setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
       if ((e as Error).name === 'AbortError') {
         flushTextBufferSafe(bufKey)
         setStatus(bufKey, 'idle')
@@ -12432,9 +12191,7 @@ export function Composer({
       flushTextBufferSafe(bufKey)
       if (useAgent.getState().statusByConv[bufKey] !== 'error') setStatus(bufKey, 'idle')
     } catch (e) {
-      // #1316: the send path's EXIT is not a terminal frame - it must
-      // never retire a live parked card (the durable row is the truth;
-      // the terminal reconcile retires a dead card). Mirrors send().
+      setPendingQuestion((q) => (q && q.convKey === bufKey ? null : q))
       if ((e as Error).name === 'AbortError') {
         flushTextBufferSafe(bufKey)
         setStatus(bufKey, 'idle')

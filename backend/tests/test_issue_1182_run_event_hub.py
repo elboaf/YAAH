@@ -32,43 +32,6 @@ from backend.main import app
 CONV = 4242
 
 
-async def _drain_one_event(agent_id: str, payload: str = "do the thing"):
-    """#1261: the spine's drain replaces _run_and_settle - one queued
-    event, one drain pass (the tape contracts under test are unchanged)."""
-    from backend.db.database import add_agent_event, create_agent
-
-    # The agent's conversation must exist (FK) under the test's CONV id:
-    # create_conversation mints its own id, so insert the row directly.
-    from backend.db.database import get_conversation, open_db
-
-    if await get_conversation(CONV) is None:
-        async with open_db() as db:
-            await db.execute(
-                "INSERT INTO conversations (id, title, chat_type) VALUES (?, ?, 'agent')",
-                (CONV, "tape chat"),
-            )
-            await db.commit()
-    # A previous test in the same DB may have left the agent row behind.
-    async with open_db() as db:
-        await db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
-        await db.commit()
-    await create_agent({
-        "id": agent_id,
-        "workspace": "",
-        "name": "tape agent",
-        "prompt": "do the thing",
-        "schedule_type": "interval",
-        "schedule_spec": "{}",
-        "enabled": 1,
-        "conversation_id": CONV,
-    })
-    await add_agent_event("run_now", f"run_now:{agent_id}:1", agent_id, payload)
-    from backend.agent import scheduler as scheduler_mod
-
-    await scheduler_mod.drain_agent(agent_id)
-
-
-
 @pytest.fixture(autouse=True)
 def _clean_hub():
     hub.reset()
@@ -796,7 +759,10 @@ def test_scheduled_fire_records_each_event_once(monkeypatch):
     async def fire():
         # The REAL _run_and_settle: re-stamps the buffer, relays the
         # run_agent stream through _tape_append, settles in the finally.
-        await _drain_one_event("one-shot-1", "do the thing")
+        await scheduler_mod._run_and_settle(
+            "one-shot-1", CONV, "do the thing", "", "default", "medium",
+            one_shot=True,
+        )
 
     scheduler_mod._tape_buffers.pop(CONV, None)
     try:
@@ -838,7 +804,10 @@ async def test_interactive_run_after_a_scheduled_fire_records_its_events(monkeyp
     scheduler_mod._tape_buffers.pop(CONV, None)
     try:
         # 1. A scheduled fire runs and completes: its buffer settles.
-        await _drain_one_event("one-shot-1", "do the thing")
+        await scheduler_mod._run_and_settle(
+            "one-shot-1", CONV, "do the thing", "", "default", "medium",
+            one_shot=True,
+        )
         fire_snap = scheduler_mod.tape_snapshot(CONV)
         assert [ev["type"] for ev in fire_snap["events"]] == ["text", "done"]
         assert fire_snap["running"] is False
@@ -991,7 +960,10 @@ async def test_second_run_in_a_conversation_is_not_starved_by_a_stale_offset(mon
     scheduler_mod._tape_buffers.pop(CONV, None)
     try:
         # 1. First scheduled fire: two events, seq ends at 2.
-        await _drain_one_event("one-shot-1", "do the thing")
+        await scheduler_mod._run_and_settle(
+            "one-shot-1", CONV, "do the thing", "", "default", "medium",
+            one_shot=True,
+        )
         first = scheduler_mod.tape_snapshot(CONV)
         # The fake yields text+done per fire.
         assert first["offset"] == 2
@@ -999,7 +971,10 @@ async def test_second_run_in_a_conversation_is_not_starved_by_a_stale_offset(mon
 
         # 2. A SECOND scheduled fire re-stamps the buffer but CONTINUES
         #    the sequence: the fresh events are indexed from 3, not 0.
-        await _drain_one_event("one-shot-2", "do the thing again")
+        await scheduler_mod._run_and_settle(
+            "one-shot-2", CONV, "do the thing again", "", "default", "medium",
+            one_shot=True,
+        )
         second = scheduler_mod.tape_snapshot(CONV)
         assert second["offset"] == 4
         # #1182 round 14: every served event rides its cumulative tape
@@ -1502,7 +1477,10 @@ async def test_refused_fire_never_touches_the_winning_runs_buffer(monkeypatch):
         }
         agent_loop._running_convs.add(CONV)
         try:
-            await _drain_one_event("one-shot-refused", "do the thing")
+            await scheduler_mod._run_and_settle(
+                "one-shot-refused", CONV, "do the thing", "", "default",
+                "medium", one_shot=True,
+            )
         finally:
             agent_loop._running_convs.discard(CONV)
         buf = scheduler_mod._tape_buffers.get(CONV)
@@ -1545,72 +1523,47 @@ async def test_fire_racing_a_late_claim_never_stamps_over_the_winner(monkeypatch
     from backend.agent import loop as agent_loop
     from backend.agent import scheduler as scheduler_mod
 
-    # THE RACE WINDOW (#1261 shape, injected at the stamp boundary
-    # per the review round): the drain's busy check passed (the
-    # conversation was unclaimed), then the interactive run claimed the
-    # conversation during the drain's awaits - AFTER the busy check and
-    # BEFORE the locked stamp step. The claim is injected through an
-    # awaited drain dependency that sits exactly in that window
-    # (_drain_prompt, awaited after the claim and before the stamp), so
-    # the re-check inside the locked stamp step genuinely sees a claimed,
-    # UNBUFFERED conversation - not a claim the fake run_agent adds
-    # after the stamp already passed.
-    real_drain_prompt = scheduler_mod._drain_prompt
-    claimed_once = {"done": False}
-
-    async def prompt_then_claim(agent, events):
-        # The interactive run's claim lands here - during the drain's
-        # await, after the busy check and before the stamp: claimed, but
-        # it has NOT rearmed its buffer yet.
-        if not claimed_once["done"]:
-            claimed_once["done"] = True
-            agent_loop._running_convs.add(CONV)
-        return await real_drain_prompt(agent, events)
-
     async def fake_run_agent(conversation_id, user_text, workspace, **kwargs):
-        # The REAL run_agent refuses a busy claim (kind=busy, fatal=False)
-        # when the conversation is already claimed - and the claim was
-        # injected above, during the drain's awaits. The drain's stream
-        # therefore ends in a refusal: it never executed, so the events
-        # stay pending and uncharged (the #1261 review refusal posture).
-        yield agent_loop._ndjson({
-            "type": "error",
-            "message": "a turn is already running in this conversation",
-            "fatal": False,
-            "kind": "busy",
-        })
+        # The interactive run's body: it claims + rearms INSIDE
+        # run_agent's successful-claim body (the real shape), and its
+        # tape tap (the real run_agent's body) records every event.
+        agent_loop._running_convs.add(CONV)
+        scheduler_mod.rearm_interactive_tape(CONV)
+        for ev in (
+            {"type": "thinking", "text": "interactive works"},
+            {"type": "done"},
+        ):
+            buf = scheduler_mod._tape_buffers.get(CONV)
+            if buf is not None and buf.get("owner") == "interactive":
+                scheduler_mod._tape_append(CONV, ev)
+            yield agent_loop._ndjson(ev)
 
-    # The drain reads run_agent from backend.agent.loop INSIDE the
-    # function body - patch the module attribute it reads.
+    # _run_and_settle imports run_agent from backend.agent.loop INSIDE
+    # the function body - patch the module attribute it reads.
     monkeypatch.setattr("backend.agent.loop.run_agent", fake_run_agent)
-    monkeypatch.setattr(
-        scheduler_mod, "_drain_prompt", prompt_then_claim
-    )
 
+    # THE RACE WINDOW: fire_agent's initial agent_is_running check
+    # passed, then it awaited (_patch / list_instructions); the
+    # interactive run claimed the conversation in that window. The
+    # claim is therefore ALREADY held when _run_and_settle reaches its
+    # stamp step - the re-check inside the locked step must see it.
+    agent_loop._running_convs.add(CONV)
     scheduler_mod._tape_buffers.pop(CONV, None)
     try:
-        await _drain_one_event("one-shot-race", "do the thing")
+        await scheduler_mod._run_and_settle(
+            "one-shot-race", CONV, "do the thing", "", "default",
+            "medium", one_shot=True,
+        )
         # Assert INSIDE the try (before any teardown path can run): the
-        # fire never stamped - the stamp's claim re-check saw the
-        # injected claim and skipped, so NO scheduled buffer was ever
-        # created (the buffer map holds nothing for this conversation).
-        # The run_agent fake yielded the busy refusal (the real shape for
-        # a claimed conversation), so the drain's refusal posture kept
-        # the event pending and uncharged.
-        assert scheduler_mod._tape_buffers.get(CONV) is None, (
-            "the fire must not stamp a scheduled buffer over a claimed "
-            "conversation"
-        )
-        from backend.db.database import get_agent_events
-
-        rows = await get_agent_events("one-shot-race")
-        assert rows, "the one-shot event must exist"
-        assert rows[0]["state"] == "pending", (
-            "a refused fire must NOT retire the event (it stays pending)"
-        )
-        assert rows[0]["attempts"] == 0, (
-            "a refused admission is not an attempt - the claim bump is returned"
-        )
+        # fire never stamped - the buffer is the interactive run's, its
+        # events recorded, and its sequence intact (no foreign re-stamp
+        # reset it). The fire's relay appended nothing and its finally
+        # settled nothing (stamped=False).
+        buf = scheduler_mod._tape_buffers.get(CONV)
+        assert buf is not None
+        assert buf["owner"] == "interactive"
+        assert [ev["type"] for ev in buf["events"]] == ["thinking", "done"]
+        assert buf["seq"] == 2
     finally:
         # The interactive run's own teardown is not running here (the
         # fake yields straight through run_agent's wrapper), so the
@@ -1707,7 +1660,10 @@ async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(mo
     }
     agent_loop._running_convs.discard(CONV)
     try:
-        await _drain_one_event("own-buffer-fire", "do the thing")
+        await scheduler_mod._run_and_settle(
+            "own-buffer-fire", CONV, "do the thing", "", "default",
+            "medium", one_shot=True,
+        )
         buf = scheduler_mod._tape_buffers.get(CONV)
         assert buf is not None
         assert len(claimed_buffers) == 1 and claimed_buffers[0] is buf
@@ -1976,52 +1932,3 @@ def test_tape_snapshot_carries_the_pending_approval_and_plan_gates():
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
         agent_loop.clear_pending_question(CONV)
-
-
-def test_tape_append_preserves_the_park_metadata():
-    """#1316 review (CodeRabbit, Major): the producer must not trim the
-    park mark away. The local loop's park frame carries "parked": True
-    plus a "question parked" reason (#1295); the remote driver's parks
-    carry the reason-only shape. The client's parked-stop predicates
-    (tapeHasParkedStop / tapeOutcomeIsPark) read exactly these fields
-    off the serialized snapshot - trimmed away, a real parked stop reads
-    as a cancellation and the terminal reconcile wipes the parked card
-    (#1316's bug shape through the tape path). The mark must survive in
-    BOTH the event window and the outcome (the same trimmed dict)."""
-    from backend.agent import scheduler as scheduler_mod
-
-    scheduler_mod._tape_buffers.pop(CONV, None)
-    try:
-        # The local loop's park frame (loop.py's ask_user park exit).
-        scheduler_mod._tape_append(CONV, {
-            "type": "tool_start", "name": "ask_user",
-            "call_id": "call-1", "args": {"question": "Which option?"},
-        })
-        scheduler_mod._tape_append(CONV, {
-            "type": "stopped",
-            "parked": True,
-            "reason": "question parked (conv=4242 call=call-1) - run ended mid-question",
-        })
-        snap = scheduler_mod.tape_snapshot(CONV)
-        stop = snap["events"][-1]
-        assert stop["parked"] is True
-        assert "question parked" in stop["reason"]
-        # The outcome is the same trimmed frame - the mark rides too.
-        assert snap["outcome"]["parked"] is True
-        assert "question parked" in snap["outcome"]["reason"]
-        # The remote driver's reason-only park shape rides the same fields.
-        scheduler_mod._tape_append(CONV, {
-            "type": "stopped", "reason": "question parked - run ended",
-        })
-        snap = scheduler_mod.tape_snapshot(CONV)
-        assert "question parked" in snap["outcome"]["reason"]
-        # A plain (non-park) stop stays clean: no fabricated flag.
-        scheduler_mod._tape_append(CONV, {
-            "type": "stopped", "reason": "cancelled by user",
-        })
-        snap = scheduler_mod.tape_snapshot(CONV)
-        assert snap["outcome"]["reason"] == "cancelled by user"
-        assert "parked" not in snap["outcome"]
-        assert "parked" not in snap["events"][-1]
-    finally:
-        scheduler_mod._tape_buffers.pop(CONV, None)

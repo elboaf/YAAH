@@ -125,10 +125,6 @@ describe('chat sub-agent scope picker (#383)', () => {
           workspace: '',
           name: 'nightly',
           prompt: 'p',
-
-          goal: '',
-
-          goal_completed: false,
           schedule_type: 'daily',
           schedule_spec: { time: '09:00' },
           schedule_text: 'daily at 09:00',
