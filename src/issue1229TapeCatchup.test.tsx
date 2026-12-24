@@ -1411,6 +1411,12 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
   // snapshot's window is the park's terminal truth - the response no
   // longer reads as non-terminal, and the terminal branch's parked-stop
   // guard keeps the card instead of clearing it.
+  // #1320 review (Minor): the history read is mocked BEFORE the release
+  // - unmocked, loadHistory threw on the undefined rows, the reconcile's
+  // catch returned false and the parked-stop guards never ran (the
+  // assertion passed on the drain's install alone). With the read
+  // mocked the mid-park read IS a complete terminal reconcile: it
+  // settles the run itself, and the card must survive THAT path.
   it('a mid-park snapshot (pq null, still live) keeps the parked card', async () => {
     render(<ChatPanel />)
     const { typeIntoComposer } = await import('./composer/testUtils')
@@ -1424,6 +1430,7 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
           tapeReleases.push(resolve)
         }) as never,
     )
+    vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
 
     const box = document.querySelector('[role="textbox"]') as HTMLElement
     await typeIntoComposer(box, 'do the thing')
@@ -1456,20 +1463,67 @@ describe('#1229 send-side tape catch-up (reconcileTerminalFromTape)', () => {
     await new Promise((r) => setTimeout(r, 150))
     expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('call-1')
 
-    // Settle the run so the test does not leave a poll running.
+    // The mid-park read completes the terminal reconcile: the run
+    // settles (idle) and the card SURVIVES the parked-stop guards -
+    // a regression that clears parked cards on a successful terminal
+    // reconcile fails here.
+    await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('call-1')
+  }, 30000)
+
+  // #1320 review (Minor): the fixture above carries outcome: stopped,
+  // which ALONE satisfies tapeResponseIsTerminal - a revert of the
+  // parked-stop predicates (tapeOutcomeIsPark / tapeHasParkedStop)
+  // would keep it green. This variant strips the outcome: only the
+  // parked stopped event in the window classifies the read terminal,
+  // so removing the new predicates fails THIS test (the live branch's
+  // pq-null clear wipes the card the drain installed).
+  it('classifies the parked stop from the events alone (no outcome)', async () => {
+    render(<ChatPanel />)
+    const { typeIntoComposer } = await import('./composer/testUtils')
+    const tapeReleases: Array<(v: unknown) => void> = []
+    vi.mocked(getAgentTape).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          tapeReleases.push(resolve)
+        }) as never,
+    )
     vi.mocked(getMessages).mockResolvedValue(TERMINAL_ROWS as never)
-    vi.advanceTimersByTime(5100)
-    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 2, 8000)
+
+    const box = document.querySelector('[role="textbox"]') as HTMLElement
+    await typeIntoComposer(box, 'do the thing')
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    await until(() => vi.mocked(getAgentTape).mock.calls.length >= 1, 8000)
     await act(async () => {
       tapeReleases.shift()!({
-        running: false,
-        offset: 2,
-        events: [],
-        outcome: { type: 'done' },
+        running: true,
+        offset: 0,
+        events: [
+          askStart(1, 'call-1', 'Which option?'),
+          {
+            type: 'stopped',
+            parked: true,
+            reason: 'question parked (conv=9 call=call-1) - run ended mid-question',
+            tape_seq: 2,
+          },
+        ],
         pending_question: null,
+        // NO outcome: the classification must come from the window
+        // scan alone (tapeHasParkedStop).
       })
     })
+    // The drain installed the card from the missed tool_start...
+    await until(() => useAgent.getState().pendingQuestions['9']?.callId === 'call-1', 8000)
+    // ...and the events-only park mark kept it: the response reads
+    // terminal through tapeHasParkedStop, so the pq-null live-branch
+    // clear never runs.
+    await new Promise((r) => setTimeout(r, 150))
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('call-1')
+
+    // The reconcile settles the run from the events-only classification.
     await until(() => useAgent.getState().statusByConv['9'] === 'idle', 8000)
+    expect(useAgent.getState().pendingQuestions['9']?.callId).toBe('call-1')
   }, 30000)
 
 })
