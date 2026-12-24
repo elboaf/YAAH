@@ -415,6 +415,29 @@ async def test_turn_build_gate_withholds_for_unpinned_and_keeps_for_pinned(
     assert {s["function"]["name"] for s in schemas} & AGENT_SCOPED_TOOL_NAMES
 
 
+async def test_delegated_schema_set_never_carries_agent_scoped_tools():
+    """#1321 round-2 review: the delegated dispatcher forwards the PARENT's
+    conversation_id, so the timer executors' pin/workspace checks resolve
+    against the parent - a delegate of a pinned parent could mint a timer
+    on the parent's authority. The delegated schema set (_resolve_tools,
+    the gate the sub-agent runner builds its tool set from) carries NONE
+    of the agent-scoped tools, regardless of the parent's pin or v1
+    profile (the goals were always-excluded since #1265; the timers were
+    withheld on v1 fires only since #1319 - this closes the non-v1 leg)."""
+    from backend.agent import subagents
+
+    defn = subagents.AgentDef(name="x", description="", body="", tools=None)
+    for v1 in (False, True):
+        names = {
+            s["function"]["name"]
+            for s in subagents._resolve_tools(
+                defn, workspace=None, v1_fixed_profile=v1
+            )
+        }
+        leaked = names & set(AGENT_SCOPED_TOOL_NAMES)
+        assert not leaked, (v1, sorted(leaked))
+
+
 # ------------------------------------------------------- frozen head pin gate
 
 

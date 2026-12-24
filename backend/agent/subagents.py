@@ -37,6 +37,7 @@ from backend.agent.imagedata import load_data_url
 from backend.db.database import add_conversation_cost
 import yaml
 from backend.agent.tools import (
+    AGENT_SCOPED_TOOL_NAMES,
     MEMORY_TOOLS,
     execute_tool,
     get_schemas,
@@ -469,15 +470,18 @@ def _resolve_tools(
     uses, so the schemas and the prompt's env line can never describe two
     different hosts.
 
-    #1319 review: v1_fixed_profile withholds the timer tools too (the
-    goal tools are already in _ALWAYS_EXCLUDED) - the parent's v1 fire
-    cannot leak them back through delegation."""
+    #1321 round-2 review: the agent-scoped tools (timer, goal) never ride
+    a delegated schema set, regardless of the parent's pin or profile.
+    The goal tools were already always-excluded (#1265); the timer tools
+    were withheld only on v1 fires (#1319). But the delegated dispatcher
+    forwards the PARENT's conversation_id, so a delegate of a pinned
+    parent resolved the timer executors' pin/workspace checks against
+    the parent - it could mint a timer on the parent's authority. Issue
+    ruling 5: sub-agents lose the timer/goal schemas too; this makes the
+    whole set unconditional (the v1 leg is subsumed - it was the strict
+    subset)."""
     schemas = get_schemas(workspace=workspace)
-    withheld: set[str] = set()
-    if v1_fixed_profile:
-        from backend.agent.tools import TIMER_TOOLS
-
-        withheld = set(TIMER_TOOLS)
+    withheld: set[str] = AGENT_SCOPED_TOOL_NAMES
     allowed: dict[str, dict] = {}
     for s in schemas:
         n = s["function"]["name"]
