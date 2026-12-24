@@ -25,9 +25,17 @@ def cfg(tmp_path, monkeypatch):
 
     importlib.reload(config)
     yield config
-    config.__dict__.clear()
-    config.__dict__.update(saved)
-    importlib.reload(config)
+    # Suite-standard teardown (test_issue_959_host_control and friends):
+    # delenv FIRST, then restore the saved attributes WITHOUT a second
+    # reload. A restoring reload would re-resolve CONFIG_PATH from the
+    # still-set tmp env and rebind it to the tmp file for every later
+    # test in the session; the conftest's session-wide snapshot-restore
+    # then writes the shared config to that dead tmp path and later
+    # tests read a config missing their keys (KeyError:
+    # 'remote_devices' in test_remote.py).
+    monkeypatch.delenv("YAAH_CONFIG_PATH")
+    for key, value in saved.items():
+        setattr(config, key, value)
 
 
 def _host_tail(cfg, monkeypatch) -> str:
