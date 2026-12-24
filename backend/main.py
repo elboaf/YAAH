@@ -2582,7 +2582,7 @@ async def api_interceptor_links_delete():
 from backend.agent import scheduler as scheduler_mod
 from backend.db.database import (
     add_instruction,
-    create_agent as db_create_agent,
+    create_agent_pair as db_create_agent_pair,
     create_conversation,
     delete_instruction,
     get_agent as db_get_agent,
@@ -3021,14 +3021,11 @@ async def api_agents_add(request: Request):
     # above (mapped to a 400); the stored columns keep their schema
     # defaults (dead data).
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
-    # Direct world (#361): the pinned chat has no branch of its own - it runs
-    # in the workspace tree.
-    conv_id = await create_conversation(
-        title=body.name.strip(),
-        workspace=body.workspace or None,
-        chat_type="agent",
-    )
-    record = await db_create_agent({
+    # #1315: the agent+chat pair is created through ONE code path
+    # (db.create_agent_pair) - normalize_workspace and the pair invariant
+    # live there. Direct world (#361): the pinned chat has no branch of
+    # its own - it runs in the workspace tree.
+    record = await db_create_agent_pair({
         "id": _new_agent_id(),
         "workspace": body.workspace,
         "name": body.name.strip(),
@@ -3043,11 +3040,10 @@ async def api_agents_add(request: Request):
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
-        "conversation_id": conv_id,
         "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
         # #1314: no goal write - the created surface is the v1 fixed
         # profile; the goal columns keep their schema defaults (dead data).
-    })
+    }, title=body.name.strip())
     await scheduler_mod.ensure_scheduled()
     return await _agent_view(record)
 
