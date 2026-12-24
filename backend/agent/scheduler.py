@@ -167,6 +167,16 @@ _TAPE_FIELDS = (
     # events through tapeChunkForEvent - without the field the drained
     # chip loses its duration the live path shows.
     "duration_ms",
+    # #1316 review (CodeRabbit, Major): the park mark must survive the
+    # trim - the local loop's park frame carries "parked": True plus a
+    # "question parked" reason (#1295), and the client's parked-stop
+    # predicates (tapeHasParkedStop / tapeOutcomeIsPark) read exactly
+    # these fields off the snapshot. Trimmed away, a real parked stop
+    # reads as a cancellation: the drain clears the question lane and
+    # the terminal reconcile wipes the parked card (#1316's bug shape,
+    # through the tape path). The remote driver's parks carry the
+    # reason-only shape and ride the same fields.
+    "parked", "reason",
 )
 _TAPE_VALUE_CAP = 2000
 

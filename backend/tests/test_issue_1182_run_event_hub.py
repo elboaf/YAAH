@@ -1976,3 +1976,52 @@ def test_tape_snapshot_carries_the_pending_approval_and_plan_gates():
     finally:
         scheduler_mod._tape_buffers.pop(CONV, None)
         agent_loop.clear_pending_question(CONV)
+
+
+def test_tape_append_preserves_the_park_metadata():
+    """#1316 review (CodeRabbit, Major): the producer must not trim the
+    park mark away. The local loop's park frame carries "parked": True
+    plus a "question parked" reason (#1295); the remote driver's parks
+    carry the reason-only shape. The client's parked-stop predicates
+    (tapeHasParkedStop / tapeOutcomeIsPark) read exactly these fields
+    off the serialized snapshot - trimmed away, a real parked stop reads
+    as a cancellation and the terminal reconcile wipes the parked card
+    (#1316's bug shape through the tape path). The mark must survive in
+    BOTH the event window and the outcome (the same trimmed dict)."""
+    from backend.agent import scheduler as scheduler_mod
+
+    scheduler_mod._tape_buffers.pop(CONV, None)
+    try:
+        # The local loop's park frame (loop.py's ask_user park exit).
+        scheduler_mod._tape_append(CONV, {
+            "type": "tool_start", "name": "ask_user",
+            "call_id": "call-1", "args": {"question": "Which option?"},
+        })
+        scheduler_mod._tape_append(CONV, {
+            "type": "stopped",
+            "parked": True,
+            "reason": "question parked (conv=4242 call=call-1) - run ended mid-question",
+        })
+        snap = scheduler_mod.tape_snapshot(CONV)
+        stop = snap["events"][-1]
+        assert stop["parked"] is True
+        assert "question parked" in stop["reason"]
+        # The outcome is the same trimmed frame - the mark rides too.
+        assert snap["outcome"]["parked"] is True
+        assert "question parked" in snap["outcome"]["reason"]
+        # The remote driver's reason-only park shape rides the same fields.
+        scheduler_mod._tape_append(CONV, {
+            "type": "stopped", "reason": "question parked - run ended",
+        })
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert "question parked" in snap["outcome"]["reason"]
+        # A plain (non-park) stop stays clean: no fabricated flag.
+        scheduler_mod._tape_append(CONV, {
+            "type": "stopped", "reason": "cancelled by user",
+        })
+        snap = scheduler_mod.tape_snapshot(CONV)
+        assert snap["outcome"]["reason"] == "cancelled by user"
+        assert "parked" not in snap["outcome"]
+        assert "parked" not in snap["events"][-1]
+    finally:
+        scheduler_mod._tape_buffers.pop(CONV, None)
