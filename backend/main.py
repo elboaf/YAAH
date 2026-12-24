@@ -3091,7 +3091,6 @@ async def api_agents_model_effort(agent_id: str, body: AgentModelEffort):
 async def api_agents_update(agent_id: str, request: Request):
     """Replace the agent’s definition (the dialogue edits the whole record).
     A schedule edit recomputes next_fire from now — never immediately."""
-    from backend.agent.loop import agent_is_running
     from fastapi.exceptions import RequestValidationError
     from pydantic import ValidationError
 
@@ -3147,10 +3146,9 @@ async def api_agents_update(agent_id: str, request: Request):
         # Pausing a mid-run agent stops that run too: the user unchecking
         # "enabled" expects the agent to go quiet now, not after the current
         # turn winds down (the run settles through its normal cancel path).
-        conv_id = record.get("conversation_id")
-        if conv_id and agent_is_running(conv_id):
-            scheduler_mod.cancel_agent_run(conv_id)
-            scheduler_mod.clear_retry_state(agent_id)
+        # #1323: through the shared scheduler-aware stop the agent_chat
+        # helper uses - twin-surface parity, one cancel path.
+        await scheduler_mod.stop_agent_runs(agent_id, record.get("conversation_id"))
     await scheduler_mod.ensure_scheduled()
     return await _agent_view(record)
 

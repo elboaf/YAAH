@@ -1846,6 +1846,24 @@ def cancel_agent_run(conversation_id: int):
     loop_mod.cancel_agent(conversation_id)
 
 
+# #1323: the shared scheduler-aware stop. Pausing an agent - through the
+# desktop API edit or through the agent_chat helper - must stop an
+# admitted, in-flight run the SAME way: ask the run to cancel and drop
+# the retry bookkeeping so a stale retry slot cannot re-enter after the
+# pause. Returns whether a run was actually cancelled (the callers' notes
+# tell the truth either way).
+async def stop_agent_runs(agent_id: str, conversation_id) -> bool:
+    if not conversation_id:
+        return False
+    from backend.agent.loop import agent_is_running
+
+    if not agent_is_running(conversation_id):
+        return False
+    cancel_agent_run(conversation_id)
+    clear_retry_state(agent_id)
+    return True
+
+
 def clear_retry_state(agent_id: str):
     """#1314: a v1 fire's retry bookkeeping is in-memory again (the
     restored direct-fire path's _retry_state), so a pause/delete DOES

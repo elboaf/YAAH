@@ -4210,20 +4210,34 @@ async def _agent_chat_executor(
                     "workspace."
                 )
             }
-        # Stand-down: pending timers cancel (their target row parks), then
-        # the agent parks. The chat stays.
+        # Stand-down: pending timers cancel, an admitted in-flight run is
+        # asked to cancel through the shared scheduler-aware stop (#1323 -
+        # the same path the API pause uses), then the agent parks. The chat
+        # stays.
         cancelled = 0
         for row in await database.list_pending_timers(agent_id):
             if await database.cancel_timer(row["id"], agent_id):
                 cancelled += 1
+        from backend.agent import scheduler as scheduler_mod
+
+        run_cancelled = await scheduler_mod.stop_agent_runs(
+            agent_id, agent.get("conversation_id")
+        )
         await database.update_agent(agent_id, {"enabled": 0})
+        run_note = (
+            " its in-flight run was asked to cancel."
+            if run_cancelled
+            else ""
+        )
         return {
             "ok": True,
             "disabled": agent_id,
             "timers_cancelled": cancelled,
+            "run_cancelled": run_cancelled,
             "note": (
-                "The agent is parked (enabled=false) and will not fire; "
-                "its chat stays."
+                "The agent is parked (enabled=false) and will not fire;"
+                + run_note
+                + " its chat stays."
             ),
         }
 
