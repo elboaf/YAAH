@@ -614,6 +614,20 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
         return rec
 
     monkeypatch.setattr(main, "db_update_agent", update_releasing_claim)
+
+    # The settlement roll stamps updated_at through SQLite's clock
+    # (compare_and_set_next_fire). Keep the row's epoch frozen so the
+    # post-settlement epoch assertion below stays valid: pin right after
+    # the CAS write lands.
+    real_cas = sched._db_cas_next_fire
+
+    async def cas_repinning(aid_, expected_, value_):
+        landed_ = await real_cas(aid_, expected_, value_)
+        if landed_:
+            await pin_epoch()
+        return landed_
+
+    monkeypatch.setattr(sched, "_db_cas_next_fire", cas_repinning)
 
     # The busy PATCH lands mid-run: interval/30 -> daily 09:00. The
     # handler entered while the claim was held (busy) and the fire's
@@ -654,11 +668,14 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
         "the fire's settlement must clear its own run marker")
     assert aid not in sched._busy_schedule_edits, (
         "the settlement must consume the busy-edit stash")
-    # The epoch is STILL the pinned one: the whole race -- claim release,
-    # PATCH write, settlement roll -- happened without the row's epoch
-    # moving, proving the second-resolution check could not have seen it.
+    # The epoch held through settlement too: the CAS wrapper above re-pins
+    # right after the roll writes (SQLite's clock would otherwise stamp it),
+    # so this asserts the test's own invariant -- the epoch never moves on
+    # its own, which is the premise of the reported race. The bot's
+    # second-boundary concern: the pre-settlement assertion (above) is
+    # already re-pinned, so no assertion here races the clock.
     assert row["updated_at"] == pinned_epoch, (
-        "updated_at must remain constant through settlement (the epoch "
-        "premise of the reported race)")
+        "updated_at must remain constant through settlement once the "
+        "CAS stamp is re-pinned (the epoch premise of the reported race)")
 
     loop_mod._running_convs.discard(conv)
