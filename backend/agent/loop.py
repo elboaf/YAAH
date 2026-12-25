@@ -4301,18 +4301,20 @@ async def _run_agent_claimed(
     # objective from the row. A TodoWrite earlier in THIS run (or a resumed
     # run) may have refined session_goal; the re-injected tail (below) and the
     # verifier must see the refined summary, not the frozen root prompt.
-    try:
-        # #1116: session_goal is a meta column - narrow read.
-        _g = await get_conversation_meta(conversation_id)
-        _g_raw = (_g or {}).get("session_goal")
-        # #1346: a scheduled fire carries no goal of its own - never
-        # adopt the stored one either (the verifier gate is guarded by
-        # `not scheduled` regardless; this keeps the local value empty
-        # so nothing downstream can mistake a stored goal for the fire's).
-        if isinstance(_g_raw, str) and _g_raw.strip() and not scheduled:
-            session_goal = _g_raw.strip()
-    except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
-        log.warning("session_goal_reread_failed")
+    # #1346: a scheduled fire carries no goal of its own, so it skips this
+    # re-read entirely - the stored goal is never adopted (the verifier gate
+    # is guarded by `not scheduled` regardless), and the extra meta query (and
+    # its failure log) is avoided on the unattended path. Interactive turns
+    # keep the read and adoption unchanged.
+    if not scheduled:
+        try:
+            # #1116: session_goal is a meta column - narrow read.
+            _g = await get_conversation_meta(conversation_id)
+            _g_raw = (_g or {}).get("session_goal")
+            if isinstance(_g_raw, str) and _g_raw.strip():
+                session_goal = _g_raw.strip()
+        except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
+            log.warning("session_goal_reread_failed")
 
     # #855: the durable todo list (the multi-goal checklist). Read the
     # conversation row's `session_todos` so the checklist survives a session

@@ -51,6 +51,10 @@ def _install(monkeypatch, calls, verdict="pass"):
                 "nextAction": "keep going",
             })}}]}
         calls["turn"] += 1
+        # Capture the turn's model input (stream=True) so a test can assert
+        # what the model actually saw. The tool-less title call (stream=False)
+        # is a separate path and is not captured here.
+        calls.setdefault("turn_messages", []).append(list(messages))
         return FakeStream([{"type": "content", "text": "Done"},
                            {"type": "finish"}])
 
@@ -106,28 +110,49 @@ async def test_scheduled_fire_never_writes_session_goal(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_scheduled_fire_does_not_adopt_stored_goal(tmp_path, monkeypatch):
     """A stored session_goal from an earlier interactive turn must not
-    become the scheduled fire's verifier objective: the fire's local goal
-    stays empty, so even a stale row cannot re-arm the verifier."""
+    become the scheduled fire's verifier objective OR ride into the model
+    input as a stale objective tail. The fire's local goal stays empty, so
+    even a stale row cannot re-arm the verifier nor be injected as the
+    fire's objective.
+
+    Run with include_history=True so the objective-tail injection path is
+    live: the tail is gated on `completion_verifier_enabled and
+    include_history`, which is exactly the path a stored-goal adoption bug
+    would leak through. Capture the turn's model input and assert the stored
+    goal never appears in it."""
     from backend.db.database import (
         create_conversation, get_conversation, update_conversation,
     )
 
+    stored = "ship the quarterly report"
     cid = await create_conversation("agent chat")
-    await update_conversation(
-        cid, session_goal="ship the quarterly report",
-    )
+    await update_conversation(cid, session_goal=stored)
     calls = {"turn": 0, "verify": 0}
     _install(monkeypatch, calls)
 
     await collect(loop.run_agent(
         cid, "fire prompt", str(tmp_path),
-        scheduled=True, include_history=False,
+        scheduled=True, include_history=True,
     ))
     # The stored goal is untouched (no overwrite with the fire prompt),
     # and the verifier never ran against it.
     assert calls["verify"] == 0
     row = await get_conversation(cid)
-    assert (row or {}).get("session_goal") == "ship the quarterly report"
+    assert (row or {}).get("session_goal") == stored
+    # The stored goal must NOT be injected into the model input as an
+    # objective tail: a scheduled fire carries no goal of its own, so the
+    # tail is empty. If the stored-goal adoption guard were removed, the
+    # re-read would adopt `stored` and the objective tail would carry it.
+    turn_msgs = calls.get("turn_messages") or []
+    assert turn_msgs, "the scheduled fire made no captured turn call"
+    # Each captured entry is one turn call's full message list.
+    for msg_list in turn_msgs:
+        for msg in msg_list:
+            content = msg.get("content") or ""
+            assert stored not in content, (
+                "scheduled fire leaked the stored session_goal into the "
+                "model input: " + content[:200]
+            )
 
 
 @pytest.mark.asyncio
