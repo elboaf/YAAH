@@ -3124,6 +3124,13 @@ async def api_agents_update(agent_id: str, request: Request):
     # above (mapped to a 400); a full-record replace leaves their stored
     # (dead) columns untouched.
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
+    # #1378: while the agent's chat is mid-run, the busy fire's parked slot
+    # owns next_fire_at (fire_agent postpones it ~60s out; the settle path's
+    # _ensure_future_slot rolls it forward). An edit/pause must not rewrite
+    # it -- the recompute would erase the postpone and hand a paused agent a
+    # fresh future slot it never set. Idle agents keep the recompute: a
+    # schedule edit restarts the clock from now (never immediate).
+    conv_id = existing.get("conversation_id")
     fields = {
         "workspace": body.workspace,
         "name": body.name.strip(),
@@ -3137,9 +3144,23 @@ async def api_agents_update(agent_id: str, request: Request):
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
-        # A schedule edit restarts the clock from now (never immediate).
-        "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
     }
+    if not (conv_id and agent_is_running(conv_id)):
+        # A schedule edit restarts the clock from now (never immediate).
+        fields["next_fire_at"] = scheduler_mod.compute_next_fire(
+            stype, spec
+        ).isoformat(timespec="seconds")
+        scheduler_mod.clear_busy_schedule_edit(agent_id)
+    elif (stype, spec) != (
+        existing.get("schedule_type") or "interval",
+        existing.get("schedule_spec") or "{}",
+    ):
+        # #1378 review: a schedule edit that landed mid-run keeps the busy
+        # postpone's next_fire_at untouched, but the retained slot belongs
+        # to the OLD schedule. Record the edit so settlement's
+        # _ensure_future_slot applies it even while the slot is still
+        # future (rename-only edits keep the old slot, as intended).
+        scheduler_mod.record_busy_schedule_edit(agent_id, stype, spec)
     record = await db_update_agent(agent_id, fields)
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
@@ -3151,14 +3172,12 @@ async def api_agents_update(agent_id: str, request: Request):
     # while the agent is idle -- settlement treats missing state as a
     # reason to skip that run's retry, so an active run keeps its
     # bookkeeping.
-    conv_id = record.get("conversation_id")
     if not (conv_id and agent_is_running(conv_id)):
         scheduler_mod.clear_retry_state(agent_id)
     if existing.get("enabled") and not record.get("enabled"):
         # Pausing a mid-run agent stops that run too: the user unchecking
         # "enabled" expects the agent to go quiet now, not after the current
         # turn winds down (the run settles through its normal cancel path).
-        conv_id = record.get("conversation_id")
         if conv_id and agent_is_running(conv_id):
             scheduler_mod.cancel_agent_run(conv_id)
         # Clear on EVERY pause: during backoff no run is active, yet the
