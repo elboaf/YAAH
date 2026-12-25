@@ -1142,11 +1142,14 @@ export const updateAgentModelEffort = (
 export const deleteAgent = (id: string) =>
   api<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
+// #1376: a one-shot refused by a mid-turn chat answers 202 with
+// {ok: true, busy: true, detail} -- the caller decides how to surface it
+// (an info notice, not a hard error toast).
 export const runAgentNow = (
   id: string,
   opts?: { oneShot?: boolean },
 ) =>
-  api<{ ok: boolean }>(
+  api<{ ok: boolean; busy?: boolean; detail?: string }>(
     `/api/agents/${encodeURIComponent(id)}/run${opts?.oneShot ? '?one_shot=true' : ''}`,
     { method: 'POST' },
   )
