@@ -24,6 +24,7 @@ import contextlib
 import json
 import logging
 import threading
+import uuid
 from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
@@ -42,14 +43,40 @@ def _patch(agent_id: str, **fields) -> dict | None:
     return _db_update_agent(agent_id, fields)
 
 
-def _schedule_epoch(agent: dict | None) -> str:
-    """#1378 review (race round): the row's updated_at is the edit epoch.
+# #1378 review (race round 2): the run-marker table. updated_at has second
+# resolution -- two writes inside the same wall-clock second are
+# indistinguishable by it, so a PATCH's epoch check could miss a settle that
+# raced it, and an idle-context clear could drop a busy edit the settlement
+# had not consumed yet. fire_agent stamps a fresh token here at fire time;
+# the fire's OWN settlement clears it by identity. The marker is the
+# authoritative "a fire's settlement owns this row" signal -- in-memory like
+# _retry_state: a restart resets it, and the boot roll-forward (which skips
+# rows with a live claim) plus _ensure_future_slot recover the schedule.
+# agent_id -> token
+_run_markers: dict[str, str] = {}
 
-    Second resolution -- a coarse token, but enough for the two races this
-    round closes: a concurrent write between the epoch capture and the
-    decision flips it. "" when the row is gone (the callers treat missing
-    as no-op anyway)."""
-    return (agent or {}).get("updated_at") or ""
+
+def run_marker(agent_id: str) -> str | None:
+    """The fire token owning `agent_id`'s settlement (None when idle)."""
+    return _run_markers.get(agent_id)
+
+
+def set_run_marker(agent_id: str, token: str):
+    """Stamp the fire's run marker at fire time (fire_agent)."""
+    _run_markers[agent_id] = token
+
+
+def clear_run_marker(agent_id: str, token: str | None = None) -> bool:
+    """Drop the run marker at settlement.
+
+    With `token` the clear is identity-guarded: only THIS fire's marker is
+    dropped, so a late settle can never clear a newer fire's marker. Without
+    a token it is dropped unconditionally. Returns True when a marker was
+    present for the agent."""
+    if token is not None and _run_markers.get(agent_id) != token:
+        return False
+    return _run_markers.pop(agent_id, None) is not None
+
 
 log = logging.getLogger("yaah.scheduler")
 
@@ -605,6 +632,13 @@ async def fire_agent(
         return "busy"
 
     now = datetime.now()
+    # #1378 review (race round 2): stamp the durable run marker BEFORE the
+    # schedule write below, so a PATCH that lands anywhere inside this fire's
+    # life can tell "a fire owns this row" from the row itself. The token is
+    # a fresh uuid per fire: two fires in the same wall-clock second are
+    # still distinguishable (updated_at's second resolution is not).
+    marker_token = uuid.uuid4().hex
+    set_run_marker(aid, marker_token)
     state = _retry_state.get(aid)
     if not is_retry and not one_shot:
         # Regular fire: park the schedule's next slot; retries reuse it.
@@ -659,6 +693,8 @@ async def fire_agent(
             # #383: fire through the agent's own sub-agent pin (qualified
             # like model — same #132 bare-id reasoning as above).
             subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
+            # #1378 review (race round 2): the fire's run marker token.
+            run_token=marker_token,
         )
     )
     _fire_tasks.add(task)
@@ -705,6 +741,10 @@ async def _run_and_settle(
     one_shot: bool = False,
     # #383: the agent's pinned sub-agent scope ('' = sub-agent: auto).
     subagent_model: str = "",
+    # #1378 review (race round 2): this fire's durable run marker token
+    # (fire_agent stamped it). Settlement clears exactly this marker, and
+    # the busy-edit stash is consumed ONLY by the settle path that owns it.
+    run_token: str | None = None,
 ):
     """Consume one fire's run to completion, then settle the outcome:
     status recording (the toast source) and global retry scheduling.
@@ -848,12 +888,18 @@ async def _run_and_settle(
         # Status + finish-time settle unconditionally; the slot only moves
         # through the CAS above, so an edit that commits in between wins.
         await _patch(aid, **miss_fields)
+        # #1378 review (race round 2): a missed fire never ran, so its row
+        # marker (if this fire stamped one) is dropped by identity -- a
+        # newer fire's marker must survive.
+        clear_run_marker(aid, run_token)
         return
 
     if one_shot:
         # #199: a one-shot's outcome never touches the schedule — no retry
         # slot, no roll-forward — the paused agent's parked next_fire_at
         # stays exactly as it was. Only the run bookkeeping settles.
+        # #1378 review (race round 2): the fire's marker still settles.
+        clear_run_marker(aid, run_token)
         # #1329: and no retry-state pop either — the state here (if any)
         # belongs to an in-flight regular fire's backoff, parked by ITS
         # fire; the regular settle path (and clear_retry_state) owns it.
@@ -896,10 +942,19 @@ async def _run_and_settle(
                 last_finished_at=datetime.now().isoformat(timespec="seconds"),
                 last_status=status,
             )
+            # #1378 review (race round 2): the fire's run settles even on
+            # the retry-park path -- the marker must not outlive the run
+            # (a stale marker would freeze the PATCH handler's idle
+            # cleanup against a row whose fire is over).
+            clear_run_marker(aid, run_token)
             return
     # Success, or retries exhausted: the parked slot becomes the schedule.
     _retry_state.pop(aid, None)
-    await _ensure_future_slot(aid)
+    # #1378 review (race round 2): settlement applies the busy-edit stash
+    # (consumed here, by the fire that owns the row's marker) and then
+    # drops the marker by identity -- the CAS keeps a newer fire's marker.
+    await _ensure_future_slot(aid, run_token)
+    clear_run_marker(aid, run_token)
     now_iso = datetime.now().isoformat(timespec="seconds")
     status = "ok" if ok else "error"
     log.info(
@@ -910,7 +965,8 @@ async def _run_and_settle(
     # #1139: no retention trim for scheduled agents — every run stays.
 
 
-async def _ensure_future_slot(aid: str):
+async def _ensure_future_slot(aid: str, run_token: str | None = None,
+                              _now: datetime | None = None):
     """Roll a run's slot forward if it lands in the past at settle time.
 
     While a run is in flight, every due tick busy-postpones next_fire_at to
@@ -928,12 +984,22 @@ async def _ensure_future_slot(aid: str):
     row = await get_agent(aid)
     if row is None:
         return
+    # #1378 review (race round 2): the stash belongs to the fire that owns
+    # the row's marker (the in-memory run-marker table). A settle from a
+    # fire that does NOT own it (the claim was released and a newer fire
+    # started before this settle ran) must not consume or apply the stash --
+    # it is the newer fire's to carry. An idle caller (run_token None) still
+    # consumes it: that is the resume/repair path.
+    marker = run_marker(aid)
+    if marker is not None and run_token != marker:
+        return
     edited = _busy_schedule_edits.pop(aid, None)
     stype = row.get("schedule_type") or "interval"
     spec_str = row.get("schedule_spec") or "{}"
     nxt = row.get("next_fire_at")
+    now = _now or datetime.now()
     try:
-        overdue = not nxt or datetime.fromisoformat(nxt) <= datetime.now()
+        overdue = not nxt or datetime.fromisoformat(nxt) <= now
     except (TypeError, ValueError):
         overdue = True
     stale_edit = bool(
@@ -942,7 +1008,7 @@ async def _ensure_future_slot(aid: str):
     if not (overdue or stale_edit):
         return
     new_slot = compute_next_fire(
-        stype, spec_str, datetime.now()
+        stype, spec_str, now
     ).isoformat(timespec="seconds")
     # #1378 review (race round): the roll goes through a compare-and-set on
     # the slot this read saw. A schedule edit committing between the read
@@ -987,7 +1053,13 @@ def clear_retry_state(agent_id: str):
     """Drop pending retry bookkeeping for an agent — used when it is paused
     or deleted, so a scheduled retry can't resurrect it. Also drops any
     pending busy-schedule edit (#1378 review): pause/delete/cancel all
-    funnel through here, so a stashed edit can never outlive its run."""
+    funnel through here, so a stashed edit can never outlive its run.
+
+    # #1378 review (race round 2): the durable run marker is NOT touched
+    # here. It belongs to a live fire's settlement (the CAS clear in
+    # _run_and_settle), and clearing it from an idle-context caller could
+    # strand a marker whose fire has not settled yet — which is exactly
+    # the state that lets a busy edit be consumed by the wrong path."""
     _retry_state.pop(agent_id, None)
     _busy_schedule_edits.pop(agent_id, None)
 

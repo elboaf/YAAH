@@ -325,8 +325,8 @@ async def test_settle_roll_aborts_when_slot_moved_mid_roll(tmp_path, monkeypatch
 async def test_stale_patch_write_cannot_lose_a_mid_handler_edit(tmp_path, monkeypatch):
     """#1378 review (race round): settlement races the PATCH handler -- the
     settle roll (applying the edited schedule) lands between the handler's
-    entry read and its write. The handler's epoch check catches the moved
-    row and re-times from the FRESH stored schedule, so an edit that landed
+    entry read and its write. The handler's post-write check re-times from
+    the FRESH stored schedule when the row moved, so an edit that landed
     mid-handler is never overwritten by the old cadence's slot."""
     from backend.main import app
 
@@ -370,3 +370,127 @@ async def test_stale_patch_write_cannot_lose_a_mid_handler_edit(tmp_path, monkey
         f"settle roll's old-cadence slot, got {slot}")
 
     loop._running_convs.discard(conv)
+
+
+@pytest.mark.asyncio
+async def test_clear_run_marker_identity_guarded():
+    """#1378 review (race round 2): the settle clear drops ONLY the fire's
+    own marker -- a late settle can never clear a newer fire's marker."""
+    sched.set_run_marker("a-marker-1", "tok1")
+    assert sched.clear_run_marker("a-marker-1", "tok2") is False
+    assert sched.run_marker("a-marker-1") == "tok1"
+    assert sched.clear_run_marker("a-marker-1", "tok1") is True
+    assert sched.run_marker("a-marker-1") is None
+
+
+async def test_settle_owns_the_edit_when_claim_releases_before_settle(
+        tmp_path, monkeypatch):
+    """#1378 review (race round 2, the bot's sequence): a busy PATCH records
+    the edit and saves the new schedule without touching next_fire_at; the
+    run releases its claim BEFORE settlement; the handler resumes within the
+    same second (updated_at constant -- the old epoch check could not see
+    it). The handler's idle clear must NOT drop the edit: settlement applies
+    the edited schedule and the old cadence's slot never fires again."""
+    from backend.main import app
+
+    conv, agent_row, gate = await _busy_agent(tmp_path, id="clobrel")
+    aid = agent_row["id"]
+    # Mirror a fire in flight: fire_agent stamped the run marker; the busy
+    # tick parked the slot ~60s out (future).
+    token = "firetoken-rel"
+    sched.set_run_marker(aid, token)
+    postponed = (datetime.now() + timedelta(seconds=55)).isoformat(
+        timespec="seconds")
+    await db_update_agent(aid, {"next_fire_at": postponed})
+
+    real_update = db_update_agent
+
+    async def update_releasing_claim(agent_id, fields):
+        # The run releases its claim mid-handler -- the handler's write is
+        # already committed; what follows (the post-write check, the idle
+        # clear, ensure_scheduled) now sees an idle row while the fire's
+        # marker is still up. The handler resumes within the same second.
+        rec = await real_update(agent_id, fields)
+        loop._running_convs.discard(conv)
+        return rec
+
+    from backend import main
+
+    monkeypatch.setattr(main, "db_update_agent", update_releasing_claim)
+
+    # The busy PATCH: interval/30 -> daily 09:00. The branch saw busy (the
+    # claim was still held): the edit is stashed, the slot untouched.
+    await _patch(app, aid, _body(
+        tmp_path, schedule_type="daily", schedule_spec={"time": "09:00"}))
+    row = await get_agent(aid)
+    assert datetime.fromisoformat(row["next_fire_at"]) <= (
+        datetime.fromisoformat(postponed) + timedelta(seconds=1)), (
+        "the busy edit must not rewrite next_fire_at")
+    # The claim is gone but the fire's marker is still here: the handler's
+    # idle cleanup must not have consumed the stash.
+    assert sched._busy_schedule_edits.get(aid) is not None, (
+        "the handler's idle clear dropped the edit before settlement")
+
+    # Settlement: the settle path that owns the marker applies the stashed
+    # edit through the CAS roll -- daily 09:00 wins.
+    await sched._ensure_future_slot(aid, token)
+    row = await get_agent(aid)
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot.hour == 9 and slot.minute == 0, (
+        f"the edited daily-09:00 schedule must win at settlement, got {slot}")
+
+    gate.set()
+    loop._running_convs.discard(conv)
+
+
+async def test_fire_during_handler_leaves_the_slot_to_settlement(
+        tmp_path, monkeypatch):
+    """#1378 review (race round 2): a fire starts DURING the PATCH handler's
+    life (it stamps its marker and parks the OLD schedule's slot after the
+    handler's write). The handler detects the marker, re-records its edit so
+    the fire's settlement applies it, and skips its own retry-state clear."""
+    from backend.main import app
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        id="clobmidfire",
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        next_fire_at=(datetime.now() - timedelta(minutes=10)
+                      ).isoformat(timespec="seconds"),
+    ))
+    aid = agent_row["id"]
+
+    real_update = db_update_agent
+
+    async def update_with_fire(agent_id, fields):
+        rec = await real_update(agent_id, fields)
+        # The fire (which read the OLD schedule before the write) parks its
+        # slot AFTER the handler's write landed, then stamps its marker.
+        await real_update(agent_id, {
+            "next_fire_at": (datetime.now() + timedelta(minutes=30)
+                             ).isoformat(timespec="seconds"),
+        })
+        sched.set_run_marker(agent_id, "firetok-mid")
+        return rec
+
+    from backend import main
+
+    monkeypatch.setattr(main, "db_update_agent", update_with_fire)
+    await _patch(app, aid, _body(
+        tmp_path, schedule_type="daily", schedule_spec={"time": "09:00"}))
+    # The handler saw the marker appear mid-handler: the edit is re-recorded
+    # for the fire's settlement.
+    assert sched._busy_schedule_edits.get(aid) is not None, (
+        "the handler must re-record the edit for the fire's settlement")
+
+    # The fire's settlement applies the edited schedule.
+    await sched._ensure_future_slot(aid, "firetok-mid")
+    row = await get_agent(aid)
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot.hour == 9 and slot.minute == 0, (
+        f"the edited daily-09:00 schedule must win over the fire's old-cadence "
+        f"park, got {slot}")
+
+    loop._running_convs.discard(conv)
+
