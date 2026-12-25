@@ -678,11 +678,22 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
     #    daily-09:00 slot replaces the old cadence's parked slot, the
     #    stash is consumed, and the fire's marker is dropped.
     release.set()
+    # #1378 review (bot round 5): drain_pending only sleeps, and
+    # _run_and_settle clears the run marker BEFORE its final status
+    # write -- so a marker-wait (or a fixed sleep) can read the row
+    # after the write committed but before its re-pin wrapper ran,
+    # failing the constant-epoch assertion nondeterministically.
+    # Wait for the fire TASK itself: the scheduler keeps a strong ref
+    # in _fire_tasks and drops it in the done callback, so an empty
+    # set means _run_and_settle -- marker clear, stash consume, and
+    # the final status write included -- has fully returned.
     await drain_pending(2.0)
-    for _ in range(150):
-        if sched.run_marker(aid) is None:
+    for _ in range(1500):
+        if not sched._fire_tasks:
             break
         await asyncio.sleep(0.01)
+    else:
+        pytest.fail("the gated fire task never finished (15s)")
     # The settled slot is read from the database.
     row = await get_agent(aid)
     slot = datetime.fromisoformat(row["next_fire_at"])
