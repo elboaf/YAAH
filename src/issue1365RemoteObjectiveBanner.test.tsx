@@ -60,6 +60,27 @@ describe('#1365 remote objective banner vs tagged agent_prompt rows', () => {
     ).toBe(false)
   })
 
+  it('a tagged fire row BEFORE the real user turn still yields that turn as the objective', async () => {
+    // #1372 review round: distinguishes "skip tagged rows" from "only check
+    // the first user row" — the fire row leads, the real turn follows.
+    getRemoteDeviceMessages.mockResolvedValue([
+      fireRow(),
+      { id: 202, role: 'user' as const, content: 'refactor the settings page',
+        meta: null, images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+      checklistRow(),
+      { id: 203, role: 'assistant', content: 'Done.', images: [],
+        tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ])
+    render(<RemoteTranscriptDialog hostId="host-a" conversationId="44" title="nightly" deviceName="A" online onClose={() => {}} />)
+    const banner = await waitFor(() => {
+      const el = document.querySelector('.goals-obj')
+      expect(el).toBeTruthy()
+      return el
+    })
+    expect(banner?.textContent ?? '').toContain('refactor the settings page')
+    expect(banner?.textContent ?? '').not.toContain('Standing instructions')
+  })
+
   it('an agent chat with a real user turn shows THAT turn as the objective', async () => {
     getRemoteDeviceMessages.mockResolvedValue([
       { id: 201, role: 'user' as const, content: 'refactor the settings page',
