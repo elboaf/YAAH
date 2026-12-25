@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
+    compare_and_set_next_fire as _db_cas_next_fire,
     get_agent,
     get_conversation_meta,
     list_agents,
@@ -298,7 +299,7 @@ def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
         }
         _tape_buffers[conv_id] = armed
         return armed
-
+
 
 def purge_conversation_tape(conv_id) -> None:
     """Drop this conversation's catch-up buffer after the conversation row
@@ -608,6 +609,11 @@ async def fire_agent(
             ).isoformat(timespec="seconds")
         )
     await _patch(aid, **fire_fields)
+    if state is not None and "next_fire_at" in fire_fields:
+        # #1373 review: remember the slot THIS fire parked, so the miss
+        # settle can postpone only while the stored slot is still it (a
+        # schedule edit that committed during the race must survive).
+        state["parked_slot"] = fire_fields["next_fire_at"]
 
     # Effective prompt (issue #41): the user's prompt verbatim + standing
     # instructions. No auto-prepended context, no template variables.
@@ -690,6 +696,9 @@ async def _run_and_settle(
     from backend.agent.loop import run_agent
 
     ok, error_text = True, ""
+    # #1373: True when the run refused to start because the conversation
+    # was already claimed (kind: "busy") -- a missed fire, not a run.
+    missed = False
     # Reserve the fire's buffer without disturbing a concurrent interactive
     # claim. run_agent writes after claiming; only this fire settles it.
     own_buf: dict | None = None
@@ -735,6 +744,12 @@ async def _run_and_settle(
                 continue
             if event.get("type") == "error" and event.get("fatal", True):
                 ok, error_text = False, str(event.get("message", "run failed"))
+            elif event.get("kind") == "busy":
+                # #1373: the claim race -- an interactive turn claimed the
+                # conversation during fire_agent's awaits, so this fire
+                # never started. The refusal is fatal=False (PR #265: no
+                # false toast), but it must NOT settle as success either.
+                missed = True
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
@@ -757,6 +772,63 @@ async def _run_and_settle(
                     # catch-up, but the buffer is no longer a live
                     # writer (#1182 review round 4).
                     buf["settled"] = True
+
+    if missed:
+        # #1373: the fire never ran -- an interactive turn won the claim
+        # race during fire_agent's awaits. Settle it as a MISSED fire, not
+        # a success: no 'ok' stamp, no retry-state pop, no retry-budget
+        # consumption, and the slot is postponed (the same BUSY_RETRY_SECONDS
+        # vocabulary fire_agent's pre-check busy uses) so the next tick
+        # retries instead of the cycle being silently skipped. A one-shot
+        # never touches the schedule (#199), so its postpone is skipped.
+        # #1373 review: the postpone is conditional -- it lands only while
+        # the stored next_fire_at is still the slot this fire parked. A
+        # schedule edit (PUT) that committed during the race owns a fresh
+        # slot; overwriting it with now + BUSY_RETRY_SECONDS would silently
+        # re-time the edited schedule. updated_at is not a revision column
+        # (second resolution, bumped by every merge-write), so the slot
+        # value itself is the compare-and-set token.
+        miss_fields = {
+            "last_finished_at": datetime.now().isoformat(timespec="seconds"),
+            "last_status": "busy_missed",
+        }
+        row = await get_agent(aid)
+        state = _retry_state.get(aid)
+        parked_slot = (state or {}).get("parked_slot")
+        stored = (row or {}).get("next_fire_at")
+        # #1373 review (round 2): the read above only DECIDES the branch --
+        # a schedule edit can commit between this read and the write, so
+        # the postpone itself goes through an atomic compare-and-set
+        # (WHERE next_fire_at IS the parked slot). The stale-write window
+        # is closed at the database, not at the read.
+        postpone_to = None
+        if not one_shot and parked_slot and stored == parked_slot:
+            postpone_to = (
+                datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
+            ).isoformat(timespec="seconds")
+        postponed = False
+        if postpone_to is not None:
+            postponed = await _db_cas_next_fire(aid, parked_slot, postpone_to)
+        if postponed:
+            reason = "slot still the parked one"
+        elif one_shot:
+            reason = "one-shot (#199)"
+        elif not parked_slot:
+            reason = "slot untracked"
+        elif postpone_to is None:
+            reason = "slot changed mid-race (schedule edit?)"
+        else:
+            reason = "slot changed between read and CAS (schedule edit?)"
+        log.info(
+            "agent %s fire missed (conversation claimed mid-race); %s",
+            aid,
+            f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
+            else f"slot not postponed ({reason})",
+        )
+        # Status + finish-time settle unconditionally; the slot only moves
+        # through the CAS above, so an edit that commits in between wins.
+        await _patch(aid, **miss_fields)
+        return
 
     if one_shot:
         # #199: a one-shot's outcome never touches the schedule — no retry

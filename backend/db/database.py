@@ -1262,20 +1262,6 @@ async def delete_conversation(conversation_id: int) -> bool:
         return cur.rowcount > 0
 
 
-async def list_agents_for_conversation(conversation_id: int) -> list[str]:
-    """The ids of agents pinned to a conversation BEFORE it is deleted
-    (#1361 review): the FK is ON DELETE SET NULL, so a post-delete lookup
-    by conversation_id matches nothing and the delete route's retry-state
-    cleanup would silently skip the affected agents. Read the ids first;
-    the cleanup runs after the delete succeeds."""
-    async with open_db() as db:
-        cur = await db.execute(
-            "SELECT id FROM agents WHERE conversation_id = ?",
-            (conversation_id,),
-        )
-        return [row["id"] for row in await cur.fetchall()]
-
-
 class RemoteProtocolError(Exception):
     """A lease/revision conflict with a machine-readable protocol code."""
 
@@ -2584,6 +2570,41 @@ async def update_agent(agent_id: str, fields: dict) -> dict | None:
         cur = await db.execute("SELECT * FROM agents WHERE id = ?", (agent_id,))
         row = await cur.fetchone()
         return dict(row) if row else None
+
+
+async def list_agents_for_conversation(conversation_id: int) -> list[str]:
+    """The ids of agents pinned to a conversation BEFORE it is deleted
+    (#1361 review): the FK is ON DELETE SET NULL, so a post-delete lookup
+    by conversation_id matches nothing and the delete route's retry-state
+    cleanup would silently skip the affected agents. Read the ids first;
+    the cleanup runs after the delete succeeds."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM agents WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        return [row["id"] for row in await cur.fetchall()]
+
+
+async def compare_and_set_next_fire(
+    agent_id: str, expected: str | None, value: str
+) -> bool:
+    """Write next_fire_at ONLY while the stored value is still `expected`.
+
+    Atomic compare-and-set (#1373 review): a caller that read the slot,
+    decided, and then wrote it in separate statements can lose the race --
+    a schedule edit that commits in between would be silently overwritten.
+    The WHERE clause makes the write itself the comparison, so a commit that
+    changed the slot lands first and the stale write is a no-op. Returns
+    True when the write landed."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE agents SET next_fire_at = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND next_fire_at IS ?",
+            (value, agent_id, expected),
+        )
+        await db.commit()
+        return cur.rowcount > 0
 
 
 async def delete_agent(agent_id: str) -> bool:
