@@ -3306,7 +3306,11 @@ export function RemoteTranscriptDialog({
   // user message (the durable root prompt). The local path reads the
   // authoritative session_goal from the store; the thin-client replay carries
   // no row-level session_goal, so the first user row stands in.
-  const remoteObjective = (renderedMessages ?? []).find((m) => m.role === 'user')?.content ?? ''
+  // #1365: a row tagged meta.agent_prompt is a scheduled fire's effective
+  // prompt, NOT the user's objective (#1346 established the same rule on
+  // the backend) — skip it so the goal banner never re-expands the
+  // fire's collapsed #198 chip (standing-instructions leak).
+  const remoteObjective = (renderedMessages ?? []).find((m) => m.role === 'user' && !m.meta?.agent_prompt)?.content ?? ''
 
   // ---- Remote turn composer (#110) ---------------------------------------
   // Streams an owner-qualified turn through the device turn endpoint and
