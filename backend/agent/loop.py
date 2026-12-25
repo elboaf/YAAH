@@ -3731,6 +3731,8 @@ async def run_agent(
     # #1182 review round 14 (independent verification): True when a
     # SCHEDULED FIRE is consuming this run (scheduler._run_and_settle).
     # Scheduled runs keep the tape buffer reserved by the scheduler.
+    # #1346: also forwarded into the claimed body, which suppresses the
+    # session-goal write and the completion verifier on unattended fires.
     scheduled: bool = False,
     # #1223 review (Minor): the run's cancel signal, reserved by the
     # endpoint BEFORE the run's first await. When present, this run uses
@@ -3961,6 +3963,11 @@ async def run_agent(
             # not the user's own words and must not reset the session goal
             # (review #1112 round 5).
             continuation=bool(is_notification or is_wake),
+            # #1346: the unattended-fire posture must reach the claimed
+            # body too - it suppresses the session-goal write and the
+            # completion verifier there (run_agent only used the flag for
+            # the tape buffer before).
+            scheduled=scheduled,
             cancel_event=cancel_event,
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
@@ -4091,6 +4098,13 @@ async def _run_agent_claimed(
     # user_text is NOT the user's own words, so it must not replace the
     # durable session goal (the completion verifier's objective).
     continuation: bool = False,
+    # #1346: True when a SCHEDULED FIRE (scheduler._run_and_settle) is
+    # consuming this run. A scheduled fire is unattended: the fire prompt
+    # must not become the durable session goal, and the completion
+    # verifier must never gate (loop) the run - the fire settles after
+    # the model's natural completion, matching the #1139 v1 fixed
+    # profile (no questions, no voice, no verifier).
+    scheduled: bool = False,
     # #1223 review (Minor): the endpoint-reserved cancel signal - this
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
@@ -4244,7 +4258,17 @@ async def _run_agent_claimed(
     # never in the frozen system-prompt head, so prefix caching is untouched.
     # Best-effort: a failed write must not break the turn.
     session_goal = (turn_user_text or "").strip()
-    if continuation:
+    if scheduled:
+        # #1346: a scheduled fire is unattended - the fire prompt (agent
+        # prompt + standing instructions) is not the user's objective.
+        # Neither write it as the durable session goal nor let it reach
+        # the verifier: the goal overlay would show the standing-
+        # instructions blob as the chat's objective, and the verifier
+        # gate below never runs on this path (explicit `not scheduled`
+        # guard there too). The fire settles after the model's natural
+        # completion, matching the #1139 v1 fixed profile.
+        session_goal = ""
+    elif continuation:
         # Review #1112 round 5: a continuation turn (notification, wake,
         # hand-off) carries synthetic user_text -- the <task-notification>
         # payload, a wake prompt, a relayed queued message. It must NOT
@@ -4277,14 +4301,20 @@ async def _run_agent_claimed(
     # objective from the row. A TodoWrite earlier in THIS run (or a resumed
     # run) may have refined session_goal; the re-injected tail (below) and the
     # verifier must see the refined summary, not the frozen root prompt.
-    try:
-        # #1116: session_goal is a meta column - narrow read.
-        _g = await get_conversation_meta(conversation_id)
-        _g_raw = (_g or {}).get("session_goal")
-        if isinstance(_g_raw, str) and _g_raw.strip():
-            session_goal = _g_raw.strip()
-    except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
-        log.warning("session_goal_reread_failed")
+    # #1346: a scheduled fire carries no goal of its own, so it skips this
+    # re-read entirely - the stored goal is never adopted (the verifier gate
+    # is guarded by `not scheduled` regardless), and the extra meta query (and
+    # its failure log) is avoided on the unattended path. Interactive turns
+    # keep the read and adoption unchanged.
+    if not scheduled:
+        try:
+            # #1116: session_goal is a meta column - narrow read.
+            _g = await get_conversation_meta(conversation_id)
+            _g_raw = (_g or {}).get("session_goal")
+            if isinstance(_g_raw, str) and _g_raw.strip():
+                session_goal = _g_raw.strip()
+        except Exception:  # noqa: BLE001 — the objective is an anchor, not a gate
+            log.warning("session_goal_reread_failed")
 
     # #855: the durable todo list (the multi-goal checklist). Read the
     # conversation row's `session_todos` so the checklist survives a session
@@ -6528,7 +6558,16 @@ async def _run_agent_claimed(
                 # (the turn completes) so a flaky provider never wedges it.
                 # Raced against cancel_ev (issue #389) so a Stop cuts the
                 # in-flight audit instead of blocking on it.
-                if completion_verifier_enabled and session_goal:
+                # #1346: a scheduled fire is unattended - the verifier
+                # must never gate it. On a failing verdict the loop below
+                # appends "Continue working toward the active session
+                # goal" and continues the step loop: with no user to
+                # steer, a persistently-failing audit burned the whole
+                # step budget (200 turn calls + 200 verifier calls in
+                # the issue's repro, settling `error`). The v1 fire
+                # profile (#1139) is fixed, autonomous, fresh context -
+                # the fire settles after the model's natural completion.
+                if completion_verifier_enabled and session_goal and not scheduled:
                     # #1276: audit against the agent's OWN TodoWrite
                     # checklist too - re-read the CURRENT persisted list
                     # (TodoWrite may have run this turn; the audit must
