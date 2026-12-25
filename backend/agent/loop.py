@@ -7748,6 +7748,11 @@ async def _run_agent_claimed(
                         # #383: this chat's pinned sub-agent scope — every
                         # delegation of the turn streams there ('' = auto).
                         chat_scope=subagent_scope,
+                        # #1369: the parent's unattended-fire posture
+                        # reaches the delegated runs, so a sub-agent's
+                        # TodoWrite on a scheduled fire cannot write the
+                        # fire-prompt blob as session_goal.
+                        scheduled=scheduled,
                     )
                 )
 
