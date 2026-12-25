@@ -3310,7 +3310,13 @@ export function RemoteTranscriptDialog({
   // prompt, NOT the user's objective (#1346 established the same rule on
   // the backend) — skip it so the goal banner never re-expands the
   // fire's collapsed #198 chip (standing-instructions leak).
-  const remoteObjective = (renderedMessages ?? []).find((m) => m.role === 'user' && !m.meta?.agent_prompt)?.content ?? ''
+  // #1388: ONE source of truth for the objective's own source row -- the
+  // first UNTAGGED user row. The banner suppression below compares against
+  // the SAME row; before #1388 it compared against the first user row
+  // regardless of tag, so a real user turn identical to a tagged fire
+  // prompt defeated the comparison and duplicated the root prompt.
+  const remoteObjectiveRow = (renderedMessages ?? []).find((m) => m.role === 'user' && !m.meta?.agent_prompt)
+  const remoteObjective = remoteObjectiveRow?.content ?? ''
 
   // ---- Remote turn composer (#110) ---------------------------------------
   // Streams an owner-qualified turn through the device turn endpoint and
@@ -4139,7 +4145,7 @@ export function RemoteTranscriptDialog({
           // #856: a nonempty remote checklist still shows the card even when the
           // objective matches the first user message (the suppression above only
           // applies when there is no checklist to display).
-          {((remoteTodos && remoteTodos.length > 0) || (remoteObjective && remoteObjective !== (renderedMessages.find((m) => m.role === 'user')?.content ?? ''))) && (
+          {((remoteTodos && remoteTodos.length > 0) || (remoteObjective && remoteObjective !== (remoteObjectiveRow?.content ?? ''))) && (
             <ObjectiveCard objective={remoteObjective} iteration={goalIterationCount(renderedMessages ?? [])} todos={remoteTodos} />
           )}
           {renderedMessages && renderedMessages.length > 0 && <div className="space-y-4">{renderedMessages.map((message, index) => editing ? <label key={message.id} className="block"><span className="mb-1 block font-mono text-[10px] text-zinc-500">{message.role}</span><textarea aria-label={`Edit ${message.role} message ${index + 1}`} className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200" value={message.content} onChange={(event) => setDraftMessages((current) => current?.map((item, itemIndex) => itemIndex === index ? { ...item, content: event.target.value } : item) ?? null)} /></label> : <MessageView key={message.id} msg={message}/> )}</div>}
