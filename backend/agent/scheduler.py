@@ -41,6 +41,16 @@ def _patch(agent_id: str, **fields) -> dict | None:
     """Merge-update one agent row (dict-form wrapper over the DB layer)."""
     return _db_update_agent(agent_id, fields)
 
+
+def _schedule_epoch(agent: dict | None) -> str:
+    """#1378 review (race round): the row's updated_at is the edit epoch.
+
+    Second resolution -- a coarse token, but enough for the two races this
+    round closes: a concurrent write between the epoch capture and the
+    decision flips it. "" when the row is gone (the callers treat missing
+    as no-op anyway)."""
+    return (agent or {}).get("updated_at") or ""
+
 log = logging.getLogger("yaah.scheduler")
 
 VALID_SCHEDULE_TYPES = ("interval", "daily", "weekly")
@@ -929,13 +939,24 @@ async def _ensure_future_slot(aid: str):
     stale_edit = bool(
         edited and edited[0] == stype and edited[1] == spec_str
     )
-    if overdue or stale_edit:
-        await _patch(
-            aid,
-            next_fire_at=compute_next_fire(
-                stype, spec_str, datetime.now()
-            ).isoformat(timespec="seconds"),
-        )
+    if not (overdue or stale_edit):
+        return
+    new_slot = compute_next_fire(
+        stype, spec_str, datetime.now()
+    ).isoformat(timespec="seconds")
+    # #1378 review (race round): the roll goes through a compare-and-set on
+    # the slot this read saw. A schedule edit committing between the read
+    # and the write owns a fresh slot; the WHERE clause makes the stale
+    # write a no-op instead of re-timing the row from the OLD schedule.
+    if nxt is None:
+        await _patch(aid, next_fire_at=new_slot)
+    else:
+        landed = await _db_cas_next_fire(aid, nxt, new_slot)
+        if not landed:
+            log.info(
+                "agent %s settle roll aborted: slot moved between read and "
+                "write (concurrent schedule edit?)", aid,
+            )
 
 
 def cancel_agent_run(conversation_id: int):

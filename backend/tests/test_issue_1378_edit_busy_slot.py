@@ -21,7 +21,12 @@ import pytest
 
 from backend.agent import loop
 from backend.agent import scheduler as sched
-from backend.db.database import create_agent, create_conversation, get_agent
+from backend.db.database import (
+    create_agent,
+    create_conversation,
+    get_agent,
+    update_agent as db_update_agent,
+)
 
 from backend.tests.test_scheduler import make_agent, drain_pending
 
@@ -270,5 +275,98 @@ async def test_startup_roll_forward_skips_live_conversation():
     assert row["last_status"] == "running"
     slot = datetime.fromisoformat(row["next_fire_at"])
     assert slot < datetime.now(), "the live row's slot must stay untouched"
+
+    loop._running_convs.discard(conv)
+
+
+async def test_settle_roll_aborts_when_slot_moved_mid_roll(tmp_path, monkeypatch):
+    """#1378 review (race round): settlement's roll is a compare-and-set on
+    the slot the settle read saw. A schedule edit committing between that
+    read and the write owns a fresh slot; the stale roll write must be a
+    no-op, not a re-time from the OLD schedule."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        id="clobrace",
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        # Overdue so the roll fires at all.
+        next_fire_at=(datetime.now() - timedelta(minutes=10)
+                      ).isoformat(timespec="seconds"),
+    ))
+
+    real_cas = sched._db_cas_next_fire
+
+    async def cas_after_edit(aid, expected, value):
+        # The concurrent edit lands between the settle read and the CAS:
+        # it writes its own fresh slot, so `expected` no longer matches.
+        await real_cas(
+            aid, expected,
+            (datetime.now() + timedelta(hours=9)).isoformat(timespec="seconds"),
+        )
+        return await real_cas(aid, expected, value)  # now a no-op
+
+    monkeypatch.setattr(sched, "_db_cas_next_fire", cas_after_edit)
+    await sched._ensure_future_slot(agent_row["id"])
+    row = await get_agent(agent_row["id"])
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot.hour != datetime.fromisoformat(
+        sched.compute_next_fire(
+            row["schedule_type"], row["schedule_spec"], datetime.now()
+        ).isoformat(timespec="seconds")
+    ).hour or slot > datetime.now() + timedelta(hours=8), (
+        f"the settle roll must not overwrite the concurrent edit's slot, "
+        f"got {slot}")
+    assert slot > datetime.now() + timedelta(hours=8), (
+        f"the mover's fresh slot must survive the aborted roll, got {slot}")
+
+    loop._running_convs.discard(conv)
+
+
+async def test_stale_patch_write_cannot_lose_a_mid_handler_edit(tmp_path, monkeypatch):
+    """#1378 review (race round): settlement races the PATCH handler -- the
+    settle roll (applying the edited schedule) lands between the handler's
+    entry read and its write. The handler's epoch check catches the moved
+    row and re-times from the FRESH stored schedule, so an edit that landed
+    mid-handler is never overwritten by the old cadence's slot."""
+    from backend.main import app
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        id="clobmid",
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        next_fire_at=(datetime.now() - timedelta(minutes=10)
+                      ).isoformat(timespec="seconds"),
+    ))
+
+    real_update = db_update_agent
+
+    async def update_with_interleaved_settle(agent_id, fields):
+        # Race A shape: a second edit lands mid-handler -- the settle roll
+        # applies it (the busy stash is consumed), and THEN this handler's
+        # write lands with the OLD schedule's slot, overwriting the edit.
+        # The handler's post-write epoch check must catch the moved row and
+        # re-time from the FRESH stored schedule.
+        await real_update(agent_id, {
+            "schedule_type": "daily",
+            "schedule_spec": json.dumps({"time": "09:00"}),
+            # updated_at is not a writable column, so the aliasing window
+            # (two writes inside the same second) cannot be forced here;
+            # the settle roll's own CAS guard is the backstop for that
+            # window (test_settle_roll_aborts_when_slot_moved_mid_roll).
+        })
+        await sched._ensure_future_slot(agent_id)
+        return await real_update(agent_id, fields)
+
+    from backend import main
+
+    monkeypatch.setattr(main, "db_update_agent", update_with_interleaved_settle)
+    await _patch(app, agent_row["id"], _body(
+        tmp_path, schedule_type="daily", schedule_spec={"time": "09:00"}))
+    row = await get_agent(agent_row["id"])
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot.hour == 9 and slot.minute == 0, (
+        f"the edited daily-09:00 schedule must win over the interleaved "
+        f"settle roll's old-cadence slot, got {slot}")
 
     loop._running_convs.discard(conv)

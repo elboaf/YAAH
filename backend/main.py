@@ -3120,6 +3120,9 @@ async def api_agents_update(agent_id: str, request: Request):
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
+    # #1378 review (race round): the edit epoch -- settlement (_ensure_future_slot)
+    # racing this handler flips updated_at; checked after the write below.
+    epoch = scheduler_mod._schedule_epoch(existing)
     # #1139: the retired knobs are rejected by extra="forbid" at the parse
     # above (mapped to a 400); a full-record replace leaves their stored
     # (dead) columns untouched.
@@ -3165,6 +3168,27 @@ async def api_agents_update(agent_id: str, request: Request):
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
         await update_conversation(existing["conversation_id"], title=record["name"])
+    # #1378 review (race round): settlement raced this PATCH -- the row's
+    # epoch moved between the entry read and this write. Settlement's roll
+    # may have landed BEFORE the write above (the stale write would then
+    # re-time the row from the schedule this read saw, losing an edit that
+    # landed mid-handler). Re-read and, while the agent is idle, recompute
+    # from the FRESH stored schedule so the latest edit wins; while busy,
+    # the settle path (CAS-guarded roll) owns the slot.
+    fresh = await db_get_agent(agent_id)
+    if (
+        fresh is not None
+        and scheduler_mod._schedule_epoch(fresh) != epoch
+        and not (conv_id and agent_is_running(conv_id))
+    ):
+        stype_f = fresh.get("schedule_type") or "interval"
+        spec_f = fresh.get("schedule_spec") or "{}"
+        await db_update_agent(agent_id, {
+            "next_fire_at": scheduler_mod.compute_next_fire(
+                stype_f, spec_f
+            ).isoformat(timespec="seconds"),
+        })
+        record = await db_get_agent(agent_id) or record
     # A schedule edit invalidates any parked retry state: the state's
     # scheduled_next belongs to the OLD schedule, and its presence would
     # make the next due tick re-enter as a retry (is_retry=True) and write
