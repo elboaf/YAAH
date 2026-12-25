@@ -1444,6 +1444,13 @@ async def api_move_conversation(conversation_id: int, body: ConversationMove):
 
 @app.delete("/api/conversations/{conversation_id}")
 async def api_delete_conversation(conversation_id: int):
+    # #1361 review (minor): capture the pinned agents' ids BEFORE the
+    # delete - the FK is ON DELETE SET NULL, so after the commit every
+    # agent's conversation_id is NULL and a lookup by the retired
+    # relationship matches nothing; a post-commit read that fails would
+    # also answer an already-committed delete with an error, and a
+    # repeated DELETE returns 404 before the cleanup ever runs.
+    pinned_agent_ids = await list_agents_for_conversation(conversation_id)
     try:
         ok = await delete_conversation(conversation_id)
     except RemoteProtocolError as error:
@@ -1451,6 +1458,19 @@ async def api_delete_conversation(conversation_id: int):
     if not ok:
 
         raise HTTPException(status_code=404, detail="conversation not found")
+    # #1361: purge the per-conversation in-process registries (message
+    # queue, steer flag, stop hold, pending notices, handoff custody,
+    # reserved cancel event, tape buffer, detached-process keys) so a
+    # queued message cannot be re-sent into the deleted row's FK crash
+    # and a reused rowid cannot resurrect stale state.
+    from backend.agent.loop import purge_conversation_state
+
+    purge_conversation_state(conversation_id, cancel_live_run=True)
+    # Scheduled agents pinned to this conversation lose their retry
+    # bookkeeping too - the agent rows themselves stay (the UI confirms
+    # the delete; a scheduled agent's pinned chat is the agent).
+    for _aid in pinned_agent_ids:
+        scheduler_mod.clear_retry_state(_aid)
     return {"ok": True}
 
 
@@ -1752,6 +1772,15 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # client (or a hand-rolled request) can never stream the chat against
     # a directory it is no longer filed under.
     conv = await get_conversation_meta(conversation_id)
+    if conv is None:
+        # #1361: the conversation row is gone (deleted while this client
+        # held a stale list). Refuse up front like the sibling routes -
+        # the run's first DB write (persisting the user message) would
+        # die on the messages FK, burning the admission for a run that
+        # can never run. Drop this POST's cancel reservation too, the
+        # same as every other refusal path.
+        _drop_reservation()
+        raise HTTPException(status_code=404, detail="conversation not found")
     turn_workspace = (conv or {}).get("workspace") or ""
     # Per-chat model + effort (#51/#76): resolve what this turn runs on.
     agent = None
@@ -1902,6 +1931,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
                 detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
         if _reason == "claimed":
             return {"run_started": True}
+        if _reason == "conversation_gone":
+            # #1361 review (minor): the delete landed between the early
+            # guard and the claim - the claim transaction refused it.
+            # Honest 404, and the reservation is dropped (the run never
+            # started).
+            _drop_reservation()
+            raise HTTPException(
+                status_code=404, detail="conversation not found")
         raise HTTPException(
             status_code=409,
             detail=("a remote edit lease is active in this conversation"
@@ -2135,6 +2172,11 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
     if _reason == "claimed":
         return {"run_started": True}
+    if _reason == "conversation_gone":
+        # #1361 review (minor): LAN twin of the same-loop 404 mapping.
+        _drop_reservation()
+        raise HTTPException(
+            status_code=404, detail="conversation not found")
     raise HTTPException(
         status_code=409,
         detail=("a remote edit lease is active in this conversation"
@@ -2564,6 +2606,7 @@ from backend.db.database import (
     delete_instruction,
     get_agent as db_get_agent,
     get_agent_for_conversation,
+    list_agents_for_conversation,
     list_agents as db_list_agents,
     list_instructions,
     update_agent as db_update_agent,
@@ -3150,6 +3193,12 @@ async def api_agents_remove(agent_id: str):
         await db_delete_agent(agent_id)
         if conv_id:
             await delete_conversation(conv_id)
+            # #1361: the conversation row is gone, but its in-process state
+            # (queue, notices, custody, tape, detached keys) must go with it
+            # - same purge as the conversation delete route.
+            from backend.agent.loop import purge_conversation_state
+
+            purge_conversation_state(conv_id)
     finally:
         scheduler_mod.clear_retry_state(agent_id)
     return {"ok": True}

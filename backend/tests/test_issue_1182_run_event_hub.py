@@ -1653,21 +1653,27 @@ async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(mo
 
     monkeypatch.setattr(agent_loop, "_run_agent_claimed", fake_claimed)
 
+    # #1361 review: the claim re-checks the conversation row's existence
+    # under its writer lock, so the fire needs a REAL row (the synthetic
+    # CONV id alone would refuse as conversation_gone).
+    from backend.db.database import create_conversation as _create_conv
+    conv_id = await _create_conv("1182-own-buffer-fire")
+
     # A finished predecessor buffer, so "seq continues" is observable.
-    scheduler_mod._tape_buffers[CONV] = {
+    scheduler_mod._tape_buffers[conv_id] = {
         "seq": 5, "running": False, "events": [], "owner": "scheduled",
         "settled": True,
     }
-    agent_loop._running_convs.discard(CONV)
+    agent_loop._running_convs.discard(conv_id)
     try:
         await scheduler_mod._run_and_settle(
-            "own-buffer-fire", CONV, "do the thing", "", "default",
+            "own-buffer-fire", conv_id, "do the thing", "", "default",
             "medium", one_shot=True,
         )
-        buf = scheduler_mod._tape_buffers.get(CONV)
+        buf = scheduler_mod._tape_buffers.get(conv_id)
         assert buf is not None
         assert len(claimed_buffers) == 1 and claimed_buffers[0] is buf
-        assert not agent_loop.agent_is_running(CONV)
+        assert not agent_loop.agent_is_running(conv_id)
         # Still the scheduled fire's buffer, continuing the sequence.
         assert buf["owner"] == "scheduled"
         assert buf["seq"] == 7
@@ -1678,8 +1684,8 @@ async def test_successful_fire_keeps_its_own_tape_through_the_real_claim_path(mo
         # ... and the fire's own finally settled exactly this buffer.
         assert buf["running"] is False and buf["settled"] is True
     finally:
-        agent_loop._running_convs.discard(CONV)
-        scheduler_mod._tape_buffers.pop(CONV, None)
+        agent_loop._running_convs.discard(conv_id)
+        scheduler_mod._tape_buffers.pop(conv_id, None)
 
 
 def test_fire_that_lost_the_claim_race_cannot_write_into_the_winners_tape():

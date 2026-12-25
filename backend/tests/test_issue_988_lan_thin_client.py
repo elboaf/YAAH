@@ -644,7 +644,13 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
     async def send(payload):
         frames.append(json.loads(payload))
 
-    cid = 777
+    # A REAL conversation row: #1361 made the turn endpoint 404 a
+    # missing one (the old shape answered 200 for a deleted/unknown
+    # conversation and the run died on the messages FK). The bridge
+    # contract under test is the loop routing, not the id's provenance.
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("988-bridge")
     loop_mod._running_convs.discard(cid)
     hub_mod.subscribe(cid, {"send": send})
 
@@ -832,30 +838,37 @@ async def test_a_zombie_lan_port_never_grants_loopback_trust(_clean, monkeypatch
 
 async def test_a_refused_claim_leaves_no_owner_loop_entry(_clean, monkeypatch):
     """S10 (round-2, 4796198612): a run that never acquires its claim
-    (busy) must not register - or overwrite - an owner-loop entry."""
+    (busy) must not register - or overwrite - an owner-loop entry.
+
+    #1361 review: the conversation gets a REAL row - the claim now
+    re-checks the row's existence under its writer lock, so a synthetic
+    id would refuse as conversation_gone before ever reaching the busy
+    check this test pins."""
     import asyncio as aio
 
     from backend.agent import loop as loop_mod
+    from backend.db.database import create_conversation
 
-    loop_mod._run_loops[31337] = aio.get_running_loop()  # a "live" run
+    cid = await create_conversation("988-refused-claim")
+    loop_mod._run_loops[cid] = aio.get_running_loop()  # a "live" run
     events = []
 
     # The REAL claim machinery: _try_begin_run_excluding_remote_lease
     # (SQLite BEGIN IMMEDIATE + lease check) must refuse while the live
-    # run holds 31337 in _running_convs, and run_agent must yield the
+    # run holds cid in _running_convs, and run_agent must yield the
     # busy error WITHOUT registering its loop over the live entry.
-    loop_mod._running_convs.add(31337)
+    loop_mod._running_convs.add(cid)
     try:
         async for chunk in loop_mod.run_agent(
-            31337, "second turn", workspace="", persist_user=False
+            cid, "second turn", workspace="", persist_user=False
         ):
             events.append(chunk)
     finally:
-        loop_mod._running_convs.discard(31337)
+        loop_mod._running_convs.discard(cid)
     assert any('"kind": "busy"' in chunk for chunk in events), (
         "the attempt must be refused by the real claim path, not just skipped"
     )
-    assert loop_mod._run_loops.get(31337) is aio.get_running_loop(), (
+    assert loop_mod._run_loops.get(cid) is aio.get_running_loop(), (
         "the live entry must survive an unclaimed attempt"
     )
 

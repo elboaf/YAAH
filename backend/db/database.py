@@ -2572,6 +2572,20 @@ async def update_agent(agent_id: str, fields: dict) -> dict | None:
         return dict(row) if row else None
 
 
+async def list_agents_for_conversation(conversation_id: int) -> list[str]:
+    """The ids of agents pinned to a conversation BEFORE it is deleted
+    (#1361 review): the FK is ON DELETE SET NULL, so a post-delete lookup
+    by conversation_id matches nothing and the delete route's retry-state
+    cleanup would silently skip the affected agents. Read the ids first;
+    the cleanup runs after the delete succeeds."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM agents WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        return [row["id"] for row in await cur.fetchall()]
+
+
 async def compare_and_set_next_fire(
     agent_id: str, expected: str | None, value: str
 ) -> bool:

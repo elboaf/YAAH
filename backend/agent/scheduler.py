@@ -299,6 +299,15 @@ def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
         }
         _tape_buffers[conv_id] = armed
         return armed
+
+
+def purge_conversation_tape(conv_id) -> None:
+    """Drop this conversation's catch-up buffer after the conversation row
+    was deleted (#1361): the buffer is keyed by conversation id and never
+    purged on the delete path, so a reused rowid would resurrect a deleted
+    chat's stale events. Locked like every other buffer mutation."""
+    with _tape_lock:
+        _tape_buffers.pop(conv_id, None)
 
 
 def mark_persisted_text(conv_id, row_id: int) -> None:
