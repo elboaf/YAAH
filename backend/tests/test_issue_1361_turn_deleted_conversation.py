@@ -185,3 +185,30 @@ async def test_delete_agent_pinned_conversation_purges_retry_state(_clean_regist
     assert aid not in scheduler_mod._retry_state
     assert loop_mod.queue_items(cid) == []
     assert await db_get_agent(aid) is None
+
+
+async def test_delete_conversation_route_clears_pinned_agent_retry_state(_clean_registries):
+    """#1361 review (minor): the agents pinned to a deleted chat are
+    captured BEFORE the delete - the FK is ON DELETE SET NULL, so the
+    route's post-delete retry cleanup cannot find them by the retired
+    relationship. Their parked retry entries must still go."""
+    from backend.db.database import create_agent as db_create_agent
+    from backend.db.database import get_agent_for_conversation
+
+    cid = await create_conversation("1361-pinned-retry")
+    agent = await db_create_agent({
+        "id": "aa-1361-pinned", "name": "1361-pinned",
+        "schedule_type": "daily", "schedule_spec": "09:00",
+        "workspace": "", "conversation_id": cid, "prompt": "hi",
+    })
+    aid = agent["id"]
+    scheduler_mod._retry_state[aid] = {"attempts": 3}
+
+    async with await _client() as c:
+        r = await c.delete(f"/api/conversations/{cid}")
+        assert r.status_code == 200
+
+    # The retry bookkeeping went WITH the delete, even though the agent
+    # row survives and its conversation_id was just set to NULL.
+    assert aid not in scheduler_mod._retry_state
+    assert await get_agent_for_conversation(cid) is None

@@ -1444,6 +1444,13 @@ async def api_move_conversation(conversation_id: int, body: ConversationMove):
 
 @app.delete("/api/conversations/{conversation_id}")
 async def api_delete_conversation(conversation_id: int):
+    # #1361 review (minor): capture the pinned agents' ids BEFORE the
+    # delete - the FK is ON DELETE SET NULL, so after the commit every
+    # agent's conversation_id is NULL and a lookup by the retired
+    # relationship matches nothing; a post-commit read that fails would
+    # also answer an already-committed delete with an error, and a
+    # repeated DELETE returns 404 before the cleanup ever runs.
+    pinned_agent_ids = await list_agents_for_conversation(conversation_id)
     try:
         ok = await delete_conversation(conversation_id)
     except RemoteProtocolError as error:
@@ -1462,9 +1469,8 @@ async def api_delete_conversation(conversation_id: int):
     # Scheduled agents pinned to this conversation lose their retry
     # bookkeeping too - the agent rows themselves stay (the UI confirms
     # the delete; a scheduled agent's pinned chat is the agent).
-    for _agent in await db_list_agents():
-        if _agent.get("conversation_id") == conversation_id:
-            scheduler_mod.clear_retry_state(_agent["id"])
+    for _aid in pinned_agent_ids:
+        scheduler_mod.clear_retry_state(_aid)
     return {"ok": True}
 
 
@@ -2587,6 +2593,7 @@ from backend.db.database import (
     delete_instruction,
     get_agent as db_get_agent,
     get_agent_for_conversation,
+    list_agents_for_conversation,
     list_agents as db_list_agents,
     list_instructions,
     update_agent as db_update_agent,
