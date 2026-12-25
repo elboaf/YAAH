@@ -3142,10 +3142,16 @@ async def api_agents_remove(agent_id: str):
     # (clear_retry_state's own docstring promises delete clears it).
     if conv_id and agent_is_running(conv_id):
         scheduler_mod.cancel_agent_run(conv_id)
-    scheduler_mod.clear_retry_state(agent_id)
-    await db_delete_agent(agent_id)
-    if conv_id:
-        await delete_conversation(conv_id)
+    # Clear AFTER the deletes, on EVERY exit path: a fire suspended at its
+    # conversation read can park retry state once control returns, and a
+    # raised delete (e.g. a held remote-edit lease) must not leave the
+    # parked state behind either (#1363 review).
+    try:
+        await db_delete_agent(agent_id)
+        if conv_id:
+            await delete_conversation(conv_id)
+    finally:
+        scheduler_mod.clear_retry_state(agent_id)
     return {"ok": True}
 
 

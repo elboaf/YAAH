@@ -107,3 +107,41 @@ async def test_delete_agent_cancels_mid_run_fire(monkeypatch, tmp_path):
     release.set()
     await drain_pending(max_wait=2.0)
     assert not loop.agent_is_running(conv)
+
+
+@pytest.mark.asyncio
+async def test_delete_clears_retry_state_when_conversation_delete_raises(
+    monkeypatch, tmp_path
+):
+    """A raised delete (e.g. a held remote-edit lease) must still clear the
+    parked retry state: the agent row is already gone, and a leftover entry
+    would make a later due tick treat the retry as a fresh fire."""
+    from httpx import ASGITransport, AsyncClient
+
+    from backend import main as main_mod
+    from backend.agent import scheduler as sched
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        next_fire_at=datetime.now().isoformat(timespec="seconds"),
+    ))
+    sched._retry_state[agent_row["id"]] = {"attempts": 1, "scheduled_next": "2030-01-01T00:00:00"}
+
+    async def boom(_cid):
+        raise RuntimeError("lease held")
+
+    monkeypatch.setattr(main_mod, "delete_conversation", boom)
+
+    from backend.main import app
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        # TestClient re-raises unhandled server exceptions (httpx
+        # semantics); the contract under test is the finally clearing the
+        # state before the exception surfaces.
+        with pytest.raises(RuntimeError, match="lease held"):
+            await c.delete(f"/api/agents/{agent_row['id']}")
+
+    assert agent_row["id"] not in sched._retry_state, (
+        "a raised conversation delete left the deleted agent's retry state behind")
