@@ -163,3 +163,112 @@ async def test_stale_postponed_slot_rolls_forward_at_settle(tmp_path):
 
     loop._running_convs.discard(conv)
     await drain_pending(0.0)
+
+
+async def test_busy_schedule_edit_applies_at_settle(tmp_path):
+    """#1378 review (inline 64b6d3ed): a schedule edit while the chat is
+    mid-run keeps the busy postpone's slot during the run, but settlement
+    must apply the EDITED schedule even when the retained slot is still
+    future -- otherwise the old cadence's slot fires one more run."""
+    from backend.main import app
+
+    conv, agent_row, gate = await _busy_agent(tmp_path, id="clobsettle")
+    assert await sched.fire_agent(await get_agent(agent_row["id"])) == "busy"
+    postponed = datetime.fromisoformat(
+        (await get_agent(agent_row["id"]))["next_fire_at"])
+    assert postponed > datetime.now(), "test premise: the busy slot is future"
+
+    # Edit the schedule mid-run: interval/30 -> daily at 09:00.
+    await _patch(app, agent_row["id"], _body(
+        tmp_path, schedule_type="daily", schedule_spec={"time": "09:00"}))
+    row = await get_agent(agent_row["id"])
+    assert datetime.fromisoformat(row["next_fire_at"]) <= (
+        postponed + timedelta(seconds=1)), (
+        "the busy edit must not rewrite next_fire_at during the run")
+
+    # Settlement: the retained (future, old-cadence) slot is replaced by
+    # the edited schedule's next slot -- never the old 12:30-style slot.
+    await sched._ensure_future_slot(agent_row["id"])
+    row = await get_agent(agent_row["id"])
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot.hour == 9 and slot.minute == 0, (
+        f"settlement must apply the edited daily-09:00 schedule, got {slot}")
+
+    gate.set()
+    loop._running_convs.discard(conv)
+
+
+async def test_busy_rename_keeps_the_postponed_slot_at_settle(tmp_path):
+    """The rename-only counterpart: no schedule change is recorded, so
+    settlement's roll keeps the busy postpone (it is future, not overdue).
+    """
+    from backend.main import app
+
+    conv, agent_row, gate = await _busy_agent(tmp_path, id="clobrename")
+    assert await sched.fire_agent(await get_agent(agent_row["id"])) == "busy"
+    postponed = datetime.fromisoformat(
+        (await get_agent(agent_row["id"]))["next_fire_at"])
+
+    await _patch(app, agent_row["id"], _body(tmp_path, name="renamed"))
+    await sched._ensure_future_slot(agent_row["id"])
+    row = await get_agent(agent_row["id"])
+    assert datetime.fromisoformat(row["next_fire_at"]) <= (
+        postponed + timedelta(seconds=1)), (
+        "a rename-only busy edit must keep the postpone at settlement")
+
+    gate.set()
+    loop._running_convs.discard(conv)
+
+
+async def test_patch_on_overdue_busy_row_leaves_slot_and_status(tmp_path):
+    """#1378 review (inline e8ab534b): the ACTUAL PATCH path with an
+    overdue busy row -- ensure_scheduled() -> startup_roll_forward() must
+    not recompute the overdue slot, and must not stamp the live run
+    'error' (the UI would show a failed run that is still running)."""
+    from backend.main import app
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        id="clobpath",
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        # The run outlived its slot: the busy-postponed row is overdue.
+        next_fire_at=(datetime.now() - timedelta(minutes=10)
+                      ).isoformat(timespec="seconds"),
+        last_status="running",
+    ))
+    loop._running_convs.add(conv)
+
+    await _patch(app, agent_row["id"], _body(tmp_path, name="edited"))
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "running", (
+        "a live run must not be stamped 'error' by the PATCH's roll-forward")
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot < datetime.now(), (
+        f"the overdue busy slot must stay parked until settlement, got {slot}")
+
+    loop._running_convs.discard(conv)
+
+
+async def test_startup_roll_forward_skips_live_conversation():
+    """#1378 review (inline c879c95c): startup_roll_forward skips a row
+    whose conversation has a live run -- no 'error' stamp, no slot
+    recompute. At boot the live-claim set is empty, so crash-leftover
+    recovery still runs (covered by test_scheduler)."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        id="clobboot",
+        conversation_id=conv,
+        next_fire_at=(datetime.now() - timedelta(minutes=10)
+                      ).isoformat(timespec="seconds"),
+        last_status="running",
+    ))
+    loop._running_convs.add(conv)
+
+    await sched.startup_roll_forward()
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "running"
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot < datetime.now(), "the live row's slot must stay untouched"
+
+    loop._running_convs.discard(conv)

@@ -70,6 +70,16 @@ _task: asyncio.Task | None = None
 # agent_id -> {"attempts": int, "scheduled_next": iso}
 _retry_state: dict[str, dict] = {}
 
+# #1378 review: a schedule edit that lands while the agent's chat is
+# mid-run must not rewrite next_fire_at (the busy postpone owns it), but
+# the retained slot may belong to the OLD schedule and still be in the
+# future -- settlement's overdue-only roll would keep it and fire once
+# outside the edited schedule. The PATCH records the edited schedule here;
+# settlement consumes it. In-memory like _retry_state: a restart re-reads
+# the stored schedule and _ensure_future_slot recomputes from it anyway.
+# agent_id -> (schedule_type, schedule_spec_str)
+_busy_schedule_edits: dict[str, tuple[str, str]] = {}
+
 # Strong refs to the run tasks. The event loop holds only weak refs to
 # tasks, so an unreferenced create_task can be garbage-collected mid-run
 # at its next await — the run silently vanishes (no error, no finally),
@@ -897,22 +907,33 @@ async def _ensure_future_slot(aid: str):
     ~60s ahead; a run that outlives its schedule (or a stop) leaves that
     slot in the past, and without this roll the next tick would immediately
     re-fire the run the user just stopped. Missed slots collapse into the
-    single next future slot — there is deliberately no backlog."""
+    single next future slot — there is deliberately no backlog.
+
+    #1378 review: a schedule edit that landed mid-run (recorded in
+    _busy_schedule_edits) also applies here even when the retained slot is
+    still in the future — that slot belongs to the OLD schedule, and
+    keeping it would fire one run outside the edited one. The recompute
+    keys off the stored schedule, so a genuine busy postpone (no stash
+    entry) still rolls only when overdue."""
     row = await get_agent(aid)
     if row is None:
         return
+    edited = _busy_schedule_edits.pop(aid, None)
+    stype = row.get("schedule_type") or "interval"
+    spec_str = row.get("schedule_spec") or "{}"
     nxt = row.get("next_fire_at")
     try:
         overdue = not nxt or datetime.fromisoformat(nxt) <= datetime.now()
     except (TypeError, ValueError):
         overdue = True
-    if overdue:
+    stale_edit = bool(
+        edited and edited[0] == stype and edited[1] == spec_str
+    )
+    if overdue or stale_edit:
         await _patch(
             aid,
             next_fire_at=compute_next_fire(
-                row.get("schedule_type") or "interval",
-                row.get("schedule_spec") or "{}",
-                datetime.now(),
+                stype, spec_str, datetime.now()
             ).isoformat(timespec="seconds"),
         )
 
@@ -926,10 +947,28 @@ def cancel_agent_run(conversation_id: int):
     loop_mod.cancel_agent(conversation_id)
 
 
+def record_busy_schedule_edit(agent_id: str, stype: str, spec_str: str):
+    """Record a schedule edit that landed while the agent's chat was
+    mid-run (#1378 review). Settlement (_ensure_future_slot) consumes it:
+    the busy postpone's next_fire_at belongs to the OLD schedule, and the
+    overdue-only roll would otherwise keep a future slot from it -- one
+    extra run outside the edited schedule."""
+    _busy_schedule_edits[agent_id] = (stype, spec_str)
+
+
+def clear_busy_schedule_edit(agent_id: str):
+    """Drop a pending busy-schedule edit -- the idle PATCH path recomputes
+    next_fire_at directly, so nothing may carry over to settlement."""
+    _busy_schedule_edits.pop(agent_id, None)
+
+
 def clear_retry_state(agent_id: str):
     """Drop pending retry bookkeeping for an agent — used when it is paused
-    or deleted, so a scheduled retry can't resurrect it."""
+    or deleted, so a scheduled retry can't resurrect it. Also drops any
+    pending busy-schedule edit (#1378 review): pause/delete/cancel all
+    funnel through here, so a stashed edit can never outlive its run."""
     _retry_state.pop(agent_id, None)
+    _busy_schedule_edits.pop(agent_id, None)
 
 
 async def _tick():
@@ -957,9 +996,21 @@ async def _loop():
 async def startup_roll_forward():
     """Skip-missed-fires semantics (issue #41): anything that came due while
     no backend was alive is skipped SILENTLY — its next_fire_at rolls
-    forward to the next future slot. No catch-up fire."""
+    forward to the next future slot. No catch-up fire.
+
+    #1378 review: a conversation with a LIVE run is skipped entirely —
+    ensure_scheduled() reaches here on every agent CRUD call, and a row
+    whose run is still in flight must not be stamped "error" while it runs
+    (the UI would show a failed run), nor have its overdue busy-postponed
+    slot recomputed before settlement owns it. At boot the live-claim set
+    is empty, so crash-leftover recovery still runs for every row."""
+    from backend.agent.loop import agent_is_running
+
     now = datetime.now()
     for agent in await list_agents():
+        conv_id = agent.get("conversation_id")
+        if conv_id and agent_is_running(conv_id):
+            continue
         # A restart orphans nothing (runs live in this process), so a row
         # still marked "running" is a crash/interrupt leftover — record it
         # as such instead of leaving the UI showing a run that never ended.
