@@ -1994,6 +1994,51 @@ def hold_after_stop(conversation_id: int, generation: int | None) -> bool:
     return _stopped_generations.get(int(conversation_id)) == int(generation)
 
 
+def purge_conversation_state(conversation_id: int,
+                             *, cancel_live_run: bool = False) -> None:
+    """Drop EVERY per-conversation in-process registry entry after the
+    conversation row was deleted (#1361).
+
+    The registries are keyed by conversation id and never purged on the
+    delete path: a queued message survives the delete and the run-end
+    drain hands it back for the client to re-send (straight into the
+    user-message FK crash the 404 guard in ``api_agent_turn`` closes),
+    and a deleted id's reserved cancel event, steer flag, stop hold,
+    pending notices and handoff custody can resurface if SQLite reuses
+    the rowid. Best-effort by design: each registry is dropped
+    independently, and a live run is NOT cancelled here (the delete
+    route only succeeds when no lease blocks it; the run's own first
+    write fails on the deleted row and its finally unwinds)."""
+    cid = int(conversation_id)
+    from backend.agent import detached as _detached
+    from backend.agent import scheduler as _sched
+
+    # Message queue + steer flag + hard-Stop hold.
+    _message_queues.pop(cid, None)
+    _steer_flags.pop(cid, None)
+    _stopped_generations.pop(cid, None)
+    # Notices held at the run-end drain + handoff custody records.
+    _pending_notices.pop(cid, None)
+    with _handoff_custody_lock:
+        _handoff_custody.pop(cid, None)
+    # The run's reserved cancel signal (dropped only if no newer
+    # reservation replaced it - same identity guard as _drop_reserved_cancel).
+    _reserved_cancel_events.pop(cid, None)
+    # Scheduler-side tape buffer (interactive + scheduled runs share the
+    # map, keyed by conversation id for local chats).
+    _sched.purge_conversation_tape(cid)
+    # Detached-process generation registry + its claim keys.
+    _detached.purge_conversation(cid)
+    # A LIVE run's cancel signal: only the delete route asks for this
+    # (the row is gone; the run's next DB write would die on the FK -
+    # the cancel unwinds it at its next step boundary instead). The
+    # agent-delete route passes False: its pinned conversation's run may
+    # legitimately still be finishing, and the purge above already
+    # dropped the state that mattered.
+    if cancel_live_run:
+        cancel_agent(cid)
+
+
 def enqueue_message(
     conversation_id: int,
     text: str,

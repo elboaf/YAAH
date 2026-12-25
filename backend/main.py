@@ -1451,6 +1451,20 @@ async def api_delete_conversation(conversation_id: int):
     if not ok:
 
         raise HTTPException(status_code=404, detail="conversation not found")
+    # #1361: purge the per-conversation in-process registries (message
+    # queue, steer flag, stop hold, pending notices, handoff custody,
+    # reserved cancel event, tape buffer, detached-process keys) so a
+    # queued message cannot be re-sent into the deleted row's FK crash
+    # and a reused rowid cannot resurrect stale state.
+    from backend.agent.loop import purge_conversation_state
+
+    purge_conversation_state(conversation_id, cancel_live_run=True)
+    # Scheduled agents pinned to this conversation lose their retry
+    # bookkeeping too - the agent rows themselves stay (the UI confirms
+    # the delete; a scheduled agent's pinned chat is the agent).
+    for _agent in await db_list_agents():
+        if _agent.get("conversation_id") == conversation_id:
+            scheduler_mod.clear_retry_state(_agent["id"])
     return {"ok": True}
 
 
@@ -1752,6 +1766,15 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
     # client (or a hand-rolled request) can never stream the chat against
     # a directory it is no longer filed under.
     conv = await get_conversation_meta(conversation_id)
+    if conv is None:
+        # #1361: the conversation row is gone (deleted while this client
+        # held a stale list). Refuse up front like the sibling routes -
+        # the run's first DB write (persisting the user message) would
+        # die on the messages FK, burning the admission for a run that
+        # can never run. Drop this POST's cancel reservation too, the
+        # same as every other refusal path.
+        _drop_reservation()
+        raise HTTPException(status_code=404, detail="conversation not found")
     turn_workspace = (conv or {}).get("workspace") or ""
     # Per-chat model + effort (#51/#76): resolve what this turn runs on.
     agent = None
@@ -3137,6 +3160,13 @@ async def api_agents_remove(agent_id: str):
     conv_id = existing.get("conversation_id")
     if conv_id:
         await delete_conversation(conv_id)
+        # #1361: the agent row is gone, but the conversation's in-process
+        # state (queue, notices, custody, tape, detached keys) must go
+        # with it - same purge as the conversation delete route.
+        from backend.agent.loop import purge_conversation_state
+
+        purge_conversation_state(conv_id)
+        scheduler_mod.clear_retry_state(agent_id)
     return {"ok": True}
 
 

@@ -111,6 +111,25 @@ def _generation_of(conversation_id: int) -> int:
     return _convs.get(int(conversation_id), 0)
 
 
+def purge_conversation(conversation_id: int) -> None:
+    """Drop every registry entry keyed to a deleted conversation (#1361):
+    the generation counter, the claimed-exit keys and the pre-delivery
+    pending exits. Without this, a reused rowid would read the old
+    generation (stale spawns of the OLD conversation could match a NEW
+    conversation's generation) and stale claim keys could suppress or
+    re-notify for the new conversation. The generation reset to 0 is
+    safe: a spawn recorded before the delete carries generation >= 1 and
+    mismatches the fresh conversation's first run."""
+    cid = int(conversation_id)
+    _convs.pop(cid, None)
+    with _lock:
+        for key in [k for k in _notified if k[0] == cid]:
+            _notified.discard(key)
+        for entry in [e for e in _pending
+                      if int(e.get("conversation_id") or 0) == cid]:
+            _pending.remove(entry)
+
+
 async def _notification_text(entry: dict) -> str:
     """The ``<task-notification>`` payload: task id, status, and the output
     path plus tail -- modeled on YCode's completion message, so the model
