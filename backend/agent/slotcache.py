@@ -2219,7 +2219,27 @@ async def _gate_inner(
                     "replaced",
                     conversation_id,
                 )
-                _own_gate()
+                # Issue #1349 review (finding 2): record the CONFIRMED
+                # save desk, not the pre-call probe's desk. _own_gate()
+                # publishes slot.get("id") - the probe's selection - but
+                # the save above BANKED the pin for boot_slot, so memory
+                # and pin would disagree; the next gate's probe prefers
+                # memory over the pin (boot + conversation match), and a
+                # restore onto the probe's desk would erase a sibling's
+                # cache and re-bank the wrong pin. The pre-#1349 code
+                # reached _record_post_task(slot_target=boot_slot), which
+                # stored the observed desk - this restores that shape.
+                # prompt_key stays None: no hot decision follows from an
+                # empty reread. _own_gate() itself is NOT changed - its
+                # other callers run before attribution, when boot_slot
+                # is still None.
+                _SLOT_STATE[key] = {
+                    "boot": boot,
+                    "conversation_id": conversation_id,
+                    "id_task": boot_observed.get("id_task"),
+                    "prompt_key": None,
+                    "slot": boot_slot,
+                }
                 return
             ledger = _upsert_bin(
                 ledger,

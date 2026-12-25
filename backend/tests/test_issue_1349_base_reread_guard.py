@@ -406,3 +406,85 @@ async def test_bank_pin_creates_ledger_on_missing_file(
     assert led.exists(), "a missing ledger file must be created on first pin"
     ledger = json.loads(led.read_text("utf-8"))
     assert ledger["pins"]["60"] == {"slot": 1, "ts": ledger["pins"]["60"]["ts"]}
+
+
+@pytest.mark.asyncio
+async def test_empty_reread_publishes_confirmed_boot_slot_in_memory(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1349 review (finding 2): the empty-reread return used
+    _own_gate(), which publishes the PRE-CALL PROBE's desk - but the
+    save banked the pin for boot_slot, the CONFIRMED landing. Memory
+    and pin disagreed; the next gate's probe prefers memory over the
+    pin (boot + conversation match), so a restore could erase a
+    sibling's desk and re-bank the wrong pin.
+
+    The return now publishes boot_slot explicitly: memory names the
+    confirmed desk, prompt_key stays None (no hot decision follows from
+    an empty reread), and the ledger write stays skipped."""
+    router = _Router()
+    router.install(monkeypatch)
+    led = tmp_path / "led.json"
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: led)
+    # Seed WITHOUT a pin for conv 60: the pre-call probe then has no
+    # memory and no pin, so biggest-desk selects slot 1 (55936) - the
+    # probe's desk. The anchor record (conv 60, slot 0) still carries
+    # the attribution, so the save lands on slot 0 (the sole footprint
+    # after the aux prefill). Probe desk (1) != confirmed landing (0):
+    # the exact disagreement this finding is about.
+    boot = _test_boot()
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    sc._write_ledger(API.rstrip("/"), PRESET, {
+        "bins": [
+            {"file": sc.conv_bin_name(61), "kind": "turn",
+             "conversation_id": 61, "n_tokens": 900, "n_written": 900,
+             "boot": boot, "id_task_at_save": 5,
+             "prompt_key": base_name, "slot_target": 1, "ts": 1},
+        ],
+        "pins": {"61": {"slot": 1, "ts": 1}},
+        "records": {
+            "60": {"boot": boot, "slot_target": 0, "id_task_at_save": 5,
+                   "prompt_key": base_name, "ts": 1},
+            "61": {"boot": boot, "slot_target": 1, "id_task_at_save": 5,
+                   "prompt_key": base_name, "ts": 1},
+        },
+    })
+
+    async def chat(messages, tools=None, stream=False, model="", effort="",
+                   max_tokens=None):
+        # The aux prefill REPLACES slot 0's context at prefill size
+        # (1200 -> 1600, sole footprint); slot 1 keeps its old context.
+        # The anchor record (conv 60, slot 0) makes the save
+        # attributable -> boot_slot == 0, while the PRE-CALL probe
+        # selected slot 1 (biggest desk, no pin/memory for conv 60).
+        router.slot = _multi_slot_payload(id_task=5, n_prompts=(1600, 55936))
+        return {"choices": [{"message": {"content": ""}}]}
+
+    monkeypatch.setattr("backend.agent.model_client.chat", chat)
+    state = _arm_flaky_read_after_action(monkeypatch)
+
+    await sc.gate(
+        model="", effort="", conversation_id=60,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+    )
+
+    assert state["failed"], "the flaky read must have armed on the save's reread"
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    rec = sc._SLOT_STATE.get(key)
+    assert rec is not None, "the empty-reread return must publish a record"
+    assert rec["slot"] == 0, (
+        f"memory must name the CONFIRMED boot slot (0), got {rec['slot']}"
+    )
+    assert rec["prompt_key"] is None, (
+        "no hot decision may follow from an empty reread"
+    )
+    # The ledger write is still skipped: the seed survives plus the
+    # pin the save banked (slot 0 - the confirmed landing), and NO
+    # single-entry snapshot replaced the file: the sibling's bin,
+    # record and pin are all still there.
+    ledger = json.loads(led.read_text("utf-8"))
+    assert ledger["pins"]["60"]["slot"] == 0, (
+        "the save's pin bank must name the confirmed landing (0)"
+    )
+    assert "61" in ledger["pins"] and "61" in ledger["records"]
+    assert any(b["conversation_id"] == 61 for b in ledger["bins"])
