@@ -681,6 +681,9 @@ async def _run_and_settle(
     from backend.agent.loop import run_agent
 
     ok, error_text = True, ""
+    # #1373: True when the run refused to start because the conversation
+    # was already claimed (kind: "busy") -- a missed fire, not a run.
+    missed = False
     # Reserve the fire's buffer without disturbing a concurrent interactive
     # claim. run_agent writes after claiming; only this fire settles it.
     own_buf: dict | None = None
@@ -726,6 +729,12 @@ async def _run_and_settle(
                 continue
             if event.get("type") == "error" and event.get("fatal", True):
                 ok, error_text = False, str(event.get("message", "run failed"))
+            elif event.get("kind") == "busy":
+                # #1373: the claim race -- an interactive turn claimed the
+                # conversation during fire_agent's awaits, so this fire
+                # never started. The refusal is fatal=False (PR #265: no
+                # false toast), but it must NOT settle as success either.
+                missed = True
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
@@ -748,6 +757,29 @@ async def _run_and_settle(
                     # catch-up, but the buffer is no longer a live
                     # writer (#1182 review round 4).
                     buf["settled"] = True
+
+    if missed:
+        # #1373: the fire never ran -- an interactive turn won the claim
+        # race during fire_agent's awaits. Settle it as a MISSED fire, not
+        # a success: no 'ok' stamp, no retry-state pop, no retry-budget
+        # consumption, and the slot is postponed (the same BUSY_RETRY_SECONDS
+        # vocabulary fire_agent's pre-check busy uses) so the next tick
+        # retries instead of the cycle being silently skipped. A one-shot
+        # never touches the schedule (#199), so its postpone is skipped.
+        log.info(
+            "agent %s fire missed (conversation claimed mid-race); "
+            "postponing %ss", aid, BUSY_RETRY_SECONDS,
+        )
+        miss_fields = {
+            "last_finished_at": datetime.now().isoformat(timespec="seconds"),
+            "last_status": "busy_missed",
+        }
+        if not one_shot:
+            miss_fields["next_fire_at"] = (
+                datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
+            ).isoformat(timespec="seconds")
+        await _patch(aid, **miss_fields)
+        return
 
     if one_shot:
         # #199: a one-shot's outcome never touches the schedule — no retry
