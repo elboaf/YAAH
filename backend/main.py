@@ -3130,11 +3130,20 @@ async def api_agents_update(agent_id: str, request: Request):
 async def api_agents_remove(agent_id: str):
     """Delete an agent. Per spec the pinned chat goes too (the UI confirms
     first); no client ever asks to keep the transcript."""
+    from backend.agent.loop import agent_is_running
+
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    await db_delete_agent(agent_id)
     conv_id = existing.get("conversation_id")
+    # Delete behaves like pause-plus-remove (#1363): ask an in-flight run to
+    # stop BEFORE its conversation row is deleted under it, and drop any
+    # parked retry state so a scheduled retry can't resurrect the agent
+    # (clear_retry_state's own docstring promises delete clears it).
+    if conv_id and agent_is_running(conv_id):
+        scheduler_mod.cancel_agent_run(conv_id)
+    scheduler_mod.clear_retry_state(agent_id)
+    await db_delete_agent(agent_id)
     if conv_id:
         await delete_conversation(conv_id)
     return {"ok": True}
