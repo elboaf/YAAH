@@ -83,8 +83,21 @@ async def test_delete_agent_cancels_mid_run_fire(monkeypatch, tmp_path):
     real_cancel = sched.cancel_agent_run
 
     def spy_cancel(cid):
+        # Record the conversation id and whether its conversation row
+        # still exists, so the ordering (cancel BEFORE the row is deleted)
+        # is asserted, not just the fact of cancellation (#1363 review).
+        # The sync spy reads the row with plain sqlite3 - aiosqlite cannot
+        # be awaited from this synchronous call site.
+        import sqlite3
+
+        from backend.db.database import DB_PATH
+
+        with sqlite3.connect(DB_PATH) as db:
+            row = db.execute(
+                "SELECT 1 FROM conversations WHERE id = ?", (cid,)
+            ).fetchone()
         nonlocal cancel_seen
-        cancel_seen = True
+        cancel_seen = (cid, row is not None)
         real_cancel(cid)
 
     monkeypatch.setattr(loop, "run_agent", slow_run)
@@ -103,6 +116,10 @@ async def test_delete_agent_cancels_mid_run_fire(monkeypatch, tmp_path):
         r = await c.delete(f"/api/agents/{agent_row['id']}")
     assert r.status_code == 200
     assert cancel_seen, "DELETE never asked the in-flight run to stop"
+    # The cancel targeted THIS conversation while its row still existed:
+    # cancel-first ordering, per the docstring above.
+    assert cancel_seen[0] == conv, "cancel must target the fire's conversation"
+    assert cancel_seen[1] is not None, "cancel ran after the conversation was deleted"
 
     release.set()
     await drain_pending(max_wait=2.0)
