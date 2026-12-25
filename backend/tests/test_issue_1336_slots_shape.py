@@ -79,6 +79,19 @@ async def test_slots_bare_list_slot_split_wins(router):
 
 
 @pytest.mark.asyncio
+async def test_slots_non_finite_n_ctx_reads_as_miss(router):
+    # The #1336 review finding: a bare-list slot whose n_ctx decodes to
+    # Infinity (JSON permits it; int(inf) raises OverflowError, which the
+    # probe's except tuple never caught) must read as 'unknown' and fall
+    # through to the next source - not escape and kill the readout.
+    router(
+        models_payload={"data": [{"id": "m", "meta": {"n_ctx": 131072}}]},
+        slots=[{"id": 0, "n_ctx": float("inf")}],
+    )
+    assert await cw._from_llamacpp_router("http://h:8080/v1", "", "m") == 131072
+
+
+@pytest.mark.asyncio
 async def test_slots_wrapped_dict_shape_still_tolerated(router):
     # Tolerance path: the wrapped {"slots": [...]} shape the #1307
     # fixture serves keeps working.
@@ -98,3 +111,8 @@ def test_slots_n_ctx_accepts_both_shapes_and_rejects_garbage():
     assert cw._slots_n_ctx([{"n_ctx": 0}, {"n_ctx": -5}]) is None
     assert cw._slots_n_ctx(None) is None
     assert cw._slots_n_ctx("slots") is None
+    # A non-finite n_ctx (Infinity/NaN survive JSON parsing as floats;
+    # int(inf) raises OverflowError, not ValueError) reads as a miss
+    # too - the never-guess contract, not a raise past the probe.
+    assert cw._slots_n_ctx([{"n_ctx": float("inf")}]) is None
+    assert cw._slots_n_ctx([{"n_ctx": float("nan")}]) is None

@@ -288,10 +288,13 @@ def _props_url(api_base: str) -> str:
 
 def _positive_int(value) -> int | None:
     """A positive int out of a JSON value, or None. The never-guess
-    contract: garbage, zero, and negative all read as 'unknown'."""
+    contract: garbage, zero, and negative all read as 'unknown'. A
+    non-finite float (Infinity/NaN, which JSON permits) raises
+    OverflowError from int() - also 'unknown' (#1336 review), never a
+    raise past the caller's except tuple."""
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return n if n > 0 else None
 
