@@ -737,6 +737,7 @@ from backend.db.database import (
     acknowledge_remote_commit,
     RemoteProtocolError,
     open_db,
+    assert_no_active_remote_edit_lease,
     _revision_token,
 )
 
@@ -3136,6 +3137,18 @@ async def api_agents_remove(agent_id: str):
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
     conv_id = existing.get("conversation_id")
+    # #1389: a held remote-edit lease must block the WHOLE delete, so the
+    # pre-check refuses BEFORE the agent row goes. Without it, the agent
+    # delete commits first, then delete_conversation raises lease_held and
+    # the route 500s: the conversation is orphaned and the retry-DELETE
+    # 404s with no route-level cleanup path. Refusal is atomic-by-refusal -
+    # the finally below still clears parked retry state on this exit path.
+    if conv_id:
+        try:
+            async with open_db() as db:
+                await assert_no_active_remote_edit_lease(db, conv_id)
+        except RemoteProtocolError as error:
+            raise _remote_protocol_error(error)
     # Delete behaves like pause-plus-remove (#1363): ask an in-flight run to
     # stop BEFORE its conversation row is deleted under it, and drop any
     # parked retry state so a scheduled retry can't resurrect the agent
