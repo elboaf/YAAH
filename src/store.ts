@@ -109,6 +109,10 @@ export interface ChatMessage {
    *  effective prompt carries {"agent_prompt": true} and renders as a
    *  collapsed chip instead of a full-text bubble. */
   meta?: { agent_prompt?: boolean } | null
+  /** #1386: attribution flag of the persisted `say` line - true when the
+   *  line is the heuristic fallback, not a model briefing. Round-tripped by
+   *  the remote transcript edit (the local path re-reads it from history). */
+  sayIsFallback?: boolean | null
 }
 
 export type AgentStatus = 'idle' | 'thinking' | 'running-tool' | 'error'

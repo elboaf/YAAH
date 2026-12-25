@@ -3285,10 +3285,21 @@ export function RemoteTranscriptDialog({
       const commitId = crypto.randomUUID()
       const snapshot = await getRemoteDeviceSnapshot(hostId, conversationId)
       if (snapshot.revision !== revision) throw new Error('stale revision; refresh before editing')
+      // #1386: the commit carries the row's structured columns so an edit
+      // round-trips them unchanged except the edited content - tool rows
+      // keep their real tool_call_id (not a hard-coded null), the #445
+      // duration rides the owning tool call, and meta / attachments / say /
+      // say_is_fallback forward whatever the snapshot read decoded.
       const stored = draftMessages.map((message) => ({
         id: Number(message.id), role: message.role, content: message.content,
         tool_calls: message.toolCalls?.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } })) ?? null,
-        tool_call_id: null, images: message.images ?? [], sub_agent_transcript: message.subAgent ?? null,
+        tool_call_id: message.role === 'tool' ? (message.toolCalls?.[0]?.id ?? null) : null,
+        duration_ms: message.toolCalls?.[0]?.durationMs ?? null,
+        images: message.images ?? [], sub_agent_transcript: message.subAgent ?? null,
+        attachments: message.attachments ?? null,
+        meta: message.meta ?? null,
+        say: message.say ?? null,
+        say_is_fallback: message.sayIsFallback ?? null,
       }))
       const result = await commitRemoteDeviceSnapshot(hostId, conversationId, {
         lease_token: leaseToken, revision, commit_id: commitId,
