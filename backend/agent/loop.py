@@ -3169,6 +3169,7 @@ async def _execute_with_progress(
     conversation_id: int | None = None,
     memory_workspace: str | None = None,
     user_text: str | None = None,
+    scheduled: bool = False,
 ):
     """Run a tool, yielding tool_progress events with live output while it
     runs (only the shell executors actually stream; everything else emits
@@ -3197,6 +3198,11 @@ async def _execute_with_progress(
         # conversation row's `session_todos`). Inject the id the same way
         # CONTEXT_TOOLS get it, so TodoWrite persists to the right chat.
         tool_kwargs["conversation_id"] = conversation_id
+        # #1369: the run's scheduled posture rides the same injection, so
+        # the dispatch funnel can drop an echoed fire-prompt objective on
+        # unattended fires (the tool-side twin of #1346's direct-write
+        # guard). execute_tool ignores the kwarg for every other tool.
+        tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
         # #346: the canonical workspace root this turn resolved for
         # memory (see memory_workspace in _run_agent_claimed). The
@@ -4514,7 +4520,10 @@ async def _run_agent_claimed(
     # position (after prompt assembly) left the turn-start pass reading an
     # unbound name (F821) that the pass's bare except swallowed, silently
     # killing every turn-start fold.
-    tools = get_schemas(workspace=workspace)
+    # #1369: a scheduled fire never sees the TodoWrite `objective`
+    # parameter (the schema-side half of the guard; the executor drops an
+    # echoed objective regardless).
+    tools = get_schemas(workspace=workspace, scheduled=scheduled)
     if not include_history:
         tools = [
             schema for schema in tools
@@ -7202,6 +7211,8 @@ async def _run_agent_claimed(
                                     conversation_id=conversation_id,
                                     memory_workspace=memory_workspace,
                                     user_text=turn_user_text,
+                                    # #1369: unattended-fire posture reaches the tool dispatch.
+                                    scheduled=scheduled,
                                 ):
                                     _pqueue.put_nowait(_pev)
                             except Exception as _e:  # noqa: BLE001
@@ -7429,6 +7440,8 @@ async def _run_agent_claimed(
                                 # turn (the root message) - the LoRA
                                 # auto-matcher's only corpus.
                                 user_text=turn_user_text,
+                                # #1369: unattended-fire posture reaches the tool dispatch.
+                                scheduled=scheduled,
                             ):
                                 yield _ndjson(pev)
                             result = box.get("result")
@@ -7486,6 +7499,8 @@ async def _run_agent_claimed(
                                     # path (this is the COMMON path for
                                     # mutating tools under ask mode).
                                     user_text=turn_user_text,
+                                    # #1369: unattended-fire posture reaches the tool dispatch.
+                                    scheduled=scheduled,
                                 ):
                                     yield _ndjson(pev)
                                 result = box.get("result")
