@@ -2023,7 +2023,9 @@ def purge_conversation_state(conversation_id: int,
         _handoff_custody.pop(cid, None)
     # The run's reserved cancel signal (dropped only if no newer
     # reservation replaced it - same identity guard as _drop_reserved_cancel).
-    _reserved_cancel_events.pop(cid, None)
+    # #1361 review (minor): the popped event is HELD, not discarded - the
+    # delete path below signals it when cancel_live_run is set.
+    reserved_ev = _reserved_cancel_events.pop(cid, None)
     # Scheduler-side tape buffer (interactive + scheduled runs share the
     # map, keyed by conversation id for local chats).
     _sched.purge_conversation_tape(cid)
@@ -2036,6 +2038,15 @@ def purge_conversation_state(conversation_id: int,
     # legitimately still be finishing, and the purge above already
     # dropped the state that mattered.
     if cancel_live_run:
+        if reserved_ev is not None:
+            # Signal the run's RESERVED event directly: a run still in
+            # interactive setup has adopted nothing yet, so cancel_agent
+            # alone would fall through to the driver event - whose set
+            # state setup inherits into a temporary event it then
+            # REPLACES with the (still unset) reserved one, losing the
+            # deletion's cancel. Setting this object closes that window:
+            # the run adopts it and reads it set at its next boundary.
+            marshal_shared(cid, reserved_ev.set)
         cancel_agent(cid)
 
 

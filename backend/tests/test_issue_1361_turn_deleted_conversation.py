@@ -187,6 +187,25 @@ async def test_delete_agent_pinned_conversation_purges_retry_state(_clean_regist
     assert await db_get_agent(aid) is None
 
 
+async def test_delete_signals_the_reserved_cancel_event(_clean_registries):
+    """#1361 review (minor): the delete purge signals a run's RESERVED
+    cancel event before it is dropped - a run still in interactive setup
+    adopts the reservation, so the deletion's cancel must land on THAT
+    object. Signalling it directly closes the window where cancel_agent
+    alone fell through to the driver event the setup replaces."""
+    cid = await create_conversation("1361-reserved-cancel")
+    reserved = loop_mod.cancel_event_for_run(cid)
+    assert not reserved.is_set()
+
+    loop_mod.purge_conversation_state(cid, cancel_live_run=True)
+
+    assert reserved.is_set()
+    assert cid not in loop_mod._reserved_cancel_events
+    # The pre-admission marker is the fallback backstop for a run whose
+    # reservation never existed (cancel_agent's last resort).
+    assert cid in loop_mod._pre_admission_stops
+
+
 async def test_delete_conversation_route_clears_pinned_agent_retry_state(_clean_registries):
     """#1361 review (minor): the agents pinned to a deleted chat are
     captured BEFORE the delete - the FK is ON DELETE SET NULL, so the
