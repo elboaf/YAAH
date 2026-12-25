@@ -599,6 +599,11 @@ async def fire_agent(
             ).isoformat(timespec="seconds")
         )
     await _patch(aid, **fire_fields)
+    if state is not None and "next_fire_at" in fire_fields:
+        # #1373 review: remember the slot THIS fire parked, so the miss
+        # settle can postpone only while the stored slot is still it (a
+        # schedule edit that committed during the race must survive).
+        state["parked_slot"] = fire_fields["next_fire_at"]
 
     # Effective prompt (issue #41): the user's prompt verbatim + standing
     # instructions. No auto-prepended context, no template variables.
@@ -766,18 +771,39 @@ async def _run_and_settle(
         # vocabulary fire_agent's pre-check busy uses) so the next tick
         # retries instead of the cycle being silently skipped. A one-shot
         # never touches the schedule (#199), so its postpone is skipped.
-        log.info(
-            "agent %s fire missed (conversation claimed mid-race); "
-            "postponing %ss", aid, BUSY_RETRY_SECONDS,
-        )
+        # #1373 review: the postpone is conditional -- it lands only while
+        # the stored next_fire_at is still the slot this fire parked. A
+        # schedule edit (PUT) that committed during the race owns a fresh
+        # slot; overwriting it with now + BUSY_RETRY_SECONDS would silently
+        # re-time the edited schedule. updated_at is not a revision column
+        # (second resolution, bumped by every merge-write), so the slot
+        # value itself is the compare-and-set token.
         miss_fields = {
             "last_finished_at": datetime.now().isoformat(timespec="seconds"),
             "last_status": "busy_missed",
         }
-        if not one_shot:
+        row = await get_agent(aid)
+        state = _retry_state.get(aid)
+        parked_slot = (state or {}).get("parked_slot")
+        stored = (row or {}).get("next_fire_at")
+        if one_shot or not parked_slot:
+            reason = "one-shot (#199)" if one_shot else "slot untracked"
+            postponed = False
+        elif stored == parked_slot:
             miss_fields["next_fire_at"] = (
                 datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
             ).isoformat(timespec="seconds")
+            postponed = True
+            reason = "slot still the parked one"
+        else:
+            postponed = False
+            reason = "slot changed mid-race (schedule edit?)"
+        log.info(
+            "agent %s fire missed (conversation claimed mid-race); %s",
+            aid,
+            f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
+            else f"slot not postponed ({reason})",
+        )
         await _patch(aid, **miss_fields)
         return
 

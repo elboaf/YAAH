@@ -106,6 +106,8 @@ async def test_non_fatal_error_event_settles_ok_and_is_logged(monkeypatch, caplo
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "busy_missed", (
         "a busy refusal must not settle 'error' (#243) nor 'ok' (#1373)")
+    # #1373 review: with no parked slot tracked, the settle logs the miss
+    # WITHOUT postponing (the conditional-postpone contract).
     assert any("fire missed" in r.message for r in caplog.records), (
         "the missed-fire settle must be logged")
 

@@ -93,4 +93,22 @@ describe('AgentRunWatcher false "run failed" toast (#243)', () => {
     expect(toasts[0].kind).toBe('error')
     expect(toasts[0].title).toMatch(/run failed/)
   })
+
+  // #1373 review round: a busy-race missed fire settles 'busy_missed' -
+  // never a success toast, even with notify_on_success enabled.
+  it('busy_missed never toasts success even with notify_on_success (#1373)', async () => {
+    act(() => {
+      useAgent.setState({
+        agentsToastedThrough: { a1: '2026-10-02 11:00:00' },
+        agents: [{
+          id: 'a1', name: 'nightly', conversation_id: 7, running: false,
+          enabled: 1, last_status: 'busy_missed',
+          last_finished_at: '2026-10-02 12:00:00', notify_on_success: true,
+        } as unknown as import('./api').ScheduledAgent],
+      })
+    })
+    watchOnce()
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+    expect(useAgent.getState().toasts).toEqual([])
+  })
 })

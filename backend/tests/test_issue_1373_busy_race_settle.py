@@ -164,3 +164,66 @@ async def test_normal_fire_still_settles_ok(monkeypatch):
     assert sched._retry_state.get(row["id"]) is None, (
         "a completed fire pops the retry state as before"
     )
+
+@pytest.mark.asyncio
+async def test_busy_race_postpone_skipped_when_slot_was_edited_mid_race(
+    monkeypatch
+):
+    """#1373 review round: the miss settle's postpone is conditional -- it
+    lands only while the stored next_fire_at is still the slot this fire
+    parked. A schedule edit (PUT recomputes next_fire_at from now, and an
+    active run keeps its retry state) that commits during the claim race
+    owns a fresh slot; the settle must not overwrite it with now +
+    BUSY_RETRY_SECONDS. last_status/last_finished_at still settle
+    unconditionally."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(_fields(conv, id="busrace-edit"))
+    ran = []
+
+    async def fake_run(cid, prompt, workspace, **kw):
+        ran.append(cid)
+        yield json.dumps({
+            "type": "error",
+            "message": "a turn is already running in this conversation",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    # The schedule edit lands DURING fire_agent's awaits (list_instructions
+    # runs after the fire wrote the slot): a fresh slot for the edited
+    # schedule. The retry state survives an edit while a run is active, so
+    # the fire's parked bookkeeping is still in place at settle time.
+    orig_li = sched.list_instructions
+    edited_slot = {}
+
+    async def claim_and_edit(aid):
+        loop._running_convs.add(conv)  # simulate the interactive claim
+        from backend.db.database import update_agent as db_update
+        edited_slot["value"] = (datetime.now() + timedelta(hours=5)
+                                ).isoformat(timespec="seconds")
+        await db_update(aid, {"next_fire_at": edited_slot["value"]})
+        return await orig_li(aid)
+
+    monkeypatch.setattr(sched, "list_instructions", claim_and_edit)
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+
+    agent = await get_agent(row["id"])
+    outcome = await sched.fire_agent(agent)
+    for _ in range(150):
+        await asyncio.sleep(0.01)
+    assert outcome == "started"
+    assert ran, "run_agent must have been invoked (and refused)"
+
+    row2 = await get_agent(row["id"])
+    # The miss still settles: status + timestamp are unconditional.
+    assert row2["last_status"] == "busy_missed"
+    assert row2["last_finished_at"]
+    # The edited slot survives untouched: the miss did not postpone over it.
+    assert row2["next_fire_at"] == edited_slot["value"], (
+        f"edited slot clobbered: {row2['next_fire_at']!r} "
+        f"(edit wrote {edited_slot['value']!r})")
+    # Retry bookkeeping untouched: no pop, no budget consumed.
+    state = sched._retry_state.get(row["id"])
+    assert state is not None and state["attempts"] == 0
+    loop._running_convs.discard(conv)
+    sched._retry_state.pop(row["id"], None)
