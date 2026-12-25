@@ -494,3 +494,100 @@ async def test_fire_during_handler_leaves_the_slot_to_settlement(
 
     loop._running_convs.discard(conv)
 
+
+async def test_gated_fire_settles_the_busy_edit_end_to_end(
+        tmp_path, monkeypatch):
+    """#1378 review (bot round 3): the claim-release test above calls
+    _ensure_future_slot directly -- it simulates settlement. This test
+    gates a REAL fire through fire_agent + _run_and_settle, the full
+    settlement path, with the claim released mid-run (updated_at's second
+    resolution cannot see the transition). The edit is stashed by a busy
+    PATCH while the gated fire is still in flight, and ONLY the fire's
+    success settlement may apply it -- there is no direct settle call
+    anywhere in this test."""
+    from backend.agent import loop as loop_mod
+    from backend.main import app
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        id="clobgated",
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        # A due row: the regular fire parks the old schedule's slot
+        # (~30 min out, FUTURE) -- so at settlement the retained-slot
+        # roll fires ONLY on the stale-edit branch, the shape a direct
+        # _ensure_future_slot call (overdue-slot premise) never
+        # exercised.
+        next_fire_at=(datetime.now() + timedelta(hours=999)
+                      ).isoformat(timespec="seconds"),
+    ))
+    aid = agent_row["id"]
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    released = []
+
+    async def gated_run(cid, prompt, workspace, **kw):
+        # The run is in flight: fire_agent stamped the marker and parked
+        # the old slot. The claim releases mid-run -- fire_agent's own
+        # write and every idle check now see an idle row while the
+        # marker is up (the bot's sequence, gated through the real run).
+        loop._running_convs.discard(conv)
+        released.append(cid)
+        started.set()
+        # Hold the run open until the busy PATCH has stashed its edit.
+        await release.wait()
+        yield json.dumps({"type": "text", "text": "done"})
+
+    monkeypatch.setattr(loop_mod, "run_agent", gated_run)
+
+    # 1. The regular fire starts for real and settles through
+    #    _run_and_settle -- but the run blocks on the gate event, so the
+    #    settlement has NOT happened yet.
+    agent = await get_agent(aid)
+    outcome = await sched.fire_agent(agent)
+    assert outcome == "started"
+    # fire_agent parked the OLD schedule's next slot (interval/30 ->
+    # ~30 min out, in the future): the premise for the stale-edit roll.
+    assert datetime.fromisoformat(agent["next_fire_at"]) > datetime.now(), (
+        "test premise: the parked slot is future (old cadence)")
+    # The claim releases inside the run; the marker is up.
+    await asyncio.wait_for(started.wait(), timeout=5)
+    assert released, "the gated run must have started and released"
+    assert sched.run_marker(aid) is not None, (
+        "the fire's marker must be up while the run is in flight")
+
+    # 2. The busy PATCH lands mid-run: the claim is GONE, but the fire's
+    #    marker owns the row -- the handler records the edit and keeps
+    #    the future slot the fire parked. updated_at's second resolution
+    #    cannot show the claim release (the epoch check could not see it).
+    parked_slot = (await get_agent(aid))["next_fire_at"]
+    await _patch(app, aid, _body(
+        tmp_path, schedule_type="daily", schedule_spec={"time": "09:00"}))
+    row = await get_agent(aid)
+    assert row["next_fire_at"] == parked_slot, (
+        "the busy edit must not rewrite the retained slot")
+    assert sched._busy_schedule_edits.get(aid) is not None, (
+        "the handler must record the edit while the marker is up")
+
+    # 3. Let the gated run finish: _run_and_settle's success settlement
+    #    applies the stashed edit through the marker-guarded roll -- the
+    #    daily-09:00 slot replaces the old cadence's parked slot, the
+    #    stash is consumed, and the fire's marker is dropped.
+    release.set()
+    await drain_pending(2.0)
+    for _ in range(150):
+        if sched.run_marker(aid) is None:
+            break
+        await asyncio.sleep(0.01)
+    row = await get_agent(aid)
+    slot = datetime.fromisoformat(row["next_fire_at"])
+    assert slot.hour == 9 and slot.minute == 0, (
+        f"the gated fire's settlement must apply the edited daily-09:00 "
+        f"schedule, got {slot}")
+    assert sched.run_marker(aid) is None, (
+        "the fire's settlement must clear its own run marker")
+    assert aid not in sched._busy_schedule_edits, (
+        "the settlement must consume the busy-edit stash")
+
+    loop._running_convs.discard(conv)
