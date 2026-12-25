@@ -387,6 +387,64 @@ async def test_retry_exhaustion_leaves_error_and_clears_state(monkeypatch):
     assert agent["id"] not in sched._retry_state  # retries exhausted
 
 
+@pytest.mark.asyncio
+async def test_one_shot_settle_preserves_parked_retry_state(monkeypatch):
+    """#1329: a one-shot fire must not pop `_retry_state` — the regular
+    fire's parked retry bookkeeping survives the one-shot's settle, the
+    attempt budget continues, and the parked regular slot is kept."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        conversation_id=conv,
+        next_fire_at=datetime.now().isoformat(timespec="seconds"),
+    ))
+
+    async def fail_run(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fail_run)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+    await drain_pending()
+    state = sched._retry_state.get(agent_row["id"])
+    assert state is not None, "regular fire failure must park retry state"
+    assert state["attempts"] == 1
+    parked_slot = state["scheduled_next"]
+
+    # One-shot succeeds; its settle must leave the parked state alone.
+    async def ok_run(cid, prompt, workspace, **kw):
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", ok_run)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent, one_shot=True) == "started"
+    await drain_pending()
+    state = sched._retry_state.get(agent_row["id"])
+    assert state is not None, "one-shot settle wiped the regular fire's retry state"
+    assert state["attempts"] == 1
+    assert state["scheduled_next"] == parked_slot
+
+    # Make the retry slot due and run the REAL tick: the retry must re-enter
+    # as a retry (is_retry=True), continuing the budget, not re-parking a
+    # fresh slot from now.
+    await update_agent(agent_row["id"], {"next_fire_at": (
+        datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds")})
+    monkeypatch.setattr(loop, "run_agent", fail_run)
+    await sched._tick()
+    await drain_pending()
+    state = sched._retry_state.get(agent_row["id"])
+    assert state is not None
+    assert state["attempts"] == 2, "budget must continue from the parked state"
+    assert state["scheduled_next"] == parked_slot, "parked slot must survive"
+    row = await get_agent(agent_row["id"])
+    retry_at = datetime.fromisoformat(row["next_fire_at"])
+    delta = retry_at - datetime.now()
+    assert timedelta(0) < delta <= timedelta(minutes=5, seconds=30)
+
+
 # ---------------------------------------------------- scheduled ask_user (#93)
 
 

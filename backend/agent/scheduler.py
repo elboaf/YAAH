@@ -576,8 +576,12 @@ async def fire_agent(
 
     now = datetime.now()
     state = _retry_state.get(aid)
-    if not is_retry:
+    if not is_retry and not one_shot:
         # Regular fire: park the schedule's next slot; retries reuse it.
+        # A one-shot never parks (#1329): the retry bookkeeping belongs to
+        # the regular fire's settle path, and a one-shot must not create a
+        # state whose presence would make the next tick's regular fire
+        # re-enter as a retry.
         state = {"attempts": 0,
                  "scheduled_next": compute_next_fire(
                      agent["schedule_type"], agent["schedule_spec"], now
@@ -749,7 +753,9 @@ async def _run_and_settle(
         # #199: a one-shot's outcome never touches the schedule — no retry
         # slot, no roll-forward — the paused agent's parked next_fire_at
         # stays exactly as it was. Only the run bookkeeping settles.
-        _retry_state.pop(aid, None)
+        # #1329: and no retry-state pop either — the state here (if any)
+        # belongs to an in-flight regular fire's backoff, parked by ITS
+        # fire; the regular settle path (and clear_retry_state) owns it.
         status = "ok" if ok else ("error_quiet" if _is_rate_limit(error_text) else "error")
         log.info(
             "agent %s one-shot settled %s (source: %s)", aid, status,
