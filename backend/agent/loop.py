@@ -1288,13 +1288,31 @@ def try_begin_run(conversation_id: int) -> bool:
     return True
 
 
-async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
-    """Claim the run while holding SQLite's writer lock against lease acquisition."""
+async def _try_begin_run_excluding_remote_lease(
+        conversation_id: int,
+) -> bool | str:
+    """Claim the run while holding SQLite's writer lock against lease
+    acquisition. Returns True when claimed, False when busy, or the
+    refusal string "conversation_gone" when the row is missing.
+
+    #1361 review (minor): the existence check runs INSIDE the claim
+    transaction. The endpoint's early 404 guard is a read that completes
+    before the claim; a delete committing in between still let the turn
+    start and die on the messages FK with run_started already returned.
+    delete_conversation holds the same BEGIN IMMEDIATE writer lock, so
+    the check races the delete deterministically: a row deleted before
+    this transaction commits refuses the claim instead of admitting a
+    run that can never persist its first message."""
     db = await get_db()
     claimed = False
     try:
         await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
+        cur = await db.execute(
+            "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,))
+        if await cur.fetchone() is None:
+            await db.rollback()
+            return "conversation_gone"
         if conversation_id in _running_convs:
             await db.rollback()
             return False
@@ -3892,6 +3910,29 @@ async def run_agent(
                 "message": f"the run failed to start: {_claim_error}",
                 "fatal": True,
                 "kind": "claim_error",
+            }
+        )
+        return
+    if claimed == "conversation_gone":
+        # #1361 review (minor): the conversation was deleted between the
+        # endpoint's early guard and this claim. Refuse like the busy
+        # branch - the run never started, the reservation dies here -
+        # but the verdict carries its own kind so the endpoint answers
+        # the honest 404 instead of a busy 409.
+        _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("conversation_gone")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
+        yield _ndjson(
+            {
+                "type": "error",
+                "message": "conversation not found",
+                "fatal": False,
+                "kind": "conversation_gone",
             }
         )
         return

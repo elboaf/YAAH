@@ -1931,6 +1931,14 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
                 detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
         if _reason == "claimed":
             return {"run_started": True}
+        if _reason == "conversation_gone":
+            # #1361 review (minor): the delete landed between the early
+            # guard and the claim - the claim transaction refused it.
+            # Honest 404, and the reservation is dropped (the run never
+            # started).
+            _drop_reservation()
+            raise HTTPException(
+                status_code=404, detail="conversation not found")
         raise HTTPException(
             status_code=409,
             detail=("a remote edit lease is active in this conversation"
@@ -2164,6 +2172,11 @@ async def api_agent_turn(conversation_id: int, body: AgentTurn, request: Request
             detail=f"the run failed to start: {_reason.split(': ', 1)[1]}")
     if _reason == "claimed":
         return {"run_started": True}
+    if _reason == "conversation_gone":
+        # #1361 review (minor): LAN twin of the same-loop 404 mapping.
+        _drop_reservation()
+        raise HTTPException(
+            status_code=404, detail="conversation not found")
     raise HTTPException(
         status_code=409,
         detail=("a remote edit lease is active in this conversation"

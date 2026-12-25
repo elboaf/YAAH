@@ -26,7 +26,7 @@ from httpx import ASGITransport, AsyncClient
 from backend.agent import detached as detached_mod
 from backend.agent import loop as loop_mod
 from backend.agent import scheduler as scheduler_mod
-from backend.db.database import create_conversation
+from backend.db.database import create_conversation, delete_conversation
 from backend.main import app
 
 
@@ -185,6 +185,44 @@ async def test_delete_agent_pinned_conversation_purges_retry_state(_clean_regist
     assert aid not in scheduler_mod._retry_state
     assert loop_mod.queue_items(cid) == []
     assert await db_get_agent(aid) is None
+
+
+async def test_claim_refuses_a_conversation_deleted_after_the_early_guard(
+        _clean_registries, monkeypatch):
+    """#1361 review (minor): the early 404 guard is a read that completes
+    BEFORE the claim's awaits. A delete committing in that window must
+    not admit the run: the claim transaction re-checks the row under the
+    same BEGIN IMMEDIATE lock delete_conversation uses, refuses with
+    "conversation_gone", and the endpoint maps the refusal to 404 -
+    never run_started with the run dead on the messages FK."""
+    cid = await create_conversation("1361-claim-race")
+
+    real_claim = loop_mod._try_begin_run_excluding_remote_lease
+
+    async def race_claim(conversation_id):
+        # The delete commits while the endpoint is between its early
+        # guard and the claim.
+        await delete_conversation(conversation_id)
+        return await real_claim(conversation_id)
+
+    monkeypatch.setattr(
+        loop_mod, "_try_begin_run_excluding_remote_lease", race_claim)
+
+    def _boom(*args, **kwargs):  # pragma: no cover - must not run
+        raise AssertionError(
+            "the run body must not start on a deleted conversation")
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _boom)
+
+    async with await _client() as c:
+        r = await c.post(f"/api/agent/{cid}",
+                         json={"message": "hello", "workspace": ""})
+        assert r.status_code == 404
+        assert r.json()["detail"] == "conversation not found"
+
+    # No admission burned, no reservation survived.
+    assert cid not in loop_mod._reserved_cancel_events
+    assert not loop_mod.agent_is_running(cid)
 
 
 async def test_delete_signals_the_reserved_cancel_event(_clean_registries):
