@@ -288,10 +288,13 @@ def _props_url(api_base: str) -> str:
 
 def _positive_int(value) -> int | None:
     """A positive int out of a JSON value, or None. The never-guess
-    contract: garbage, zero, and negative all read as 'unknown'."""
+    contract: garbage, zero, and negative all read as 'unknown'. A
+    non-finite float (Infinity/NaN, which JSON permits) raises
+    OverflowError from int() - also 'unknown' (#1336 review), never a
+    raise past the caller's except tuple."""
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return n if n > 0 else None
 
@@ -317,11 +320,19 @@ def _slots_n_ctx(payload) -> int | None:
     single request actually gets, the #1156 lesson read from the runtime.
     The first slot with a positive n_ctx wins; a server that splits
     --ctx-size across --parallel slots reports the split here, so no
-    pool-level division is ever applied to it."""
-    if not isinstance(payload, dict):
-        return None
-    slots = payload.get("slots")
-    if not isinstance(slots, list):
+    pool-level division is ever applied to it.
+
+    The router's /slots endpoint answers with a bare LIST of slot objects
+    (the same shape slotcache._probe consumes from the same endpoint,
+    #1336), so a list payload is iterated directly; the wrapped
+    {"slots": [...]} dict shape is kept for tolerance."""
+    if isinstance(payload, list):
+        slots = payload
+    elif isinstance(payload, dict):
+        slots = payload.get("slots")
+        if not isinstance(slots, list):
+            return None
+    else:
         return None
     for slot in slots:
         if isinstance(slot, dict):
