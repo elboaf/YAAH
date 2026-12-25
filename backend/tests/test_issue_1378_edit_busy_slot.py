@@ -494,17 +494,18 @@ async def test_fire_during_handler_leaves_the_slot_to_settlement(
 
     loop._running_convs.discard(conv)
 
-
 async def test_gated_fire_settles_the_busy_edit_end_to_end(
         tmp_path, monkeypatch):
-    """#1378 review (bot round 3): the claim-release test above calls
-    _ensure_future_slot directly -- it simulates settlement. This test
-    gates a REAL fire through fire_agent + _run_and_settle, the full
-    settlement path, with the claim released mid-run (updated_at's second
-    resolution cannot see the transition). The edit is stashed by a busy
-    PATCH while the gated fire is still in flight, and ONLY the fire's
-    success settlement may apply it -- there is no direct settle call
-    anywhere in this test."""
+    """#1378 review (bot round 3, reworked on the bot's own recipe):
+    a REAL fire through fire_agent + _run_and_settle -- no direct
+    _ensure_future_slot call anywhere. The claim is ESTABLISHED through
+    the real claim primitive (try_begin_run, the same function the
+    production run uses) before the run body starts; the claim is
+    released WHILE the busy PATCH is in progress (gated inside the
+    handler's write); updated_at is HELD CONSTANT across the whole race
+    (the second-resolution epoch cannot see the claim release); and the
+    future-slot assertions read the STORED slot from the database, not
+    the pre-fire in-memory dict."""
     from backend.agent import loop as loop_mod
     from backend.main import app
 
@@ -525,17 +526,18 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
 
     started = asyncio.Event()
     release = asyncio.Event()
-    released = []
+    claimed = []
 
     async def gated_run(cid, prompt, workspace, **kw):
-        # The run is in flight: fire_agent stamped the marker and parked
-        # the old slot. The claim releases mid-run -- fire_agent's own
-        # write and every idle check now see an idle row while the
-        # marker is up (the bot's sequence, gated through the real run).
-        loop._running_convs.discard(conv)
-        released.append(cid)
+        # Establish the claim through the REAL claim primitive -- the
+        # production run's own entry point, not a manual set mutation.
+        # The fire's busy pre-check ran BEFORE this (idle: the row is
+        # due, no claim), so the fire proceeds; the run body then holds
+        # the claim for its whole life.
+        assert loop_mod.try_begin_run(cid) is True, (
+            "the run must claim the conversation through try_begin_run")
+        claimed.append(cid)
         started.set()
-        # Hold the run open until the busy PATCH has stashed its edit.
         await release.wait()
         yield json.dumps({"type": "text", "text": "done"})
 
@@ -547,28 +549,90 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
     agent = await get_agent(aid)
     outcome = await sched.fire_agent(agent)
     assert outcome == "started"
-    # fire_agent parked the OLD schedule's next slot (interval/30 ->
-    # ~30 min out, in the future): the premise for the stale-edit roll.
-    assert datetime.fromisoformat(agent["next_fire_at"]) > datetime.now(), (
-        "test premise: the parked slot is future (old cadence)")
-    # The claim releases inside the run; the marker is up.
     await asyncio.wait_for(started.wait(), timeout=5)
-    assert released, "the gated run must have started and released"
+    assert claimed == [conv], "the run must have claimed the conversation"
+    # The parked slot is read from the DATABASE (the bot's demand):
+    # fire_agent's write landed the old cadence's next slot, in the
+    # future -- the premise for the stale-edit roll.
+    row = await get_agent(aid)
+    parked_slot = row["next_fire_at"]
+    assert datetime.fromisoformat(parked_slot) > datetime.now(), (
+        "test premise: the stored parked slot is future (old cadence)")
+    assert datetime.fromisoformat(parked_slot) < (
+        datetime.now() + timedelta(hours=1)), (
+        "test premise: the parked slot is interval/30-ish, not the "
+        "999-hours row value")
+    # The claim is held (the real primitive, inside the run); the
+    # marker is up.
+    assert loop_mod.agent_is_running(conv), (
+        "the claim must still be held while the run is in flight")
     assert sched.run_marker(aid) is not None, (
         "the fire's marker must be up while the run is in flight")
 
-    # 2. The busy PATCH lands mid-run: the claim is GONE, but the fire's
-    #    marker owns the row -- the handler records the edit and keeps
-    #    the future slot the fire parked. updated_at's second resolution
-    #    cannot show the claim release (the epoch check could not see it).
-    parked_slot = (await get_agent(aid))["next_fire_at"]
+    # Hold the epoch constant: updated_at is pinned to the value the
+    # fire's park write stamped. From here on the handler's writes
+    # re-pin it, so the epoch stays constant across the whole race --
+    # the claim release cannot be detected by the row's epoch.
+    from backend.db.database import get_db
+
+    pinned_epoch = row["updated_at"]
+
+    async def pin_epoch():
+        db = await get_db()
+        try:
+            await db.execute(
+                "UPDATE agents SET updated_at = ? WHERE id = ?",
+                (pinned_epoch, aid))
+            await db.commit()
+        finally:
+            await db.close()
+
+    await pin_epoch()
+
+    # 2. Gate the PATCH write and release the claim WHILE the handler is
+    #    in progress: the wrapper runs inside the handler's coroutine,
+    #    at its main row write (the fields carry the edited schedule).
+    #    The release lands mid-handler -- the handler's post-write idle
+    #    checks (fresh read, marker re-read, idle clear) all now see an
+    #    idle row while the fire's marker is still up.
+    from backend import main
+
+    real_update = main.db_update_agent
+    released_mid_patch = []
+
+    async def update_releasing_claim(agent_id, fields):
+        rec = await real_update(agent_id, fields)
+        if "name" in fields and not released_mid_patch:
+            # The claim releases while the PATCH is in progress -- the
+            # handler resumes into its post-write checks with the claim
+            # gone and the marker up.
+            loop_mod._running_convs.discard(conv)
+            released_mid_patch.append(agent_id)
+            # The handler's write bumped updated_at; re-pin so the epoch
+            # stays constant for the reported race.
+            await pin_epoch()
+        return rec
+
+    monkeypatch.setattr(main, "db_update_agent", update_releasing_claim)
+
+    # The busy PATCH lands mid-run: interval/30 -> daily 09:00. The
+    # handler entered while the claim was held (busy) and the fire's
+    # marker is up: it records the edit and keeps the stored slot the
+    # fire parked.
     await _patch(app, aid, _body(
         tmp_path, schedule_type="daily", schedule_spec={"time": "09:00"}))
+    assert released_mid_patch == [aid], (
+        "the claim must have been released inside the PATCH handler")
     row = await get_agent(aid)
     assert row["next_fire_at"] == parked_slot, (
-        "the busy edit must not rewrite the retained slot")
+        "the busy edit must not rewrite the stored slot (read from the "
+        "database, not the pre-fire dict)")
     assert sched._busy_schedule_edits.get(aid) is not None, (
         "the handler must record the edit while the marker is up")
+    # The epoch held: the claim release is invisible to the row.
+    assert row["updated_at"] == pinned_epoch, (
+        f"updated_at must stay constant across the race "
+        f"({pinned_epoch} -> {row['updated_at']})")
 
     # 3. Let the gated run finish: _run_and_settle's success settlement
     #    applies the stashed edit through the marker-guarded roll -- the
@@ -580,6 +644,7 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
         if sched.run_marker(aid) is None:
             break
         await asyncio.sleep(0.01)
+    # The settled slot is read from the database.
     row = await get_agent(aid)
     slot = datetime.fromisoformat(row["next_fire_at"])
     assert slot.hour == 9 and slot.minute == 0, (
@@ -589,5 +654,11 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
         "the fire's settlement must clear its own run marker")
     assert aid not in sched._busy_schedule_edits, (
         "the settlement must consume the busy-edit stash")
+    # The epoch is STILL the pinned one: the whole race -- claim release,
+    # PATCH write, settlement roll -- happened without the row's epoch
+    # moving, proving the second-resolution check could not have seen it.
+    assert row["updated_at"] == pinned_epoch, (
+        "updated_at must remain constant through settlement (the epoch "
+        "premise of the reported race)")
 
-    loop._running_convs.discard(conv)
+    loop_mod._running_convs.discard(conv)
