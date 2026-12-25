@@ -227,3 +227,91 @@ async def test_busy_race_postpone_skipped_when_slot_was_edited_mid_race(
     assert state is not None and state["attempts"] == 0
     loop._running_convs.discard(conv)
     sched._retry_state.pop(row["id"], None)
+
+
+@pytest.mark.asyncio
+async def test_busy_race_postpone_is_atomic_against_edit_between_read_and_write(
+    monkeypatch,
+):
+    """#1373 review round 2: the settle's read-decide/write sequence must
+    not be a stale-write window. The schedule edit commits AFTER the miss
+    branch's get_agent read (which still sees the parked slot) but BEFORE
+    the postpone write -- injected by wrapping the CAS the settle calls,
+    so the real code path runs end to end. The atomic compare-and-set
+    (WHERE next_fire_at IS the parked slot) the edit's commit defeats:
+    the edited slot survives; status/finish-time still settle
+    unconditionally."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(_fields(conv, id="busrace-cas"))
+    ran = []
+
+    async def fake_run(cid, prompt, workspace, **kw):
+        ran.append(cid)
+        yield json.dumps({
+            "type": "error",
+            "message": "a turn is already running in this conversation",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    monkeypatch.setattr(loop, "run_agent", fake_run)
+
+    # The interactive claim lands during fire_agent's awaits (after the
+    # fire parked its slot), so the run is refused and the miss branch runs.
+    orig_li = sched.list_instructions
+
+    async def claim_mid_fire(aid):
+        loop._running_convs.add(conv)
+        return await orig_li(aid)
+
+    monkeypatch.setattr(sched, "list_instructions", claim_mid_fire)
+
+    # Inject the schedule edit BETWEEN the settle's read and its write:
+    # wrap the CAS the miss branch calls -- on first invocation, commit a
+    # schedule edit, then run the real CAS. The read has already seen the
+    # parked slot, so the settle decides "postpone"; the edit's commit
+    # changes the stored slot, and the CAS must decline.
+    from backend.db.database import (
+        compare_and_set_next_fire as real_cas,
+        update_agent as db_update,
+    )
+
+    edited = (datetime.now() + timedelta(hours=5)).isoformat(timespec="seconds")
+    fired = {"edit": False, "cas_calls": 0}
+
+    async def cas_with_edit_between(aid, expected, value):
+        fired["cas_calls"] += 1
+        if not fired["edit"]:
+            fired["edit"] = True
+            await db_update(aid, {"next_fire_at": edited})
+        return await real_cas(aid, expected, value)
+
+    monkeypatch.setattr(sched, "_db_cas_next_fire", cas_with_edit_between)
+
+    agent = await get_agent(row["id"])
+    outcome = await sched.fire_agent(agent)
+    for _ in range(150):
+        await asyncio.sleep(0.01)
+    assert outcome == "started"
+    assert ran, "run_agent must have been invoked (and refused)"
+    assert fired["cas_calls"] >= 1, "the miss branch must use the CAS"
+    assert fired["edit"], "the injected edit must have run"
+
+    row2 = await get_agent(row["id"])
+    # Status + finish-time settle unconditionally, even though the
+    # postpone was declined.
+    assert row2["last_status"] == "busy_missed"
+    assert row2["last_finished_at"]
+    # The edited slot survives: the stale postpone was declined by the CAS.
+    assert row2["next_fire_at"] == edited, (
+        f"stale postpone overwrote the edit: {row2['next_fire_at']!r} "
+        f"(edit wrote {edited!r})")
+
+    # The CAS is not a blanket block: with no competing commit it lands.
+    landed = await real_cas(row["id"], edited, "postpone-value")
+    assert landed
+    row3 = await get_agent(row["id"])
+    assert row3["next_fire_at"] == "postpone-value"
+
+    loop._running_convs.discard(conv)
+    sched._retry_state.pop(row["id"], None)

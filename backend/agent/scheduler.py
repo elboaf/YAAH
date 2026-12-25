@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
+    compare_and_set_next_fire as _db_cas_next_fire,
     get_agent,
     get_conversation_meta,
     list_agents,
@@ -786,24 +787,37 @@ async def _run_and_settle(
         state = _retry_state.get(aid)
         parked_slot = (state or {}).get("parked_slot")
         stored = (row or {}).get("next_fire_at")
-        if one_shot or not parked_slot:
-            reason = "one-shot (#199)" if one_shot else "slot untracked"
-            postponed = False
-        elif stored == parked_slot:
-            miss_fields["next_fire_at"] = (
+        # #1373 review (round 2): the read above only DECIDES the branch --
+        # a schedule edit can commit between this read and the write, so
+        # the postpone itself goes through an atomic compare-and-set
+        # (WHERE next_fire_at IS the parked slot). The stale-write window
+        # is closed at the database, not at the read.
+        postpone_to = None
+        if not one_shot and parked_slot and stored == parked_slot:
+            postpone_to = (
                 datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
             ).isoformat(timespec="seconds")
-            postponed = True
+        postponed = False
+        if postpone_to is not None:
+            postponed = await _db_cas_next_fire(aid, parked_slot, postpone_to)
+        if postponed:
             reason = "slot still the parked one"
-        else:
-            postponed = False
+        elif one_shot:
+            reason = "one-shot (#199)"
+        elif not parked_slot:
+            reason = "slot untracked"
+        elif postpone_to is None:
             reason = "slot changed mid-race (schedule edit?)"
+        else:
+            reason = "slot changed between read and CAS (schedule edit?)"
         log.info(
             "agent %s fire missed (conversation claimed mid-race); %s",
             aid,
             f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
             else f"slot not postponed ({reason})",
         )
+        # Status + finish-time settle unconditionally; the slot only moves
+        # through the CAS above, so an edit that commits in between wins.
         await _patch(aid, **miss_fields)
         return
 
