@@ -78,7 +78,12 @@ async def test_unattended_skip_run_settles_ok(monkeypatch, caplog):
 async def test_non_fatal_error_event_settles_ok_and_is_logged(monkeypatch, caplog):
     """AC 1 + AC 2: a turn-terminal but non-fatal error event (claim refused
     / busy, marked `fatal: false` by the loop) must not settle 'error' —
-    and the settle path logs what happened (instrumentation)."""
+    and the settle path logs what happened (instrumentation).
+
+    #1373 update: the busy refusal specifically no longer settles 'ok' —
+    a fire the claim race refused never ran, so it settles 'busy_missed'
+    (the false-success twin of this issue's false-failure). The generic
+    non-fatal-error contract (no 'error' toast) still holds."""
     conv = await create_conversation("agent chat", chat_type="agent")
     agent_row = await create_agent(make_agent(
         conversation_id=conv,
@@ -99,10 +104,12 @@ async def test_non_fatal_error_event_settles_ok_and_is_logged(monkeypatch, caplo
         assert await sched.fire_agent(agent) == "started"
         await drain_pending()
     row = await get_agent(agent_row["id"])
-    assert row["last_status"] == "ok", (
-        "non-fatal error event must not settle 'error'")
-    assert any("settled ok" in r.message for r in caplog.records), (
-        "settle source must be logged")
+    assert row["last_status"] == "busy_missed", (
+        "a busy refusal must not settle 'error' (#243) nor 'ok' (#1373)")
+    # #1373 review: with no parked slot tracked, the settle logs the miss
+    # WITHOUT postponing (the conditional-postpone contract).
+    assert any("fire missed" in r.message for r in caplog.records), (
+        "the missed-fire settle must be logged")
 
 
 @pytest.mark.asyncio

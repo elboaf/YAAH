@@ -6834,7 +6834,11 @@ export function AgentRunWatcher() {
             title: `Agent "${a.name}" run failed`,
             body: 'Open its pinned chat for the transcript.',
           })
-        } else if (a.notify_on_success) {
+        } else if (a.last_status === 'ok' && a.notify_on_success) {
+          // #1373: only a completed run toasts success. Non-'ok' statuses
+          // that are not 'error' (e.g. 'busy_missed' - a fire the claim
+          // race refused, which never ran) stay silent; a false-success
+          // toast for a fire that never ran is the #1373 bug's twin.
           pushToast({ kind: 'success', title: `Agent "${a.name}" run finished` })
         }
       }

@@ -2572,6 +2572,27 @@ async def update_agent(agent_id: str, fields: dict) -> dict | None:
         return dict(row) if row else None
 
 
+async def compare_and_set_next_fire(
+    agent_id: str, expected: str | None, value: str
+) -> bool:
+    """Write next_fire_at ONLY while the stored value is still `expected`.
+
+    Atomic compare-and-set (#1373 review): a caller that read the slot,
+    decided, and then wrote it in separate statements can lose the race --
+    a schedule edit that commits in between would be silently overwritten.
+    The WHERE clause makes the write itself the comparison, so a commit that
+    changed the slot lands first and the stale write is a no-op. Returns
+    True when the write landed."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE agents SET next_fire_at = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND next_fire_at IS ?",
+            (value, agent_id, expected),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
 async def delete_agent(agent_id: str) -> bool:
     async with open_db() as db:
         cur = await db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
