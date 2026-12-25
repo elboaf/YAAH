@@ -587,6 +587,45 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
         finally:
             await db.close()
 
+    # #1378 review (bot round 4): a single post-write re-pin is not enough
+    # -- the settlement's status write (update_agent) stamps updated_at
+    # through SQLite's own clock, so a settle that crosses a wall-clock
+    # second boundary moves the epoch to a value the assertions cannot
+    # predict. Pin from every writer of the row instead: update_agent and
+    # compare_and_set_next_fire re-pin the instant their write lands, so
+    # the epoch premise holds at every read no matter WHEN the fire
+    # settles (a slow settle crossing the second boundary lands on the
+    # pinned value, never on a fresh datetime('now') stamp).
+    from backend.db import database as db_mod
+    from backend import main as main_mod
+
+    real_update_agent = db_mod.update_agent
+    real_cas_db = db_mod.compare_and_set_next_fire
+    pinned = [False]  # guard: pin only while this test owns the row
+
+    async def update_repinning(agent_id, fields):
+        rec = await real_update_agent(agent_id, fields)
+        if pinned[0] and agent_id == aid:
+            await pin_epoch()
+        return rec
+
+    async def cas_repinning_db(agent_id, expected, value):
+        landed = await real_cas_db(agent_id, expected, value)
+        if pinned[0] and landed and agent_id == aid:
+            await pin_epoch()
+        return landed
+
+    monkeypatch.setattr(db_mod, "update_agent", update_repinning)
+    monkeypatch.setattr(
+        db_mod, "compare_and_set_next_fire", cas_repinning_db)
+    # The scheduler imported both names directly at module load: patch its
+    # references too, so every settle write re-pins.
+    monkeypatch.setattr(sched, "_db_update_agent", update_repinning)
+    monkeypatch.setattr(sched, "_db_cas_next_fire", cas_repinning_db)
+    # main.py's PATCH handler imported db_update_agent by name as well.
+    monkeypatch.setattr(main_mod, "db_update_agent", update_repinning)
+
+    pinned[0] = True
     await pin_epoch()
 
     # 2. Gate the PATCH write and release the claim WHILE the handler is
@@ -595,9 +634,10 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
     #    The release lands mid-handler -- the handler's post-write idle
     #    checks (fresh read, marker re-read, idle clear) all now see an
     #    idle row while the fire's marker is still up.
-    from backend import main
-
-    real_update = main.db_update_agent
+    # The re-pinning wrappers are installed above; the handler's own write
+    # is re-pinned by update_repinning the moment it lands. This wrapper
+    # only adds the claim release, layered on the pinning wrapper.
+    real_update = main_mod.db_update_agent
     released_mid_patch = []
 
     async def update_releasing_claim(agent_id, fields):
@@ -608,26 +648,11 @@ async def test_gated_fire_settles_the_busy_edit_end_to_end(
             # gone and the marker up.
             loop_mod._running_convs.discard(conv)
             released_mid_patch.append(agent_id)
-            # The handler's write bumped updated_at; re-pin so the epoch
-            # stays constant for the reported race.
-            await pin_epoch()
         return rec
 
-    monkeypatch.setattr(main, "db_update_agent", update_releasing_claim)
-
-    # The settlement roll stamps updated_at through SQLite's clock
-    # (compare_and_set_next_fire). Keep the row's epoch frozen so the
-    # post-settlement epoch assertion below stays valid: pin right after
-    # the CAS write lands.
-    real_cas = sched._db_cas_next_fire
-
-    async def cas_repinning(aid_, expected_, value_):
-        landed_ = await real_cas(aid_, expected_, value_)
-        if landed_:
-            await pin_epoch()
-        return landed_
-
-    monkeypatch.setattr(sched, "_db_cas_next_fire", cas_repinning)
+    monkeypatch.setattr(main_mod, "db_update_agent",
+                        update_releasing_claim)
+
 
     # The busy PATCH lands mid-run: interval/30 -> daily 09:00. The
     # handler entered while the claim was held (busy) and the fire's
