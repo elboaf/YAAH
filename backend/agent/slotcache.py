@@ -266,7 +266,22 @@ def _bank_pin(api_base: str, model: str, conversation_id: int,
     Best-effort by contract: a ledger write failure never breaks the
     turn (same discipline as every other ledger touch in this module)."""
     try:
-        ledger = read_ledger(api_base, model)
+        # Issue #1349 review: the STRICT read - a failed read (None)
+        # skips the write outright. The old shape treated a failed
+        # read_ledger() as an empty ledger and persisted a pins-only
+        # snapshot, REPLACING the on-disk file (bins, records and every
+        # other pin included) before the empty-reread guard downstream
+        # could see anything. A genuinely missing file still creates the
+        # ledger from nothing ({} - the first-boot case).
+        ledger = _read_ledger_strict(api_base, model)
+        if ledger is None:
+            log.warning(
+                "slotcache: ledger read failed before the pin bank for "
+                "conv %s - skipping the write so the on-disk ledger is "
+                "not replaced",
+                conversation_id,
+            )
+            return
         pins = ledger.get("pins")
         if not isinstance(pins, dict):
             pins = {}
@@ -285,8 +300,12 @@ def _read_pin(api_base: str, model: str, conversation_id: int) -> int | None:
     """Issue #1305: the conversation's pin, or None when absent/malformed.
     Read-only and cheap; a failed read degrades to None (no pin, no harm)."""
     try:
-        ledger = read_ledger(api_base, model)
+        # Issue #1349 review: the strict read - a failed read is None,
+        # which degrades to "no pin" exactly like the old swallow.
+        ledger = _read_ledger_strict(api_base, model)
     except Exception:  # noqa: BLE001 - a pin read never raises
+        return None
+    if ledger is None:
         return None
     pins = ledger.get("pins")
     if not isinstance(pins, dict):
@@ -313,7 +332,13 @@ def read_ledger(api_base: str, model: str) -> dict:
     unreadable file is renamed aside (.corrupt-<epoch>) so the content
     stays recoverable and the divergence is visible; the OSError path
     (missing file) is the normal first-boot case and stays silent. A
-    quarantine rename failure degrades to {} but is logged."""
+    quarantine rename failure degrades to {} but is logged.
+
+    Issue #1349 review: a FAILED read (OSError) is indistinguishable
+    from a missing file in this shape - both yield {}. Read-modify-write
+    sites that must never persist from a failed read use
+    _read_ledger_strict() instead, which returns None for a failed read
+    and {} only for a genuinely missing file."""
     path = _ledger_path(api_base, model)
     try:
         data = json.loads(path.read_text("utf-8"))
@@ -339,6 +364,59 @@ def read_ledger(api_base: str, model: str) -> dict:
     if not isinstance(data, dict):
         try:
             quarantined = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
+            os.replace(path, quarantined)
+            log.warning(
+                "slotcache: ledger not a JSON object - quarantined as %s",
+                quarantined,
+            )
+        except OSError as e:
+            log.warning(
+                "slotcache: ledger invalid and quarantine failed: %s", e
+            )
+        return {}
+    return data
+
+
+def _read_ledger_strict(api_base: str, model: str) -> dict | None:
+    """Issue #1349 review: the read-modify-write variant of read_ledger.
+
+    A read that FAILS (OSError) returns None - the caller must skip its
+    write, because persisting from a failed read would REPLACE the
+    on-disk ledger with a snapshot built from nothing, destroying the
+    pins, bins and records the file still holds (the file on disk is
+    untouched by a failed read). A genuinely MISSING file returns {} -
+    the normal first-boot case, where creating the ledger from nothing
+    is correct. A corrupt/invalid file follows read_ledger's quarantine
+    discipline (renamed aside, {} returned): the file was replaced by
+    the quarantine rename, so writing from {} does not destroy live
+    content."""
+    path = _ledger_path(api_base, model)
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        log.warning("slotcache: strict ledger read failed: %s", e)
+        return None
+    except ValueError:
+        try:
+            quarantined = path.with_name(
+                f"{path.name}.corrupt-{time.time_ns()}"
+            )
+            os.replace(path, quarantined)
+            log.warning(
+                "slotcache: ledger corrupt - quarantined as %s", quarantined
+            )
+        except OSError as e:
+            log.warning(
+                "slotcache: ledger corrupt and quarantine failed: %s", e
+            )
+        return {}
+    if not isinstance(data, dict):
+        try:
+            quarantined = path.with_name(
+                f"{path.name}.corrupt-{time.time_ns()}"
+            )
             os.replace(path, quarantined)
             log.warning(
                 "slotcache: ledger not a JSON object - quarantined as %s",
@@ -1487,13 +1565,18 @@ async def _gate_inner(
                     break
                 except (_Degraded, httpx.HTTPError) as e:
                     log.warning("slotcache: restore %s failed: %s", cand, e)
-                    fresh = read_ledger(api_base, preset)
-                    dropped = _drop_bin(fresh, cand)
-                    if dropped is not None:
-                        _write_ledger(api_base, preset, dropped)
-                    log.info(
-                        "slotcache: dropped stale bin %s from ledger", cand,
-                    )
+                    # Issue #1349 review: the STRICT read - a failed
+                    # read (None) skips the drop, because persisting
+                    # from it would REPLACE the on-disk ledger.
+                    fresh = _read_ledger_strict(api_base, preset)
+                    if fresh is not None:
+                        dropped = _drop_bin(fresh, cand)
+                        if dropped is not None:
+                            _write_ledger(api_base, preset, dropped)
+                            log.info(
+                                "slotcache: dropped stale bin %s from "
+                                "ledger", cand,
+                            )
             if restored is None:
                 restore_failed = True
                 log.info(
@@ -2111,8 +2194,13 @@ async def _gate_inner(
                 log.info("slotcache: base save %s reported 0 tokens", base_name)
                 return
             n_saved_base = int(save_resp.get("n_saved") or 0)
-            ledger = read_ledger(api_base, preset)
-            if not ledger:
+            # Issue #1349 review: the STRICT read - a failed read (None)
+            # is the same unsafe case as an empty reread: persisting
+            # from it would REPLACE the on-disk ledger. The pin bank
+            # inside _slot_action already uses the strict read, so a
+            # failed read never reaches here as a silent {}.
+            ledger = _read_ledger_strict(api_base, preset)
+            if ledger is None or not ledger:
                 # #1349: the #1305 flush-path contract, applied here.
                 # The save above BANKED the conversation's pin, and a
                 # failed reread returns {} (read_ledger swallows every
@@ -2783,15 +2871,17 @@ async def _flush_inner(
         # reread skips the write outright. The pin survives in the
         # file and the next flush rereads it.
         try:
-            ledger = read_ledger(api_base, preset)
-        except OSError as e:  # noqa: BLE001 - defensive; read_ledger swallows
+            # Issue #1349 review: the STRICT read - a failed read (None)
+            # and an empty reread are the same unsafe case: persisting
+            # from either would REPLACE the on-disk ledger.
+            ledger = _read_ledger_strict(api_base, preset)
+        except OSError as e:  # noqa: BLE001 - defensive; strict read swallows
             log.warning("slotcache: ledger reread failed: %s", e)
             return
-        if not ledger:
-            # Empty reread = failed or vanished read (read_ledger
-            # swallows OSError/ValueError into {}). The file on disk
-            # may still hold the banked pin and older entries; do not
-            # overwrite it with the single-entry snapshot.
+        if ledger is None or not ledger:
+            # Empty or failed reread: the file on disk may still hold
+            # the banked pin and older entries; do not overwrite it with
+            # the single-entry snapshot.
             log.warning(
                 "slotcache: ledger reread for conv %s came back empty - "
                 "skipping the checkpoint write so the on-disk ledger "
@@ -2922,8 +3012,10 @@ async def _record_post_task(
     # banking that would name the wrong desk for the next bootstrap.
     if slot_target is not None and prompt_key is not None:
         try:
-            ledger = read_ledger(api_base, preset)
-            if not ledger:
+            # Issue #1349 review: the STRICT read - a failed read (None)
+            # skips the write like the empty reread does.
+            ledger = _read_ledger_strict(api_base, preset)
+            if ledger is None or not ledger:
                 # #1349: same contract as the flush path - a failed
                 # reread returns {} and writing from it would REPLACE
                 # the file, erasing the pins and bins it still holds.

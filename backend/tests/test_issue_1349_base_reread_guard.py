@@ -183,7 +183,7 @@ def _arm_flaky_read(monkeypatch, skip=1):
     the arm land normally first: the re-probe's pin read
     (`_read_pin`, inside `_probe`) is one of them, so the empty read
     lands on the post-task block's own reread - the read under test."""
-    real_read = sc.read_ledger
+    real_read = sc._read_ledger_strict
     state = {"armed": False, "failed": False, "seen": 0}
 
     def flaky_read_ledger(api_base_, model_):
@@ -194,7 +194,7 @@ def _arm_flaky_read(monkeypatch, skip=1):
                 return {}
         return real_read(api_base_, model_)
 
-    monkeypatch.setattr(sc, "read_ledger", flaky_read_ledger)
+    monkeypatch.setattr(sc, "_read_ledger_strict", flaky_read_ledger)
     state["armed"] = True
     return state
 
@@ -203,7 +203,7 @@ def _arm_flaky_read_after_action(monkeypatch):
     """Test 1's arm: the empty read lands on the FIRST read made after
     a slot action completes - the BASE-save path's post-save reread.
     The save's own pin-bank read (inside the action) reads normally."""
-    real_read = sc.read_ledger
+    real_read = sc._read_ledger_strict
     real_action = sc._slot_action
     state = {"armed": False, "failed": False}
 
@@ -219,7 +219,7 @@ def _arm_flaky_read_after_action(monkeypatch):
         return real_read(api_base_, model_)
 
     monkeypatch.setattr(sc, "_slot_action", armed_slot_action)
-    monkeypatch.setattr(sc, "read_ledger", flaky_read_ledger)
+    monkeypatch.setattr(sc, "_read_ledger_strict", flaky_read_ledger)
     return state
 
 
@@ -337,3 +337,72 @@ async def test_record_post_task_skips_ledger_write_on_failed_reread(
     ledger = json.loads(after_save)
     assert "60" in ledger["pins"] and "61" in ledger["pins"]
     assert any(b["conversation_id"] == 61 for b in ledger["bins"])
+
+@pytest.mark.asyncio
+async def test_bank_pin_skips_write_on_failed_ledger_read(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Issue #1349 review (finding 1): `_bank_pin`'s read-modify-write
+    used `read_ledger`, whose failed read (OSError) is indistinguishable
+    from a missing file - both yield {}. A transient failure there made
+    the bank persist a pins-only snapshot, REPLACING the on-disk ledger
+    (bins, records, every other pin) BEFORE the empty-reread guard could
+    see anything; the guard then passed on the non-empty pin-only file.
+
+    The bank now reads via `_read_ledger_strict`: a failed read (None)
+    skips the write outright, so the seeded ledger survives byte-identical.
+    A genuinely missing file still creates the ledger from nothing
+    (first-pin creation preserved)."""
+    router = _Router()
+    router.install(monkeypatch)
+    led = tmp_path / "led.json"
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: led)
+    _seed_full_ledger(tmp_path)
+    before = led.read_text("utf-8")
+
+    # The failed read lands on the bank's OWN reread: _read_ledger_strict
+    # returns None (the strict read's failed-read shape).
+    real_strict = sc._read_ledger_strict
+    state = {"failed": False}
+
+    def strict_failing(api_base_, model_):
+        if not state["failed"]:
+            state["failed"] = True
+            return None
+        return real_strict(api_base_, model_)
+
+    monkeypatch.setattr(sc, "_read_ledger_strict", strict_failing)
+
+    sc._bank_pin(API.rstrip("/"), PRESET, 60, 0)
+
+    assert state["failed"], "the strict read must have been called"
+    # The on-disk ledger is byte-identical: the failed read skipped the
+    # write, so the pins-only snapshot never replaced the file.
+    assert led.read_text("utf-8") == before, (
+        "a failed ledger read must skip the pin-bank write - the "
+        "pins-only snapshot must not replace the on-disk ledger"
+    )
+    ledger = json.loads(before)
+    assert "60" in ledger["pins"] and "61" in ledger["pins"]
+    assert any(b["conversation_id"] == 61 for b in ledger["bins"])
+    assert "61" in ledger["records"]
+
+
+@pytest.mark.asyncio
+async def test_bank_pin_creates_ledger_on_missing_file(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """The first-pin creation path is preserved: a GENUINELY missing
+    ledger file (FileNotFoundError) still creates it from nothing - the
+    strict read returns {} there, not None."""
+    router = _Router()
+    router.install(monkeypatch)
+    led = tmp_path / "led.json"
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: led)
+    assert not led.exists()
+
+    sc._bank_pin(API.rstrip("/"), PRESET, 60, 1)
+
+    assert led.exists(), "a missing ledger file must be created on first pin"
+    ledger = json.loads(led.read_text("utf-8"))
+    assert ledger["pins"]["60"] == {"slot": 1, "ts": ledger["pins"]["60"]["ts"]}
