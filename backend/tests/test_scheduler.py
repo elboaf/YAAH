@@ -387,6 +387,144 @@ async def test_retry_exhaustion_leaves_error_and_clears_state(monkeypatch):
     assert agent["id"] not in sched._retry_state  # retries exhausted
 
 
+@pytest.mark.asyncio
+async def test_one_shot_settle_preserves_parked_retry_state(monkeypatch):
+    """#1329: a one-shot fire must not pop `_retry_state` — the regular
+    fire's parked retry bookkeeping survives the one-shot's settle, the
+    attempt budget continues, and the parked regular slot is kept."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        conversation_id=conv,
+        next_fire_at=datetime.now().isoformat(timespec="seconds"),
+    ))
+
+    async def fail_run(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fail_run)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+    await drain_pending()
+    state = sched._retry_state.get(agent_row["id"])
+    assert state is not None, "regular fire failure must park retry state"
+    assert state["attempts"] == 1
+    parked_slot = state["scheduled_next"]
+
+    # One-shot succeeds; its settle must leave the parked state alone.
+    async def ok_run(cid, prompt, workspace, **kw):
+        if False:
+            yield
+
+    monkeypatch.setattr(loop, "run_agent", ok_run)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent, one_shot=True) == "started"
+    await drain_pending()
+    state = sched._retry_state.get(agent_row["id"])
+    assert state is not None, "one-shot settle wiped the regular fire's retry state"
+    assert state["attempts"] == 1
+    assert state["scheduled_next"] == parked_slot
+
+    # Make the retry slot due and run the REAL tick: the retry must re-enter
+    # as a retry (is_retry=True), continuing the budget, not re-parking a
+    # fresh slot from now.
+    await update_agent(agent_row["id"], {"next_fire_at": (
+        datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds")})
+    monkeypatch.setattr(loop, "run_agent", fail_run)
+    await sched._tick()
+    await drain_pending()
+    state = sched._retry_state.get(agent_row["id"])
+    assert state is not None
+    assert state["attempts"] == 2, "budget must continue from the parked state"
+    assert state["scheduled_next"] == parked_slot, "parked slot must survive"
+    row = await get_agent(agent_row["id"])
+    retry_at = datetime.fromisoformat(row["next_fire_at"])
+    delta = retry_at - datetime.now()
+    assert timedelta(0) < delta <= timedelta(minutes=5, seconds=30)
+
+
+@pytest.mark.asyncio
+async def test_schedule_edit_clears_parked_retry_state(tmp_path, monkeypatch):
+    """A schedule edit on an idle agent clears the parked retry state: the
+    old state's scheduled_next belongs to the OLD schedule, and its presence
+    would make the next due tick re-enter as a retry and write the old slot
+    back over the edited next_fire_at."""
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.main import app
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        next_fire_at=datetime.now().isoformat(timespec="seconds"),
+    ))
+
+    async def fail_run(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", fail_run)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+    await drain_pending()
+    state = sched._retry_state.get(agent_row["id"])
+    assert state is not None, "regular fire failure must park retry state"
+    parked_slot = state["scheduled_next"]
+
+    # Full-record replace with a NEW schedule, agent idle (backoff parked,
+    # no run in flight): the edit must invalidate the parked state.
+    body = {
+        "workspace": str(tmp_path),
+        "name": agent_row["name"],
+        "prompt": agent_row["prompt"],
+        "schedule_type": "interval",
+        "schedule_spec": {"minutes": 90},
+        "model": agent_row["model"] or "",
+        "effort": agent_row["effort"] or "",
+        "notify_on_success": bool(agent_row["notify_on_success"]),
+        "enabled": True,
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.patch(f"/api/agents/{agent_row['id']}", json=body)
+    assert r.status_code == 200
+    assert agent_row["id"] not in sched._retry_state, (
+        "schedule edit left the old schedule's parked retry state in place")
+
+    # The next due tick fires as a REGULAR fire: a fresh slot is parked
+    # from the edited schedule, not the old parked slot.
+    async def ok_run(cid, prompt, workspace, **kw):
+        if False:
+            yield
+
+    monkeypatch.setattr(loop, "run_agent", ok_run)
+    # Direct fire_agent (not _tick): the real tick fires every agent in the
+    # shared test DB, and this test only owns its own agent.
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent) == "started"
+
+    async def wait_settled():
+        while (await get_agent(agent_row["id"]))["last_status"] == "running":
+            await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(wait_settled(), timeout=10)
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "ok", (
+        f"regular fire after the edit failed: {row['last_status']}")
+    # A successful regular fire pops the state and rolls the slot forward;
+    # the edited schedule (90 min) is what the roll must respect.
+    assert agent_row["id"] not in sched._retry_state
+    nxt = datetime.fromisoformat(row["next_fire_at"])
+    assert nxt > datetime.now() + timedelta(minutes=80), (
+        f"slot rolled from the stale state, not the edited schedule: {nxt}")
+    fresh = datetime.fromisoformat(state["scheduled_next"])
+    assert fresh > datetime.now()
+
+
 # ---------------------------------------------------- scheduled ask_user (#93)
 
 

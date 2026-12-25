@@ -3101,6 +3101,16 @@ async def api_agents_update(agent_id: str, request: Request):
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
         await update_conversation(existing["conversation_id"], title=record["name"])
+    # A schedule edit invalidates any parked retry state: the state's
+    # scheduled_next belongs to the OLD schedule, and its presence would
+    # make the next due tick re-enter as a retry (is_retry=True) and write
+    # the old parked slot back over the edited next_fire_at. Cleared only
+    # while the agent is idle -- settlement treats missing state as a
+    # reason to skip that run's retry, so an active run keeps its
+    # bookkeeping.
+    conv_id = record.get("conversation_id")
+    if not (conv_id and agent_is_running(conv_id)):
+        scheduler_mod.clear_retry_state(agent_id)
     if existing.get("enabled") and not record.get("enabled"):
         # Pausing a mid-run agent stops that run too: the user unchecking
         # "enabled" expects the agent to go quiet now, not after the current
@@ -3108,7 +3118,10 @@ async def api_agents_update(agent_id: str, request: Request):
         conv_id = record.get("conversation_id")
         if conv_id and agent_is_running(conv_id):
             scheduler_mod.cancel_agent_run(conv_id)
-            scheduler_mod.clear_retry_state(agent_id)
+        # Clear on EVERY pause: during backoff no run is active, yet the
+        # parked state would otherwise carry its stale attempt budget into
+        # the resumed schedule.
+        scheduler_mod.clear_retry_state(agent_id)
     await scheduler_mod.ensure_scheduled()
     return await _agent_view(record)
 
