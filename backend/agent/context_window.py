@@ -317,11 +317,19 @@ def _slots_n_ctx(payload) -> int | None:
     single request actually gets, the #1156 lesson read from the runtime.
     The first slot with a positive n_ctx wins; a server that splits
     --ctx-size across --parallel slots reports the split here, so no
-    pool-level division is ever applied to it."""
-    if not isinstance(payload, dict):
-        return None
-    slots = payload.get("slots")
-    if not isinstance(slots, list):
+    pool-level division is ever applied to it.
+
+    The router's /slots endpoint answers with a bare LIST of slot objects
+    (the same shape slotcache._probe consumes from the same endpoint,
+    #1336), so a list payload is iterated directly; the wrapped
+    {"slots": [...]} dict shape is kept for tolerance."""
+    if isinstance(payload, list):
+        slots = payload
+    elif isinstance(payload, dict):
+        slots = payload.get("slots")
+        if not isinstance(slots, list):
+            return None
+    else:
         return None
     for slot in slots:
         if isinstance(slot, dict):
