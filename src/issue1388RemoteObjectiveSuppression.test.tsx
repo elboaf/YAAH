@@ -61,8 +61,16 @@ describe('#1388 goal-banner suppression compares against the objective source ro
       assistantRow,
     ])
     render(<RemoteTranscriptDialog hostId="host-a" conversationId="44" title="nightly" deviceName="A" online onClose={() => {}} />)
-    await waitFor(() => expect(getRemoteDeviceMessages).toHaveBeenCalled())
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    // #1393 review: wait for the REAL user bubble, not just the mock call -- a
+    // missing transcript would otherwise pass the banner-absence check vacuously
+    // (no rows, no banner). The bubble's text div is the whitespace-pre-wrap
+    // block inside a right-aligned (justify-end) container; the fire row's
+    // collapsed chip is a button, so it can never match this.
+    await waitFor(() => {
+      const bubble = [...document.querySelectorAll('.justify-end .whitespace-pre-wrap')]
+        .find((el) => (el.textContent ?? '') === REAL)
+      expect(bubble, 'real user bubble never rendered').toBeTruthy()
+    })
     expect(
       document.querySelectorAll('.goals-obj').length,
       'goal banner duplicated the root prompt for a real turn identical to its tagged fire prompt',
@@ -127,6 +135,34 @@ describe('#1388 goal-banner suppression compares against the objective source ro
     })
     expect(banner?.textContent ?? '').toContain(REAL)
     expect(banner?.textContent ?? '').not.toContain('completely different scheduled prompt')
+  })
+
+  it('a leading tagged fire whose text DIFFERS from the real turn, no checklist: the real turn loses its banner (#1393 review)', async () => {
+    // This case DISTINGUISHES the changed comparison: the fire row leads with
+    // text different from REAL, then the untagged REAL turn, no checklist.
+    // Pre-#1388 the guard compared the objective (the untagged REAL turn)
+    // against the FIRST user row REGARDLESS of tag -- the fire row -- so the
+    // texts differed and the banner rendered, duplicating the root prompt
+    // next to its own bubble. The #1388 guard compares against the objective's
+    // OWN source row (the untagged REAL turn), so suppression holds and no
+    // banner renders. Equal texts alone cannot show this: the pre-#1388 guard
+    // already suppressed identical texts.
+    getRemoteDeviceMessages.mockResolvedValue([
+      fireRow('a completely different scheduled prompt'),
+      { id: 201, role: 'user' as const, content: REAL, meta: null,
+        images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+      assistantRow,
+    ])
+    render(<RemoteTranscriptDialog hostId="host-a" conversationId="47" title="nightly" deviceName="A" online onClose={() => {}} />)
+    await waitFor(() => {
+      const bubble = [...document.querySelectorAll('.justify-end .whitespace-pre-wrap')]
+        .find((el) => (el.textContent ?? '') === REAL)
+      expect(bubble, 'real user bubble never rendered').toBeTruthy()
+    })
+    expect(
+      document.querySelectorAll('.goals-obj').length,
+      'goal banner duplicated the root prompt for a real turn whose tagged fire row leads with different text',
+    ).toBe(0)
   })
 
 })

@@ -3312,9 +3312,12 @@ export function RemoteTranscriptDialog({
   // fire's collapsed #198 chip (standing-instructions leak).
   // #1388: ONE source of truth for the objective's own source row -- the
   // first UNTAGGED user row. The banner suppression below compares against
-  // the SAME row; before #1388 it compared against the first user row
-  // regardless of tag, so a real user turn identical to a tagged fire
-  // prompt defeated the comparison and duplicated the root prompt.
+  // the SAME row. What the row selection changes: when the FIRST user row is
+  // tagged and carries DIFFERENT text from the first untagged user row, the
+  // pre-#1388 suppression compared the objective against that tagged row --
+  // a fire prompt unrelated to the objective -- while the objective itself
+  // came from the untagged row. The updated selection uses the untagged row
+  // for BOTH the source row and the suppression comparison.
   const remoteObjectiveRow = (renderedMessages ?? []).find((m) => m.role === 'user' && !m.meta?.agent_prompt)
   const remoteObjective = remoteObjectiveRow?.content ?? ''
 
