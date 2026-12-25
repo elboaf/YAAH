@@ -1792,7 +1792,8 @@ def _memory_executor(op: str):
 # CONTEXT_TOOLS) — a direct local caller without one still works but the list
 # is not persisted anywhere durable.
 async def _todo_write_executor(
-    workspace: str, conversation_id: int | None = None, **arguments
+    workspace: str, conversation_id: int | None = None,
+    scheduled: bool = False, **arguments
 ) -> dict:
     from backend.agent import todo as todo_mod
     from backend.db import database
@@ -1805,6 +1806,19 @@ async def _todo_write_executor(
                 "{content, status, priority} items."
             )
         }
+    if scheduled and objective is not None:
+        # #1369: a scheduled fire is unattended - the fire prompt (agent
+        # prompt + standing instructions) is not the user's objective. The
+        # `scheduled` posture is plumbed through the dispatch funnel
+        # (execute_tool), so a model that echoes its own fire prompt as
+        # the TodoWrite objective cannot land the blob on the row as
+        # `session_goal` - the tool-side twin of #1346's direct-write
+        # guard. The checklist still persists; only the objective write
+        # (and its echo) is dropped, leaving the stored goal untouched.
+        logging.info(
+            "todowrite_objective_suppressed_scheduled: cid=%s", conversation_id
+        )
+        objective = None
     if conversation_id is not None:
         try:
             import json
@@ -3867,6 +3881,7 @@ async def execute_tool(
     memory_workspace: str | None = None,
     user_text: str | None = None,
     skip_prepr: bool = False,
+    scheduled: bool = False,
 ) -> dict:
     """Execute a tool by name with a dict of arguments. Never raises.
 
@@ -3971,6 +3986,11 @@ async def execute_tool(
         # conversation_id=None and skip the write. Forward it here, like the
         # CONTEXT_TOOLS block, so every dispatch path reaches the executor.
         arguments = {**arguments, "conversation_id": conversation_id}
+        # #1369: the run's scheduled posture rides along the same funnel, so
+        # TodoWrite's executor can drop an echoed fire-prompt objective on
+        # unattended fires (the tool-side twin of #1346's direct-write
+        # guard). TodoRead ignores the extra kwarg (**arguments).
+        arguments = {**arguments, "scheduled": scheduled}
     if name in _MEMORY_TOOL_NAMES:
         # #346: one injection point for the canonical memory key — the
         # run resolves it once per turn (pre-rebind) and every dispatch
@@ -4043,7 +4063,7 @@ _SANDBOX_DISABLED_MSG = (
 )
 
 
-def get_schemas(workspace: str | None = None) -> list:
+def get_schemas(workspace: str | None = None, scheduled: bool = False) -> list:
     """Return schemas for the actual execution target.
 
     A namespaced workspace selects its own host. The legacy active connection
@@ -4132,6 +4152,26 @@ def get_schemas(workspace: str | None = None) -> list:
         schemas = [
             s for s in schemas
             if s["function"]["name"] not in _MEMORY_TOOL_NAMES
+        ]
+    # #1369: a scheduled fire is unattended - the fire prompt is not the
+    # user's objective. Drop TodoWrite's `objective` parameter from the
+    # advertised schema on scheduled runs so the model is never invited to
+    # write it (the #1315/#1321 pin-gating precedent for timer/goal tools).
+    # The executor guard in _todo_write_executor is the belt; this is the
+    # braces - a suppressed parameter the model never sees cannot be echoed.
+    if scheduled:
+        schemas = [
+            {**s, "function": {**s["function"], "parameters": {
+                **s["function"]["parameters"],
+                "properties": {
+                    k: v for k, v in
+                    s["function"]["parameters"].get("properties", {}).items()
+                    if k != "objective"
+                },
+            }}}
+            if s["function"]["name"] == todo_mod.TODO_WRITE_TOOL
+            else s
+            for s in schemas
         ]
     # Issue #340: same rule for the sandbox VM tools. When the user has
     # disabled the sandbox in Settings, the schemas never reach the model —
