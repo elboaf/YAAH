@@ -519,7 +519,7 @@ async def test_flush_skips_checkpoint_write_on_failed_reread(
     # Fail the FIRST ledger read that happens AFTER the save action
     # landed (the pin bank and the pre-save reads work normally):
     # that read is the flush's checkpoint-write reread.
-    real_read_ledger = sc.read_ledger
+    real_read_ledger = sc._read_ledger_strict
     state = {"armed": False, "failed": False}
     real_slot_action = sc._slot_action
     real_write_ledger = sc._write_ledger
@@ -528,19 +528,19 @@ async def test_flush_skips_checkpoint_write_on_failed_reread(
         state["armed"] = True
         return resp
     def flaky_read_ledger(api_base_, model_):
-        # Simulate read_ledger's OWN swallow: a failed read returns
-        # {} (that is the real contract - the except-OSError guard in
-        # _flush_inner never fires on it).
+        # Simulate the strict reader's failed-read shape: a failed read
+        # returns None (issue #1349 review - the flush reread went from
+        # read_ledger's {} swallow to _read_ledger_strict's None).
         if state["armed"] and not state["failed"]:
             state["failed"] = True
-            return {}
+            return None
         return real_read_ledger(api_base_, model_)
     def armed_write_ledger(api_base_, model_, ledger_):
         if state["armed"]:
             state["wrote"] = ledger_
         return real_write_ledger(api_base_, model_, ledger_)
     monkeypatch.setattr(sc, "_slot_action", armed_slot_action)
-    monkeypatch.setattr(sc, "read_ledger", flaky_read_ledger)
+    monkeypatch.setattr(sc, "_read_ledger_strict", flaky_read_ledger)
     monkeypatch.setattr(sc, "_write_ledger", armed_write_ledger)
 
     await sc.flush(
