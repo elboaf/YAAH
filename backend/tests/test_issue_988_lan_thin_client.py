@@ -644,7 +644,13 @@ async def test_bridge_routes_a_lan_request_onto_the_primary_loop(_clean, monkeyp
     async def send(payload):
         frames.append(json.loads(payload))
 
-    cid = 777
+    # A REAL conversation row: #1361 made the turn endpoint 404 a
+    # missing one (the old shape answered 200 for a deleted/unknown
+    # conversation and the run died on the messages FK). The bridge
+    # contract under test is the loop routing, not the id's provenance.
+    from backend.db.database import create_conversation
+
+    cid = await create_conversation("988-bridge")
     loop_mod._running_convs.discard(cid)
     hub_mod.subscribe(cid, {"send": send})
 
