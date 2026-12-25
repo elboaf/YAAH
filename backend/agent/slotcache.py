@@ -2112,6 +2112,27 @@ async def _gate_inner(
                 return
             n_saved_base = int(save_resp.get("n_saved") or 0)
             ledger = read_ledger(api_base, preset)
+            if not ledger:
+                # #1349: the #1305 flush-path contract, applied here.
+                # The save above BANKED the conversation's pin, and a
+                # failed reread returns {} (read_ledger swallows every
+                # read failure - it never raises OSError). Writing the
+                # BASE bin into {} would REPLACE the file with the
+                # single-entry snapshot and destroy the freshly banked
+                # pin, every sibling entry, and the BASE entry itself
+                # (the file on disk may still hold them) - so an empty
+                # reread skips the ledger write outright. The save and
+                # its pin bank already landed on the router; the next
+                # gate re-bootstraps if needed.
+                log.warning(
+                    "slotcache: ledger reread for conv %s came back "
+                    "empty after the base save - skipping the ledger "
+                    "write so the on-disk ledger (pin included) is not "
+                    "replaced",
+                    conversation_id,
+                )
+                _own_gate()
+                return
             ledger = _upsert_bin(
                 ledger,
                 {
@@ -2902,6 +2923,18 @@ async def _record_post_task(
     if slot_target is not None and prompt_key is not None:
         try:
             ledger = read_ledger(api_base, preset)
+            if not ledger:
+                # #1349: same contract as the flush path - a failed
+                # reread returns {} and writing from it would REPLACE
+                # the file, erasing the pins and bins it still holds.
+                log.warning(
+                    "slotcache: ledger reread for conv %s came back "
+                    "empty - skipping the post-task record write so "
+                    "the on-disk ledger (pins and bins included) is "
+                    "not replaced",
+                    conversation_id,
+                )
+                return record
             records = ledger.get("records")
             if not isinstance(records, dict):
                 records = {}
