@@ -14,7 +14,7 @@ import pytest
 from backend.agent import loop
 from backend.agent import scheduler as sched
 from backend.db.database import create_agent, create_conversation, get_agent
-from backend.tests.test_scheduler import make_agent, drain_pending
+from backend.tests.test_scheduler import make_agent, drain_pending
 
 
 @pytest.mark.asyncio
