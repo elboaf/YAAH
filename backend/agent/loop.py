@@ -2037,6 +2037,13 @@ def purge_conversation_state(conversation_id: int,
     _stopped_generations.pop(cid, None)
     # Notices held at the run-end drain + handoff custody records.
     _pending_notices.pop(cid, None)
+    # Compaction registries (#883/#884): the circuit breaker and the last
+    # successful fold's token baseline. Without these pops a deleted
+    # conversation's breaker (an open one would suppress a reused id's
+    # fold attempts) and fold baseline survive for the process lifetime,
+    # and a rowid-reused conversation silently inherits both.
+    _compaction_breakers.pop(cid, None)
+    _compaction_last_fold_tokens.pop(cid, None)
     with _handoff_custody_lock:
         _handoff_custody.pop(cid, None)
     # The run's reserved cancel signal (dropped only if no newer
