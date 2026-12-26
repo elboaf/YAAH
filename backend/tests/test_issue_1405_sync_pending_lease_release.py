@@ -27,6 +27,7 @@ from httpx import ASGITransport, AsyncClient
 from backend.agent import remote as remote_mod
 from backend.agent.config import load_config, save_config
 from backend.db.database import (
+    pending_remote_commits,
     queue_remote_commit,
     upsert_remote_conversation,
 )
@@ -144,7 +145,10 @@ async def test_happy_path_releases_exactly_once(monkeypatch, request):
     releases = [call for call in calls
                 if call[0] == "DELETE" and call[1].endswith("/lease")]
     assert len(releases) == 1
-    assert commit_id  # queued fixture sanity
+    assert res.json()["pending"] == 0
+    assert await pending_remote_commits(HOST_ID, _conv_id(request)) == [], (
+        "the successful replay must acknowledge the queued commit"
+    )
 
 
 async def test_failing_release_does_not_mask_the_retry_error(monkeypatch, request):

@@ -5621,8 +5621,11 @@ async def api_remote_device_sync_pending(host_id: str, conversation_id: str):
             finally:
                 try:
                     await session.proxy("DELETE", f"/api/remote/conversations/{conversation_id}/lease", json_body={"lease_token": lease["lease_token"]})
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - release must not mask the commit outcome
+                    log.warning(
+                        "pending-sync lease release failed for conversation %s: %s",
+                        conversation_id, exc,
+                    )
         await acknowledge_remote_commit(host_id, conversation_id, entry["commit_id"], result["revision"])
         synced += 1
     return {"synced": synced, "pending": len(await pending_remote_commits(host_id, conversation_id))}
