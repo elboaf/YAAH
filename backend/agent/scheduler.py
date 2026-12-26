@@ -640,11 +640,19 @@ async def fire_agent(
         await _patch(aid, enabled=False, last_status="error",
                            last_finished_at=datetime.now().isoformat(timespec="seconds"))
         _retry_state.pop(aid, None)
+        # #1427: this fire returns BEFORE set_run_marker below, so a marker
+        # left by a PRIOR fire would survive forever and permanently disable
+        # the PATCH handler's idle guards. Clear it unguarded: the gone
+        # branch has no live run by construction (the conversation is
+        # missing), so this cannot clobber a concurrent fire.
+        clear_run_marker(aid)
         return "gone"
     if not agent.get("enabled") and not one_shot:
         # Defense in depth: the tick already skips disabled agents, but a
         # run-now on a paused agent must not start (or resurrect a past slot)
         # either. Any stale next_fire_at stays stale until the agent resumes.
+        # #1427: sweep the stale pre-stamp marker (same reasoning as gone).
+        clear_run_marker(aid)
         return "disabled"
     parked = one_shot
     if loop_mod.agent_is_running(conv_id):
@@ -657,6 +665,9 @@ async def fire_agent(
                 next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
                 .isoformat(timespec="seconds"),
             )
+        # #1427: the busy pre-check proves a live run owns the conversation,
+        # so any marker present is a stale pre-stamp leak -- sweep it.
+        clear_run_marker(aid)
         return "busy"
 
     now = datetime.now()
