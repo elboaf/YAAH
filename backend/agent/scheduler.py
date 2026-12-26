@@ -955,6 +955,17 @@ async def _run_and_settle(
                 # Round 5: signal at observation time (see the busy branch).
                 _signal_late_refusal(claim_late, late_busy)
     except asyncio.CancelledError:
+        # #1398: a cooperatively cancelled fire (pause or delete landing
+        # mid-run) never reaches ANY settlement path below - every
+        # clear_run_marker call sits after this re-raise. Drop this fire's
+        # marker HERE, by identity, before unwinding: a leaked marker
+        # outlives the cancelled run forever, and on a pause (the row
+        # survives) it permanently disables the PATCH handler's idle
+        # guards (`marker_now is None` gates at main.py's schedule
+        # recompute and idle retry-state clear). The identity guard keeps
+        # a newer fire's marker - only THIS fire's token pops.
+        if run_token is not None:
+            clear_run_marker(aid, run_token)
         raise
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
         ok, error_text = False, str(exc)
