@@ -730,6 +730,22 @@ def render_tool_result(map_: dict, pattern: str | None,
     files = map_.get("files", [])
     if map_.get("empty") or map_.get("remote"):
         return {"info": "no symbol data for this workspace"}
+    if not files:
+        # #1428 review: a successful build over a folder whose files
+        # use no supported language leaves files=[] without the
+        # empty flag (the walker filters unsupported extensions), so
+        # the coarse fallback answer runs here too. The two cases stay
+        # distinguishable: a genuinely empty folder says so; a folder
+        # with only unsupported-language files says that instead.
+        root = Path(map_["root"]) if map_.get("root") else None
+        if not root or not any(root.iterdir()):
+            return {"info": "no symbol data: the workspace is empty"}
+        return {
+            "info": (
+                "no symbol data: the workspace has only files with no "
+                "known-language mapping; read them directly"
+            )
+        }
     selected: list[tuple[dict, list[dict]]] = []
     used = 0
     header = (
