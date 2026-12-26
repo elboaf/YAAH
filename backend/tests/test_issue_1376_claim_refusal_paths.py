@@ -328,3 +328,79 @@ async def test_slow_claim_times_out_and_answers_started(monkeypatch):
     finally:
         loop._running_convs.discard(conv)
         sched._retry_state.pop(row["id"], None)
+@pytest.mark.asyncio
+async def test_busy_refusal_landing_after_timeout_wakes_the_caller(
+    monkeypatch
+):
+    """Round 4 (the bot's post-timeout race): the claim stays pending past
+    the bounded verdict window (SQLite's busy wait can outlast
+    claim_wait), fire_agent's first wait times out -- "started" is the
+    honest PENDING answer -- but the late signal keeps the collision
+    visible: the refusal lands after the timeout, the caller's waiter
+    wakes, and the outcome turns "busy" (a one-shot answers 202
+    {ok, busy}). The pending claim itself is NOT reported as busy while
+    it is still pending: the busy verdict only lands with the refusal."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, id="latelate"))
+
+    async def late_busy_run(cid, prompt, workspace, **kw):
+        verdict = kw.get("claim_verdict")
+        # Pending past the wait window, then refused (busy race).
+        await asyncio.sleep(0.25)
+        if verdict is not None:
+            verdict.set()
+        yield json.dumps({
+            "type": "error",
+            "message": "a turn is already running in this conversation",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    monkeypatch.setattr(loop, "run_agent", late_busy_run)
+    try:
+        outcome = await sched.fire_agent(await get_agent(row["id"]),
+                                        claim_wait=0.05,
+                                        late_wait=1.5)
+        assert outcome == "busy", (
+            f"a refusal landing after the timeout returned {outcome!r}, "
+            f"not 'busy'"
+        )
+        await _drain()
+        row2 = await get_agent(row["id"])
+        assert row2["last_status"] == "busy_missed"
+    finally:
+        loop._running_convs.discard(conv)
+        sched._retry_state.pop(row["id"], None)
+
+
+@pytest.mark.asyncio
+async def test_pending_claim_past_timeout_stays_started(monkeypatch):
+    """Round 4, the other edge: a claim that stays pending and then
+    SUCCEEDS past the window must not turn into a false busy -- the late
+    wait expires with no refusal on the flag list and fire_agent keeps
+    "started". The bot's contract: a pending claim is not a busy."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, id="latepending"))
+
+    async def late_success_run(cid, prompt, workspace, **kw):
+        verdict = kw.get("claim_verdict")
+        await asyncio.sleep(0.25)
+        if verdict is not None:
+            verdict.set()
+        yield json.dumps({"type": "text", "text": "hi"})
+
+    monkeypatch.setattr(loop, "run_agent", late_success_run)
+    try:
+        outcome = await sched.fire_agent(await get_agent(row["id"]),
+                                        claim_wait=0.05,
+                                        late_wait=0.1)
+        assert outcome == "started", (
+            f"a pending-then-succeeded claim returned {outcome!r}, "
+            f"not 'started'"
+        )
+        await _drain()
+        row2 = await get_agent(row["id"])
+        assert row2["last_status"] == "ok"
+    finally:
+        loop._running_convs.discard(conv)
+        sched._retry_state.pop(row["id"], None)

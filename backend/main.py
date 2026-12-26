@@ -3316,6 +3316,12 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
     agent = await db_get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
+    # #1376 review round 4: a mid-race claim refusal that lands past
+    # fire_agent's bounded verdict window still reaches this POST --
+    # fire_agent waits LATE_CLAIM_WAIT more on the settle's late signal,
+    # so a one-shot answers 202 {ok, busy} instead of a silent
+    # {"ok": true}. A refusal later than that stays row-visible
+    # (busy_missed / lease_missed).
     outcome = await scheduler_mod.fire_agent(agent, one_shot=one_shot)
     if outcome == "gone":
         raise HTTPException(status_code=409, detail="agent chat was deleted")

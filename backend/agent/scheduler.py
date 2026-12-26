@@ -100,6 +100,14 @@ TICK_SECONDS = 30
 # long instead of losing the run to the per-conversation run lock.
 BUSY_RETRY_SECONDS = 60
 
+# #1376 review round 4: after fire_agent's bounded claim-verdict wait
+# times out (the claim is still pending), how long the caller's waiter
+# stays awake for a mid-race refusal that lands past the window. Bounded
+# and generous: SQLite's busy_timeout is five seconds by default, so this
+# covers the realistic claim-suspension window without pinning the
+# run-now endpoint open for the settle's whole life.
+LATE_CLAIM_WAIT = 15.0
+
 _task: asyncio.Task | None = None
 
 # Per-fire retry bookkeeping (in-memory on purpose: a restart resets retry
@@ -597,6 +605,10 @@ async def fire_agent(
     is_retry: bool = False,
     one_shot: bool = False,
     claim_wait: float = 1.0,
+    # #1376 review round 4: the post-timeout late-refusal wait (a module
+    # constant in production; a test shrinks it). None disables the late
+    # wait entirely (fire_agent answers right at the bounded wait).
+    late_wait: float | None = LATE_CLAIM_WAIT,
 ) -> str:
     """Trigger one run of `agent` now. Returns 'started' | 'busy' | 'gone'.
 
@@ -702,7 +714,21 @@ async def fire_agent(
     # carries the refusal (busy race or lease refusal) and the caller gets
     # the same honest verdict the pre-check busy path gives (a one-shot
     # answers 202 {ok, busy}, a regular fire 409).
+    #
+    # #1376 review round 4: a refusal that lands AFTER the wait window
+    # (SQLite permits a five-second busy wait inside BEGIN IMMEDIATE,
+    # longer than claim_wait) must still be visible to the caller. The
+    # bounded wait returning "started" stays correct -- a PENDING claim
+    # is not a busy (the run proceeds; the settle owns the row). But when
+    # the settle's stream later records a mid-race refusal (busy or
+    # claim_refused) after the fire already answered, a second event
+    # wakes the caller's waiter with "busy": the run-now endpoint waits
+    # on it, so a one-shot answers 202 {ok, busy} instead of a silent
+    # {"ok": true}. The settle fires it under the same identity
+    # discipline as the tape buffer: only THIS fire's waiter is woken,
+    # never a later fire's.
     claim_verdict = asyncio.Event()
+    claim_late = asyncio.Event()
     task = asyncio.create_task(
         _run_and_settle(
             aid,
@@ -725,6 +751,8 @@ async def fire_agent(
             late_busy=late_busy,
             # #1376 review round (round 3): the claim verdict signal.
             claim_verdict=claim_verdict,
+            # #1376 review round 4: the post-timeout refusal signal.
+            claim_late=claim_late,
         )
     )
     _fire_tasks.add(task)
@@ -732,6 +760,18 @@ async def fire_agent(
     try:
         await asyncio.wait_for(claim_verdict.wait(), timeout=claim_wait)
     except asyncio.TimeoutError:
+        # #1376 review round 4: the claim is still pending -- not a busy
+        # ("started" is the honest verdict), but the settle keeps
+        # watching: a refusal landing past this window wakes the late
+        # signal, and the caller still learns of it (bounded by
+        # LATE_CLAIM_WAIT, not by the claim's own SQLite wait).
+        if late_wait is not None:
+            try:
+                await asyncio.wait_for(claim_late.wait(),
+                                       timeout=late_wait)
+            except asyncio.TimeoutError:
+                return "started"
+            return "busy" if late_busy[0] else "started"
         return "started"
     if late_busy[0]:
         return "busy"
@@ -790,6 +830,10 @@ async def _run_and_settle(
     # wait wakes exactly when the claim verdict is final (refused or
     # claimed), not merely after one yield.
     claim_verdict: "asyncio.Event | None" = None,
+    # #1376 review round 4: fire_agent's post-timeout refusal signal --
+    # fired when a mid-race refusal lands AFTER fire_agent's bounded
+    # verdict wait already answered, so the caller's waiter still wakes.
+    claim_late: "asyncio.Event | None" = None,
 ):
     """Consume one fire's run to completion, then settle the outcome:
     status recording (the toast source) and global retry scheduling.
@@ -963,6 +1007,16 @@ async def _run_and_settle(
         # Status + finish-time settle unconditionally; the slot only moves
         # through the CAS above, so an edit that commits in between wins.
         await _patch(aid, **miss_fields)
+        # #1376 review round 4: wake the caller's late waiter so a
+        # refusal landing past fire_agent's bounded verdict window still
+        # reaches the endpoint -- the same honest verdict the in-window
+        # refusal carries. Unconditional: when the refusal landed
+        # in-window, fire_agent already answered and no one waits on
+        # claim_late (a set with no waiter is harmless); when it landed
+        # past the window, the timed-out fire is sitting in its late
+        # wait and wakes with the collision.
+        if claim_late is not None:
+            claim_late.set()
         # #1378 review (race round 2): a missed fire never ran, so its row
         # marker (if this fire stamped one) is dropped by identity -- a
         # newer fire's marker must survive.
