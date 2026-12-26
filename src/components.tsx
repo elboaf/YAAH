@@ -1743,7 +1743,13 @@ export function GoalOverlay({
           shortened. #893 part 2: the model line (summary) wins when present;
           the deterministic cap is the pending + fallback state. The objective
           is the machine's target, so it sets in machine ink. */}
-      <div className="goals-obj">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
+      {/* #1387: nothing to state as objective (fire-only remote chat, #1372's
+          skip leaves both empty) renders NO objective line - the checklist
+          still shows; the empty line above it was the #1365 leak's hollow
+          sibling. */}
+      {(summary || objective) && (
+        <div className="goals-obj">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
+      )}
       <ul className="goals-list">
         {todos.map((t, i) => (
           <li key={i} className="goals-row">
