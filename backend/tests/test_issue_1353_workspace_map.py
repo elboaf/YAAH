@@ -190,6 +190,27 @@ def test_fragment_under_cap_when_enabled(repo, monkeypatch):
     assert len(frag.encode("utf-8")) <= wm.FRAGMENT_TOKEN_CAP * wm._CHARS_PER_TOKEN
 
 
+def test_fragment_never_rides_the_frozen_head(repo, monkeypatch):
+    """#1428 review: the fragment must NOT be appended to the system prompt
+    head (persisted as frozen_system_prompt). The loop builds it per turn
+    and rides a TAIL message instead; this pins the contract the loop
+    relies on - a head append would make the fragment durable conversation
+    state (flag off / cache deleted / backend restart would still replay
+    the bytes)."""
+    import inspect
+
+    from backend.agent import loop as loop_mod
+
+    src = inspect.getsource(loop_mod._run_agent_claimed)
+    # The fragment helper is called, and its result is appended to
+    # `messages` (the tail slot) - never interpolated into system_prompt.
+    call = src.find("_workspace_map_fragment(workspace)")
+    assert call != -1
+    around = src[call:call + 400]
+    assert 'messages.append({"role": "user", "content": map_fragment})' in around
+    assert "system_prompt" not in around
+
+
 # ------------------------------------- AC6: concurrent callers, one build
 
 @pytest.mark.asyncio

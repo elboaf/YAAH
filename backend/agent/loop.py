@@ -4595,15 +4595,6 @@ async def _run_agent_claimed(
         if memory_notes:
             system_prompt = f"{system_prompt}\n\n---\n\n{memory_notes}"
 
-        # #1353: the optional workspace-map fragment (config
-        # workspace_map.fragment_enabled, default OFF until measured).
-        # Per-turn append, never frozen: the map cache ages between turns,
-        # so freezing it would replay stale layout bytes. Sub-agents never
-        # receive it (Q3 ruling) — this is the parent-chat surface only.
-        map_fragment = _workspace_map_fragment(workspace)
-        if map_fragment:
-            system_prompt = f"{system_prompt}\n\n---\n\n{map_fragment}"
-
         # Plan mode tells the model what it cannot do, so it plans instead of
         # hitting blocked-tool errors all turn.
         if current_access_mode() == "plan":
@@ -4866,8 +4857,22 @@ async def _run_agent_claimed(
     # so the prefix cache stays byte-stable; a per-turn objective only costs a
     # tail re-prefill, like growing history.
     messages.extend(history)
+    # #1353: the optional workspace-map fragment (config
+    # workspace_map.fragment_enabled, default OFF until measured) rides a
+    # TAIL message, not the head (#1428 review): the head is persisted as
+    # frozen_system_prompt on the freeze turn, so a head-appended fragment
+    # becomes durable conversation state — turning the flag off, deleting
+    # the cache, or restarting with the same database would still replay
+    # those bytes. A tail is rebuilt fresh every turn: the flag, the cache,
+    # and the index are consulted every time, and the mid-turn rebuild
+    # keeps it (it lives after the fold boundary). Sub-agents never
+    # receive it (Q3 ruling) — this is the parent-chat surface only.
+    map_fragment = _workspace_map_fragment(workspace)
+    if map_fragment:
+        messages.append({"role": "user", "content": map_fragment})
     # #1190: the index where the replayed conversation ends and the TAIL
-    # messages begin (objective, todo, host connection, skill block) - the
+    # messages begin (objective, todo, workspace-map fragment, host
+    # connection, skill block) - the
     # mid-turn rebuild keeps the head and re-appends everything from here.
     _fold_tails_from = len(messages)
     # #1230 review: the rebuild reports its NEW boundary through this box -

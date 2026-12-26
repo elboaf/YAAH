@@ -15,12 +15,6 @@
       "text": "# Project notes (C:\\Users\\Administrator\\AppData\\Local\\Temp\\yaah-manifest-local-ws\\AGENTS.md)\n\nThe project's own instructions for coding agents follow; they override the general guidance below where they conflict.\n\n# YAAH\n\nRender-matrix fixture workspace notes: the harness verifies the project-notes injection path, not this text."
     },
     {
-      "name": "workspace-map",
-      "bytes": 163,
-      "sha256": "542371cf336739aa2efd2dfd344c45a3b3b01617d1f51612d8203fa77724db47",
-      "text": "# Workspace map\n(1 files, 3 symbols; use the workspace_map tool for ranked detail)\nTop-level: fixture_mod.py\n- fixture_mod.py: fixture_helper, FixtureThing, method"
-    },
-    {
       "name": "plan-mode",
       "bytes": 443,
       "sha256": "4a03a6b0702f56de2ae739b2574f6f73bd0ceadba3539ca97626a7356aa2f150",
@@ -30,12 +24,12 @@
   "system_messages": [
     {
       "role": "system",
-      "bytes": 991,
-      "sha256": "233f9f1043533972ed658ad6f9b1ff3f5747a825ec0e34139d4b46641c14e0c6"
+      "bytes": 821,
+      "sha256": "da49874b895e83cd3ae6fc8351e920bfaeea24f47dd15850fc8620e866ea55e3"
     }
   ],
-  "total_bytes": 991,
-  "rendered_sha256": "233f9f1043533972ed658ad6f9b1ff3f5747a825ec0e34139d4b46641c14e0c6",
+  "total_bytes": 821,
+  "rendered_sha256": "da49874b895e83cd3ae6fc8351e920bfaeea24f47dd15850fc8620e866ea55e3",
   "tool_schemas": [
     {
       "name": "bash",
@@ -190,6 +184,6 @@
   ],
   "subagent_prompts": {},
   "auxiliary_prompts": {},
-  "rendered_text": "You are a pirate. Speak in pirate.\n\n---\n\n# Project notes (C:\\Users\\Administrator\\AppData\\Local\\Temp\\yaah-manifest-local-ws\\AGENTS.md)\n\nThe project's own instructions for coding agents follow; they override the general guidance below where they conflict.\n\n# YAAH\n\nRender-matrix fixture workspace notes: the harness verifies the project-notes injection path, not this text.\n\n---\n\n# Workspace map\n(1 files, 3 symbols; use the workspace_map tool for ranked detail)\nTop-level: fixture_mod.py\n- fixture_mod.py: fixture_helper, FixtureThing, method\n\n---\n\n# Access mode: PLAN\n\nPlan mode is ON: file edits and shell commands are blocked, so do not attempt them. Explore, then present your plan by calling the exit_plan tool with the plan as its `plan` argument — the user approves it (plan mode ends and you continue executing in the same run) or sends change requests for you to incorporate. Do NOT just write the plan as text and stop: without an exit_plan call the user has no way to approve it.",
+  "rendered_text": "You are a pirate. Speak in pirate.\n\n---\n\n# Project notes (C:\\Users\\Administrator\\AppData\\Local\\Temp\\yaah-manifest-local-ws\\AGENTS.md)\n\nThe project's own instructions for coding agents follow; they override the general guidance below where they conflict.\n\n# YAAH\n\nRender-matrix fixture workspace notes: the harness verifies the project-notes injection path, not this text.\n\n---\n\n# Access mode: PLAN\n\nPlan mode is ON: file edits and shell commands are blocked, so do not attempt them. Explore, then present your plan by calling the exit_plan tool with the plan as its `plan` argument — the user approves it (plan mode ends and you continue executing in the same run) or sends change requests for you to incorporate. Do NOT just write the plan as text and stop: without an exit_plan call the user has no way to approve it.",
   "stable_prefix": null
 }
