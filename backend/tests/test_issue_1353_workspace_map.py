@@ -153,6 +153,67 @@ async def test_uncommitted_file_flagged_dirty(repo):
     assert any("scheduler.py" in p for p in dirty)
 
 
+@pytest.mark.asyncio
+async def test_untracked_directory_file_flagged_dirty(repo):
+    """#1428 review: default porcelain collapses an untracked directory
+    to one "?? newpkg/" entry; --untracked-files=all names the file
+    itself so the membership check flags it."""
+    (repo / "newpkg").mkdir()
+    (repo / "newpkg" / "fresh.py").write_text(
+        "def fresh():\n    return 1\n", encoding="utf-8"
+    )
+    wm._INFLIGHT.clear()
+    wm._DIRTY_CACHE.clear()
+    await wm.get_map(str(repo), rebuild=True)
+    result = await wm.workspace_map(str(repo), pattern="fresh")
+    dirty = [f["path"] for f in result["files"] if f["dirty"]]
+    assert "newpkg/fresh.py" in dirty
+
+
+@pytest.mark.asyncio
+async def test_subdirectory_workspace_dirty_paths_convert(repo):
+    """#1428 review: a workspace rooted at a SUBDIRECTORY (repo/pkg)
+    stores map paths relative to itself ("normal.py"), but git porcelain
+    reports toplevel-relative paths ("pkg/normal.py") - the dirty flags
+    must survive the coordinate conversion."""
+    sub = repo / "pkg"
+    (sub / "normal.py").write_text(
+        "class Scheduler:\n    pass\n\n# edited\n", encoding="utf-8"
+    )
+    wm._INFLIGHT.clear()
+    wm._DIRTY_CACHE.clear()
+    await wm.get_map(str(sub), rebuild=True)
+    result = await wm.workspace_map(str(sub), pattern="")
+    by_path = {f["path"]: f for f in result["files"]}
+    assert "normal.py" in by_path  # workspace-relative keying
+    assert by_path["normal.py"]["dirty"] is True
+
+
+@pytest.mark.asyncio
+async def test_dirty_cache_survives_warm_requests(repo, monkeypatch):
+    """#1428 review: the dirty cache must live across requests (a fresh
+    map dict is loaded from disk each warm call), so sequential warm
+    calls run git status at most once per the configured interval."""
+    # Count GIT RUNS, not wrapper invocations: the cache lives inside
+    # the real function, so the wrapper fires on every request while a
+    # cache hit skips the subprocess. subprocess.run is the seam.
+    import subprocess as _sp
+
+    runs = []
+    real_run = _sp.run
+
+    def _counting_run(cmd, *a, **k):
+        if isinstance(cmd, list) and "status" in cmd:
+            runs.append(cmd)
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(_sp, "run", _counting_run)
+    wm._DIRTY_CACHE.clear()
+    await wm.workspace_map(str(repo), pattern="")
+    await wm.workspace_map(str(repo), pattern="")
+    assert len(runs) == 1
+
+
 # --------------------------------------- AC4: fallback, never an error
 
 @pytest.mark.asyncio

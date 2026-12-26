@@ -301,6 +301,10 @@ def _index_file(root: Path, path: Path) -> dict | None:
     (oversize read, parse crash). Never raises."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
+        # #1428 review: the metadata read rides the SAME per-file guard
+        # - a file deleted between read and stat must skip the file,
+        # not abort the whole build.
+        mtime = int(path.stat().st_mtime)
     except OSError:
         return None
     rel = path.relative_to(root).as_posix()
@@ -317,7 +321,7 @@ def _index_file(root: Path, path: Path) -> dict | None:
         "lang": lang_name or family,
         "symbols": defs,
         "size": len(text),
-        "mtime": int(path.stat().st_mtime) if path.exists() else 0,
+        "mtime": mtime,
     }
 
 
@@ -382,7 +386,10 @@ def _build_map(root: Path) -> dict:
     total_symbols = sum(len(f["symbols"]) for f in files)
     return {
         "version": 1,
-        "built_at": time.time(),
+        # #1428 review: the build START time, not completion - a file
+        # edited mid-build must look newer than the boundary, or the
+        # edit stays undetected until the next invalidation.
+        "built_at": started,
         "root": str(root),
         "files": files,
         "total_symbols": total_symbols,
@@ -416,14 +423,42 @@ def _head_sha(root: Path) -> str | None:
     return None
 
 
-def _dirty_files(root: Path, cache: dict) -> set[str]:
+def _git_root(root: Path) -> Path | None:
+    """The git toplevel containing `root`, or None outside a repo.
+    `workspace_root` accepts any directory (a subdirectory workspace is
+    legal); porcelain status still reports paths from the toplevel, so
+    the membership check needs the offset (#1428 review)."""
+    import subprocess
+
+    try:
+        kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+        out = subprocess.run(
+            [_git_exe(), "rev-parse", "--show-toplevel"],
+            cwd=str(root), capture_output=True, timeout=10, **kwargs,
+        )
+        if out.returncode == 0:
+            return Path(out.stdout.decode("utf-8", errors="replace").strip())
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+# #1428 review: the dirty cache lives OUTSIDE the per-request map dict -
+# get_map loads a fresh dict from disk on every warm call, so a cache
+# entry written into it never survived the request and the configured
+# interval never helped across calls. Workspace-keyed, in-process.
+_DIRTY_CACHE: dict[str, dict] = {}
+
+
+def _dirty_files(root: Path) -> set[str]:
     """Advisory dirty flags (Q4 ruling: text only). One
     `git status --porcelain` per refresh, cached for
-    _DIRTY_CACHE_SECONDS (#1108 cadence discipline). Empty set when git
-    is unavailable or the folder is not a repo — flags omitted, map
-    still builds."""
+    _DIRTY_CACHE_SECONDS (#1108 cadence discipline) in a workspace-keyed
+    cache shared across requests. Empty set when git is unavailable or
+    the folder is not a repo — flags omitted, map still builds."""
     now = time.time()
-    dirty_cache = cache.get("_dirty_cache")
+    key = str(root)
+    dirty_cache = _DIRTY_CACHE.get(key)
     if (
         dirty_cache
         and now - dirty_cache.get("at", 0) < _DIRTY_CACHE_SECONDS
@@ -434,19 +469,45 @@ def _dirty_files(root: Path, cache: dict) -> set[str]:
     try:
         kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
         out = subprocess.run(
-            [_git_exe(), "status", "--porcelain"],
+            # #1428 review: -z (NUL-delimited) + --untracked-files=all.
+            # Default porcelain collapses an untracked directory to one
+            # "?? newpkg/" entry (the membership check then misses
+            # newpkg/fresh.py), splits rename payloads on a literal
+            # " -> " that may be part of a filename, and quote-escapes
+            # non-ASCII names. -z removes all three failure modes.
+            [_git_exe(), "status", "--porcelain", "-z",
+             "--untracked-files=all"],
             cwd=str(root), capture_output=True, timeout=30, **kwargs,
         )
         if out.returncode != 0:
             return set()
+        # #1428 review: convert to the SELECTED workspace's coordinate
+        # system - porcelain reports paths from the git toplevel, but the
+        # map keys files relative to workspace_root (a subdirectory
+        # workspace stores "normal.py" while status says "pkg/normal.py".
+        # Paths outside the workspace are discarded.
+        top = _git_root(root)
+        prefix = ""
+        if top is not None:
+            try:
+                prefix = root.resolve().relative_to(top.resolve()).as_posix()
+                prefix = "" if prefix == "." else prefix.rstrip("/") + "/"
+            except ValueError:
+                prefix = ""
         paths: set[str] = set()
-        for line in out.stdout.decode("utf-8", errors="replace").splitlines():
-            # porcelain v1: "XY PATH" (rename: "XY OLD -> NEW")
-            payload = line[3:].strip()
-            if " -> " in payload:
-                payload = payload.split(" -> ")[-1]
-            paths.add(payload.strip('"'))
-        cache["_dirty_cache"] = {"at": now, "paths": sorted(paths)}
+        for entry in out.stdout.decode("utf-8", errors="replace").split("\0"):
+            if not entry:
+                continue
+            # porcelain v1 -z: "XY PATH"; a rename is "XY OLD" NUL "NEW"
+            # (the NEW name is its own entry - no " -> " string split).
+            payload = entry[3:]
+            if prefix:
+                if not payload.startswith(prefix):
+                    continue  # outside the selected workspace
+                payload = payload[len(prefix):]
+            if payload:
+                paths.add(payload)
+        _DIRTY_CACHE[key] = {"at": now, "paths": sorted(paths)}
         return paths
     except Exception:  # noqa: BLE001 — no git: flags omitted, map builds
         return set()
@@ -482,12 +543,23 @@ def _needs_rebuild(root: Path, cache: dict | None) -> bool:
         # HEAD moved: only rebuild when the working tree also changed —
         # a checkout with no dirty files keeps the (still valid) map.
         return True
-    for f in cache.get("files", [])[:200]:  # bounded probe
+    # #1428 review: EVERY indexed file is probed - a bounded prefix
+    # permanently excluded lower-ranked files from invalidation (the
+    # cache is sorted by reference count, not mtime). The stat calls
+    # run on the request path via to_thread in get_map (finding: warm
+    # path off the event loop).
+    for f in cache.get("files", []):
         try:
             mtime = (root / f["path"]).stat().st_mtime
         except OSError:
             return True  # file gone/renamed: rebuild
         if mtime > built_at:
+            return True
+    # #1428 review: newly added source files invalidate too - a walk
+    # is O(entries) with no reads, bounded by the same _MAX_FILES cap.
+    indexed = {f["path"] for f in cache.get("files", [])}
+    for path in _walk_source_files(root):
+        if path.relative_to(root).as_posix() not in indexed:
             return True
     return False
 
@@ -519,7 +591,10 @@ async def get_map(workspace: str, rebuild: bool = False) -> tuple[dict, bool]:
     key = str(root)
     path = cache_path(key)
     cache = None if rebuild else _load_cache(path)
-    stale = _needs_rebuild(root, cache)
+    # #1428 review: cache validation (HEAD sha + per-file stat +
+    # source walk) is synchronous git/filesystem work - off the
+    # serving loop like the rest of the warm path.
+    stale = await asyncio.to_thread(_needs_rebuild, root, cache)
     if stale:
         existing = _INFLIGHT.get(key)
         if existing is None:
@@ -809,7 +884,11 @@ async def workspace_map(
                 "files": listing,
             }
         root = tools_mod.workspace_root(workspace)
-        dirty = _dirty_files(root, map_)
-        return render_tool_result(map_, pattern, budget, dirty)
+        # #1428 review: the git status subprocess and the renderer's
+        # file reads run OFF the event loop - a read-classified tool must
+        # not delay unrelated work on the serving loop.
+        dirty = await asyncio.to_thread(_dirty_files, root)
+        return await asyncio.to_thread(
+            render_tool_result, map_, pattern, budget, dirty)
     except Exception as e:  # noqa: BLE001 — the tool never raises
         return {"error": f"{type(e).__name__}: {e}"}
