@@ -67,11 +67,33 @@ async def _patch(app, agent_id, body):
 
 
 async def _hang_fire(agent_row, hang, monkeypatch):
-    """Fire the agent with a model call gated on `hang`. Returns the fire
+    """Fire the agent with a model call gated on `hang` OR on the run's
+    cancel event -- whichever the test releases first. Returns the fire
     task; waits until the run has really claimed the conversation."""
     async def fake_chat(messages, tools=None, stream=True, model="",
                         effort=""):
-        await hang.wait()
+        # Wait on BOTH gates: loop.py's _cancel_events registry entry is
+        # the event the route's cancel_agent sets for this run, so a
+        # cooperative cancel from the route releases the model the same
+        # way the test's `hang` does. Without the cancel gate the model
+        # only ever answers `hang`, and the tests would have to
+        # task.cancel() to finish the fire at all - which would make the
+        # route-completion assertions pass even when the route never
+        # asks for cancellation.
+        cancel_ev = None
+        for _ in range(1000):
+            cancel_ev = loop._cancel_events.get(
+                agent_row["conversation_id"])
+            if cancel_ev is not None:
+                break
+            await asyncio.sleep(0.01)
+        waiters = [asyncio.ensure_future(hang.wait())]
+        if cancel_ev is not None:
+            waiters.append(asyncio.ensure_future(cancel_ev.wait()))
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        for w in waiters:
+            if not w.done():
+                w.cancel()
         return FakeStream([{"type": "finish"}])
 
     monkeypatch.setattr(loop.model_client, "chat", fake_chat)
@@ -109,11 +131,25 @@ async def test_cancelled_fire_clears_its_own_run_marker(
     token = sched.run_marker(aid)
     assert token is not None, "the fire must stamp its marker"
 
+    # While fire #1 is still blocked, replace its stored marker with a
+    # NEWER token (fire #2's stamp shape). Cancelling fire #1 must clear
+    # only its OWN token through the cancellation handler -- the newer
+    # marker survives. With an unconditional clear in the handler this
+    # assertion fails; the direct clear_run_marker assertion alone would
+    # pass either way, so the test must go through the handler.
+    newer = "newer-fire-token"
+    sched.set_run_marker(aid, newer)
+
     task.cancel()
     await _wait_task_done(task)
 
-    assert sched.run_marker(aid) is None, (
-        "a cancelled fire must clear its own run marker")
+    assert sched.run_marker(aid) == newer, (
+        "the cancellation handler must be identity-guarded: cancelling "
+        "fire #1 must not clear a newer fire's marker")
+    # And fire #1's own token is gone: clearing it (as the handler does)
+    # must report the stale token, not the newer one.
+    assert sched.clear_run_marker(aid, token) is False
+    assert sched.run_marker(aid) == newer
 
 
 async def test_cancelling_an_old_fire_keeps_a_new_fire_s_marker(
@@ -170,12 +206,14 @@ async def test_resume_and_schedule_edit_after_cancelled_fire_recomputes_slot(
     task = await _hang_fire(agent_row, hang, monkeypatch)
 
     # Pause the busy agent: enabled -> 0 through the real PATCH route.
+    # The route's own cancel request (cancel_agent_run) must be the ONLY
+    # thing that releases the fire: no task.cancel(), no early hang.set()
+    # -- a route that never asks for cancellation cannot finish the fire,
+    # so _wait_task_done would fail instead of passing vacuously.
     await _patch(app, aid, _body(tmp_path, enabled=False,
                                  schedule_type="daily",
                                  schedule_spec={"time": "09:00"}))
-    task.cancel()
     await _wait_task_done(task)
-    hang.set()
     assert sched.run_marker(aid) is None, (
         "the pause-cancelled fire must not leak its marker")
 
@@ -208,14 +246,16 @@ async def test_delete_while_busy_clears_marker(tmp_path, monkeypatch):
     hang = asyncio.Event()
     task = await _hang_fire(agent_row, hang, monkeypatch)
 
+    # The DELETE route's cancel request (cancel_agent_run) is the only
+    # thing that releases the fire -- no task.cancel(), no hang.set():
+    # a route that never asks for cancellation would time out here
+    # instead of passing vacuously.
     from httpx import ASGITransport, AsyncClient
     async with AsyncClient(transport=ASGITransport(app=app),
                            base_url="http://t") as c:
         r = await c.delete(f"/api/agents/{aid}")
     assert r.status_code == 200
-    task.cancel()
     await _wait_task_done(task)
-    hang.set()
 
     assert sched.run_marker(aid) is None, (
         "the delete-cancelled fire must not leak its marker")
