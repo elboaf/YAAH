@@ -450,7 +450,8 @@ def index_for_prompt() -> str:
 # ------------------------------------------------------------------ runner
 
 
-def _resolve_tools(defn: AgentDef, workspace: str | None = None) -> list[dict]:
+def _resolve_tools(defn: AgentDef, workspace: str | None = None,
+                   scheduled: bool = False) -> list[dict]:
     """Tool schemas for a sub-agent: built-ins minus always-excluded and
     computer-use, then the definition's allow/deny lists applied.
 
@@ -459,7 +460,10 @@ def _resolve_tools(defn: AgentDef, workspace: str | None = None) -> list[dict]:
     legacy active host / local machine) — the same resolution execute_tool
     uses, so the schemas and the prompt's env line can never describe two
     different hosts."""
-    schemas = get_schemas(workspace=workspace)
+    # #1369: the run's scheduled posture drops TodoWrite's `objective`
+    # from the advertised schema (the schema-side braces of #1369's
+    # guard); a delegated fire must never see it either.
+    schemas = get_schemas(workspace=workspace, scheduled=scheduled)
     allowed: dict[str, dict] = {}
     for s in schemas:
         n = s["function"]["name"]
@@ -864,6 +868,11 @@ async def run_sub_agent(
     # "provider::model" or "" = no pin). Empty falls through to the global
     # subagent_provider setting, then the parent's model.
     chat_scope: str = "",
+    # #1369: the parent run's scheduled posture. An unattended fire
+    # delegates unattended: the child must never see or write the
+    # fire-prompt blob as session_goal (schema side: _resolve_tools;
+    # executor side: the dispatch funnel below).
+    scheduled: bool = False,
 ) -> dict:
     """Run one sub-agent to completion. Returns the tool-result dict for
     the parent: final message, status, and a transcript snapshot.
@@ -917,6 +926,10 @@ async def run_sub_agent(
                 # canonical root (handed down pre-rebind); the funnel
                 # ignores the kwarg for every other tool.
                 memory_workspace=sub_memory_workspace,
+                # #1369: the parent's scheduled posture reaches the
+                # funnel, so a delegated TodoWrite on a fire still has
+                # its echoed objective dropped (the executor guard).
+                scheduled=scheduled,
             )
         result = await execute(name, args, run_workspace)
         return result
@@ -932,7 +945,7 @@ async def run_sub_agent(
         },
         {"role": "user", "content": prompt},
     ]
-    tools = _resolve_tools(defn, workspace=run_workspace)
+    tools = _resolve_tools(defn, workspace=run_workspace, scheduled=scheduled)
     loaded_skills: list[str] = []
     transcript: list[dict] = []
     # #1245: the sub's own billed spend — OpenRouter reports per-call
@@ -1339,6 +1352,9 @@ async def spawn_batch(
     # parent turn; handed to every sub-agent of the batch. Empty = no pin
     # (the sub resolves global > inherit).
     chat_scope: str = "",
+    # #1369: the parent run's scheduled posture, handed to every sub-agent
+    # of the batch (an unattended fire delegates unattended).
+    scheduled: bool = False,
 ) -> dict[str, dict]:
     """Run every spawn_agent call in one parent turn in parallel (capped
     by MAX_CONCURRENT via a semaphore). Returns {call_id: result}.
@@ -1432,6 +1448,8 @@ async def spawn_batch(
                 memory_workspace=memory_workspace,
                 # #383: the spawning chat's sub-agent model pin.
                 chat_scope=chat_scope,
+                # #1369: unattended-fire posture reaches the sub-agent.
+                scheduled=scheduled,
             )
             if on_event:
                 on_event(

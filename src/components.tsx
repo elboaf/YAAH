@@ -1500,13 +1500,19 @@ function AgentPromptChip({ prompt }: { prompt: string }) {
 
 function ExpandableAttachmentChip({
   a,
+  workspaceOverride,
 }: {
   a: { name: string; content?: string; path?: string; size: number }
+  /** #1386 review: the conversation's OWN workspace (remote dialog: the
+   *  owner-namespaced workspace) - the preview must read the file where it
+   *  lives, not whatever workspace the local picker happens to show. */
+  workspaceOverride?: string | null
 }) {
   const [expanded, setExpanded] = useState(false)
   const [fetched, setFetched] = useState<string | null>(null)
   const [missed, setMissed] = useState(false)
-  const workspace = useAgent((s) => s.workspace)
+  const localWorkspace = useAgent((s) => s.workspace)
+  const workspace = workspaceOverride ?? localWorkspace
 
   const toggle = () => {
     if (expanded) {
@@ -1743,7 +1749,13 @@ export function GoalOverlay({
           shortened. #893 part 2: the model line (summary) wins when present;
           the deterministic cap is the pending + fallback state. The objective
           is the machine's target, so it sets in machine ink. */}
-      <div className="goals-obj">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
+      {/* #1387: nothing to state as objective (fire-only remote chat, #1372's
+          skip leaves both empty) renders NO objective line - the checklist
+          still shows; the empty line above it was the #1365 leak's hollow
+          sibling. */}
+      {(summary || objective) && (
+        <div className="goals-obj">{summary ? summarizeObjective(summary) : summarizeObjective(objective)}</div>
+      )}
       <ul className="goals-list">
         {todos.map((t, i) => (
           <li key={i} className="goals-row">
@@ -1777,7 +1789,7 @@ export function GoalOverlay({
  *  Without this every delta re-rendered (and re-parsed markdown for) the
  *  whole transcript, compounding with stream rate. `live` stays in the
  *  compare: it flips independently of msg identity. */
-const MessageView = memo(function MessageView({ msg, live }: { msg: ChatMessage; live?: boolean }) {
+const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: { msg: ChatMessage; live?: boolean; workspaceOverride?: string | null }) {
   // Persisted failure markers (backend writes role='system' when a turn
   // dies): a slim machine line, not a fake agent message.
     if (msg.role === 'system') {
@@ -1963,7 +1975,7 @@ const MessageView = memo(function MessageView({ msg, live }: { msg: ChatMessage;
                 {chips?.length ? (
                   <div className="mb-1.5 flex flex-wrap justify-end gap-1">
                     {chips.map((a, i) => (
-                      <ExpandableAttachmentChip key={i} a={a} />
+                      <ExpandableAttachmentChip key={i} a={a} workspaceOverride={workspaceOverride} />
                     ))}
                   </div>
                 ) : null}
@@ -3200,6 +3212,13 @@ export function RemoteTranscriptDialog({
   const [leaseToken, setLeaseToken] = useState<string | null>(null)
   const [revision, setRevision] = useState<string | null>(null)
   const [draftMessages, setDraftMessages] = useState<ChatMessage[] | null>(null)
+  // #1386 review (Major): the commit serializes THESE rows, not the
+  // coalesced display model - buildMessages pools consecutive assistant
+  // emissions and absorbs matched tool-result rows, so committing the
+  // display model would delete the absorbed rows and pooled emissions.
+  // startEditing keeps the snapshot's rows lossless; saveEditing applies
+  // each display block's edited text back onto its source rows.
+  const [snapshotRows, setSnapshotRows] = useState<StoredMessage[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
   // #1183: live-follow (poll-bridge). 'live' = the /running poll works;
@@ -3241,6 +3260,7 @@ export function RemoteTranscriptDialog({
         setLeaseToken(null)
         setEditing(false)
         setDraftMessages(null)
+        setSnapshotRows(null)
         setSyncMessage(`Edit lease lost: ${errorMessage(error)}`)
       })
     }, 45_000)
@@ -3255,6 +3275,10 @@ export function RemoteTranscriptDialog({
       const lease = await acquireRemoteDeviceLease(hostId, conversationId, snapshot.revision, `yaah-${Date.now()}`)
       setRevision(snapshot.revision)
       setLeaseToken(lease.lease_token)
+      // #1386 review (Major): the raw rows ride alongside the display
+      // model - saveEditing serializes the commit from these rows, so
+      // buildMessages' coalescing/absorption can never drop stored data.
+      setSnapshotRows(snapshot.messages)
       setDraftMessages(buildMessages(snapshot.messages).map((message) => scopeRemoteMedia(message, hostId)))
       setEditing(true)
     } catch (error) {
@@ -3268,6 +3292,7 @@ export function RemoteTranscriptDialog({
     setEditing(false)
     setDraftMessages(null)
     setRevision(null)
+    setSnapshotRows(null)
     if (token) await releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
   }
 
@@ -3279,11 +3304,54 @@ export function RemoteTranscriptDialog({
       const commitId = crypto.randomUUID()
       const snapshot = await getRemoteDeviceSnapshot(hostId, conversationId)
       if (snapshot.revision !== revision) throw new Error('stale revision; refresh before editing')
-      const stored = draftMessages.map((message) => ({
-        id: Number(message.id), role: message.role, content: message.content,
-        tool_calls: message.toolCalls?.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } })) ?? null,
-        tool_call_id: null, images: message.images ?? [], sub_agent_transcript: message.subAgent ?? null,
-      }))
+      // #1386: the commit carries the row's structured columns so an edit
+      // round-trips them unchanged except the edited content.
+      // #1386 review: the edit is ROW-LOCAL - a coalesced block renders
+      // one textarea per pooled emission (block.emissionTexts, indexed
+      // against block.emissionRowIds), so each row's edited text commits
+      // to ITS OWN row and an edit that changes the length of one
+      // emission can never shift characters between rows. An untouched
+      // emission has no entry and commits its snapshot row verbatim, so
+      // an unedited transcript commits byte-identical rows. Absorbed tool
+      // rows are never display messages: they commit their snapshot row
+      // untouched.
+      const textByRowId = new Map<number, string>()
+      for (const block of draftMessages) {
+        // buildMessages ids are `db<rowId>` for stored rows; drafts come
+        // only from snapshot rows, so a non-db id cannot occur.
+        const sourceId = block.id.startsWith('db') ? Number(block.id.slice(2)) : NaN
+        if (!Number.isFinite(sourceId)) continue
+        const texts = block.emissionTexts
+        const rowIds = block.emissionRowIds
+        if (rowIds?.length) {
+          // The block was rendered as per-emission textareas: each
+          // edited emission commits to its OWN row. An untouched
+          // emission (no edit entry) is NOT in textByRowId, so the
+          // row serialization keeps its snapshot content verbatim.
+          for (let i = 0; i < rowIds.length; i++) {
+            const text = texts?.[i]
+            if (text !== undefined) textByRowId.set(rowIds[i], text)
+          }
+        } else {
+          textByRowId.set(sourceId, block.content)
+        }
+      }
+      const stored = (snapshotRows ?? []).map((row) => {
+        const edited = textByRowId.has(row.id)
+        // #1386 review: undo scopeRemoteMedia on the commit boundary - the
+        // host persists host-LOCAL image rel paths, and the scoped
+        // `remote-image:<host>:<rel>` string would be stored verbatim and
+        // then re-routed to a remote device URL by imageSrc.
+        const images = (row.images ?? []).map((image) => unscopeRemoteImage(image, hostId))
+        return {
+          ...row,
+          content: (edited ? textByRowId.get(row.id) : row.content) ?? row.content,
+          images,
+          // The backend collapses say_is_fallback to its 1/0/None contract;
+          // the snapshot read hands back the stored number unchanged.
+          say_is_fallback: row.say_is_fallback ?? null,
+        }
+      })
       const result = await commitRemoteDeviceSnapshot(hostId, conversationId, {
         lease_token: leaseToken, revision, commit_id: commitId,
         conversation: { ...snapshot.conversation, title }, messages: stored,
@@ -3295,6 +3363,7 @@ export function RemoteTranscriptDialog({
       setLeaseToken(null)
       setEditing(false)
       setDraftMessages(null)
+      setSnapshotRows(null)
     } catch (error) {
       setSyncMessage(`Changes remain pending locally. Retry sync when the device reconnects: ${errorMessage(error)}`)
       void syncPendingRemoteDeviceCommits(hostId, conversationId).catch(() => {})
@@ -3310,7 +3379,16 @@ export function RemoteTranscriptDialog({
   // prompt, NOT the user's objective (#1346 established the same rule on
   // the backend) — skip it so the goal banner never re-expands the
   // fire's collapsed #198 chip (standing-instructions leak).
-  const remoteObjective = (renderedMessages ?? []).find((m) => m.role === 'user' && !m.meta?.agent_prompt)?.content ?? ''
+  // #1388: ONE source of truth for the objective's own source row -- the
+  // first UNTAGGED user row. The banner suppression below compares against
+  // the SAME row. What the row selection changes: when the FIRST user row is
+  // tagged and carries DIFFERENT text from the first untagged user row, the
+  // pre-#1388 suppression compared the objective against that tagged row --
+  // a fire prompt unrelated to the objective -- while the objective itself
+  // came from the untagged row. The updated selection uses the untagged row
+  // for BOTH the source row and the suppression comparison.
+  const remoteObjectiveRow = (renderedMessages ?? []).find((m) => m.role === 'user' && !m.meta?.agent_prompt)
+  const remoteObjective = remoteObjectiveRow?.content ?? ''
 
   // ---- Remote turn composer (#110) ---------------------------------------
   // Streams an owner-qualified turn through the device turn endpoint and
@@ -4139,10 +4217,20 @@ export function RemoteTranscriptDialog({
           // #856: a nonempty remote checklist still shows the card even when the
           // objective matches the first user message (the suppression above only
           // applies when there is no checklist to display).
-          {((remoteTodos && remoteTodos.length > 0) || (remoteObjective && remoteObjective !== (renderedMessages.find((m) => m.role === 'user')?.content ?? ''))) && (
+          {((remoteTodos && remoteTodos.length > 0) || (remoteObjective && remoteObjective !== (remoteObjectiveRow?.content ?? ''))) && (
             <ObjectiveCard objective={remoteObjective} iteration={goalIterationCount(renderedMessages ?? [])} todos={remoteTodos} />
           )}
-          {renderedMessages && renderedMessages.length > 0 && <div className="space-y-4">{renderedMessages.map((message, index) => editing ? <label key={message.id} className="block"><span className="mb-1 block font-mono text-[10px] text-zinc-500">{message.role}</span><textarea aria-label={`Edit ${message.role} message ${index + 1}`} className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200" value={message.content} onChange={(event) => setDraftMessages((current) => current?.map((item, itemIndex) => itemIndex === index ? { ...item, content: event.target.value } : item) ?? null)} /></label> : <MessageView key={message.id} msg={message}/> )}</div>}
+          {renderedMessages && renderedMessages.length > 0 && <div className="space-y-4">{renderedMessages.map((message, index) => editing ? <RemoteEditBlock key={message.id} message={message} index={index} onEdit={(text, emissionIndex) => setDraftMessages((current) => current?.map((item, itemIndex) => {
+              if (itemIndex !== index) return item
+              // #1386 review: row-local edit state - a coalesced block edits
+              // ONE emission textarea at a time (emissionTexts[emissionIndex]);
+              // a single-textarea block edits `content` directly. The commit
+              // maps each edited emission onto its own source row.
+              if (emissionIndex === undefined || !item.emissionRowIds) return { ...item, content: text }
+              const texts = item.emissionTexts ?? item.emissionRowIds.map(() => undefined)
+              texts[emissionIndex] = text
+              return { ...item, emissionTexts: texts }
+            }) ?? null)} /> : <MessageView key={message.id} msg={message} workspaceOverride={remoteConversationWorkspace} /> )}</div>}
         </div>
       {/* #308 follow-up: the remote ask_user card — answers route to the
           device turn answer endpoint so the blocked runner resumes. The
@@ -4182,6 +4270,76 @@ export function RemoteTranscriptDialog({
       {editing && <footer className="  px-4 py-2 font-mono text-[10px] text-zinc-600">LEASED TRANSCRIPT EDIT</footer>}
     </DialogShell>
   )
+}
+
+/** #1386 review: the edit surface for ONE transcript block. A coalesced
+ *  assistant block (emissionRowIds) renders one textarea per pooled
+ *  emission, each seeded from that emission's slice of the block text -
+ *  so editing (or lengthening) one emission can never shift characters
+ *  onto another row. A single-row block renders one textarea over the
+ *  whole content. `onEdit(text, emissionIndex?)` routes the change into
+ *  the draft's row-local edit state. */
+function RemoteEditBlock({ message, index, onEdit }: {
+  message: ChatMessage
+  index: number
+  onEdit: (text: string, emissionIndex?: number) => void
+}) {
+  const rowIds = message.emissionRowIds
+  if (!rowIds?.length) {
+    return (
+      <label className="block">
+        <span className="mb-1 block font-mono text-[10px] text-zinc-500">{message.role}</span>
+        <textarea
+          aria-label={`Edit ${message.role} message ${index + 1}`}
+          className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200"
+          value={message.content}
+          onChange={(event) => onEdit(event.target.value)}
+        />
+      </label>
+    )
+  }
+  // Slice each pooled emission's ORIGINAL text out of the block content
+  // at the recorded offsets (separator-aware, same rule as the display
+  // join: a slice ends just before the next emission's separator). The
+  // slices are only seeds - once an emission is edited its own textarea
+  // carries the edited text, independent of the other rows.
+  const offsets = message.emissionOffsets ?? []
+  const texts = message.emissionTexts
+  return (
+    <div className="block space-y-1">
+      <span className="mb-1 block font-mono text-[10px] text-zinc-500">
+        {message.role} · {rowIds.length} joined emissions — edited separately
+      </span>
+      {rowIds.map((rowId, i) => {
+        const from = Math.min(offsets[i] ?? 0, message.content.length)
+        let to
+        if (i + 1 < rowIds.length) {
+          const next = Math.min(Math.max(offsets[i + 1] ?? message.content.length, from), message.content.length)
+          to = next > from && message.content[next - 1] === '\n' ? next - 1 : next
+        } else {
+          to = message.content.length
+        }
+        const value = texts?.[i] ?? message.content.slice(from, to)
+        return (
+          <textarea
+            key={rowId}
+            aria-label={`Edit ${message.role} message ${index + 1}, emission ${i + 1} of ${rowIds.length}`}
+            className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200"
+            value={value}
+            onChange={(event) => onEdit(event.target.value, i)}
+          />
+        )
+      })}
+    </div>
+  )
+}
+
+/** Reverse of scopeRemoteMedia for one image entry: strip the owner prefix
+ *  so a committed row stores the host-local rel path (non-string entries and
+ *  un-prefixed strings pass through unchanged). */
+function unscopeRemoteImage(image: string, hostId: string): string {
+  const prefix = `remote-image:${hostId}:`
+  return image.startsWith(prefix) ? image.slice(prefix.length) : image
 }
 
 /** Bind image paths in cached transcript records to their conversation owner. */
@@ -4571,6 +4729,9 @@ export function ConversationList({
   // Per-conversation run status: rows with an in-flight turn show a spinner
   // (issue #10). Reference-stable selector — only re-renders on status writes.
   const statusByConv = useAgent((s) => s.statusByConv)
+  // #1376: the busy collision notice rides the info toast (the Agents
+  // dialog does the same); NoticeDialog is the error presentation only.
+  const pushToast = useAgent((s) => s.pushToast)
   // Scheduled runs (issue #41) never write statusByConv — they stream inside
   // the backend — so the row spinner also keys off the agents poller's live
   // `running` flag, mapped by pinned conversation.
@@ -4627,7 +4788,15 @@ export function ConversationList({
     const a = agentByConv.get(c.id)
     if (!a) return
     runAgentNow(a.id, { oneShot: a.enabled === false })
-      .then(() => refreshAgents())
+      .then((r) => {
+        // #1376: a mid-turn collision on a one-shot is not a failed run --
+        // surface it as an info notice, not a hard error.
+        if (r?.busy) {
+          pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
+          return
+        }
+        void refreshAgents()
+      })
       .catch((e) =>
         setNotice({
           title: `Could not run "${a.name}"`,
@@ -6565,7 +6734,12 @@ export function AgentsDialog({
       // #199: same semantics as the sidebar's bolt — enabled agents get the
       // schedule-advancing "run now"; paused agents get a one-shot fire that
       // leaves the schedule parked.
-      await runAgentNow(a.id, { oneShot: a.enabled === false })
+      const r = await runAgentNow(a.id, { oneShot: a.enabled === false })
+      // #1376: a mid-turn collision on a one-shot answers 202 busy -- an
+      // info toast, not a hard error.
+      if (r?.busy) {
+        pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
+      }
       await refreshAgents()
     } catch (e) {
       pushToast({ kind: 'error', title: `Could not run "${a.name}"`, body: String((e as { message?: string }).message ?? e) })

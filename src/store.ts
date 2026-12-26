@@ -109,6 +109,27 @@ export interface ChatMessage {
    *  effective prompt carries {"agent_prompt": true} and renders as a
    *  collapsed chip instead of a full-text bubble. */
   meta?: { agent_prompt?: boolean } | null
+  /** #1386: attribution flag of the persisted `say` line - true when the
+   *  line is the heuristic fallback, not a model briefing. Round-tripped by
+   *  the remote transcript edit (the local path re-reads it from history). */
+  sayIsFallback?: boolean | null
+  /** #1386 review: for a COALESCED assistant block, the character
+   *  offsets in `content` where each pooled emission's text starts
+   *  (buildMessages joins emissions with a newline; offsets[i] is where
+   *  emission i begins). Kept for display/diagnostics; the remote
+   *  transcript edit no longer splits block text at these offsets - it
+   *  edits each emission as its own textarea (see `emissionRowIds` +
+   *  `emissionTexts`), so an edit can never shift text between rows. */
+  emissionOffsets?: number[]
+  /** #1386 review: the SOURCE row ids pooled into a coalesced block, in
+   *  join order. Absent = single-emission block (the block maps to its
+   *  own `id` row). */
+  emissionRowIds?: number[]
+  /** #1386 review: per-emission edit drafts for a coalesced block - one
+   *  textarea per pooled row; undefined until the user edits that
+   *  emission. The remote transcript edit renders one textarea per entry
+   *  and commits each row's edited text to ITS OWN row. */
+  emissionTexts?: Array<string | undefined>
 }
 
 export type AgentStatus = 'idle' | 'thinking' | 'running-tool' | 'error'
@@ -2382,6 +2403,12 @@ export function buildMessages(
   // tool calls pool into the block's trace. Plan-approval boundaries force
   // a split (the plan message folds to a one-line header).
   let open: ChatMessage | null = null
+  // #1386 review: per-block record of the SOURCE rows pooled into it - the
+  // block's first row, each coalesced emission's row after, with the offset
+  // where each emission's text starts in the block content. The remote
+  // transcript edit splits a block's (edited) text back onto these rows, so
+  // the commit serializes rows, not display messages.
+  const pooledRows = new Map<ChatMessage, { rowId: number; offset: number }[]>()
   const closeOpen = () => {
     open = null
   }
@@ -2397,6 +2424,9 @@ export function buildMessages(
         // #226: the row's persisted briefing rides along; coalescing keeps
         // the LAST emission's line (what the voice actually said last).
         ...(r.say ? { say: r.say } : {}),
+        // #1386 review: the attribution flag rides WITH its line - a saved
+        // edit must not re-label a fallback briefing as model-authored.
+        ...(r.say ? { sayIsFallback: r.say_is_fallback === 1 ? true : r.say_is_fallback === 0 ? false : null } : {}),
         // Issue #63: stamp where each call sits in the block's text so
         // answered ask_user cards reload in chronological order (a call
         // follows its emission's text, so the offset is end-of-emission).
@@ -2404,15 +2434,28 @@ export function buildMessages(
         implementsPlan: pendingPlanText !== null ? pendingPlanText : undefined,
       })
       open = out[out.length - 1]
+      pooledRows.set(open, [{ rowId: r.id, offset: 0 }])
       return
     }
-    const base = open.content.length
-    open.content = open.content ? `${open.content}\n${r.content}` : r.content
+    // #1386 review (round 7): the offset is decided BEFORE the join, not
+    // after - an empty open row joined with a non-empty emission inserts no
+    // separator, so the emission starts at 0, not 1. (Post-join, an
+    // 'empty' open row looks non-empty and would record a phantom offset,
+    // and the edit split would then shift a character between rows.)
+    const hadContent = open.content !== ''
+    const offset = hadContent ? open.content.length + 1 : 0
+    open.content = hadContent ? `${open.content}\n${r.content}` : r.content
+    // #1386 review: a joined emission's text starts after the separator
+    // - record it for the edit write-back split.
+    pooledRows.get(open)?.push({ rowId: r.id, offset })
     // #226: coalescing keeps the LAST emission's briefing — the voice's
     // final word for the block.
-    if (r.say) open.say = r.say
+    if (r.say) {
+      open.say = r.say
+      open.sayIsFallback = r.say_is_fallback === 1 ? true : r.say_is_fallback === 0 ? false : null
+    }
     if (calls?.length) {
-      const at = open.content ? base + 1 + (r.content ?? '').length : base
+      const at = open.content ? offset + (r.content ?? '').length : offset
       open.toolCalls = [
         ...(open.toolCalls ?? []),
         ...calls.map((c) => ({ ...c, contentOffset: at })),
@@ -2498,6 +2541,19 @@ export function buildMessages(
       // #198: structural tag (scheduled fire's effective-prompt row).
       meta: (r as { meta?: ChatMessage['meta'] }).meta ?? undefined,
     })
+  }
+  // #1386 review: publish the pooled-row map on each coalesced block.
+  // The remote edit dialog renders one textarea PER pooled row and
+  // commits each row's edited text to its own row - editing one
+  // emission can never shift text between rows (the old scheme split
+  // the edited block text at the ORIGINAL offsets, so a length change
+  // moved characters across the boundary).
+  for (const message of out) {
+    const pooled = pooledRows.get(message)
+    if (pooled && pooled.length > 1) {
+      message.emissionOffsets = pooled.map((p) => p.offset)
+      message.emissionRowIds = pooled.map((p) => p.rowId)
+    }
   }
   return out
 }

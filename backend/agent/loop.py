@@ -1288,13 +1288,31 @@ def try_begin_run(conversation_id: int) -> bool:
     return True
 
 
-async def _try_begin_run_excluding_remote_lease(conversation_id: int) -> bool:
-    """Claim the run while holding SQLite's writer lock against lease acquisition."""
+async def _try_begin_run_excluding_remote_lease(
+        conversation_id: int,
+) -> bool | str:
+    """Claim the run while holding SQLite's writer lock against lease
+    acquisition. Returns True when claimed, False when busy, or the
+    refusal string "conversation_gone" when the row is missing.
+
+    #1361 review (minor): the existence check runs INSIDE the claim
+    transaction. The endpoint's early 404 guard is a read that completes
+    before the claim; a delete committing in between still let the turn
+    start and die on the messages FK with run_started already returned.
+    delete_conversation holds the same BEGIN IMMEDIATE writer lock, so
+    the check races the delete deterministically: a row deleted before
+    this transaction commits refuses the claim instead of admitting a
+    run that can never persist its first message."""
     db = await get_db()
     claimed = False
     try:
         await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
+        cur = await db.execute(
+            "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,))
+        if await cur.fetchone() is None:
+            await db.rollback()
+            return "conversation_gone"
         if conversation_id in _running_convs:
             await db.rollback()
             return False
@@ -1992,6 +2010,62 @@ def hold_after_stop(conversation_id: int, generation: int | None) -> bool:
     if generation is None:
         return False
     return _stopped_generations.get(int(conversation_id)) == int(generation)
+
+
+def purge_conversation_state(conversation_id: int,
+                             *, cancel_live_run: bool = False) -> None:
+    """Drop EVERY per-conversation in-process registry entry after the
+    conversation row was deleted (#1361).
+
+    The registries are keyed by conversation id and never purged on the
+    delete path: a queued message survives the delete and the run-end
+    drain hands it back for the client to re-send (straight into the
+    user-message FK crash the 404 guard in ``api_agent_turn`` closes),
+    and a deleted id's reserved cancel event, steer flag, stop hold,
+    pending notices and handoff custody can resurface if SQLite reuses
+    the rowid. Best-effort by design: each registry is dropped
+    independently, and a live run is NOT cancelled here (the delete
+    route only succeeds when no lease blocks it; the run's own first
+    write fails on the deleted row and its finally unwinds)."""
+    cid = int(conversation_id)
+    from backend.agent import detached as _detached
+    from backend.agent import scheduler as _sched
+
+    # Message queue + steer flag + hard-Stop hold.
+    _message_queues.pop(cid, None)
+    _steer_flags.pop(cid, None)
+    _stopped_generations.pop(cid, None)
+    # Notices held at the run-end drain + handoff custody records.
+    _pending_notices.pop(cid, None)
+    with _handoff_custody_lock:
+        _handoff_custody.pop(cid, None)
+    # The run's reserved cancel signal (dropped only if no newer
+    # reservation replaced it - same identity guard as _drop_reserved_cancel).
+    # #1361 review (minor): the popped event is HELD, not discarded - the
+    # delete path below signals it when cancel_live_run is set.
+    reserved_ev = _reserved_cancel_events.pop(cid, None)
+    # Scheduler-side tape buffer (interactive + scheduled runs share the
+    # map, keyed by conversation id for local chats).
+    _sched.purge_conversation_tape(cid)
+    # Detached-process generation registry + its claim keys.
+    _detached.purge_conversation(cid)
+    # A LIVE run's cancel signal: only the delete route asks for this
+    # (the row is gone; the run's next DB write would die on the FK -
+    # the cancel unwinds it at its next step boundary instead). The
+    # agent-delete route passes False: its pinned conversation's run may
+    # legitimately still be finishing, and the purge above already
+    # dropped the state that mattered.
+    if cancel_live_run:
+        if reserved_ev is not None:
+            # Signal the run's RESERVED event directly: a run still in
+            # interactive setup has adopted nothing yet, so cancel_agent
+            # alone would fall through to the driver event - whose set
+            # state setup inherits into a temporary event it then
+            # REPLACES with the (still unset) reserved one, losing the
+            # deletion's cancel. Setting this object closes that window:
+            # the run adopts it and reads it set at its next boundary.
+            marshal_shared(cid, reserved_ev.set)
+        cancel_agent(cid)
 
 
 def enqueue_message(
@@ -3169,6 +3243,7 @@ async def _execute_with_progress(
     conversation_id: int | None = None,
     memory_workspace: str | None = None,
     user_text: str | None = None,
+    scheduled: bool = False,
 ):
     """Run a tool, yielding tool_progress events with live output while it
     runs (only the shell executors actually stream; everything else emits
@@ -3197,6 +3272,11 @@ async def _execute_with_progress(
         # conversation row's `session_todos`). Inject the id the same way
         # CONTEXT_TOOLS get it, so TodoWrite persists to the right chat.
         tool_kwargs["conversation_id"] = conversation_id
+        # #1369: the run's scheduled posture rides the same injection, so
+        # the dispatch funnel can drop an echoed fire-prompt objective on
+        # unattended fires (the tool-side twin of #1346's direct-write
+        # guard). execute_tool ignores the kwarg for every other tool.
+        tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
         # #346: the canonical workspace root this turn resolved for
         # memory (see memory_workspace in _run_agent_claimed). The
@@ -3836,6 +3916,29 @@ async def run_agent(
                 "message": f"the run failed to start: {_claim_error}",
                 "fatal": True,
                 "kind": "claim_error",
+            }
+        )
+        return
+    if claimed == "conversation_gone":
+        # #1361 review (minor): the conversation was deleted between the
+        # endpoint's early guard and this claim. Refuse like the busy
+        # branch - the run never started, the reservation dies here -
+        # but the verdict carries its own kind so the endpoint answers
+        # the honest 404 instead of a busy 409.
+        _drop_reserved_cancel(conversation_id, cancel_event)
+        if claim_verdict is not None:
+            if claim_refusal_kind is not None:
+                claim_refusal_kind.append("conversation_gone")
+            _signal_claim_verdict(claim_verdict, claim_verdict_set)
+            _pre_admission_stops.discard(conversation_id)
+            unregister_run_loop(conversation_id)
+            _cancel_events.pop(conversation_id, None)
+        yield _ndjson(
+            {
+                "type": "error",
+                "message": "conversation not found",
+                "fatal": False,
+                "kind": "conversation_gone",
             }
         )
         return
@@ -4514,7 +4617,10 @@ async def _run_agent_claimed(
     # position (after prompt assembly) left the turn-start pass reading an
     # unbound name (F821) that the pass's bare except swallowed, silently
     # killing every turn-start fold.
-    tools = get_schemas(workspace=workspace)
+    # #1369: a scheduled fire never sees the TodoWrite `objective`
+    # parameter (the schema-side half of the guard; the executor drops an
+    # echoed objective regardless).
+    tools = get_schemas(workspace=workspace, scheduled=scheduled)
     if not include_history:
         tools = [
             schema for schema in tools
@@ -7202,6 +7308,8 @@ async def _run_agent_claimed(
                                     conversation_id=conversation_id,
                                     memory_workspace=memory_workspace,
                                     user_text=turn_user_text,
+                                    # #1369: unattended-fire posture reaches the tool dispatch.
+                                    scheduled=scheduled,
                                 ):
                                     _pqueue.put_nowait(_pev)
                             except Exception as _e:  # noqa: BLE001
@@ -7429,6 +7537,8 @@ async def _run_agent_claimed(
                                 # turn (the root message) - the LoRA
                                 # auto-matcher's only corpus.
                                 user_text=turn_user_text,
+                                # #1369: unattended-fire posture reaches the tool dispatch.
+                                scheduled=scheduled,
                             ):
                                 yield _ndjson(pev)
                             result = box.get("result")
@@ -7486,6 +7596,8 @@ async def _run_agent_claimed(
                                     # path (this is the COMMON path for
                                     # mutating tools under ask mode).
                                     user_text=turn_user_text,
+                                    # #1369: unattended-fire posture reaches the tool dispatch.
+                                    scheduled=scheduled,
                                 ):
                                     yield _ndjson(pev)
                                 result = box.get("result")
@@ -7733,6 +7845,11 @@ async def _run_agent_claimed(
                         # #383: this chat's pinned sub-agent scope — every
                         # delegation of the turn streams there ('' = auto).
                         chat_scope=subagent_scope,
+                        # #1369: the parent's unattended-fire posture
+                        # reaches the delegated runs, so a sub-agent's
+                        # TodoWrite on a scheduled fire cannot write the
+                        # fire-prompt blob as session_goal.
+                        scheduled=scheduled,
                     )
                 )
 

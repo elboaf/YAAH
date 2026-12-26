@@ -91,6 +91,10 @@ async def test_non_fatal_error_event_settles_ok_and_is_logged(monkeypatch, caplo
     ))
 
     async def fake_run(cid, prompt, workspace, **kw):
+        # #1376 round 3: the claim verdict is final before the refusal.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "a turn is already running in this conversation",
@@ -101,7 +105,9 @@ async def test_non_fatal_error_event_settles_ok_and_is_logged(monkeypatch, caplo
     monkeypatch.setattr(loop, "run_agent", fake_run)
     with caplog.at_level("INFO", logger="yaah.scheduler"):
         agent = await get_agent(agent_row["id"])
-        assert await sched.fire_agent(agent) == "started"
+        # #1376 review round: the late busy refusal is visible to the
+        # caller -- fire_agent answers "busy" (the endpoint's 409 shape).
+        assert await sched.fire_agent(agent) == "busy"
         await drain_pending()
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "busy_missed", (
@@ -123,6 +129,10 @@ async def test_fatal_error_event_still_settles_error(monkeypatch):
     ))
 
     async def fake_run(cid, prompt, workspace, **kw):
+        # #1376 round 3: the claim verdict is final before the body runs.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "Model API error 500: provider exploded",

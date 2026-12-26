@@ -101,3 +101,50 @@ describe('#1365 remote objective banner vs tagged agent_prompt rows', () => {
   })
 })
 
+// #1387: the sibling of #1365's leak - #1372's skip leaves remoteObjective ''
+// on a fire-only chat, but the banner condition's todos clause still mounted
+// the card, rendering an EMPTY objective line above the checklist. The card
+// may still show (the #856 checklist intent), but never with a hollow line.
+describe('#1387 fire-only chat with a checklist: no empty objective line', () => {
+  it('renders the checklist without an empty goal objective line', async () => {
+    getRemoteDeviceMessages.mockResolvedValue([
+      fireRow(),
+      checklistRow(),
+      { id: 103, role: 'assistant', content: 'Done.', images: [],
+        tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ])
+    render(<RemoteTranscriptDialog hostId="host-a" conversationId="45" title="nightly" deviceName="A" online onClose={() => {}} />)
+    // the checklist still renders (#856 intent preserved)
+    const card = await waitFor(() => {
+
+      const el = document.querySelector('.goals-card')
+
+      expect(el).toBeTruthy()
+
+      return el!
+
+    })
+
+    expect(card.querySelector('.goals-row')).toBeTruthy()
+    // the hollow objective line is GONE: no empty .goals-obj div
+    const obj = document.querySelector('.goals-obj')
+    expect(obj, 'fire-only chat renders an empty goal objective line').toBeNull()
+  })
+
+  it('a real (untagged) objective still renders the line with the checklist', async () => {
+    getRemoteDeviceMessages.mockResolvedValue([
+      { id: 201, role: 'user' as const, content: 'refactor the settings page',
+        meta: null, images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+      checklistRow(),
+      { id: 203, role: 'assistant', content: 'Done.', images: [],
+        tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+    ])
+    render(<RemoteTranscriptDialog hostId="host-a" conversationId="46" title="nightly" deviceName="A" online onClose={() => {}} />)
+    const banner = await waitFor(() => {
+      const el = document.querySelector('.goals-obj')
+      expect(el).toBeTruthy()
+      return el
+    })
+    expect(banner?.textContent ?? '').toContain('refactor the settings page')
+  })
+})
