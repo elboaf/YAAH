@@ -1253,7 +1253,13 @@ async def _conversation_columns() -> set[str]:
 async def delete_conversation(conversation_id: int) -> bool:
     """Delete a conversation and all its messages (FK cascade)."""
     async with open_db() as db:
-        await db.execute("BEGIN IMMEDIATE")
+        # BEGIN IMMEDIATE only when no write transaction is already open: SQLite
+        # refuses a nested BEGIN ("cannot start a transaction within a
+        # transaction"), so callers that hold a shared transaction across the
+        # lease check and their own writes (#1389 agent-delete route) rely on
+        # their open transaction as the write lock instead.
+        if not db.in_transaction:
+            await db.execute("BEGIN IMMEDIATE")
         await assert_no_active_remote_edit_lease(db, conversation_id)
         cur = await db.execute(
             "DELETE FROM conversations WHERE id = ?", (conversation_id,)

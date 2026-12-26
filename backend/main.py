@@ -737,6 +737,7 @@ from backend.db.database import (
     acknowledge_remote_commit,
     RemoteProtocolError,
     open_db,
+    assert_no_active_remote_edit_lease,
     _revision_token,
 )
 
@@ -3278,28 +3279,61 @@ async def api_agents_remove(agent_id: str):
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
     conv_id = existing.get("conversation_id")
-    # Delete behaves like pause-plus-remove (#1363): ask an in-flight run to
-    # stop BEFORE its conversation row is deleted under it, and drop any
-    # parked retry state so a scheduled retry can't resurrect the agent
-    # (clear_retry_state's own docstring promises delete clears it).
-    if conv_id and agent_is_running(conv_id):
-        scheduler_mod.cancel_agent_run(conv_id)
-    # Clear AFTER the deletes, on EVERY exit path: a fire suspended at its
-    # conversation read can park retry state once control returns, and a
-    # raised delete (e.g. a held remote-edit lease) must not leave the
-    # parked state behind either (#1363 review).
+    # #1389 (review round): a held remote-edit lease must block the WHOLE
+    # delete, so the lease check and both deletes share ONE transaction -
+    # the refusal happens at the removal boundary, before any agent row or
+    # scheduler state is touched. Without the shared transaction, a lease
+    # granted between a separate pre-check and delete_conversation's own
+    # write lock would leave the agent row already committed: an orphaned
+    # conversation, a retry-DELETE that 404s, and no route-level cleanup
+    # path. delete_conversation's inner check is belt-and-suspenders; its
+    # BEGIN IMMEDIATE skips when a write transaction is already open, so
+    # this open transaction carries the write lock for both deletes. The
+    # error mapping lives OUTSIDE the transaction: open_db rolls back and
+    # re-raises on any exception, so a raw RemoteProtocolError escaping the
+    # with-block would bypass _remote_protocol_error and surface as a bare
+    # 500 (the exact pre-#1389 failure shape). Retry-state clearing follows
+    # the agent row: a lease refusal raises BEFORE db_delete_agent and
+    # deliberately PRESERVES the parked retry state (#1389), but once the
+    # agent row is gone a raised delete must still clear it (#1363) - a
+    # leftover entry would make a later due tick treat the retry as a
+    # fresh fire.
+    _agent_row_gone = False
     try:
-        await db_delete_agent(agent_id)
-        if conv_id:
-            await delete_conversation(conv_id)
-            # #1361: the conversation row is gone, but its in-process state
-            # (queue, notices, custody, tape, detached keys) must go with it
-            # - same purge as the conversation delete route.
-            from backend.agent.loop import purge_conversation_state
+        async with open_db() as db:
+            if conv_id:
+                await assert_no_active_remote_edit_lease(db, conv_id)
+            # Delete behaves like pause-plus-remove (#1363): ask an
+            # in-flight run to stop BEFORE its conversation row is deleted
+            # under it, and drop any parked retry state so a scheduled
+            # retry can't resurrect the agent (clear_retry_state's own
+            # docstring promises delete clears it).
+            if conv_id and agent_is_running(conv_id):
+                scheduler_mod.cancel_agent_run(conv_id)
+            await db_delete_agent(agent_id)
+            _agent_row_gone = True
+            if conv_id:
+                await delete_conversation(conv_id)
+                # #1361: the conversation row is gone, but its in-process
+                # state (queue, notices, custody, tape, detached keys) must
+                # go with it - same purge as the conversation delete route.
+                from backend.agent.loop import purge_conversation_state
 
-            purge_conversation_state(conv_id)
+                purge_conversation_state(conv_id)
+    except RemoteProtocolError as error:
+        # The transaction has unwound and rolled back (nothing deleted, no
+        # scheduler state touched); map the refusal to 423 lease_held now.
+        raise _remote_protocol_error(error)
     finally:
-        scheduler_mod.clear_retry_state(agent_id)
+        # Clear on EVERY exit path once the agent row is gone: a fire
+        # suspended at its conversation read can park retry state once
+        # control returns, and a raised delete must not leave the parked
+        # state behind either (#1363 review). On a lease refusal the agent
+        # row survives and the parked retry state is deliberately
+        # PRESERVED: the refused DELETE leaves the schedule untouched, and
+        # a later DELETE (once the lease ends) completes normally (#1389).
+        if _agent_row_gone:
+            scheduler_mod.clear_retry_state(agent_id)
     return {"ok": True}
 
 
