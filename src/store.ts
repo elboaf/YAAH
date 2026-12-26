@@ -2401,6 +2401,9 @@ export function buildMessages(
         // #226: the row's persisted briefing rides along; coalescing keeps
         // the LAST emission's line (what the voice actually said last).
         ...(r.say ? { say: r.say } : {}),
+        // #1386 review: the attribution flag rides WITH its line - a saved
+        // edit must not re-label a fallback briefing as model-authored.
+        ...(r.say ? { sayIsFallback: r.say_is_fallback === 1 ? true : r.say_is_fallback === 0 ? false : null } : {}),
         // Issue #63: stamp where each call sits in the block's text so
         // answered ask_user cards reload in chronological order (a call
         // follows its emission's text, so the offset is end-of-emission).
@@ -2414,7 +2417,10 @@ export function buildMessages(
     open.content = open.content ? `${open.content}\n${r.content}` : r.content
     // #226: coalescing keeps the LAST emission's briefing — the voice's
     // final word for the block.
-    if (r.say) open.say = r.say
+    if (r.say) {
+      open.say = r.say
+      open.sayIsFallback = r.say_is_fallback === 1 ? true : r.say_is_fallback === 0 ? false : null
+    }
     if (calls?.length) {
       const at = open.content ? base + 1 + (r.content ?? '').length : base
       open.toolCalls = [

@@ -1500,13 +1500,19 @@ function AgentPromptChip({ prompt }: { prompt: string }) {
 
 function ExpandableAttachmentChip({
   a,
+  workspaceOverride,
 }: {
   a: { name: string; content?: string; path?: string; size: number }
+  /** #1386 review: the conversation's OWN workspace (remote dialog: the
+   *  owner-namespaced workspace) - the preview must read the file where it
+   *  lives, not whatever workspace the local picker happens to show. */
+  workspaceOverride?: string | null
 }) {
   const [expanded, setExpanded] = useState(false)
   const [fetched, setFetched] = useState<string | null>(null)
   const [missed, setMissed] = useState(false)
-  const workspace = useAgent((s) => s.workspace)
+  const localWorkspace = useAgent((s) => s.workspace)
+  const workspace = workspaceOverride ?? localWorkspace
 
   const toggle = () => {
     if (expanded) {
@@ -1783,7 +1789,7 @@ export function GoalOverlay({
  *  Without this every delta re-rendered (and re-parsed markdown for) the
  *  whole transcript, compounding with stream rate. `live` stays in the
  *  compare: it flips independently of msg identity. */
-const MessageView = memo(function MessageView({ msg, live }: { msg: ChatMessage; live?: boolean }) {
+const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: { msg: ChatMessage; live?: boolean; workspaceOverride?: string | null }) {
   // Persisted failure markers (backend writes role='system' when a turn
   // dies): a slim machine line, not a fake agent message.
     if (msg.role === 'system') {
@@ -1969,7 +1975,7 @@ const MessageView = memo(function MessageView({ msg, live }: { msg: ChatMessage;
                 {chips?.length ? (
                   <div className="mb-1.5 flex flex-wrap justify-end gap-1">
                     {chips.map((a, i) => (
-                      <ExpandableAttachmentChip key={i} a={a} />
+                      <ExpandableAttachmentChip key={i} a={a} workspaceOverride={workspaceOverride} />
                     ))}
                   </div>
                 ) : null}
@@ -3295,7 +3301,11 @@ export function RemoteTranscriptDialog({
         tool_calls: message.toolCalls?.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } })) ?? null,
         tool_call_id: message.role === 'tool' ? (message.toolCalls?.[0]?.id ?? null) : null,
         duration_ms: message.toolCalls?.[0]?.durationMs ?? null,
-        images: message.images ?? [], sub_agent_transcript: message.subAgent ?? null,
+        // #1386 review: undo scopeRemoteMedia on the commit boundary - the
+        // host persists host-LOCAL image rel paths, and the scoped
+        // `remote-image:<host>:<rel>` string would be stored verbatim and
+        // then re-routed to a remote device URL by imageSrc.
+        images: (message.images ?? []).map((image) => unscopeRemoteImage(image, hostId)), sub_agent_transcript: message.subAgent ?? null,
         attachments: message.attachments ?? null,
         meta: message.meta ?? null,
         say: message.say ?? null,
@@ -4168,7 +4178,7 @@ export function RemoteTranscriptDialog({
           {((remoteTodos && remoteTodos.length > 0) || (remoteObjective && remoteObjective !== (remoteObjectiveRow?.content ?? ''))) && (
             <ObjectiveCard objective={remoteObjective} iteration={goalIterationCount(renderedMessages ?? [])} todos={remoteTodos} />
           )}
-          {renderedMessages && renderedMessages.length > 0 && <div className="space-y-4">{renderedMessages.map((message, index) => editing ? <label key={message.id} className="block"><span className="mb-1 block font-mono text-[10px] text-zinc-500">{message.role}</span><textarea aria-label={`Edit ${message.role} message ${index + 1}`} className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200" value={message.content} onChange={(event) => setDraftMessages((current) => current?.map((item, itemIndex) => itemIndex === index ? { ...item, content: event.target.value } : item) ?? null)} /></label> : <MessageView key={message.id} msg={message}/> )}</div>}
+          {renderedMessages && renderedMessages.length > 0 && <div className="space-y-4">{renderedMessages.map((message, index) => editing ? <label key={message.id} className="block"><span className="mb-1 block font-mono text-[10px] text-zinc-500">{message.role}</span><textarea aria-label={`Edit ${message.role} message ${index + 1}`} className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200" value={message.content} onChange={(event) => setDraftMessages((current) => current?.map((item, itemIndex) => itemIndex === index ? { ...item, content: event.target.value } : item) ?? null)} /></label> : <MessageView key={message.id} msg={message} workspaceOverride={remoteConversationWorkspace} /> )}</div>}
         </div>
       {/* #308 follow-up: the remote ask_user card — answers route to the
           device turn answer endpoint so the blocked runner resumes. The
@@ -4208,6 +4218,14 @@ export function RemoteTranscriptDialog({
       {editing && <footer className="  px-4 py-2 font-mono text-[10px] text-zinc-600">LEASED TRANSCRIPT EDIT</footer>}
     </DialogShell>
   )
+}
+
+/** Reverse of scopeRemoteMedia for one image entry: strip the owner prefix
+ *  so a committed row stores the host-local rel path (non-string entries and
+ *  un-prefixed strings pass through unchanged). */
+function unscopeRemoteImage(image: string, hostId: string): string {
+  const prefix = `remote-image:${hostId}:`
+  return image.startsWith(prefix) ? image.slice(prefix.length) : image
 }
 
 /** Bind image paths in cached transcript records to their conversation owner. */
