@@ -264,12 +264,15 @@ async def test_tiny_budget_does_not_pass_the_first_file_free(repo):
 async def test_noncode_workspace_gets_coarse_map(noncode):
     result = await wm.workspace_map(str(noncode), pattern="")
     assert "error" not in result
-    # #1428 review: the honest no-symbol-data answer is now REQUIRED for a
-    # non-code workspace - the renderer must not return a misleading empty
-    # file list for a folder whose files use no supported language, and
-    # the answer must stay distinguishable from a genuinely empty folder.
+    # #1428 review: the non-code workspace gets the coarse fallback in
+    # the SAME shape as the cold empty-flag fallback - a no-symbol-data
+    # info plus the actual file listing (README.txt, data.json), not a
+    # bare info and never a misleading empty file list. The answer must
+    # stay distinguishable from a genuinely empty folder.
     assert "info" in result
-    assert "no known-language mapping" in result["info"]
+    assert "no symbol data" in result["info"]
+    assert "README.txt" in result.get("files", [])
+    assert "data.json" in result.get("files", [])
 
 
 @pytest.mark.asyncio

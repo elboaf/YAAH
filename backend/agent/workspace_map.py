@@ -734,18 +734,30 @@ def render_tool_result(map_: dict, pattern: str | None,
         # #1428 review: a successful build over a folder whose files
         # use no supported language leaves files=[] without the
         # empty flag (the walker filters unsupported extensions), so
-        # the coarse fallback answer runs here too. The two cases stay
+        # the coarse fallback answer runs here too - the SAME shape
+        # the cold empty-flag fallback uses (info + a bounded file
+        # listing), not a bare info. The two cases stay
         # distinguishable: a genuinely empty folder says so; a folder
-        # with only unsupported-language files says that instead.
+        # with only unsupported-language files lists what is there.
         root = Path(map_["root"]) if map_.get("root") else None
-        if not root or not any(root.iterdir()):
+        listing: list[str] = []
+        if root and root.exists():
+            try:
+                listing = sorted(
+                    p.name for p in root.iterdir()
+                    if not p.name.startswith(".")
+                )[:40]
+            except OSError:
+                listing = []
+        if not listing:
             return {"info": "no symbol data: the workspace is empty"}
-        return {
-            "info": (
-                "no symbol data: the workspace has only files with no "
-                "known-language mapping; read them directly"
-            )
+        out = {
+            "info": "no symbol data; file list follows",
+            "files": listing,
         }
+        while out["files"] and len(json.dumps(out)) > budget * _CHARS_PER_TOKEN:
+            out["files"].pop()
+        return out
     selected: list[tuple[dict, list[dict]]] = []
     used = 0
     header = (
