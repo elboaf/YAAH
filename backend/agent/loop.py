@@ -812,6 +812,18 @@ def _memory_notes(workspace: str) -> str:
         return ""
 
 
+def _workspace_map_fragment(workspace: str) -> str:
+    """#1353: the optional workspace-map prompt fragment. OFF by default
+    (config workspace_map.fragment_enabled); empty string on any error —
+    optional context must never break a turn."""
+    from backend.agent import workspace_map as workspace_map_mod
+
+    try:
+        return workspace_map_mod.fragment_for_prompt(workspace)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _say_emissions_enabled() -> bool:
     """#207: voice.say_emissions gates spoken-briefing GENERATION (prompt
     section + `say` events). Absent key reads enabled — no migration."""
@@ -884,8 +896,10 @@ def _say_persona() -> str:
 # Per-turn appends in _run_agent_claimed (after #8):
 #   9. Project notes (AGENTS.md)                          (always for non-remote)
 #   10. Persistent memory index                            (variance: #169)
-#   11. Plan-mode note                                     (variance: plan)
-#   12. Sandbox-only policy note                           (variance: policy)
+#   11. Workspace map fragment                             (variance: #1353,
+#       config workspace_map.fragment_enabled, default OFF until measured)
+#   12. Plan-mode note                                     (variance: plan)
+#   13. Sandbox-only policy note                           (variance: policy)
 #
 # Every variance block and per-turn append uses the standard '\n\n---\n\n'
 # separator so section splitters (prompt_manifest, KV-cache docs) can
@@ -1080,6 +1094,11 @@ def _default_system_prompt(workspace: str = "") -> str:
         "web_search", "web_fetch", "view_image", "show_image", "read_file", "write_file",
         "create_file", "edit_file", "delete_file", "move_file",
         "search_files",
+        # #1353: the workspace symbol map (registered on every host; not
+        # in REMOTE_TOOLS — a remote target's executor answers honestly).
+        "workspace_map (live symbol map of the checkout: ranked "
+        "definitions and reference counts; consult it instead of "
+        "re-reading whole files)",
         "get_help (full docs for any tool; call with no argument to list them)",
         "spawn_agent (delegate self-contained work to a sub-agent; see the "
         "sub-agents index below)",
@@ -4568,6 +4587,15 @@ async def _run_agent_claimed(
         memory_notes = _memory_notes(workspace)
         if memory_notes:
             system_prompt = f"{system_prompt}\n\n---\n\n{memory_notes}"
+
+        # #1353: the optional workspace-map fragment (config
+        # workspace_map.fragment_enabled, default OFF until measured).
+        # Per-turn append, never frozen: the map cache ages between turns,
+        # so freezing it would replay stale layout bytes. Sub-agents never
+        # receive it (Q3 ruling) — this is the parent-chat surface only.
+        map_fragment = _workspace_map_fragment(workspace)
+        if map_fragment:
+            system_prompt = f"{system_prompt}\n\n---\n\n{map_fragment}"
 
         # Plan mode tells the model what it cannot do, so it plans instead of
         # hitting blocked-tool errors all turn.

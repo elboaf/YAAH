@@ -1,0 +1,262 @@
+"""Issue #1353: the workspace map — tool, cache, ranking, fallback,
+fragment, parity.
+
+Acceptance criteria pinned here:
+1. ranked definitions with signatures for a name pattern, within budget,
+   fast warm / bounded cold;
+2. "where is X defined and who calls it" answered from the map;
+3. dirty flags on uncommitted files, none on a clean checkout;
+4. a zero-supported-language workspace returns the coarse fallback, never
+   an error;
+5. the fragment stays under its cap, measured through the manifest;
+6. two concurrent callers share one cache, one rebuild per workspace;
+7. the tool is registered for chats, sub-agents, and scheduled fires.
+"""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from backend.agent import workspace_map as wm
+
+
+# ---------------------------------------------------------------- fixtures
+
+def _git(ws: Path, *args: str) -> None:
+    kwargs = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+    subprocess.run(
+        ["git", "-C", str(ws), *args], check=True,
+        capture_output=True, **kwargs,
+    )
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    """A small clean Python repo with a known symbol layout."""
+    ws = tmp_path / "repo"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "pkg" / "scheduler.py").write_text(
+        "class Scheduler:\n"
+        "    def run(self):\n"
+        "        return 1\n"
+        "\n"
+        "\n"
+        "def make_scheduler(name):\n"
+        "    return Scheduler()\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "agent.py").write_text(
+        "from pkg.scheduler import Scheduler\n"
+        "\n"
+        "\n"
+        "class Agent:\n"
+        "    def __init__(self):\n"
+        "        self.scheduler = Scheduler()\n"
+        "\n"
+        "\n"
+        "def run_agent():\n"
+        "    return Agent()\n",
+        encoding="utf-8",
+    )
+    (ws / "notes.txt").write_text("not code\n", encoding="utf-8")
+    _git(ws, "init", "-q", "-b", "master")
+    _git(ws, "-c", "user.email=t@t.local", "-c", "user.name=T",
+         "add", "-A")
+    _git(ws, "-c", "user.email=t@t.local", "-c", "user.name=T",
+         "commit", "-q", "-m", "init")
+    # Redirect the cache to the throwaway tmp dir (never backend/data).
+    monkeypatch.setenv("YAAH_DB_PATH", str(tmp_path / "agent.db"))
+    wm._INFLIGHT.clear()
+    return ws
+
+
+@pytest.fixture
+def noncode(tmp_path, monkeypatch):
+    """A workspace with zero supported languages (#820 any-workspace)."""
+    ws = tmp_path / "plain"
+    ws.mkdir()
+    (ws / "README.txt").write_text("just text\n", encoding="utf-8")
+    (ws / "data.json").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("YAAH_DB_PATH", str(tmp_path / "agent.db"))
+    wm._INFLIGHT.clear()
+    return ws
+
+
+# ------------------------------------------------------- AC1: ranked map
+
+@pytest.mark.asyncio
+async def test_tool_returns_ranked_signatures_within_budget(repo):
+    result = await wm.workspace_map(str(repo), pattern="scheduler",
+                                    budget=1500)
+    assert "error" not in result
+    paths = [f["path"] for f in result["files"]]
+    assert any("scheduler.py" in p for p in paths)
+    # signature content present
+    joined = json.dumps(result)
+    assert "Scheduler" in joined
+    assert "make_scheduler" in joined
+    # budget respected (rough char-based estimate, generous slack)
+    assert len(joined) // wm._CHARS_PER_TOKEN <= 1500 * 2
+
+
+@pytest.mark.asyncio
+async def test_tool_never_raises_on_pattern_error(repo):
+    result = await wm.workspace_map(str(repo), pattern="[[[", budget=500)
+    # fnmatch/substring matching tolerates junk patterns; no raise, no error
+    assert "error" not in result or isinstance(result.get("error"), str)
+
+
+@pytest.mark.asyncio
+async def test_warm_call_is_fast(repo):
+    await wm.get_map(str(repo))  # cold build
+    import time
+
+    t0 = time.time()
+    await wm.get_map(str(repo))  # warm
+    assert time.time() - t0 < 2.0
+
+
+# ------------------------------------------- AC2: one call, one read
+
+@pytest.mark.asyncio
+async def test_map_answers_definition_and_callers(repo):
+    result = await wm.workspace_map(str(repo), pattern="Scheduler")
+    paths = {f["path"] for f in result["files"]}
+    # definition site and a caller both surface from ONE tool call
+    assert any("scheduler.py" in p for p in paths)
+    assert any("agent.py" in p for p in paths)
+
+
+# --------------------------------------------------- AC3: dirty flags
+
+@pytest.mark.asyncio
+async def test_clean_checkout_has_no_dirty_flags(repo):
+    await wm.get_map(str(repo))
+    result = await wm.workspace_map(str(repo), pattern="")
+    assert result["files"]
+    assert not any(f["dirty"] for f in result["files"])
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_file_flagged_dirty(repo):
+    (repo / "pkg" / "scheduler.py").write_text(
+        "# edited\n\nclass Scheduler:\n    pass\n", encoding="utf-8"
+    )
+    wm._INFLIGHT.clear()
+    await wm.get_map(str(repo), rebuild=True)
+    result = await wm.workspace_map(str(repo), pattern="scheduler")
+    dirty = [f["path"] for f in result["files"] if f["dirty"]]
+    assert any("scheduler.py" in p for p in dirty)
+
+
+# --------------------------------------- AC4: fallback, never an error
+
+@pytest.mark.asyncio
+async def test_noncode_workspace_gets_coarse_map(noncode):
+    result = await wm.workspace_map(str(noncode), pattern="")
+    assert "error" not in result
+    # coarse map or honest no-symbol-data answer; both are non-errors
+    assert "files" in result or "info" in result
+
+
+@pytest.mark.asyncio
+async def test_empty_workspace_never_errors(tmp_path, monkeypatch):
+    ws = tmp_path / "empty"
+    ws.mkdir()
+    monkeypatch.setenv("YAAH_DB_PATH", str(tmp_path / "agent.db"))
+    wm._INFLIGHT.clear()
+    result = await wm.workspace_map(str(ws), pattern="")
+    assert "error" not in result
+
+
+# ------------------------------------------------ AC5: fragment cap
+
+def test_fragment_off_by_default(repo):
+    assert wm.fragment_enabled() is False
+    assert wm.fragment_for_prompt(str(repo)) == ""
+
+
+def test_fragment_under_cap_when_enabled(repo, monkeypatch):
+    from backend.agent import config as config_mod
+
+    config_mod.save_config({"workspace_map": {"fragment_enabled": True}})
+    asyncio.run(wm.get_map(str(repo)))
+    frag = wm.fragment_for_prompt(str(repo))
+    assert frag
+    assert len(frag.encode("utf-8")) <= wm.FRAGMENT_TOKEN_CAP * wm._CHARS_PER_TOKEN
+
+
+# ------------------------------------- AC6: concurrent callers, one build
+
+@pytest.mark.asyncio
+async def test_concurrent_callers_share_one_build(repo):
+    calls = []
+    orig = wm._rebuild_sync
+
+    def counting(root, path=None):
+        calls.append(1)
+        return orig(root, path)
+
+    wm._rebuild_sync = counting
+    try:
+        results = await asyncio.gather(
+            wm.get_map(str(repo)),
+            wm.get_map(str(repo)),
+            wm.get_map(str(repo)),
+        )
+    finally:
+        wm._rebuild_sync = orig
+    assert len(results) == 3
+    assert all("files" in m for m, _ in results)
+    # one rebuild for the workspace, not three
+    assert len(calls) == 1
+
+
+# --------------------------------------------- AC7: registration parity
+
+def test_tool_registered_everywhere():
+    from backend.agent import tools as tools_mod
+
+    assert "workspace_map" in tools_mod.EXECUTORS
+    names = {s["function"]["name"] for s in tools_mod.TOOLS_SCHEMA}
+    assert "workspace_map" in names
+    # offered on every host and every surface (chats, sub-agents, fires)
+    schemas = tools_mod.get_schemas(workspace=None, scheduled=False)
+    assert "workspace_map" in {s["function"]["name"] for s in schemas}
+    schemas_sched = tools_mod.get_schemas(workspace=None, scheduled=True)
+    assert "workspace_map" in {s["function"]["name"] for s in schemas_sched}
+
+
+def test_tool_is_read_classified():
+    from backend.agent.tools import tool_risk
+
+    assert tool_risk("workspace_map") == "read"
+
+
+def test_remote_workspace_not_mapped():
+    """v1 boundary: a namespaced (remote) workspace answers honestly
+    instead of building a second cache across the exec channel."""
+    result = asyncio.run(
+        wm.workspace_map("remote:somehost:C:/some/path", pattern="x")
+    )
+    assert "remote workspaces are not mapped" in result.get("info", "")
+
+
+def test_cache_lives_outside_checkout(repo):
+    path = wm.cache_path(str(repo))
+    assert repo not in path.parents
+    assert path.parent.name == "workspace-map"
+
+
+def test_delete_cache_reverts_to_cold_build(repo):
+    asyncio.run(wm.get_map(str(repo)))
+    path = wm.cache_path(str(repo))
+    assert path.exists()
+    path.unlink()
+    m, rebuilt = asyncio.run(wm.get_map(str(repo)))
+    assert rebuilt is True
+    assert "files" in m
