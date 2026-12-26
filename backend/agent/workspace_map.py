@@ -830,6 +830,45 @@ def render_tool_result(map_: dict, pattern: str | None,
     return out
 
 
+def _schedule_warm(root) -> None:
+    """Schedule the shared, non-blocking cache build for a workspace
+    (#1428 review). Fire-and-forget on the per-workspace _INFLIGHT task;
+    never blocks the caller, never raises into the prompt path."""
+    try:
+        key = str(root)
+        path = cache_path(key)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no serving loop (sync caller/test): nothing to warm
+        existing = _INFLIGHT.get(key)
+        if existing is None or existing.done():
+            existing = loop.create_task(_rebuild_async(root, path))
+            _INFLIGHT[key] = existing
+            existing.add_done_callback(
+                lambda _t, k=key: _INFLIGHT.pop(k, None))
+    except Exception:  # noqa: BLE001 — warming must never break a turn
+        pass
+
+
+def _cache_stale(root, cache: dict) -> bool:
+    """Cheap synchronous staleness probe for the fragment path (no HEAD
+    sha, no walk — mtime probe only). Never raises."""
+    try:
+        built_at = cache.get("built_at", 0)
+        if not built_at:
+            return True
+        for f in cache.get("files", [])[:200]:
+            try:
+                if (root / f["path"]).stat().st_mtime > built_at:
+                    return True
+            except OSError:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def fragment_for_prompt(workspace: str) -> str:
     """The optional prompt fragment: top-level layout + top-ranked
     symbols, hard-capped at ~FRAGMENT_TOKEN_CAP tokens. OFF by default
@@ -852,9 +891,17 @@ def fragment_for_prompt(workspace: str) -> str:
         cache = _load_cache(cache_path(str(root)))
         if cache is None:
             # Cold prompt build: no blocking build — the fragment simply
-            # stays absent until the tool (or a later turn) warms the
-            # cache. Honest zero-cost default.
+            # stays absent THIS turn — but a shared, non-blocking
+            # build is scheduled so later turns (and the tool) serve it.
+            # #1428 review: fragment-only usage never warmed the cache
+            # before; the schedule rides the same per-workspace _INFLIGHT
+            # task the tool path uses.
+            _schedule_warm(root)
             return ""
+        elif _cache_stale(root, cache):
+            # #1428 review: an existing cache loaded without a freshness
+            # check never refreshed for fragment-only usage either.
+            _schedule_warm(root)
         files = cache.get("files", [])
         if not files:
             return ""
