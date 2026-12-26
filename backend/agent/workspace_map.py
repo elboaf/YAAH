@@ -883,8 +883,15 @@ def fragment_for_prompt(workspace: str) -> str:
             used += cost
             lines.append(line)
         text = "\n".join(lines)
-        if len(text) > FRAGMENT_TOKEN_CAP * _CHARS_PER_TOKEN * 1.5:
-            text = text[: FRAGMENT_TOKEN_CAP * _CHARS_PER_TOKEN] + "…"
+        # #1428 review: the cap binds the FINAL text — the schema and
+        # the test pin ~FRAGMENT_TOKEN_CAP tokens; the old 1.5x
+        # allowance let a fragment between the cap and the allowance
+        # through unchanged, and the truncation branch appended the
+        # ellipsis AFTER the full allowance. Enforce the cap on the
+        # final text, marker included.
+        cap_chars = FRAGMENT_TOKEN_CAP * _CHARS_PER_TOKEN
+        if len(text) > cap_chars:
+            text = text[: cap_chars - 1] + "…"
         return text
     except Exception:  # noqa: BLE001
         return ""
