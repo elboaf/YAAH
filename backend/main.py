@@ -4947,6 +4947,15 @@ def _remote_protocol_error(error: RemoteProtocolError):
         "lease_invalid_or_expired": 409,
         "commit_id_reused": 409,
         "invalid_message_role": 422,
+        # #1386 review: shape violations in the committed structured columns
+        # are terminal client errors - the caller must correct the body, not
+        # retry it (a retry of the same body can never succeed).
+        "invalid_message_shape": 422,
+        "invalid_attachments": 422,
+        "invalid_meta": 422,
+        "invalid_images": 422,
+        "invalid_tool_calls": 422,
+        "invalid_sub_agent_transcript": 422,
     }
     return HTTPException(
         status_code=statuses.get(error.code, 400),

@@ -212,3 +212,66 @@ async def test_commit_accepts_missing_structured_columns(fire_conversation):
         assert after[0]["attachments"] is None
         assert after[0]["say"] is None
         assert after[0]["say_is_fallback"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "bad_value", "code"),
+    [
+        ("attachments", "not an array", "invalid_attachments"),
+        ("attachments", [{"size": 3}], "invalid_attachments"),
+        ("meta", "raw JSON text from an older owner", "invalid_meta"),
+        ("images", {"path": "x.png"}, "invalid_images"),
+        ("tool_calls", "[]", "invalid_tool_calls"),
+        ("sub_agent_transcript", "text", "invalid_sub_agent_transcript"),
+    ],
+)
+async def test_commit_rejects_wrong_shaped_structured_columns(
+    fire_conversation, field, bad_value, code
+):
+    """#1386 review: the commit persists the structured columns as JSON, so
+    a wrong-shaped value must be REJECTED before any row is touched - an
+    older owner returning JSON text in these columns must not poison the
+    stored rows as a successful revision."""
+    _set_host("hunter2")
+    cid = fire_conversation
+    async with await _client() as c:
+        snapshot = (
+            await c.get(
+                f"/api/remote/conversations/{cid}/snapshot", headers=_REMOTE_HEADERS
+            )
+        ).json()
+        lease = (
+            await c.post(
+                f"/api/remote/conversations/{cid}/lease",
+                headers=_REMOTE_HEADERS,
+                json={"revision": snapshot["revision"], "holder_id": "client-a"},
+            )
+        ).json()
+        bad = [
+            {**row, field: bad_value} if i == 0 else row
+            for i, row in enumerate(snapshot["messages"])
+        ]
+        res = await c.post(
+            f"/api/remote/conversations/{cid}/commit",
+            headers=_REMOTE_HEADERS,
+            json={
+                "lease_token": lease["lease_token"],
+                "revision": snapshot["revision"],
+                "commit_id": f"commit-badshape-{field}-{code}",
+                "conversation": {"title": "Fire chat"},
+                "messages": bad,
+            },
+        )
+        assert res.status_code == 422
+        assert res.json()["detail"]["code"] == code
+
+        # The rejection is atomic: no row was touched, the transcript is
+        # still the original fire transcript.
+        from backend.db.database import get_messages
+
+        after = await get_messages(cid)
+        assert after[0]["meta"] == {"agent_prompt": True}
+        assert after[0]["attachments"] == [
+            {"name": "notes.md", "size": 128, "content": "hello"}
+        ]
