@@ -47,6 +47,11 @@ def _install_busy_refusal(monkeypatch, conv, ran):
 
     async def fake_run(cid, prompt, workspace, **kw):
         ran.append(cid)
+        # #1376 round 3: mirror run_agent's real verdict contract -- the
+        # claim_verdict event is set before the (possible) refusal yield.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         if loop.agent_is_running(cid):
             yield json.dumps({
                 "type": "error",
@@ -87,7 +92,9 @@ async def test_busy_race_settles_busy_missed_not_ok(monkeypatch):
 
     agent = await get_agent(row["id"])
     outcome = await _settle_fire(agent)
-    assert outcome == "started"
+    # #1376 review round: the late busy refusal is now visible to the
+    # caller -- fire_agent answers "busy" (the endpoint's 409 shape).
+    assert outcome == "busy"
     assert ran, "run_agent must have been invoked (and refused)"
 
     row2 = await get_agent(row["id"])
@@ -132,7 +139,8 @@ async def test_busy_race_one_shot_settles_busy_missed_and_keeps_slot(
     outcome = await sched.fire_agent(agent, one_shot=True)
     for _ in range(150):
         await asyncio.sleep(0.01)
-    assert outcome == "started"
+    # #1376 review round: the late refusal answers "busy" (202 shape).
+    assert outcome == "busy"
 
     row2 = await get_agent(row["id"])
     assert row2["last_status"] == "busy_missed"
@@ -182,6 +190,10 @@ async def test_busy_race_postpone_skipped_when_slot_was_edited_mid_race(
 
     async def fake_run(cid, prompt, workspace, **kw):
         ran.append(cid)
+        # #1376 round 3: the claim verdict is final before the refusal.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "a turn is already running in this conversation",
@@ -211,7 +223,8 @@ async def test_busy_race_postpone_skipped_when_slot_was_edited_mid_race(
     outcome = await sched.fire_agent(agent)
     for _ in range(150):
         await asyncio.sleep(0.01)
-    assert outcome == "started"
+    # #1376 review round: the late refusal answers "busy".
+    assert outcome == "busy"
     assert ran, "run_agent must have been invoked (and refused)"
 
     row2 = await get_agent(row["id"])
@@ -247,6 +260,10 @@ async def test_busy_race_postpone_is_atomic_against_edit_between_read_and_write(
 
     async def fake_run(cid, prompt, workspace, **kw):
         ran.append(cid)
+        # #1376 round 3: the claim verdict is final before the refusal.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "a turn is already running in this conversation",
@@ -292,7 +309,8 @@ async def test_busy_race_postpone_is_atomic_against_edit_between_read_and_write(
     outcome = await sched.fire_agent(agent)
     for _ in range(150):
         await asyncio.sleep(0.01)
-    assert outcome == "started"
+    # #1376 review round: the late refusal answers "busy".
+    assert outcome == "busy"
     assert ran, "run_agent must have been invoked (and refused)"
     assert fired["cas_calls"] >= 1, "the miss branch must use the CAS"
     assert fired["edit"], "the injected edit must have run"

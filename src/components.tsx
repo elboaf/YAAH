@@ -4580,6 +4580,9 @@ export function ConversationList({
   // Per-conversation run status: rows with an in-flight turn show a spinner
   // (issue #10). Reference-stable selector — only re-renders on status writes.
   const statusByConv = useAgent((s) => s.statusByConv)
+  // #1376: the busy collision notice rides the info toast (the Agents
+  // dialog does the same); NoticeDialog is the error presentation only.
+  const pushToast = useAgent((s) => s.pushToast)
   // Scheduled runs (issue #41) never write statusByConv — they stream inside
   // the backend — so the row spinner also keys off the agents poller's live
   // `running` flag, mapped by pinned conversation.
@@ -4636,7 +4639,15 @@ export function ConversationList({
     const a = agentByConv.get(c.id)
     if (!a) return
     runAgentNow(a.id, { oneShot: a.enabled === false })
-      .then(() => refreshAgents())
+      .then((r) => {
+        // #1376: a mid-turn collision on a one-shot is not a failed run --
+        // surface it as an info notice, not a hard error.
+        if (r?.busy) {
+          pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
+          return
+        }
+        void refreshAgents()
+      })
       .catch((e) =>
         setNotice({
           title: `Could not run "${a.name}"`,
@@ -6574,7 +6585,12 @@ export function AgentsDialog({
       // #199: same semantics as the sidebar's bolt — enabled agents get the
       // schedule-advancing "run now"; paused agents get a one-shot fire that
       // leaves the schedule parked.
-      await runAgentNow(a.id, { oneShot: a.enabled === false })
+      const r = await runAgentNow(a.id, { oneShot: a.enabled === false })
+      // #1376: a mid-turn collision on a one-shot answers 202 busy -- an
+      // info toast, not a hard error.
+      if (r?.busy) {
+        pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
+      }
       await refreshAgents()
     } catch (e) {
       pushToast({ kind: 'error', title: `Could not run "${a.name}"`, body: String((e as { message?: string }).message ?? e) })
