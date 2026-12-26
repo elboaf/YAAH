@@ -807,6 +807,27 @@ def _settle_source(ok: bool, error_text: str) -> str:
     return "exception with empty message"
 
 
+def _signal_late_refusal(
+    claim_late: "asyncio.Event | None",
+    late_busy: list[bool] | None,
+) -> None:
+    """#1376 review round 5: wake fire_agent's post-timeout waiter.
+
+    Called AT OBSERVATION TIME, inside the settle's refusal branches --
+    never after the settlement writes. The caller's honest verdict
+    ("busy") depends on the refusal having happened, not on the row
+    settle succeeding: a _patch or CAS that fails (SQLite locked past
+    busy_timeout) must still wake the waiter. A set event with no
+    waiter is harmless, so firing unconditionally is safe when the
+    refusal landed inside the bounded window (fire_agent already
+    answered).
+    """
+    if claim_late is not None:
+        claim_late.set()
+    if late_busy is not None:
+        late_busy[0] = True
+
+
 async def _run_and_settle(
     aid: str,
     conv_id: int,
@@ -912,6 +933,13 @@ async def _run_and_settle(
                 # written through fire_agent's list so its return sees it.
                 if late_busy is not None:
                     late_busy[0] = True
+                # #1376 review round 5: signal the caller's late waiter
+                # HERE, at observation time -- not after the settlement
+                # writes. A settle whose _patch/CAS fails (SQLite locked
+                # past busy_timeout) must still wake the waiter: the
+                # refusal already happened, and the caller's honest
+                # verdict does not depend on the row write succeeding.
+                _signal_late_refusal(claim_late, late_busy)
             elif event.get("kind") == "claim_refused":
                 # #1376 review round: the remote-edit lease refused the
                 # claim mid-race (run_agent yields kind=claim_refused,
@@ -924,6 +952,8 @@ async def _run_and_settle(
                 lease_refused = True
                 if late_busy is not None:
                     late_busy[0] = True
+                # Round 5: signal at observation time (see the busy branch).
+                _signal_late_refusal(claim_late, late_busy)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
@@ -1007,16 +1037,8 @@ async def _run_and_settle(
         # Status + finish-time settle unconditionally; the slot only moves
         # through the CAS above, so an edit that commits in between wins.
         await _patch(aid, **miss_fields)
-        # #1376 review round 4: wake the caller's late waiter so a
-        # refusal landing past fire_agent's bounded verdict window still
-        # reaches the endpoint -- the same honest verdict the in-window
-        # refusal carries. Unconditional: when the refusal landed
-        # in-window, fire_agent already answered and no one waits on
-        # claim_late (a set with no waiter is harmless); when it landed
-        # past the window, the timed-out fire is sitting in its late
-        # wait and wakes with the collision.
-        if claim_late is not None:
-            claim_late.set()
+        # #1376 review round 5: the late signal moved UP to the refusal
+        # branches -- it must not ride on the settlement writes below.
         # #1378 review (race round 2): a missed fire never ran, so its row
         # marker (if this fire stamped one) is dropped by identity -- a
         # newer fire's marker must survive.

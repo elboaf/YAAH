@@ -404,3 +404,57 @@ async def test_pending_claim_past_timeout_stays_started(monkeypatch):
     finally:
         loop._running_convs.discard(conv)
         sched._retry_state.pop(row["id"], None)
+
+
+@pytest.mark.asyncio
+async def test_late_refusal_wakes_caller_when_settle_write_fails(
+    monkeypatch,
+):
+    """Round 5 (the bot's post-settle-write finding): the late signal must
+    fire AT OBSERVATION time, not after the settlement writes. When the
+    settle's row write fails (SQLite locked past busy_timeout) but the
+    refusal was observed, the caller's late waiter must still wake with
+    "busy" -- the honest verdict depends on the refusal having happened,
+    not on the row settle succeeding."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, id="settlefail"))
+
+    async def late_busy_run(cid, prompt, workspace, **kw):
+        verdict = kw.get("claim_verdict")
+        # Pending past the wait window, then refused (busy race).
+        await asyncio.sleep(0.25)
+        if verdict is not None:
+            verdict.set()
+        yield json.dumps({
+            "type": "error",
+            "message": "a turn is already running in this conversation",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    # The settle's row write is the one that fails -- SQLite locked
+    # past busy_timeout. fire_agent's own fire-field pre-write must
+    # still land, so only the SECOND _patch call raises.
+    real_patch = sched._patch
+    calls = {"n": 0}
+
+    async def flaky_patch(aid, **fields):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("database is locked")
+        return await real_patch(aid, **fields)
+
+    monkeypatch.setattr(loop, "run_agent", late_busy_run)
+    monkeypatch.setattr(sched, "_patch", flaky_patch)
+    try:
+        outcome = await sched.fire_agent(await get_agent(row["id"]),
+                                         claim_wait=0.05,
+                                         late_wait=1.5)
+        assert outcome == "busy", (
+            f"a refusal observed while the settle write failed returned "
+            f"{outcome!r}, not 'busy'"
+        )
+        await _drain()
+    finally:
+        loop._running_convs.discard(conv)
+        sched._retry_state.pop(row["id"], None)
