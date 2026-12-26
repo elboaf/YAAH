@@ -629,6 +629,10 @@ async def fire_agent(
     # _run_and_settle) -- a claim race landing during fire_agent's awaits
     # is recorded here and answered as "busy" below.
     late_busy: list[bool] = [False]
+    # #1402: the late conversation-gone flag -- a mid-race deletion of the
+    # pinned chat (the settle's conversation_gone refusal) is answered
+    # "gone", the honest verdict fire_agent's pre-check already uses.
+    late_gone: list[bool] = [False]
     # #1116: the fire path reads only workspace + existence - narrow read.
     conv = await get_conversation_meta(conv_id) if conv_id else None
     if conv is None:
@@ -749,6 +753,8 @@ async def fire_agent(
             run_token=marker_token,
             # #1376 review round: the late-busy flag (see _run_and_settle).
             late_busy=late_busy,
+            # #1402: the late conversation-gone flag (see _run_and_settle).
+            late_gone=late_gone,
             # #1376 review round (round 3): the claim verdict signal.
             claim_verdict=claim_verdict,
             # #1376 review round 4: the post-timeout refusal signal.
@@ -771,8 +777,12 @@ async def fire_agent(
                                        timeout=late_wait)
             except asyncio.TimeoutError:
                 return "started"
+            if late_gone[0]:
+                return "gone"
             return "busy" if late_busy[0] else "started"
         return "started"
+    if late_gone[0]:
+        return "gone"
     if late_busy[0]:
         return "busy"
     return "started"
@@ -810,6 +820,10 @@ def _settle_source(ok: bool, error_text: str) -> str:
 def _signal_late_refusal(
     claim_late: "asyncio.Event | None",
     late_busy: list[bool] | None,
+    # #1402: a mid-race conversation-gone refusal wakes the caller's
+    # waiter with "gone" instead of "busy" (the honest verdict the
+    # pre-check's conversation-gone path already uses).
+    late_gone: list[bool] | None = None,
 ) -> None:
     """#1376 review round 5: wake fire_agent's post-timeout waiter.
 
@@ -824,6 +838,8 @@ def _signal_late_refusal(
     """
     if claim_late is not None:
         claim_late.set()
+    if late_gone is not None:
+        late_gone[0] = True
     if late_busy is not None:
         late_busy[0] = True
 
@@ -846,6 +862,9 @@ async def _run_and_settle(
     # written by reference so the fire's return sees the claim race's
     # refusal and can answer "busy" instead of "started").
     late_busy: list[bool] | None = None,
+    # #1402: fire_agent's late conversation-gone flag (a one-element list,
+    # written by reference so a mid-race deletion is answered "gone").
+    late_gone: list[bool] | None = None,
     # #1376 review round (round 3): fire_agent's claim-verdict signal --
     # forwarded to run_agent's #1229 claim_verdict so the fire's bounded
     # wait wakes exactly when the claim verdict is final (refused or
@@ -874,6 +893,13 @@ async def _run_and_settle(
     # event is fatal=False with no run-level verdict), so only the status
     # vocabulary changes on that path.
     lease_refused = False
+    # #1402: the conversation-gone refusal kind is carried separately too.
+    # The conversation row was deleted between fire_agent's meta pre-check
+    # and the settle's claim (#1361's refusal shape, kind="conversation_gone",
+    # fatal=False) -- the run never started, but unlike the busy and lease
+    # races there is no slot worth retrying: the agent's pinned chat is
+    # gone, and fire_agent's next tick disables the agent anyway.
+    conv_gone = False
     # Reserve the fire's buffer without disturbing a concurrent interactive
     # claim. run_agent writes after claiming; only this fire settles it.
     own_buf: dict | None = None
@@ -939,6 +965,8 @@ async def _run_and_settle(
                 # past busy_timeout) must still wake the waiter: the
                 # refusal already happened, and the caller's honest
                 # verdict does not depend on the row write succeeding.
+                # #1402: late_gone deliberately NOT passed -- a busy race
+                # is not a deletion; the caller answers "busy".
                 _signal_late_refusal(claim_late, late_busy)
             elif event.get("kind") == "claim_refused":
                 # #1376 review round: the remote-edit lease refused the
@@ -953,7 +981,23 @@ async def _run_and_settle(
                 if late_busy is not None:
                     late_busy[0] = True
                 # Round 5: signal at observation time (see the busy branch).
+                # #1402: late_gone deliberately NOT passed -- a lease
+                # refusal is not a deletion; the caller answers "busy".
                 _signal_late_refusal(claim_late, late_busy)
+            elif event.get("kind") == "conversation_gone":
+                # #1402: the conversation was deleted between fire_agent's
+                # meta pre-check and the settle's claim (#1361's refusal
+                # shape). Same discipline as the other refusals: the run
+                # never started, so it must not settle as success. Carried
+                # to fire_agent's caller like the busy race -- a late
+                # deletion is answered "gone", the honest verdict the
+                # pre-check's conversation-gone path already uses.
+                missed = True
+                conv_gone = True
+                # Signal at observation time (see the busy branch) -- the
+                # gone flag rides the call and late_busy stays None, so
+                # the caller's waiter wakes with "gone", not "busy".
+                _signal_late_refusal(claim_late, None, late_gone)
     except asyncio.CancelledError:
         # #1398: a cooperatively cancelled fire (pause or delete landing
         # mid-run) never reaches ANY settlement path below - every
@@ -1008,7 +1052,11 @@ async def _run_and_settle(
             # #1376 review round: the lease-refusal variant settles with
             # its own vocabulary so a lease refusal is distinguishable
             # from an interactive busy race in the row and the log.
-            "last_status": "lease_missed" if lease_refused else "busy_missed",
+            # #1402: the conversation-gone variant carries its own too --
+            # a deleted chat is a third miss shape, not a retryable race.
+            "last_status": ("gone_missed" if conv_gone
+                            else "lease_missed" if lease_refused
+                            else "busy_missed"),
         }
         row = await get_agent(aid)
         state = _retry_state.get(aid)
@@ -1020,7 +1068,11 @@ async def _run_and_settle(
         # (WHERE next_fire_at IS the parked slot). The stale-write window
         # is closed at the database, not at the read.
         postpone_to = None
-        if not one_shot and parked_slot and stored == parked_slot:
+        # #1402: a conversation-gone miss NEVER postpones -- there is no
+        # slot worth retrying for a deleted chat; fire_agent's next tick
+        # finds the row gone and disables the agent anyway. The slot stays
+        # exactly as it is; the due tick's disable path owns it.
+        if not one_shot and not conv_gone and parked_slot and stored == parked_slot:
             postpone_to = (
                 datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
             ).isoformat(timespec="seconds")
@@ -1029,6 +1081,10 @@ async def _run_and_settle(
             postponed = await _db_cas_next_fire(aid, parked_slot, postpone_to)
         if postponed:
             reason = "slot still the parked one"
+        elif conv_gone:
+            # #1402: honest wording -- nothing is owed to a deleted chat's
+            # schedule; the tick's disable path owns the row from here.
+            reason = "conversation gone (#1402) - no slot to retry"
         elif one_shot:
             reason = "one-shot (#199)"
         elif not parked_slot:
@@ -1040,8 +1096,9 @@ async def _run_and_settle(
         log.info(
             "agent %s fire missed (%s); %s",
             aid,
-            "remote edit lease held (claim_refused mid-race)"
-            if lease_refused else "conversation claimed mid-race",
+            ("conversation deleted mid-race (conversation_gone)" if conv_gone
+             else "remote edit lease held (claim_refused mid-race)"
+             if lease_refused else "conversation claimed mid-race"),
             f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
             else f"slot not postponed ({reason})",
         )
