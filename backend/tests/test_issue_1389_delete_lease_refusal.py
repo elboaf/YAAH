@@ -4,9 +4,10 @@ conversation holds an active remote-edit lease.
 Pre-#1389 the agent row was deleted first, then delete_conversation raised
 RemoteProtocolError("lease_held") with no route-level mapping: a bare 500,
 an orphaned conversation + transcript, and a retry-DELETE that 404s with no
-route-level cleanup path. The fix pre-checks the lease BEFORE any delete and
-maps it through _remote_protocol_error (423 lease_held), so the refusal is
-atomic-by-refusal: agent row + conversation both survive.
+route-level cleanup path. The fix runs the lease check and both deletes in
+ONE shared transaction, so the refusal happens at the removal boundary: no
+agent row, conversation row, or scheduler state is touched before the lease
+verdict (423 lease_held), and agent row + conversation both survive.
 """
 from datetime import datetime
 

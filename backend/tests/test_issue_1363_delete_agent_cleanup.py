@@ -130,9 +130,12 @@ async def test_delete_agent_cancels_mid_run_fire(monkeypatch, tmp_path):
 async def test_delete_clears_retry_state_when_conversation_delete_raises(
     monkeypatch, tmp_path
 ):
-    """A raised delete (e.g. a held remote-edit lease) must still clear the
-    parked retry state: the agent row is already gone, and a leftover entry
-    would make a later due tick treat the retry as a fresh fire."""
+    """A raised delete must still clear the parked retry state: the
+    conversation delete fires INSIDE the shared transaction, after the
+    agent row's delete has committed (autocommit), so the agent is already
+    gone and a leftover entry would make a later due tick treat the retry
+    as a fresh fire. (A lease refusal is different: it raises BEFORE any
+    delete and deliberately preserves the retry state - see #1389.)"""
     from httpx import ASGITransport, AsyncClient
 
     from backend import main as main_mod
@@ -154,9 +157,9 @@ async def test_delete_clears_retry_state_when_conversation_delete_raises(
     from backend.main import app
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        # TestClient re-raises unhandled server exceptions (httpx
-        # semantics); the contract under test is the finally clearing the
-        # state before the exception surfaces.
+        # The client re-raises unhandled server exceptions; the contract
+        # under test is the finally clearing the state (the agent row is
+        # gone) before the exception surfaces.
         with pytest.raises(RuntimeError, match="lease held"):
             await c.delete(f"/api/agents/{agent_row['id']}")
 
