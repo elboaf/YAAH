@@ -116,10 +116,20 @@ export interface ChatMessage {
   /** #1386 review: for a COALESCED assistant block, the character
    *  offsets in `content` where each pooled emission's text starts
    *  (buildMessages joins emissions with a newline; offsets[i] is where
-   *  emission i begins). Lets the remote transcript edit write a
-   *  block's edited text back onto its SOURCE rows deterministically
-   *  instead of guessing the split. Absent = single-emission block. */
+   *  emission i begins). Kept for display/diagnostics; the remote
+   *  transcript edit no longer splits block text at these offsets - it
+   *  edits each emission as its own textarea (see `emissionRowIds` +
+   *  `emissionTexts`), so an edit can never shift text between rows. */
   emissionOffsets?: number[]
+  /** #1386 review: the SOURCE row ids pooled into a coalesced block, in
+   *  join order. Absent = single-emission block (the block maps to its
+   *  own `id` row). */
+  emissionRowIds?: number[]
+  /** #1386 review: per-emission edit drafts for a coalesced block - one
+   *  textarea per pooled row; undefined until the user edits that
+   *  emission. The remote transcript edit renders one textarea per entry
+   *  and commits each row's edited text to ITS OWN row. */
+  emissionTexts?: Array<string | undefined>
 }
 
 export type AgentStatus = 'idle' | 'thinking' | 'running-tool' | 'error'
@@ -2533,13 +2543,16 @@ export function buildMessages(
     })
   }
   // #1386 review: publish the pooled-row map on each coalesced block.
-  // emissionOffsets aligns with __pooledRowIds (same order); the remote
-  // edit dialog reads both to split an edited block back onto its rows.
+  // The remote edit dialog renders one textarea PER pooled row and
+  // commits each row's edited text to its own row - editing one
+  // emission can never shift text between rows (the old scheme split
+  // the edited block text at the ORIGINAL offsets, so a length change
+  // moved characters across the boundary).
   for (const message of out) {
     const pooled = pooledRows.get(message)
     if (pooled && pooled.length > 1) {
       message.emissionOffsets = pooled.map((p) => p.offset)
-      ;(message as ChatMessage & { __pooledRowIds?: number[] }).__pooledRowIds = pooled.map((p) => p.rowId)
+      message.emissionRowIds = pooled.map((p) => p.rowId)
     }
   }
   return out

@@ -3306,40 +3306,31 @@ export function RemoteTranscriptDialog({
       if (snapshot.revision !== revision) throw new Error('stale revision; refresh before editing')
       // #1386: the commit carries the row's structured columns so an edit
       // round-trips them unchanged except the edited content.
-      // #1386 review: write each display block's (possibly edited) text back
-      // onto its SOURCE rows. buildMessages records the pooled rows of a
-      // coalesced block (__pooledRowIds) and the offset each emission's text
-      // starts at (emissionOffsets); the block text is split at those offsets
-      // and each slice commits to its own row. An unedited block splits back
-      // to the exact original per-row texts, so an untouched transcript
-      // commits byte-identical rows. Absorbed tool rows are never display
-      // messages: they commit their snapshot row untouched.
+      // #1386 review: the edit is ROW-LOCAL - a coalesced block renders
+      // one textarea per pooled emission (block.emissionTexts, indexed
+      // against block.emissionRowIds), so each row's edited text commits
+      // to ITS OWN row and an edit that changes the length of one
+      // emission can never shift characters between rows. An untouched
+      // emission has no entry and commits its snapshot row verbatim, so
+      // an unedited transcript commits byte-identical rows. Absorbed tool
+      // rows are never display messages: they commit their snapshot row
+      // untouched.
       const textByRowId = new Map<number, string>()
       for (const block of draftMessages) {
         // buildMessages ids are `db<rowId>` for stored rows; drafts come
         // only from snapshot rows, so a non-db id cannot occur.
         const sourceId = block.id.startsWith('db') ? Number(block.id.slice(2)) : NaN
         if (!Number.isFinite(sourceId)) continue
-        const pooled = (block as ChatMessage & { __pooledRowIds?: number[] }).__pooledRowIds
-        const offsets = block.emissionOffsets
-        if (pooled?.length && offsets?.length === pooled.length) {
-          // Split the (edited) block text at the recorded emission offsets.
-          // An edit that shifts text across a boundary stays deterministic:
-          // each slice is clamped into place, the last row takes the tail.
-          for (let i = 0; i < pooled.length; i++) {
-            // The separator belongs to the JOIN, not to either emission: a
-            // slice ends just before the next emission's separator (or the
-            // text end for the last emission), so an unedited block splits
-            // back to the exact original per-row texts.
-            const from = Math.min(offsets[i], block.content.length)
-            let to
-            if (i + 1 < pooled.length) {
-              const next = Math.min(Math.max(offsets[i + 1], from), block.content.length)
-              to = next > from && block.content[next - 1] === '\n' ? next - 1 : next
-            } else {
-              to = block.content.length
-            }
-            textByRowId.set(pooled[i], block.content.slice(from, to))
+        const texts = block.emissionTexts
+        const rowIds = block.emissionRowIds
+        if (rowIds?.length) {
+          // The block was rendered as per-emission textareas: each
+          // edited emission commits to its OWN row. An untouched
+          // emission (no edit entry) is NOT in textByRowId, so the
+          // row serialization keeps its snapshot content verbatim.
+          for (let i = 0; i < rowIds.length; i++) {
+            const text = texts?.[i]
+            if (text !== undefined) textByRowId.set(rowIds[i], text)
           }
         } else {
           textByRowId.set(sourceId, block.content)
@@ -4229,7 +4220,17 @@ export function RemoteTranscriptDialog({
           {((remoteTodos && remoteTodos.length > 0) || (remoteObjective && remoteObjective !== (remoteObjectiveRow?.content ?? ''))) && (
             <ObjectiveCard objective={remoteObjective} iteration={goalIterationCount(renderedMessages ?? [])} todos={remoteTodos} />
           )}
-          {renderedMessages && renderedMessages.length > 0 && <div className="space-y-4">{renderedMessages.map((message, index) => editing ? <label key={message.id} className="block"><span className="mb-1 block font-mono text-[10px] text-zinc-500">{message.role}</span><textarea aria-label={`Edit ${message.role} message ${index + 1}`} className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200" value={message.content} onChange={(event) => setDraftMessages((current) => current?.map((item, itemIndex) => itemIndex === index ? { ...item, content: event.target.value } : item) ?? null)} /></label> : <MessageView key={message.id} msg={message} workspaceOverride={remoteConversationWorkspace} /> )}</div>}
+          {renderedMessages && renderedMessages.length > 0 && <div className="space-y-4">{renderedMessages.map((message, index) => editing ? <RemoteEditBlock key={message.id} message={message} index={index} onEdit={(text, emissionIndex) => setDraftMessages((current) => current?.map((item, itemIndex) => {
+              if (itemIndex !== index) return item
+              // #1386 review: row-local edit state - a coalesced block edits
+              // ONE emission textarea at a time (emissionTexts[emissionIndex]);
+              // a single-textarea block edits `content` directly. The commit
+              // maps each edited emission onto its own source row.
+              if (emissionIndex === undefined || !item.emissionRowIds) return { ...item, content: text }
+              const texts = item.emissionTexts ?? item.emissionRowIds.map(() => undefined)
+              texts[emissionIndex] = text
+              return { ...item, emissionTexts: texts }
+            }) ?? null)} /> : <MessageView key={message.id} msg={message} workspaceOverride={remoteConversationWorkspace} /> )}</div>}
         </div>
       {/* #308 follow-up: the remote ask_user card — answers route to the
           device turn answer endpoint so the blocked runner resumes. The
@@ -4268,6 +4269,68 @@ export function RemoteTranscriptDialog({
       )}
       {editing && <footer className="  px-4 py-2 font-mono text-[10px] text-zinc-600">LEASED TRANSCRIPT EDIT</footer>}
     </DialogShell>
+  )
+}
+
+/** #1386 review: the edit surface for ONE transcript block. A coalesced
+ *  assistant block (emissionRowIds) renders one textarea per pooled
+ *  emission, each seeded from that emission's slice of the block text -
+ *  so editing (or lengthening) one emission can never shift characters
+ *  onto another row. A single-row block renders one textarea over the
+ *  whole content. `onEdit(text, emissionIndex?)` routes the change into
+ *  the draft's row-local edit state. */
+function RemoteEditBlock({ message, index, onEdit }: {
+  message: ChatMessage
+  index: number
+  onEdit: (text: string, emissionIndex?: number) => void
+}) {
+  const rowIds = message.emissionRowIds
+  if (!rowIds?.length) {
+    return (
+      <label className="block">
+        <span className="mb-1 block font-mono text-[10px] text-zinc-500">{message.role}</span>
+        <textarea
+          aria-label={`Edit ${message.role} message ${index + 1}`}
+          className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200"
+          value={message.content}
+          onChange={(event) => onEdit(event.target.value)}
+        />
+      </label>
+    )
+  }
+  // Slice each pooled emission's ORIGINAL text out of the block content
+  // at the recorded offsets (separator-aware, same rule as the display
+  // join: a slice ends just before the next emission's separator). The
+  // slices are only seeds - once an emission is edited its own textarea
+  // carries the edited text, independent of the other rows.
+  const offsets = message.emissionOffsets ?? []
+  const texts = message.emissionTexts
+  return (
+    <div className="block space-y-1">
+      <span className="mb-1 block font-mono text-[10px] text-zinc-500">
+        {message.role} · {rowIds.length} joined emissions — edited separately
+      </span>
+      {rowIds.map((rowId, i) => {
+        const from = Math.min(offsets[i] ?? 0, message.content.length)
+        let to
+        if (i + 1 < rowIds.length) {
+          const next = Math.min(Math.max(offsets[i + 1] ?? message.content.length, from), message.content.length)
+          to = next > from && message.content[next - 1] === '\n' ? next - 1 : next
+        } else {
+          to = message.content.length
+        }
+        const value = texts?.[i] ?? message.content.slice(from, to)
+        return (
+          <textarea
+            key={rowId}
+            aria-label={`Edit ${message.role} message ${index + 1}, emission ${i + 1} of ${rowIds.length}`}
+            className="min-h-20 w-full rounded   bg-zinc-950 p-2 text-sm text-zinc-200"
+            value={value}
+            onChange={(event) => onEdit(event.target.value, i)}
+          />
+        )
+      })}
+    </div>
   )
 }
 

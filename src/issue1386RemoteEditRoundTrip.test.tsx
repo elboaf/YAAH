@@ -166,6 +166,55 @@ describe('#1386 remote transcript edit round-trips structured columns', () => {
     expect(body.messages[0].content).toBe('')
     expect(body.messages[2].content).toBe('Done.')
   })
+
+  // #1386 review (round 8): the offset-split scheme committed a length
+  // change in the FIRST emission onto the SECOND row ('abc\nDEF' ->
+  // 'abcdef\nDEF' split as 'abcd' + 'ef\nDEF'). The edit is row-local:
+  // each pooled emission has its own textarea, so changing the length of
+  // the first emission touches ONLY the first row.
+  it('editing one pooled emission never shifts text onto the next row', async () => {
+    const rows: StoredMessage[] = [
+      { id: 401, role: 'assistant' as const, content: 'abc',
+        images: [], tool_call_id: null, say: null, sub_agent_transcript: null, tool_calls: null },
+      { id: 402, role: 'assistant' as const, content: 'DEF',
+        images: [], tool_call_id: null, say: null, sub_agent_transcript: null, tool_calls: null },
+    ]
+    getRemoteDeviceMessages.mockResolvedValue(rows)
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: rows,
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-8', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    commitRemoteDeviceSnapshot.mockResolvedValue({
+      ok: true, commit_id: 'c8', revision: 'r:2', message_count: 2, replayed: false,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+
+    render(<RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />)
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    // The two rows coalesce into ONE block with two emission textareas.
+    const first = (await screen.findByLabelText('Edit assistant message 1, emission 1 of 2')) as HTMLTextAreaElement
+    const second = screen.getByLabelText('Edit assistant message 1, emission 2 of 2') as HTMLTextAreaElement
+    expect(first.value).toBe('abc')
+    expect(second.value).toBe('DEF')
+    // Lengthen ONLY the first emission.
+    await act(async () => { fireEvent.change(first, { target: { value: 'abcdef' } }) })
+    const save = await screen.findByText('Save changes')
+    await act(async () => { fireEvent.click(save) })
+
+    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+    const body = commitRemoteDeviceSnapshot.mock.calls[0][2]
+    expect(body.messages).toHaveLength(2)
+    expect(body.messages.map((m: StoredMessage) => m.id)).toEqual([401, 402])
+    // The first row carries the edit; the second is byte-identical - the
+    // old offset split would have committed 'abcd' + 'ef\nDEF'.
+    expect(body.messages[0].content).toBe('abcdef')
+    expect(body.messages[1].content).toBe('DEF')
+  })
 })
 
 
