@@ -263,7 +263,7 @@ CREATE TABLE IF NOT EXISTS agents (
     next_fire_at TEXT,                        -- ISO local; skipped when in the past on boot
     last_fired_at TEXT,
     last_finished_at TEXT,
-    last_status TEXT,                         -- 'running' | 'ok' | 'error' (toast source)
+    last_status TEXT,                         -- 'running' | 'ok' | 'error' | 'error_quiet' | 'busy_missed' | 'lease_missed' (toast source)
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

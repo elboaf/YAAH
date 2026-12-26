@@ -87,7 +87,9 @@ async def test_busy_race_settles_busy_missed_not_ok(monkeypatch):
 
     agent = await get_agent(row["id"])
     outcome = await _settle_fire(agent)
-    assert outcome == "started"
+    # #1376 review round: the late busy refusal is now visible to the
+    # caller -- fire_agent answers "busy" (the endpoint's 409 shape).
+    assert outcome == "busy"
     assert ran, "run_agent must have been invoked (and refused)"
 
     row2 = await get_agent(row["id"])
@@ -132,7 +134,8 @@ async def test_busy_race_one_shot_settles_busy_missed_and_keeps_slot(
     outcome = await sched.fire_agent(agent, one_shot=True)
     for _ in range(150):
         await asyncio.sleep(0.01)
-    assert outcome == "started"
+    # #1376 review round: the late refusal answers "busy" (202 shape).
+    assert outcome == "busy"
 
     row2 = await get_agent(row["id"])
     assert row2["last_status"] == "busy_missed"
@@ -211,7 +214,8 @@ async def test_busy_race_postpone_skipped_when_slot_was_edited_mid_race(
     outcome = await sched.fire_agent(agent)
     for _ in range(150):
         await asyncio.sleep(0.01)
-    assert outcome == "started"
+    # #1376 review round: the late refusal answers "busy".
+    assert outcome == "busy"
     assert ran, "run_agent must have been invoked (and refused)"
 
     row2 = await get_agent(row["id"])
@@ -292,7 +296,8 @@ async def test_busy_race_postpone_is_atomic_against_edit_between_read_and_write(
     outcome = await sched.fire_agent(agent)
     for _ in range(150):
         await asyncio.sleep(0.01)
-    assert outcome == "started"
+    # #1376 review round: the late refusal answers "busy".
+    assert outcome == "busy"
     assert ran, "run_agent must have been invoked (and refused)"
     assert fired["cas_calls"] >= 1, "the miss branch must use the CAS"
     assert fired["edit"], "the injected edit must have run"

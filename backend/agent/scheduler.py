@@ -346,7 +346,8 @@ def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
         }
         _tape_buffers[conv_id] = armed
         return armed
-
+
+
 
 def purge_conversation_tape(conv_id) -> None:
     """Drop this conversation's catch-up buffer after the conversation row
@@ -609,6 +610,10 @@ async def fire_agent(
 
     aid = agent["id"]
     conv_id = agent.get("conversation_id") or 0
+    # #1376 review round: the late-busy flag (see the task's launch and
+    # _run_and_settle) -- a claim race landing during fire_agent's awaits
+    # is recorded here and answered as "busy" below.
+    late_busy: list[bool] = [False]
     # #1116: the fire path reads only workspace + existence - narrow read.
     conv = await get_conversation_meta(conv_id) if conv_id else None
     if conv is None:
@@ -699,10 +704,27 @@ async def fire_agent(
             subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
             # #1378 review (race round 2): the fire's run marker token.
             run_token=marker_token,
+            # #1376 review round: the late-busy flag (see _run_and_settle).
+            late_busy=late_busy,
         )
     )
     _fire_tasks.add(task)
     task.add_done_callback(_fire_tasks.discard)
+    # #1376 review round: fire_agent's return is the run-now endpoint's
+    # verdict source, but fire_agent itself never yields after scheduling
+    # the task -- an interactive claim landing during fire_agent's own
+    # awaits (list_instructions and the row patch run BEFORE the task is
+    # created) is only observed by the settle task. So yield once here:
+    # the settle task's first step claims synchronously and records a busy
+    # refusal into this fire's flag list before yielding, so a race that
+    # won during those awaits is already knowable after one yield. The
+    # settle still runs and records busy_missed on the row; answering
+    # "busy" gives the caller the same honest verdict the pre-check busy
+    # path gives (a one-shot answers 202 {ok, busy}, a regular fire 409).
+    # A refusal landing after this yield is settled by the miss path alone.
+    await asyncio.sleep(0)
+    if late_busy[0]:
+        return "busy"
     return "started"
 
 
@@ -749,6 +771,10 @@ async def _run_and_settle(
     # (fire_agent stamped it). Settlement clears exactly this marker, and
     # the busy-edit stash is consumed ONLY by the settle path that owns it.
     run_token: str | None = None,
+    # #1376 review round: fire_agent's late-busy flag (a one-element list,
+    # written by reference so the fire's return sees the claim race's
+    # refusal and can answer "busy" instead of "started").
+    late_busy: list[bool] | None = None,
 ):
     """Consume one fire's run to completion, then settle the outcome:
     status recording (the toast source) and global retry scheduling.
@@ -763,6 +789,11 @@ async def _run_and_settle(
     # #1373: True when the run refused to start because the conversation
     # was already claimed (kind: "busy") -- a missed fire, not a run.
     missed = False
+    # #1376 review round: the lease-refusal kind is carried separately --
+    # its miss settle keeps the run's ok/error verdict (the lease path's
+    # event is fatal=False with no run-level verdict), so only the status
+    # vocabulary changes on that path.
+    lease_refused = False
     # Reserve the fire's buffer without disturbing a concurrent interactive
     # claim. run_agent writes after claiming; only this fire settles it.
     own_buf: dict | None = None
@@ -814,6 +845,18 @@ async def _run_and_settle(
                 # never started. The refusal is fatal=False (PR #265: no
                 # false toast), but it must NOT settle as success either.
                 missed = True
+                # #1376 review round: carry the late refusal back to
+                # fire_agent's caller (the run-now endpoint's verdict) --
+                # written through fire_agent's list so its return sees it.
+                if late_busy is not None:
+                    late_busy[0] = True
+            elif event.get("kind") == "claim_refused":
+                # #1376 review round: the remote-edit lease refused the
+                # claim mid-race (run_agent yields kind=claim_refused,
+                # fatal=False). Same discipline as the busy race: the run
+                # never started, so it must not settle as success.
+                missed = True
+                lease_refused = True
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler
@@ -854,7 +897,10 @@ async def _run_and_settle(
         # value itself is the compare-and-set token.
         miss_fields = {
             "last_finished_at": datetime.now().isoformat(timespec="seconds"),
-            "last_status": "busy_missed",
+            # #1376 review round: the lease-refusal variant settles with
+            # its own vocabulary so a lease refusal is distinguishable
+            # from an interactive busy race in the row and the log.
+            "last_status": "lease_missed" if lease_refused else "busy_missed",
         }
         row = await get_agent(aid)
         state = _retry_state.get(aid)
@@ -884,8 +930,10 @@ async def _run_and_settle(
         else:
             reason = "slot changed between read and CAS (schedule edit?)"
         log.info(
-            "agent %s fire missed (conversation claimed mid-race); %s",
+            "agent %s fire missed (%s); %s",
             aid,
+            "remote edit lease held (claim_refused mid-race)"
+            if lease_refused else "conversation claimed mid-race",
             f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
             else f"slot not postponed ({reason})",
         )
