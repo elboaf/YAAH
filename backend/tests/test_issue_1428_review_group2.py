@@ -54,11 +54,27 @@ def repo(tmp_path, monkeypatch):
 
 def test_arrow_function_names_through_the_declarator(repo):
     """'const Scheduler = (job) => job' must index as Scheduler (def) -
-    the body parameter 'job' is not a declaration name."""
+    the body parameter 'job' is not a declaration name. The tree-sitter
+    path is pinned when the grammars are installed (the bug lived there);
+    the regex fallback (CI: grammars are opportunistic, not in
+    requirements.txt) carries the same contract, so both paths are
+    asserted explicitly."""
     (repo / "app.js").write_text(
         "const Scheduler = (job) => job\n"
         "function regular() {}\n"
         "class Thing {}\n", encoding="utf-8")
+    text = (repo / "app.js").read_text(encoding="utf-8")
+    ts_defs = wm._definitions_tree_sitter(text, "javascript")
+    if ts_defs is not None:
+        # The grammar path: the fix's own territory.
+        names = [(d["name"], d["kind"]) for d in ts_defs]
+        assert ("Scheduler", "def") in names
+        assert ("job", "def") not in names
+    fallback_defs = wm._definitions_regex(text, "_tslike")
+    names = [(d["name"], d["kind"]) for d in fallback_defs]
+    assert ("Scheduler", "def") in names
+    assert ("job", "def") not in names
+    # And the file-level index agrees on the declarator name.
     entry = wm._index_file(repo, repo / "app.js")
     names = [(s["name"], s["kind"]) for s in entry["symbols"]]
     assert ("Scheduler", "def") in names
