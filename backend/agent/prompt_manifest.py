@@ -589,6 +589,69 @@ def noop_skill_body(name: str) -> str:
     )
 
 
+class ManifestTurnError(RuntimeError):
+    """The scripted turn ended WITHOUT ever calling the model client.
+
+    Issue #1401: a turn that dies before the first model call (a straggler
+    DB lock, an early error event, an event-loop race in the harness) used
+    to leave `captured` empty, and the first downstream access
+    (`captured["tools"]` on the posix platform-shape filter) raised a
+    bare `KeyError: 'tools'` -- the real cause was invisible. This error
+    names the turn's terminal frame(s) instead.
+    """
+
+
+def _no_model_call_error(frames: list) -> str:
+    """The diagnosable error for a turn that ended without a model call.
+
+    Names the terminal frame(s) the turn emitted (error / stopped), or
+    states plainly that the turn ended with no terminal frame at all.
+    """
+    base = (
+        "prompt-manifest harness: the scripted turn completed WITHOUT "
+        "calling the model client - nothing was captured to render "
+    )
+    if not frames:
+        return base + "(issue #1401): the turn ended with no terminal frame."
+    descs = []
+    for f in frames:
+        try:
+            ev = json.loads(f)
+        except ValueError:
+            descs.append(f[:200])
+            continue
+        detail = ev.get("message") or ev.get("reason") or "no detail"
+        descs.append(f"{ev.get('type')}({detail})")
+    return base + "(issue #1401): terminal frame(s): " + "; ".join(descs)
+
+
+def _guard_empty_capture(captured: dict, frames: list) -> None:
+    """Raise ManifestTurnError when the scripted turn never called the
+    model client (issue #1401): the empty capture used to surface as a
+    bare KeyError: 'tools' downstream; this names the terminal frames."""
+    if not captured:
+        raise ManifestTurnError(_no_model_call_error(frames))
+
+
+async def _drive_claimed_turn(
+    loop, cid: int, user_text: str, workspace: str, *,
+    policy: str | None, captured: dict,
+) -> None:
+    """One real pass through loop._run_agent_claimed with the #1401
+    guard: collect the turn's terminal frames (error / stopped) instead
+    of passing over them, and raise a diagnosable ManifestTurnError when
+    the turn ends before the first model call (captured stays empty) --
+    naming the terminal frames, never a bare KeyError downstream."""
+    frames: list[str] = []
+    async for _event in loop._run_agent_claimed(
+        cid, user_text, workspace, policy=policy,
+    ):
+        _ev = json.loads(_event)
+        if _ev.get("type") in ("error", "stopped"):
+            frames.append(_event)
+    _guard_empty_capture(captured, frames)
+
+
 def _drive_turn(flags: dict) -> dict:
     """One real pass through loop._run_agent_claimed.
 
@@ -663,11 +726,13 @@ def _drive_turn(flags: dict) -> dict:
                 )
             await add_message(cid, "user", "fixture first user message")
             policy = "sandbox-only" if flags["policy"] else None
-            async for _event in loop._run_agent_claimed(
-                cid, "fixture user message", workspace,
-                policy=policy,
-            ):
-                pass
+            # Issue #1401: drive the turn through the guard helper -- it
+            # collects the terminal frames and raises a diagnosable error
+            # when the turn ends before the first model call.
+            await _drive_claimed_turn(
+                loop, cid, "fixture user message", workspace,
+                policy=policy, captured=captured,
+            )
         finally:
             loop.model_client.chat = orig_chat
             if cid is not None:
