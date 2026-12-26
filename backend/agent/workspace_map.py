@@ -878,11 +878,26 @@ def render_tool_result(map_: dict, pattern: str | None,
         cap = max(64, budget * _CHARS_PER_TOKEN // 2)
         if len(echo) > cap:
             echo = echo[: cap - 1] + "\u2026"
-        out["info"] = (
+        info = (
             f"no files matched {echo!r} (or the workspace has no "
             "symbol data); file list follows" if pattern
             else "no symbol data; the workspace has no known-language files"
         )
+        # #1428 review: the bound runs on the SERIALIZED info, not the
+        # character count. The cap counts characters before json
+        # escaping, and a non-ASCII echo escapes to \uXXXX - six
+        # characters per code point - so a 5000-character CJK pattern
+        # produced a 2575-char serialized info at budget 200, over the
+        # 800-char cap. Trim the echoed pattern until the serialized
+        # info fits the cap even when no files matched.
+        if pattern:
+            while len(json.dumps(info)) > cap and echo:
+                echo = echo[: max(0, len(echo) - 8)]
+                info = (
+                    f"no files matched {echo!r} (or the workspace has "
+                    "no symbol data); file list follows"
+                )
+        out["info"] = info
     return out
 
 

@@ -234,12 +234,13 @@ def test_serialized_budget_bound_survives_the_no_match_echo():
         "root": None,
     }
     for budget in (200, 400, 1000, 1500):
-        out = wm.render_tool_result(m, "x" * 5000, budget, set())
-        serialized = json.dumps(out)
-        assert len(serialized) <= budget * wm._CHARS_PER_TOKEN, (
-            "budget %d: serialized %d chars over the %d-char cap"
-            % (budget, len(serialized), budget * wm._CHARS_PER_TOKEN)
-        )
+        for pattern in ("x" * 5000, "\u754c" * 5000):
+            out = wm.render_tool_result(m, pattern, budget, set())
+            serialized = json.dumps(out)
+            assert len(serialized) <= budget * wm._CHARS_PER_TOKEN, (
+                "budget %d: serialized %d chars over the %d-char cap"
+                % (budget, len(serialized), budget * wm._CHARS_PER_TOKEN)
+            )
 
 
 @pytest.mark.asyncio
