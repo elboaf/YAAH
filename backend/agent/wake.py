@@ -318,6 +318,17 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
                 if '"kind": "busy"' in line or '"kind":"busy"' in line:
                     loop_mod.enqueue_message(conversation_id, prompt)
                     return
+                # #1403: the conversation was deleted between this fire's
+                # meta read and the claim (#1361's conversation_gone
+                # refusal). The journal events were consumed BEFORE the
+                # fire, and a re-queue is pointless - a deleted id's queue
+                # is purged - so the honest shape is a log line naming the
+                # loss, mirroring the meta-read "is gone" warning above.
+                if '"kind": "conversation_gone"' in line or \
+                        '"kind":"conversation_gone"' in line:
+                    log.warning("wake target conversation %s was deleted "
+                                "mid-fire: the wake is gone", conversation_id)
+                    return
         except Exception:  # noqa: BLE001 — a failed wake must not kill the watcher
             log.exception("wake-fired run on conversation %s failed", conversation_id)
 

@@ -438,6 +438,17 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                     # boundary drains the queue. Re-queue and stop.
                     _requeue_items(conversation_id, pending)
                     return
+                # #1403: the conversation was deleted between this fire's
+                # read and the claim (#1361's conversation_gone refusal).
+                # A re-queue is pointless for a deleted id (its queue is
+                # purged), so the items are logged as lost instead of
+                # vanishing silently.
+                if '"kind": "conversation_gone"' in line or \
+                        '"kind":"conversation_gone"' in line:
+                    log.warning("detached hand-off items for conversation "
+                                "%s lost: the conversation was deleted "
+                                "mid-fire", conversation_id)
+                    return
                 ev_items = _collect_autosend(line)
                 if ev_items is not None:
                     handoff.extend(ev_items)
@@ -581,6 +592,17 @@ async def _deliver(conversation_id: int, text: str,
                     # to a newer run's drain either.
                     loop_mod.enqueue_message(conversation_id, text,
                                              run_generation=run_generation)
+                    return
+                # #1403: the conversation was deleted between this fire's
+                # read and the claim (#1361's conversation_gone refusal).
+                # A re-queue is pointless for a deleted id (its queue is
+                # purged), so the notice is logged as lost instead of
+                # vanishing silently.
+                if '"kind": "conversation_gone"' in line or \
+                        '"kind":"conversation_gone"' in line:
+                    log.warning("detached notification for conversation %s "
+                                "lost: the conversation was deleted "
+                                "mid-fire", conversation_id)
                     return
                 # queued_autosend hand-off (review #1112): a message the
                 # user queued during this turn's final model call rides home
