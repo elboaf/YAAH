@@ -117,3 +117,28 @@ async def test_followup_fire_gone_refusal_logs_the_loss(monkeypatch, caplog):
     assert any("was deleted mid-fire" in rec.getMessage()
                for rec in caplog.records), \
         f"the gone refusal vanished without a log line: {[r.getMessage() for r in caplog.records]}"
+
+# ------------------------------------------------- tool_start args are not the refusal
+
+def test_gone_refusal_requires_top_level_fields():
+    """A raw substring match false-positives on model-supplied args: a
+    tool_start event whose args contain the refusal's shape must NOT read
+    as the refusal (review of #1403). Only the top-level
+    type=error/kind=conversation_gone event is."""
+    from backend.agent.wake import _gone_refusal as wake_gone
+    import backend.agent.detached as detached
+
+    tool_start = json.dumps({
+        "type": "tool_start", "name": "read_file", "call_id": "c1",
+        "args": {"path": "README.md", "kind": "conversation_gone"},
+    })
+    compact_tool_start = json.dumps({
+        "type": "tool_start", "name": "read_file",
+        "args": {"note": "\"kind\":\"conversation_gone\""},
+    })
+    for fn in (wake_gone, detached._gone_refusal):
+        assert fn(tool_start) is False, "tool_start args false-positived"
+        assert fn(compact_tool_start) is False, "compact tool_start false-positived"
+        assert fn(_gone_line()) is True, "the real refusal must still match"
+        assert fn(json.dumps({"type": "error", "kind": "busy"})) is False
+        assert fn("garbage conversation_gone not json") is False

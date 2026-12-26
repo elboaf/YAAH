@@ -189,6 +189,27 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
         )
 
 
+
+def _gone_refusal(line: str) -> bool:
+    """True when the line is the #1361 conversation_gone refusal event:
+    top-level ``type == "error"`` and ``kind == "conversation_gone"``.
+
+    A raw substring match is not enough (review of #1403): a
+    ``tool_start`` event carries model-supplied ``args``, and args that
+    happen to contain the substring would false-positive the check -- the
+    consumer would log a live conversation as lost and drop its stream
+    (re-queue/hand-off paths included). Parse the line and require the
+    top-level fields.
+    """
+    if '"conversation_gone"' not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return ev.get("type") == "error" and ev.get("kind") == "conversation_gone"
+
+
 def _collect_autosend(line: str) -> list[dict] | None:
     """Items of a ``queued_autosend`` hand-off event, or None when the line
     is not one. The items were already REMOVED from the queue by the run
@@ -443,8 +464,7 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 # A re-queue is pointless for a deleted id (its queue is
                 # purged), so the items are logged as lost instead of
                 # vanishing silently.
-                if '"kind": "conversation_gone"' in line or \
-                        '"kind":"conversation_gone"' in line:
+                if _gone_refusal(line):
                     log.warning("detached hand-off items for conversation "
                                 "%s lost: the conversation was deleted "
                                 "mid-fire", conversation_id)
@@ -598,8 +618,7 @@ async def _deliver(conversation_id: int, text: str,
                 # A re-queue is pointless for a deleted id (its queue is
                 # purged), so the notice is logged as lost instead of
                 # vanishing silently.
-                if '"kind": "conversation_gone"' in line or \
-                        '"kind":"conversation_gone"' in line:
+                if _gone_refusal(line):
                     log.warning("detached notification for conversation %s "
                                 "lost: the conversation was deleted "
                                 "mid-fire", conversation_id)
