@@ -1271,6 +1271,47 @@ class RemoteProtocolError(Exception):
         super().__init__(code)
 
 
+def _validate_remote_commit_rows(messages: list[dict]) -> None:
+    """#1386 review: the commit JSON-encodes and persists the structured
+    columns the snapshot read decodes, so a value of the wrong shape would
+    be stored as a successful revision that downstream readers then trip on
+    (the viewer maps over ``attachments`` assuming an array, replay reads
+    attachment record fields, memory extraction reads ``meta`` as a mapping).
+    Reject incompatible rows BEFORE the transaction mutates anything - an
+    older owner returning JSON text in these columns must not be able to
+    poison the stored rows on the next commit."""
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise RemoteProtocolError("invalid_message_shape", index=index)
+        attachments = message.get("attachments")
+        if attachments is not None and (
+            not isinstance(attachments, list)
+            or any(
+                not isinstance(a, dict) or not isinstance(a.get("name"), str)
+                for a in attachments
+            )
+        ):
+            raise RemoteProtocolError("invalid_attachments", index=index)
+        meta = message.get("meta")
+        if meta is not None and not isinstance(meta, dict):
+            raise RemoteProtocolError("invalid_meta", index=index)
+        images = message.get("images")
+        if images is not None and (
+            not isinstance(images, list)
+            or any(not isinstance(i, str) for i in images)
+        ):
+            raise RemoteProtocolError("invalid_images", index=index)
+        tool_calls = message.get("tool_calls")
+        if tool_calls is not None and (
+            not isinstance(tool_calls, list)
+            or any(not isinstance(c, dict) for c in tool_calls)
+        ):
+            raise RemoteProtocolError("invalid_tool_calls", index=index)
+        sub = message.get("sub_agent_transcript")
+        if sub is not None and not isinstance(sub, dict):
+            raise RemoteProtocolError("invalid_sub_agent_transcript", index=index)
+
+
 async def assert_no_active_remote_edit_lease(db, conversation_id: int) -> None:
     """Refuse host-local writes while a remote editor holds this conversation."""
 
@@ -1870,6 +1911,14 @@ async def get_remote_conversation_snapshot(conversation_id: int) -> dict | None:
             for field in ("tool_calls", "images", "sub_agent_transcript"):
                 raw = message.get(field)
                 message[field] = json.loads(raw) if raw else ([] if field == "images" else None)
+            # #1386: attachments and meta decode exactly like get_messages
+            # decodes them - the remote client's dialog reads these columns
+            # (the fire chip gates on meta.agent_prompt; attachment chips on
+            # attachments), so a raw JSON string here re-expands the #198
+            # chip and makes chips.map run over characters.
+            for field in ("attachments", "meta"):
+                raw = message.get(field)
+                message[field] = json.loads(raw) if raw else None
         return {"conversation": conversation, "messages": messages,
                 "revision": conversation["revision"]}
 
@@ -1941,6 +1990,10 @@ async def commit_remote_conversation(
                 "stale_revision", current_revision=current_revision,
                 provided_revision=revision,
             )
+        # #1386 review: shape-check the structured columns BEFORE any row is
+        # touched - the replace is destructive, and a wrong-shaped value
+        # persisted as a "successful" revision breaks the readers downstream.
+        _validate_remote_commit_rows(messages)
 
         fields = {field: conversation[field] for field in ("title", "workspace") if field in conversation}
         if fields:
@@ -1977,14 +2030,26 @@ async def commit_remote_conversation(
             if role not in ("user", "assistant", "tool", "system"):
                 await db.rollback()
                 raise RemoteProtocolError("invalid_message_role", index=index)
+            # #1386: the commit persists the structured columns the snapshot
+            # read returns (meta, attachments, say, say_is_fallback) - without
+            # them every remote edit silently wipes the fire chip's tag, the
+            # attachment chips, and the persisted say lines. JSON columns are
+            # encoded like add_message encodes them; say_is_fallback collapses
+            # to the add_message 1/0/None contract.
             columns = ("conversation_id, role, content, tool_calls, tool_call_id,"
-                       " images, sub_agent_transcript, duration_ms")
+                       " images, attachments, sub_agent_transcript, say,"
+                       " say_is_fallback, meta, duration_ms")
+            say_is_fallback = message.get("say_is_fallback")
             values = [
                 conversation_id, role, message.get("content", ""),
                 json.dumps(message["tool_calls"]) if message.get("tool_calls") is not None else None,
                 message.get("tool_call_id"),
                 json.dumps(message["images"]) if message.get("images") else None,
+                json.dumps(message["attachments"]) if message.get("attachments") else None,
                 json.dumps(message["sub_agent_transcript"]) if message.get("sub_agent_transcript") else None,
+                message.get("say"),
+                1 if say_is_fallback else (0 if say_is_fallback is not None else None),
+                json.dumps(message["meta"]) if message.get("meta") else None,
                 message.get("duration_ms"),
             ]
             if keep_ids:

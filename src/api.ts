@@ -265,6 +265,10 @@ export interface StoredMessage {
   content: string
   /** #226: the spoken briefing that accompanied an assistant emission. */
   say?: string | null
+  /** #1386 review: attribution of the `say` line - the backend stores 1/0/None
+   *  and reads it as a number; the remote commit wire sends the boolean
+   *  (the backend collapses either form to its 1/0/None contract). */
+  say_is_fallback?: number | boolean | null
   /** #198: structural tag on the row, e.g. {"agent_prompt": true} for a
    *  scheduled fire's persisted effective prompt (rendered as a chip). */
   meta?: { agent_prompt?: boolean } | null
