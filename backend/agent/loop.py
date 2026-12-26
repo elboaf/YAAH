@@ -1105,11 +1105,15 @@ def _default_system_prompt(workspace: str = "") -> str:
         # Target-aware guidance (#1428 review): while the turn executes on
         # a remote host the map is not mapped there in v1 — the prose must
         # say so instead of pointing a remote session at a lookup that only
-        # answers "not mapped".
+        # answers "not mapped". The target check includes the NAMESPACE,
+        # not just the resolved host: a namespaced workspace whose owning
+        # host is offline resolves host=None but still executes remotely
+        # (the executor answers "not mapped"), so the local-map guidance
+        # must not ride it.
         ("workspace_map (live symbol map of the local checkout: ranked "
          "definitions and reference counts; consult it instead of "
          "re-reading whole files)"
-         if host is None else
+         if host is None and remote_mod.parse_ns(workspace) is None else
          "workspace_map (not mapped for remote targets in this version "
          "— read files on the owning host directly)"),
         "get_help (full docs for any tool; call with no argument to list them)",
@@ -4873,14 +4877,18 @@ async def _run_agent_claimed(
     # and the index are consulted every time, and the mid-turn rebuild
     # keeps it (it lives after the fold boundary). Sub-agents never
     # receive it (Q3 ruling) — this is the parent-chat surface only.
+    # #1190: the index where the replayed conversation ends and the TAIL
+    # messages begin (workspace-map fragment, objective, todo, host
+    # connection, skill block) - the mid-turn rebuild keeps the head and
+    # re-appends everything from here. #1428 review: the boundary is set
+    # BEFORE the fragment append - the fragment is transient (never
+    # persisted), so a boundary set after it excluded it from the captured
+    # tail block and a mid-turn fold's rebuild dropped it for the rest of
+    # the turn.
+    _fold_tails_from = len(messages)
     map_fragment = await _workspace_map_fragment(workspace)
     if map_fragment:
         messages.append({"role": "user", "content": map_fragment})
-    # #1190: the index where the replayed conversation ends and the TAIL
-    # messages begin (objective, todo, workspace-map fragment, host
-    # connection, skill block) - the
-    # mid-turn rebuild keeps the head and re-appends everything from here.
-    _fold_tails_from = len(messages)
     # #1230 review: the rebuild reports its NEW boundary through this box -
     # a rebuild replaces ``messages`` wholesale, so the captured index must
     # be refreshed before the next aligned fold slices a prefix from it.
