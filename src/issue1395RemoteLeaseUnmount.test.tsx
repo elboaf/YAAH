@@ -13,11 +13,15 @@ const {
   getRemoteDeviceSnapshot,
   acquireRemoteDeviceLease,
   releaseRemoteDeviceLease,
+  commitRemoteDeviceSnapshot,
+  syncPendingRemoteDeviceCommits,
 } = vi.hoisted(() => ({
   getRemoteDeviceMessages: vi.fn(),
   getRemoteDeviceSnapshot: vi.fn(),
   acquireRemoteDeviceLease: vi.fn(),
   releaseRemoteDeviceLease: vi.fn(),
+  commitRemoteDeviceSnapshot: vi.fn(),
+  syncPendingRemoteDeviceCommits: vi.fn(),
 }))
 
 vi.mock('./api', async (importOriginal) => ({
@@ -26,6 +30,8 @@ vi.mock('./api', async (importOriginal) => ({
   getRemoteDeviceSnapshot,
   acquireRemoteDeviceLease,
   releaseRemoteDeviceLease,
+  commitRemoteDeviceSnapshot,
+  syncPendingRemoteDeviceCommits,
 }))
 
 function snapshotRows(): StoredMessage[] {
@@ -43,6 +49,8 @@ afterEach(() => {
   getRemoteDeviceSnapshot.mockReset()
   acquireRemoteDeviceLease.mockReset()
   releaseRemoteDeviceLease.mockReset()
+  commitRemoteDeviceSnapshot.mockReset()
+  syncPendingRemoteDeviceCommits.mockReset()
 })
 
 describe('#1395 unmount releases the held edit lease', () => {
@@ -102,6 +110,78 @@ describe('#1395 unmount releases the held edit lease', () => {
     // Unmounting afterwards must not release again (the token is gone).
     unmount()
     await act(async () => { await Promise.resolve() })
+    expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
+  })
+
+  it('a lease acquired after unmount is released and edit mode is skipped', async () => {
+    getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: snapshotRows(),
+      revision: 'r:1',
+    })
+    // Acquisition resolves only after the dialog has unmounted.
+    let resolveLease: (value: unknown) => void = () => {}
+    acquireRemoteDeviceLease.mockReturnValue(new Promise((resolve) => { resolveLease = resolve }))
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+
+    const { unmount } = render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
+    )
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    unmount()
+
+    await act(async () => {
+      resolveLease({ ok: true, lease_token: 'lease-late', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120 })
+      await Promise.resolve()
+    })
+
+    await waitFor(() =>
+      expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-late')
+    )
+    expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
+  })
+
+  it('an unmount during an in-flight save does not release the lease before the commit', async () => {
+    getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: snapshotRows(),
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-3', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+    // The commit is still in flight when the dialog unmounts.
+    let resolveCommit: (value: unknown) => void = () => {}
+    commitRemoteDeviceSnapshot.mockReturnValue(new Promise((resolve) => { resolveCommit = resolve }))
+
+    const { unmount } = render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
+    )
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    // Wait for startEditing to settle: the Save button renders disabled
+    // while busy, and a click on a disabled button never fires.
+    fireEvent.click(await screen.findByText('Save changes'))
+    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+
+    // The parent drops the dialog WHILE the save is in flight: the save
+    // owns the lease through its commit, so cleanup must not release it.
+    unmount()
+    await act(async () => { await Promise.resolve() })
+    expect(releaseRemoteDeviceLease).not.toHaveBeenCalled()
+
+    // Save settlement releases the lease exactly once.
+    await act(async () => {
+      resolveCommit({ ok: true, commit_id: 'c1', revision: 'r:2', message_count: 2, replayed: false })
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-3')
+    )
     expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
   })
 })

@@ -3211,9 +3211,26 @@ export function RemoteTranscriptDialog({
   const [editing, setEditing] = useState(false)
   const [leaseToken, setLeaseToken] = useState<string | null>(null)
   // #1395: the token the renewal effect currently considers held - the
-  // unmount cleanup compares against it to avoid a double release.
+  // unmount cleanup compares against it to avoid a double release. The
+  // ref is written SYNCHRONOUSLY at every token change (not on render),
+  // so an unmount between an explicit release and the state commit never
+  // sees a stale token and double-releases (#1395 review, Minor).
   const leaseTokenRef = useRef<string | null>(null)
   leaseTokenRef.current = leaseToken
+  const holdLease = (token: string | null) => {
+    leaseTokenRef.current = token
+    setLeaseToken(token)
+  }
+  // #1395 review (Major): a save in flight owns the lease through its
+  // commit - the unmount cleanup must NOT release it mid-save (the host
+  // rejects a commit whose lease row is already gone); save settlement
+  // releases it once instead.
+  const savingRef = useRef(false)
+  // #1395 review (Minor): acquisition can land AFTER unmount (the promise
+  // outlives the component); without this check the token would strand
+  // until expiry because no effect would ever release it.
+  const mountedRef = useRef(true)
+  useEffect(() => () => { mountedRef.current = false }, [])
   const [revision, setRevision] = useState<string | null>(null)
   const [draftMessages, setDraftMessages] = useState<ChatMessage[] | null>(null)
   // #1386 review (Major): the commit serializes THESE rows, not the
@@ -3277,8 +3294,10 @@ export function RemoteTranscriptDialog({
       // conversation until its expiry. Only release when `token` is still
       // the component's held lease, so a token change or a user-action
       // release (cancel/save already released and cleared it) never
-      // double-releases.
-      if (leaseTokenRef.current === token) {
+      // double-releases. A save in flight owns the lease through its
+      // commit (#1395 review, Major): cleanup skips it and save
+      // settlement releases it once.
+      if (!savingRef.current && leaseTokenRef.current === token) {
         void releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
       }
     }
@@ -3290,8 +3309,15 @@ export function RemoteTranscriptDialog({
     try {
       const snapshot: RemoteSnapshot = await getRemoteDeviceSnapshot(hostId, conversationId)
       const lease = await acquireRemoteDeviceLease(hostId, conversationId, snapshot.revision, `yaah-${Date.now()}`)
+      if (!mountedRef.current) {
+        // #1395 review (Minor): the dialog unmounted while acquisition was
+        // in flight - nobody would ever release this token (the renewal
+        // effect never runs for it), so release it here and skip edit mode.
+        void releaseRemoteDeviceLease(hostId, conversationId, lease.lease_token).catch(() => {})
+        return
+      }
       setRevision(snapshot.revision)
-      setLeaseToken(lease.lease_token)
+      holdLease(lease.lease_token)
       // #1386 review (Major): the raw rows ride alongside the display
       // model - saveEditing serializes the commit from these rows, so
       // buildMessages' coalescing/absorption can never drop stored data.
@@ -3305,7 +3331,7 @@ export function RemoteTranscriptDialog({
 
   const cancelEditing = async () => {
     const token = leaseToken
-    setLeaseToken(null)
+    holdLease(null)
     setEditing(false)
     setDraftMessages(null)
     setRevision(null)
@@ -3315,6 +3341,8 @@ export function RemoteTranscriptDialog({
 
   const saveEditing = async () => {
     if (!leaseToken || !revision || !draftMessages) return
+    const token = leaseToken
+    savingRef.current = true
     setBusy(true)
     setSyncMessage(null)
     try {
@@ -3370,21 +3398,21 @@ export function RemoteTranscriptDialog({
         }
       })
       const result = await commitRemoteDeviceSnapshot(hostId, conversationId, {
-        lease_token: leaseToken, revision, commit_id: commitId,
+        lease_token: token, revision, commit_id: commitId,
         conversation: { ...snapshot.conversation, title }, messages: stored,
       })
       setTranscript(hostId, conversationId, draftMessages)
       setRevision(result.revision)
       setSyncMessage('Changes saved to device.')
-      await releaseRemoteDeviceLease(hostId, conversationId, leaseToken).catch(() => {})
-      setLeaseToken(null)
+      await releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+      holdLease(null)
       setEditing(false)
       setDraftMessages(null)
       setSnapshotRows(null)
     } catch (error) {
       setSyncMessage(`Changes remain pending locally. Retry sync when the device reconnects: ${errorMessage(error)}`)
       void syncPendingRemoteDeviceCommits(hostId, conversationId).catch(() => {})
-    } finally { setBusy(false) }
+    } finally { savingRef.current = false; setBusy(false) }
   }
 
   const renderedMessages = draftMessages ?? messages
