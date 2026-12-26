@@ -460,3 +460,110 @@ def test_remote_manifests_carry_no_stripped_schemas(manifest: str) -> None:
     names = {s["name"] for s in schemas}
     assert not names & stripped, f"{manifest} lists stripped schemas: {names & stripped}"
     assert all(s["bytes"] > 16 for s in schemas), "name-only schema rows"
+
+
+def test_turn_without_model_call_fails_loudly_not_keyerror():
+    """Issue #1401: when the scripted turn ends before the first model
+    call (here: the scripted chat raises ModelError at dispatch, the same
+    shape a straggler DB lock or an early error event produces), the
+    harness must raise a diagnosable ManifestTurnError naming the turn's
+    terminal frame -- never the downstream KeyError: 'tools' the empty
+    capture used to surface in render_local_family's platform-shape
+    filter.
+
+    Injection seam: _drive_turn installs ITS OWN scripted chat over
+    model_client.chat, so patching mc.chat in the test never reaches the
+    loop's dispatch. This test drives the REAL guard helper
+    (_drive_claimed_turn -> _guard_empty_capture) through a real turn
+    whose scripted chat is the boom -- the exact state the #1401 failure
+    left behind: the turn ends at dispatch, captured stays empty, and the
+    guard must name the terminal frame."""
+    import asyncio
+    from pathlib import Path
+
+    from backend.agent import model_client as mc
+
+    pm._ensure_backend()
+    from backend.agent import loop
+    from backend.db.database import (
+        add_message, create_conversation, delete_conversation,
+    )
+
+    async def _boom(*args, **kwargs):
+        raise mc.ModelError("fixture: model call refused before dispatch")
+
+    async def _run() -> dict:
+        captured: dict = {}
+        orig_chat = loop.model_client.chat
+        loop.model_client.chat = _boom
+        cid = None
+        try:
+            workspace = str(Path(pm.LOCAL_WS))
+            Path(workspace).mkdir(parents=True, exist_ok=True)
+            cid = await create_conversation("manifest", workspace=workspace)
+            await add_message(cid, "user", "fixture first user message")
+            await pm._drive_claimed_turn(
+                loop, cid, "fixture user message", workspace,
+                policy=None, captured=captured,
+            )
+        finally:
+            loop.model_client.chat = orig_chat
+            if cid is not None:
+                await delete_conversation(cid)
+        return captured
+
+    with pytest.raises(pm.ManifestTurnError) as excinfo:
+        asyncio.run(_run())
+    text = str(excinfo.value)
+    assert "WITHOUT" in text
+    assert "fixture: model call refused before dispatch" in text
+    assert "KeyError" not in text
+
+
+
+def test_cleanup_failure_does_not_mask_primary_exception(tmp_path, monkeypatch):
+    """CodeRabbit round on #1401: when the cleanup (delete_conversation)
+    fails WHILE a primary exception is already propagating -- the #1401
+    ManifestTurnError -- the primary must stay the top-level error and the
+    cleanup failure must be chained behind it (__cause__), never replace
+    it. Drives the REAL _drive_turn: the guard helper is forced into its
+    exact failure outcome (ManifestTurnError -- the empty-capture state a
+    dispatch boom leaves behind) and delete_conversation raises on
+    cleanup. Everything else in _drive_turn -- the finally, the cleanup,
+    the chaining -- is the real code."""
+    pm._ensure_backend()
+    from backend.db import database as db
+
+    cleanup_exc = RuntimeError(
+        "fixture: BEGIN IMMEDIATE exceeded the busy timeout"
+    )
+
+    async def _locked_delete(cid, *args, **kwargs):
+        raise cleanup_exc
+
+    # _drive_turn does `from backend.db.database import delete_conversation`
+    # INSIDE _run, so patching the source module is what it sees.
+    monkeypatch.setattr(db, "delete_conversation", _locked_delete)
+    # mirror the harness's own redirected roots (conftest precedent)
+    monkeypatch.setattr(pm, "LOCAL_WS", str(tmp_path / "ws"))
+
+    # The primary must come from the turn itself: patch _drive_claimed_turn
+    # to raise ManifestTurnError (the exact guard outcome), keeping the
+    # rest of _drive_turn real -- including the finally and the cleanup.
+    async def _boom_turn(*args, **kwargs):
+        raise pm.ManifestTurnError(
+            "fixture: turn ended WITHOUT a model call "
+            "(terminal frame: fixture: model call refused before dispatch)"
+        )
+
+    monkeypatch.setattr(pm, "_drive_claimed_turn", _boom_turn)
+    with pytest.raises(pm.ManifestTurnError) as excinfo:
+        pm._drive_turn({"kind": "local", "policy": False,
+                        "override": False, "plan": False,
+                        "skills": True, "memory": True})
+    # the diagnostic survived as the top-level error...
+    text = str(excinfo.value)
+    assert "WITHOUT" in text
+    assert "fixture: model call refused before dispatch" in text
+    # ...and the cleanup failure is chained behind it, not on top.
+    assert excinfo.value.__cause__ is cleanup_exc
