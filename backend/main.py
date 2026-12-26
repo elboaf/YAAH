@@ -3120,10 +3120,24 @@ async def api_agents_update(agent_id: str, request: Request):
     existing = await db_get_agent(agent_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="agent not found")
+    # #1378 review (race round 2): the run marker captured at entry -- a
+    # fire that stamps a marker DURING this handler's life (its fire_agent
+    # awaits interleave with this coroutine at every await point) is the
+    # settlement that owns the row's slot; the idle recompute below must
+    # not run against it. updated_at (the old epoch) has second resolution
+    # and cannot see a same-second fire; the marker can.
+    marker_at_entry = scheduler_mod.run_marker(agent_id)
     # #1139: the retired knobs are rejected by extra="forbid" at the parse
     # above (mapped to a 400); a full-record replace leaves their stored
     # (dead) columns untouched.
     stype, spec = scheduler_mod.normalize_schedule(body.schedule_type, body.schedule_spec or {})
+    # #1378: while the agent's chat is mid-run, the busy fire's parked slot
+    # owns next_fire_at (fire_agent postpones it ~60s out; the settle path's
+    # _ensure_future_slot rolls it forward). An edit/pause must not rewrite
+    # it -- the recompute would erase the postpone and hand a paused agent a
+    # fresh future slot it never set. Idle agents keep the recompute: a
+    # schedule edit restarts the clock from now (never immediate).
+    conv_id = existing.get("conversation_id")
     fields = {
         "workspace": body.workspace,
         "name": body.name.strip(),
@@ -3137,13 +3151,94 @@ async def api_agents_update(agent_id: str, request: Request):
         "subagent_model": qualify_model_scope(body.subagent_model.strip()),
         "notify_on_success": int(body.notify_on_success),
         "enabled": int(body.enabled),
-        # A schedule edit restarts the clock from now (never immediate).
-        "next_fire_at": scheduler_mod.compute_next_fire(stype, spec).isoformat(timespec="seconds"),
     }
+    # #1378 review (race round 2): the busy decision is re-checked at the
+    # write site. The claim can release between the entry read and the write
+    # (the bot's race: the handler saw busy, stashed the edit, then the run
+    # released its claim and the handler's write landed as an IDLE one).
+    busy = bool(conv_id and agent_is_running(conv_id))
+    marker_now = scheduler_mod.run_marker(agent_id)
+    fire_owns_row = marker_now is not None and marker_now != marker_at_entry
+    # The stash records whenever a fire owns the row's settlement OR the
+    # chat is busy -- including a marker that was ALREADY present at entry
+    # (the handler entered while a fire was in flight and the fire is still
+    # running: the classic busy-edit shape, now keyed on the marker so a
+    # same-second claim release cannot hide it from the epoch-less check).
+    if (stype, spec) != (
+        existing.get("schedule_type") or "interval",
+        existing.get("schedule_spec") or "{}",
+    ) and (busy or marker_now is not None):
+        # #1378 review: a schedule edit that landed mid-run keeps the busy
+        # postpone's next_fire_at untouched, but the retained slot belongs
+        # to the OLD schedule. Record the edit so settlement's
+        # _ensure_future_slot applies it even while the slot is still
+        # future (rename-only edits keep the old slot, as intended).
+        scheduler_mod.record_busy_schedule_edit(agent_id, stype, spec)
+    # #1378 review (race round 2): the recompute runs only while NO fire
+    # owns the row's settlement (no run marker at all). A marker present at
+    # entry (a fire in flight) or stamped during the handler's awaits means
+    # the fire's park/settle chain owns the slot -- the post-write check and
+    # settlement apply the edited schedule from there.
+    if not busy and marker_now is None:
+        # A schedule edit restarts the clock from now (never immediate).
+        # #1378 review (race round 2): the recompute runs only while NO fire
+        # owns the row's settlement. A fire that stamped its marker DURING
+        # this handler's awaits makes the recompute stale -- the post-write
+        # check below skips the retry-state clear and the fire's settlement
+        # owns the slot from there.
+        fields["next_fire_at"] = scheduler_mod.compute_next_fire(
+            stype, spec
+        ).isoformat(timespec="seconds")
+        scheduler_mod.clear_busy_schedule_edit(agent_id)
     record = await db_update_agent(agent_id, fields)
     if record["name"] != existing["name"] and existing.get("conversation_id"):
         # Keep the pinned chat's title in sync with the agent name.
         await update_conversation(existing["conversation_id"], title=record["name"])
+    # #1378 review (race round): settlement raced this PATCH -- the row's
+    # epoch moved between the entry read and this write. Settlement's roll
+    # may have landed BEFORE the write above (the stale write would then
+    # re-time the row from the schedule this read saw, losing an edit that
+    # landed mid-handler). Re-read and, while the agent is idle, recompute
+    # from the FRESH stored schedule so the latest edit wins; while busy,
+    # the settle path (CAS-guarded roll) owns the slot.
+    # #1378 review (race round 2): a fire stamped its marker DURING this
+    # handler's life (the claim released and re-claimed within the handler's
+    # awaits, or a fire started after the entry read). The handler's idle
+    # recompute above is now stale: the fire's fire_agent parks the slot and
+    # its settlement applies the stored schedule. Undo the stale parts:
+    # restore the stash this handler may have dropped with its idle clear,
+    # and skip the recompute + retry-state clear (the fire owns them).
+    fresh = await db_get_agent(agent_id)
+    marker_now = scheduler_mod.run_marker(agent_id)
+    fire_mid_handler = (
+        marker_now is not None and marker_now != marker_at_entry
+    )
+    if fire_mid_handler:
+        stype_e = existing.get("schedule_type") or "interval"
+        spec_e = existing.get("schedule_spec") or "{}"
+        if (stype, spec) != (stype_e, spec_e):
+            # This handler's edit is live: re-record it so the fire's
+            # settlement applies it (the idle clear above may have dropped
+            # it, and a fire that started before the handler's write never
+            # saw a stash).
+            scheduler_mod.record_busy_schedule_edit(agent_id, stype, spec)
+    elif (
+        fresh is not None
+        and marker_now != marker_at_entry
+        and not (conv_id and agent_is_running(conv_id))
+    ):
+        # No fire owns the row now, but the marker moved during the
+        # handler (a fire stamped AND settled within it): the settle's roll
+        # already applied the stored schedule -- recompute from the FRESH
+        # row so this handler's write cannot re-time it from the stale one.
+        stype_f = fresh.get("schedule_type") or "interval"
+        spec_f = fresh.get("schedule_spec") or "{}"
+        await db_update_agent(agent_id, {
+            "next_fire_at": scheduler_mod.compute_next_fire(
+                stype_f, spec_f
+            ).isoformat(timespec="seconds"),
+        })
+        record = await db_get_agent(agent_id) or record
     # A schedule edit invalidates any parked retry state: the state's
     # scheduled_next belongs to the OLD schedule, and its presence would
     # make the next due tick re-enter as a retry (is_retry=True) and write
@@ -3151,14 +3246,18 @@ async def api_agents_update(agent_id: str, request: Request):
     # while the agent is idle -- settlement treats missing state as a
     # reason to skip that run's retry, so an active run keeps its
     # bookkeeping.
-    conv_id = record.get("conversation_id")
-    if not (conv_id and agent_is_running(conv_id)):
+    if not (conv_id and agent_is_running(conv_id)) and marker_now is None:
+        # #1378 review (race round 2): the idle cleanup runs only while NO
+        # fire owns the row's settlement. clear_retry_state also drops the
+        # busy-edit stash -- clearing it here while a fire's marker is up
+        # (the bot's race: the claim released mid-handler, the fire has not
+        # settled yet) would lose the edit before settlement applies it.
+        # The fire's own settle path pops its retry state and stash.
         scheduler_mod.clear_retry_state(agent_id)
     if existing.get("enabled") and not record.get("enabled"):
         # Pausing a mid-run agent stops that run too: the user unchecking
         # "enabled" expects the agent to go quiet now, not after the current
         # turn winds down (the run settles through its normal cancel path).
-        conv_id = record.get("conversation_id")
         if conv_id and agent_is_running(conv_id):
             scheduler_mod.cancel_agent_run(conv_id)
         # Clear on EVERY pause: during backoff no run is active, yet the
