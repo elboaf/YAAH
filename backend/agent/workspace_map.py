@@ -852,13 +852,17 @@ def _schedule_warm(root) -> None:
 
 
 def _cache_stale(root, cache: dict) -> bool:
-    """Cheap synchronous staleness probe for the fragment path (no HEAD
-    sha, no walk — mtime probe only). Never raises."""
+    """Cheap synchronous staleness probe for the fragment path — an
+    OPTIMISTIC first-pass check only (mtime probe, no HEAD sha, no walk).
+    It can MISS staleness (HEAD moves, new files), which is safe for a
+    prompt fragment: one slightly stale turn costs nothing, and the
+    async twin's off-loop re-check (_needs_rebuild) catches every miss
+    within the same turn. Never raises."""
     try:
         built_at = cache.get("built_at", 0)
         if not built_at:
             return True
-        for f in cache.get("files", [])[:200]:
+        for f in cache.get("files", []):
             try:
                 if (root / f["path"]).stat().st_mtime > built_at:
                     return True
@@ -870,11 +874,11 @@ def _cache_stale(root, cache: dict) -> bool:
 
 
 def fragment_for_prompt(workspace: str) -> str:
-    """The optional prompt fragment: top-level layout + top-ranked
-    symbols, hard-capped at ~FRAGMENT_TOKEN_CAP tokens. OFF by default
-    (Q1 ruling). Sub-agents never receive it (Q3 ruling — this function is
-    only wired into the parent's per-turn appends). Empty string on any
-    failure — optional context must never break a turn."""
+    """Synchronous convenience twin: renders from the loaded cache with
+    the cheap optimistic probe only. The event-loop caller should use
+    ``fragment_for_prompt_async`` — it runs the full off-loop freshness
+    check and refreshes the cache. Empty string on any failure —
+    optional context must never break a turn."""
     if not fragment_enabled():
         return ""
     try:
@@ -893,15 +897,53 @@ def fragment_for_prompt(workspace: str) -> str:
             # Cold prompt build: no blocking build — the fragment simply
             # stays absent THIS turn — but a shared, non-blocking
             # build is scheduled so later turns (and the tool) serve it.
-            # #1428 review: fragment-only usage never warmed the cache
-            # before; the schedule rides the same per-workspace _INFLIGHT
-            # task the tool path uses.
             _schedule_warm(root)
             return ""
-        elif _cache_stale(root, cache):
+        if _cache_stale(root, cache):
             # #1428 review: an existing cache loaded without a freshness
             # check never refreshed for fragment-only usage either.
             _schedule_warm(root)
+        return _render_fragment(cache)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def fragment_for_prompt_async(workspace: str) -> str:
+    """Event-loop twin of ``fragment_for_prompt`` with the FULL freshness
+    check off the loop (#1428 review): the synchronous probe stays only a
+    cheap first pass — the authoritative staleness decision
+    (_needs_rebuild: HEAD sha, EVERY indexed file's mtime, the new-file
+    walk) runs in the thread pool, and a stale cache is refreshed by the
+    shared in-flight rebuild before the fragment renders. Never raises:
+    optional context must never break a turn."""
+    if not fragment_enabled():
+        return ""
+    try:
+        from backend.agent import tools as tools_mod
+        from backend.agent import remote as remote_mod
+
+        root = tools_mod.workspace_root(workspace)
+        if remote_mod.get_remote() is not None:
+            return ""
+        cache = _load_cache(cache_path(str(root)))
+        stale = await asyncio.to_thread(_needs_rebuild, root, cache)
+        if stale:
+            # Cold cache or stale: schedule/await the shared, non-blocking
+            # rebuild. Cold stays absent THIS turn (the build is shared, so
+            # later turns and the tool serve it); a stale cache serves its
+            # loaded bytes while the rebuild refreshes for next time.
+            _schedule_warm(root)
+            if cache is None:
+                return ""
+        return _render_fragment(cache)
+    except Exception:  # noqa: BLE001 — optional context never breaks a turn
+        return ""
+
+
+def _render_fragment(cache: dict) -> str:
+    """Render the prompt fragment from a loaded cache dict. Pure and
+    synchronous — the staleness decision belongs to the callers."""
+    try:
         files = cache.get("files", [])
         if not files:
             return ""
@@ -931,10 +973,7 @@ def fragment_for_prompt(workspace: str) -> str:
             lines.append(line)
         text = "\n".join(lines)
         # #1428 review: the cap binds the FINAL text — the schema and
-        # the test pin ~FRAGMENT_TOKEN_CAP tokens; the old 1.5x
-        # allowance let a fragment between the cap and the allowance
-        # through unchanged, and the truncation branch appended the
-        # ellipsis AFTER the full allowance. Enforce the cap on the
+        # the test pin ~FRAGMENT_TOKEN_CAP tokens. Enforce the cap on the
         # final text, marker included.
         cap_chars = FRAGMENT_TOKEN_CAP * _CHARS_PER_TOKEN
         if len(text) > cap_chars:

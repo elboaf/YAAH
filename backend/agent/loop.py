@@ -812,14 +812,20 @@ def _memory_notes(workspace: str) -> str:
         return ""
 
 
-def _workspace_map_fragment(workspace: str) -> str:
+async def _workspace_map_fragment(workspace: str) -> str:
     """#1353: the optional workspace-map prompt fragment. OFF by default
     (config workspace_map.fragment_enabled); empty string on any error —
-    optional context must never break a turn."""
+    optional context must never break a turn.
+
+    #1428 review: the async twin — the full freshness check (HEAD sha,
+    every indexed file's mtime, the new-file walk) runs OFF the event
+    loop, and a stale cache is refreshed by the shared background
+    rebuild. The sync probe in workspace_map stays optimistic; this is
+    the authoritative path for the per-turn append."""
     from backend.agent import workspace_map as workspace_map_mod
 
     try:
-        return workspace_map_mod.fragment_for_prompt(workspace)
+        return await workspace_map_mod.fragment_for_prompt_async(workspace)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -4867,7 +4873,7 @@ async def _run_agent_claimed(
     # and the index are consulted every time, and the mid-turn rebuild
     # keeps it (it lives after the fold boundary). Sub-agents never
     # receive it (Q3 ruling) — this is the parent-chat surface only.
-    map_fragment = _workspace_map_fragment(workspace)
+    map_fragment = await _workspace_map_fragment(workspace)
     if map_fragment:
         messages.append({"role": "user", "content": map_fragment})
     # #1190: the index where the replayed conversation ends and the TAIL
