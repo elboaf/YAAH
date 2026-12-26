@@ -1250,21 +1250,31 @@ async def _conversation_columns() -> set[str]:
         return {r[1] for r in await cur.fetchall()}
 
 
-async def delete_conversation(conversation_id: int) -> bool:
-    """Delete a conversation and all its messages (FK cascade)."""
-    async with open_db() as db:
-        # BEGIN IMMEDIATE only when no write transaction is already open: SQLite
-        # refuses a nested BEGIN ("cannot start a transaction within a
-        # transaction"), so callers that hold a shared transaction across the
-        # lease check and their own writes (#1389 agent-delete route) rely on
-        # their open transaction as the write lock instead.
-        if not db.in_transaction:
-            await db.execute("BEGIN IMMEDIATE")
+async def delete_conversation(
+    conversation_id: int, *, db=None
+) -> bool:
+    """Delete a conversation and all its messages (FK cascade).
+
+    ``db`` (#1397) joins a caller's OPEN transaction: the agent-delete
+    route passes its own connection with a BEGIN IMMEDIATE already held,
+    so the lease check and the DELETE land inside that caller's
+    transaction and roll back with it if anything after this point fails.
+    This function must then NOT commit - the caller owns the commit.
+    Without ``db`` the delete is standalone: own connection, own write
+    lock, own commit."""
+    if db is not None:
         await assert_no_active_remote_edit_lease(db, conversation_id)
         cur = await db.execute(
             "DELETE FROM conversations WHERE id = ?", (conversation_id,)
         )
-        await db.commit()
+        return cur.rowcount > 0
+    async with open_db() as own_db:
+        await own_db.execute("BEGIN IMMEDIATE")
+        await assert_no_active_remote_edit_lease(own_db, conversation_id)
+        cur = await own_db.execute(
+            "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        await own_db.commit()
         return cur.rowcount > 0
 
 
@@ -2678,10 +2688,19 @@ async def compare_and_set_next_fire(
         return cur.rowcount > 0
 
 
-async def delete_agent(agent_id: str) -> bool:
-    async with open_db() as db:
+async def delete_agent(agent_id: str, *, db=None) -> bool:
+    """Delete one agent row.
+
+    ``db`` (#1397) runs the DELETE on a caller's open transaction and
+    does NOT commit - the caller owns the commit, so a later failure in
+    the caller's transaction rolls this delete back too. Without ``db``
+    the delete is standalone: own connection, own commit."""
+    if db is not None:
         cur = await db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
-        await db.commit()
+        return cur.rowcount > 0
+    async with open_db() as own_db:
+        cur = await own_db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+        await own_db.commit()
         return cur.rowcount > 0
 
 
