@@ -5609,8 +5609,20 @@ async def api_remote_device_sync_pending(host_id: str, conversation_id: str):
             if not isinstance(exc.detail, dict) or exc.detail.get("code") != "lease_invalid_or_expired":
                 return {"synced": synced, "pending": len(await pending_remote_commits(host_id, conversation_id)), "conflict": exc.detail}
             lease = _proxy_result(await session.proxy("POST", f"/api/remote/conversations/{conversation_id}/lease", json_body={"revision": entry["base_revision"], "holder_id": "pending-sync"}))
-            result = _proxy_result(await session.proxy("POST", f"/api/remote/conversations/{conversation_id}/commit", json_body={"lease_token": lease["lease_token"], "revision": entry["base_revision"], "commit_id": entry["commit_id"], "conversation": entry["conversation"], "messages": entry["messages"]}))
-            await session.proxy("DELETE", f"/api/remote/conversations/{conversation_id}/lease", json_body={"lease_token": lease["lease_token"]})
+            # #1405: the release runs on EVERY exit path. A retry commit
+            # that raises (non-200 host answer via _proxy_result, transport
+            # error via session.proxy) used to skip the release and strand
+            # the pending-sync lease for its full life, refusing every
+            # host-local write on the conversation. A release that itself
+            # fails is swallowed (the lease expires on its own) and must
+            # not mask the original error.
+            try:
+                result = _proxy_result(await session.proxy("POST", f"/api/remote/conversations/{conversation_id}/commit", json_body={"lease_token": lease["lease_token"], "revision": entry["base_revision"], "commit_id": entry["commit_id"], "conversation": entry["conversation"], "messages": entry["messages"]}))
+            finally:
+                try:
+                    await session.proxy("DELETE", f"/api/remote/conversations/{conversation_id}/lease", json_body={"lease_token": lease["lease_token"]})
+                except Exception:
+                    pass
         await acknowledge_remote_commit(host_id, conversation_id, entry["commit_id"], result["revision"])
         synced += 1
     return {"synced": synced, "pending": len(await pending_remote_commits(host_id, conversation_id))}
