@@ -118,6 +118,10 @@ _TOOL_ALIASES: dict[str, tuple[str, ...]] = {
     "create_file": ("create_file",),
     "edit_file": ("edit_file",),
     "search_files": ("search_files",),
+    # #1353/#1428 review: the workspace symbol map is a canonical name -
+    # without this entry a custom agent's `tools: [workspace_map, ...]`
+    # allowlist silently drops it and `disallowedTools` discards it.
+    "workspace_map": ("workspace_map",),
     "bash": ("bash",),
     "powershell": ("powershell",),
     "web_fetch": ("web_fetch",),
@@ -170,6 +174,9 @@ _ALWAYS_EXCLUDED = {
 _EXPLORE_TOOLS = {
     "read_file", "search_files", "web_search", "web_fetch", "view_image",
     "load_skill",
+    # #1428 review: the map is a deterministic static read - explore gets
+    # the tool the parity rule says every surface gets.
+    "workspace_map",
     # The shell stays in explore's set: read-only research routinely needs
     # `git diff` / `git show` / `git log` against refs the working tree
     # does not contain (a PR branch reviewed without checking it out).

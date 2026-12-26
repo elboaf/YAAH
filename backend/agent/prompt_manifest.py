@@ -574,16 +574,6 @@ def _prep_flags(flags: dict) -> None:
     config_mod.save_config({
         "workspace_map": {"fragment_enabled": bool(flags.get("wsmap"))}
     })
-    # #1353: the fragment serves from the map CACHE and never blocks a
-    # turn on a cold build - so a wsmap combo would render an honestly
-    # empty fragment on the first pass. Warm the fixture workspace's cache
-    # here (synchronous, off the render path) so the manifest carries the
-    # fragment's real bytes and its measured token cost.
-    if flags.get("wsmap") and flags["kind"] == "local":
-        from backend.agent import workspace_map as workspace_map_mod
-
-        workspace_map_mod._rebuild_sync(Path(LOCAL_WS))
-
     workspace = (
         REMOTE_WS if flags["kind"] == "remote" else LOCAL_WS
     )
@@ -620,7 +610,21 @@ def _prep_flags(flags: dict) -> None:
             "        return self.other + other\n",
             encoding="utf-8",
         )
+    # #1353: the fragment serves from the map CACHE and never blocks a
+    # turn on a cold build - so a wsmap combo would render an honestly
+    # empty fragment on the first pass. Warm the fixture workspace's cache
+    # here (synchronous, off the render path) so the manifest carries the
+    # fragment's real bytes and its measured token cost. #1428 review:
+    # AFTER fixture_mod.py is written - a standalone first render warmed
+    # an empty workspace and omitted the fragment until a second render.
+    if flags.get("wsmap") and flags["kind"] == "local":
+        from backend.agent import workspace_map as workspace_map_mod
+
+        workspace_map_mod._rebuild_sync(Path(LOCAL_WS))
+
+
     subagents_mod.scan_agents()
+
 
 
 def noop_skill_body(name: str) -> str:
