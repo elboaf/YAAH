@@ -275,23 +275,30 @@ describe('#1395 unmount releases the held edit lease', () => {
     expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
   })
 
-  it('unmounting during an in-flight save keeps renewing the lease until the save settles', async () => {
+  it('unmounting mid-save keeps renewing past the lease window until the commit starts', async () => {
     // Fake timers: the renewal loops are interval-driven (45s); this test
     // advances them instead of waiting real time. Scoped to this test so
     // the other tests keep real timers (waitFor, microtask flushing).
     vi.useFakeTimers()
     getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
-    getRemoteDeviceSnapshot.mockResolvedValue({
-      conversation: { id: 42, title: 'nightly', workspace: null },
-      messages: snapshotRows(),
-      revision: 'r:1',
-    })
+    // #1395 review (Major, follow-up): the save-owned renewal must cover a
+    // snapshot response that outlives the 120s lease window - the save's
+    // snapshot call is deferred past 120s so the commit only STARTS after
+    // the lease would have expired without renewal.
+    getRemoteDeviceSnapshot
+      .mockResolvedValueOnce({
+        conversation: { id: 42, title: 'nightly', workspace: null },
+        messages: snapshotRows(),
+        revision: 'r:1',
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSaveSnapshot = resolve }))
     acquireRemoteDeviceLease.mockResolvedValue({
       ok: true, lease_token: 'lease-6', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
     })
     renewRemoteDeviceLease.mockResolvedValue({ ok: true, expires_at: Date.now() + 120_000 })
     releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
     let resolveCommit: (value: unknown) => void = () => {}
+    let resolveSaveSnapshot: (value: unknown) => void = () => {}
     commitRemoteDeviceSnapshot.mockReturnValue(new Promise((resolve) => { resolveCommit = resolve }))
 
     // With fake timers, advance the clock (default: no tick, just a full
@@ -309,24 +316,37 @@ describe('#1395 unmount releases the held edit lease', () => {
     fireEvent.click(screen.getByText('Edit transcript'))
     await flush()
     fireEvent.click(screen.getByText('Save changes'))
+    // The save's snapshot request is still pending - the commit has NOT
+    // started. Unmount now: the cleanup hands the lease to the save-owned
+    // renewal loop.
+    unmount()
+    await flush()
+    expect(commitRemoteDeviceSnapshot).not.toHaveBeenCalled()
+
+    // Advance past the FULL 120s lease window while the snapshot response
+    // is still pending: a one-shot renewal at unmount would have expired by
+    // now and the host rejects a late commit with lease_invalid_or_expired.
+    // The save-owned loop must have kept renewing the whole window.
+    await flush(120_000)
+    expect(commitRemoteDeviceSnapshot).not.toHaveBeenCalled()
+    expect(renewRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
+    const renewalsDuringWindow = renewRemoteDeviceLease.mock.calls.length
+    expect(renewalsDuringWindow).toBeGreaterThan(1)
+
+    // The slow snapshot finally answers (revision unchanged), so the commit
+    // starts on the still-renewed lease.
+    await act(async () => {
+      resolveSaveSnapshot({
+        conversation: { id: 42, title: 'nightly', workspace: null },
+        messages: snapshotRows(),
+        revision: 'r:1',
+      })
+      await Promise.resolve()
+    })
     await flush()
     expect(commitRemoteDeviceSnapshot).toHaveBeenCalled()
 
-    // The component's renewal loop dies with the unmount; the cleanup must
-    // hand the lease to the save-owned renewal loop so a long save keeps
-    // renewing it until the commit settles.
-    unmount()
-    await flush()
-    expect(renewRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
-    const renewalsBeforeSettle = renewRemoteDeviceLease.mock.calls.length
-
-    // Time passes while the save is still in flight: the save-owned loop
-    // must keep renewing (the old one-shot renewal expired 120s in and the
-    // host rejected the commit).
-    await flush(45_000)
-    expect(renewRemoteDeviceLease.mock.calls.length).toBeGreaterThan(renewalsBeforeSettle)
-    expect(renewRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
-
+    // Settlement releases the lease once and stops the loop.
     await act(async () => {
       resolveCommit({ ok: true, commit_id: 'c1', revision: 'r:2', message_count: 2, replayed: false })
       await Promise.resolve()
