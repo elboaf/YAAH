@@ -246,6 +246,32 @@ def test_remote_workspace_not_mapped():
     assert "remote workspaces are not mapped" in result.get("info", "")
 
 
+def test_legacy_remote_target_not_mapped(repo, monkeypatch):
+    """#1428 review: with an active LEGACY connection and an unnamespaced
+    workspace, the file tools forward to the host — the map must answer
+    the same unsupported response instead of mapping the client's own
+    directory, and the prompt fragment must stay empty (no client cache
+    bytes ride the remote prompt)."""
+    from backend.agent import remote as remote_mod
+
+    class _StubHost:
+        host_id = "stub-legacy"
+        windows = True
+
+    monkeypatch.setattr(
+        remote_mod, "get_remote", lambda host_id=None: _StubHost()
+    )
+    result = asyncio.run(wm.workspace_map(str(repo), pattern="Scheduler"))
+    assert "remote workspaces are not mapped" in result.get("info", "")
+    assert "files" not in result
+    # The fragment path honours the same target decision.
+    from backend.agent import config as config_mod
+
+    config_mod.save_config({"workspace_map": {"fragment_enabled": True}})
+    asyncio.run(wm.get_map(str(repo)))  # warm the client cache
+    assert wm.fragment_for_prompt(str(repo)) == ""
+
+
 def test_cache_lives_outside_checkout(repo):
     path = wm.cache_path(str(repo))
     assert repo not in path.parents

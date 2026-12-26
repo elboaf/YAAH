@@ -1096,9 +1096,16 @@ def _default_system_prompt(workspace: str = "") -> str:
         "search_files",
         # #1353: the workspace symbol map (registered on every host; not
         # in REMOTE_TOOLS — a remote target's executor answers honestly).
-        "workspace_map (live symbol map of the checkout: ranked "
-        "definitions and reference counts; consult it instead of "
-        "re-reading whole files)",
+        # Target-aware guidance (#1428 review): while the turn executes on
+        # a remote host the map is not mapped there in v1 — the prose must
+        # say so instead of pointing a remote session at a lookup that only
+        # answers "not mapped".
+        ("workspace_map (live symbol map of the local checkout: ranked "
+         "definitions and reference counts; consult it instead of "
+         "re-reading whole files)"
+         if host is None else
+         "workspace_map (not mapped for remote targets in this version "
+         "— read files on the owning host directly)"),
         "get_help (full docs for any tool; call with no argument to list them)",
         "spawn_agent (delegate self-contained work to a sub-agent; see the "
         "sub-agents index below)",

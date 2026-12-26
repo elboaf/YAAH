@@ -505,6 +505,14 @@ async def get_map(workspace: str, rebuild: bool = False) -> tuple[dict, bool]:
         # v1 boundary: a remote workspace's map question belongs to the
         # remote host's checkout; no second cache across the exec channel.
         return ({"remote": True}, False)
+    if remote_mod.get_remote() is not None:
+        # #1428 review: the LEGACY route. With an active legacy connection
+        # and an unnamespaced workspace, execute_tool forwards the ordinary
+        # file tools to that host — the same target decision the file
+        # tools make. Mapping the client's own directory (or its home for
+        # an empty workspace) would answer a remote question with client
+        # bytes; the honest answer is the same unsupported one.
+        return ({"remote": True}, False)
     from backend.agent import tools as tools_mod
 
     root = tools_mod.workspace_root(workspace)
@@ -670,6 +678,13 @@ def fragment_for_prompt(workspace: str) -> str:
         from backend.agent import tools as tools_mod
 
         root = tools_mod.workspace_root(workspace)
+        from backend.agent import remote as remote_mod
+
+        # #1428 review: the same target decision as the file tools — an
+        # unnamespaced workspace with an active legacy connection executes
+        # remotely, so the client cache must not ride the remote prompt.
+        if remote_mod.get_remote() is not None:
+            return ""
         cache = _load_cache(cache_path(str(root)))
         if cache is None:
             # Cold prompt build: no blocking build — the fragment simply
