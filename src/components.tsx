@@ -753,6 +753,57 @@ function ToolChip({ tc }: { tc: TickerToolCall }) {
   )
 }
 
+// ---- in-flight save lease renewal -------------------------------------------
+// #1395 review (Major, follow-up): a save can outlive the dialog's mounted
+// renewal loop (the component unmounts mid-save, or the effect's 45s timer
+// dies with it) while the host's proxy timeout lets a commit run up to 360s.
+// A lease renewed once at unmount expires 120s in, and the host rejects the
+// commit (lease_invalid_or_expired). The renewal therefore lives OUTSIDE the
+// component: an in-flight save owns a module-level renewal loop that keeps
+// renewing its held token until the save settles (success or failure). Keyed
+// per conversation so two dialogs can never renew each other's token.
+
+interface SaveLeaseRenewal {
+  hostId: string
+  conversationId: string
+  token: string
+  timer: ReturnType<typeof setInterval> | null
+}
+
+const saveLeaseRenewals = new Map<string, SaveLeaseRenewal>()
+
+const saveLeaseKey = (hostId: string, conversationId: string) =>
+  `${hostId}\u0000${conversationId}`
+
+function startSaveLeaseRenewal(
+  hostId: string, conversationId: string, token: string,
+) {
+  const key = saveLeaseKey(hostId, conversationId)
+  const existing = saveLeaseRenewals.get(key)
+  if (existing) {
+    // Same save re-entered (or the effect replayed): just track the token.
+    existing.token = token
+    return
+  }
+  const renewal: SaveLeaseRenewal = { hostId, conversationId, token, timer: null }
+  // Renew immediately (the lease was just acquired or handed
+  // over at unmount), then every 45s until the save settles.
+  void renewRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+  renewal.timer = setInterval(() => {
+    void renewRemoteDeviceLease(hostId, conversationId, renewal.token)
+      .catch(() => {})
+  }, 45_000)
+  saveLeaseRenewals.set(key, renewal)
+}
+
+function stopSaveLeaseRenewal(hostId: string, conversationId: string) {
+  const key = saveLeaseKey(hostId, conversationId)
+  const existing = saveLeaseRenewals.get(key)
+  if (!existing) return
+  if (existing.timer !== null) clearInterval(existing.timer)
+  saveLeaseRenewals.delete(key)
+}
+
 // ---- liveness clock --------------------------------------------------------
 // One shared 100ms interval for every elapsed counter on screen. The timer
 // exists only while at least one subscriber is mounted, so a settled UI
@@ -3210,6 +3261,34 @@ export function RemoteTranscriptDialog({
   const [retry, setRetry] = useState(0)
   const [editing, setEditing] = useState(false)
   const [leaseToken, setLeaseToken] = useState<string | null>(null)
+  // #1395: the token the renewal effect currently considers held - the
+  // unmount cleanup compares against it to avoid a double release. The
+  // ref is written SYNCHRONOUSLY at every token change (not on render),
+  // so an unmount between an explicit release and the state commit never
+  // sees a stale token and double-releases (#1395 review, Minor).
+  const leaseTokenRef = useRef<string | null>(null)
+  leaseTokenRef.current = leaseToken
+  const holdLease = (token: string | null) => {
+    leaseTokenRef.current = token
+    setLeaseToken(token)
+  }
+  // #1395 review (Major): a save in flight owns the lease through its
+  // commit - the unmount cleanup must NOT release it mid-save (the host
+  // rejects a commit whose lease row is already gone); save settlement
+  // releases it once instead.
+  const savingRef = useRef(false)
+  // #1395 review (Minor): acquisition can land AFTER unmount (the promise
+  // outlives the component); without this check the token would strand
+  // until expiry because no effect would ever release it. Setup RESETS the
+  // ref to true so a React.StrictMode dev remount (effect cleanup + setup
+  // replay) does not leave the component permanently marked unmounted -
+  // otherwise a lease acquired on the second mount would be released
+  // immediately and editing would never start.
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const [revision, setRevision] = useState<string | null>(null)
   const [draftMessages, setDraftMessages] = useState<ChatMessage[] | null>(null)
   // #1386 review (Major): the commit serializes THESE rows, not the
@@ -3254,17 +3333,49 @@ export function RemoteTranscriptDialog({
   }, [hostId, conversationId, retry, setTranscript])
 
   useEffect(() => {
-    if (!leaseToken) return
-    const timer = window.setInterval(() => {
-      void renewRemoteDeviceLease(hostId, conversationId, leaseToken).catch((error) => {
+    const token = leaseToken
+    if (!token) return
+    const renew = () => {
+      void renewRemoteDeviceLease(hostId, conversationId, token).catch((error) => {
         setLeaseToken(null)
         setEditing(false)
         setDraftMessages(null)
         setSnapshotRows(null)
         setSyncMessage(`Edit lease lost: ${errorMessage(error)}`)
       })
-    }, 45_000)
-    return () => window.clearInterval(timer)
+    }
+    const timer = window.setInterval(renew, 45_000)
+    // #1395 review (Major, follow-up): a long save stops the component's
+    // renewal loop once it unmounts, and a lease that expires mid-save is
+    // rejected by the host's commit (lease_invalid_or_expired) - the host's
+    // proxy timeout lets a commit run up to 360s while a renewal only buys
+    // 120s. An unmount during an in-flight save therefore hands the lease
+    // to a module-level renewal loop (startSaveLeaseRenewal) that keeps
+    // renewing the held token until the save settles; the save's settlement
+    // stops it. The renewal responses are deliberately not consumed: if the
+    // lease is already gone, the host rejects the commit and the save's
+    // failure path takes over.
+    return () => {
+      window.clearInterval(timer)
+      // A save in flight owns the lease through its commit: hand it to the
+      // save-owned renewal loop so a long save keeps its lease even though
+      // this component's interval just died with the unmount.
+      if (savingRef.current && leaseTokenRef.current === token) {
+        startSaveLeaseRenewal(hostId, conversationId, token)
+      }
+      // #1395: release on unmount - a parent-driven close (the dialog is
+      // dropped without onClose) must release the held lease exactly like
+      // Cancel edit, or the lease strands every host-local write on the
+      // conversation until its expiry. Only release when `token` is still
+      // the component's held lease, so a token change or a user-action
+      // release (cancel/save already released and cleared it) never
+      // double-releases. A save in flight owns the lease through its
+      // commit (#1395 review, Major): cleanup skips it and save
+      // settlement releases it once.
+      if (!savingRef.current && leaseTokenRef.current === token) {
+        void releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+      }
+    }
   }, [hostId, conversationId, leaseToken])
 
   const startEditing = async () => {
@@ -3273,8 +3384,15 @@ export function RemoteTranscriptDialog({
     try {
       const snapshot: RemoteSnapshot = await getRemoteDeviceSnapshot(hostId, conversationId)
       const lease = await acquireRemoteDeviceLease(hostId, conversationId, snapshot.revision, `yaah-${Date.now()}`)
+      if (!mountedRef.current) {
+        // #1395 review (Minor): the dialog unmounted while acquisition was
+        // in flight - nobody would ever release this token (the renewal
+        // effect never runs for it), so release it here and skip edit mode.
+        void releaseRemoteDeviceLease(hostId, conversationId, lease.lease_token).catch(() => {})
+        return
+      }
       setRevision(snapshot.revision)
-      setLeaseToken(lease.lease_token)
+      holdLease(lease.lease_token)
       // #1386 review (Major): the raw rows ride alongside the display
       // model - saveEditing serializes the commit from these rows, so
       // buildMessages' coalescing/absorption can never drop stored data.
@@ -3287,8 +3405,14 @@ export function RemoteTranscriptDialog({
   }
 
   const cancelEditing = async () => {
+    // #1395 review (Major, follow-up): Cancel edit / the dialog Close
+    // button stay clickable while a save is in flight (only busy disables
+    // the Edit/Cancel/Save buttons). Releasing the lease now would make
+    // the in-flight commit fail with a stale token - the save owns the
+    // lease through its settlement and releases it once there.
+    if (savingRef.current) return
     const token = leaseToken
-    setLeaseToken(null)
+    holdLease(null)
     setEditing(false)
     setDraftMessages(null)
     setRevision(null)
@@ -3298,6 +3422,12 @@ export function RemoteTranscriptDialog({
 
   const saveEditing = async () => {
     if (!leaseToken || !revision || !draftMessages) return
+    const token = leaseToken
+    savingRef.current = true
+    // #1395 review (Major, follow-up): the save-owned renewal loop covers
+    // the whole save window, mounted or not - an unmount mid-save hands the
+    // lease over instead of renewing it once (see startSaveLeaseRenewal).
+    startSaveLeaseRenewal(hostId, conversationId, token)
     setBusy(true)
     setSyncMessage(null)
     try {
@@ -3353,21 +3483,32 @@ export function RemoteTranscriptDialog({
         }
       })
       const result = await commitRemoteDeviceSnapshot(hostId, conversationId, {
-        lease_token: leaseToken, revision, commit_id: commitId,
+        lease_token: token, revision, commit_id: commitId,
         conversation: { ...snapshot.conversation, title }, messages: stored,
       })
       setTranscript(hostId, conversationId, draftMessages)
       setRevision(result.revision)
       setSyncMessage('Changes saved to device.')
-      await releaseRemoteDeviceLease(hostId, conversationId, leaseToken).catch(() => {})
-      setLeaseToken(null)
+      await releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+      holdLease(null)
       setEditing(false)
       setDraftMessages(null)
       setSnapshotRows(null)
+      // The commit landed: the save-owned renewal loop's job is done.
+      stopSaveLeaseRenewal(hostId, conversationId)
     } catch (error) {
+      // #1395 review (Major, follow-up): the failed commit never landed, so
+      // the held token is no longer needed. Release it here (best effort -
+      // the host tolerates an already-expired release) or the lease strands
+      // host-local writes until expiry: the unmount cleanup has already
+      // skipped it once for the in-flight save, and this is the settlement.
+      void releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
       setSyncMessage(`Changes remain pending locally. Retry sync when the device reconnects: ${errorMessage(error)}`)
       void syncPendingRemoteDeviceCommits(hostId, conversationId).catch(() => {})
-    } finally { setBusy(false) }
+      // The failed commit never landed: the held token is dead weight and
+      // the save-owned renewal loop must not keep renewing it.
+      stopSaveLeaseRenewal(hostId, conversationId)
+    } finally { savingRef.current = false; setBusy(false) }
   }
 
   const renderedMessages = draftMessages ?? messages
