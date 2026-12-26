@@ -2066,6 +2066,12 @@ def purge_conversation_state(conversation_id: int,
             # the run adopts it and reads it set at its next boundary.
             marshal_shared(cid, reserved_ev.set)
         cancel_agent(cid)
+    # #1412: the pre-admission stop marker. A Stop on an idle chat (no
+    # live run) leaves it set, and the run lifecycle that normally pops it
+    # never runs for a deleted conversation - a rowid-reused id would
+    # otherwise self-cancel its first run. Discarded LAST: the
+    # cancel_live_run block's cancel_agent fallback re-adds the marker.
+    _pre_admission_stops.discard(cid)
 
 
 def enqueue_message(

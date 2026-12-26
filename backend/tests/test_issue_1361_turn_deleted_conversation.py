@@ -45,6 +45,7 @@ def _clean_registries():
             loop_mod._reserved_cancel_events.pop(cid, None)
             loop_mod._handoff_custody.pop(cid, None)
             loop_mod._server_runs.pop(cid, None)
+            loop_mod._pre_admission_stops.discard(cid)
             detached_mod._convs.pop(cid, None)
             with detached_mod._lock:
                 for key in [k for k in detached_mod._notified if k[0] in ids]:
@@ -239,9 +240,29 @@ async def test_delete_signals_the_reserved_cancel_event(_clean_registries):
 
     assert reserved.is_set()
     assert cid not in loop_mod._reserved_cancel_events
-    # The pre-admission marker is the fallback backstop for a run whose
-    # reservation never existed (cancel_agent's last resort).
+    # The delete's cancel_agent fallback may add the pre-admission marker
+    # (no reservation existed for a non-running chat); the purge must then
+    # drop it again (#1412) - pinned in test_purge_drops_pre_admission_stop_marker.
+    assert cid not in loop_mod._pre_admission_stops
+
+
+async def test_purge_drops_pre_admission_stop_marker(_clean_registries):
+    """#1412: a Stop on an idle chat (no live run) sets the pre-admission
+    marker via cancel_agent's last-resort fallback. Deleting that chat must
+    not leak the marker: a rowid-reused conversation's first run would read
+    it at the #1222 pre-admission check and cancel itself before step one."""
+    cid = await create_conversation("1412-stale-stop")
+    loop_mod.cancel_agent(cid)
     assert cid in loop_mod._pre_admission_stops
+
+    assert await delete_conversation(cid)
+    loop_mod.purge_conversation_state(cid, cancel_live_run=True)
+
+    assert cid not in loop_mod._pre_admission_stops
+    # Also covered by the agent-delete path (cancel_live_run=False).
+    loop_mod._pre_admission_stops.add(cid)
+    loop_mod.purge_conversation_state(cid)
+    assert cid not in loop_mod._pre_admission_stops
 
 
 async def test_delete_conversation_route_clears_pinned_agent_retry_state(_clean_registries):
