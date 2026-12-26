@@ -262,6 +262,16 @@ def _definitions_tree_sitter(text: str, lang_name: str) -> list[dict] | None:
             return ""
 
         def _name(node):
+            # #1428 review: declaration-specific name fields first.
+            # TS class/interface names are type_identifier nodes — the
+            # identifier-only scan dropped them; and for an assigned
+            # arrow function ('const Scheduler = (job) => job') the
+            # first identifier child is the BODY parameter, not the
+            # declared name — the enclosing variable declarator carries it.
+            for field in ("name", "type"):
+                child = node.child_by_field_name(field)
+                if child is not None:
+                    return child.text.decode("utf-8", errors="replace")
             for child in node.children:
                 if child.type == "identifier":
                     return child.text.decode("utf-8", errors="replace")
@@ -269,11 +279,23 @@ def _definitions_tree_sitter(text: str, lang_name: str) -> list[dict] | None:
 
         stack = list(tree.root_node.children)
         lines = text.splitlines()
+
+        def _arrow_name(node):
+            # #1428 review: 'const Scheduler = (job) => ...' names the
+            # declaration through the variable declarator, not the
+            # arrow body.
+            parent = node.parent
+            if parent is not None and parent.type == "variable_declarator":
+                return _name(parent)
+            return None
+
         while stack:
             node = stack.pop()
             kind = _kind(node)
             if kind:
                 name = _name(node)
+                if not name and node.type == "arrow_function":
+                    name = _arrow_name(node)
                 if name:
                     start = node.start_point[0]
                     sig = ""
