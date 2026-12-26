@@ -293,9 +293,17 @@ def _definitions_tree_sitter(text: str, lang_name: str) -> list[dict] | None:
             node = stack.pop()
             kind = _kind(node)
             if kind:
-                name = _name(node)
-                if not name and node.type == "arrow_function":
+                # #1428 review: an arrow function's declared name lives on
+                # the enclosing variable declarator ('const Scheduler =
+                # (job) => ...'). The generic _name scan finds the BODY
+                # parameter ('job') first - an identifier child - and the
+                # declarator path never ran. Arrow functions name ONLY
+                # through the declarator; a genuinely anonymous arrow has
+                # no declaration name to find.
+                if node.type == "arrow_function":
                     name = _arrow_name(node)
+                else:
+                    name = _name(node)
                 if name:
                     start = node.start_point[0]
                     sig = ""
@@ -517,18 +525,39 @@ def _dirty_files(root: Path) -> set[str]:
             except ValueError:
                 prefix = ""
         paths: set[str] = set()
-        for entry in out.stdout.decode("utf-8", errors="replace").split("\0"):
-            if not entry:
-                continue
-            # porcelain v1 -z: "XY PATH"; a rename is "XY OLD" NUL "NEW"
-            # (the NEW name is its own entry - no " -> " string split).
-            payload = entry[3:]
+
+        def _inside(payload: str) -> str | None:
+            """Workspace-relative form of a toplevel-relative path, or
+            None when the path is outside the selected workspace."""
             if prefix:
                 if not payload.startswith(prefix):
-                    continue  # outside the selected workspace
+                    return None  # outside the selected workspace
                 payload = payload[len(prefix):]
+            return payload or None
+
+        fields = out.stdout.decode("utf-8", errors="replace").split("\0")
+        i = 0
+        while i < len(fields):
+            entry = fields[i]
+            if not entry:
+                i += 1
+                continue
+            # porcelain v1 -z: "XY PATH". A rename/copy is "XY NEW" NUL
+            # "OLD" - the SOURCE field carries NO "XY " prefix, so slicing
+            # it like a status entry mangles it ("pkg/old.py" -> "/old.py")
+            # and the mangled path never matches the map's keys: the
+            # renamed-away path stayed silently unflagged. Consume the
+            # source field as part of the record (#1428 review).
+            status = entry[:2]
+            payload = _inside(entry[3:])
             if payload:
                 paths.add(payload)
+            if status.startswith(("R", "C")) and i + 1 < len(fields):
+                source = _inside(fields[i + 1])
+                if source:
+                    paths.add(source)
+                i += 1
+            i += 1
         _DIRTY_CACHE[key] = {"at": now, "paths": sorted(paths)}
         return paths
     except Exception:  # noqa: BLE001 — no git: flags omitted, map builds
@@ -785,9 +814,13 @@ def render_tool_result(map_: dict, pattern: str | None,
         if f.get("refs"):
             block += f" [referenced by {f['refs']}]"
         sigs = _sigs_for(f)
+        # #1428 review: the budget measures the SERIALIZED form - JSON
+        # escaping (backslashes, quotes) inflates a signature past its raw
+        # character count, and the raw count let an escape-heavy result
+        # sail over the budget's character cap.
         cost = (
             len(block)
-            + sum(map(len, sigs))
+            + sum(len(json.dumps(s)) for s in sigs)
             + _ENTRY_OVERHEAD_CHARS
         ) // _CHARS_PER_TOKEN
         # #1428 review: the budget binds the FIRST entry too —  an oversized first file no longer rides in for free (its signatures
@@ -801,7 +834,8 @@ def render_tool_result(map_: dict, pattern: str | None,
                 break
             keep = max(1, room - fixed)
             sigs = [s[:keep] for s in sigs[:1]] if sigs else []
-            cost = (len(block) + sum(map(len, sigs))
+            cost = (len(block)
+                    + sum(len(json.dumps(s)) for s in sigs)
                     + _ENTRY_OVERHEAD_CHARS) // _CHARS_PER_TOKEN
             if used + cost > budget:
                 break
@@ -972,12 +1006,15 @@ def _render_fragment(cache: dict) -> str:
             used += cost
             lines.append(line)
         text = "\n".join(lines)
-        # #1428 review: the cap binds the FINAL text — the schema and
-        # the test pin ~FRAGMENT_TOKEN_CAP tokens. Enforce the cap on the
-        # final text, marker included.
-        cap_chars = FRAGMENT_TOKEN_CAP * _CHARS_PER_TOKEN
-        if len(text) > cap_chars:
-            text = text[: cap_chars - 1] + "…"
+        # #1428 review: the cap binds the FINAL text's UTF-8 BYTES, marker
+        # included - the schema and the test pin the byte cap, and a
+        # character slice could still serialize over it (the ellipsis alone
+        # is 3 bytes; non-ASCII names inflate further).
+        cap_bytes = FRAGMENT_TOKEN_CAP * _CHARS_PER_TOKEN
+        if len(text.encode("utf-8")) > cap_bytes:
+            while len(text.encode("utf-8")) > cap_bytes - len("…".encode("utf-8")):
+                text = text[:-1]
+            text += "…"
         return text
     except Exception:  # noqa: BLE001
         return ""
