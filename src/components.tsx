@@ -3228,9 +3228,16 @@ export function RemoteTranscriptDialog({
   const savingRef = useRef(false)
   // #1395 review (Minor): acquisition can land AFTER unmount (the promise
   // outlives the component); without this check the token would strand
-  // until expiry because no effect would ever release it.
+  // until expiry because no effect would ever release it. Setup RESETS the
+  // ref to true so a React.StrictMode dev remount (effect cleanup + setup
+  // replay) does not leave the component permanently marked unmounted -
+  // otherwise a lease acquired on the second mount would be released
+  // immediately and editing would never start.
   const mountedRef = useRef(true)
-  useEffect(() => () => { mountedRef.current = false }, [])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const [revision, setRevision] = useState<string | null>(null)
   const [draftMessages, setDraftMessages] = useState<ChatMessage[] | null>(null)
   // #1386 review (Major): the commit serializes THESE rows, not the
@@ -3277,7 +3284,7 @@ export function RemoteTranscriptDialog({
   useEffect(() => {
     const token = leaseToken
     if (!token) return
-    const timer = window.setInterval(() => {
+    const renew = () => {
       void renewRemoteDeviceLease(hostId, conversationId, token).catch((error) => {
         setLeaseToken(null)
         setEditing(false)
@@ -3285,9 +3292,23 @@ export function RemoteTranscriptDialog({
         setSnapshotRows(null)
         setSyncMessage(`Edit lease lost: ${errorMessage(error)}`)
       })
-    }, 45_000)
+    }
+    const timer = window.setInterval(renew, 45_000)
+    // #1395 review (Major, follow-up): a long save stops the component's
+    // renewal loop once it unmounts, and a lease that expires mid-save is
+    // rejected by the host's commit (lease_invalid_or_expired). Renew the
+    // held lease once more at unmount so an in-flight save keeps its lease
+    // through settlement even if the component is dropped. The renewal
+    // response is deliberately not consumed: if the lease is already gone,
+    // the host rejects the commit and the save's failure path takes over.
+    const renewOnUnmount = () => {
+      if (savingRef.current && leaseTokenRef.current === token) {
+        void renewRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+      }
+    }
     return () => {
       window.clearInterval(timer)
+      renewOnUnmount()
       // #1395: release on unmount - a parent-driven close (the dialog is
       // dropped without onClose) must release the held lease exactly like
       // Cancel edit, or the lease strands every host-local write on the
@@ -3330,6 +3351,12 @@ export function RemoteTranscriptDialog({
   }
 
   const cancelEditing = async () => {
+    // #1395 review (Major, follow-up): Cancel edit / the dialog Close
+    // button stay clickable while a save is in flight (only busy disables
+    // the Edit/Cancel/Save buttons). Releasing the lease now would make
+    // the in-flight commit fail with a stale token - the save owns the
+    // lease through its settlement and releases it once there.
+    if (savingRef.current) return
     const token = leaseToken
     holdLease(null)
     setEditing(false)
@@ -3410,6 +3437,12 @@ export function RemoteTranscriptDialog({
       setDraftMessages(null)
       setSnapshotRows(null)
     } catch (error) {
+      // #1395 review (Major, follow-up): the failed commit never landed, so
+      // the held token is no longer needed. Release it here (best effort -
+      // the host tolerates an already-expired release) or the lease strands
+      // host-local writes until expiry: the unmount cleanup has already
+      // skipped it once for the in-flight save, and this is the settlement.
+      void releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
       setSyncMessage(`Changes remain pending locally. Retry sync when the device reconnects: ${errorMessage(error)}`)
       void syncPendingRemoteDeviceCommits(hostId, conversationId).catch(() => {})
     } finally { savingRef.current = false; setBusy(false) }

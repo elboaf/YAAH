@@ -3,8 +3,9 @@
 // dropped without onClose) previously stranded the lease for up to 120s,
 // refusing every host-local write on the conversation. Also pins that the
 // user-action release paths (Cancel edit) release exactly once.
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import React from 'react'
 import { RemoteTranscriptDialog } from './components'
 import type { StoredMessage } from './api'
 
@@ -12,6 +13,7 @@ const {
   getRemoteDeviceMessages,
   getRemoteDeviceSnapshot,
   acquireRemoteDeviceLease,
+  renewRemoteDeviceLease,
   releaseRemoteDeviceLease,
   commitRemoteDeviceSnapshot,
   syncPendingRemoteDeviceCommits,
@@ -19,6 +21,7 @@ const {
   getRemoteDeviceMessages: vi.fn(),
   getRemoteDeviceSnapshot: vi.fn(),
   acquireRemoteDeviceLease: vi.fn(),
+  renewRemoteDeviceLease: vi.fn(),
   releaseRemoteDeviceLease: vi.fn(),
   commitRemoteDeviceSnapshot: vi.fn(),
   syncPendingRemoteDeviceCommits: vi.fn(),
@@ -29,6 +32,7 @@ vi.mock('./api', async (importOriginal) => ({
   getRemoteDeviceMessages,
   getRemoteDeviceSnapshot,
   acquireRemoteDeviceLease,
+  renewRemoteDeviceLease,
   releaseRemoteDeviceLease,
   commitRemoteDeviceSnapshot,
   syncPendingRemoteDeviceCommits,
@@ -43,14 +47,22 @@ function snapshotRows(): StoredMessage[] {
   ]
 }
 
+beforeEach(() => {
+  // Default: renewal succeeds. Tests that care about renewal set
+  // their own mock (or reject).
+  renewRemoteDeviceLease.mockResolvedValue({ ok: true })
+})
+
 afterEach(() => {
   cleanup()
   getRemoteDeviceMessages.mockReset()
   getRemoteDeviceSnapshot.mockReset()
   acquireRemoteDeviceLease.mockReset()
+  renewRemoteDeviceLease.mockReset()
   releaseRemoteDeviceLease.mockReset()
   commitRemoteDeviceSnapshot.mockReset()
   syncPendingRemoteDeviceCommits.mockReset()
+  syncPendingRemoteDeviceCommits.mockResolvedValue({ synced: 0, pending: 0 })
 })
 
 describe('#1395 unmount releases the held edit lease', () => {
@@ -184,4 +196,148 @@ describe('#1395 unmount releases the held edit lease', () => {
     )
     expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
   })
+  it('Close during an in-flight save does not release the lease (Cancel is a no-op while saving)', async () => {
+    getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: snapshotRows(),
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-4', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+    let resolveCommit: (value: unknown) => void = () => {}
+    commitRemoteDeviceSnapshot.mockReturnValue(new Promise((resolve) => { resolveCommit = resolve }))
+
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
+    )
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    fireEvent.click(await screen.findByText('Save changes'))
+    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+
+    // While the save is in flight the user hits Cancel edit and the Close
+    // button (both still enabled). Neither may release the lease the save
+    // owns through its commit.
+    fireEvent.click(screen.getByText('Cancel edit'))
+    fireEvent.click(screen.getByLabelText('Close remote transcript'))
+    await act(async () => { await Promise.resolve() })
+    expect(releaseRemoteDeviceLease).not.toHaveBeenCalled()
+
+    // Save settlement releases the lease exactly once.
+    await act(async () => {
+      resolveCommit({ ok: true, commit_id: 'c1', revision: 'r:2', message_count: 2, replayed: false })
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-4')
+    )
+    expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
+  })
+
+  it('a failed save releases the lease even when the dialog has unmounted', async () => {
+    getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: snapshotRows(),
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-5', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+    // The commit fails (host unreachable / lease lost mid-save).
+    let rejectCommit: (reason: unknown) => void = () => {}
+    commitRemoteDeviceSnapshot.mockReturnValue(new Promise((_resolve, reject) => { rejectCommit = reject }))
+
+    const { unmount } = render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
+    )
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    fireEvent.click(await screen.findByText('Save changes'))
+    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+
+    // Unmount mid-save: cleanup skips the release (the save owns it), so
+    // the save's failure path must be the one that releases the lease.
+    unmount()
+
+    await act(async () => {
+      rejectCommit(new Error('host unreachable'))
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-5')
+    )
+    expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
+  })
+
+  it('unmounting during an in-flight save renews the lease once so it survives the commit', async () => {
+    getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: snapshotRows(),
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-6', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    renewRemoteDeviceLease.mockResolvedValue({ ok: true, expires_at: Date.now() + 120_000 })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+    let resolveCommit: (value: unknown) => void = () => {}
+    commitRemoteDeviceSnapshot.mockReturnValue(new Promise((resolve) => { resolveCommit = resolve }))
+
+    const { unmount } = render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
+    )
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    fireEvent.click(await screen.findByText('Save changes'))
+    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+
+    // The component's renewal loop dies with the unmount; the cleanup must
+    // renew the held lease once more so a long save does not lose it.
+    unmount()
+    await act(async () => { await Promise.resolve() })
+    expect(renewRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
+
+    await act(async () => {
+      resolveCommit({ ok: true, commit_id: 'c1', revision: 'r:2', message_count: 2, replayed: false })
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
+    )
+    expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
+  })
+
+  it('a StrictMode remount does not mark the component unmounted: editing still starts', async () => {
+    getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: snapshotRows(),
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-7', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+
+    // StrictMode replays every effect (cleanup + setup) at mount - the
+    // mounted ref must be RESET by setup, or a lease acquired on the real
+    // mount would be treated as post-unmount and released immediately.
+    render(
+      <React.StrictMode>
+        <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
+      </React.StrictMode>
+    )
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    // Edit mode starts and the lease is held: no release was sent.
+    fireEvent.click(await screen.findByText('Save changes'))
+    expect(releaseRemoteDeviceLease).not.toHaveBeenCalled()
+  })
+
 })
