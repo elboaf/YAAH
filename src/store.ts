@@ -2427,11 +2427,17 @@ export function buildMessages(
       pooledRows.set(open, [{ rowId: r.id, offset: 0 }])
       return
     }
-    const base = open.content.length
-    open.content = open.content ? `${open.content}\n${r.content}` : r.content
+    // #1386 review (round 7): the offset is decided BEFORE the join, not
+    // after - an empty open row joined with a non-empty emission inserts no
+    // separator, so the emission starts at 0, not 1. (Post-join, an
+    // 'empty' open row looks non-empty and would record a phantom offset,
+    // and the edit split would then shift a character between rows.)
+    const hadContent = open.content !== ''
+    const offset = hadContent ? open.content.length + 1 : 0
+    open.content = hadContent ? `${open.content}\n${r.content}` : r.content
     // #1386 review: a joined emission's text starts after the separator
     // - record it for the edit write-back split.
-    pooledRows.get(open)?.push({ rowId: r.id, offset: open.content ? base + 1 : 0 })
+    pooledRows.get(open)?.push({ rowId: r.id, offset })
     // #226: coalescing keeps the LAST emission's briefing — the voice's
     // final word for the block.
     if (r.say) {
@@ -2439,7 +2445,7 @@ export function buildMessages(
       open.sayIsFallback = r.say_is_fallback === 1 ? true : r.say_is_fallback === 0 ? false : null
     }
     if (calls?.length) {
-      const at = open.content ? base + 1 + (r.content ?? '').length : base
+      const at = open.content ? offset + (r.content ?? '').length : offset
       open.toolCalls = [
         ...(open.toolCalls ?? []),
         ...calls.map((c) => ({ ...c, contentOffset: at })),

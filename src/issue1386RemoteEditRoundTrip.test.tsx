@@ -119,6 +119,53 @@ describe('#1386 remote transcript edit round-trips structured columns', () => {
     // The edit only changed content: unedited drafts commit the same content.
     expect(fire.content).toBe(FIRE_PROMPT)
   })
+
+  // #1386 review (round 7): an empty-content assistant tool-call row
+  // followed by a non-empty emission. The join inserts NO separator, so the
+  // second row's offset is 0 - the block text is the emission itself and an
+  // unedited save must commit both rows byte-identical (no character shift).
+  it('saveEditing splits pooled emissions correctly when the first row is empty', async () => {
+    const rows: StoredMessage[] = [
+      { id: 301, role: 'assistant' as const, content: '',
+        images: [], tool_call_id: null, sub_agent_transcript: null,
+        tool_calls: [{ id: 'tcB', type: 'function' as const, function: { name: 'bash', arguments: '{"cmd":"ls"}' } }] },
+      { id: 302, role: 'tool' as const, content: '"out"',
+        images: [], tool_call_id: 'tcB',
+        tool_calls: [{ id: 'tcB', type: 'function' as const, function: { name: 'bash', arguments: '{"cmd":"ls"}' } }],
+        duration_ms: 77, sub_agent_transcript: null },
+      { id: 303, role: 'assistant' as const, content: 'Done.',
+        images: [], tool_call_id: null, say: null, sub_agent_transcript: null, tool_calls: null },
+    ]
+    getRemoteDeviceMessages.mockResolvedValue(rows)
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: rows,
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-5', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    commitRemoteDeviceSnapshot.mockResolvedValue({
+      ok: true, commit_id: 'c5', revision: 'r:2', message_count: 3, replayed: false,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+
+    render(<RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />)
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    // The display block coalesces 301+303 and absorbs 302: the block text is
+    // exactly 'Done.' (the empty row contributes nothing, no separator).
+    const save = await screen.findByText('Save changes')
+    await act(async () => { fireEvent.click(save) })
+
+    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+    const body = commitRemoteDeviceSnapshot.mock.calls[0][2]
+    expect(body.messages).toHaveLength(3)
+    // No character shift: the empty row stays empty, the emission keeps its
+    // full text - a phantom offset of 1 would have committed 'D' + 'one.'.
+    expect(body.messages[0].content).toBe('')
+    expect(body.messages[2].content).toBe('Done.')
+  })
 })
 
 
