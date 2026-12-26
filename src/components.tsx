@@ -3210,6 +3210,10 @@ export function RemoteTranscriptDialog({
   const [retry, setRetry] = useState(0)
   const [editing, setEditing] = useState(false)
   const [leaseToken, setLeaseToken] = useState<string | null>(null)
+  // #1395: the token the renewal effect currently considers held - the
+  // unmount cleanup compares against it to avoid a double release.
+  const leaseTokenRef = useRef<string | null>(null)
+  leaseTokenRef.current = leaseToken
   const [revision, setRevision] = useState<string | null>(null)
   const [draftMessages, setDraftMessages] = useState<ChatMessage[] | null>(null)
   // #1386 review (Major): the commit serializes THESE rows, not the
@@ -3254,9 +3258,10 @@ export function RemoteTranscriptDialog({
   }, [hostId, conversationId, retry, setTranscript])
 
   useEffect(() => {
-    if (!leaseToken) return
+    const token = leaseToken
+    if (!token) return
     const timer = window.setInterval(() => {
-      void renewRemoteDeviceLease(hostId, conversationId, leaseToken).catch((error) => {
+      void renewRemoteDeviceLease(hostId, conversationId, token).catch((error) => {
         setLeaseToken(null)
         setEditing(false)
         setDraftMessages(null)
@@ -3264,7 +3269,19 @@ export function RemoteTranscriptDialog({
         setSyncMessage(`Edit lease lost: ${errorMessage(error)}`)
       })
     }, 45_000)
-    return () => window.clearInterval(timer)
+    return () => {
+      window.clearInterval(timer)
+      // #1395: release on unmount - a parent-driven close (the dialog is
+      // dropped without onClose) must release the held lease exactly like
+      // Cancel edit, or the lease strands every host-local write on the
+      // conversation until its expiry. Only release when `token` is still
+      // the component's held lease, so a token change or a user-action
+      // release (cancel/save already released and cleared it) never
+      // double-releases.
+      if (leaseTokenRef.current === token) {
+        void releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+      }
+    }
   }, [hostId, conversationId, leaseToken])
 
   const startEditing = async () => {
