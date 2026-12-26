@@ -4580,6 +4580,9 @@ export function ConversationList({
   // Per-conversation run status: rows with an in-flight turn show a spinner
   // (issue #10). Reference-stable selector — only re-renders on status writes.
   const statusByConv = useAgent((s) => s.statusByConv)
+  // #1376: the busy collision notice rides the info toast (the Agents
+  // dialog does the same); NoticeDialog is the error presentation only.
+  const pushToast = useAgent((s) => s.pushToast)
   // Scheduled runs (issue #41) never write statusByConv — they stream inside
   // the backend — so the row spinner also keys off the agents poller's live
   // `running` flag, mapped by pinned conversation.
@@ -4640,7 +4643,7 @@ export function ConversationList({
         // #1376: a mid-turn collision on a one-shot is not a failed run --
         // surface it as an info notice, not a hard error.
         if (r?.busy) {
-          setNotice({ title: `"${a.name}" is mid-turn`, message: r.detail ?? 'Press again once the turn finishes.' })
+          pushToast({ kind: 'info', title: `"${a.name}" is mid-turn`, body: r.detail ?? 'Press again once the turn finishes.' })
           return
         }
         void refreshAgents()

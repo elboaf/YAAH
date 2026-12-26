@@ -3311,7 +3311,8 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
     one_shot=true (#199): a deliberate single run of a paused or enabled
     agent that NEVER advances (or resurrects) next_fire_at — the schedule
     is only moved by due ticks and by the resume path. A paused agent
-    stays paused."""
+    stays paused. #1376: a one-shot refused by a mid-turn chat answers
+    202 {ok, busy} — a transient collision, not a hard failed run."""
     agent = await db_get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
@@ -3321,6 +3322,19 @@ async def api_agents_run(agent_id: str, one_shot: bool = False):
     if outcome == "disabled":
         raise HTTPException(status_code=409, detail="agent is disabled (resume it to run)")
     if outcome == "busy":
+        if one_shot:
+            # #1376: a deliberate one-shot on a busy chat is a transient
+            # collision, not a failed run — 202 so the UI does not toast
+            # a hard error. Nothing was dropped silently: the user can
+            # press again once the turn finishes. The schedule is untouched
+            # (the one-shot posture never re-times next_fire_at).
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(
+                status_code=202,
+                content={"ok": True, "busy": True,
+                         "detail": "agent chat is mid-turn; the run was not started — press again once the turn finishes"},
+            )
         raise HTTPException(status_code=409, detail="agent chat is mid-turn")
     return {"ok": True}
 

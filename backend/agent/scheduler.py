@@ -624,11 +624,15 @@ async def fire_agent(
         return "disabled"
     parked = one_shot
     if loop_mod.agent_is_running(conv_id):
-        # Postpone instead of losing the run to the per-conversation lock.
-        await _patch(
-            aid, next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
-            .isoformat(timespec="seconds")
-        )
+        # Postpone instead of losing the run to the per-conversation lock --
+        # but a one-shot never touches the schedule at all (#199 contract,
+        # #1376): no resurrection, no roll-forward, no bogus busy slot.
+        if not parked:
+            await _patch(
+                aid,
+                next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
+                .isoformat(timespec="seconds"),
+            )
         return "busy"
 
     now = datetime.now()
