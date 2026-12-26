@@ -54,6 +54,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   cleanup()
   getRemoteDeviceMessages.mockReset()
   getRemoteDeviceSnapshot.mockReset()
@@ -274,7 +275,11 @@ describe('#1395 unmount releases the held edit lease', () => {
     expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
   })
 
-  it('unmounting during an in-flight save renews the lease once so it survives the commit', async () => {
+  it('unmounting during an in-flight save keeps renewing the lease until the save settles', async () => {
+    // Fake timers: the renewal loops are interval-driven (45s); this test
+    // advances them instead of waiting real time. Scoped to this test so
+    // the other tests keep real timers (waitFor, microtask flushing).
+    vi.useFakeTimers()
     getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
     getRemoteDeviceSnapshot.mockResolvedValue({
       conversation: { id: 42, title: 'nightly', workspace: null },
@@ -289,28 +294,52 @@ describe('#1395 unmount releases the held edit lease', () => {
     let resolveCommit: (value: unknown) => void = () => {}
     commitRemoteDeviceSnapshot.mockReturnValue(new Promise((resolve) => { resolveCommit = resolve }))
 
+    // With fake timers, advance the clock (default: no tick, just a full
+    // microtask flush so mocked promises and their .then chains settle)
+    // and let React settle inside act(); sync queries replace waitFor.
+    const flush = async (ms = 0) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    }
+
     const { unmount } = render(
       <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
     )
+    await flush()
 
-    fireEvent.click(await screen.findByText('Edit transcript'))
-    fireEvent.click(await screen.findByText('Save changes'))
-    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+    fireEvent.click(screen.getByText('Edit transcript'))
+    await flush()
+    fireEvent.click(screen.getByText('Save changes'))
+    await flush()
+    expect(commitRemoteDeviceSnapshot).toHaveBeenCalled()
 
     // The component's renewal loop dies with the unmount; the cleanup must
-    // renew the held lease once more so a long save does not lose it.
+    // hand the lease to the save-owned renewal loop so a long save keeps
+    // renewing it until the commit settles.
     unmount()
-    await act(async () => { await Promise.resolve() })
+    await flush()
+    expect(renewRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
+    const renewalsBeforeSettle = renewRemoteDeviceLease.mock.calls.length
+
+    // Time passes while the save is still in flight: the save-owned loop
+    // must keep renewing (the old one-shot renewal expired 120s in and the
+    // host rejected the commit).
+    await flush(45_000)
+    expect(renewRemoteDeviceLease.mock.calls.length).toBeGreaterThan(renewalsBeforeSettle)
     expect(renewRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
 
     await act(async () => {
       resolveCommit({ ok: true, commit_id: 'c1', revision: 'r:2', message_count: 2, replayed: false })
       await Promise.resolve()
     })
-    await waitFor(() =>
-      expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
-    )
+    await flush()
+    expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-6')
     expect(releaseRemoteDeviceLease).toHaveBeenCalledTimes(1)
+
+    // Settlement stops the save-owned loop: no further renewals after the
+    // lease was released.
+    const renewalsAfterSettle = renewRemoteDeviceLease.mock.calls.length
+    await flush(45_000 * 3)
+    expect(renewRemoteDeviceLease.mock.calls.length).toBe(renewalsAfterSettle)
   })
 
   it('a StrictMode remount does not mark the component unmounted: editing still starts', async () => {
