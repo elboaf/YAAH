@@ -3282,23 +3282,23 @@ async def api_agents_remove(agent_id: str):
     # #1389 (review round): a held remote-edit lease must block the WHOLE
     # delete, so the lease check and both deletes share ONE transaction -
     # the refusal happens at the removal boundary, before any agent row or
-    # scheduler state is touched. Without the shared transaction, a lease
-    # granted between a separate pre-check and delete_conversation's own
-    # write lock would leave the agent row already committed: an orphaned
-    # conversation, a retry-DELETE that 404s, and no route-level cleanup
-    # path. delete_conversation's inner check is belt-and-suspenders; its
-    # BEGIN IMMEDIATE skips when a write transaction is already open, so
-    # this open transaction carries the write lock for both deletes. The
-    # error mapping lives OUTSIDE the transaction: open_db rolls back and
-    # re-raises on any exception, so a raw RemoteProtocolError escaping the
-    # with-block would bypass _remote_protocol_error and surface as a bare
-    # 500 (the exact pre-#1389 failure shape). Retry-state clearing follows
-    # the agent row: a lease refusal raises BEFORE db_delete_agent and
-    # deliberately PRESERVES the parked retry state (#1389), but once the
-    # agent row is gone a raised delete must still clear it (#1363) - a
-    # leftover entry would make a later due tick treat the retry as a
-    # fresh fire.
-    _agent_row_gone = False
+    # scheduler state is touched. #1397 made that transaction REAL: the
+    # route holds one open connection with a BEGIN IMMEDIATE write lock
+    # across both deletes, so a lease granted between the route's
+    # pre-check and delete_conversation's inner check rolls the agent-row
+    # delete back too - no orphaned conversation, no retry-DELETE that
+    # 404s, no route-level cleanup gap. The error mapping lives OUTSIDE
+    # the transaction: open_db rolls back and re-raises on any exception,
+    # so a raw RemoteProtocolError escaping the with-block would bypass
+    # _remote_protocol_error and surface as a bare 500 (the exact pre-#1389
+    # failure shape). Retry-state clearing follows the COMMIT, not the
+    # agent row: a lease refusal raises BEFORE any delete and deliberately
+    # PRESERVES the parked retry state (#1389), and a raised delete ROLLS
+    # BOTH ROWS BACK (#1397) so the agent row survives the rollback and its
+    # retry state must survive too - only a committed delete clears it
+    # (#1363), because a leftover entry after a successful delete would
+    # make a later due tick treat the retry as a fresh fire.
+    _delete_committed = False
     try:
         async with open_db() as db:
             if conv_id:
@@ -3310,29 +3310,46 @@ async def api_agents_remove(agent_id: str):
             # docstring promises delete clears it).
             if conv_id and agent_is_running(conv_id):
                 scheduler_mod.cancel_agent_run(conv_id)
-            await db_delete_agent(agent_id)
-            _agent_row_gone = True
+            # One write lock across BOTH deletes (#1397): aiosqlite defaults
+            # to isolation_level=None (autocommit), so each statement
+            # commits on its own - without this BEGIN, the agent row's
+            # DELETE would be durably gone before delete_conversation's
+            # inner lease check ever ran, and a mid-handler lease refusal
+            # would orphan the conversation behind a correct-looking 423.
+            # BEGIN IMMEDIATE takes the write lock up front; delete_agent
+            # and delete_conversation run on this SAME connection and
+            # commit nothing themselves - one commit at the end of the
+            # block is the single point of durability for BOTH deletes,
+            # and open_db rolls BOTH back on any exception.
+            await db.execute("BEGIN IMMEDIATE")
+            await db_delete_agent(agent_id, db=db)
             if conv_id:
-                await delete_conversation(conv_id)
-                # #1361: the conversation row is gone, but its in-process
-                # state (queue, notices, custody, tape, detached keys) must
-                # go with it - same purge as the conversation delete route.
+                await delete_conversation(conv_id, db=db)
+            # Commit before the in-process purge (#1361): the purge must
+            # never run for rows a later failure rolls back, and the
+            # commit is the point where both deletes become durable
+            # together.
+            await db.commit()
+            if conv_id:
                 from backend.agent.loop import purge_conversation_state
 
                 purge_conversation_state(conv_id)
+        # Committed: the agent row is durably gone, so clear the parked
+        # retry state on every exit path where the delete landed (#1363).
+        _delete_committed = True
     except RemoteProtocolError as error:
         # The transaction has unwound and rolled back (nothing deleted, no
         # scheduler state touched); map the refusal to 423 lease_held now.
         raise _remote_protocol_error(error)
     finally:
-        # Clear on EVERY exit path once the agent row is gone: a fire
-        # suspended at its conversation read can park retry state once
-        # control returns, and a raised delete must not leave the parked
-        # state behind either (#1363 review). On a lease refusal the agent
-        # row survives and the parked retry state is deliberately
-        # PRESERVED: the refused DELETE leaves the schedule untouched, and
-        # a later DELETE (once the lease ends) completes normally (#1389).
-        if _agent_row_gone:
+        # Clear only on a COMMITTED delete: a lease refusal raises BEFORE
+        # any delete and deliberately PRESERVES the parked retry state,
+        # and a raised delete ROLLS BOTH ROWS BACK (#1397) - the agent row
+        # survives the rollback, so clearing retry state on a rolled-back
+        # delete would silently strip the schedule of an agent whose row
+        # is still there. A later DELETE (once the fault clears) completes
+        # normally.
+        if _delete_committed:
             scheduler_mod.clear_retry_state(agent_id)
     return {"ok": True}
 
