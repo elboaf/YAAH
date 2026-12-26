@@ -694,6 +694,9 @@ def _drive_turn(flags: dict) -> dict:
         orig_chat = loop.model_client.chat
         loop.model_client.chat = fake_chat
         cid = None
+        # CodeRabbit round on #1401: primary-exception channel for the
+        # cleanup guard in the finally below.
+        _primary_holder: list = [None]
         try:
             ws_dir = Path(LOCAL_WS)
             ws_dir.mkdir(parents=True, exist_ok=True)
@@ -733,10 +736,33 @@ def _drive_turn(flags: dict) -> dict:
                 loop, cid, "fixture user message", workspace,
                 policy=policy, captured=captured,
             )
+        except BaseException as _primary:
+            _primary_holder[0] = _primary
+            raise
         finally:
             loop.model_client.chat = orig_chat
             if cid is not None:
-                await delete_conversation(cid)
+                # CodeRabbit round on #1401: when a primary exception is
+                # already propagating (e.g. the #1401 ManifestTurnError) and
+                # the cleanup ALSO fails (delete's BEGIN IMMEDIATE can exceed
+                # the SQLite busy timeout), the cleanup failure must not
+                # become the top-level error -- the diagnostic is preserved
+                # and the cleanup failure is chained behind it. With no
+                # primary in flight, cleanup failures propagate as before.
+                primary_exc = _primary_holder[0]
+                try:
+                    await delete_conversation(cid)
+                except BaseException as cleanup_exc:
+                    # A cleanup failure must not MASK a propagating primary
+                    # exception (e.g. the #1401 ManifestTurnError): the
+                    # in-flight primary is captured in the except below and
+                    # re-raised here, with the cleanup failure chained behind
+                    # it, so the diagnostic stays the top-level error. With
+                    # no primary in flight the holder is None and the cleanup
+                    # failure propagates as before.
+                    if primary_exc is not None and primary_exc is not cleanup_exc:
+                        raise primary_exc from cleanup_exc
+                    raise
             # The turn's fire-and-forget memory-extraction task (#341) is
             # detached: asyncio.run() closes this loop the moment we return,
             # killing the task mid-DB-call. Its aiosqlite connection then
