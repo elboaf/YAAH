@@ -13,8 +13,14 @@ import pytest
 
 from backend.agent import loop
 from backend.agent import scheduler as sched
-from backend.db.database import create_agent, create_conversation, get_agent
-from backend.tests.test_scheduler import make_agent, drain_pending
+from backend.db.database import (
+    create_agent,
+    create_conversation,
+    get_agent,
+    get_conversation_meta,
+)
+
+from backend.tests.test_scheduler import make_agent, drain_pending
 
 
 @pytest.mark.asyncio
@@ -127,15 +133,16 @@ async def test_delete_agent_cancels_mid_run_fire(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_delete_clears_retry_state_when_conversation_delete_raises(
-    monkeypatch, tmp_path
-):
-    """A raised delete must still clear the parked retry state: the
-    conversation delete fires INSIDE the shared transaction, after the
-    agent row's delete has committed (autocommit), so the agent is already
-    gone and a leftover entry would make a later due tick treat the retry
-    as a fresh fire. (A lease refusal is different: it raises BEFORE any
-    delete and deliberately preserves the retry state - see #1389.)"""
+async def test_delete_raises_keeps_retry_state_and_both_rows(monkeypatch, tmp_path):
+    """A raised delete rolls BOTH rows back and preserves the retry state
+    (#1397): the conversation delete fires INSIDE the route's shared
+    transaction, so its failure rolls the agent-row delete back too - the
+    agent row survives the rollback, and clearing retry state for a row
+    that still exists would silently strip the schedule. The parked retry
+    state is preserved for the same reason the lease refusal preserves it
+    (#1389): nothing committed, nothing touched. (The clear-on-success
+    behavior is covered by test_delete_agent_without_lease_still_deletes
+    in the #1389 suite.)"""
     from httpx import ASGITransport, AsyncClient
 
     from backend import main as main_mod
@@ -149,7 +156,7 @@ async def test_delete_clears_retry_state_when_conversation_delete_raises(
     ))
     sched._retry_state[agent_row["id"]] = {"attempts": 1, "scheduled_next": "2030-01-01T00:00:00"}
 
-    async def boom(_cid):
+    async def boom(_cid, *, db=None):
         raise RuntimeError("lease held")
 
     monkeypatch.setattr(main_mod, "delete_conversation", boom)
@@ -158,10 +165,14 @@ async def test_delete_clears_retry_state_when_conversation_delete_raises(
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         # The client re-raises unhandled server exceptions; the contract
-        # under test is the finally clearing the state (the agent row is
-        # gone) before the exception surfaces.
+        # under test is that the rollback left BOTH rows and the retry
+        # state untouched before the exception surfaces.
         with pytest.raises(RuntimeError, match="lease held"):
             await c.delete(f"/api/agents/{agent_row['id']}")
 
-    assert agent_row["id"] not in sched._retry_state, (
-        "a raised conversation delete left the deleted agent's retry state behind")
+    assert agent_row["id"] in sched._retry_state, (
+        "a raised (rolled-back) delete cleared the retry state of an "
+        "agent row that still exists")
+    assert await get_agent(agent_row["id"]) is not None, (
+        "the raised delete did not roll the agent-row delete back")
+    assert await get_conversation_meta(conv) is not None
