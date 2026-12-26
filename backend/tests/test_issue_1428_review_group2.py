@@ -181,6 +181,67 @@ async def test_serialized_result_stays_within_the_budget_non_ascii_paths(
 
 
 
+def test_serialized_budget_is_a_hard_bound_on_the_assembled_result():
+    """The cost model can still undercount json.dumps by a few characters
+    (fixed overhead + integer division): measured 6005 serialized chars
+    against the 6000-char cap at budget 1500. The renderer now measures
+    the assembled result and drops tail entries until it fits - this pins
+    the bound directly on render_tool_result (no filesystem)."""
+    import time as _t
+    now = _t.time()
+    files = [
+        {
+            "path": "f%04d.py" % i,
+            "lang": "python",
+            "refs": 0,
+            "symbols": [
+                {"name": "fn%d" % j, "signature": "def fn%d(): pass" % j}
+                for j in range(12)
+            ],
+        }
+        for i in range(300)
+    ]
+    m = {
+        "files": files,
+        "total_symbols": 3600,
+        "built_at": now,
+        "root": None,
+        "skipped": 7,
+        "truncated": True,
+    }
+    for budget in (200, 400, 1000, 1500, 2000):
+        out = wm.render_tool_result(m, None, budget, set())
+        serialized = json.dumps(out)
+        assert len(serialized) <= budget * wm._CHARS_PER_TOKEN, (
+            "budget %d: serialized %d chars over the %d-char cap"
+            % (budget, len(serialized), budget * wm._CHARS_PER_TOKEN)
+        )
+        assert out["files"], "the bound must not drop every entry"
+
+
+def test_serialized_budget_bound_survives_the_no_match_echo():
+    """The no-match info echoes the pattern; the bound must hold on the
+    SERIALIZED result for every budget, echo included."""
+    import time as _t
+    now = _t.time()
+    m = {
+        "files": [
+            {"path": "a.py", "lang": "python", "refs": 0, "symbols": []}
+            for _ in range(2)
+        ],
+        "total_symbols": 0,
+        "built_at": now,
+        "root": None,
+    }
+    for budget in (200, 400, 1000, 1500):
+        out = wm.render_tool_result(m, "x" * 5000, budget, set())
+        serialized = json.dumps(out)
+        assert len(serialized) <= budget * wm._CHARS_PER_TOKEN, (
+            "budget %d: serialized %d chars over the %d-char cap"
+            % (budget, len(serialized), budget * wm._CHARS_PER_TOKEN)
+        )
+
+
 @pytest.mark.asyncio
 async def test_no_match_info_echo_is_bounded(repo):
     """The no-match info echoes the pattern: an unbounded echo serialized

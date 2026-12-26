@@ -856,6 +856,17 @@ def render_tool_result(map_: dict, pattern: str | None,
             for f, sigs in selected
         ],
     }
+    # #1428 review (round 2): the budget is a bound on the SERIALIZED
+    # result, not an estimate. The per-entry cost model (fixed overhead +
+    # integer division) can still undercount the real json.dumps by a few
+    # characters (measured: 6005 chars against a 6000-char cap at budget
+    # 1500), so the assembled result is measured and the tail entries are
+    # dropped until the serialization fits the cap.
+    _cap_chars = budget * _CHARS_PER_TOKEN
+    while out["files"] and len(json.dumps(out)) > _cap_chars:
+        out["files"].pop()
+
+
     if not selected:
         # #1428 review: the pattern echo is bounded - an unbounded echo
         # serialized the no-match result far over the budget's character
