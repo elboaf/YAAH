@@ -113,7 +113,9 @@ describe('#1386 remote transcript edit round-trips structured columns', () => {
     // The wire carries the boolean; the backend collapses it to its 1/0/None
     // column contract on persist.
     expect(assistant.say).toBe('nightly summary finished')
-    expect(assistant.say_is_fallback).toBe(false)
+    // The row serialization preserves the STORED 1/0/None column contract
+    // verbatim (the backend collapses either form to 1/0/None on persist).
+    expect(assistant.say_is_fallback).toBe(0)
     // The edit only changed content: unedited drafts commit the same content.
     expect(fire.content).toBe(FIRE_PROMPT)
   })
@@ -145,7 +147,7 @@ describe('#1386 remote transcript edit round-trips structured columns', () => {
 
     await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
     const body = commitRemoteDeviceSnapshot.mock.calls[0][2]
-    expect(body.messages[2].say_is_fallback).toBe(true)
+    expect(body.messages[2].say_is_fallback).toBe(1)
   })
 
   it('commit strips the remote-image scope prefix from images', async () => {
@@ -175,4 +177,67 @@ describe('#1386 remote transcript edit round-trips structured columns', () => {
     const body = commitRemoteDeviceSnapshot.mock.calls[0][2]
     // The draft carries the scoped ref; the commit must store the host-local rel.
     expect(body.messages[0].images).toEqual(['shots/night.png'])
+  })
+  // #1386 review (Major): the round-trip the coalescing/absorption mapping
+  // breaks - an assistant call row, its MATCHING tool-result row, and a
+  // follow-up assistant emission. buildMessages pools the two emissions
+  // into one block and absorbs the tool row; committing that display model
+  // deleted both. The commit must carry every original row and its
+  // structured fields, each duration on its own tool-result row.
+  it('saveEditing preserves absorbed tool rows and pooled emissions (round-trip)', async () => {
+    const rows: StoredMessage[] = [
+      { id: 201, role: 'user' as const, content: 'run the check',
+        images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null },
+      { id: 202, role: 'assistant' as const, content: 'calling the tool',
+        images: [], tool_call_id: null, say: null, sub_agent_transcript: null,
+        tool_calls: [{ id: 'tcA', type: 'function' as const, function: { name: 'bash', arguments: '{"cmd":"ls"}' } }] },
+      { id: 203, role: 'tool' as const, content: '"file.txt"',
+        images: [], tool_call_id: 'tcA',
+        tool_calls: [{ id: 'tcA', type: 'function' as const, function: { name: 'bash', arguments: '{"cmd":"ls"}' } }],
+        duration_ms: 4321, sub_agent_transcript: null },
+      { id: 204, role: 'assistant' as const, content: 'and a follow-up emission',
+        images: [], tool_call_id: null, say: 'check finished', say_is_fallback: 1,
+        sub_agent_transcript: null, tool_calls: null },
+    ]
+    getRemoteDeviceMessages.mockResolvedValue(rows)
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: rows,
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-1', expires_at: Date.now() + 120_000, revision: 'r:1', lease_seconds: 120,
+    })
+    commitRemoteDeviceSnapshot.mockResolvedValue({
+      ok: true, commit_id: 'c4', revision: 'r:2', message_count: 4, replayed: false,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+
+    render(<RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />)
+
+    fireEvent.click(await screen.findByText('Edit transcript'))
+    // The display model coalesces 202+204 into ONE block and absorbs 203:
+    // three textareas (user, pooled assistant, ... ) - the draft has fewer
+    // messages than the stored rows.
+    const save = await screen.findByText('Save changes')
+    await act(async () => { fireEvent.click(save) })
+
+    await waitFor(() => expect(commitRemoteDeviceSnapshot).toHaveBeenCalled())
+    const body = commitRemoteDeviceSnapshot.mock.calls[0][2]
+    // EVERY original row survives the round trip - the absorbed tool row
+    // and the pooled second emission are NOT deleted.
+    expect(body.messages).toHaveLength(4)
+    expect(body.messages.map((m: StoredMessage) => m.id)).toEqual([201, 202, 203, 204])
+    // The tool row keeps its linkage and its OWN duration...
+    expect(body.messages[2].tool_call_id).toBe('tcA')
+    expect(body.messages[2].duration_ms).toBe(4321)
+    // ...and the duration does NOT ride onto the assistant rows.
+    expect(body.messages[1].duration_ms ?? null).toBeNull()
+    expect(body.messages[3].duration_ms ?? null).toBeNull()
+    // The pooled emissions keep their separate rows: 202 keeps its own text,
+    // 204 keeps its own text and say attribution.
+    expect(body.messages[1].content).toBe('calling the tool')
+    expect(body.messages[3].content).toBe('and a follow-up emission')
+    expect(body.messages[3].say).toBe('check finished')
+    expect(body.messages[3].say_is_fallback).toBe(1)
   })

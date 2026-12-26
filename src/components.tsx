@@ -3212,6 +3212,13 @@ export function RemoteTranscriptDialog({
   const [leaseToken, setLeaseToken] = useState<string | null>(null)
   const [revision, setRevision] = useState<string | null>(null)
   const [draftMessages, setDraftMessages] = useState<ChatMessage[] | null>(null)
+  // #1386 review (Major): the commit serializes THESE rows, not the
+  // coalesced display model - buildMessages pools consecutive assistant
+  // emissions and absorbs matched tool-result rows, so committing the
+  // display model would delete the absorbed rows and pooled emissions.
+  // startEditing keeps the snapshot's rows lossless; saveEditing applies
+  // each display block's edited text back onto its source rows.
+  const [snapshotRows, setSnapshotRows] = useState<StoredMessage[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
   // #1183: live-follow (poll-bridge). 'live' = the /running poll works;
@@ -3253,6 +3260,7 @@ export function RemoteTranscriptDialog({
         setLeaseToken(null)
         setEditing(false)
         setDraftMessages(null)
+        setSnapshotRows(null)
         setSyncMessage(`Edit lease lost: ${errorMessage(error)}`)
       })
     }, 45_000)
@@ -3267,6 +3275,10 @@ export function RemoteTranscriptDialog({
       const lease = await acquireRemoteDeviceLease(hostId, conversationId, snapshot.revision, `yaah-${Date.now()}`)
       setRevision(snapshot.revision)
       setLeaseToken(lease.lease_token)
+      // #1386 review (Major): the raw rows ride alongside the display
+      // model - saveEditing serializes the commit from these rows, so
+      // buildMessages' coalescing/absorption can never drop stored data.
+      setSnapshotRows(snapshot.messages)
       setDraftMessages(buildMessages(snapshot.messages).map((message) => scopeRemoteMedia(message, hostId)))
       setEditing(true)
     } catch (error) {
@@ -3280,6 +3292,7 @@ export function RemoteTranscriptDialog({
     setEditing(false)
     setDraftMessages(null)
     setRevision(null)
+    setSnapshotRows(null)
     if (token) await releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
   }
 
@@ -3292,25 +3305,62 @@ export function RemoteTranscriptDialog({
       const snapshot = await getRemoteDeviceSnapshot(hostId, conversationId)
       if (snapshot.revision !== revision) throw new Error('stale revision; refresh before editing')
       // #1386: the commit carries the row's structured columns so an edit
-      // round-trips them unchanged except the edited content - tool rows
-      // keep their real tool_call_id (not a hard-coded null), the #445
-      // duration rides the owning tool call, and meta / attachments / say /
-      // say_is_fallback forward whatever the snapshot read decoded.
-      const stored = draftMessages.map((message) => ({
-        id: Number(message.id), role: message.role, content: message.content,
-        tool_calls: message.toolCalls?.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args ?? {}) } })) ?? null,
-        tool_call_id: message.role === 'tool' ? (message.toolCalls?.[0]?.id ?? null) : null,
-        duration_ms: message.toolCalls?.[0]?.durationMs ?? null,
+      // round-trips them unchanged except the edited content.
+      // #1386 review: write each display block's (possibly edited) text back
+      // onto its SOURCE rows. buildMessages records the pooled rows of a
+      // coalesced block (__pooledRowIds) and the offset each emission's text
+      // starts at (emissionOffsets); the block text is split at those offsets
+      // and each slice commits to its own row. An unedited block splits back
+      // to the exact original per-row texts, so an untouched transcript
+      // commits byte-identical rows. Absorbed tool rows are never display
+      // messages: they commit their snapshot row untouched.
+      const textByRowId = new Map<number, string>()
+      for (const block of draftMessages) {
+        // buildMessages ids are `db<rowId>` for stored rows; drafts come
+        // only from snapshot rows, so a non-db id cannot occur.
+        const sourceId = block.id.startsWith('db') ? Number(block.id.slice(2)) : NaN
+        if (!Number.isFinite(sourceId)) continue
+        const pooled = (block as ChatMessage & { __pooledRowIds?: number[] }).__pooledRowIds
+        const offsets = block.emissionOffsets
+        if (pooled?.length && offsets?.length === pooled.length) {
+          // Split the (edited) block text at the recorded emission offsets.
+          // An edit that shifts text across a boundary stays deterministic:
+          // each slice is clamped into place, the last row takes the tail.
+          for (let i = 0; i < pooled.length; i++) {
+            // The separator belongs to the JOIN, not to either emission: a
+            // slice ends just before the next emission's separator (or the
+            // text end for the last emission), so an unedited block splits
+            // back to the exact original per-row texts.
+            const from = Math.min(offsets[i], block.content.length)
+            let to
+            if (i + 1 < pooled.length) {
+              const next = Math.min(Math.max(offsets[i + 1], from), block.content.length)
+              to = next > from && block.content[next - 1] === '\n' ? next - 1 : next
+            } else {
+              to = block.content.length
+            }
+            textByRowId.set(pooled[i], block.content.slice(from, to))
+          }
+        } else {
+          textByRowId.set(sourceId, block.content)
+        }
+      }
+      const stored = (snapshotRows ?? []).map((row) => {
+        const edited = textByRowId.has(row.id)
         // #1386 review: undo scopeRemoteMedia on the commit boundary - the
         // host persists host-LOCAL image rel paths, and the scoped
         // `remote-image:<host>:<rel>` string would be stored verbatim and
         // then re-routed to a remote device URL by imageSrc.
-        images: (message.images ?? []).map((image) => unscopeRemoteImage(image, hostId)), sub_agent_transcript: message.subAgent ?? null,
-        attachments: message.attachments ?? null,
-        meta: message.meta ?? null,
-        say: message.say ?? null,
-        say_is_fallback: message.sayIsFallback ?? null,
-      }))
+        const images = (row.images ?? []).map((image) => unscopeRemoteImage(image, hostId))
+        return {
+          ...row,
+          content: (edited ? textByRowId.get(row.id) : row.content) ?? row.content,
+          images,
+          // The backend collapses say_is_fallback to its 1/0/None contract;
+          // the snapshot read hands back the stored number unchanged.
+          say_is_fallback: row.say_is_fallback ?? null,
+        }
+      })
       const result = await commitRemoteDeviceSnapshot(hostId, conversationId, {
         lease_token: leaseToken, revision, commit_id: commitId,
         conversation: { ...snapshot.conversation, title }, messages: stored,
@@ -3322,6 +3372,7 @@ export function RemoteTranscriptDialog({
       setLeaseToken(null)
       setEditing(false)
       setDraftMessages(null)
+      setSnapshotRows(null)
     } catch (error) {
       setSyncMessage(`Changes remain pending locally. Retry sync when the device reconnects: ${errorMessage(error)}`)
       void syncPendingRemoteDeviceCommits(hostId, conversationId).catch(() => {})
