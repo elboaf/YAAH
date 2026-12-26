@@ -47,6 +47,11 @@ def _install_busy_refusal(monkeypatch, conv, ran):
 
     async def fake_run(cid, prompt, workspace, **kw):
         ran.append(cid)
+        # #1376 round 3: mirror run_agent's real verdict contract -- the
+        # claim_verdict event is set before the (possible) refusal yield.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         if loop.agent_is_running(cid):
             yield json.dumps({
                 "type": "error",
@@ -185,6 +190,10 @@ async def test_busy_race_postpone_skipped_when_slot_was_edited_mid_race(
 
     async def fake_run(cid, prompt, workspace, **kw):
         ran.append(cid)
+        # #1376 round 3: the claim verdict is final before the refusal.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "a turn is already running in this conversation",
@@ -251,6 +260,10 @@ async def test_busy_race_postpone_is_atomic_against_edit_between_read_and_write(
 
     async def fake_run(cid, prompt, workspace, **kw):
         ran.append(cid)
+        # #1376 round 3: the claim verdict is final before the refusal.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "a turn is already running in this conversation",

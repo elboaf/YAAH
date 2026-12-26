@@ -54,13 +54,23 @@ def make_agent(conv, **kw):
     return fields
 
 
-def _install_busy_refusal_mid_await(monkeypatch, conv):
+def _install_busy_refusal_mid_await(monkeypatch, conv, suspend: float = 0.0):
     """Mirror run_agent's busy refusal: the conversation is claimed during
     fire_agent's awaits (list_instructions runs after the pre-check), so
-    run_agent yields kind=busy, fatal=False, and returns without running."""
+    run_agent yields kind=busy, fatal=False, and returns without running.
+
+    The fake mirrors the real verdict contract: the #1229 claim_verdict
+    event is set BEFORE the refusal yield. `suspend` seconds of await
+    before that mirrors the claim's own suspension (BEGIN IMMEDIATE) --
+    the shape that made a single yield in fire_agent insufficient."""
 
     async def fake_run(cid, prompt, workspace, **kw):
+        verdict = kw.get("claim_verdict")
+        if suspend:
+            await asyncio.sleep(suspend)
         if loop.agent_is_running(cid):
+            if verdict is not None:
+                verdict.set()
             yield json.dumps({
                 "type": "error",
                 "message": "a turn is already running in this conversation",
@@ -68,6 +78,8 @@ def _install_busy_refusal_mid_await(monkeypatch, conv):
                 "kind": "busy",
             })
             return
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({"type": "text", "text": "hi"})
 
     orig_li = sched.list_instructions
@@ -80,12 +92,20 @@ def _install_busy_refusal_mid_await(monkeypatch, conv):
     monkeypatch.setattr(loop, "run_agent", fake_run)
 
 
-def _install_lease_refusal(monkeypatch, conv):
+def _install_lease_refusal(monkeypatch, conv, suspend: float = 0.0):
     """Mirror run_agent's lease refusal: a remote edit lease is active, so
     the claim raises RemoteProtocolError("lease_held") and run_agent yields
-    kind=claim_refused, fatal=False, with NO run-level verdict."""
+    kind=claim_refused, fatal=False, with NO run-level verdict.
+
+    The fake mirrors the real verdict contract (verdict set before the
+    yield); `suspend` mirrors the claim's own suspension."""
 
     async def fake_run(cid, prompt, workspace, **kw):
+        verdict = kw.get("claim_verdict")
+        if suspend:
+            await asyncio.sleep(suspend)
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "a remote edit lease is active in this conversation",
@@ -163,7 +183,10 @@ async def test_lease_refusal_settles_lease_missed_not_ok(monkeypatch):
     _install_lease_refusal(monkeypatch, conv)
 
     outcome = await sched.fire_agent(await get_agent(row["id"]))
-    assert outcome == "started"  # the claim verdict is not part of the return
+    # Round 3: a lease refusal is a refusal like any other -- the caller
+    # must see it ("busy"; the endpoint's collision shape), not a silent
+    # {"ok": true}. The row keeps its own lease_missed vocabulary.
+    assert outcome == "busy", f"a lease refusal returned {outcome!r}"
     await _drain()
 
     row2 = await get_agent(row["id"])
@@ -226,6 +249,82 @@ async def test_api_one_shot_late_busy_refusal_is_202(monkeypatch):
         await _drain()
         row2 = await get_agent(row["id"])
         assert row2["last_status"] == "busy_missed"
+    finally:
+        loop._running_convs.discard(conv)
+        sched._retry_state.pop(row["id"], None)
+
+@pytest.mark.asyncio
+async def test_late_busy_refusal_after_claim_suspension_returns_busy(
+    monkeypatch
+):
+    """Round 3 (the bot's race): the claim itself SUSPENDS (BEGIN IMMEDIATE)
+    before the refusal is recorded. A single yield in fire_agent resumes
+    before the flag is written and answers {"ok": true} for a refused fire.
+    The bounded claim-verdict wait catches the refusal however late it
+    lands inside the wait window."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, id="suspbusy"))
+    _install_busy_refusal_mid_await(monkeypatch, conv, suspend=0.05)
+    try:
+        outcome = await sched.fire_agent(await get_agent(row["id"]))
+        assert outcome == "busy", (
+            f"a refusal landing after the claim's suspension returned "
+            f"{outcome!r}, not 'busy'"
+        )
+        await _drain()
+        row2 = await get_agent(row["id"])
+        assert row2["last_status"] == "busy_missed"
+    finally:
+        loop._running_convs.discard(conv)
+        sched._retry_state.pop(row["id"], None)
+
+
+@pytest.mark.asyncio
+async def test_lease_refusal_after_claim_suspension_returns_busy(monkeypatch):
+    """Round 3, lease kind: the claim suspends, then refuses on the lease.
+    The caller sees "busy" (the honest collision verdict) instead of a
+    silent {"ok": true}; the row still settles lease_missed."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, id="susplease"))
+    _install_lease_refusal(monkeypatch, conv, suspend=0.05)
+    try:
+        outcome = await sched.fire_agent(await get_agent(row["id"]))
+        assert outcome == "busy", (
+            f"a suspended lease refusal returned {outcome!r}, not 'busy'"
+        )
+        await _drain()
+        row2 = await get_agent(row["id"])
+        assert row2["last_status"] == "lease_missed"
+    finally:
+        loop._running_convs.discard(conv)
+        sched._retry_state.pop(row["id"], None)
+
+
+@pytest.mark.asyncio
+async def test_slow_claim_times_out_and_answers_started(monkeypatch):
+    """The bounded wait's other edge: a claim that stays pending past the
+    window must NOT become a false busy -- fire_agent answers "started"
+    exactly as before the verdict wait existed (the run proceeds; the
+    settle owns the row)."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(make_agent(conv, id="slowclaim"))
+
+    async def slow_run(cid, prompt, workspace, **kw):
+        # Never signals the verdict inside the wait window, then runs.
+        verdict = kw.get("claim_verdict")
+        await asyncio.sleep(0.3)
+        if verdict is not None:
+            verdict.set()
+        yield json.dumps({"type": "text", "text": "hi"})
+
+    monkeypatch.setattr(loop, "run_agent", slow_run)
+    try:
+        outcome = await sched.fire_agent(await get_agent(row["id"]),
+                                        claim_wait=0.05)
+        assert outcome == "started"
+        await _drain()
+        row2 = await get_agent(row["id"])
+        assert row2["last_status"] == "ok"
     finally:
         loop._running_convs.discard(conv)
         sched._retry_state.pop(row["id"], None)

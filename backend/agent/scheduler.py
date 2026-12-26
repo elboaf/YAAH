@@ -593,7 +593,10 @@ def _is_due(agent: dict, now: datetime) -> bool:
 
 
 async def fire_agent(
-    agent: dict, is_retry: bool = False, one_shot: bool = False
+    agent: dict,
+    is_retry: bool = False,
+    one_shot: bool = False,
+    claim_wait: float = 1.0,
 ) -> str:
     """Trigger one run of `agent` now. Returns 'started' | 'busy' | 'gone'.
 
@@ -686,13 +689,27 @@ async def fire_agent(
         lines = "\n".join(f"- {i['content']}" for i in instructions)
         prompt = f"{prompt}\n\n# Standing instructions\n\n{lines}"
 
+    # #1376 review round (round 3): fire_agent's return is the run-now
+    # endpoint's verdict source, but the settle task's first step AWAITS
+    # the database-backed claim (BEGIN IMMEDIATE in
+    # _try_begin_run_excluding_remote_lease) -- a real suspension, so a
+    # single yield here can resume before the refusal is recorded. Wait
+    # for the claim VERDICT instead: run_agent's #1229 claim_verdict event
+    # is set exactly when the verdict is final (refused OR claimed). The
+    # wait is BOUNDED (claim_wait seconds): on timeout fire_agent answers
+    # "started" exactly as before -- a healthy-but-slow claim never turns
+    # into a false busy. When the verdict lands, the settle's flag list
+    # carries the refusal (busy race or lease refusal) and the caller gets
+    # the same honest verdict the pre-check busy path gives (a one-shot
+    # answers 202 {ok, busy}, a regular fire 409).
+    claim_verdict = asyncio.Event()
     task = asyncio.create_task(
         _run_and_settle(
             aid,
             conv_id,
             prompt,
             conv.get("workspace") or "",
-            # #132: qualify a legacy bare id at the fire site too — the
+            # #132: qualify a legacy bare id at the fire site too -- the
             # repair pass normally handles old rows at boot, but a boot
             # where providers were unreachable retries NEXT boot; a fire
             # in that window must not drift to ambient active_provider.
@@ -700,29 +717,22 @@ async def fire_agent(
             agent.get("effort") or "",
             one_shot=one_shot,
             # #383: fire through the agent's own sub-agent pin (qualified
-            # like model — same #132 bare-id reasoning as above).
+            # like model -- same #132 bare-id reasoning as above).
             subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
             # #1378 review (race round 2): the fire's run marker token.
             run_token=marker_token,
             # #1376 review round: the late-busy flag (see _run_and_settle).
             late_busy=late_busy,
+            # #1376 review round (round 3): the claim verdict signal.
+            claim_verdict=claim_verdict,
         )
     )
     _fire_tasks.add(task)
     task.add_done_callback(_fire_tasks.discard)
-    # #1376 review round: fire_agent's return is the run-now endpoint's
-    # verdict source, but fire_agent itself never yields after scheduling
-    # the task -- an interactive claim landing during fire_agent's own
-    # awaits (list_instructions and the row patch run BEFORE the task is
-    # created) is only observed by the settle task. So yield once here:
-    # the settle task's first step claims synchronously and records a busy
-    # refusal into this fire's flag list before yielding, so a race that
-    # won during those awaits is already knowable after one yield. The
-    # settle still runs and records busy_missed on the row; answering
-    # "busy" gives the caller the same honest verdict the pre-check busy
-    # path gives (a one-shot answers 202 {ok, busy}, a regular fire 409).
-    # A refusal landing after this yield is settled by the miss path alone.
-    await asyncio.sleep(0)
+    try:
+        await asyncio.wait_for(claim_verdict.wait(), timeout=claim_wait)
+    except asyncio.TimeoutError:
+        return "started"
     if late_busy[0]:
         return "busy"
     return "started"
@@ -775,6 +785,11 @@ async def _run_and_settle(
     # written by reference so the fire's return sees the claim race's
     # refusal and can answer "busy" instead of "started").
     late_busy: list[bool] | None = None,
+    # #1376 review round (round 3): fire_agent's claim-verdict signal --
+    # forwarded to run_agent's #1229 claim_verdict so the fire's bounded
+    # wait wakes exactly when the claim verdict is final (refused or
+    # claimed), not merely after one yield.
+    claim_verdict: "asyncio.Event | None" = None,
 ):
     """Consume one fire's run to completion, then settle the outcome:
     status recording (the toast source) and global retry scheduling.
@@ -826,6 +841,9 @@ async def _run_and_settle(
             effort_override=effort,
             allow_ask_user=False,
             subagent_scope=subagent_model,
+            # #1376 review round (round 3): fire_agent's claim-verdict
+            # signal (#1229's mechanism, same-loop: the direct set stays).
+            claim_verdict=claim_verdict,
             # #198: tag the persisted effective-prompt row so the UI can
             # collapse it to a chip; content stays the model input verbatim.
             user_meta={"agent_prompt": True},
@@ -855,8 +873,13 @@ async def _run_and_settle(
                 # claim mid-race (run_agent yields kind=claim_refused,
                 # fatal=False). Same discipline as the busy race: the run
                 # never started, so it must not settle as success.
+                # Round 3: carried to fire_agent's caller like the busy
+                # race -- the caller's honest verdict is "busy" for both
+                # refusal kinds (the row keeps its lease_missed vocabulary).
                 missed = True
                 lease_refused = True
+                if late_busy is not None:
+                    late_busy[0] = True
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a failed fire must not kill the scheduler

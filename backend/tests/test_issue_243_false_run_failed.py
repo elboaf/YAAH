@@ -91,6 +91,10 @@ async def test_non_fatal_error_event_settles_ok_and_is_logged(monkeypatch, caplo
     ))
 
     async def fake_run(cid, prompt, workspace, **kw):
+        # #1376 round 3: the claim verdict is final before the refusal.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "a turn is already running in this conversation",
@@ -125,6 +129,10 @@ async def test_fatal_error_event_still_settles_error(monkeypatch):
     ))
 
     async def fake_run(cid, prompt, workspace, **kw):
+        # #1376 round 3: the claim verdict is final before the body runs.
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
         yield json.dumps({
             "type": "error",
             "message": "Model API error 500: provider exploded",
