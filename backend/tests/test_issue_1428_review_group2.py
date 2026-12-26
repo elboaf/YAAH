@@ -179,6 +179,21 @@ async def test_serialized_result_stays_within_the_budget_non_ascii_paths(
         )
 
 
+
+
+@pytest.mark.asyncio
+async def test_no_match_info_echo_is_bounded(repo):
+    """The no-match info echoes the pattern: an unbounded echo serialized
+    the result far over the budget's character cap (a 5000-character
+    pattern produced a 5076-character info at budget 200)."""
+    long_pattern = "x" * 5000
+    result = await wm.workspace_map(str(repo), pattern=long_pattern,
+                                    budget=200)
+    serialized = json.dumps(result)
+    assert len(serialized) <= 200 * wm._CHARS_PER_TOKEN
+    assert result.get("info", "").endswith("file list follows")
+
+
 # ---------------------------------------------------------------- F: cap
 
 

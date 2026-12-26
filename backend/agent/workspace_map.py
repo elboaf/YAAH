@@ -857,8 +857,18 @@ def render_tool_result(map_: dict, pattern: str | None,
         ],
     }
     if not selected:
+        # #1428 review: the pattern echo is bounded - an unbounded echo
+        # serialized the no-match result far over the budget's character
+        # cap (a 5000-character pattern produced a 5076-character info at
+        # budget 200).
+        echo = (pattern or "").strip()
+        # Leave room for the info wrapper + the envelope around it: the
+        # echo itself gets at most half the budget's characters.
+        cap = max(64, budget * _CHARS_PER_TOKEN // 2)
+        if len(echo) > cap:
+            echo = echo[: cap - 1] + "\u2026"
         out["info"] = (
-            f"no files matched {pattern!r} (or the workspace has no "
+            f"no files matched {echo!r} (or the workspace has no "
             "symbol data); file list follows" if pattern
             else "no symbol data; the workspace has no known-language files"
         )
