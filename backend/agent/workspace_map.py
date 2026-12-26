@@ -595,7 +595,22 @@ async def get_map(workspace: str, rebuild: bool = False) -> tuple[dict, bool]:
     # source walk) is synchronous git/filesystem work - off the
     # serving loop like the rest of the warm path.
     stale = await asyncio.to_thread(_needs_rebuild, root, cache)
+    if stale and cache is not None:
+        # #1428 review: stale-while-rebuild — serve the loaded cache
+        # IMMEDIATELY and let the shared in-flight task refresh it in the
+        # background. Awaiting the full rebuild here made every caller wait
+        # for a cold-ish build even with a readable cache on disk — the
+        # docstring's own contract ("serves a stale map and rebuilds after
+        # answering"). The task is still shared per workspace.
+        existing = _INFLIGHT.get(key)
+        if existing is None:
+            existing = asyncio.ensure_future(_rebuild_async(root, path))
+            _INFLIGHT[key] = existing
+            existing.add_done_callback(lambda _t, k=key: _INFLIGHT.pop(k, None))
+        return cache, False
     if stale:
+        # Cold cache (or explicit rebuild): the first caller for a
+        # workspace waits for the build — shared by concurrent callers.
         existing = _INFLIGHT.get(key)
         if existing is None:
             existing = asyncio.ensure_future(_rebuild_async(root, path))

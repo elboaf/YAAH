@@ -272,6 +272,25 @@ def test_fragment_never_rides_the_frozen_head(repo, monkeypatch):
     assert "system_prompt" not in around
 
 
+@pytest.mark.asyncio
+async def test_stale_cache_served_while_rebuild_runs(repo):
+    """#1428 review: a stale cache is served IMMEDIATELY while the
+    shared in-flight task refreshes it in the background \n    the caller does not wait for the rebuild (the docstring's own
+    contract)."""
+    await wm.get_map(str(repo))  # warm
+    (repo / "pkg" / "scheduler.py").write_text(
+        "class Scheduler:\n\n\n# edited\n", encoding="utf-8"
+    )
+    import time
+
+    t0 = time.time()
+    cache, rebuilt = await wm.get_map(str(repo))
+    elapsed = time.time() - t0
+    assert rebuilt is False  # stale served, rebuild runs in background
+    assert cache.get("files")  # real bytes, not the empty fallback
+    assert elapsed < 1.0
+
+
 # ------------------------------------- AC6: concurrent callers, one build
 
 @pytest.mark.asyncio
