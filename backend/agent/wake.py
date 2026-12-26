@@ -318,6 +318,16 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
                 if '"kind": "busy"' in line or '"kind":"busy"' in line:
                     loop_mod.enqueue_message(conversation_id, prompt)
                     return
+                # #1403: the conversation was deleted between this fire's
+                # meta read and the claim (#1361's conversation_gone
+                # refusal). The journal events were consumed BEFORE the
+                # fire, and a re-queue is pointless - a deleted id's queue
+                # is purged - so the honest shape is a log line naming the
+                # loss, mirroring the meta-read "is gone" warning above.
+                if _gone_refusal(line):
+                    log.warning("wake target conversation %s was deleted "
+                                "mid-fire: the wake is gone", conversation_id)
+                    return
         except Exception:  # noqa: BLE001 — a failed wake must not kill the watcher
             log.exception("wake-fired run on conversation %s failed", conversation_id)
 
@@ -325,6 +335,25 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
     return "started"
+
+
+def _gone_refusal(line: str) -> bool:
+    """True when the line is the #1361 conversation_gone refusal event:
+    top-level ``type == "error"`` and ``kind == "conversation_gone"``.
+
+    A raw substring match is not enough (review of #1403): a
+    ``tool_start`` event carries model-supplied ``args``, and args that
+    happen to contain the substring would false-positive the check -- the
+    consumer would log a live conversation as lost and stop draining its
+    stream. Parse the line and require the top-level fields.
+    """
+    if '"conversation_gone"' not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return ev.get("type") == "error" and ev.get("kind") == "conversation_gone"
 
 
 async def _watch_loop() -> None:
