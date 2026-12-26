@@ -815,11 +815,12 @@ def render_tool_result(map_: dict, pattern: str | None,
             block += f" [referenced by {f['refs']}]"
         sigs = _sigs_for(f)
         # #1428 review: the budget measures the SERIALIZED form - JSON
-        # escaping (backslashes, quotes) inflates a signature past its raw
-        # character count, and the raw count let an escape-heavy result
-        # sail over the budget's character cap.
+        # escaping inflates both the signatures (backslashes, quotes) and
+        # the path block (a non-ASCII path serializes as \uXXXX, six
+        # characters per character); the raw counts let an escape-heavy
+        # result sail over the budget's character cap.
         cost = (
-            len(block)
+            len(json.dumps(block))
             + sum(len(json.dumps(s)) for s in sigs)
             + _ENTRY_OVERHEAD_CHARS
         ) // _CHARS_PER_TOKEN
@@ -829,12 +830,12 @@ def render_tool_result(map_: dict, pattern: str | None,
             room = (budget - used) * _CHARS_PER_TOKEN
             if selected or room <= 0:
                 break
-            fixed = len(block) + _ENTRY_OVERHEAD_CHARS
+            fixed = len(json.dumps(block)) + _ENTRY_OVERHEAD_CHARS
             if room <= fixed:
                 break
             keep = max(1, room - fixed)
             sigs = [s[:keep] for s in sigs[:1]] if sigs else []
-            cost = (len(block)
+            cost = (len(json.dumps(block))
                     + sum(len(json.dumps(s)) for s in sigs)
                     + _ENTRY_OVERHEAD_CHARS) // _CHARS_PER_TOKEN
             if used + cost > budget:

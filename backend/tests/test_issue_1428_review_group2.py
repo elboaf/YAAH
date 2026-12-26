@@ -139,6 +139,30 @@ async def test_serialized_result_stays_within_the_budget(repo):
         )
 
 
+
+
+@pytest.mark.asyncio
+async def test_serialized_result_stays_within_the_budget_non_ascii_paths(
+        repo):
+    r"""A non-ASCII PATH serializes as \uXXXX (six characters per
+    character): the budget must measure the serialized path block too,
+    not just the signatures."""
+    name = "\u754c" * 70
+    for i in range(10):
+        (repo / "pkg" / f"{name}{i}.py").write_text(
+            "def a():\n    return 1\n\n\ndef b():\n    return 2\n",
+            encoding="utf-8")
+    wm._INFLIGHT.clear()
+    for budget in (200, 400, 1000):
+        result = await wm.workspace_map(str(repo), pattern="",
+                                        budget=budget)
+        serialized = json.dumps(result)
+        assert len(serialized) <= budget * wm._CHARS_PER_TOKEN, (
+            f"budget {budget}: serialized {len(serialized)} chars over "
+            f"the {budget * wm._CHARS_PER_TOKEN}-char cap"
+        )
+
+
 # ---------------------------------------------------------------- F: cap
 
 
