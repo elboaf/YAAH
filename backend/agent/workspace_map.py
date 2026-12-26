@@ -721,13 +721,26 @@ def render_tool_result(map_: dict, pattern: str | None,
     ref_contents: dict[str, str] = {}
     root = Path(map_["root"]) if map_.get("root") else None
 
+    def _sym_matches(name: str) -> bool:
+        # #1428 review: the schema advertises name patterns for symbols
+        # too ('git*'), so symbol names get the same glob semantics as
+        # paths —  plain names keep substring matching.
+        if not p_lower:
+            return False
+        n_lower = name.lower()
+        return (
+            fnmatch.fnmatch(n_lower, p_lower)
+            or fnmatch.fnmatch(n_lower, f"*{p_lower}*")
+            or p_lower in n_lower
+        )
+
     def _file_matches(f: dict) -> bool:
         if _matches(f["path"], pattern):
             return True
+        if any(_sym_matches(s["name"]) for s in f["symbols"]):
+            return True
         if not p_lower:
             return False
-        if any(p_lower in s["name"].lower() for s in f["symbols"]):
-            return True
         if root is not None:
             text = ref_contents.get(f["path"])
             if text is None:
@@ -742,17 +755,56 @@ def render_tool_result(map_: dict, pattern: str | None,
         return False
 
     matched = [f for f in files if _file_matches(f)]
-    for f in matched:
+    # #1428 review: matching symbols are selected BEFORE the per-file
+    # signature cap —  a file whose 13th function matched the query no longer returns only
+    # the other 12; remaining capacity fills with the rest. Reference-
+    # only matches still return the containing file without displacing a
+    # directly requested definition.
+    def _sigs_for(f: dict) -> list[str]:
         syms = f["symbols"]
+        matching = [
+            s["signature"] for s in syms if _sym_matches(s["name"])
+        ]
+        rest = [
+            s["signature"] for s in syms
+            if not _sym_matches(s["name"]) and s["signature"]
+            not in matching
+        ]
+        ordered = matching + rest
+        return ordered[:12]
+
+    # #1428 review: the serialized envelope costs budget too —  JSON keys, separators and per-entry fields are real bytes the model
+    # reads. ~90 chars per entry + a fixed envelope overhead.
+    _ENVELOPE_CHARS = 120
+    _ENTRY_OVERHEAD_CHARS = 90
+    used += _ENVELOPE_CHARS // _CHARS_PER_TOKEN
+    for f in matched:
         block = f"{f['path']} ({f['lang']})"
         if f["path"] in dirty:
             block += " [dirty]"
         if f.get("refs"):
             block += f" [referenced by {f['refs']}]"
-        sigs = [s["signature"] for s in syms[:12]]
-        cost = (len(block) + sum(map(len, sigs))) // _CHARS_PER_TOKEN
-        if used + cost > budget and selected:
-            break
+        sigs = _sigs_for(f)
+        cost = (
+            len(block)
+            + sum(map(len, sigs))
+            + _ENTRY_OVERHEAD_CHARS
+        ) // _CHARS_PER_TOKEN
+        # #1428 review: the budget binds the FIRST entry too —  an oversized first file no longer rides in for free (its signatures
+        # are trimmed to what fits before the entry is dropped).
+        if used + cost > budget:
+            room = (budget - used) * _CHARS_PER_TOKEN
+            if selected or room <= 0:
+                break
+            fixed = len(block) + _ENTRY_OVERHEAD_CHARS
+            if room <= fixed:
+                break
+            keep = max(1, room - fixed)
+            sigs = [s[:keep] for s in sigs[:1]] if sigs else []
+            cost = (len(block) + sum(map(len, sigs))
+                    + _ENTRY_OVERHEAD_CHARS) // _CHARS_PER_TOKEN
+            if used + cost > budget:
+                break
         used += cost
         selected.append((f, sigs))
     out = {

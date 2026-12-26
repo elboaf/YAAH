@@ -214,6 +214,50 @@ async def test_dirty_cache_survives_warm_requests(repo, monkeypatch):
     assert len(runs) == 1
 
 
+@pytest.mark.asyncio
+async def test_glob_pattern_matches_symbol_names(repo):
+    """#1428 review: the schema advertises name patterns for symbols
+    too ('Scheduler*') '+\n    a glob must hit the definition file, not fall through
+    to a literal substring search."""
+    result = await wm.workspace_map(str(repo), pattern="Sched*")
+    paths = {f["path"] for f in result["files"]}
+    assert any("scheduler.py" in p for p in paths)
+
+
+@pytest.mark.asyncio
+async def test_matching_symbol_survives_the_signature_cap(repo):
+    """#1428 review: a file with more symbols than the per-file cap
+    still surfaces the MATCHING definition first '+\n    the cap no longer drops it in favour of the rest."""
+    syms = []
+    for i in range(15):
+        syms.append(f"def plain_{i}():\n    return {i}\n")
+    syms.append("def needle_target():\n    return 1\n")
+    (repo / "pkg" / "many.py").write_text(
+        chr(10).join(syms), encoding="utf-8"
+    )
+    wm._INFLIGHT.clear()
+    await wm.get_map(str(repo), rebuild=True)
+    result = await wm.workspace_map(str(repo), pattern="needle_target")
+    entry = next(f for f in result["files"] if "many.py" in f["path"])
+    assert entry["signatures"][0].startswith("def needle_target")
+
+
+@pytest.mark.asyncio
+async def test_tiny_budget_does_not_pass_the_first_file_free(repo):
+    """#1428 review: the budget binds the FIRST entry too
+    an oversized first file no longer rides in untouched."""
+    await wm.get_map(str(repo), rebuild=True)
+    result = await wm.workspace_map(str(repo), pattern="", budget=200)
+    total_sig_chars = sum(
+        len(s)
+        for f in result["files"]
+        for s in f["signatures"]
+    )
+    # 200 tokens ~ 800 chars: signatures + block + envelope must stay
+    # within a bound the old code (480+ chars before metadata) blew.
+    assert total_sig_chars <= 800
+
+
 # --------------------------------------- AC4: fallback, never an error
 
 @pytest.mark.asyncio
