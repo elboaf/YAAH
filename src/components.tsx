@@ -3503,6 +3503,16 @@ export function RemoteTranscriptDialog({
       // host-local writes until expiry: the unmount cleanup has already
       // skipped it once for the in-flight save, and this is the settlement.
       void releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+      // #1409: release the component's held token too, not just the host's
+      // lease row. The renewal effect keys on leaseToken state: a token
+      // left held after the failure kept the 45s interval armed on the dead
+      // token, and the host's next rejection tore down edit mode and wiped
+      // the pending message 45s later - the teardown this message promises
+      // will not happen. Clearing the state disarms the interval AND the
+      // unmount cleanup (which compares leaseTokenRef), so the release
+      // above stays the single settlement. The draft, edit mode, and this
+      // message stay: retry re-acquires via Edit, Cancel exits cleanly.
+      holdLease(null)
       setSyncMessage(`Changes remain pending locally. Retry sync when the device reconnects: ${errorMessage(error)}`)
       void syncPendingRemoteDeviceCommits(hostId, conversationId).catch(() => {})
       // The failed commit never landed: the held token is dead weight and
