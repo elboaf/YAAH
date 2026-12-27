@@ -91,6 +91,19 @@ def _reset_access_mode_state():
     yield
     _loop._pending_mode_changes.clear()
     _loop._in_flight_tools.clear()
+    # The per-conversation cancel registries leak the same way.
+    # cancel_agent's last-resort branch (no registered event, no
+    # reservation, no driver event - the state an idle chat is in)
+    # leaves a pre-admission stop marker; the marker's only consumer
+    # is a FUTURE run on the same id, so with no run ever starting it
+    # survives for the worker's lifetime and kills an unrelated later
+    # turn with stopped(cancelled by user) at its admission check
+    # (#1432's leak, suite-wide: the #1361/#1417 fixtures sweep only
+    # their own ids). A stale _cancel_events entry (a driver event a
+    # torn-down run never popped) cancels the next run the same way.
+    _loop._pre_admission_stops.clear()
+    _loop._cancel_events.clear()
+    _loop._reserved_cancel_events.clear()
 
 
 @pytest.fixture(autouse=True)
