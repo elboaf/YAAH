@@ -284,3 +284,87 @@ async def test_cancel_before_the_settle_s_first_step_drops_the_marker(
     assert sched.run_marker(aid) is None, (
         "a pre-first-step cancellation must drop the marker via the "
         "task's done-callback identity sweep")
+
+
+async def test_stamp_to_task_gap_cancellation_drops_the_marker(
+        tmp_path, monkeypatch):
+    """#1427 review round 3: the stamp-to-task gap itself -- fire_agent
+    cancelled while parked inside list_instructions (the await between
+    set_run_marker and asyncio.create_task). The settle task does not
+    exist yet, so its done-callback never runs: the gap's own
+    except-BaseException handler must drop the marker by identity."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(
+        _agent_row(tmp_path, conv, id="stampGap1427"))
+    aid = agent_row["id"]
+
+    async def park_forever(*_a, **_k):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(sched, "list_instructions", park_forever)
+
+    row = await get_agent(aid)
+    fire = asyncio.create_task(
+        sched.fire_agent(row, claim_wait=5.0, late_wait=None))
+    await asyncio.sleep(0.05)  # fire_agent parks inside list_instructions
+    assert sched.run_marker(aid) is not None, "premise: the fire stamped"
+    fire.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await fire
+    assert sched.run_marker(aid) is None, (
+        "a cancellation inside the stamp-to-task gap must drop the "
+        "marker: no settle task exists yet to run its clears")
+
+
+async def test_settle_cancelled_before_its_first_step_keeps_the_sweep(
+        tmp_path, monkeypatch):
+    """#1427 review round 3, deterministic pre-start cancellation: the
+    settle task is cancelled in the SAME turn the fire is cancelled --
+    before the event loop ever steps the settle coroutine. Cancellation
+    of a never-started task runs its done-callback WITHOUT ever stepping
+    the coroutine, so the #1398 handler inside _run_and_settle cannot
+    run: the done-callback identity sweep is the only cleanup that can
+    drop the marker."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(
+        _agent_row(tmp_path, conv, id="preStart1427"))
+    aid = agent_row["id"]
+
+    async def fake_settle(*_a, **_k):
+        # Only ever reached if the coroutine gets a first step; this
+        # test cancels before that, so the marker sweep below is the
+        # only observable that can distinguish the two paths.
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(sched, "_run_and_settle", fake_settle)
+
+    row = await get_agent(aid)
+    fire = asyncio.create_task(
+        sched.fire_agent(row, claim_wait=5.0, late_wait=None))
+    await asyncio.sleep(0.05)  # fire_agent parked on the claim verdict
+    assert sched.run_marker(aid) is not None, "premise: the fire stamped"
+
+    settle_tasks = [t for t in asyncio.all_tasks()
+                    if t is not asyncio.current_task() and t is not fire]
+    assert settle_tasks, "premise: the settle task exists"
+    settle = settle_tasks[0]
+    # Cancel both in the same turn: the settle task is cancelled while
+    # its coroutine has taken no step, so the #1398 CancelledError
+    # handler inside it cannot run -- the done-callback identity sweep
+    # is the only cleanup that can drop the marker, and the assertion
+    # below proves it does.
+    fire.cancel()
+    settle.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await fire
+    # Drive the loop until the cancelled tasks fully unwind: their
+    # done-callbacks fire via call_soon, so the marker sweep lands one
+    # or more scheduling passes later.
+    for _ in range(20):
+        if sched.run_marker(aid) is None:
+            break
+        await asyncio.sleep(0.01)
+    assert sched.run_marker(aid) is None, (
+        "a settle task cancelled before its first step must drop the "
+        "marker via the done-callback sweep -- the coroutine's #1398 "
+        "handler never ran")
