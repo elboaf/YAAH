@@ -126,6 +126,11 @@
       "sha256": "bfa81deeea6cadb3171b590b40b651981833d95baf5f7dcaf5b2e9ec7b2e0641"
     },
     {
+      "name": "workspace_map",
+      "bytes": 734,
+      "sha256": "688abde7882d9a4f0cf3c56c535007ad942046614565d7a095939cbf10df48fa"
+    },
+    {
       "name": "sandbox_test",
       "bytes": 657,
       "sha256": "8bfd3aac420d263df924e7aa066427d5d7e0bc2801868191467b98f4dba1b142"

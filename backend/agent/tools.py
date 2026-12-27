@@ -577,6 +577,14 @@ HELP_DOCS: dict = {
         "when the cap is hit rather than assuming nothing else "
         "matches."
     ),
+    "workspace_map": (
+        "#1353: deterministic static map of the checkout - ranked "
+        "definitions with signatures for a name pattern, cross-file "
+        "reference counts, and dirty flags on files with uncommitted "
+        "edits. Use it instead of re-reading whole files to find where "
+        "things are defined. No semantic search: the pattern matches "
+        "names and paths. Remote workspaces are not mapped in v1."
+    ),
     "get_help": (
         "With no argument, lists every tool with its full one-line "
         "description. With a name, returns the tool's parameter "
@@ -3776,6 +3784,17 @@ EXECUTORS.update(detached_mod.EXECUTORS)
 # above. Not Windows/remote gated — pure in-process state.
 TOOLS_SCHEMA += [todo_mod.TODO_WRITE_SCHEMA, todo_mod.TODO_READ_SCHEMA]
 
+# Issue #1353: the workspace map. Registered on EVERY host and every
+# surface (chats, sub-agents, scheduled fires) per the standing parity
+# rule; NOT in REMOTE_TOOLS — a namespaced workspace's map question
+# belongs to the remote host's checkout, and v1 builds no second cache
+# across the exec channel (the executor answers "remote workspaces are
+# not mapped" for a remote target).
+from backend.agent import workspace_map as workspace_map_mod
+
+TOOLS_SCHEMA += [workspace_map_mod.WORKSPACE_MAP_SCHEMA]
+EXECUTORS[workspace_map_mod.WORKSPACE_MAP_TOOL] = workspace_map_mod.workspace_map
+
 # Windows Sandbox tools (disposable test VMs + persistent dev toolkit,
 # see backend/agent/sandbox.py): Windows-only for the same reason, and
 # additionally stripped for remote sessions in get_schemas() — the sandbox
@@ -3800,6 +3819,9 @@ SCHEMAS = {s["function"]["name"]: s for s in TOOLS_SCHEMA}
 
 _READ_TOOLS = {
     "read_file", "search_files",
+    # #1353: the workspace map is a deterministic static read - it builds
+    # a cache under the app data dir and changes nothing in the workspace
+    "workspace_map",
     "web_search", "web_fetch", "view_image", "show_image", "load_skill",
     # pure observation: availability, enabled, session state
     "sandbox_status",

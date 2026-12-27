@@ -10,7 +10,7 @@ text; the harness only injects at the seams the tests already use
 DB/config/memory/skills roots, scripted model_client.chat).
 
 Combo id grammar (flags in canonical order):
-  <win|posix>-<family>[-plan|-noskills|-nomemory|-override|-sandboxonly]
+  <win|posix>-<family>[-plan|-noskills|-nomemory|-wsmap|-override|-sandboxonly]
 Families:
   local        full chat turn through loop.run_agent_turn
   remote       chat turn over a remote-namespaced workspace (fixture host)
@@ -104,6 +104,7 @@ def _warm_lazy_imports():
                 "plan": False,
                 "skills": False,
                 "memory": False,
+                "wsmap": False,
                 "override": False,
                 "policy": False,
             },
@@ -140,6 +141,7 @@ SECTION_OPENINGS = [
     ("project-notes", "# Project notes"),
     ("persistent-memory", "# Persistent memory ("),
     ("persistent-memory", "# Persistent memory"),
+    ("workspace-map", "# Workspace map"),
     ("windows-sandbox", "# Windows Sandbox (for tests that need isolation)"),
     ("skills-index", "Skills available (load with the load_skill tool"),
     ("subagent-index", "Sub-agents available"),
@@ -342,27 +344,32 @@ def _reset_remotes() -> None:
 
 
 def _iter_local(windows: bool) -> list:
-    """Every local combo id, generated from toggles (2^5 on each platform:
-    combo ids enumerate plan/skills/memory/override/policy."""
+    """Every local combo id, generated from toggles (2^6 on each platform:
+    combo ids enumerate plan/skills/memory/wsmap/override/policy. #1353
+    added the workspace-map-fragment axis, halving nothing - the matrix
+    doubled from 64 to 128 local combos.)"""
     out = []
     prefix = "win" if windows else "posix"
     for plan in (0, 1):
         for skills in (0, 1):
             for memory in (0, 1):
-                for override in (0, 1):
-                    for policy in (0, 1):
-                        parts = [f"{prefix}-local"]
-                        if plan:
-                            parts.append("plan")
-                        if not skills:
-                            parts.append("noskills")
-                        if not memory:
-                            parts.append("nomemory")
-                        if override:
-                            parts.append("override")
-                        if policy:
-                            parts.append("sandboxonly")
-                        out.append("-".join(parts))
+                for wsmap in (0, 1):
+                    for override in (0, 1):
+                        for policy in (0, 1):
+                            parts = [f"{prefix}-local"]
+                            if plan:
+                                parts.append("plan")
+                            if not skills:
+                                parts.append("noskills")
+                            if not memory:
+                                parts.append("nomemory")
+                            if wsmap:
+                                parts.append("wsmap")
+                            if override:
+                                parts.append("override")
+                            if policy:
+                                parts.append("sandboxonly")
+                            out.append("-".join(parts))
     return out
 
 
@@ -430,6 +437,9 @@ def _split_combo(combo: str) -> dict:
             # shows the chosen invariant (memory section iff the resolved
             # schemas include a memory tool).
             "memory": "subagents" in parts,
+            # #1353: sub-agent prompts never carry the workspace-map
+            # fragment (Q3 ruling) - the dimension is always off here.
+            "wsmap": False,
                 "override": False,
             "policy": False,
         }
@@ -437,6 +447,7 @@ def _split_combo(combo: str) -> dict:
         "plan": "plan" in parts,
         "skills": "noskills" not in parts,
         "memory": "nomemory" not in parts,
+        "wsmap": "wsmap" in parts,
         "override": "override" in parts,
         "policy": "sandboxonly" in parts,
     }
@@ -448,6 +459,9 @@ def _split_combo(combo: str) -> dict:
             "plan": "plan" in parts,
             "skills": "noskills" not in parts,
             "memory": "nomemory" not in parts,
+            # #1353: remote workspaces are not mapped in v1; the fragment
+            # dimension never applies to a remote combo.
+            "wsmap": False,
             "override": False,
             "policy": "sandboxonly" in parts,
         }
@@ -554,6 +568,12 @@ def _prep_flags(flags: dict) -> None:
 
     config_mod.save_config({"memory": {"enabled": bool(flags["memory"])}})
 
+    # #1353: the workspace-map fragment is a config dimension like memory -
+    # the combo flips workspace_map.fragment_enabled so the manifest shows
+    # the fragment section's bytes (and its token cost) on/off.
+    config_mod.save_config({
+        "workspace_map": {"fragment_enabled": bool(flags.get("wsmap"))}
+    })
     workspace = (
         REMOTE_WS if flags["kind"] == "remote" else LOCAL_WS
     )
@@ -578,7 +598,33 @@ def _prep_flags(flags: dict) -> None:
             "verifies the project-notes injection path, not this text.",
             encoding="utf-8",
         )
+        # #1353: seed one code file so the wsmap combos render the
+        # workspace-map fragment's REAL bytes (and its token cost in the
+        # manifest) instead of an honestly-empty fragment. Deterministic
+        # fixture content - the harness measures assembly, not code.
+        (Path(LOCAL_WS) / "fixture_mod.py").write_text(
+            "def fixture_helper(value):\n"
+            "    return value + 1\n\n\n"
+            "class FixtureThing:\n"
+            "    def method(self, other):\n"
+            "        return self.other + other\n",
+            encoding="utf-8",
+        )
+    # #1353: the fragment serves from the map CACHE and never blocks a
+    # turn on a cold build - so a wsmap combo would render an honestly
+    # empty fragment on the first pass. Warm the fixture workspace's cache
+    # here (synchronous, off the render path) so the manifest carries the
+    # fragment's real bytes and its measured token cost. #1428 review:
+    # AFTER fixture_mod.py is written - a standalone first render warmed
+    # an empty workspace and omitted the fragment until a second render.
+    if flags.get("wsmap") and flags["kind"] == "local":
+        from backend.agent import workspace_map as workspace_map_mod
+
+        workspace_map_mod._rebuild_sync(Path(LOCAL_WS))
+
+
     subagents_mod.scan_agents()
+
 
 
 def noop_skill_body(name: str) -> str:

@@ -812,6 +812,24 @@ def _memory_notes(workspace: str) -> str:
         return ""
 
 
+async def _workspace_map_fragment(workspace: str) -> str:
+    """#1353: the optional workspace-map prompt fragment. OFF by default
+    (config workspace_map.fragment_enabled); empty string on any error —
+    optional context must never break a turn.
+
+    #1428 review: the async twin — the full freshness check (HEAD sha,
+    every indexed file's mtime, the new-file walk) runs OFF the event
+    loop, and a stale cache is refreshed by the shared background
+    rebuild. The sync probe in workspace_map stays optimistic; this is
+    the authoritative path for the per-turn append."""
+    from backend.agent import workspace_map as workspace_map_mod
+
+    try:
+        return await workspace_map_mod.fragment_for_prompt_async(workspace)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _say_emissions_enabled() -> bool:
     """#207: voice.say_emissions gates spoken-briefing GENERATION (prompt
     section + `say` events). Absent key reads enabled — no migration."""
@@ -884,8 +902,10 @@ def _say_persona() -> str:
 # Per-turn appends in _run_agent_claimed (after #8):
 #   9. Project notes (AGENTS.md)                          (always for non-remote)
 #   10. Persistent memory index                            (variance: #169)
-#   11. Plan-mode note                                     (variance: plan)
-#   12. Sandbox-only policy note                           (variance: policy)
+#   11. Workspace map fragment                             (variance: #1353,
+#       config workspace_map.fragment_enabled, default OFF until measured)
+#   12. Plan-mode note                                     (variance: plan)
+#   13. Sandbox-only policy note                           (variance: policy)
 #
 # Every variance block and per-turn append uses the standard '\n\n---\n\n'
 # separator so section splitters (prompt_manifest, KV-cache docs) can
@@ -1080,6 +1100,22 @@ def _default_system_prompt(workspace: str = "") -> str:
         "web_search", "web_fetch", "view_image", "show_image", "read_file", "write_file",
         "create_file", "edit_file", "delete_file", "move_file",
         "search_files",
+        # #1353: the workspace symbol map (registered on every host; not
+        # in REMOTE_TOOLS — a remote target's executor answers honestly).
+        # Target-aware guidance (#1428 review): while the turn executes on
+        # a remote host the map is not mapped there in v1 — the prose must
+        # say so instead of pointing a remote session at a lookup that only
+        # answers "not mapped". The target check includes the NAMESPACE,
+        # not just the resolved host: a namespaced workspace whose owning
+        # host is offline resolves host=None but still executes remotely
+        # (the executor answers "not mapped"), so the local-map guidance
+        # must not ride it.
+        ("workspace_map (live symbol map of the local checkout: ranked "
+         "definitions and reference counts; consult it instead of "
+         "re-reading whole files)"
+         if host is None and remote_mod.parse_ns(workspace) is None else
+         "workspace_map (not mapped for remote targets in this version "
+         "— read files on the owning host directly)"),
         "get_help (full docs for any tool; call with no argument to list them)",
         "spawn_agent (delegate self-contained work to a sub-agent; see the "
         "sub-agents index below)",
@@ -4844,10 +4880,28 @@ async def _run_agent_claimed(
     # so the prefix cache stays byte-stable; a per-turn objective only costs a
     # tail re-prefill, like growing history.
     messages.extend(history)
+    # #1353: the optional workspace-map fragment (config
+    # workspace_map.fragment_enabled, default OFF until measured) rides a
+    # TAIL message, not the head (#1428 review): the head is persisted as
+    # frozen_system_prompt on the freeze turn, so a head-appended fragment
+    # becomes durable conversation state — turning the flag off, deleting
+    # the cache, or restarting with the same database would still replay
+    # those bytes. A tail is rebuilt fresh every turn: the flag, the cache,
+    # and the index are consulted every time, and the mid-turn rebuild
+    # keeps it (it lives after the fold boundary). Sub-agents never
+    # receive it (Q3 ruling) — this is the parent-chat surface only.
     # #1190: the index where the replayed conversation ends and the TAIL
-    # messages begin (objective, todo, host connection, skill block) - the
-    # mid-turn rebuild keeps the head and re-appends everything from here.
+    # messages begin (workspace-map fragment, objective, todo, host
+    # connection, skill block) - the mid-turn rebuild keeps the head and
+    # re-appends everything from here. #1428 review: the boundary is set
+    # BEFORE the fragment append - the fragment is transient (never
+    # persisted), so a boundary set after it excluded it from the captured
+    # tail block and a mid-turn fold's rebuild dropped it for the rest of
+    # the turn.
     _fold_tails_from = len(messages)
+    map_fragment = await _workspace_map_fragment(workspace)
+    if map_fragment:
+        messages.append({"role": "user", "content": map_fragment})
     # #1230 review: the rebuild reports its NEW boundary through this box -
     # a rebuild replaces ``messages`` wholesale, so the captured index must
     # be refreshed before the next aligned fold slices a prefix from it.

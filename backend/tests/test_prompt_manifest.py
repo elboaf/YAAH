@@ -24,6 +24,9 @@ REPRESENTATIVES = [
     f"{PFX}-local",
     f"{PFX}-local-plan",
     f"{PFX}-local-override",
+    # #1353: the workspace-map-fragment axis has its own representative -
+    # the manifest must show the fragment section's bytes on/off.
+    f"{PFX}-local-wsmap",
     f"{PFX}-remote-plan-skills-memory-sandboxonly",
     f"{PFX}-remote-offline-plan",
     f"kind-subagents-{PFX}-skills",
@@ -68,10 +71,11 @@ def test_git_editor_recipe_rendered_exactly_once_per_win_local_combo():
 
 def test_matrix_shape():
     combos = pm.iter_combos()
-    # 85 since #620 removed the compaction axis (win-local combos halved
-    # 2x: 64 total); was 151 after #339, 215 before host computer use
-    # was retired.
-    assert len(combos) == 85
+    # 149 since #1353 added the workspace-map-fragment axis (local combos
+    # doubled 2^5 -> 2^6 per platform: 128 local + 16 remote + 5 kind);
+    # was 85 since #620 removed the compaction axis, 151 before #339,
+    # 215 before host computer use was retired.
+    assert len(combos) == 149
     assert len(set(combos)) == len(combos)
     assert "win-local-plan" in combos
     assert "posix-remote-offline-normal" in combos
