@@ -32,11 +32,21 @@ def _clean_cursor():
     the ids this suite touches (the same blind spot #1417 names in the
     #1361 fixture)."""
     ids = range(1, 10000)
-    for cid in ids:
-        hub_mod.purge_conversation(cid)
+
+    def _purge_all():
+        for cid in ids:
+            hub_mod.purge_conversation(cid)
+            # #1432: this suite drives purge_conversation_state with
+            # cancel_live_run=True, so cancel_agent's last-resort branch
+            # leaves a pre-admission stop marker on the cid. The cursor
+            # fixture must sweep it too - a marker with no run to consume
+            # it leaks into every later test in the worker.
+            loop_mod._pre_admission_stops.discard(cid)
+            loop_mod._cancel_events.pop(cid, None)
+
+    _purge_all()
     yield
-    for cid in ids:
-        hub_mod.purge_conversation(cid)
+    _purge_all()
 
 
 async def test_delete_purges_the_hub_tape_cursor(_clean_cursor):
