@@ -1823,6 +1823,26 @@ async def list_remote_conversations(host_id: str) -> list[dict]:
         return [dict(row) for row in await cur.fetchall()]
 
 
+async def purge_remote_device_cache(host_id: str) -> int:
+    """Drop every cached row keyed by a removed device's host_id (#1414).
+
+    Deleting the parent rows cascades to the child tables when FKs are
+    enforced (PRAGMA foreign_keys = ON per connection), but the children
+    are also deleted explicitly so the purge holds even if enforcement is
+    ever off. Returns the number of remote_conversations rows removed.
+    """
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "DELETE FROM remote_conversations WHERE host_id=?", (host_id,)
+        )
+        removed = cur.rowcount
+        await db.execute("DELETE FROM remote_messages WHERE host_id=?", (host_id,))
+        await db.execute("DELETE FROM remote_pending_commits WHERE host_id=?", (host_id,))
+        await db.commit()
+        return removed
+
+
 def _revision_token(counter: int) -> str:
     return f"r:{counter}"
 

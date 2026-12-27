@@ -732,6 +732,7 @@ from backend.db.database import (
     release_remote_edit_lease,
     get_remote_conversation_snapshot,
     commit_remote_conversation,
+    purge_remote_device_cache,
     pending_remote_commits,
     queue_remote_commit,
     acknowledge_remote_commit,
@@ -5827,6 +5828,10 @@ async def api_disconnect_remote_device(host_id: str):
 async def api_remove_remote_device(host_id: str):
     remote_mod.unregister_remote(host_id)
     _save_remote_device_profiles([profile for profile in _remote_device_profiles() if profile.get("host_id") != host_id])
+    # Purge the removed device's cached transcripts and queued commit intents
+    # in the same breath (#1414): the tables are unreachable once the profile
+    # is gone, so anything left behind would persist forever.
+    await purge_remote_device_cache(host_id)
     return {"ok": True}
 
 
