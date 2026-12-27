@@ -1755,10 +1755,15 @@ async def upsert_remote_conversation(
     gen = (get_cache_purge_generation(host_id)
            if purge_generation is None else purge_generation)
     async with open_db() as db:
-        await db.execute("BEGIN")
-        # Re-checked under the transaction: a purge that landed after this
-        # writer sampled its generation is fenced (the BEGIN serializes the
-        # check against purge_remote_device_cache's BEGIN IMMEDIATE).
+        # BEGIN IMMEDIATE takes the write lock BEFORE the generation check
+        # (#1414 review): a deferred BEGIN does not lock, so a writer could
+        # pass the check and commit only after the purge committed. With the
+        # write lock held across the check, the purge's own BEGIN IMMEDIATE
+        # waits for this writer, and a writer that paused here waits for the
+        # purge - the check can never slip past a purge that already landed.
+        await db.execute("BEGIN IMMEDIATE")
+        # Re-checked under the write lock: a purge that landed after this
+        # writer sampled its generation is fenced.
         if get_cache_purge_generation(host_id) != gen:
             await db.commit()
             return

@@ -193,3 +193,125 @@ async def test_inflight_refresh_after_purge_is_fenced(monkeypatch):
     kept = await list_remote_conversations(HOST)
     assert [row["conversation_id"] for row in kept] == ["42"]
     assert kept[0]["title"] == "Fresh device"
+
+
+
+
+
+
+@pytest.mark.asyncio
+async def test_fence_check_races_a_purge_committed_after_the_check(monkeypatch):
+    """#1414 review (round 2): the generation re-check must hold the write
+    lock, not just run inside a deferred transaction.
+
+    The race the review demands, driven through the real code path: a
+    writer opens its write transaction, passes its in-transaction check,
+    and pauses BEFORE its write; the purge races in during that pause.
+    With the check under BEGIN IMMEDIATE the writer holds the write lock
+    across the pause, so the purge's BEGIN IMMEDIATE blocks on its busy
+    timeout until the writer commits - the ordering is forced (writer
+    first, purge second) and no orphan row survives. Pre-fix the deferred
+    BEGIN took no write lock, the purge committed inside the pause window,
+    and the writer's stale-snapshot write then collided with the purged
+    state instead of being ordered behind it.
+    """
+    import asyncio
+    import contextlib
+
+    import backend.db.database as database_mod
+
+    await _seed_cached_device()  # generation 0, one cached row
+
+    # Pause the writer AFTER its BEGIN IMMEDIATE (write lock held) and
+    # BEFORE its check/write land, with the event loop free so the purge
+    # task genuinely races. The pause wraps open_db so it rides the real
+    # upsert path.
+    real_open_db = database_mod.open_db
+    paused = asyncio.Event()
+    release = asyncio.Event()
+
+    class _PausingDB:
+        def __init__(self, db):
+            self._db = db
+
+        async def execute(self, sql, *args, **kwargs):
+            result = await self._db.execute(sql, *args, **kwargs)
+            # Pause after the writer's transaction opens, whichever BEGIN
+            # shape the code uses (the seam must fire pre-fix too, or the
+            # negative control degrades into a timeout instead of the real
+            # assertion).
+            stripped = sql.strip()
+            if stripped in ("BEGIN", "BEGIN IMMEDIATE") and not paused.is_set():
+                paused.set()
+                await release.wait()
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._db, name)
+
+        async def __aenter__(self):
+            await self._db.__aenter__()
+            return self
+
+        async def __aexit__(self, *exc):
+            return await self._db.__aexit__(*exc)
+
+    @contextlib.asynccontextmanager
+    async def _pausing_open_db():
+        async with real_open_db() as db:
+            yield _PausingDB(db)
+
+    monkeypatch.setattr(database_mod, "open_db", _pausing_open_db)
+
+    # A refresh that sampled the generation before any purge existed.
+    writer = asyncio.create_task(upsert_remote_conversation(
+        HOST,
+        {"id": 42, "title": "Cached chat", "workspace": "C:/Proj",
+         "updated_at": "2026-12-01T00:00:00", "revision": "r:1"},
+        [{"id": "m1", "role": "user", "content": "hello"}],
+        purge_generation=0,
+    ))
+    await asyncio.wait_for(paused.wait(), timeout=30)
+    # The writer holds the write lock across the pause: the purge's
+    # BEGIN IMMEDIATE must block on its busy timeout until the writer
+    # commits. Pre-fix (deferred BEGIN, no lock) the purge committed here.
+    purge_task = asyncio.create_task(purge_remote_device_cache(HOST))
+    await asyncio.sleep(0.3)
+    assert not purge_task.done(), (
+        "the purge committed while the writer held the write-lock window "
+        "(the in-transaction check does not hold the write lock)"
+    )
+
+    release.set()
+    await asyncio.wait_for(writer, timeout=30)
+    removed = await asyncio.wait_for(purge_task, timeout=30)
+    # Ordering forced: the writer's write landed first, the purge then
+    # removed exactly that row. No orphan survives.
+    assert removed == 1, (
+        f"purge removed {removed} row(s) - the writer slipped past the "
+        "fence and recreated rows for the removed device"
+    )
+    assert await list_remote_conversations(HOST) == []
+    assert not await get_remote_messages(HOST, "42")
+
+    # The purge bumped the generation: a stale token from before the purge
+    # is fenced when the writer's check runs after the purge committed,
+    # and a re-added device (no token -> the live generation) writes
+    # normally.
+    await upsert_remote_conversation(
+        HOST,
+        {"id": 42, "title": "Stale refresh", "workspace": None,
+         "updated_at": "2026-12-05T00:00:00", "revision": "r:9"},
+        [{"id": "m9", "role": "user", "content": "stale"}],
+        purge_generation=0,
+    )
+    assert await list_remote_conversations(HOST) == []
+    await upsert_remote_conversation(
+        HOST,
+        {"id": 42, "title": "Fresh device", "workspace": None,
+         "updated_at": "2026-12-06T00:00:00", "revision": "r:3"},
+        [{"id": "m1", "role": "user", "content": "fresh"}],
+    )
+    kept = await list_remote_conversations(HOST)
+    assert [row["conversation_id"] for row in kept] == ["42"]
+    assert kept[0]["title"] == "Fresh device"
