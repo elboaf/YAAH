@@ -68,3 +68,55 @@ async def test_purge_body_references_the_pre_admission_set():
         "marker - a purged conversation's marker survives for the "
         "process lifetime and a rowid-reused conversation's first run "
         "self-cancels (#1412)")
+
+
+@pytest.fixture
+def _clean_registries():
+    """The per-conversation registries are process-global; this suite's
+    ids start and end clean (the same discipline test_issue_1361 keeps).
+    The fixture yields a purge function the test calls with its cid - the
+    teardown re-purges every cid seen."""
+    seen: list[int] = []
+
+    def _purge(cid):
+        if cid not in seen:
+            seen.append(cid)
+        for reg in (loop_mod._message_queues, loop_mod._steer_flags,
+                    loop_mod._stopped_generations, loop_mod._pending_notices,
+                    loop_mod._reserved_cancel_events, loop_mod._cancel_events,
+                    loop_mod._handoff_custody, loop_mod._server_runs):
+            reg.pop(cid, None)
+        loop_mod._pre_admission_stops.discard(cid)
+        loop_mod._running_convs.discard(cid)
+
+    yield _purge
+    for cid in list(seen):
+        _purge(cid)
+
+
+async def test_purge_keeps_the_marker_for_a_claimed_run(_clean_registries):
+    """#1412 race (CI red on test_issue_1398's delete-while-busy):
+    a run that has CLAIMED the conversation but not yet registered its
+    cancel event is exactly the state where cancel_agent's last-resort
+    branch fires - the marker it adds is THAT run's stop signal, read at
+    its registration (#1222 check). The purge's discard must be
+    claim-guarded: eating the marker here lets the run sail on past the
+    deletion's cancel and hang on its model call. A claimed run cleans
+    the marker itself, so the guard leaks nothing."""
+    cid = await create_conversation("1412-claimed-run-marker")
+    _clean_registries(cid)  # registers it for teardown cleanup
+    loop_mod._running_convs.add(cid)
+    try:
+        # The delete route's cancel lands on the claimed-but-unregistered
+        # run: last-resort branch adds the marker.
+        loop_mod.cancel_agent(cid)
+        assert cid in loop_mod._pre_admission_stops
+
+        loop_mod.purge_conversation_state(cid, cancel_live_run=True)
+
+        # The marker SURVIVES for the claimed run: its registration reads
+        # it and stops the run.
+        assert cid in loop_mod._pre_admission_stops
+    finally:
+        loop_mod._running_convs.discard(cid)
+        loop_mod._pre_admission_stops.discard(cid)

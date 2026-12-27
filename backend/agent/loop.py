@@ -2179,14 +2179,26 @@ def purge_conversation_state(conversation_id: int,
         _sched._tape_note_claim_released(cid, None)
     # #1412: the pre-admission stop marker, AFTER the cancel above.
     # cancel_agent's last-resort branch (no cancel event, no reservation,
-    # no driver event - the state an idle chat is in) ADDS the marker, so
-    # a discard before the cancel would be re-added by the very cancel
-    # that follows it. Every discard site in the run's lifecycle is
-    # unreachable for a purged conversation, so without this the marker
-    # survives for the process lifetime and a rowid-reused conversation's
-    # first run self-cancels at admission (the #1222 check) reading the
-    # dead chat's stop intent.
-    _pre_admission_stops.discard(cid)
+    # no driver event) ADDS the marker, so a discard before the cancel
+    # would be re-added by the very cancel that follows it. Without this
+    # the marker survives for the process lifetime and a rowid-reused
+    # conversation's first run self-cancels at admission (the #1222
+    # check) reading the dead chat's stop intent.
+    #
+    # The discard is CLAIM-GUARDED (#1412 race, found by the CI red on
+    # test_issue_1398's delete-while-busy test): a run that has CLAIMED
+    # the conversation but not yet registered its cancel event is
+    # exactly the state where cancel_agent's last-resort branch fires -
+    # the marker it adds is THAT run's stop signal, read at its
+    # registration (the #1222 check). An unconditional discard here eats
+    # it and the run sails on past the deletion's cancel, hanging on its
+    # model call. A claimed run cleans the marker itself (the post-claim
+    # discard and the run's finally both discard it), so guarding on
+    # agent_is_running leaks nothing: the #1412 leak case - an idle chat
+    # whose cancel took the last-resort branch - has no claim, and its
+    # marker is dropped exactly as before.
+    if not agent_is_running(cid):
+        _pre_admission_stops.discard(cid)
 
 
 def enqueue_message(
