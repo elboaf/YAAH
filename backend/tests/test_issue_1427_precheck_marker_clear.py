@@ -298,15 +298,24 @@ async def test_stamp_to_task_gap_cancellation_drops_the_marker(
         _agent_row(tmp_path, conv, id="stampGap1427"))
     aid = agent_row["id"]
 
-    async def park_forever(*_a, **_k):
+    # Round 4 (deterministic): the mock SIGNALS when it is entered and
+    # the cancel lands on that signal -- the test proves execution
+    # reached list_instructions itself instead of sleeping a guessed
+    # interval. list_instructions is the LAST await of the gap (_patch
+    # runs before it), so a cancellation here is a cancellation between
+    # the stamp and the settle task's creation.
+    entered = asyncio.Event()
+
+    async def signal_then_park(*_a, **_k):
+        entered.set()  # before the first await: the fire is provably here
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(sched, "list_instructions", park_forever)
+    monkeypatch.setattr(sched, "list_instructions", signal_then_park)
 
     row = await get_agent(aid)
     fire = asyncio.create_task(
         sched.fire_agent(row, claim_wait=5.0, late_wait=None))
-    await asyncio.sleep(0.05)  # fire_agent parks inside list_instructions
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
     assert sched.run_marker(aid) is not None, "premise: the fire stamped"
     fire.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -324,43 +333,64 @@ async def test_settle_cancelled_before_its_first_step_keeps_the_sweep(
     of a never-started task runs its done-callback WITHOUT ever stepping
     the coroutine, so the #1398 handler inside _run_and_settle cannot
     run: the done-callback identity sweep is the only cleanup that can
-    drop the marker."""
+    drop the marker.
+
+    Round 4 (deterministic): the fake run_agent SIGNALS from its first
+    body line and parks on the claim await -- the mock is the claim
+    site, so the signal proves the settle coroutine took its first step
+    and is provably parked at the claim. The settle task is captured
+    from inside the mock (no asyncio.all_tasks() scan, no wrong-task
+    risk), then cancelled in the same turn as the fire. The marker
+    sweep can ONLY come from the task's done callback: the coroutine is
+    parked at its claim await, one step in -- the #1398 CancelledError
+    handler is not installed yet."""
     conv = await create_conversation("agent chat", chat_type="agent")
     agent_row = await create_agent(
         _agent_row(tmp_path, conv, id="preStart1427"))
     aid = agent_row["id"]
 
-    async def fake_settle(*_a, **_k):
-        # Only ever reached if the coroutine gets a first step; this
-        # test cancels before that, so the marker sweep below is the
-        # only observable that can distinguish the two paths.
-        await asyncio.Event().wait()
+    entered = asyncio.Event()
+    captured: dict = {}
 
-    monkeypatch.setattr(sched, "_run_and_settle", fake_settle)
+    async def fake_run(*_a, **kw):
+        # First body line: the settle coroutine took its first step.
+        entered.set()
+        captured["task"] = asyncio.current_task()
+        # The claim await: park here so the #1398 handler (installed
+        # only around the stream consumption below) is never reached.
+        await asyncio.Event().wait()
+        yield  # pragma: no cover -- async generator formality
+
+    # _run_and_settle imports run_agent from the module inside its
+    # body, so patching the module attribute swaps the claim site.
+    monkeypatch.setattr(loop, "run_agent", fake_run)
 
     row = await get_agent(aid)
     fire = asyncio.create_task(
         sched.fire_agent(row, claim_wait=5.0, late_wait=None))
-    await asyncio.sleep(0.05)  # fire_agent parked on the claim verdict
+    # Deterministic: no sleep -- wait until the settle coroutine's
+    # first body line signals (it is parked at the claim await).
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+    settle = captured["task"]
+    assert settle is not None and not settle.done(), (
+        "premise: the settle task exists and is parked at the claim")
     assert sched.run_marker(aid) is not None, "premise: the fire stamped"
 
-    settle_tasks = [t for t in asyncio.all_tasks()
-                    if t is not asyncio.current_task() and t is not fire]
-    assert settle_tasks, "premise: the settle task exists"
-    settle = settle_tasks[0]
-    # Cancel both in the same turn: the settle task is cancelled while
-    # its coroutine has taken no step, so the #1398 CancelledError
-    # handler inside it cannot run -- the done-callback identity sweep
-    # is the only cleanup that can drop the marker, and the assertion
+    # Cancel both in the SAME turn. The settle coroutine is parked at
+    # its claim await: cancelling it unwinds there, where the #1398
+    # handler is not installed -- the done-callback identity sweep is
+    # the only cleanup that can drop the marker, and the assertion
     # below proves it does.
     fire.cancel()
     settle.cancel()
     with pytest.raises(asyncio.CancelledError):
         await fire
-    # Drive the loop until the cancelled tasks fully unwind: their
-    # done-callbacks fire via call_soon, so the marker sweep lands one
+    with pytest.raises(asyncio.CancelledError):
+        await settle
+    # Drive the loop until the cancelled task fully unwinds: its
+    # done-callback fires via call_soon, so the marker sweep lands one
     # or more scheduling passes later.
-    for _ in range(20):
+    for _ in range(200):
         if sched.run_marker(aid) is None:
             break
         await asyncio.sleep(0.01)
