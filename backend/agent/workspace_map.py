@@ -740,17 +740,27 @@ def render_tool_result(map_: dict, pattern: str | None,
         # distinguishable: a genuinely empty folder says so; a folder
         # with only unsupported-language files lists what is there.
         root = Path(map_["root"]) if map_.get("root") else None
-        listing: list[str] = []
+        names: list[str] = []
         if root and root.exists():
             try:
-                listing = sorted(
-                    p.name for p in root.iterdir()
-                    if not p.name.startswith(".")
-                )[:40]
+                names = sorted(p.name for p in root.iterdir())
             except OSError:
-                listing = []
-        if not listing:
+                names = []
+        # #1428 review: dotfiles are skipped from the LISTING, not from
+        # the emptiness verdict - a workspace containing only dotfiles
+        # (e.g. just .env) is not genuinely empty; it gets an honest
+        # hidden-files answer instead of "the workspace is empty".
+        visible = [n for n in names if not n.startswith(".")]
+        if not names:
             return {"info": "no symbol data: the workspace is empty"}
+        listing = visible[:40]
+        if not listing:
+            return {
+                "info": (
+                    "no symbol data: the workspace has only hidden or "
+                    "unsupported files; read them directly"
+                )
+            }
         out = {
             "info": "no symbol data; file list follows",
             "files": listing,

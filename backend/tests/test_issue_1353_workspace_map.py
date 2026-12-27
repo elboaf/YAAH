@@ -290,6 +290,24 @@ async def test_genuinely_empty_folder_answer_differs(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dotfile_only_workspace_is_not_empty(tmp_path, monkeypatch):
+    """#1428 review: a workspace holding only dotfiles (just .env) is
+    not genuinely empty - it must not get the "workspace is empty"
+    verdict. The listing skips dotfiles, so the answer is the honest
+    hidden-or-unsupported info, distinct from both other answers."""
+    ws = tmp_path / "dotfiles"
+    ws.mkdir()
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    monkeypatch.setenv("YAAH_DB_PATH", str(tmp_path / "agent.db"))
+    wm._INFLIGHT.clear()
+    result = await wm.workspace_map(str(ws), pattern="")
+    assert "error" not in result
+    assert "info" in result
+    assert "workspace is empty" not in result["info"]
+    assert ".env" not in (result.get("files") or [])
+
+
+@pytest.mark.asyncio
 async def test_empty_workspace_never_errors(tmp_path, monkeypatch):
     ws = tmp_path / "empty"
     ws.mkdir()
