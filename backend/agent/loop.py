@@ -1316,11 +1316,27 @@ def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
 
 
+_run_gen: dict[int, int] = {}
+_run_gen_next = 0
+
+
+def current_run_generation(conversation_id: int) -> int | None:
+    """The generation of the conversation's CURRENT claim, or None when
+    unclaimed. #1420 (PR #1437 review round): the claim-release hook
+    reports this generation so a purge's tombstone is dropped only by
+    the release of the claim the purge interrupted - an after-release
+    purge (idle conversation) is the purge's own job to drop."""
+    return _run_gen.get(conversation_id)
+
+
 def try_begin_run(conversation_id: int) -> bool:
     """Atomically claim a conversation for a run; False if already claimed."""
+    global _run_gen_next
     if conversation_id in _running_convs:
         return False
     _running_convs.add(conversation_id)
+    _run_gen_next += 1
+    _run_gen[conversation_id] = _run_gen_next
     return True
 
 
@@ -2148,6 +2164,19 @@ def purge_conversation_state(conversation_id: int,
             # the run adopts it and reads it set at its next boundary.
             marshal_shared(cid, reserved_ev.set)
         cancel_agent(cid)
+    elif cid not in _running_convs:
+        # #1420 (PR #1437 review round, bot correction, round 2): the
+        # tombstone is bounded by release events - the run's own
+        # claim-release hook, a later snapshot, a rearm on a reused
+        # rowid, or the snapshot's unwound-claim prune. None of them can
+        # fire for a conversation that was ALREADY idle at purge time (or
+        # whose claim was released before the purge): no run will ever
+        # release a claim it does not hold, so the tombstone would strand
+        # until a snapshot or reuse. The purge stamps it None (unclaimed)
+        # and drops it here - the suppression window covers only a
+        # claimed-at-purge run's unwind, and a claimed id is left alone
+        # (the run's own release drops the tombstone at its release point).
+        _sched._tape_note_claim_released(cid, None)
 
 
 def enqueue_message(
@@ -4415,6 +4444,7 @@ async def run_agent(
             # teardown completes correctly. This finally always runs last
             # (it wraps the whole claimed-body iteration), so it is the
             # single guaranteed release point for the run.
+            gen = _run_gen.pop(conversation_id, None)
             _running_convs.discard(conversation_id)
             # #1420 (PR #1437 review round, bounded tombstone): the claim
             # release is the third event that can end a purge's suppression
@@ -4422,10 +4452,14 @@ async def run_agent(
             # layer never touches it), but the release POINT tells the tape
             # layer the run has unwound, so a deleted conversation's
             # tombstone is dropped here even when no later snapshot or
-            # rowid reuse would ever come. No-op for ids that were never
-            # purged; a reused rowid's tombstone was already cleared by
-            # its rearm, so a new run is never suppressed.
-            scheduler_mod._tape_note_claim_released(conversation_id)
+            # rowid reuse would ever come. The release reports the
+            # generation the claim was taken under (round 2): the tombstone
+            # is dropped only on a generation match, so a purge that landed
+            # AFTER this release belongs to the purge's own idle branch,
+            # not to this hook. No-op for ids that were never purged; a
+            # reused rowid's tombstone was already cleared by its rearm, so
+            # a new run is never suppressed.
+            scheduler_mod._tape_note_claim_released(conversation_id, gen)
             # #1133 review: the notices held at the run-end drain (a
             # natural completion splits them off in _handoff_end_items)
             # fire NOW -- the claim above is released, so the continuation

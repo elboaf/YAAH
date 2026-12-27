@@ -209,7 +209,7 @@ async def test_purged_id_reused_by_a_new_run_reads_as_running(monkeypatch):
         scheduler_mod.settle_interactive_tape(cid, expected=armed)
         with scheduler_mod._tape_lock:
             scheduler_mod._tape_buffers.pop(cid, None)
-            scheduler_mod._tape_purged.discard(cid)
+            scheduler_mod._tape_purged.pop(cid, None)
 
 
 async def test_purged_tombstone_drops_at_claim_release_without_a_snapshot(monkeypatch):
@@ -234,10 +234,13 @@ async def test_purged_tombstone_drops_at_claim_release_without_a_snapshot(monkey
     snap = scheduler_mod.tape_snapshot(cid)
     assert snap["running"] is False
     # Simulate the run's own finally: claim released, reported to the
-    # tape layer at the release point - with NO later snapshot and NO
-    # rowid reuse.
+    # tape layer at the release point WITH the generation the claim was
+    # taken under (the production finally pops _run_gen and passes it) -
+    # with NO later snapshot and NO rowid reuse.
+    gen = loop_mod.current_run_generation(cid)
+    loop_mod._run_gen.pop(cid, None)
     loop_mod._running_convs.discard(cid)
-    scheduler_mod._tape_note_claim_released(cid)
+    scheduler_mod._tape_note_claim_released(cid, gen)
     assert cid not in scheduler_mod._tape_purged, (
         "the purged id's tombstone survived its run's claim release - "
         "the set grows one entry per deleted conversation"
@@ -268,11 +271,13 @@ async def test_claim_release_hook_never_suppresses_a_live_run(monkeypatch):
             "a release hook for another id suppressed a live run"
         )
     finally:
+        gen = loop_mod.current_run_generation(cid)
+        loop_mod._run_gen.pop(cid, None)
         loop_mod._running_convs.discard(cid)
-        scheduler_mod._tape_note_claim_released(cid)
+        scheduler_mod._tape_note_claim_released(cid, gen)
         with scheduler_mod._tape_lock:
             scheduler_mod._tape_buffers.pop(cid, None)
-            scheduler_mod._tape_purged.discard(cid)
+            scheduler_mod._tape_purged.pop(cid, None)
 
 
 async def test_late_append_after_purge_recreates_no_buffer(monkeypatch):
@@ -301,3 +306,105 @@ async def test_late_append_after_purge_recreates_no_buffer(monkeypatch):
     # Cleanup: rearm leaves the key claimed-free; drop the map entry.
     with scheduler_mod._tape_lock:
         scheduler_mod._tape_buffers.pop(cid, None)
+
+
+async def test_idle_purge_drops_the_tombstone_without_a_snapshot(monkeypatch):
+    """PR #1437 review round (bot correction, idle case): a purge on a
+    conversation that was ALREADY idle - no claim at purge time, so no
+    release hook will ever fire for it - must not strand its tombstone.
+    The purge stamps the tombstone None (unclaimed) and drops it itself:
+    no later snapshot and no rowid reuse needed. The claimed-at-purge
+    case keeps the opposite shape (the bounded-tombstone test above):
+    the tombstone holds while the claim is held and drops at the run's
+    own release point."""
+    cid = await create_conversation("1420-tombstone-idle-purge")
+    assert not loop_mod.agent_is_running(cid)
+
+    # The delete route's purge on an idle conversation (no cancel -
+    # there is no run to cancel).
+    assert await delete_conversation(cid) is True
+    loop_mod.purge_conversation_state(cid)
+
+    assert cid not in scheduler_mod._tape_purged, (
+        "an idle conversation's purge tombstone was never dropped - "
+        "no release hook fires for an id with no claim, and no "
+        "snapshot or reuse is guaranteed to follow"
+    )
+
+
+async def test_purge_during_a_run_keeps_suppression_until_the_release(monkeypatch):
+    """PR #1437 review round (bot correction, suppression preserved):
+    the gen stamp must NOT shorten a live run's suppression window. A
+    purge landing DURING a run stamps the run's claim generation; a
+    snapshot mid-unwind still reads not-running, and only the run's own
+    release (reporting that generation) drops the tombstone - a release
+    of a DIFFERENT generation never drops it."""
+    cid = await create_conversation("1420-tombstone-during-run")
+    assert loop_mod.try_begin_run(cid)
+    try:
+        gen = loop_mod.current_run_generation(cid)
+        scheduler_mod.purge_conversation_tape(cid)
+        assert scheduler_mod._tape_purged[cid] == gen
+        # Mid-unwind: claimed + purged -> suppressed.
+        snap = scheduler_mod.tape_snapshot(cid)
+        assert snap["running"] is False
+        assert cid in scheduler_mod._tape_purged
+        # A release of a FOREIGN generation must not drop it.
+        scheduler_mod._tape_note_claim_released(cid, gen + 999)
+        assert cid in scheduler_mod._tape_purged
+        # The run's own release (its generation) drops it.
+        scheduler_mod._tape_note_claim_released(cid, gen)
+        assert cid not in scheduler_mod._tape_purged
+    finally:
+        loop_mod._run_gen.pop(cid, None)
+        loop_mod._running_convs.discard(cid)
+        with scheduler_mod._tape_lock:
+            scheduler_mod._tape_purged.pop(cid, None)
+
+
+async def test_claim_released_before_purge_is_dropped_by_the_purge(monkeypatch):
+    """PR #1437 review round (bot correction, the released-before-purge
+    case): the claim is taken and RELEASED, and only then the purge
+    lands. The purge stamps the tombstone None (the claim is gone) and
+    its own idle branch drops it - no snapshot, no reuse, no hook can
+    ever see this id again."""
+    cid = await create_conversation("1420-tombstone-released-first")
+    assert loop_mod.try_begin_run(cid)
+    gen = loop_mod.current_run_generation(cid)
+    loop_mod._run_gen.pop(cid, None)
+    loop_mod._running_convs.discard(cid)
+    scheduler_mod._tape_note_claim_released(cid, gen)
+
+    assert await delete_conversation(cid) is True
+    loop_mod.purge_conversation_state(cid)
+
+    assert cid not in scheduler_mod._tape_purged, (
+        "a purge landing after the claim's release stranded its "
+        "tombstone - no release hook will ever fire for an unclaimed id"
+    )
+
+
+async def test_delete_then_recreate_on_a_reused_rowid_is_unsuppressed(monkeypatch):
+    """PR #1437 review round (the real reuse race): delete an idle
+    conversation (purge tombstones the id, idle branch drops it), then
+    create the NEXT conversation - SQLite reuses the rowid. The new
+    conversation is never suppressed: its first run reads running True
+    from its very first snapshot. The old shape (tombstone held for an
+    idle id) would have made the new chat read as not running until its
+    own rearm landed."""
+    old_cid = await create_conversation("1420-reuse-idle")
+    assert await delete_conversation(old_cid) is True
+    loop_mod.purge_conversation_state(old_cid)
+    assert old_cid not in scheduler_mod._tape_purged
+
+    new_cid = await create_conversation("1420-reuse-idle-new")
+    if new_cid == old_cid:
+        # The reuse actually happened: the new chat is unsuppressed.
+        assert loop_mod.try_begin_run(new_cid)
+        try:
+            snap = scheduler_mod.tape_snapshot(new_cid)
+            assert snap["running"] is True
+        finally:
+            loop_mod._run_gen.pop(new_cid, None)
+            loop_mod._running_convs.discard(new_cid)
+    assert old_cid not in scheduler_mod._tape_purged
