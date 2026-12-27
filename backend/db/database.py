@@ -1332,8 +1332,8 @@ def _validate_remote_commit_rows(messages: list[dict]) -> None:
         # with no machine-readable code). Same posture as #1386 for the
         # JSON columns: reject BEFORE the transaction mutates anything.
         # bool is a subclass of int, so duration_ms must exclude it.
-        content = message.get("content")
-        if content is not None and not isinstance(content, str):
+        content = message.get("content", "")
+        if not isinstance(content, str):
             raise RemoteProtocolError("invalid_message_shape", index=index)
         for field in ("tool_call_id", "say", "created_at"):
             value = message.get(field)
@@ -1341,7 +1341,11 @@ def _validate_remote_commit_rows(messages: list[dict]) -> None:
                 raise RemoteProtocolError("invalid_message_shape", index=index)
         duration = message.get("duration_ms")
         if duration is not None and (
-            not isinstance(duration, int) or isinstance(duration, bool)
+            not isinstance(duration, int)
+            or isinstance(duration, bool)
+            # SQLite only binds signed 64-bit integers; anything wider
+            # raises OverflowError at the INSERT (a bare 500).
+            or not (-(2**63) <= duration <= 2**63 - 1)
         ):
             raise RemoteProtocolError("invalid_message_shape", index=index)
 
@@ -1970,9 +1974,17 @@ async def commit_remote_conversation(
     import hashlib
 
     request = {"revision": revision, "conversation": conversation, "messages": messages}
-    request_hash = hashlib.sha256(
-        json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
+    # A lone surrogate in any request string raises UnicodeEncodeError
+    # here, before open_db() - the route catches only
+    # RemoteProtocolError, so it would escape as a bare 500. Map it to
+    # invalid_message_shape. ensure_ascii=False stays: switching it would
+    # change hashes for existing requests and break replay matching.
+    try:
+        request_hash = hashlib.sha256(
+            json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+    except UnicodeEncodeError:
+        raise RemoteProtocolError("invalid_message_shape") from None
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(

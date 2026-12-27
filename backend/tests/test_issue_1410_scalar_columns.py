@@ -63,6 +63,10 @@ async def plain_conversation():
         ("duration_ms", "1234"),
         ("duration_ms", {"ms": 1234}),
         ("duration_ms", True),  # bool is an int subclass - still not a scalar int
+        # #1410 review follow-ups:
+        ("content", None),  # explicit null: content column is NOT NULL -> IntegrityError 500
+        ("duration_ms", 2**63),  # outside SQLite signed 64-bit -> OverflowError 500
+        ("duration_ms", -(2**63) - 1),
     ],
 )
 async def test_commit_rejects_wrong_typed_scalar_columns(
@@ -161,3 +165,98 @@ async def test_commit_still_accepts_valid_scalars_and_nulls(plain_conversation):
         assert after[1]["say"] == "a say line"
         assert after[1]["duration_ms"] == 4321
         assert after[1]["tool_call_id"] == "tc-1"
+
+@pytest.mark.asyncio
+async def test_commit_accepts_duration_ms_at_int64_boundaries(plain_conversation):
+    """The 64-bit bound rejects only out-of-range values: the exact
+    SQLite limits (-(2**63), 2**63 - 1) still commit and persist."""
+    _set_host("hunter2")
+    cid = plain_conversation
+    async with await _client() as c:
+        snapshot = (
+            await c.get(
+                f"/api/remote/conversations/{cid}/snapshot", headers=_REMOTE_HEADERS
+            )
+        ).json()
+        lease = (
+            await c.post(
+                f"/api/remote/conversations/{cid}/lease",
+                headers=_REMOTE_HEADERS,
+                json={"revision": snapshot["revision"], "holder_id": "client-a"},
+            )
+        ).json()
+        messages = [
+            {**snapshot["messages"][0], "duration_ms": 2**63 - 1},
+            {**snapshot["messages"][1], "duration_ms": -(2**63)},
+        ]
+        res = await c.post(
+            f"/api/remote/conversations/{cid}/commit",
+            headers=_REMOTE_HEADERS,
+            json={
+                "lease_token": lease["lease_token"],
+                "revision": snapshot["revision"],
+                "commit_id": "commit-1410-int64-bounds",
+                "conversation": {},
+                "messages": messages,
+            },
+        )
+        assert res.status_code == 200, res.text
+
+        from backend.db.database import get_messages
+
+        after = await get_messages(cid)
+        assert after[0]["duration_ms"] == 2**63 - 1
+        assert after[1]["duration_ms"] == -(2**63)
+
+
+@pytest.mark.asyncio
+async def test_commit_rejects_lone_surrogate_content(plain_conversation):
+    """A lone surrogate passes every isinstance(str) check but raises
+    UnicodeEncodeError in the request hash (ensure_ascii=False + utf-8),
+    before open_db(). The hash maps it to invalid_message_shape (422)
+    instead of a bare 500, and nothing is mutated."""
+    _set_host("hunter2")
+    cid = plain_conversation
+    async with await _client() as c:
+        snapshot = (
+            await c.get(
+                f"/api/remote/conversations/{cid}/snapshot", headers=_REMOTE_HEADERS
+            )
+        ).json()
+        lease = (
+            await c.post(
+                f"/api/remote/conversations/{cid}/lease",
+                headers=_REMOTE_HEADERS,
+                json={"revision": snapshot["revision"], "holder_id": "client-a"},
+            )
+        ).json()
+        bad = [
+            {**snapshot["messages"][0], "content": "\ud800"},
+            snapshot["messages"][1],
+        ]
+        # A real client puts the lone surrogate on the wire as the JSON
+        # escape \ud800 (httpx json= would refuse to encode it raw);
+        # ensure_ascii=True produces exactly that wire form.
+        import json as _json
+
+        wire = _json.dumps(
+            {
+                "lease_token": lease["lease_token"],
+                "revision": snapshot["revision"],
+                "commit_id": "commit-1410-surrogate",
+                "conversation": {},
+                "messages": bad,
+            }
+        ).encode("ascii")
+        res = await c.post(
+            f"/api/remote/conversations/{cid}/commit",
+            headers={**_REMOTE_HEADERS, "Content-Type": "application/json"},
+            content=wire,
+        )
+        assert res.status_code == 422, res.text
+        assert res.json()["detail"]["code"] == "invalid_message_shape"
+
+        from backend.db.database import get_messages
+
+        after = await get_messages(cid)
+        assert [m["content"] for m in after] == ["hello", "hi there"]
