@@ -238,3 +238,55 @@ async def test_second_untouched_edit_does_not_resurrect_the_poison(toolcall_conv
 
     after = await get_messages(cid)
     json.loads(_stored_args(after))  # still parseable
+
+
+@pytest.mark.asyncio
+async def test_commit_rejects_non_object_tool_call_function(toolcall_conversation):
+    """#1407 review: a legacy row whose tool call's `function` is a truthy
+    non-object (the pre-repair commit stored it verbatim) is rejected as a
+    client error BEFORE any row is touched - not an unhandled AttributeError
+    that rolls back the save as a bare 500. A malformed-arguments companion
+    call rides the same row, proving argument STRINGS still repair."""
+    from backend.db.database import get_messages
+
+    cid = toolcall_conversation
+    _set_host("hunter2")
+    async with await _client() as c:
+        snapshot = await _snapshot(c, cid)
+        messages = [dict(m) for m in snapshot["messages"]]
+        for m in messages:
+            if m.get("tool_calls"):
+                m["tool_calls"] = [
+                    {"id": "c3", "type": "function", "function": "bash"},
+                    {"id": "c4", "type": "function",
+                     "function": {"name": "bash", "arguments": '{"cmd":'}},
+                ]
+        lease = (
+            await c.post(
+                f"/api/remote/conversations/{cid}/lease",
+                headers=_REMOTE_HEADERS,
+                json={"revision": snapshot["revision"], "holder_id": "client-badfn"},
+            )
+        ).json()
+        assert "lease_token" in lease, lease
+        res = await c.post(
+            f"/api/remote/conversations/{cid}/commit",
+            headers=_REMOTE_HEADERS,
+            json={
+                "lease_token": lease["lease_token"],
+                "revision": snapshot["revision"],
+                "commit_id": "commit-1407-badfn",
+                "conversation": {},
+                "messages": messages,
+            },
+        )
+        await c.request(
+            "DELETE", f"/api/remote/conversations/{cid}/lease",
+            headers=_REMOTE_HEADERS,
+            json={"lease_token": lease["lease_token"]},
+        )
+        assert res.status_code == 422, res.text
+        assert res.json()["detail"]["code"] == "invalid_tool_calls"
+    # The rejected commit changed nothing: the stored rows are untouched.
+    after = await get_messages(cid)
+    assert json.loads(_stored_args(after))

@@ -1323,6 +1323,18 @@ def _validate_remote_commit_rows(messages: list[dict]) -> None:
             or any(not isinstance(c, dict) for c in tool_calls)
         ):
             raise RemoteProtocolError("invalid_tool_calls", index=index)
+        # #1407 review: the persist-time repair reads
+        # tc["function"]["arguments"], so a non-object `function` (a legacy
+        # row the pre-repair commit stored verbatim, echoed back by the
+        # editor on an unrelated text change) would raise a bare
+        # AttributeError inside the repair - an internal error that rolls
+        # back the whole save instead of a client error. Reject the shape
+        # BEFORE the transaction mutates anything; malformed argument
+        # strings stay repairable (the repair handles them).
+        for tc in (tool_calls or []):
+            fn = tc.get("function")
+            if fn is not None and not isinstance(fn, dict):
+                raise RemoteProtocolError("invalid_tool_calls", index=index)
         sub = message.get("sub_agent_transcript")
         if sub is not None and not isinstance(sub, dict):
             raise RemoteProtocolError("invalid_sub_agent_transcript", index=index)
