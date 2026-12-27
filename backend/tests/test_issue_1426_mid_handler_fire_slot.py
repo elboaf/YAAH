@@ -183,3 +183,110 @@ async def test_patch_recovery_lost_cas_keeps_concurrent_edit(tmp_path, monkeypat
         "PATCH B's schedule -- the conditional write is a no-op when the "
         "observed row moved")
 
+
+
+async def test_rename_patch_does_not_steal_retry_slot_from_settling_fire(
+        tmp_path, monkeypatch):
+    """#1426 review (marker-owning settle): the slot-movement recovery
+    signal counts only while NO run marker is up. A failing fire's
+    retry-park write commits BEFORE clear_run_marker, so a PATCH that
+    reads the row inside that await window sees the moved retry slot with
+    marker_now == marker_at_entry. Before the gate, the handler's recovery
+    replaced the retry slot with the regular schedule slot -- losing the
+    retry. The retry slot must survive."""
+    from httpx import ASGITransport, AsyncClient
+
+    from backend import main
+    from backend.main import app
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    slot0 = (datetime.now() - timedelta(hours=1)).isoformat(timespec="seconds")
+    agent_row = await create_agent(make_agent(
+        id="retry-steal-race", workspace=str(tmp_path), conversation_id=conv,
+        schedule_type="daily", schedule_spec=json.dumps({"time": "09:00"}),
+        next_fire_at=slot0))
+    aid = agent_row["id"]
+
+    fired = {"slot": None, "marker": None}
+    real_patch = sched._patch
+
+    async def observing_patch(agent_id, **fields):
+        result = await real_patch(agent_id, **fields)
+        if fields.get("next_fire_at") and fired["slot"] is None:
+            fired["slot"] = fields["next_fire_at"]
+            fired["marker"] = sched.run_marker(agent_id)
+        return result
+
+    async def failing_run(cid, prompt, workspace, **kw):
+        loop.try_begin_run(cid)
+        try:
+            raise RuntimeError("provider 502")
+            yield  # pragma: no cover - the generator must yield
+        finally:
+            loop._running_convs.discard(cid)
+
+    monkeypatch.setattr(loop, "run_agent", failing_run)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+    monkeypatch.setattr(sched, "_patch", observing_patch)
+
+    # Drive the settle directly with the fire's own marker token: the
+    # retry-park write commits while the marker is still up (the real
+    # clear_run_marker runs only after the write returns -- that ordering
+    # IS the await window under test, reproduced without racing the task
+    # scheduler).
+    marker_token = "retry-window-token"
+    sched.set_run_marker(aid, marker_token)
+    sched._retry_state[aid] = {"attempts": 0, "scheduled_next": slot0}
+
+    await sched._run_and_settle(
+        aid, conv, "summarize commits", str(tmp_path), "", "",
+        one_shot=False, subagent_model="", run_token=marker_token)
+    assert fired["slot"] is not None, (
+        "the settle's retry-park write never landed")
+    assert sched.run_marker(aid) is None, (
+        "the settle cleared the marker")
+
+    # Replay the bot's await window: the retry slot is committed and the
+    # marker is STILL up. The handler enters with the entry read seeing
+    # slot0 (the pre-retry slot): its own idle recompute lands the next
+    # daily 09:00, and the fresh read sees the committed retry slot -- the
+    # slot moved with marker_now == marker_at_entry. The pre-fix
+    # fire_moved_slot fires and its recovery lands the regular slot over
+    # the retry slot; the gated handler must leave the retry slot alone.
+    # Replay the bot's await window: the retry slot is committed and the
+    # marker is STILL up. The handler's entry read is staged to see the
+    # PRE-retry slot (slot0): its own idle recompute lands the next daily
+    # 09:00, and the fresh read sees the committed retry slot -- the slot
+    # moved with marker_now == marker_at_entry. The pre-fix fire_moved_slot
+    # fires and its recovery lands the regular slot over the retry slot;
+    # the gated handler must leave the retry slot alone.
+    real_get = main.db_get_agent
+    reads = {"n": 0}
+
+    async def staged_get(agent_id):
+        row = await real_get(agent_id)
+        reads["n"] += 1
+        if reads["n"] == 1:  # the handler's entry read
+            row = dict(row)
+            row["next_fire_at"] = slot0  # the entry read saw the old slot
+        return row
+
+    monkeypatch.setattr(main, "db_get_agent", staged_get)
+    sched.set_run_marker(aid, fired["marker"])
+
+    body = {"workspace": str(tmp_path), "name": "renamed",
+            "prompt": "summarize commits",
+            "schedule_type": "daily", "schedule_spec": {"time": "09:00"},
+            "model": "", "effort": "", "notify_on_success": False,
+            "enabled": True}
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://t") as c:
+        r = await c.patch(f"/api/agents/{aid}", json=body)
+    assert r.status_code == 200
+
+    row = await get_agent(aid)
+    assert row["next_fire_at"] == fired["slot"], (
+        "the settling fire's retry slot must survive a PATCH whose entry "
+        "read saw it while a run marker owns the row's settlement")
+    assert row["name"] == "renamed"
+    sched.clear_run_marker(aid, fired["marker"])

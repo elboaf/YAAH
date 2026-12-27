@@ -3226,7 +3226,18 @@ async def api_agents_update(agent_id: str, request: Request):
     # leaves the slot AT the handler's recompute, so the movement check
     # below stays quiet and the recompute wins, which is correct).
     slot_now = (fresh or {}).get("next_fire_at")
-    fire_moved_slot = slot_now != slot_at_entry
+    # #1426 review (marker-owning settle): the movement signal counts ONLY
+    # when NO marker is up. A marker present NOW is a fire's settlement in
+    # progress (it stamped during this handler's awaits, or entered before
+    # it): its retry-park write (`_patch(next_fire_at=retry_at)`) commits
+    # BEFORE `clear_run_marker` runs, so a rename-only PATCH reading the
+    # row in that await window sees the moved retry slot with
+    # marker_now == marker_at_entry -- fire_moved_slot alone would let the
+    # handler's recovery replace the retry slot with the regular schedule
+    # slot (losing the retry, keeping _retry_state). With marker_now up,
+    # the fire's settle path owns the slot from here; the marker-changed
+    # signal below stays unchanged.
+    fire_moved_slot = slot_now != slot_at_entry and marker_now is None
     fire_mid_handler = (
         marker_now is not None and marker_now != marker_at_entry
     )
