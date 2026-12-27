@@ -2572,3 +2572,155 @@ async def test_scheduled_fire_separates_same_generation_notices(monkeypatch):
     assert loop_mod.queue_items(conv) == [earlier, later]
     loop_mod._message_queues.pop(conv, None)
     loop_mod._stopped_generations.pop(conv, None)
+
+
+@pytest.mark.asyncio
+async def test_rescue_delivers_after_scheduled_fire_lifts_the_hold(monkeypatch):
+    """#1421 review round 3 (the bot's rescue-path coverage): an earlier
+    run's hard-Stop hold is lifted by a scheduled fire's claim-time lift
+    (loop.py's hold_after_stop + pop -- the fire is a continuation that
+    does NOT advance the generation). After the fire releases, the
+    rescue sees no hold and delivers the earlier notice. This is correct
+    by design: the scheduled fire is a new run that claims the row; the
+    hold is a temporary finalization-window guard, not a permanent block.
+    The generation stays the same (the fire is a continuation), so the
+    rescue's _deliver generation recheck passes and the notice fires."""
+    from backend.agent import loop as loop_mod
+
+    fired: list = []
+    running = {"on": True}
+
+    async def _fake_run_agent(cid, text, *a, **k):
+        fired.append(text)
+        yield "{}"
+
+    async def _fake_get_conversation(cid):
+        return {"workspace": ""}
+
+    import backend.db.database as db_mod
+
+    monkeypatch.setattr(db_mod, "get_conversation", _fake_get_conversation)
+    import backend.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, "_resolve_turn_scope", lambda conv: ("", None, ""),
+    )
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+    monkeypatch.setattr(loop_mod, "agent_is_running",
+                        lambda cid: running["on"])
+    monkeypatch.setattr(loop_mod, "enqueue_message",
+                        lambda cid, text, **kw: {"id": 61, "text": text})
+    monkeypatch.setattr(detached, "_RESCUE_POLL_SECONDS", 0.01)
+
+    detached.note_run_started(7)
+    gen = detached._generation_of(7)
+    # The earlier run hard-Stopped: its generation is marked, the hold
+    # is active. The notice is queued (the spawn completed before the
+    # Stop, or during the finalization window).
+    loop_mod.note_run_stopped(7, gen)
+    loop_mod._message_queues[7] = [{"id": 61, "text": "earlier notice"}]
+
+    # Queue while busy, go idle before the polls: with the hold up the
+    # rescue stays quiet (the hold is the only thing left).
+    outcome = await detached._deliver(7, "earlier notice", gen)
+    assert outcome == "queued"
+    running["on"] = False  # idle: the hold is active, the rescue must hold
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    assert fired == [], "the hold must keep the notice queued while active"
+    assert loop_mod.queue_items(7), "the hold must KEEP the notice queued"
+
+    # A scheduled fire (continuation) claims: the claim-time lift pops
+    # the hold WITHOUT advancing the generation (the fire is a
+    # continuation -- #1421's whole point). This is the lift at
+    # loop.py's hold_after_stop + _stopped_generations.pop site.
+    assert loop_mod.hold_after_stop(7, gen), "premise: the hold is active"
+    loop_mod._stopped_generations.pop(7, None)
+    assert not loop_mod.hold_after_stop(7, gen), "the hold is lifted"
+    # The generation is UNCHANGED (the fire is a continuation).
+    assert detached._generation_of(7) == gen, (
+        "the fire's claim must NOT advance the generation (#1421)")
+
+    # The fire runs and finishes. Now the rescue can poll: the hold is
+    # gone, the generation is unchanged, the notice is still queued.
+    running["on"] = True  # fire is running (rescue waits)
+    loop_mod._message_queues[7] = [{"id": 61, "text": "earlier notice"}]
+    await detached._deliver(7, "earlier notice", gen)
+    running["on"] = False  # fire released: the rescue can deliver
+    while detached._run_tasks:
+        await asyncio.gather(*list(detached._run_tasks),
+                             return_exceptions=True)
+        await asyncio.sleep(0)
+    assert fired == ["earlier notice"], (
+        "after the fire's claim-time lift, the rescue must deliver the "
+        "earlier notice (the hold is gone, the generation is unchanged)")
+    assert loop_mod.queue_items(7) == [], (
+        "the rescue claimed the notice out of the queue")
+    loop_mod._message_queues.pop(7, None)
+    loop_mod._stopped_generations.pop(7, None)
+
+
+@pytest.mark.asyncio
+async def test_tool_boundary_drain_rides_completion_queued_before_stop():
+    """#1421 review round 3 (the bot's tool-boundary-drain coverage): a
+    fire's spawn completion is queued BEFORE a Stop during a tool call.
+    At queue time, no Stop hold exists, so the completion's origin is
+    auto-stamped (the continuation's own). The tool-boundary drain runs
+    BEFORE the Stop is recorded (the drain at loop.py's tool-boundary
+    site runs before the stopped-exit path's note_run_stopped). The
+    completion rides the drain (persisted) because its origin matches
+    the continuation's origin. This is correct: the completion was
+    queued legitimately (no hold at queue time), and the drain is a
+    natural boundary. The Stop lands after, but the completion is
+    already in the transcript -- it was never 'auto-fired after Stop',
+    it was queued before the Stop and drained at a legitimate boundary."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(conv)
+    gen = detached._generation_of(conv)
+    # Simulate the fire's claim-time continuation-origin marker (the
+    # real run_agent sets this at claim; the test drives the drain
+    # guards directly, so the marker is set here).
+    loop_mod._note_continuation_origin(conv)
+
+    # The fire (continuation) is running. Its spawn's completion is
+    # queued BEFORE any Stop: the origin is auto-stamped (the
+    # continuation's origin marker is set, no hold exists).
+    own = loop_mod.enqueue_message(conv, "fire's spawn completion",
+                                   run_generation=gen)
+    assert own.get("origin") == gen, (
+        f"the completion must be auto-stamped with the continuation's "
+        f"origin (no hold at queue time), got {own}")
+    assert loop_mod.queue_items(conv) == [own], loop_mod.queue_items(conv)
+
+    # The tool-boundary drain runs BEFORE note_run_stopped (the drain
+    # at the tool boundary runs before the stopped-exit path records
+    # the Stop). No hold exists at drain time: held_stop=True (the
+    # continuation's posture) but _stopped_generations is empty.
+    items = await loop_mod._take_injections(conv, held_stop=True,
+                                            held_stop_origin=gen)
+    assert items == [own], (
+        f"the completion must ride the drain (origin matches, no hold "
+        f"at drain time), got {items}")
+    assert loop_mod.queue_items(conv) == [], (
+        "the drain claimed the completion out of the queue")
+
+    # NOW the Stop is recorded (note_run_stopped). The completion is
+    # already persisted (it rode the drain). A LATER same-generation
+    # notice (queued AFTER the Stop) is held like any other.
+    loop_mod.note_run_stopped(conv, gen)
+    later = loop_mod.enqueue_message(conv, "held by a new stop",
+                                     run_generation=gen)
+    assert later.get("origin") is None, later
+    items2 = await loop_mod._take_injections(conv, held_stop=True,
+                                             held_stop_origin=gen)
+    assert items2 == [], (
+        f"a notice queued AFTER the Stop must be held, got {items2}")
+    assert loop_mod.queue_items(conv) == [later], loop_mod.queue_items(conv)
+
+    loop_mod._message_queues.pop(conv, None)
+    loop_mod._stopped_generations.pop(conv, None)
+    loop_mod._continuation_origins.pop(conv, None)
