@@ -55,6 +55,9 @@ async def test_purge_settles_a_live_tape_buffer(monkeypatch):
     # And the buffer is dropped: the id-reuse defense still holds.
     with scheduler_mod._tape_lock:
         assert cid not in scheduler_mod._tape_buffers
+    # PR #1437 review round: the purge tombstones the id so the public
+    # snapshot suppresses the claim fallback during the unwind window.
+    assert cid in scheduler_mod._tape_purged
 
 
 async def test_settled_or_idle_buffers_are_left_alone(monkeypatch):
@@ -80,6 +83,7 @@ async def test_settled_or_idle_buffers_are_left_alone(monkeypatch):
     assert idle["running"] is False and "settled" not in idle
     with scheduler_mod._tape_lock:
         assert cid not in scheduler_mod._tape_buffers
+    assert cid in scheduler_mod._tape_purged
 
 
 async def test_purge_of_a_live_run_clears_the_running_flag(monkeypatch):
@@ -147,6 +151,22 @@ async def test_purge_of_a_live_run_clears_the_running_flag(monkeypatch):
         "the purged buffer was not retired into the #1182 settled shape"
     )
 
+    # PR #1437 review round (finding "Assert the public snapshot during
+    # cooperative unwind"): the assertions above inspect the REMOVED
+    # buffer object; criterion 2 is about the PUBLIC snapshot. The claim
+    # set still holds the id here (the run has not unwound), so this is
+    # the exact window the tombstone covers: the snapshot must read
+    # running False even though agent_is_running(cid) is still True.
+    assert loop_mod.agent_is_running(cid), (
+        "sanity: the run's own finally has not released the claim yet"
+    )
+    snap_purged = scheduler_mod.tape_snapshot(cid)
+    assert snap_purged["running"] is False, (
+        f"phantom running run: tape_snapshot({cid}) reports "
+        f"running={snap_purged['running']!r} for a DELETED conversation "
+        f"whose run has not unwound yet"
+    )
+
     release.set()
     await asyncio.wait_for(run, timeout=5)
 
@@ -155,3 +175,66 @@ async def test_purge_of_a_live_run_clears_the_running_flag(monkeypatch):
     assert not loop_mod.agent_is_running(cid)
     with scheduler_mod._tape_lock:
         assert cid not in scheduler_mod._tape_buffers
+    # The unwind is over: the tombstone is dropped on the next snapshot
+    # read (the set stays bounded to ids whose runs are still finishing).
+    scheduler_mod.tape_snapshot(cid)
+    assert cid not in scheduler_mod._tape_purged
+
+
+async def test_purged_id_reused_by_a_new_run_reads_as_running(monkeypatch):
+    """PR #1437 review round (id-reuse safety of the tombstone): a purged
+    id whose row was DELETED and then REUSED by a new conversation must
+    never be suppressed - the new run arms the tape, arming clears the
+    tombstone, and the snapshot reads running True again."""
+    cid = await create_conversation("1420-tombstone-reuse")
+    scheduler_mod.purge_conversation_tape(cid)
+    assert cid in scheduler_mod._tape_purged
+
+    # The new run on the reused id claims + arms (production code path).
+    armed = scheduler_mod.rearm_interactive_tape(cid)
+    assert cid not in scheduler_mod._tape_purged
+    loop_mod.try_begin_run(cid)
+    try:
+        snap = scheduler_mod.tape_snapshot(cid)
+        assert snap["running"] is True, (
+            "a reused rowid's new run was suppressed by the old purge's "
+            "tombstone - the id reads as not running forever"
+        )
+        # And its events land in its own buffer normally.
+        assert scheduler_mod._tape_append(
+            cid, {"type": "text", "text": "new run"}, expected=armed)
+        snap = scheduler_mod.tape_snapshot(cid)
+        assert [ev["type"] for ev in snap["events"]] == ["text"]
+    finally:
+        scheduler_mod.settle_interactive_tape(cid, expected=armed)
+        with scheduler_mod._tape_lock:
+            scheduler_mod._tape_buffers.pop(cid, None)
+            scheduler_mod._tape_purged.discard(cid)
+
+
+async def test_late_append_after_purge_recreates_no_buffer(monkeypatch):
+    """PR #1437 review round (finding "Late appends from the purged run
+    recreate an empty tape buffer"): a cancelled run's LAST event can land
+    after the purge. The identity-guarded append must drop it WITHOUT
+    going through setdefault - a purged conversation's key never
+    re-enters the buffer map."""
+    cid = await create_conversation("1420-late-append")
+
+    armed = scheduler_mod.rearm_interactive_tape(cid)
+    scheduler_mod.purge_conversation_tape(cid)
+    assert cid in scheduler_mod._tape_purged
+
+    # The late event from the run that owned `armed`: its buffer was
+    # popped, so the identity check must reject the write before ANY
+    # entry is created.
+    landed = scheduler_mod._tape_append(
+        cid, {"type": "text", "text": "late"}, expected=armed)
+    assert landed is False
+    with scheduler_mod._tape_lock:
+        assert cid not in scheduler_mod._tape_buffers, (
+            "a late append recreated an empty buffer for a purged id - "
+            "one leaked dict per deleted conversation"
+        )
+    # Cleanup: rearm leaves the key claimed-free; drop the map entry.
+    with scheduler_mod._tape_lock:
+        scheduler_mod._tape_buffers.pop(cid, None)
