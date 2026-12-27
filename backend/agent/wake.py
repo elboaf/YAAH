@@ -270,7 +270,9 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
     'gone'. Idle targets get run_agent in a held-ref background task (a
     wake run is fire-and-forget, like a scheduler fire); a busy target
     gets the prompt via the queue; an idle->busy claim race is recovered
-    from run_agent's kind=busy refusal by enqueueing."""
+    from run_agent's kind=busy refusal by enqueueing; a remote-edit-lease
+    claim refusal (#1418, kind=claim_refused) is recovered by a bounded
+    delayed retry instead of a silent drop."""
     from backend.agent import loop as loop_mod
 
     if loop_mod.agent_is_running(conversation_id):
@@ -318,6 +320,19 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
                 if '"kind": "busy"' in line or '"kind":"busy"' in line:
                     loop_mod.enqueue_message(conversation_id, prompt)
                     return
+                # #1418: a remote edit lease held the conversation (the
+                # claim gate refused with kind=claim_refused, fatal=False).
+                # The run never started and the prompt was NOT persisted.
+                # A plain re-queue would strand (no run is running to drain
+                # the queue until the lease clears), so schedule a bounded
+                # delayed retry: the lease TTL is 120s with renewals only
+                # while the remote editor is active, so retrying past the
+                # window lands the wake when the lease clears. Retries are
+                # capped so a long-held lease cannot loop forever; past the
+                # cap the loss is logged, never silent.
+                if _lease_refusal(line):
+                    _schedule_lease_retry(conversation_id, prompt)
+                    return
                 # #1403: the conversation was deleted between this fire's
                 # meta read and the claim (#1361's conversation_gone
                 # refusal). The journal events were consumed BEFORE the
@@ -328,7 +343,14 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
                     log.warning("wake target conversation %s was deleted "
                                 "mid-fire: the wake is gone", conversation_id)
                     return
+            # #1418: the stream ended with NO refusal - this fire's turn
+            # ran to its end. Any pending lease-retry budget for this
+            # conversation is spent (the wake landed).
+            _lease_retries.pop(conversation_id, None)
         except Exception:  # noqa: BLE001 — a failed wake must not kill the watcher
+            # #1418: the drain failed on its own terms, not on a lease
+            # refusal - the retry budget does not carry it.
+            _lease_retries.pop(conversation_id, None)
             log.exception("wake-fired run on conversation %s failed", conversation_id)
 
     task = asyncio.create_task(_drain())
@@ -337,9 +359,62 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
     return "started"
 
 
-def _gone_refusal(line: str) -> bool:
-    """True when the line is the #1361 conversation_gone refusal event:
-    top-level ``type == "error"`` and ``kind == "conversation_gone"``.
+# #1418: lease-refusal retry budget. The lease TTL is 120s (database.py's
+# acquire_remote_edit_lease); a renewal extends it only while the remote
+# editor stays active, so a bounded number of post-TTL attempts covers the
+# honest cases (editor released, editor idle past TTL) without looping on
+# a lease that is continuously renewed for hours.
+LEASE_RETRY_DELAY_SECONDS = 125
+LEASE_RETRY_MAX_ATTEMPTS = 3
+# Conversations waiting out a lease refusal, with their attempt counts.
+# The count rises across retries and resets only when a fire's stream ends
+# cleanly (the wake landed) or the drain fails on its own terms.
+_lease_retries: dict[int, int] = {}
+
+
+def _schedule_lease_retry(conversation_id: int, prompt: str) -> None:
+    """Retry one wake after the lease window instead of dropping it (#1418).
+
+    The retry is a plain re-fire of _fire_wake: it re-resolves the scope
+    and re-checks the cheap gates itself (busy -> queue, gone -> log), and
+    re-enters this same recovery on another lease refusal. The prompt text
+    is the only carried state - the scope lives on the conversation row.
+    """
+    attempts = _lease_retries.get(conversation_id, 0) + 1
+    _lease_retries[conversation_id] = attempts
+    if attempts > LEASE_RETRY_MAX_ATTEMPTS:
+        _lease_retries.pop(conversation_id, None)
+        log.warning("wake target conversation %s refused by a remote edit "
+                    "lease %s times: the wake is lost (the lease is held "
+                    "continuously)", conversation_id,
+                    LEASE_RETRY_MAX_ATTEMPTS)
+        return
+
+    async def _retry() -> None:
+        try:
+            await asyncio.sleep(LEASE_RETRY_DELAY_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        # _fire_wake re-checks the cheap gates itself (busy -> queue,
+        # gone -> log) and re-drains with the SAME lease recovery, so a
+        # retry is a plain re-fire: another lease refusal re-enters this
+        # budget (the drain schedules the next retry), a cleared lease
+        # starts the turn and the drain pops the budget. The outcome
+        # carries no landing signal - "started" only means the drain task
+        # was spawned, so it is logged, not acted on.
+        outcome = await _fire_wake(conversation_id, prompt)
+        log.info("wake retry for conversation %s (attempt %s/%s) -> %s",
+                 conversation_id, attempts, LEASE_RETRY_MAX_ATTEMPTS,
+                 outcome)
+
+    task = asyncio.create_task(_retry())
+    _run_tasks.add(task)
+    task.add_done_callback(_run_tasks.discard)
+
+
+def _refusal_kind(line: str, kind: str) -> bool:
+    """True when the line is a refusal event of the given kind: top-level
+    ``type == "error"`` and ``kind == <kind>``.
 
     A raw substring match is not enough (review of #1403): a
     ``tool_start`` event carries model-supplied ``args``, and args that
@@ -347,13 +422,25 @@ def _gone_refusal(line: str) -> bool:
     consumer would log a live conversation as lost and stop draining its
     stream. Parse the line and require the top-level fields.
     """
-    if '"conversation_gone"' not in line:
+    if '"%s"' % kind not in line:
         return False
     try:
         ev = json.loads(line)
     except (json.JSONDecodeError, TypeError):
         return False
-    return ev.get("type") == "error" and ev.get("kind") == "conversation_gone"
+    return ev.get("type") == "error" and ev.get("kind") == kind
+
+
+def _gone_refusal(line: str) -> bool:
+    """True when the line is the #1361 conversation_gone refusal event."""
+    return _refusal_kind(line, "conversation_gone")
+
+
+def _lease_refusal(line: str) -> bool:
+    """True when the line is the #1418 claim refusal: a remote edit lease
+    held the conversation (run_agent's kind=claim_refused, fatal=False).
+    """
+    return _refusal_kind(line, "claim_refused")
 
 
 async def _watch_loop() -> None:
