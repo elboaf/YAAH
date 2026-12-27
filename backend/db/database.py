@@ -2738,6 +2738,80 @@ async def compare_and_set_next_fire(
         return cur.rowcount > 0
 
 
+async def cas_next_fire_with_status(
+    agent_id: str, expected: str | None, value: str, status_fields: dict
+) -> bool:
+    """CAS the slot AND write the run-status fields in ONE transaction.
+
+    #1426 review (atomicity): fire_agent's park advances next_fire_at and
+    then records the run's status. As two separate autocommit writes a
+    crash between them leaves the slot advanced with NO status -- the
+    missed fire has no durable evidence and the UI watcher sees the
+    previous run's status forever. One transaction makes the pair atomic:
+    either both land or neither does.
+
+    The lost-CAS behavior is preserved deliberately: a concurrent edit
+    that changed the slot first makes the CAS a no-op, but the status
+    write STILL commits (standalone) -- the row must never stay
+    last_status='running' without a run behind it. Returns True when the
+    CAS landed (slot + status committed together)."""
+    allowed = set(AGENT_FIELDS)
+    fields = {k: v for k, v in status_fields.items() if k in allowed}
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE agents SET next_fire_at = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND next_fire_at IS ?",
+            (value, agent_id, expected),
+        )
+        if cur.rowcount > 0:
+            await db.execute(
+                f"UPDATE agents SET {sets}, updated_at = datetime('now')"
+                " WHERE id = ?",
+                (*fields.values(), agent_id),
+            )
+            await db.commit()
+            return True
+        # Lost CAS: roll the slot attempt back, then commit the status
+        # write standalone so the run's status is never dropped.
+        await db.rollback()
+    async with open_db() as db:
+        await db.execute(
+            f"UPDATE agents SET {sets}, updated_at = datetime('now')"
+            " WHERE id = ?",
+            (*fields.values(), agent_id),
+        )
+        await db.commit()
+    return False
+
+
+async def cas_next_fire_if(
+    agent_id: str, expected_slot: str | None, expected_stype: str,
+    expected_spec: str, value: str
+) -> bool:
+    """Write next_fire_at = value ONLY while the stored slot AND the stored
+    schedule (type + spec) still equal what a prior read saw.
+
+    #1426 review (PATCH recovery race): the handler's post-write recovery
+    re-reads the row and recomputes the slot, then writes it. An idle PATCH
+    moves next_fire_at itself, so recovery can fire with no fire at all;
+    a SECOND concurrent PATCH committing a different schedule between the
+    re-read and this write would then land the first handler's old-cadence
+    slot under the second handler's schedule -- schedule and slot disagree,
+    and ensure_scheduled preserves the wrong future slot. The WHERE clause
+    makes the write conditional on the observed row: a concurrent edit
+    lands first and this write is a no-op. Returns True when it landed."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE agents SET next_fire_at = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND next_fire_at IS ?"
+            " AND schedule_type = ? AND schedule_spec = ?",
+            (value, agent_id, expected_slot, expected_stype, expected_spec),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
 async def delete_agent(agent_id: str, *, db=None) -> bool:
     """Delete one agent row.
 
