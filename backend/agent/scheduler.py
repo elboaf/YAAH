@@ -1047,74 +1047,85 @@ async def _run_and_settle(
         # re-time the edited schedule. updated_at is not a revision column
         # (second resolution, bumped by every merge-write), so the slot
         # value itself is the compare-and-set token.
-        miss_fields = {
-            "last_finished_at": datetime.now().isoformat(timespec="seconds"),
-            # #1376 review round: the lease-refusal variant settles with
-            # its own vocabulary so a lease refusal is distinguishable
-            # from an interactive busy race in the row and the log.
-            # #1402: the conversation-gone variant carries its own too --
-            # a deleted chat is a third miss shape, not a retryable race.
-            "last_status": ("gone_missed" if conv_gone
-                            else "lease_missed" if lease_refused
-                            else "busy_missed"),
-        }
-        row = await get_agent(aid)
-        state = _retry_state.get(aid)
-        parked_slot = (state or {}).get("parked_slot")
-        stored = (row or {}).get("next_fire_at")
-        # #1373 review (round 2): the read above only DECIDES the branch --
-        # a schedule edit can commit between this read and the write, so
-        # the postpone itself goes through an atomic compare-and-set
-        # (WHERE next_fire_at IS the parked slot). The stale-write window
-        # is closed at the database, not at the read.
-        postpone_to = None
-        # #1402: a conversation-gone miss NEVER postpones -- there is no
-        # slot worth retrying for a deleted chat. The agent stays
-        # enabled=1 with a NULL conversation_id until its parked slot next
-        # comes due: _tick only fires due agents, and that due fire's
-        # conversation-gone pre-check then disables it. A run-now on the
-        # stale row also answers 409 "gone" and disables the agent. The
-        # slot stays exactly as it is; that disable path owns it.
-        if not one_shot and not conv_gone and parked_slot and stored == parked_slot:
-            postpone_to = (
-                datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
-            ).isoformat(timespec="seconds")
-        postponed = False
-        if postpone_to is not None:
-            postponed = await _db_cas_next_fire(aid, parked_slot, postpone_to)
-        if postponed:
-            reason = "slot still the parked one"
-        elif conv_gone:
-            # #1402: honest wording -- nothing is owed to a deleted chat's
-            # schedule; the tick's disable path owns the row from here.
-            reason = "conversation gone (#1402) - no slot to retry"
-        elif one_shot:
-            reason = "one-shot (#199)"
-        elif not parked_slot:
-            reason = "slot untracked"
-        elif postpone_to is None:
-            reason = "slot changed mid-race (schedule edit?)"
-        else:
-            reason = "slot changed between read and CAS (schedule edit?)"
-        log.info(
-            "agent %s fire missed (%s); %s",
-            aid,
-            ("conversation deleted mid-race (conversation_gone)" if conv_gone
-             else "remote edit lease held (claim_refused mid-race)"
-             if lease_refused else "conversation claimed mid-race"),
-            f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
-            else f"slot not postponed ({reason})",
-        )
-        # Status + finish-time settle unconditionally; the slot only moves
-        # through the CAS above, so an edit that commits in between wins.
-        # #1402 review: the settlement writes sit in try/finally with the
-        # marker clear in the finally -- a _patch that raises (SQLite
-        # locked past busy_timeout) must still release THIS fire's token
-        # by identity: a leaked marker permanently freezes the PATCH
-        # handler's idle guards (`marker_now is None`) on a row whose fire
-        # has already exited. The late signal already moved UP to the
-        # refusal branches, so it never rides on these writes anyway.
+        # #1402 review (round 2): the WHOLE miss settlement sits in one
+        # try/finally with the marker clear in the finally -- not just the
+        # status write. The row read (get_agent) and the postpone CAS run
+        # before the settle write, so an exception from EITHER of those
+        # (SQLite locked past busy_timeout, a corrupt row read) previously
+        # escaped and leaked THIS fire's token, permanently freezing the
+        # PATCH handler's idle guards (`marker_now is None`) on a row
+        # whose fire has already exited. The late signal already moved UP
+        # to the refusal branches, so it never rides on these writes
+        # anyway.
         try:
+
+            miss_fields = {
+                "last_finished_at": datetime.now().isoformat(timespec="seconds"),
+                # #1376 review round: the lease-refusal variant settles with
+                # its own vocabulary so a lease refusal is distinguishable
+                # from an interactive busy race in the row and the log.
+                # #1402: the conversation-gone variant carries its own too --
+                # a deleted chat is a third miss shape, not a retryable race.
+                "last_status": ("gone_missed" if conv_gone
+                                else "lease_missed" if lease_refused
+                                else "busy_missed"),
+            }
+            row = await get_agent(aid)
+            state = _retry_state.get(aid)
+            parked_slot = (state or {}).get("parked_slot")
+            stored = (row or {}).get("next_fire_at")
+            # #1373 review (round 2): the read above only DECIDES the branch --
+            # a schedule edit can commit between this read and the write, so
+            # the postpone itself goes through an atomic compare-and-set
+            # (WHERE next_fire_at IS the parked slot). The stale-write window
+            # is closed at the database, not at the read.
+            postpone_to = None
+            # #1402: a conversation-gone miss NEVER postpones -- there is no
+            # slot worth retrying for a deleted chat. The agent stays
+            # enabled=1 with a NULL conversation_id until its parked slot next
+            # comes due: _tick only fires due agents, and that due fire's
+            # conversation-gone pre-check then disables it. A run-now on the
+            # stale row also answers 409 "gone" and disables the agent. The
+            # slot stays exactly as it is; that disable path owns it.
+            if not one_shot and not conv_gone and parked_slot and stored == parked_slot:
+                postpone_to = (
+                    datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
+                ).isoformat(timespec="seconds")
+            postponed = False
+            if postpone_to is not None:
+                postponed = await _db_cas_next_fire(aid, parked_slot, postpone_to)
+            if postponed:
+                reason = "slot still the parked one"
+            elif conv_gone:
+                # #1402: honest wording -- nothing is owed to a deleted chat's
+                # schedule; the tick's disable path owns the row from here.
+                reason = "conversation gone (#1402) - no slot to retry"
+            elif one_shot:
+                reason = "one-shot (#199)"
+            elif not parked_slot:
+                reason = "slot untracked"
+            elif postpone_to is None:
+                reason = "slot changed mid-race (schedule edit?)"
+            else:
+                reason = "slot changed between read and CAS (schedule edit?)"
+            log.info(
+                "agent %s fire missed (%s); %s",
+                aid,
+                ("conversation deleted mid-race (conversation_gone)" if conv_gone
+                 else "remote edit lease held (claim_refused mid-race)"
+                 if lease_refused else "conversation claimed mid-race"),
+                f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
+                else f"slot not postponed ({reason})",
+            )
+            # Status + finish-time settle unconditionally; the slot only moves
+            # through the CAS above, so an edit that commits in between wins.
+            # #1402 review: the settlement writes sit in try/finally with the
+            # marker clear in the finally -- a _patch that raises (SQLite
+            # locked past busy_timeout) must still release THIS fire's token
+            # by identity: a leaked marker permanently freezes the PATCH
+            # handler's idle guards (`marker_now is None`) on a row whose fire
+            # has already exited. The late signal already moved UP to the
+            # refusal branches, so it never rides on these writes anyway.
             await _patch(aid, **miss_fields)
             # #1402 review: resolve or retire the busy-edit stash a
             # schedule PATCH delegated to this fire. The row's schedule
@@ -1133,6 +1144,7 @@ async def _run_and_settle(
             # cannot fight (the CAS keeps whichever landed first).
             if conv_gone:
                 await _ensure_future_slot(aid, run_token)
+
         finally:
             # #1378 review (race round 2): a missed fire never ran, so its
             # row marker (if this fire stamped one) is dropped by identity

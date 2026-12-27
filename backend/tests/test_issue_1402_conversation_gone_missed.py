@@ -299,3 +299,74 @@ async def test_gone_missed_resolves_a_delegated_schedule_edit(monkeypatch):
 
     sched._retry_state.pop(row["id"], None)
     sched._busy_schedule_edits.pop(row["id"], None)
+
+@pytest.mark.asyncio
+async def test_gone_missed_releases_marker_when_row_read_raises(monkeypatch):
+    """#1402 review (round 2): the row read (get_agent) sits INSIDE the
+    miss settlement's try/finally. An exception from it must still release
+    THIS fire's token by identity -- a leaked marker permanently freezes
+    the PATCH handler's idle guards on a row whose fire has exited."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(_fields(conv, id="gone1402-readraise"))
+    _install_gone_refusal(monkeypatch, conv, [])
+
+    real_get = sched.get_agent
+
+    async def flaky_get(agent_id):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(sched, "get_agent", flaky_get)
+    try:
+        agent = await real_get(row["id"])
+        outcome = await _settle_fire(agent)
+        assert outcome == "gone"
+        assert sched.run_marker(row["id"]) is None, (
+            "a failed row read leaked the fire's run marker"
+        )
+    finally:
+        sched._retry_state.pop(row["id"], None)
+
+
+@pytest.mark.asyncio
+async def test_gone_missed_releases_marker_when_postpone_cas_raises(monkeypatch):
+    """#1402 review (round 2): the postpone CAS sits INSIDE the miss
+    settlement's try/finally. An exception from it must still release
+    THIS fire's token by identity."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(_fields(conv, id="gone1402-casraise"))
+    _install_gone_refusal(monkeypatch, conv, [])
+
+    # Park a retry state with a parked slot so the CAS path is taken.
+    # The gone branch normally skips the CAS; drive the busy variant to
+    # exercise the CAS-raise site, then assert the same marker release.
+    real_cas = sched._db_cas_next_fire
+
+    async def flaky_cas(agent_id, old_slot, new_slot):
+        raise RuntimeError("database is locked")
+
+    async def fake_run_busy(cid, prompt, workspace, **kw):
+        verdict = kw.get("claim_verdict")
+        if verdict is not None:
+            verdict.set()
+        yield json.dumps({
+            "type": "error",
+            "message": "conversation claimed",
+            "fatal": False,
+            "kind": "busy",
+        })
+
+    monkeypatch.setattr(loop, "run_agent", fake_run_busy)
+    monkeypatch.setattr(sched, "_db_cas_next_fire", flaky_cas)
+    try:
+        agent = await get_agent(row["id"])
+        # Park the slot the miss branch reads.
+        sched._retry_state[row["id"]] = {
+            "parked_slot": row["next_fire_at"],
+        }
+        outcome = await _settle_fire(agent)
+        assert outcome == "busy"
+        assert sched.run_marker(row["id"]) is None, (
+            "a failed postpone CAS leaked the fire's run marker"
+        )
+    finally:
+        sched._retry_state.pop(row["id"], None)
