@@ -2327,3 +2327,153 @@ async def test_scheduled_fire_retires_the_stale_handoff_batch(monkeypatch):
     [ev async for ev in loop_mod.run_agent(conv, "hi", "", scheduled=True)]
 
     assert loop_mod.handoff_custody_snapshot(conv) == []
+
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_holds_the_earlier_stops_queued_notices(
+        monkeypatch):
+    """#1421 review round 2: the claim-time Stop-hold lift is scoped to
+    the fire's OWN generation. An earlier Stop's held notices (stamped
+    with a DIFFERENT, superseded generation) must survive the scheduled
+    fire's end drain: the drain puts them back instead of delivering them
+    through the post-release continuation. A new hard Stop during the
+    fire re-stamps the fire's generation, and the fire's own completions
+    are held by the same guard."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(conv)
+    gen = detached._generation_of(conv)
+
+    # An earlier run at generation gen-1 ended in a hard Stop; its queued
+    # notice (stamped gen-1) is held. The fire keeps the generation
+    # (#1421 exemption), so the hold stamp is gen-1 != gen: the lift does
+    # NOT fire and the notice must stay held.
+    loop_mod.note_run_stopped(conv, gen - 1)
+    earlier = loop_mod.enqueue_message(conv, "earlier held notice",
+                                       run_generation=gen - 1)
+    assert loop_mod.hold_after_stop(conv, gen - 1) is True
+
+    delivered: list = []
+    monkeypatch.setattr(detached, "deliver_notices",
+                        lambda cid, items, **kw: delivered.extend(items))
+
+    async def _fake_claim(cid):
+        return True
+
+    async def _fake_claimed(*a, **k):
+        # The fire's natural-completion end drain: the earlier Stop's
+        # held notice must stay in the queue, NOT ride the hand-off.
+        remaining = loop_mod._handoff_end_items(
+            conv, workspace="", fire_after_release=True,
+            hold_notices=True)
+        assert remaining == [], remaining
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _fake_claim)
+    monkeypatch.setattr(loop_mod, "register_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "unregister_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    monkeypatch.setattr(loop_mod, "_drain_in_flight", lambda cid: [])
+    monkeypatch.setattr(loop_mod, "_persist_interruption",
+                        lambda cid, *a, **k: None)
+
+    [ev async for ev in loop_mod.run_agent(conv, "hi", "", scheduled=True)]
+
+    # The earlier notice is STILL queued (stamps kept) and was never
+    # handed to the post-release continuation.
+    assert loop_mod.queue_items(conv) == [earlier], loop_mod.queue_items(conv)
+    assert delivered == [], delivered
+    # The hold is untouched by the fire's claim.
+    assert loop_mod.hold_after_stop(conv, gen - 1) is True
+    loop_mod._message_queues.pop(conv, None)
+    loop_mod._stopped_generations.pop(conv, None)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_holds_its_own_completion_after_a_new_stop(
+        monkeypatch):
+    """#1421 review round 2 (coverage the bot asked for): a NEW hard Stop
+    during the scheduled fire re-stamps the fire's generation; the fire's
+    OWN queued completions (stamped with that generation) are held by the
+    end drain instead of being delivered after the claim release."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(conv)
+    gen = detached._generation_of(conv)
+
+    # No earlier hold: the fire claims clean.
+    loop_mod._stopped_generations.pop(conv, None)
+
+    delivered: list = []
+    monkeypatch.setattr(detached, "deliver_notices",
+                        lambda cid, items, **kw: delivered.extend(items))
+
+    async def _fake_claim(cid):
+        return True
+
+    async def _fake_claimed(*a, **k):
+        # A hard Stop lands DURING the fire (the real stop path stamps
+        # through note_run_stopped with the current generation).
+        loop_mod.note_run_stopped(conv, gen)
+        # The fire's own completion queued after the stop must stay held.
+        own = loop_mod.enqueue_message(conv, "fire's own completion",
+                                       run_generation=gen)
+        remaining = loop_mod._handoff_end_items(
+            conv, workspace="", fire_after_release=True,
+            hold_notices=True)
+        assert remaining == [], remaining
+        assert loop_mod.queue_items(conv) == [own], loop_mod.queue_items(conv)
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _fake_claim)
+    monkeypatch.setattr(loop_mod, "register_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "unregister_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    monkeypatch.setattr(loop_mod, "_drain_in_flight", lambda cid: [])
+    monkeypatch.setattr(loop_mod, "_persist_interruption",
+                        lambda cid, *a, **k: None)
+
+    [ev async for ev in loop_mod.run_agent(conv, "hi", "", scheduled=True)]
+
+    assert delivered == [], delivered
+    assert loop_mod.hold_after_stop(conv, gen) is True
+    loop_mod._message_queues.pop(conv, None)
+    loop_mod._stopped_generations.pop(conv, None)
+
+
+@pytest.mark.asyncio
+async def test_boundary_drain_holds_the_earlier_stops_notice(monkeypatch):
+    """#1421 review round 2: the continuation's BOUNDARY drain (step
+    injections) holds the earlier Stop's queued notice too -- it is put
+    back instead of being persisted into the continuation's transcript."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(conv)
+    gen = detached._generation_of(conv)
+
+    loop_mod.note_run_stopped(conv, gen - 1)
+    earlier = loop_mod.enqueue_message(conv, "earlier held notice",
+                                       run_generation=gen - 1)
+    plain = loop_mod.enqueue_message(conv, "plain user text")
+
+    persisted: list = []
+
+    async def _fake_add(cid, role, text, **kw):
+        persisted.append(text)
+
+    monkeypatch.setattr(loop_mod, "add_message", _fake_add)
+
+    items = await loop_mod._take_injections(conv, held_stop=True)
+
+    assert [it["text"] for it in items] == ["plain user text"], items
+    assert persisted == ["plain user text"], persisted
+    assert loop_mod.queue_items(conv) == [earlier], loop_mod.queue_items(conv)
+    loop_mod._message_queues.pop(conv, None)
+    loop_mod._stopped_generations.pop(conv, None)

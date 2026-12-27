@@ -2196,6 +2196,7 @@ def _handoff_end_items(
     effort_override: str | None = None,
     subagent_scope: str = "",
     fire_after_release: bool = False,
+    hold_notices: bool = False,
 ) -> list[dict]:
     """Split a run-end drain for the ``queued_autosend`` hand-off (#1133).
 
@@ -2218,6 +2219,12 @@ def _handoff_end_items(
     ending run as busy and re-queue under a fresh id with no hand-off left
     to carry it). False for callers that run with no claim held (the
     steer endpoint's run-ended path): fire immediately, as before.
+
+    ``hold_notices`` (#1421 review round 2): the draining run is a
+    continuation holding an EARLIER hard Stop. Stamped notices whose
+    generation matches that held Stop stay in the queue held -- they must
+    not ride this run's fire/hold/flush path, or the continuation would
+    release the stopped run's notices after its claim release.
     """
     # #1133: split BEFORE the stale filter -- _drain_queue drops stamped
     # items whose generation has moved on (correct for the boundary/injection
@@ -2229,6 +2236,21 @@ def _handoff_end_items(
     items = _message_queues.get(conversation_id) or []
     if items:
         _message_queues[conversation_id] = []
+    if hold_notices:
+        # #1421 review round 2: the continuation must not drain away the
+        # stopped run's held notices -- put them back, stamps kept, so
+        # they stay held until a real run moves the generation. The
+        # predicate is the LIVE hold (same generation-keyed check the
+        # rescue uses): a notice whose generation matches the live Stop
+        # hold stays in the queue; everything else drains normally.
+        gen = _stopped_generations.get(int(conversation_id))
+        if gen is not None:
+            held = [it for it in items
+                    if it.get("run_generation") is not None
+                    and int(it["run_generation"]) == gen]
+            if held:
+                _message_queues.setdefault(conversation_id, []).extend(held)
+                items = [it for it in items if it not in held]
     stamped = [it for it in items if it.get("run_generation") is not None]
     plain = [it for it in items if it.get("run_generation") is None]
     if stamped:
@@ -2371,10 +2393,24 @@ def _flush_pending_notices(conversation_id: int, *, workspace: str,
         _detached._requeue_items(conversation_id, held)
 
 
-def _drain_queue(conversation_id: int) -> list[dict]:
+def _drain_queue(conversation_id: int, *, held_stop: bool = False) -> list[dict]:
     items = _message_queues.get(conversation_id) or []
     if items:
         _message_queues[conversation_id] = []
+    # #1421 review round 2: a continuation draining around an EARLIER hard
+    # Stop holds that Stop's stamped notices in the queue -- they are put
+    # back (stamps kept) so they survive the continuation's boundary
+    # instead of being persisted into it. The stopped run's notices stay
+    # held until a real run moves the generation and drops them here.
+    if held_stop and items:
+        gen = _stopped_generations.get(int(conversation_id))
+        if gen is not None:
+            held = [it for it in items
+                    if it.get("run_generation") is not None
+                    and int(it["run_generation"]) == gen]
+            if held:
+                _message_queues.setdefault(conversation_id, []).extend(held)
+                items = [it for it in items if it not in held]
     # Review #1112 round 6: a queued NOTIFICATION whose run generation has
     # moved on (the conversation started a newer run before any consumer
     # drained it) is stale -- dropping it here keeps it from being
@@ -2391,14 +2427,14 @@ def _drain_queue(conversation_id: int) -> list[dict]:
 
 
 async def _take_injections(
-    conversation_id: int, *, steered: bool = False
+    conversation_id: int, *, steered: bool = False, held_stop: bool = False
 ) -> list[dict]:
     """Drain queued messages at a step boundary and persist each as a user
     row (the transcript reads chronologically; replay feeds them to the
     model in order). Caller emits the user_injected events and appends the
     in-memory messages entries. `steered` stamps each row with the steer
     marker (#949) so replay frames it as a labeled steer."""
-    items = _drain_queue(conversation_id)
+    items = _drain_queue(conversation_id, held_stop=held_stop)
     for it in items:
         await add_message(
             conversation_id, "user", it["text"], images=it.get("images") or None,
@@ -4106,15 +4142,22 @@ async def run_agent(
         # STOPPED run's finalization window - a queued notice must stay
         # held until the generation moves on. A continuation claiming the
         # conversation does NOT move the generation (that is the point of
-        # the exemption above), so without this lift an earlier Stop would
-        # strand the continuation's own queued completions: the rescue's
+        # the exemption above), so without a lift an earlier Stop would
+        # strand the continuation's OWN queued completions: the rescue's
         # hold check matches, the notice is never delivered, and the next
-        # user run stamps past the generation and drops it as stale. The
-        # hold is lifted HERE (not cleared globally): a NEW hard Stop
-        # during the continuation re-stamps and holds its own completions,
-        # and the earlier Stop's queued notices stay queued - the next
-        # real run's boundary drain delivers or drops them as before.
-        _stopped_generations.pop(int(conversation_id), None)
+        # user run stamps past the generation and drops it as stale.
+        # #1421 review round 2: the lift is SCOPED to the continuation's
+        # own spawns - it fires only when the hold sits on the generation
+        # the continuation's detached spawns will carry
+        # (``_generation_of``). A hold stamped under a DIFFERENT
+        # generation belongs to an earlier stopped run: its queued notices
+        # stay HELD and the drain-time hold guard below keeps them out of
+        # this continuation's queue drains. A NEW hard Stop during the
+        # continuation re-stamps this generation and holds its own
+        # completions.
+        if hold_after_stop(conversation_id,
+                           detached_mod._generation_of(conversation_id)):
+            _stopped_generations.pop(int(conversation_id), None)
         if scheduled:
             # #1421 review: claim-time handoff retirement was carried by
             # ``note_run_started`` (a new claim supersedes any retained
@@ -4150,6 +4193,12 @@ async def run_agent(
             # completion verifier there (run_agent only used the flag for
             # the tape buffer before).
             scheduled=scheduled,
+            # #1421 review round 2: this run is a continuation claiming
+            # around a possibly-live Stop hold - its drains hold the
+            # stopped run's notices (the guard reads the live hold, so a
+            # new Stop during the fire holds this run's completions too).
+            hold_stopped_notices=bool(is_notification or is_wake
+                                      or scheduled),
             cancel_event=cancel_event,
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
@@ -4287,6 +4336,13 @@ async def _run_agent_claimed(
     # the model's natural completion, matching the #1139 v1 fixed
     # profile (no questions, no voice, no verifier).
     scheduled: bool = False,
+    # #1421 review round 2: True when this run is a CONTINUATION (scheduled
+    # fire / notification / wake turn) that claimed around a possibly-live
+    # Stop hold. The drains below then hold the held Stop's stamped notices
+    # in the queue (guards read the LIVE hold, so a new hard Stop during
+    # this run holds this run's own completions too): the earlier Stop's
+    # notices must survive the continuation's drains.
+    hold_stopped_notices: bool = False,
     # #1223 review (Minor): the endpoint-reserved cancel signal - this
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
@@ -5463,6 +5519,9 @@ async def _run_agent_claimed(
                         effort_override=effort_override,
                         subagent_scope=subagent_scope,
                         fire_after_release=True,
+                        # #1421 review round 2: a continuation holds the
+                        # earlier Stop's notices in the queue (live read).
+                        hold_notices=hold_stopped_notices,
                     )
                     if remaining:
                         yield _ndjson({
@@ -5804,6 +5863,9 @@ async def _run_agent_claimed(
                                 effort_override=effort_override,
                                 subagent_scope=subagent_scope,
                                 fire_after_release=True,
+                                # #1421 review round 2: a continuation holds the
+                                # earlier Stop's notices in the queue (live read).
+                                hold_notices=hold_stopped_notices,
                             )
                             if remaining:
                                 yield _ndjson(
@@ -7061,6 +7123,9 @@ async def _run_agent_claimed(
                     # stamped notices fire after the release in run_agent's
                     # finally, not now (the continuation would see busy).
                     fire_after_release=True,
+                    # #1421 review round 2: a continuation holds the
+                    # earlier Stop's notices in the queue (live read).
+                    hold_notices=hold_stopped_notices,
                 )
                 if remaining:
                     yield _ndjson({"type": "queued_autosend", "items": remaining})
@@ -7097,7 +7162,8 @@ async def _run_agent_claimed(
             if _steered_no_tool:
                 steer_ev.clear()
             for inj in await _take_injections(
-                conversation_id, steered=_steered_no_tool
+                conversation_id, steered=_steered_no_tool,
+                held_stop=hold_stopped_notices
             ):
                 yield _ndjson(
                     {"type": "user_injected", "text": inj["text"], "id": inj["id"], "images": inj.get("images", []), "attachments": inj.get("attachments", []), "skills": inj.get("skills", []), **({"steered": True} if _steered_no_tool else {})}
@@ -7787,7 +7853,8 @@ async def _run_agent_claimed(
                 if _steered_here:
                     steer_ev.clear()
                 for inj in await _take_injections(
-                    conversation_id, steered=_steered_here
+                    conversation_id, steered=_steered_here,
+                    held_stop=hold_stopped_notices
                 ):
                     yield _ndjson(
                         {
@@ -8126,7 +8193,9 @@ async def _run_agent_claimed(
                 # budget-exhaustion tail below - a message queued after
                 # the last tool-result drain would otherwise never
                 # auto-send (the run returns before the boundary drain).
-                for _inj in await _take_injections(conversation_id):
+                for _inj in await _take_injections(
+                    conversation_id, held_stop=hold_stopped_notices
+                ):
                     yield _ndjson({
                         "type": "user_injected",
                         "text": _inj["text"],
@@ -8142,6 +8211,9 @@ async def _run_agent_claimed(
                     effort_override=effort_override,
                     subagent_scope=subagent_scope,
                     fire_after_release=True,
+                    # #1421 review round 2: a continuation holds the
+                    # earlier Stop's notices in the queue (live read).
+                    hold_notices=hold_stopped_notices,
                 )
                 if _lg_remaining and not cancel_ev.is_set():
                     yield _ndjson({"type": "queued_autosend", "items": _lg_remaining})
@@ -8170,7 +8242,9 @@ async def _run_agent_claimed(
         # remains belongs to the ending: natural completion and errors
         # auto-send (queued meant "this matters regardless"), a hard Stop
         # holds the queue so explicit silence wins.
-        for inj in await _take_injections(conversation_id):
+        for inj in await _take_injections(
+            conversation_id, held_stop=hold_stopped_notices
+        ):
             yield _ndjson(
                 {
                     "type": "user_injected",
@@ -8191,6 +8265,9 @@ async def _run_agent_claimed(
             # Review round: the run still holds its claim until run_agent's
             # finally -- the stamped notices fire after the release.
             fire_after_release=True,
+            # #1421 review round 2: a continuation holds the
+            # earlier Stop's notices in the queue (live read).
+            hold_notices=hold_stopped_notices,
         )
         if remaining and not cancel_ev.is_set():
             yield _ndjson({"type": "queued_autosend", "items": remaining})
@@ -8258,6 +8335,9 @@ async def _run_agent_claimed(
                 # Review round: the run still holds its claim until
                 # run_agent's finally -- the stamped notices fire after.
                 fire_after_release=True,
+                # #1421 review round 2: a continuation holds the
+                # earlier Stop's notices in the queue (live read).
+                hold_notices=hold_stopped_notices,
             )
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
@@ -8287,6 +8367,9 @@ async def _run_agent_claimed(
                 # Review round: the run still holds its claim until
                 # run_agent's finally -- the stamped notices fire after.
                 fire_after_release=True,
+                # #1421 review round 2: a continuation holds the
+                # earlier Stop's notices in the queue (live read).
+                hold_notices=hold_stopped_notices,
             )
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
