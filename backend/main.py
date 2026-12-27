@@ -3128,6 +3128,11 @@ async def api_agents_update(agent_id: str, request: Request):
     # not run against it. updated_at (the old epoch) has second resolution
     # and cannot see a same-second fire; the marker can.
     marker_at_entry = scheduler_mod.run_marker(agent_id)
+    # #1426: the schedule slot captured at entry. A fire that stamps AND
+    # settles inside this handler's awaits is invisible to the marker check
+    # (its stamp returns to None); the slot's own movement is the second,
+    # independent signal the post-write recovery checks.
+    slot_at_entry = existing.get("next_fire_at")
     # #1139: the retired knobs are rejected by extra="forbid" at the parse
     # above (mapped to a 400); a full-record replace leaves their stored
     # (dead) columns untouched.
@@ -3211,6 +3216,16 @@ async def api_agents_update(agent_id: str, request: Request):
     # and skip the recompute + retry-state clear (the fire owns them).
     fresh = await db_get_agent(agent_id)
     marker_now = scheduler_mod.run_marker(agent_id)
+    # #1426: the slot's own movement is the second signal. A fire that
+    # stamped AND settled inside this handler's awaits returns the marker
+    # to None -- marker_now == marker_at_entry, and the marker check alone
+    # cannot see it. The fire's park write moves next_fire_at away from
+    # what this handler's entry read saw (and, with #1426's CAS-guarded
+    # park, never over the handler's own idle recompute -- a CAS abort
+    # leaves the slot AT the handler's recompute, so the movement check
+    # below stays quiet and the recompute wins, which is correct).
+    slot_now = (fresh or {}).get("next_fire_at")
+    fire_moved_slot = slot_now != slot_at_entry
     fire_mid_handler = (
         marker_now is not None and marker_now != marker_at_entry
     )
@@ -3225,13 +3240,15 @@ async def api_agents_update(agent_id: str, request: Request):
             scheduler_mod.record_busy_schedule_edit(agent_id, stype, spec)
     elif (
         fresh is not None
-        and marker_now != marker_at_entry
+        and (marker_now != marker_at_entry or fire_moved_slot)
         and not (conv_id and agent_is_running(conv_id))
     ):
-        # No fire owns the row now, but the marker moved during the
-        # handler (a fire stamped AND settled within it): the settle's roll
-        # already applied the stored schedule -- recompute from the FRESH
-        # row so this handler's write cannot re-time it from the stale one.
+        # No fire owns the row now, but the row moved during the handler
+        # (a fire stamped AND settled within it, or a fire that only
+        # parked: its marker is gone but its slot write is visible). The
+        # settle's roll already applied the stored schedule -- recompute
+        # from the FRESH row so this handler's write cannot re-time it
+        # from the stale one.
         stype_f = fresh.get("schedule_type") or "interval"
         spec_f = fresh.get("schedule_spec") or "{}"
         await db_update_agent(agent_id, {
