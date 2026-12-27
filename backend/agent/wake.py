@@ -315,7 +315,10 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
                 # non-fatal `kind: busy` event — recover the wake through
                 # the queue instead of dropping the events on the floor
                 # (the queue drains at the running turn's next boundary).
-                if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                # #1424: parsed match, not substring -- a tool_start's
+                # model-supplied args containing the quoted shape are not
+                # the refusal (same class as the #1403 review's gone fix).
+                if _busy_refusal(line):
                     loop_mod.enqueue_message(conversation_id, prompt)
                     return
                 # #1403: the conversation was deleted between this fire's
@@ -335,6 +338,26 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
     return "started"
+
+
+def _busy_refusal(line: str) -> bool:
+    """True when the line is the idle->busy claim refusal event: top-level
+    ``type == "error"`` and ``kind == "busy"`` (#1373's refusal shape).
+
+    A raw substring match is not enough (#1424, same class as the #1403
+    review's gone fix): a ``tool_start`` event carries model-supplied
+    ``args``, and args or results that happen to contain the quoted shape
+    would false-positive -- the consumer would abandon the live run's
+    stream and re-enqueue the wake into the still-running conversation,
+    duplicating it. Parse the line and require the top-level fields.
+    """
+    if '"busy"' not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return ev.get("type") == "error" and ev.get("kind") == "busy"
 
 
 def _gone_refusal(line: str) -> bool:

@@ -190,6 +190,44 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
 
 
 
+def _busy_refusal(line: str) -> bool:
+    """True when the line is the idle->busy claim refusal event: top-level
+    ``type == "error"`` and ``kind == "busy"`` (#1373's refusal shape).
+
+    A raw substring match is not enough (#1424, same class as the #1403
+    review's gone fix): a ``tool_start`` event carries model-supplied
+    ``args``, and args or results that happen to contain the quoted shape
+    would false-positive -- the consumer would abandon the live run's
+    stream and re-enqueue the wake/notification/hand-off items into the
+    still-running conversation, duplicating them. Parse the line and
+    require the top-level fields.
+    """
+    if '"busy"' not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return ev.get("type") == "error" and ev.get("kind") == "busy"
+
+
+def _claim_refused_refusal(line: str) -> bool:
+    """True when the line is the remote edit lease refusal event: top-level
+    ``type == "error"`` and ``kind == "claim_refused"`` (#1376's shape).
+
+    Parsed like ``_busy_refusal`` (#1424) -- substring-guarded refusal
+    checks false-positive on model-supplied args carrying the quoted
+    shape.
+    """
+    if '"claim_refused"' not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return ev.get("type") == "error" and ev.get("kind") == "claim_refused"
+
+
 def _gone_refusal(line: str) -> bool:
     """True when the line is the #1361 conversation_gone refusal event:
     top-level ``type == "error"`` and ``kind == "conversation_gone"``.
@@ -454,7 +492,10 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 user_meta=user_meta,
             ):
                 accepted = True
-                if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                # #1424: parsed match, not substring -- model-supplied
+                # args containing the quoted shape are not the refusal
+                # (same class as the #1403 review's gone fix).
+                if _busy_refusal(line):
                     # A turn claimed in the gap: the running turn's
                     # boundary drains the queue. Re-queue and stop.
                     _requeue_items(conversation_id, pending)
@@ -587,7 +628,10 @@ async def _deliver(conversation_id: int, text: str,
                 # turn's next boundary). The generation is rechecked at
                 # queue time: a superseded notice must not ride into a
                 # newer run's queue (review #1112 round 5).
-                if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                # #1424: parsed match, not substring -- model-supplied
+                # args containing the quoted shape are not the refusal
+                # (same class as the #1403 review's gone fix).
+                if _busy_refusal(line):
                     if run_generation is not None and \
                             _generation_of(conversation_id) != run_generation:
                         log.info("detached-process notification for %s "
@@ -604,8 +648,9 @@ async def _deliver(conversation_id: int, text: str,
                 # the exit was already claimed. Re-queue the notice so a
                 # later turn (after the lease clears) still delivers it --
                 # a claimed-and-lost completion is a silent loss.
-                if '"kind": "claim_refused"' in line or \
-                        '"kind":"claim_refused"' in line:
+                # #1424: parsed like the busy check -- only the top-level
+                # error event is the refusal.
+                if _claim_refused_refusal(line):
                     refused = True
                     # Round 6: generation-tagged like the busy re-queue
                     # above -- a lease refusal must not hand the notice
