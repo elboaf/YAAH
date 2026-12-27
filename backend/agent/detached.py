@@ -182,6 +182,11 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # newer run's boundary as ordinary user text (the drain's
             # stale filter only sees stamped items).
             run_generation=item.get("run_generation"),
+            # #1421 review round 3: keep the origin stamp too -- a
+            # continuation's own completion must stay recognizable as
+            # its own across a re-queue hop (the hold guards separate
+            # same-generation items by origin).
+            origin=item.get("origin"),
             # PR #1135 review: keep the queue id (only for real ints --
             # synthesized hand-off items may lack it or carry sentinels;
             # enqueue_message falls back to a fresh id then).
