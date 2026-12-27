@@ -2237,3 +2237,93 @@ async def test_followup_turn_drops_stale_tagged_items(monkeypatch):
                              return_exceptions=True)
         await asyncio.sleep(0)
     assert fired == [], fired
+
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_lifts_the_earlier_stop_hold(monkeypatch):
+    """#1421 review: the generation-keyed Stop hold protects the stopped
+    run's finalization window, but a scheduled fire keeps the generation
+    (the exemption this PR added) - without a lift at claim time, the
+    fire's OWN queued completions would match the earlier Stop's hold and
+    the rescue would strand them (the next user run then stamps past the
+    generation and drops them as stale). The fire must lift the hold; a
+    NEW hard Stop during the fire still re-stamps and holds."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(conv)
+    gen = detached._generation_of(conv)
+
+    # The earlier interactive run ended in a hard Stop at generation g.
+    loop_mod.note_run_stopped(conv, gen)
+    assert loop_mod.hold_after_stop(conv, gen) is True
+
+    # Stub the claim machinery so run_agent reaches the stamp guard and
+    # stops at the first (empty) event of the claimed body.
+    async def _fake_claim(cid):
+        return True
+
+    async def _fake_claimed(*a, **k):
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _fake_claim)
+    monkeypatch.setattr(loop_mod, "register_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "unregister_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    monkeypatch.setattr(loop_mod, "_drain_in_flight", lambda cid: [])
+    monkeypatch.setattr(loop_mod, "_persist_interruption",
+                        lambda cid, *a, **k: None)
+
+    # The scheduled fire claims the same conversation through the REAL
+    # run_agent with scheduled=True (the hold lift lives in run_agent).
+    [ev async for ev in loop_mod.run_agent(conv, "hi", "", scheduled=True)]
+
+    # The earlier Stop's hold is lifted for the fire's completions.
+    assert loop_mod.hold_after_stop(conv, gen) is False
+    # ...and the generation did NOT move (the #1421 exemption holds).
+    assert detached._generation_of(conv) == gen
+
+    # A NEW hard Stop during the fire re-establishes the hold on its own.
+    loop_mod.note_run_stopped(conv, gen)
+    assert loop_mod.hold_after_stop(conv, gen) is True
+    loop_mod._stopped_generations.pop(conv, None)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_retires_the_stale_handoff_batch(monkeypatch):
+    """#1421 review: claim-time handoff retirement was carried by
+    note_run_started (a new claim supersedes any retained queued_autosend
+    batch). A scheduled fire skips the stamp, so it must retire the batch
+    itself: a recovering client must not be handed a batch that belongs
+    to an earlier run and submit it as fresh input."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+
+    # The previous run drained a plain handoff batch the client never
+    # accepted; the tape snapshot advertises it until a claim retires it.
+    loop_mod.retain_handoff_items(conv, [{"id": 1, "text": "old batch"}])
+    assert loop_mod.handoff_custody_snapshot(conv) == [
+        {"id": 1, "text": "old batch"}]
+
+    async def _fake_claim(cid):
+        return True
+
+    async def _fake_claimed(*a, **k):
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _fake_claim)
+    monkeypatch.setattr(loop_mod, "register_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "unregister_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    monkeypatch.setattr(loop_mod, "_drain_in_flight", lambda cid: [])
+    monkeypatch.setattr(loop_mod, "_persist_interruption",
+                        lambda cid, *a, **k: None)
+
+    [ev async for ev in loop_mod.run_agent(conv, "hi", "", scheduled=True)]
+
+    assert loop_mod.handoff_custody_snapshot(conv) == []

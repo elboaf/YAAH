@@ -4101,6 +4101,30 @@ async def run_agent(
     # completions as 'superseded'.
     if not (is_notification or is_wake or scheduled):
         detached_mod.note_run_started(conversation_id)
+    else:
+        # #1421 review: the generation-keyed Stop hold protects the
+        # STOPPED run's finalization window - a queued notice must stay
+        # held until the generation moves on. A continuation claiming the
+        # conversation does NOT move the generation (that is the point of
+        # the exemption above), so without this lift an earlier Stop would
+        # strand the continuation's own queued completions: the rescue's
+        # hold check matches, the notice is never delivered, and the next
+        # user run stamps past the generation and drops it as stale. The
+        # hold is lifted HERE (not cleared globally): a NEW hard Stop
+        # during the continuation re-stamps and holds its own completions,
+        # and the earlier Stop's queued notices stay queued - the next
+        # real run's boundary drain delivers or drops them as before.
+        _stopped_generations.pop(int(conversation_id), None)
+        if scheduled:
+            # #1421 review: claim-time handoff retirement was carried by
+            # ``note_run_started`` (a new claim supersedes any retained
+            # queued_autosend batch - the client's catch-up must not
+            # re-fire prompts a later run already owns). A scheduled fire
+            # skips the stamp, so it retires the batch here: the tape
+            # snapshot must not keep advertising a batch that belongs to
+            # an earlier run. Notification/wake continuations keep the
+            # old behavior - they are not new user-facing claims.
+            clear_handoff_custody(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,
