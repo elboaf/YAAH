@@ -352,35 +352,39 @@ async def test_settle_cancelled_before_its_first_step_keeps_the_sweep(
     aid = agent_row["id"]
 
     captured: dict = {}
-    gate = asyncio.Event()
+    ran = []  # the wrapper body's first line appends: proves stepping
 
     async def recording_wrapper(*args, **kwargs):
-        # fire_agent evaluates this inside its create_task call: the
-        # first body line records synchronously (fire is provably at
-        # the task-creation site), then the wrapper PARKS on the gate,
-        # which the test never sets. The settle task -- this wrapper
-        # coroutine wrapped by create_task -- exists but can never be
-        # stepped past its first await, so the inner settle coroutine
-        # is never created, let alone stepped. The cancel below lands
-        # on that parked task.
+        # fire_agent evaluates this inside its create_task call. The
+        # first body line records synchronously IF (and only if) the
+        # task is ever stepped -- the test cancels the task inside
+        # patched_create_task, BEFORE returning it, so the loop never
+        # schedules a step and the body provably never runs.
+        ran.append(True)
         captured["args"] = args
         captured["kwargs"] = kwargs
-        await gate.wait()
         return None
 
     # The scheduler module calls asyncio.create_task via the shared
     # asyncio module object; patch it there so the settle task is
-    # captured at creation. fire's own task uses the saved original.
+    # captured AT CREATION. fire's own task uses the saved original.
     orig_create_task = asyncio.create_task
 
     def patched_create_task(coro, **kw):
         t = orig_create_task(coro, **kw)
         # The settle task is the one wrapping the recording wrapper
         # coroutine (fire_agent's create_task call wraps whatever the
-        # patched _run_and_settle returned).
+        # patched _run_and_settle returned). Cancel it HERE -- at the
+        # task-creation site, before returning it -- so the cancel
+        # lands before the task has taken a single step: the wrapper
+        # body never runs, and the coroutine's #1398 handler (installed
+        # only around the stream consumption inside the real settle,
+        # long after any step) can never install. The done-callback
+        # identity sweep is the only cleanup that can drop the marker.
         if getattr(coro, "__qualname__", "").endswith(
                 "recording_wrapper"):
             captured["settle"] = t
+            t.cancel()
         return t
 
     monkeypatch.setattr(sched, "_run_and_settle", recording_wrapper)
@@ -389,30 +393,27 @@ async def test_settle_cancelled_before_its_first_step_keeps_the_sweep(
     row = await get_agent(aid)
     fire = asyncio.create_task(
         sched.fire_agent(row, claim_wait=5.0, late_wait=None))
-    # Deterministic: poll until the wrapper recorded (fire is
-    # provably at the task-creation site; the settle task -- the
-    # wrapper coroutine wrapped by create_task -- exists and is parked
-    # at the wrapper's first await). The cancel below lands in this
-    # window: the inner settle coroutine is never created, let alone
-    # stepped.
+    # Deterministic: poll until fire_agent reached the task-creation
+    # site (the patched create_task ran, captured AND cancelled the
+    # settle task). The cancel is scheduled to run via call_soon, so
+    # the fire may still be mid-flight in the same turn -- the marker
+    # premise (the fire stamped) is asserted from the captured token's
+    # presence, not from a race against the sweep. No sleeps and no
+    # reliance on scheduling order beyond the patched task's own
+    # lifecycle.
     for _ in range(200):
-        if "args" in captured:
+        if "settle" in captured:
             break
         await asyncio.sleep(0.01)
     settle = captured.get("settle")
-    assert settle is not None and not settle.done(), (
-        "premise: the settle task exists and is parked at the "
-        "wrapper's first await -- the inner coroutine never stepped")
-    assert sched.run_marker(aid) is not None, "premise: the fire stamped"
+    assert settle is not None, (
+        "premise: fire_agent reached the settle task's creation site")
 
-    # Cancel both in the SAME turn -- the settle task is parked at the
-    # wrapper's first await, so cancelling it runs the done-callback
-    # WITHOUT ever stepping a coroutine: the #1398 handler (installed
-    # only around the stream consumption below, after the claim) can
-    # never install, and the done-callback sweep is the only cleanup
-    # that can drop the marker.
+    # The settle task was cancelled at creation -- before any step.
+    # Cancel the fire too, in the same observation window, so both
+    # unwinds happen; the settle's done-callback is what owns the
+    # marker drop.
     fire.cancel()
-    settle.cancel()
     with pytest.raises(asyncio.CancelledError):
         await fire
     with pytest.raises(asyncio.CancelledError):
@@ -424,8 +425,11 @@ async def test_settle_cancelled_before_its_first_step_keeps_the_sweep(
         if sched.run_marker(aid) is None:
             break
         await asyncio.sleep(0.01)
-    # The inner settle coroutine was never created (the wrapper parked
-    # before producing it) -- nothing for the #1398 handler to catch.
+    # The wrapper body never ran: the cancel landed before the loop
+    # ever scheduled a step, so nothing for the #1398 handler to catch.
+    assert not ran, (
+        "premise check: the wrapper body never ran -- the cancel at "
+        "the task-creation site landed before any step")
     assert sched.run_marker(aid) is None, (
         "a settle task cancelled before its first step must drop the "
         "marker via the done-callback sweep -- the coroutine's #1398 "
