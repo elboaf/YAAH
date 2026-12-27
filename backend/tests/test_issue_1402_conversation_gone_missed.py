@@ -212,3 +212,90 @@ async def test_busy_refusal_still_settles_busy_missed_and_postpones(monkeypatch)
     )
 
     sched._retry_state.pop(row["id"], None)
+
+@pytest.mark.asyncio
+async def test_gone_missed_releases_marker_when_settle_write_raises(
+        monkeypatch):
+    """#1402 review: the miss settlement's status write sits in
+    try/finally with the marker clear. A _patch that raises (SQLite
+    locked past busy_timeout) must still release THIS fire's token by
+    identity -- a leaked marker permanently freezes the PATCH handler's
+    idle guards on a row whose fire has already exited."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(_fields(conv, id="gone1402-raise"))
+    _install_gone_refusal(monkeypatch, conv, [])
+
+    real_patch = sched._patch
+
+    def flaky_patch(agent_id, **fields):
+        # Only the miss-settle's status write raises; the fire-time
+        # writes (last_status='running', next_fire_at) go through.
+        if fields.get("last_status") == "gone_missed":
+            raise RuntimeError("database is locked")
+        return real_patch(agent_id, **fields)
+
+    monkeypatch.setattr(sched, "_patch", flaky_patch)
+    try:
+        agent = await get_agent(row["id"])
+        outcome = await _settle_fire(agent)
+        assert outcome == "gone"
+        # The fire exited: its marker must be gone even though the
+        # settlement write raised.
+        assert sched.run_marker(row["id"]) is None, (
+            "a failed miss settlement leaked the fire's run marker"
+        )
+    finally:
+        sched._retry_state.pop(row["id"], None)
+
+
+@pytest.mark.asyncio
+async def test_gone_missed_resolves_a_delegated_schedule_edit(monkeypatch):
+    """#1402 review: a schedule edit that landed while the fire owned
+    the row's marker is stashed for settlement. The gone branch must
+    resolve that delegation -- consume the stash and recompute the slot
+    from the EDITED schedule -- instead of exiting and leaving the old
+    slot beside the newly saved schedule. The stash must not outlive the
+    fire either way."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    row = await create_agent(_fields(conv, id="gone1402-edit"))
+    _install_gone_refusal(monkeypatch, conv, [])
+
+    # The PATCH handler's busy-edit path: the row's schedule columns hold
+    # the edited schedule, and the recompute was delegated to the fire
+    # that owns the marker (recorded in the stash, not applied here).
+    edited_spec = json.dumps({"minutes": 5})
+    # The PATCH handler's delegation, in its real order: the row's
+    # schedule columns now hold the EDITED schedule definition, and the
+    # recompute was stashed for the fire that owns the marker (the
+    # handler skips its idle recompute because the marker is up).
+    await sched._patch(row["id"], schedule_spec=edited_spec)
+    sched.record_busy_schedule_edit(row["id"], "interval", edited_spec)
+
+    agent = await get_agent(row["id"])
+    outcome = await _settle_fire(agent)
+    for _ in range(150):
+        if sched.run_marker(row["id"]) is None:
+            break
+        await asyncio.sleep(0.01)
+    assert outcome == "gone"
+
+    row2 = await get_agent(row["id"])
+    assert row2["last_status"] == "gone_missed"
+    # The delegation was resolved: the stash is consumed, and the slot
+    # was recomputed from the EDITED schedule (5-minute interval from
+    # now), not left at the old 30-minute slot.
+    assert sched._busy_schedule_edits.get(row["id"]) is None, (
+        "a gone miss left the delegated schedule edit stashed"
+    )
+    from backend.agent.scheduler import compute_next_fire
+    expected = compute_next_fire(
+        "interval", edited_spec, datetime.now())
+    slot = datetime.fromisoformat(row2["next_fire_at"])
+    # The roll lands at ~now+5min; the OLD slot would be ~now+30min.
+    assert slot <= expected + timedelta(seconds=2), (
+        f"gone miss did not resolve the delegated edit: slot "
+        f"{row2['next_fire_at']!r} still the old schedule's"
+    )
+
+    sched._retry_state.pop(row["id"], None)
+    sched._busy_schedule_edits.pop(row["id"], None)

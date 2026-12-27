@@ -1069,9 +1069,12 @@ async def _run_and_settle(
         # is closed at the database, not at the read.
         postpone_to = None
         # #1402: a conversation-gone miss NEVER postpones -- there is no
-        # slot worth retrying for a deleted chat; fire_agent's next tick
-        # finds the row gone and disables the agent anyway. The slot stays
-        # exactly as it is; the due tick's disable path owns it.
+        # slot worth retrying for a deleted chat. The agent stays
+        # enabled=1 with a NULL conversation_id until its parked slot next
+        # comes due: _tick only fires due agents, and that due fire's
+        # conversation-gone pre-check then disables it. A run-now on the
+        # stale row also answers 409 "gone" and disables the agent. The
+        # slot stays exactly as it is; that disable path owns it.
         if not one_shot and not conv_gone and parked_slot and stored == parked_slot:
             postpone_to = (
                 datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
@@ -1104,13 +1107,37 @@ async def _run_and_settle(
         )
         # Status + finish-time settle unconditionally; the slot only moves
         # through the CAS above, so an edit that commits in between wins.
-        await _patch(aid, **miss_fields)
-        # #1376 review round 5: the late signal moved UP to the refusal
-        # branches -- it must not ride on the settlement writes below.
-        # #1378 review (race round 2): a missed fire never ran, so its row
-        # marker (if this fire stamped one) is dropped by identity -- a
-        # newer fire's marker must survive.
-        clear_run_marker(aid, run_token)
+        # #1402 review: the settlement writes sit in try/finally with the
+        # marker clear in the finally -- a _patch that raises (SQLite
+        # locked past busy_timeout) must still release THIS fire's token
+        # by identity: a leaked marker permanently freezes the PATCH
+        # handler's idle guards (`marker_now is None`) on a row whose fire
+        # has already exited. The late signal already moved UP to the
+        # refusal branches, so it never rides on these writes anyway.
+        try:
+            await _patch(aid, **miss_fields)
+            # #1402 review: resolve or retire the busy-edit stash a
+            # schedule PATCH delegated to this fire. The row's schedule
+            # columns hold the EDITED schedule (the PATCH committed the
+            # definition and left the recompute to the marker-owning
+            # fire), so a stale edit must be applied through
+            # _ensure_future_slot's CAS-guarded roll instead of dropped:
+            # otherwise the agent list shows the old next-fire time beside
+            # the newly saved schedule, and automatic disable can wait
+            # for that old slot. A gone miss retires the slot's future
+            # (the disable path owns the row), but the edited schedule is
+            # still the stored one -- consuming the stash keeps the row
+            # self-consistent. Non-gone misses keep their postpone CAS
+            # above; _ensure_future_slot only rolls when overdue or the
+            # stored schedule is stale-edit shaped, so the two writes
+            # cannot fight (the CAS keeps whichever landed first).
+            if conv_gone:
+                await _ensure_future_slot(aid, run_token)
+        finally:
+            # #1378 review (race round 2): a missed fire never ran, so its
+            # row marker (if this fire stamped one) is dropped by identity
+            # -- a newer fire's marker must survive.
+            clear_run_marker(aid, run_token)
         return
 
     if one_shot:
