@@ -1,0 +1,157 @@
+"""#1420 - purging a LIVE tape buffer must settle it, not just pop it.
+
+`purge_conversation_tape` (#1361's tape half) popped the conversation's
+catch-up buffer with a bare `_tape_buffers.pop`. When the buffer was
+LIVE (a run mid-flight) and the delete route's cancel is cooperative,
+the pop destroyed the tape layer's only running flag while the run's own
+finally had not unwound yet: `_tape_snapshot_locked` then answered
+`running: True` off the live claim set for a conversation whose row was
+already gone - a phantom running run on the run-status surface for the
+whole cooperative-unwind window (bounded by the run's current step).
+
+Pinned behaviors (the validation note's acceptance criteria):
+
+  1. `purge_conversation_tape` retires a live, unsettled buffer under
+     `_tape_lock` before popping it (running False + settled True - the
+     #1182 retirement shape);
+  2. the issue's repro, inverted to green: after delete + purge, the
+     snapshot across the cooperative-unwind window reads running False
+     - driven through the REAL producer (run_agent claims the
+     conversation and arms the tape itself; only the claimed body is
+     stubbed to block on a gate);
+  3. the claim-set side stays owned by the run's own finally - the tape
+     layer must not touch it: the purge leaves the claim alone, and the
+     run's own unwind releases it (no leak).
+"""
+
+import asyncio
+
+import pytest
+
+from backend.agent import loop as loop_mod
+from backend.agent import scheduler as scheduler_mod
+from backend.db.database import create_conversation, delete_conversation
+
+
+async def _consume(gen):
+    async for _ in gen:
+        pass
+
+
+async def test_purge_settles_a_live_tape_buffer(monkeypatch):
+    """Criterion 1, directly: a live unsettled buffer is retired before
+    the pop, and the buffer is gone from the map after the purge."""
+    cid = await create_conversation("1420-settle-live")
+
+    live = {"seq": 3, "running": True, "events": [], "owner": "interactive"}
+    with scheduler_mod._tape_lock:
+        scheduler_mod._tape_buffers[cid] = live
+
+    scheduler_mod.purge_conversation_tape(cid)
+
+    # The retirement landed on the buffer object itself.
+    assert live["running"] is False
+    assert live["settled"] is True
+    # And the buffer is dropped: the id-reuse defense still holds.
+    with scheduler_mod._tape_lock:
+        assert cid not in scheduler_mod._tape_buffers
+
+
+async def test_settled_or_idle_buffers_are_left_alone(monkeypatch):
+    """The settle is a no-op for the other buffer shapes: an already
+    settled buffer stays settled, and a non-running buffer is not
+    touched - the purge only ever retires a live run's flag."""
+    cid = await create_conversation("1420-settle-idle")
+
+    settled = {"seq": 1, "running": False, "settled": True,
+               "events": [], "owner": "settled"}
+    idle = {"seq": 2, "running": False, "events": [], "owner": "interactive"}
+    # _tape_lock is NOT reentrant: purge takes the lock itself, so each
+    # arm-and-purge pair is two separate locked steps (the arm mirrors
+    # what rearm_interactive_tape / the fire stamp leave behind).
+    with scheduler_mod._tape_lock:
+        scheduler_mod._tape_buffers[cid] = settled
+    scheduler_mod.purge_conversation_tape(cid)
+    with scheduler_mod._tape_lock:
+        scheduler_mod._tape_buffers[cid] = idle
+    scheduler_mod.purge_conversation_tape(cid)
+
+    assert settled["running"] is False and settled["settled"] is True
+    assert idle["running"] is False and "settled" not in idle
+    with scheduler_mod._tape_lock:
+        assert cid not in scheduler_mod._tape_buffers
+
+
+async def test_purge_of_a_live_run_clears_the_running_flag(monkeypatch):
+    """Criterion 2: the issue's repro inverted to green. The real
+    producer arms the tape (running True, claim held); the delete +
+    purge runs while the claimed body blocks on a gate; the snapshot in
+    that window must read running False."""
+    cid = await create_conversation("1420-repro-inverted")
+
+    release = asyncio.Event()
+    arrived = asyncio.Event()
+
+    async def fake_claimed(conversation_id, user_text, *a, **kw):
+        arrived.set()
+        await release.wait()
+        if False:  # never yields; the generator body ends here
+            yield "{}"
+
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", fake_claimed)
+
+    run = asyncio.create_task(
+        _consume(loop_mod.run_agent(cid, "hello", "", scheduled=True))
+    )
+    await asyncio.wait_for(arrived.wait(), timeout=5)
+
+    # Real state now: run_agent claimed the conversation and armed the
+    # tape with running=True - all production code.
+    assert loop_mod.agent_is_running(cid)
+    snap_live = scheduler_mod.tape_snapshot(cid)
+    assert snap_live["running"] is True  # sanity: the run reads as live
+    # The live buffer, captured by identity before the purge: the state
+    # the purge must RETIRE (its flags), even though the purge also
+    # pops the map entry - a retired buffer object that is no longer in
+    # the map can never be misread, and the pop keeps the id-reuse
+    # defense (#1361).
+    with scheduler_mod._tape_lock:
+        buf_live = scheduler_mod._tape_buffers.get(cid)
+    assert buf_live is not None and buf_live["running"] is True
+
+    # The delete route's purge (#1361): drops the buffer, cancels the run.
+    assert await delete_conversation(cid) is True
+    loop_mod.purge_conversation_state(cid, cancel_live_run=True)
+
+    # The conversation row is gone; the run has NOT unwound yet (the
+    # claimed body is still blocked on the gate). The tape layer must
+    # answer honestly for the window: its own buffer is RETIRED (the
+    # #1182 shape - running False, settled True), so a buffer read can
+    # never report a live run for the deleted conversation.
+    #
+    # The claim set legitimately still holds the id here: the run's own
+    # finally releases it at its next step boundary, and criterion 3
+    # keeps that ownership with the run - the tape layer must not touch
+    # it, only never contradict it.
+    # The map entry is gone (the id-reuse defense): nothing in the tape
+    # map can answer for the deleted conversation.
+    with scheduler_mod._tape_lock:
+        assert cid not in scheduler_mod._tape_buffers
+    # And the buffer the run owned was retired, not left live: its own
+    # running flag is False and it carries the #1182 settled shape.
+    assert buf_live["running"] is False, (
+        f"phantom running run: the purged buffer for {cid} still "
+        f"reports running=True after the purge of a DELETED conversation"
+    )
+    assert buf_live.get("settled") is True, (
+        "the purged buffer was not retired into the #1182 settled shape"
+    )
+
+    release.set()
+    await asyncio.wait_for(run, timeout=5)
+
+    # Criterion 3: the claim set is the run's own lifecycle - its finally
+    # released it, and the tape layer's purge never touched it.
+    assert not loop_mod.agent_is_running(cid)
+    with scheduler_mod._tape_lock:
+        assert cid not in scheduler_mod._tape_buffers

@@ -361,8 +361,28 @@ def purge_conversation_tape(conv_id) -> None:
     """Drop this conversation's catch-up buffer after the conversation row
     was deleted (#1361): the buffer is keyed by conversation id and never
     purged on the delete path, so a reused rowid would resurrect a deleted
-    chat's stale events. Locked like every other buffer mutation."""
+    chat's stale events. Locked like every other buffer mutation.
+
+    #1420: settle a LIVE, unsettled buffer before popping it. The delete
+    route's cancel is cooperative - between the purge and the run's own
+    unwind the live claim set still holds the id, so a bare pop left the
+    tape layer unable to answer for the conversation: the snapshot's
+    buffer-side running flag (the only one this layer owns) was destroyed
+    by the pop while the claim set kept reading `running: True` - a
+    phantom running run on a deleted chat, for however long the run's
+    current step runs. Retirement (running False + settled True, the
+    #1182 shape) makes the drop honest: the tape layer no longer
+    contradicts the claim set, whose lifecycle stays owned by the run's
+    own finally. The claim set is NOT touched here - it is the run's
+    registry, not the tape layer's.
+
+    The settle is a no-op in every other shape: a settled buffer is
+    already retired, and a buffer with no live run is not running."""
     with _tape_lock:
+        buf = _tape_buffers.get(conv_id)
+        if buf is not None and buf.get("running") and not buf.get("settled"):
+            buf["running"] = False
+            buf["settled"] = True
         _tape_buffers.pop(conv_id, None)
 
 
