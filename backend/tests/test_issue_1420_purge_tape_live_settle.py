@@ -320,10 +320,13 @@ async def test_idle_purge_drops_the_tombstone_without_a_snapshot(monkeypatch):
     cid = await create_conversation("1420-tombstone-idle-purge")
     assert not loop_mod.agent_is_running(cid)
 
-    # The delete route's purge on an idle conversation (no cancel -
-    # there is no run to cancel).
+    # The DELETE ROUTE's purge shape: the route passes
+    # cancel_live_run=True even when the conversation is idle, so the
+    # idle tombstone drop must run independently of the cancel branch
+    # (PR #1437 round 3 correction - an elif behind the cancel branch
+    # never fired for this route).
     assert await delete_conversation(cid) is True
-    loop_mod.purge_conversation_state(cid)
+    loop_mod.purge_conversation_state(cid, cancel_live_run=True)
 
     assert cid not in scheduler_mod._tape_purged, (
         "an idle conversation's purge tombstone was never dropped - "
@@ -376,12 +379,39 @@ async def test_claim_released_before_purge_is_dropped_by_the_purge(monkeypatch):
     scheduler_mod._tape_note_claim_released(cid, gen)
 
     assert await delete_conversation(cid) is True
-    loop_mod.purge_conversation_state(cid)
+    # The delete-route shape: cancel_live_run=True, idle at purge time.
+    loop_mod.purge_conversation_state(cid, cancel_live_run=True)
 
     assert cid not in scheduler_mod._tape_purged, (
         "a purge landing after the claim's release stranded its "
         "tombstone - no release hook will ever fire for an unclaimed id"
     )
+
+
+async def test_delete_route_purge_under_a_claim_keeps_suppression(monkeypatch):
+    """PR #1437 review round (bot correction, round 3, suppression side):
+    the delete route passes cancel_live_run=True. When the conversation
+    is CLAIMED at purge time, the idle drop must NOT fire - the run's
+    own release (reporting its generation) owns the tombstone's removal,
+    and the suppression window covers the whole cooperative unwind."""
+    cid = await create_conversation("1420-delete-route-under-claim")
+    assert loop_mod.try_begin_run(cid)
+    try:
+        gen = loop_mod.current_run_generation(cid)
+        assert await delete_conversation(cid) is True
+        loop_mod.purge_conversation_state(cid, cancel_live_run=True)
+        # Claimed at purge time: the tombstone holds (gen-stamped) and
+        # the public snapshot stays suppressed through the unwind window.
+        assert scheduler_mod._tape_purged[cid] == gen
+        assert scheduler_mod.tape_snapshot(cid)["running"] is False
+        # The run's own release drops it - the idle drop did not.
+        scheduler_mod._tape_note_claim_released(cid, gen)
+        assert cid not in scheduler_mod._tape_purged
+    finally:
+        loop_mod._run_gen.pop(cid, None)
+        loop_mod._running_convs.discard(cid)
+        with scheduler_mod._tape_lock:
+            scheduler_mod._tape_purged.pop(cid, None)
 
 
 async def test_delete_then_recreate_on_a_reused_rowid_is_unsuppressed(monkeypatch):

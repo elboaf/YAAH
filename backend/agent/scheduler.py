@@ -165,10 +165,12 @@ _tape_buffers: dict[object, dict] = {}
 # (None when unclaimed at purge time). The release hook drops the
 # tombstone only on a generation match - a purge that landed AFTER the
 # release (idle conversation, or a claim released before the purge) is
-# dropped by the purge itself (purge_conversation_state's idle branch),
-# and a purge that landed DURING a run keeps the suppression for the
-# run's whole unwind window. A reused rowid's tombstone is cleared by
-# its own rearm, so a stale generation can never suppress a new run.
+# dropped by the purge itself (purge_conversation_state's idle drop,
+# which runs for the delete route too - cancel_live_run=True does not
+# skip it), and a purge that landed DURING a run keeps the suppression
+# for the run's whole unwind window. A reused rowid's tombstone is
+# cleared by its own rearm, so a stale generation can never suppress a
+# new run.
 _tape_purged: dict[object, int | None] = {}
 # #1420 (PR #1437 review round, bounded-tombstone correction): the
 # claim-release hook. The tombstone set is bounded ONLY by the events

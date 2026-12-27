@@ -2164,18 +2164,18 @@ def purge_conversation_state(conversation_id: int,
             # the run adopts it and reads it set at its next boundary.
             marshal_shared(cid, reserved_ev.set)
         cancel_agent(cid)
-    elif cid not in _running_convs:
-        # #1420 (PR #1437 review round, bot correction, round 2): the
-        # tombstone is bounded by release events - the run's own
-        # claim-release hook, a later snapshot, a rearm on a reused
-        # rowid, or the snapshot's unwound-claim prune. None of them can
-        # fire for a conversation that was ALREADY idle at purge time (or
-        # whose claim was released before the purge): no run will ever
-        # release a claim it does not hold, so the tombstone would strand
-        # until a snapshot or reuse. The purge stamps it None (unclaimed)
-        # and drops it here - the suppression window covers only a
-        # claimed-at-purge run's unwind, and a claimed id is left alone
-        # (the run's own release drops the tombstone at its release point).
+    # #1420 (PR #1437 review round, bot correction, round 3): the idle
+    # tombstone drop is NOT part of the cancel branch. The delete route
+    # passes cancel_live_run=True even for an idle conversation, so an
+    # elif here would never run for the very route the correction names:
+    # the drop must be independent of the cancellation branch. No run
+    # will ever release a claim it does not hold, so an unclaimed id's
+    # tombstone (stamped None by the purge) would strand until a
+    # snapshot or reuse - the purge drops it here. A claimed id is left
+    # alone in BOTH branches: the run's own release drops the tombstone
+    # at its release point, and the suppression window covers only the
+    # claimed-at-purge run's unwind.
+    if cid not in _running_convs:
         _sched._tape_note_claim_released(cid, None)
 
 
