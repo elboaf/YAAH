@@ -625,6 +625,19 @@ async def fire_agent(
 
     aid = agent["id"]
     conv_id = agent.get("conversation_id") or 0
+    # #1427 review (Major): the marker-ownership guard for the three
+    # pre-check early returns below. A marker present WITHOUT a live claim
+    # is a stale pre-stamp leak from a fire that stamped and never settled
+    # (or a test seam) -- only those are swept. A marker WITH a live claim
+    # belongs to a fire that is still winding down (or a one_shot on a
+    # paused agent, whose run legitimately claims a disabled chat): the
+    # sweep must not remove it, or the busy-edit settlement signal is lost
+    # (the claim can release between a PATCH's write and settlement
+    # consuming the stash).
+    marker_owned = run_marker(aid) is not None and (
+        conv_id != 0
+        and loop_mod.agent_is_running(conv_id)
+    )
     # #1376 review round: the late-busy flag (see the task's launch and
     # _run_and_settle) -- a claim race landing during fire_agent's awaits
     # is recorded here and answered as "busy" below.
@@ -642,17 +655,22 @@ async def fire_agent(
         _retry_state.pop(aid, None)
         # #1427: this fire returns BEFORE set_run_marker below, so a marker
         # left by a PRIOR fire would survive forever and permanently disable
-        # the PATCH handler's idle guards. Clear it unguarded: the gone
-        # branch has no live run by construction (the conversation is
-        # missing), so this cannot clobber a concurrent fire.
-        clear_run_marker(aid)
+        # the PATCH handler's idle guards. Sweep ONLY the ownerless marker:
+        # with a live claim the marker belongs to a fire still winding down
+        # (the delete route cancels the run and unlinks the agent while it
+        # unwinds) and must survive (#1427 review).
+        if not marker_owned:
+            clear_run_marker(aid)
         return "gone"
     if not agent.get("enabled") and not one_shot:
         # Defense in depth: the tick already skips disabled agents, but a
         # run-now on a paused agent must not start (or resurrect a past slot)
         # either. Any stale next_fire_at stays stale until the agent resumes.
-        # #1427: sweep the stale pre-stamp marker (same reasoning as gone).
-        clear_run_marker(aid)
+        # #1427: sweep the stale pre-stamp marker -- but only while no fire
+        # owns it: a one_shot on a paused agent claims a disabled chat and
+        # its marker must survive this return (#1427 review).
+        if not marker_owned:
+            clear_run_marker(aid)
         return "disabled"
     parked = one_shot
     if loop_mod.agent_is_running(conv_id):
@@ -665,9 +683,14 @@ async def fire_agent(
                 next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
                 .isoformat(timespec="seconds"),
             )
-        # #1427: the busy pre-check proves a live run owns the conversation,
-        # so any marker present is a stale pre-stamp leak -- sweep it.
-        clear_run_marker(aid)
+        # #1427 review (Major): NO sweep here. The busy pre-check proves a
+        # live run owns the conversation, so any marker present belongs to
+        # that run or a fire still winding down on it -- the ownership is
+        # indistinguishable from a leak at this point, and an unguarded
+        # clear loses the busy-edit settlement signal when the claim
+        # releases between a PATCH's write and settlement consuming the
+        # stash. The marker stays; the owning fire's settle path clears it
+        # by identity.
         return "busy"
 
     now = datetime.now()
@@ -701,7 +724,14 @@ async def fire_agent(
                 agent["schedule_type"], agent["schedule_spec"], now
             ).isoformat(timespec="seconds")
         )
-    await _patch(aid, **fire_fields)
+    # The awaits below sit between the stamp and the settle task: a
+    # cancellation here must drop this fire's marker by identity before
+    # propagating -- no settle task exists yet to run its own clears.
+    try:
+        await _patch(aid, **fire_fields)
+    except BaseException:
+        clear_run_marker(aid, marker_token)
+        raise
     if state is not None and "next_fire_at" in fire_fields:
         # #1373 review: remember the slot THIS fire parked, so the miss
         # settle can postpone only while the stored slot is still it (a
@@ -710,7 +740,11 @@ async def fire_agent(
 
     # Effective prompt (issue #41): the user's prompt verbatim + standing
     # instructions. No auto-prepended context, no template variables.
-    instructions = await list_instructions(aid)
+    try:
+        instructions = await list_instructions(aid)
+    except BaseException:
+        clear_run_marker(aid, marker_token)
+        raise
     prompt = agent["prompt"]
     if instructions:
         lines = "\n".join(f"- {i['content']}" for i in instructions)
@@ -744,34 +778,48 @@ async def fire_agent(
     # never a later fire's.
     claim_verdict = asyncio.Event()
     claim_late = asyncio.Event()
-    task = asyncio.create_task(
-        _run_and_settle(
-            aid,
-            conv_id,
-            prompt,
-            conv.get("workspace") or "",
-            # #132: qualify a legacy bare id at the fire site too -- the
-            # repair pass normally handles old rows at boot, but a boot
-            # where providers were unreachable retries NEXT boot; a fire
-            # in that window must not drift to ambient active_provider.
-            qualify_model_scope(agent.get("model") or ""),
-            agent.get("effort") or "",
-            one_shot=one_shot,
-            # #383: fire through the agent's own sub-agent pin (qualified
-            # like model -- same #132 bare-id reasoning as above).
-            subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
-            # #1378 review (race round 2): the fire's run marker token.
-            run_token=marker_token,
-            # #1376 review round: the late-busy flag (see _run_and_settle).
-            late_busy=late_busy,
-            # #1402: the late conversation-gone flag (see _run_and_settle).
-            late_gone=late_gone,
-            # #1376 review round (round 3): the claim verdict signal.
-            claim_verdict=claim_verdict,
-            # #1376 review round 4: the post-timeout refusal signal.
-            claim_late=claim_late,
+    # #1427 review (Major): the stamp-to-task gap. Between set_run_marker
+    # above and the settle task below, fire_agent awaits (_patch, the
+    # instruction list read). A cancellation landing in THAT window never
+    # reaches _run_and_settle -- its #1398 CancelledError handler is not
+    # installed yet -- so this fire's marker would leak forever. The task
+    # creation itself can also raise (loop closed at shutdown). The sweep
+    # is identity-guarded: a newer fire's marker (stamped after ours in
+    # the same window) survives.
+    try:
+        task = asyncio.create_task(
+            _run_and_settle(
+                aid,
+                conv_id,
+                prompt,
+                conv.get("workspace") or "",
+                # #132: qualify a legacy bare id at the fire site too -- the
+                # repair pass normally handles old rows at boot, but a boot
+                # where providers were unreachable retries NEXT boot; a fire
+                # in that window must not drift to ambient active_provider.
+                qualify_model_scope(agent.get("model") or ""),
+                agent.get("effort") or "",
+                one_shot=one_shot,
+                # #383: fire through the agent's own sub-agent pin (qualified
+                # like model -- same #132 bare-id reasoning as above).
+                subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
+                # #1378 review (race round 2): the fire's run marker token.
+                run_token=marker_token,
+                # #1376 review round: the late-busy flag (see _run_and_settle).
+                late_busy=late_busy,
+                # #1402: the late conversation-gone flag (see _run_and_settle).
+                late_gone=late_gone,
+                # #1376 review round (round 3): the claim verdict signal.
+                claim_verdict=claim_verdict,
+                # #1376 review round 4: the post-timeout refusal signal.
+                claim_late=claim_late,
+            )
         )
-    )
+    except BaseException:
+        # The settle task never exists to clear the marker: drop it by
+        # identity before propagating.
+        clear_run_marker(aid, marker_token)
+        raise
     _fire_tasks.add(task)
     task.add_done_callback(_fire_tasks.discard)
     try:
