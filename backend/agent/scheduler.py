@@ -147,6 +147,62 @@ TAPE_EVENT_CAP = 400
 # functions below; nothing else about the buffer shape changes.
 _tape_buffers: dict[object, dict] = {}
 
+# #1420 (PR #1437 review round): the purge tombstone set. The delete
+# route's cancel is cooperative, so between purge and the run's own
+# unwind the live claim set still holds the deleted id - and the
+# snapshot's claim fallback would report a phantom running run on a
+# conversation whose row is already gone. The purge records the id
+# here (alongside retiring its buffer) so the snapshot can suppress
+# that fallback for exactly the unwind window. The set is what makes
+# the suppression ID-REUSE safe: `rearm_interactive_tape` clears the
+# tombstone the moment a new run claims the key, so a reused rowid's
+# new run reads as running again instead of being suppressed forever.
+# #1420 (PR #1437 review round, bounded-tombstone round 2): the tombstone
+# set became a dict id -> generation so the claim-release hook can drop
+# ONLY the purge generation the releasing run belongs to. A run stamps
+# its claim generation at the claim (run_agent's finally releases with
+# it); a purge stamps the CURRENT generation of the claim it interrupts
+# (None when unclaimed at purge time). The release hook drops the
+# tombstone only on a generation match - a purge that landed AFTER the
+# release (idle conversation, or a claim released before the purge) is
+# dropped by the purge itself (purge_conversation_state's idle drop,
+# which runs for the delete route too - cancel_live_run=True does not
+# skip it), and a purge that landed DURING a run keeps the suppression
+# for the run's whole unwind window. A reused rowid's tombstone is
+# cleared by its own rearm, so a stale generation can never suppress a
+# new run.
+_tape_purged: dict[object, int | None] = {}
+# #1420 (PR #1437 review round, bounded-tombstone correction): the
+# claim-release hook. The tombstone set is bounded ONLY by the events
+# that end a purge's suppression window: a snapshot read, a rearm on a
+# reused rowid, or the purged run's claim release. The run's own finally
+# releases the claim without consulting the tape layer, so a deleted
+# conversation whose run unwinds and is never snapshotted or reused
+# again would strand its tombstone forever - one leaked entry per
+# deleted chat with no live run left. The run's claim-release point
+# calls _tape_note_claim_released, and a purged id whose run just
+# released drops its tombstone immediately - without waiting for a
+# later snapshot. The hook fires ONLY for a purged id whose run just
+# released, so it can never shorten a live run's suppression window.
+def _tape_note_claim_released(conv_id, gen=None) -> None:
+    """The claim for conv_id was just released (the run's own finally).
+
+    PR #1437 review round (bounded tombstone, round 2): the tombstone
+    carries the generation of the claim the purge interrupted (None =
+    unclaimed at purge time). The releasing run reports the generation
+    its claim was taken under: a MATCH drops the tombstone here, at the
+    release itself, instead of waiting for a snapshot that may never
+    come. A MISMATCH (the purge landed after this run's release, or the
+    tombstone belongs to another generation) leaves it alone: an
+    after-release purge is dropped by the purge itself, and a during-run
+    purge owns the unwind window until this release. Ids that were never
+    purged are untouched; a reused rowid's tombstone was already cleared
+    by its rearm, so a release can never suppress a new run.
+    """
+    with _tape_lock:
+        if conv_id in _tape_purged and _tape_purged[conv_id] == gen:
+            del _tape_purged[conv_id]
+
 # #1182 review round 11 (CodeRabbit): guards every read-modify-write of
 # the tape buffers. The interactive writer (loop.py's tap) and the REST
 # reader (tape_snapshot) can run on DIFFERENT threads - the LAN host
@@ -258,10 +314,32 @@ def _tape_snapshot_locked(conv_id, after: int) -> dict:
     # id); a remote-qualified key has no entry there, so its running
     # truth comes from the buffer flag alone (the remote driver arms and
     # settles its own buffer).
-    locally_claimed = isinstance(conv_id, int) and agent_is_running(conv_id)
+    # #1420: a purged (deleted) conversation's id must never read as
+    # running while the cooperative cancel unwinds - the claim set
+    # legitimately still holds the id until the run's own finally
+    # releases it, so the purge tombstone suppresses the fallback for
+    # that window. rearm_interactive_tape clears the tombstone when a
+    # new run claims the key (reused-rowid safety), and the prune below
+    # drops it once the purged run has unwound - the set stays bounded
+    # to ids whose runs are still finishing.
+    purged = False
+    if conv_id in _tape_purged:
+        if not agent_is_running(conv_id):
+            # The purged run has unwound: its finally released the claim,
+            # so the suppression window is over and the tombstone is
+            # dropped (the set stays bounded to ids still unwinding).
+            _tape_purged.pop(conv_id, None)
+        else:
+            purged = True
+    locally_claimed = (
+        isinstance(conv_id, int)
+        and agent_is_running(conv_id)
+        and not purged
+    )
     if buf is None:
         # No buffer: only a claimed run (interactive or a fire about to
-        # stamp) can be running.
+        # stamp) can be running - and never for a purged id (the
+        # tombstone suppressed the claim fallback above).
         return {"running": locally_claimed, "offset": after, "events": []}
     return {
         # The buffer flag is authoritative while its owner runs (the
@@ -353,6 +431,11 @@ def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
             "running": True, "events": [], "owner": "interactive",
         }
         _tape_buffers[conv_id] = armed
+        # #1420: arming the tape IS the id being claimed again - a new
+        # run on a reused rowid must read as running (the snapshot's
+        # purged suppression only ever covers the purged run's own
+        # unwind window, and ends here).
+        _tape_purged.pop(conv_id, None)
         return armed
 
 
@@ -361,9 +444,50 @@ def purge_conversation_tape(conv_id) -> None:
     """Drop this conversation's catch-up buffer after the conversation row
     was deleted (#1361): the buffer is keyed by conversation id and never
     purged on the delete path, so a reused rowid would resurrect a deleted
-    chat's stale events. Locked like every other buffer mutation."""
+    chat's stale events. Locked like every other buffer mutation.
+
+    #1420: settle a LIVE, unsettled buffer before popping it. The delete
+    route's cancel is cooperative - between the purge and the run's own
+    unwind the live claim set still holds the id, so a bare pop left the
+    tape layer unable to answer for the conversation: the snapshot's
+    buffer-side running flag (the only one this layer owns) was destroyed
+    by the pop while the claim set kept reading `running: True` - a
+    phantom running run on a deleted chat, for however long the run's
+    current step runs. Retirement (running False + settled True, the
+    #1182 shape) makes the drop honest: the tape layer no longer
+    contradicts the claim set, whose lifecycle stays owned by the run's
+    own finally. The claim set is NOT touched here - it is the run's
+    registry, not the tape layer's.
+
+    PR #1437 review round: the retirement alone does not reach the
+    PUBLIC snapshot - the pop then leaves `_tape_snapshot_locked` on its
+    no-buffer branch, which reads `running` straight off the claim set
+    (the phantom the issue describes, still True through the unwind
+    window). The purge therefore also tombstones the id in
+    `_tape_purged`, and the snapshot suppresses the claim fallback for
+    a purged id. `rearm_interactive_tape` clears the tombstone, so the
+    suppression covers exactly the purged run's unwind window and never
+    a reused rowid's new run.
+    The tombstone is bounded by three release events: a snapshot
+    read after the run unwinds, a rearm on a reused rowid, and - so
+    an unwind with no later snapshot or reuse cannot strand it - the
+    purged run's own claim release (_tape_note_claim_released, called
+    from the run's finally in loop.py).
+
+    The settle is a no-op in every other shape: a settled buffer is
+    already retired, and a buffer with no live run is not running."""
     with _tape_lock:
+        buf = _tape_buffers.get(conv_id)
+        if buf is not None and buf.get("running") and not buf.get("settled"):
+            buf["running"] = False
+            buf["settled"] = True
         _tape_buffers.pop(conv_id, None)
+        # #1420 (round 2): stamp the generation of the claim this purge
+        # interrupts - the gen the unwinding run's release will report
+        # (None = unclaimed at purge time; the purge's own idle branch
+        # in purge_conversation_state drops the tombstone then).
+        from backend.agent.loop import current_run_generation
+        _tape_purged[conv_id] = current_run_generation(conv_id)
 
 
 def mark_persisted_text(conv_id, row_id: int) -> None:
@@ -446,14 +570,23 @@ def _tape_append(conv_id, event: dict, expected: dict | None = None) -> bool:
     # takes the hub's own lock; no ordering hazard, and the note is a
     # catch-up aid that must never hold the tape lock across modules).
     with _tape_lock:
-        buf = _tape_buffers.setdefault(
-            conv_id, {"seq": 0, "running": False, "events": []}
-        )
-        if expected is not None and buf is not expected:
-            # The caller's buffer was REPLACED after it stamped (an
-            # interactive run rearmed over a scheduled stamp): this event
-            # belongs to a tape the caller no longer owns.
-            return False
+        # PR #1437 review round: the identity check runs BEFORE any entry
+        # is created. A late event from a purged run (the delete landed
+        # mid-unwind) used to go through `setdefault` first, recreating an
+        # empty buffer that nothing would ever remove - one leaked dict
+        # per deleted conversation that received a late event.
+        buf = _tape_buffers.get(conv_id)
+        if expected is not None:
+            if buf is not expected:
+                # The caller's buffer was REPLACED or POPPED after it
+                # stamped (an interactive run rearmed over a scheduled
+                # stamp, or the conversation was purged): this event
+                # belongs to a tape the caller no longer owns - drop it
+                # without touching the map.
+                return False
+        elif buf is None:
+            buf = {"seq": 0, "running": False, "events": []}
+            _tape_buffers[conv_id] = buf
         # #1182 review round 14: the event carries its sequence on the
         # wire - the client's catch-up drain records each drained
         # event's sequence into its delivered-sequence dedup state, so
