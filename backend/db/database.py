@@ -1722,11 +1722,46 @@ async def _refill_remote_messages(db, host_id: str, conversation_id: str, messag
         )
 
 
-async def upsert_remote_conversation(host_id: str, conversation: dict, messages: list[dict]) -> None:
-    """Replace one cached remote transcript atomically; IDs are host-scoped."""
+# #1414 review (CodeRabbit): purge generations fence in-flight cache writers.
+# A conversations/snapshot/messages refresh holds its session across remote
+# awaits and can finish AFTER the device removal purged its cache, recreating
+# rows for a device that no longer exists. purge_remote_device_cache bumps the
+# generation inside its BEGIN IMMEDIATE; upsert_remote_conversation samples it
+# before the awaits and re-checks inside the write transaction, so a refresh
+# that started before the purge is skipped instead of orphaning rows.
+_cache_purge_generations: dict[str, int] = {}
+
+
+def get_cache_purge_generation(host_id: str) -> int:
+    """Current purge generation for one device (0 until its first purge)."""
+    return _cache_purge_generations.get(host_id, 0)
+
+
+async def upsert_remote_conversation(
+    host_id: str, conversation: dict, messages: list[dict],
+    *, purge_generation: int | None = None,
+) -> None:
+    """Replace one cached remote transcript atomically; IDs are host-scoped.
+
+    #1414 review: callers that hold a device session across remote awaits
+    # sample the purge generation BEFORE those awaits and pass it as
+    # ``purge_generation``; a refresh that started before a device removal
+    # purged its cache is fenced instead of recreating orphan rows. A
+    # caller that sampled nothing (a fresh add, a direct call) passes no
+    # token and writes with the live generation.
+    """
     cid = str(conversation["id"])
+    # Sampled BEFORE any remote await the caller may still be inside.
+    gen = (get_cache_purge_generation(host_id)
+           if purge_generation is None else purge_generation)
     async with open_db() as db:
         await db.execute("BEGIN")
+        # Re-checked under the transaction: a purge that landed after this
+        # writer sampled its generation is fenced (the BEGIN serializes the
+        # check against purge_remote_device_cache's BEGIN IMMEDIATE).
+        if get_cache_purge_generation(host_id) != gen:
+            await db.commit()
+            return
         cur = await db.execute(
             "SELECT sync_status FROM remote_conversations WHERE host_id=? AND conversation_id=?",
             (host_id, cid),
@@ -1833,6 +1868,11 @@ async def purge_remote_device_cache(host_id: str) -> int:
     """
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
+        # Fence in-flight cache writers (#1414 review): any upsert that
+        # sampled the generation before this commit is skipped when it
+        # re-checks inside its own transaction, so the purge cannot be
+        # followed by a recreated row for a removed device.
+        _cache_purge_generations[host_id] = get_cache_purge_generation(host_id) + 1
         cur = await db.execute(
             "DELETE FROM remote_conversations WHERE host_id=?", (host_id,)
         )

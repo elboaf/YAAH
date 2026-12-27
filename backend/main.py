@@ -732,6 +732,7 @@ from backend.db.database import (
     release_remote_edit_lease,
     get_remote_conversation_snapshot,
     commit_remote_conversation,
+    get_cache_purge_generation,
     purge_remote_device_cache,
     pending_remote_commits,
     queue_remote_commit,
@@ -5344,11 +5345,14 @@ async def api_remote_device_conversations(host_id: str):
     session = remote_mod.get_remote(host_id)
     if session is not None:
         try:
+            # #1414 review: sampled BEFORE the remote awaits, so a device
+            # removal purging mid-refresh fences the stale write below.
+            gen = get_cache_purge_generation(host_id)
             remote_rows = await _proxy_or_503(session, "GET", "/api/remote/conversations", detail="remote device unavailable")
             for row in remote_rows:
                 conv_id = str(row["id"])
                 messages = await _proxy_or_503(session, "GET", f"/api/remote/conversations/{conv_id}/messages", detail="remote device unavailable")
-                await upsert_remote_conversation(host_id, row, messages)
+                await upsert_remote_conversation(host_id, row, messages, purge_generation=gen)
         except HTTPException as exc:
             cached = await list_remote_conversations(host_id)
             if not cached:
@@ -5362,6 +5366,8 @@ async def api_remote_device_snapshot(host_id: str, conversation_id: str):
     session = _remote_device_session(host_id)
     if session is None:
         raise HTTPException(status_code=503, detail="remote device is offline; edits require a live owner")
+    # #1414 review: sampled BEFORE the sync/proxy awaits (see conversations).
+    gen = get_cache_purge_generation(host_id)
     try:
         sync_result = await api_remote_device_sync_pending(host_id, conversation_id)
         if sync_result.get("pending", 0):
@@ -5370,7 +5376,7 @@ async def api_remote_device_snapshot(host_id: str, conversation_id: str):
                 detail={"code": "pending_sync_conflict", "pending": sync_result["pending"], "conflict": sync_result.get("conflict")},
             )
         snapshot = await _proxy_or_503(session, "GET", f"/api/remote/conversations/{conversation_id}/snapshot", detail="could not refresh remote conversation")
-        await upsert_remote_conversation(host_id, snapshot["conversation"], snapshot["messages"])
+        await upsert_remote_conversation(host_id, snapshot["conversation"], snapshot["messages"], purge_generation=gen)
         return snapshot
     except (httpx.HTTPError, HTTPException) as exc:
         raise HTTPException(status_code=503, detail="could not refresh remote conversation") from exc
@@ -5696,12 +5702,14 @@ async def api_remote_device_messages(host_id: str, conversation_id: str):
     session = remote_mod.get_remote(host_id)
     if session is not None:
         try:
+            # #1414 review: sampled BEFORE the remote awaits (see above).
+            gen = get_cache_purge_generation(host_id)
             rows = await _proxy_or_503(session, "GET", "/api/remote/conversations", detail="remote device unavailable")
             conversation = next((row for row in rows if str(row.get("id")) == str(conversation_id)), None)
             if conversation is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
             messages = await _proxy_or_503(session, "GET", f"/api/remote/conversations/{conversation_id}/messages", detail="remote device unavailable")
-            await upsert_remote_conversation(host_id, conversation, messages)
+            await upsert_remote_conversation(host_id, conversation, messages, purge_generation=gen)
         except (httpx.HTTPError, HTTPException):
             pass
     messages = await get_remote_messages(host_id, conversation_id)
