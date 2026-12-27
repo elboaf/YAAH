@@ -1323,6 +1323,18 @@ def _validate_remote_commit_rows(messages: list[dict]) -> None:
             or any(not isinstance(c, dict) for c in tool_calls)
         ):
             raise RemoteProtocolError("invalid_tool_calls", index=index)
+        # #1407 review: the persist-time repair reads
+        # tc["function"]["arguments"], so a non-object `function` (a legacy
+        # row the pre-repair commit stored verbatim, echoed back by the
+        # editor on an unrelated text change) would raise a bare
+        # AttributeError inside the repair - an internal error that rolls
+        # back the whole save instead of a client error. Reject the shape
+        # BEFORE the transaction mutates anything; malformed argument
+        # strings stay repairable (the repair handles them).
+        for tc in (tool_calls or []):
+            fn = tc.get("function")
+            if fn is not None and not isinstance(fn, dict):
+                raise RemoteProtocolError("invalid_tool_calls", index=index)
         sub = message.get("sub_agent_transcript")
         if sub is not None and not isinstance(sub, dict):
             raise RemoteProtocolError("invalid_sub_agent_transcript", index=index)
@@ -2082,13 +2094,21 @@ async def commit_remote_conversation(
             # attachment chips, and the persisted say lines. JSON columns are
             # encoded like add_message encodes them; say_is_fallback collapses
             # to the add_message 1/0/None contract.
+            # #1058: the commit is a persist path too - an assistant row's
+            # tool-call arguments are repaired exactly like add_message
+            # repairs them, so a client that echoes a malformed (or empty)
+            # arguments string can never store a poisoned row that no local
+            # write can produce.
+            tool_calls = message.get("tool_calls")
+            if role == "assistant" and tool_calls:
+                tool_calls = _sanitize_tool_calls(tool_calls)
             columns = ("conversation_id, role, content, tool_calls, tool_call_id,"
                        " images, attachments, sub_agent_transcript, say,"
                        " say_is_fallback, meta, duration_ms")
             say_is_fallback = message.get("say_is_fallback")
             values = [
                 conversation_id, role, message.get("content", ""),
-                json.dumps(message["tool_calls"]) if message.get("tool_calls") is not None else None,
+                json.dumps(tool_calls) if tool_calls is not None else None,
                 message.get("tool_call_id"),
                 json.dumps(message["images"]) if message.get("images") else None,
                 json.dumps(message["attachments"]) if message.get("attachments") else None,
