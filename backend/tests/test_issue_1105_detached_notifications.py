@@ -503,6 +503,86 @@ async def test_run_agent_stamps_the_generation(monkeypatch):
 
 # ------------------------------------------------------------ review fixes
 
+# ------------------------------------------------------ scheduled fire (#1421)
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_does_not_supersede_sibling_spawn(monkeypatch):
+    """#1421: a scheduled fire is a continuation of its own pinned chat,
+    not a superseding run. A stamp from the fire would advance the
+    generation and claim-and-drop every sibling spawn's completion as
+    'superseded' - the fire's own spawns would never notify. The sweep
+    must still deliver the sibling spawn's exit."""
+    from backend.agent import loop as loop_mod
+    from backend.agent import scheduler as sched_mod
+    from backend.db.database import create_agent, create_conversation
+
+    delivered_spy: list = []
+
+    async def _spy(cid, text, run_generation=None):
+        delivered_spy.append((cid, text))
+        return "started"
+
+    monkeypatch.setattr(detached, "_deliver", _spy)
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+
+    # 1. An interactive run claims the conversation: the real run_agent
+    #    stamp lives in run_agent, so drive it once with the claim
+    #    machinery stubbed (the same stubs the stamp test above uses).
+    async def _fake_claim(cid):
+        return True
+
+    async def _fake_claimed(*a, **k):
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _fake_claim)
+    monkeypatch.setattr(loop_mod, "register_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "unregister_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    monkeypatch.setattr(loop_mod, "_drain_in_flight", lambda cid: [])
+    monkeypatch.setattr(loop_mod, "_persist_interruption",
+                        lambda cid, *a, **k: None)
+    [ev async for ev in loop_mod.run_agent(conv, "hi", "")]
+    gen_after_interactive = detached._generation_of(conv)
+    assert gen_after_interactive >= 1
+
+    # 2. The run spawns a detached process stamped with that generation;
+    #    the process has already exited.
+    _spawn(4242, conv, gen=gen_after_interactive)
+    monkeypatch.setattr(detached, "_still_ours", lambda pid, ct: False)
+
+    # 3. A scheduled fire claims the same conversation through the REAL
+    #    run_agent (the generation stamp under test lives in run_agent
+    #    itself): the claim machinery stays stubbed from step 1, so the
+    #    fire reaches the stamp guard with scheduled=True.
+    row = await create_agent({
+        "id": "genfire1", "workspace": ".", "name": "nightly",
+        "prompt": "do work", "schedule_type": "interval",
+        "schedule_spec": json.dumps({"minutes": 30}),
+        "approval_policy": "sandbox-only", "enabled": 1,
+        "memory_enabled": 0, "conversation_id": conv,
+    })
+    from backend.db.database import get_agent
+    agent = await get_agent(row["id"])
+    outcome = await sched_mod.fire_agent(agent)
+    assert outcome == "started"
+    for _ in range(200):
+        if not sched_mod._fire_tasks:
+            break
+        await asyncio.sleep(0.01)
+
+    # The fire must NOT have advanced the generation.
+    assert detached._generation_of(conv) == gen_after_interactive
+
+    # 4. The sweep must still deliver the sibling spawn's exit.
+    delivered = await detached._sweep_once()
+    assert delivered == [{"pid": 4242, "conversation_id": conv,
+                          "outcome": "started"}]
+    assert len(delivered_spy) == 1
+
+
 @pytest.mark.asyncio
 async def test_reused_pid_notifies_for_the_new_spawn(deliver_spy):
     """The claim key names the spawn, not just the pid: when the OS reuses

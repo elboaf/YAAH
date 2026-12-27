@@ -4093,7 +4093,13 @@ async def run_agent(
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
     # would drop sibling detached spawns' completions just the same.
-    if not (is_notification or is_wake):
+    # #1421: a scheduled fire is a third continuation shape - the fire is
+    # a fire-and-continue continuation of its own pinned chat (the tape
+    # machinery already keeps the fire's buffer via
+    # rearm_interactive_tape(scheduled=True)), so stamping here would
+    # advance the generation and drop the fire's own sibling spawns'
+    # completions as 'superseded'.
+    if not (is_notification or is_wake or scheduled):
         detached_mod.note_run_started(conversation_id)
     try:
         async for event in _run_agent_claimed(
