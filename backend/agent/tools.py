@@ -762,11 +762,14 @@ _MEMORY_TOOL_NAMES = set(MEMORY_TOOLS)
 # optionally so direct calls (tests, other harness code) still work.
 CONTEXT_TOOLS = ("search_conversation_history", "spawn_detached")
 
-# #1441: detached-process control tools. The dispatch funnel injects the
-# run's posture (conversation_id + scheduled) so a spawn made BY a
-# scheduled fire records the unattended stamp on its registry row; the
-# executors that do not read the posture accept and ignore the kwargs.
-DETACHED_TOOLS = ("spawn_detached", "stop_process", "list_processes")
+# #1441: detached-process tools. The dispatch funnel injects the run's
+# scheduled posture into every tool here (a spawn made BY a scheduled fire
+# records the unattended stamp on its registry row); the executors that do
+# not read the posture accept and ignore the kwarg. search_conversation_
+# history stays out of this list: its executor takes no ``scheduled``
+# kwarg (a history search has no unattended-posture rule), and the funnel
+# injecting one would make EVERY chat-scoped search fail argument binding.
+SCHEDULED_TOOLS = ("spawn_detached", "stop_process", "list_processes")
 
 # #439: image-generation executors that auto-match style LoRAs. The
 # harness injects the user's typed words for the current turn into these
@@ -4006,12 +4009,14 @@ async def execute_tool(
         # pass its own conversation id, and every dispatch path (direct,
         # gate-approved re-exec, sub-agent) funnels through execute_tool.
         arguments = {**arguments, "conversation_id": conversation_id}
-    if name in CONTEXT_TOOLS or name in DETACHED_TOOLS:
+    if name in SCHEDULED_TOOLS:
         # #1441: the run's scheduled posture rides the same funnel as the
         # conversation id, so a spawn made BY a scheduled fire records the
         # unattended stamp on its registry row (the watcher stamps the
         # notice with it). stop_process/list_processes do not read it: the
-        # stop/list posture is the registry row's, not the caller's.
+        # stop/list posture is the registry row's, not the caller's. Only
+        # the tools whose executors accept ``scheduled`` are listed here -
+        # injecting it into any other executor fails argument binding.
         arguments = {**arguments, "scheduled": scheduled}
     if name in ("TodoWrite", "TodoRead"):
         # #855: the checklist is conversation-scoped state (the conversation
