@@ -625,19 +625,6 @@ async def fire_agent(
 
     aid = agent["id"]
     conv_id = agent.get("conversation_id") or 0
-    # #1427 review (Major): the marker-ownership guard for the three
-    # pre-check early returns below. A marker present WITHOUT a live claim
-    # is a stale pre-stamp leak from a fire that stamped and never settled
-    # (or a test seam) -- only those are swept. A marker WITH a live claim
-    # belongs to a fire that is still winding down (or a one_shot on a
-    # paused agent, whose run legitimately claims a disabled chat): the
-    # sweep must not remove it, or the busy-edit settlement signal is lost
-    # (the claim can release between a PATCH's write and settlement
-    # consuming the stash).
-    marker_owned = run_marker(aid) is not None and (
-        conv_id != 0
-        and loop_mod.agent_is_running(conv_id)
-    )
     # #1376 review round: the late-busy flag (see the task's launch and
     # _run_and_settle) -- a claim race landing during fire_agent's awaits
     # is recorded here and answered as "busy" below.
@@ -653,24 +640,24 @@ async def fire_agent(
         await _patch(aid, enabled=False, last_status="error",
                            last_finished_at=datetime.now().isoformat(timespec="seconds"))
         _retry_state.pop(aid, None)
-        # #1427: this fire returns BEFORE set_run_marker below, so a marker
-        # left by a PRIOR fire would survive forever and permanently disable
-        # the PATCH handler's idle guards. Sweep ONLY the ownerless marker:
-        # with a live claim the marker belongs to a fire still winding down
-        # (the delete route cancels the run and unlinks the agent while it
-        # unwinds) and must survive (#1427 review).
-        if not marker_owned:
-            clear_run_marker(aid)
+        # #1427 review round 2: NO sweep here, ever. A fire owns its
+        # marker from the set_run_marker stamp BELOW -- before it claims
+        # the conversation -- and ownership can continue after the claim
+        # releases, so a marker with no live claim can still be owned.
+        # An early sweep raced a fire that stamped between the meta read
+        # above and this return (the claim check cannot see a fire that
+        # has not claimed yet). The owning fire's settle path clears its
+        # marker by identity; the boot roll-forward owns truly stale
+        # markers, not a later fire's pre-check.
         return "gone"
     if not agent.get("enabled") and not one_shot:
         # Defense in depth: the tick already skips disabled agents, but a
         # run-now on a paused agent must not start (or resurrect a past slot)
         # either. Any stale next_fire_at stays stale until the agent resumes.
-        # #1427: sweep the stale pre-stamp marker -- but only while no fire
-        # owns it: a one_shot on a paused agent claims a disabled chat and
-        # its marker must survive this return (#1427 review).
-        if not marker_owned:
-            clear_run_marker(aid)
+        # #1427 review round 2: NO sweep here, ever -- same contract as
+        # the gone return above: a fire owns its marker before the claim,
+        # and ownership can outlive the claim, so a later fire cannot tell
+        # an owned marker from a leak. The owner settles it by identity.
         return "disabled"
     parked = one_shot
     if loop_mod.agent_is_running(conv_id):
@@ -821,7 +808,31 @@ async def fire_agent(
         clear_run_marker(aid, marker_token)
         raise
     _fire_tasks.add(task)
-    task.add_done_callback(_fire_tasks.discard)
+
+    # #1427 review round 2: the pre-start cancellation sweep. A
+    # cancellation landing BEFORE the settle coroutine's first step never
+    # reaches its #1398 CancelledError handler (the handler lives inside
+    # the coroutine body), and a settle that already cleared its marker
+    # cannot be undone -- the task's done-callback runs exactly once,
+    # after the coroutine unwinds (however it ended), and drops this
+    # fire's marker by identity: only THIS fire's token pops, a newer
+    # fire's marker survives. On the normal settle path the clear is
+    # already done and this is a no-op.
+    def _on_fire_done(t: "asyncio.Task", _aid: str = aid,
+                      _token: str = marker_token) -> None:
+        # #1376 bookkeeping: retrieve the outcome (a cancelled task
+        # raises here -- swallowed: the settle path already handled it).
+        with contextlib.suppress(BaseException):
+            t.result()
+        clear_run_marker(_aid, _token)
+        # #1376 bookkeeping: drop this task from the keep-alive set. The
+        # callback runs via call_soon AFTER the task is done; a waiter
+        # that polls task.done() can otherwise see the task done while
+        # it is still in _fire_tasks (the stale-entry race the
+        # _fire_tasks-based tests hit).
+        _fire_tasks.discard(t)
+
+    task.add_done_callback(_on_fire_done)
     try:
         await asyncio.wait_for(claim_verdict.wait(), timeout=claim_wait)
     except asyncio.TimeoutError:

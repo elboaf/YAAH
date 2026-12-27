@@ -7,17 +7,20 @@ survived them forever and permanently disabled the PATCH handler's idle
 guards (`marker_now is None` gates the schedule recompute and the
 retry-state clear) -- the #1398 symptom via the pre-check path.
 
-Acceptance criteria covered:
-1. each early-return path (gone, disabled, busy) clears the OWNERLESS
-   stale marker (no live claim on the conversation);
-2. the sweep cannot clobber a marker owned by a fire with a live claim:
-   a second fire returning busy/disabled/gone while the first fire still
-   owns its marker leaves that marker in place (#1427 review round --
-   the unguarded clears lost the busy-edit settlement signal);
+Acceptance criteria covered (review round 2 contract):
+1. NO pre-check early return (gone, disabled, busy) ever sweeps a marker:
+   a fire owns its marker from the pre-claim stamp, and ownership can
+   outlive the claim, so a later fire cannot distinguish an owned marker
+   from a leak. Each return leaves whatever marker is present in place.
+2. a marker stamped DURING a fire's own pre-check awaits (between the
+   meta read and the disabled return) survives that return -- the race
+   the round-1 claim-based guard lost.
 3. a one_shot run-now on a PAUSED agent (the disabled gate skipped) still
-   stamps and keeps its own marker -- the sweep never fires mid-run;
+   stamps and keeps its own marker.
 4. a cancellation landing between set_run_marker and the settle task's
-   creation drops the marker by identity (the stamp-to-task gap).
+   creation drops the marker by identity (the stamp-to-task gap), and a
+   cancellation landing BEFORE the settle coroutine's first step is
+   caught by the task's done-callback sweep.
 
 Run from backend/ with the standard conftest env.
 """
@@ -46,7 +49,7 @@ def _agent_row(tmp_path, conv, **kw):
                            **kw))
 
 
-async def test_gone_precheck_clears_stale_marker(tmp_path):
+async def test_gone_precheck_keeps_the_marker_present(tmp_path):
     conv = await create_conversation("agent chat", chat_type="agent")
     agent_row = await create_agent(
         _agent_row(tmp_path, conv, id="gone1427"))
@@ -58,12 +61,14 @@ async def test_gone_precheck_clears_stale_marker(tmp_path):
     outcome = await sched.fire_agent(row)
 
     assert outcome == "gone"
-    assert sched.run_marker(aid) is None, (
-        "the gone pre-check must sweep the stale pre-stamp marker")
+    assert sched.run_marker(aid) == STALE, (
+        "review round 2: no pre-check ever sweeps -- the marker may be "
+        "owned by an unclaimed-but-live fire (stamp precedes claim); "
+        "the owner's settle path clears it by identity")
     assert (await get_agent(aid))["enabled"] == 0
 
 
-async def test_disabled_precheck_clears_stale_marker(tmp_path):
+async def test_disabled_precheck_keeps_the_marker_present(tmp_path):
     conv = await create_conversation("agent chat", chat_type="agent")
     agent_row = await create_agent(
         _agent_row(tmp_path, conv, id="dis1427"))
@@ -74,8 +79,9 @@ async def test_disabled_precheck_clears_stale_marker(tmp_path):
     outcome = await sched.fire_agent(dict(row, enabled=0))
 
     assert outcome == "disabled"
-    assert sched.run_marker(aid) is None, (
-        "the disabled pre-check must sweep the stale pre-stamp marker")
+    assert sched.run_marker(aid) == STALE, (
+        "review round 2: no pre-check ever sweeps -- the marker may be "
+        "owned by a fire that has not claimed yet")
 
 
 
@@ -196,6 +202,85 @@ async def test_gone_precheck_sweeps_when_the_unlink_removed_the_claim(
         loop._running_convs.discard(conv)
 
     assert outcome == "gone"
+    assert sched.run_marker(aid) == "unwinding-fire-token", (
+        "review round 2: even with the claim unlinked the gone branch "
+        "never sweeps -- the unwinding owner clears its own marker by "
+        "identity in the #1398 CancelledError handler")
+
+
+async def test_stamp_during_the_meta_read_survives_the_disabled_return(
+        tmp_path, monkeypatch):
+    """#1427 review round 2, claim 1: another fire can stamp its marker
+    WHILE this fire is inside get_conversation_meta. The disabled return
+    must not clear it -- the stamping fire has not claimed the
+    conversation yet, so no claim-based ownership check can see it, and
+    the round-1 guard's `not marker_owned` sweep lost exactly this race.
+    With NO sweep on any pre-check the stamp simply survives."""
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(
+        _agent_row(tmp_path, conv, id="stampRace1427"))
+    aid = agent_row["id"]
+
+    real_meta = sched.get_conversation_meta
+    raced = {"stamp": None}
+
+    async def meta_then_stamp(conv_id, *_a, **_k):
+        meta = await real_meta(conv_id, *_a, **_k)
+        # A concurrent fire stamps its marker mid-await (pre-claim).
+        raced["stamp"] = "concurrent-fire-token"
+        sched.set_run_marker(aid, raced["stamp"])
+        return meta
+
+    monkeypatch.setattr(sched, "get_conversation_meta", meta_then_stamp)
+
+    row = await get_agent(aid)
+    outcome = await sched.fire_agent(dict(row, enabled=0))
+
+    assert outcome == "disabled"
+    assert sched.run_marker(aid) == "concurrent-fire-token", (
+        "a marker stamped during the pre-check's own awaits must "
+        "survive the disabled return untouched")
+
+
+async def test_cancel_before_the_settle_s_first_step_drops_the_marker(
+        tmp_path, monkeypatch):
+    """#1427 review round 2, claim 2: a cancellation landing before the
+    settle task's first step (fire_agent cancelled while parked on the
+    claim verdict) never enters _run_and_settle's CancelledError handler
+    -- the task body never started. The task's done-callback sweeps the
+    marker by identity, so it must be gone once the task unwinds."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(
+        _agent_row(tmp_path, conv, id="preStepCancel1427"))
+    aid = agent_row["id"]
+
+    async def fake_settle(*args, **kwargs):
+        # Park on the first await so cancellation lands before any
+        # handler inside the coroutine can be installed.
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(sched, "_run_and_settle", fake_settle)
+    # Never claim the conversation: the settle never gets past its first
+    # await, so the fire stays parked on the claim verdict.
+
+    row = await get_agent(aid)
+    fire = asyncio.create_task(
+        sched.fire_agent(row, claim_wait=5.0, late_wait=None))
+    await asyncio.sleep(0.05)  # fire_agent is past the stamp, parked
+    assert sched.run_marker(aid) is not None, "premise: the fire stamped"
+    fire.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await fire
+    # The settle task is still parked at its first await: cancelling it
+    # runs the done-callback sweep deterministically (fire_agent's own
+    # cancellation does not touch the task).
+    settle_tasks = [t for t in asyncio.all_tasks()
+                    if t is not asyncio.current_task()]
+    for t in settle_tasks:
+        t.cancel()
+    await asyncio.gather(*settle_tasks, return_exceptions=True)
     assert sched.run_marker(aid) is None, (
-        "with the claim unlinked, the gone branch sees an ownerless "
-        "marker and sweeps it")
+        "a pre-first-step cancellation must drop the marker via the "
+        "task's done-callback identity sweep")
