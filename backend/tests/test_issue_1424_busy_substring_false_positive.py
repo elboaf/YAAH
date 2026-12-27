@@ -80,10 +80,12 @@ async def test_wake_stream_survives_busy_shaped_tool_args(monkeypatch):
 
     conv = await create_conversation("wake target", chat_type="chat")
     queued = []
+    reached_real_refusal = []
 
     async def fake_run(cid, prompt, workspace, **kw):
         yield _false_positive_line()
         yield json.dumps({"type": "content", "text": "ok"})
+        reached_real_refusal.append(True)
         yield _busy_line()
 
     monkeypatch.setattr(loop, "run_agent", fake_run)
@@ -101,6 +103,14 @@ async def test_wake_stream_survives_busy_shaped_tool_args(monkeypatch):
         await asyncio.sleep(0.01)
     await asyncio.sleep(0.05)
 
+    # CodeRabbit review #1435: without this marker the queue assertion
+    # below passes even under the ORIGINAL substring defect -- a drain
+    # that abandoned the stream at the false positive would enqueue the
+    # same text once. The marker proves the drain consumed PAST it.
+    assert reached_real_refusal, (
+        "the drain never reached the real busy refusal -- it abandoned "
+        "the stream at the false-positive line"
+    )
     assert queued == ["[wake] 1 new event(s)"], (
         f"expected exactly one real-refusal re-queue, got: {queued}"
     )
@@ -118,10 +128,12 @@ async def test_deliver_stream_survives_busy_shaped_tool_args(monkeypatch):
     import backend.main as main_mod
 
     queued = []
+    reached_real_refusal = []
 
     async def fake_run(cid, text, *a, **kw):
         yield _false_positive_line()
         yield json.dumps({"type": "content", "text": "ok"})
+        reached_real_refusal.append(True)
         yield _busy_line()
 
     async def fake_get_conversation(cid):
@@ -146,6 +158,12 @@ async def test_deliver_stream_survives_busy_shaped_tool_args(monkeypatch):
         await asyncio.sleep(0.01)
     await asyncio.sleep(0.05)
 
+    # CodeRabbit review #1435: same marker discipline as the wake twin --
+    # the queue assertion alone passes under the original substring defect.
+    assert reached_real_refusal, (
+        "the drain never reached the real busy refusal -- it abandoned "
+        "the stream at the false-positive line"
+    )
     assert queued == ["notification text"], (
         f"expected exactly one real-refusal re-queue, got: {queued}"
     )

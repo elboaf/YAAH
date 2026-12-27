@@ -492,6 +492,18 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 user_meta=user_meta,
             ):
                 accepted = True
+                # Remote edit lease refusal (review #1112 round 5): the
+                # run never started and the input was NOT persisted, so
+                # the items must stay queued for a later retry -- the
+                # stream ends cleanly here, so the except-requeue below
+                # never runs and a clean return would silently lose the
+                # hand-off items. The _deliver twin re-queues the same
+                # refusal; this is the _fire twin.
+                # #1424: parsed like the busy check -- only the top-level
+                # error event is the refusal.
+                if _claim_refused_refusal(line):
+                    _requeue_items(conversation_id, pending)
+                    return
                 # #1424: parsed match, not substring -- model-supplied
                 # args containing the quoted shape are not the refusal
                 # (same class as the #1403 review's gone fix).
