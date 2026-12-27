@@ -252,9 +252,11 @@ async def test_delete_signals_the_reserved_cancel_event(_clean_registries):
 
     assert reserved.is_set()
     assert cid not in loop_mod._reserved_cancel_events
-    # The pre-admission marker is the fallback backstop for a run whose
-    # reservation never existed (cancel_agent's last resort).
-    assert cid in loop_mod._pre_admission_stops
+    # #1412: cancel_agent's last-resort marker is purged too - the
+    # delete purge drops EVERY per-conversation registry entry, so the
+    # marker this path used to leave behind no longer survives (#1432's
+    # fixture sweep stays as the suite-level backstop).
+    assert cid not in loop_mod._pre_admission_stops
 
 
 async def test_delete_conversation_route_clears_pinned_agent_retry_state(_clean_registries):

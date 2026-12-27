@@ -2177,6 +2177,16 @@ def purge_conversation_state(conversation_id: int,
     # claimed-at-purge run's unwind.
     if cid not in _running_convs:
         _sched._tape_note_claim_released(cid, None)
+    # #1412: the pre-admission stop marker, AFTER the cancel above.
+    # cancel_agent's last-resort branch (no cancel event, no reservation,
+    # no driver event - the state an idle chat is in) ADDS the marker, so
+    # a discard before the cancel would be re-added by the very cancel
+    # that follows it. Every discard site in the run's lifecycle is
+    # unreachable for a purged conversation, so without this the marker
+    # survives for the process lifetime and a rowid-reused conversation's
+    # first run self-cancels at admission (the #1222 check) reading the
+    # dead chat's stop intent.
+    _pre_admission_stops.discard(cid)
 
 
 def enqueue_message(
