@@ -29,6 +29,7 @@ from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
+    cas_next_fire_with_status as _db_cas_with_status,
     compare_and_set_next_fire as _db_cas_next_fire,
     get_agent,
     get_conversation_meta,
@@ -712,19 +713,22 @@ async def fire_agent(
         if expected_slot is None:
             fresh_row = await get_agent(aid)
             expected_slot = (fresh_row or {}).get("next_fire_at")
-        landed = await _db_cas_next_fire(
-            aid, expected_slot, parked_slot
+        # #1426 review (atomicity): the slot CAS and the run-status write
+        # commit in ONE transaction -- as two autocommit writes a crash
+        # between them leaves the slot advanced with no status (the missed
+        # fire has no durable evidence). A lost CAS still writes the status
+        # standalone: the row never stays last_status='running' without a
+        # run behind it, and the concurrent edit's slot survives.
+        landed = await _db_cas_with_status(
+            aid, expected_slot, parked_slot,
+            {"last_fired_at": fire_fields["last_fired_at"],
+             "last_status": fire_fields["last_status"]},
         )
         if not landed:
             log.info(
                 "agent %s fire park aborted: slot moved between read and "
                 "write (concurrent schedule edit?)", aid,
             )
-        # The park carries the schedule slot; the run-status fields always
-        # write. A lost CAS leaves the slot alone and must NOT drop the
-        # status write -- the row would never leave last_status='running'.
-        await _patch(aid, last_fired_at=fire_fields["last_fired_at"],
-                     last_status=fire_fields["last_status"])
     else:
         await _patch(aid, **fire_fields)
     if state is not None and parked_slot is not None:

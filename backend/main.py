@@ -2610,6 +2610,7 @@ from backend.db.database import (
     list_agents_for_conversation,
     list_agents as db_list_agents,
     list_instructions,
+    cas_next_fire_if,
     update_agent as db_update_agent,
     update_conversation,
     update_instruction,
@@ -3251,12 +3252,22 @@ async def api_agents_update(agent_id: str, request: Request):
         # from the stale one.
         stype_f = fresh.get("schedule_type") or "interval"
         spec_f = fresh.get("schedule_spec") or "{}"
-        await db_update_agent(agent_id, {
-            "next_fire_at": scheduler_mod.compute_next_fire(
-                stype_f, spec_f
-            ).isoformat(timespec="seconds"),
-        })
-        record = await db_get_agent(agent_id) or record
+        # #1426 review (recovery race): the write is conditional on the
+        # observed row -- an idle PATCH moves next_fire_at itself, so
+        # recovery can fire with no fire at all, and a SECOND concurrent
+        # PATCH committing a different schedule between this re-read and
+        # the write below would get this handler's old-cadence slot landed
+        # under its newer schedule. The WHERE clause compares the slot AND
+        # the schedule this read saw; a concurrent edit lands first and
+        # this write is a no-op (it owns the row from there).
+        landed = await cas_next_fire_if(
+            agent_id, slot_now, stype_f, spec_f,
+            scheduler_mod.compute_next_fire(stype_f, spec_f).isoformat(
+                timespec="seconds"
+            ),
+        )
+        if landed:
+            record = await db_get_agent(agent_id) or record
     # A schedule edit invalidates any parked retry state: the state's
     # scheduled_next belongs to the OLD schedule, and its presence would
     # make the next due tick re-enter as a retry (is_retry=True) and write
