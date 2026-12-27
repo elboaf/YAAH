@@ -212,6 +212,69 @@ async def test_purged_id_reused_by_a_new_run_reads_as_running(monkeypatch):
             scheduler_mod._tape_purged.discard(cid)
 
 
+async def test_purged_tombstone_drops_at_claim_release_without_a_snapshot(monkeypatch):
+    """PR #1437 review round (bot correction, bounded tombstone): the
+    tombstone must NOT depend on a later snapshot or id reuse to be
+    cleaned up. A purged conversation whose run unwinds - claim
+    released - and is then never snapshotted and never reused leaves
+    the tombstone behind forever under the old shape (the set grew by
+    one entry per deleted chat). The run's claim-release point reports
+    the release to the tape layer, which drops the tombstone at the
+    release itself. The suppression safety is unchanged: while the run
+    is still claimed, the tombstone holds."""
+    cid = await create_conversation("1420-tombstone-bounded")
+
+    # Claim the conversation, then purge it (the delete route's shape:
+    # cooperative cancel - the run is still claimed at purge time).
+    assert loop_mod.try_begin_run(cid)
+    scheduler_mod.purge_conversation_tape(cid)
+    assert cid in scheduler_mod._tape_purged
+    # The tombstone HOLDS while the run is still claimed: the snapshot
+    # reads not-running (the suppression the tombstone exists for).
+    snap = scheduler_mod.tape_snapshot(cid)
+    assert snap["running"] is False
+    # Simulate the run's own finally: claim released, reported to the
+    # tape layer at the release point - with NO later snapshot and NO
+    # rowid reuse.
+    loop_mod._running_convs.discard(cid)
+    scheduler_mod._tape_note_claim_released(cid)
+    assert cid not in scheduler_mod._tape_purged, (
+        "the purged id's tombstone survived its run's claim release - "
+        "the set grows one entry per deleted conversation"
+    )
+    # A snapshot AFTER the release reads the plain truth: no buffer, no
+    # claim - not running, and nothing tombstoned to suppress.
+    snap = scheduler_mod.tape_snapshot(cid)
+    assert snap["running"] is False
+    assert cid not in scheduler_mod._tape_purged
+
+
+async def test_claim_release_hook_never_suppresses_a_live_run(monkeypatch):
+    """The release hook fires only for purged ids: an id that was never
+    purged keeps its (nonexistent) tombstone untouched, and the hook
+    cannot suppress anything - the snapshot of a live claimed run still
+    reads running True after another conversation's release hook runs.
+    """
+    cid = await create_conversation("1420-hook-live-safety")
+    scheduler_mod.rearm_interactive_tape(cid)
+    assert loop_mod.try_begin_run(cid)
+    try:
+        other = await create_conversation("1420-hook-other")
+        # A release hook for an unrelated id: no tombstone was ever
+        # set, so nothing changes for the live run.
+        scheduler_mod._tape_note_claim_released(other)
+        snap = scheduler_mod.tape_snapshot(cid)
+        assert snap["running"] is True, (
+            "a release hook for another id suppressed a live run"
+        )
+    finally:
+        loop_mod._running_convs.discard(cid)
+        scheduler_mod._tape_note_claim_released(cid)
+        with scheduler_mod._tape_lock:
+            scheduler_mod._tape_buffers.pop(cid, None)
+            scheduler_mod._tape_purged.discard(cid)
+
+
 async def test_late_append_after_purge_recreates_no_buffer(monkeypatch):
     """PR #1437 review round (finding "Late appends from the purged run
     recreate an empty tape buffer"): a cancelled run's LAST event can land

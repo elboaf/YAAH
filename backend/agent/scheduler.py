@@ -158,6 +158,30 @@ _tape_buffers: dict[object, dict] = {}
 # tombstone the moment a new run claims the key, so a reused rowid's
 # new run reads as running again instead of being suppressed forever.
 _tape_purged: set[object] = set()
+# #1420 (PR #1437 review round, bounded-tombstone correction): the
+# claim-release hook. The tombstone set is bounded ONLY by the events
+# that end a purge's suppression window: a snapshot read, a rearm on a
+# reused rowid, or the purged run's claim release. The run's own finally
+# releases the claim without consulting the tape layer, so a deleted
+# conversation whose run unwinds and is never snapshotted or reused
+# again would strand its tombstone forever - one leaked entry per
+# deleted chat with no live run left. The run's claim-release point
+# calls _tape_note_claim_released, and a purged id whose run just
+# released drops its tombstone immediately - without waiting for a
+# later snapshot. The hook fires ONLY for a purged id whose run just
+# released, so it can never shorten a live run's suppression window.
+def _tape_note_claim_released(conv_id) -> None:
+    """The claim for conv_id was just released (the run's own finally).
+
+    PR #1437 review round (bounded tombstone): if the id is purged, the
+    purged run has now unwound - the suppression window is over and the
+    tombstone is dropped here, at the release itself, instead of waiting
+    for a snapshot that may never come. Ids that were never purged are
+    untouched, and a reused rowid's tombstone was already cleared by its
+    rearm, so a release can never suppress a new run.
+    """
+    with _tape_lock:
+        _tape_purged.discard(conv_id)
 
 # #1182 review round 11 (CodeRabbit): guards every read-modify-write of
 # the tape buffers. The interactive writer (loop.py's tap) and the REST
@@ -424,6 +448,11 @@ def purge_conversation_tape(conv_id) -> None:
     a purged id. `rearm_interactive_tape` clears the tombstone, so the
     suppression covers exactly the purged run's unwind window and never
     a reused rowid's new run.
+    The tombstone is bounded by three release events: a snapshot
+    read after the run unwinds, a rearm on a reused rowid, and - so
+    an unwind with no later snapshot or reuse cannot strand it - the
+    purged run's own claim release (_tape_note_claim_released, called
+    from the run's finally in loop.py).
 
     The settle is a no-op in every other shape: a settled buffer is
     already retired, and a buffer with no live run is not running."""

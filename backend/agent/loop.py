@@ -4416,6 +4416,16 @@ async def run_agent(
             # (it wraps the whole claimed-body iteration), so it is the
             # single guaranteed release point for the run.
             _running_convs.discard(conversation_id)
+            # #1420 (PR #1437 review round, bounded tombstone): the claim
+            # release is the third event that can end a purge's suppression
+            # window. The claim set stays the run's own lifecycle (the tape
+            # layer never touches it), but the release POINT tells the tape
+            # layer the run has unwound, so a deleted conversation's
+            # tombstone is dropped here even when no later snapshot or
+            # rowid reuse would ever come. No-op for ids that were never
+            # purged; a reused rowid's tombstone was already cleared by
+            # its rearm, so a new run is never suppressed.
+            scheduler_mod._tape_note_claim_released(conversation_id)
             # #1133 review: the notices held at the run-end drain (a
             # natural completion splits them off in _handoff_end_items)
             # fire NOW -- the claim above is released, so the continuation
