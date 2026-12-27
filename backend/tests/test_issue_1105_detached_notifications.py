@@ -116,7 +116,8 @@ def deliver_spy(monkeypatch):
     calls: list[tuple[int, str]] = []
 
     async def _spy(conversation_id: int, text: str,
-                   run_generation: int | None = None) -> str:
+                   run_generation: int | None = None,
+                   unattended_stamp: bool = False) -> str:
         calls.append((conversation_id, text))
         return "started"
 
@@ -345,7 +346,7 @@ async def test_sweep_failure_is_contained(monkeypatch):
     failure is contained and the other rows still deliver."""
     calls: list[tuple[int, str]] = []
 
-    async def _spy(cid, text, run_generation=None):
+    async def _spy(cid, text, run_generation=None, unattended_stamp=False):
         calls.append((cid, text))
         return "started"
 
@@ -462,7 +463,7 @@ async def test_run_agent_stamps_the_generation(monkeypatch):
 
     delivered_spy: list = []
 
-    async def _spy(cid, text, run_generation=None):
+    async def _spy(cid, text, run_generation=None, unattended_stamp=False):
         delivered_spy.append((cid, text))
         return "started"
 
@@ -518,7 +519,7 @@ async def test_scheduled_fire_does_not_supersede_sibling_spawn(monkeypatch):
 
     delivered_spy: list = []
 
-    async def _spy(cid, text, run_generation=None):
+    async def _spy(cid, text, run_generation=None, unattended_stamp=False):
         delivered_spy.append((cid, text))
         return "started"
 
@@ -2724,3 +2725,144 @@ async def test_tool_boundary_drain_rides_completion_queued_before_stop():
     loop_mod._message_queues.pop(conv, None)
     loop_mod._stopped_generations.pop(conv, None)
     loop_mod._continuation_origins.pop(conv, None)
+# ------------------------------------------------------ unattended stamp (#1441)
+
+@pytest.mark.asyncio
+async def test_scheduled_spawn_records_the_unattended_stamp(monkeypatch):
+    """#1441: a spawn made BY a scheduled fire records the unattended
+    stamp on its registry row (the dispatch funnel carries the posture),
+    so the watcher's notice for it carries the stamp too."""
+    from backend.agent import loop as loop_mod
+
+    cid = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(cid)
+    gen = detached._generation_of(cid)
+
+    result = await detached.spawn_detached(
+        ".", command=f"{sys.executable} -c \"import time; time.sleep(30)\"",
+        log_path="detached-1441-spawn.log",
+        conversation_id=cid, scheduled=True,
+    )
+    assert result.get("pid"), result
+    pid = int(result["pid"])
+    _test_procs.append(subprocess.Popen([sys.executable, "-c",
+                                         "import time; time.sleep(30)"]))
+    try:
+        entry = detached._recorded(pid)
+        assert entry is not None
+        assert entry["unattended_stamp"] is True, (
+            "scheduled spawn's registry row lost the unattended stamp")
+        assert entry["run_generation"] == gen
+    finally:
+        with detached._lock:
+            detached._REGISTRY.pop(pid, None)
+        for proc in _test_procs:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+
+@pytest.mark.asyncio
+async def test_scheduled_drain_refuses_an_unattended_notice(monkeypatch):
+    """#1441 AC1: a notice that carries the unattended stamp is NOT
+    persisted as model input by a LATER scheduled fire's boundary drain.
+    The generation filter alone cannot hold it (the fire keeps the
+    generation under the #1421 exemption), so the stamp is the filter."""
+    from backend.agent import loop as loop_mod
+
+    cid = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(cid)
+    gen = detached._generation_of(cid)
+
+    # An unattended-spawn's notice, queued while a turn runs (the busy
+    # path) -- the stamp rides the queue item.
+    loop_mod.enqueue_message(cid, "<task-notification>unattended</task-notification>",
+                             run_generation=gen, unattended_stamp=True)
+
+    # A scheduled fire's boundary drain: the notice is refused...
+    items = loop_mod._drain_queue(cid, scheduled=True)
+    assert items == [], "scheduled drain persisted an unattended notice"
+    # ...and the notice is RE-QUEUED (stamp kept) for the next
+    # interactive/wake consumer -- the drain must not lose it.
+    held = loop_mod.queue_items(cid)
+    assert len(held) == 1 and held[0]["unattended_stamp"] is True, held
+    assert held[0]["text"] == "<task-notification>unattended</task-notification>"
+
+    # An interactive drain (scheduled=False) persists it: the user is owed
+    # the completion.
+    items = loop_mod._drain_queue(cid, scheduled=False)
+    assert len(items) == 1 and items[0]["unattended_stamp"] is True
+
+
+@pytest.mark.asyncio
+async def test_interactive_drain_still_persists_an_unattended_notice():
+    """#1441 AC2/AC3 control: an interactive drain (scheduled=False) is
+    unchanged -- the notice rides into the interactive turn (the user's
+    own chat sees the completion), and a plain user message (no stamp, no
+    generation) is untouched by either posture."""
+    from backend.agent import loop as loop_mod
+
+    cid = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(cid)
+    gen = detached._generation_of(cid)
+
+    loop_mod.enqueue_message(cid, "<task-notification>unattended</task-notification>",
+                             run_generation=gen, unattended_stamp=True)
+    loop_mod.enqueue_message(cid, "the user's own queued message")
+
+    items = loop_mod._drain_queue(cid, scheduled=False)
+    assert len(items) == 2, items
+    texts = [it["text"] for it in items]
+    assert "<task-notification>unattended</task-notification>" in texts
+    assert "the user's own queued message" in texts
+
+
+@pytest.mark.asyncio
+async def test_scheduled_followup_turn_refuses_unattended_notices(monkeypatch):
+    """#1441 AC1 (fire-side twin): a scheduled fire's notice-delivery
+    follow-up never persists ANOTHER unattended run's notice as its
+    model input -- the items are re-queued (stamp kept) for the next
+    interactive/wake consumer instead of vanishing."""
+    from backend.agent import loop as loop_mod
+
+    cid = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(cid)
+    gen = detached._generation_of(cid)
+
+    fired: list = []
+
+    async def _fake_run_agent(cid_, text, workspace, **kw):
+        fired.append((cid_, text, kw))
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, "run_agent", _fake_run_agent)
+
+    items = [{"id": 1, "text": "<task-notification>unattended</task-notification>",
+              "run_generation": gen, "unattended_stamp": True}]
+    await detached._followup_turn(cid, items, workspace=".", model="m",
+                                  effort=None, subagent_scope="",
+                                  scheduled=True)
+    assert fired == [], "scheduled follow-up fired with an unattended notice"
+    # The notice is re-queued (stamp kept) -- never lost.
+    held = loop_mod.queue_items(cid)
+    assert len(held) == 1 and held[0]["unattended_stamp"] is True, held
+
+    # Control: an interactive follow-up (scheduled=False) fires it. The
+    # fire is scheduled as a TASK (asyncio.create_task inside
+    # _followup_turn): yield the loop until the fake run_agent records
+    # the fire.
+    fired.clear()
+    loop_mod._message_queues.pop(cid, None)  # drop the re-queued notice
+    await detached._followup_turn(cid, items, workspace=".", model="m",
+                                  effort=None, subagent_scope="",
+                                  scheduled=False)
+    for _ in range(50):
+        if fired:
+            break
+        await asyncio.sleep(0.02)
+    assert len(fired) == 1, fired
+    assert fired[0][1] == "<task-notification>unattended</task-notification>"

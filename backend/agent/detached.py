@@ -187,6 +187,10 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # its own across a re-queue hop (the hold guards separate
             # same-generation items by origin).
             origin=item.get("origin"),
+            # #1441: same discipline for the unattended stamp -- a re-queue
+            # must not launder an unattended notice into a form a later
+            # scheduled fire's drain would accept.
+            unattended_stamp=bool(item.get("unattended_stamp")),
             # PR #1135 review: keep the queue id (only for real ints --
             # synthesized hand-off items may lack it or carry sentinels;
             # enqueue_message falls back to a fresh id then).
@@ -276,7 +280,8 @@ _RESCUE_POLLS = 15
 
 
 def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
-                           run_generation: int | None) -> None:
+                           run_generation: int | None,
+                           unattended_stamp: bool = False) -> None:
     """Watch a queued notification for the finalization window (review
     #1112 round 5): when the owning conversation goes idle and OUR item is
     still queued -- the run ended after its last drain and never picked it
@@ -323,7 +328,8 @@ def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
                     return
                 log.info("detached-process notification for %s rescued from "
                          "the queue after the run finalized", conversation_id)
-                await _deliver(conversation_id, text, run_generation)
+                await _deliver(conversation_id, text, run_generation,
+                               unattended_stamp=unattended_stamp)
                 return
         except Exception:  # the rescue must not kill the watcher
             log.exception("detached-process queue rescue on %s failed",
@@ -336,7 +342,8 @@ def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
 
 def deliver_notices(conversation_id: int, items: list[dict], *,
                     workspace: str, model: str = "", effort=None,
-                    subagent_scope: str = "") -> None:
+                    subagent_scope: str = "",
+                    scheduled: bool = False) -> None:
     """Server-side continuation for generation-STAMPED queue items (#1133).
 
     A queued detached notice that survives into a run-end drain must never
@@ -364,7 +371,8 @@ def deliver_notices(conversation_id: int, items: list[dict], *,
     task = asyncio.create_task(
         _deliver_notices_turn(conversation_id, items,
                               workspace=workspace, model=model,
-                              effort=effort, subagent_scope=subagent_scope)
+                              effort=effort, subagent_scope=subagent_scope,
+                              scheduled=scheduled)
     )
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
@@ -372,7 +380,8 @@ def deliver_notices(conversation_id: int, items: list[dict], *,
 
 async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
                                 workspace: str, model: str, effort,
-                                subagent_scope: str) -> None:
+                                subagent_scope: str,
+                                scheduled: bool = False) -> None:
     """Resolve the fire scope when the caller passed a blank one, then hand
     the stamped items to ``_followup_turn`` (see ``deliver_notices``).
 
@@ -415,13 +424,17 @@ async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
         workspace=workspace, model=model, effort=effort,
         subagent_scope=subagent_scope,
         user_meta={"detached_notice_handoff": True},
+        # #1441: the consuming turn's posture -- an unattended fire never
+        # persists another unattended run's notice as its model input.
+        scheduled=scheduled,
     )
 
 
 async def _followup_turn(conversation_id: int, items: list[dict], *,
                          workspace: str, model: str, effort,
                          subagent_scope: str,
-                         user_meta: dict | None = None) -> None:
+                         user_meta: dict | None = None,
+                         scheduled: bool = False) -> None:
     """Deliver the items a notification turn handed off (messages the user
     queued during its final model call) as a follow-up turn, WITHOUT
     waiting for an unrelated one (review #1112).
@@ -451,6 +464,19 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     items = [it for it in items
              if it.get("run_generation") is None
              or it["run_generation"] == current_gen]
+    # #1441: an unattended fire never persists ANOTHER unattended run's
+    # notice as its model input. The boundary drain applies the same
+    # filter; this is the fire-side twin (the notice's own fire path),
+    # so a queued unattended notice cannot ride the hand-off into a
+    # scheduled fire either. The unattended notices are RE-QUEUED (stamp
+    # kept) for the next interactive/wake consumer -- they must not
+    # vanish; the user is owed the completion.
+    if scheduled:
+        kept = [it for it in items if not it.get("unattended_stamp")]
+        dropped = [it for it in items if it.get("unattended_stamp")]
+        if dropped:
+            _requeue_items(conversation_id, dropped)
+        items = kept
     if not items:
         return
     # Claim race: the user (or another continuation) claimed the
@@ -495,6 +521,10 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 # superseding user run -- no generation stamp.
                 is_notification=True,
                 user_meta=user_meta,
+                # #1441: the consumer's posture -- when this fire IS the
+                # scheduled fire's notice delivery, its own drain keeps
+                # the unattended-notice filter (scheduled=True).
+                scheduled=scheduled,
             ):
                 accepted = True
                 # Remote edit lease refusal (review #1112 round 5): the
@@ -539,6 +569,7 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                     conversation_id, handoff,
                     workspace=workspace, model=model, effort=effort,
                     subagent_scope=subagent_scope,
+                    scheduled=scheduled,
                 )
         except Exception:  # noqa: BLE001 - the hand-off must survive a failed fire
             log.exception("detached hand-off follow-up turn on %s failed",
@@ -556,7 +587,8 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
 
 
 async def _deliver(conversation_id: int, text: str,
-                   run_generation: int | None = None) -> str:
+                   run_generation: int | None = None,
+                   unattended_stamp: bool = False) -> str:
     """Deliver one notification into the owning conversation: queue when the
     conversation is mid-turn (the queue drains at the next step boundary),
     otherwise start a turn. Mirrors the wake bridge's posture (#688): the
@@ -568,7 +600,13 @@ async def _deliver(conversation_id: int, text: str,
     the sweep checked it before calling, but each await below can race a
     newer run starting (review #1112): a completion of a superseded run
     must not queue into the new run or start a turn after it ended.
-    ``None`` keeps the check off (direct callers, tests)."""
+    ``None`` keeps the check off (direct callers, tests).
+
+    ``unattended_stamp`` (#1441): the SPAWN carried the unattended stamp
+    (it was made by a scheduled fire). The queued notice carries it too,
+    so a LATER scheduled fire's boundary drain refuses to persist it as
+    model input -- the generation filter alone cannot, because the fire
+    keeps the generation under the #1421 exemption."""
     from backend.agent import loop as loop_mod
 
     if loop_mod.agent_is_running(conversation_id):
@@ -582,7 +620,8 @@ async def _deliver(conversation_id: int, text: str,
         # user text (the finalization window below); the drain drops it
         # instead when the generation has moved on.
         item = loop_mod.enqueue_message(conversation_id, text,
-                                        run_generation=run_generation)
+                                        run_generation=run_generation,
+                                        unattended_stamp=unattended_stamp)
         # Finalization window (review #1112 round 5): the run can end
         # right after its last queue drain (verifier/title awaits sit
         # between the drain and the claim release), so a notice queued
@@ -594,7 +633,8 @@ async def _deliver(conversation_id: int, text: str,
         # turn drained it at its boundary (stay quiet, no double
         # delivery), or a newer run's boundary dropped it as stale.
         _schedule_queue_rescue(conversation_id, int(item["id"]), text,
-                               run_generation)
+                               run_generation,
+                               unattended_stamp=unattended_stamp)
         return "queued"
 
     from backend.db.database import get_conversation
@@ -657,8 +697,12 @@ async def _deliver(conversation_id: int, text: str,
                         return
                     # Round 6: the item carries its generation so a newer
                     # run's drain drops it instead of persisting it.
+                    # #1441: the unattended stamp rides along (an
+                    # unattended spawn's notice must not launder into a
+                    # later fire's drain either).
                     loop_mod.enqueue_message(conversation_id, text,
-                                             run_generation=run_generation)
+                                             run_generation=run_generation,
+                                             unattended_stamp=unattended_stamp)
                     return
                 # Remote edit lease refusal (review #1112 round 5): the
                 # run never started and the input was NOT persisted, but
@@ -671,9 +715,11 @@ async def _deliver(conversation_id: int, text: str,
                     refused = True
                     # Round 6: generation-tagged like the busy re-queue
                     # above -- a lease refusal must not hand the notice
-                    # to a newer run's drain either.
+                    # to a newer run's drain either. #1441: the unattended
+                    # stamp rides along the same way.
                     loop_mod.enqueue_message(conversation_id, text,
-                                             run_generation=run_generation)
+                                             run_generation=run_generation,
+                                             unattended_stamp=unattended_stamp)
                     return
                 # #1403: the conversation was deleted between this fire's
                 # read and the claim (#1361's conversation_gone refusal).
@@ -764,6 +810,7 @@ async def _sweep_once() -> list[dict]:
         outcome = await _deliver(
             int(conv_id), text,
             int(entry.get("run_generation") or 0),
+            unattended_stamp=bool(entry.get("unattended_stamp")),
         )
         log.info("detached-process exit pid=%s conv=%s delivered=%s",
                  pid, conv_id, outcome)
@@ -1043,7 +1090,7 @@ _spawn_seq = 0  # per-spawn identity for the watcher's claim key (below)
 
 
 def _record(pid, *, command, cwd, log_path, conversation_id,
-            run_generation=None) -> dict:
+            run_generation=None, unattended_stamp: bool = False) -> dict:
     global _spawn_seq
     _spawn_seq += 1
     entry = {
@@ -1056,6 +1103,12 @@ def _record(pid, *, command, cwd, log_path, conversation_id,
         "create_time": _create_time(pid),
         "conversation_id": conversation_id,
         "run_generation": run_generation,
+        # #1441: the spawning run's posture. A scheduled fire's spawns
+        # carry the stamp; the watcher stamps their queued notices with
+        # it, and a LATER scheduled fire's drain refuses to persist them
+        # as model input (the generation filter alone cannot: the fire
+        # keeps the generation under the #1421 exemption).
+        "unattended_stamp": bool(unattended_stamp),
     }
     with _lock:
         _REGISTRY[pid] = entry
@@ -1213,12 +1266,18 @@ async def spawn_detached(
     ready_port: int | None = None,
     timeout_seconds: int = 10,
     conversation_id: int | None = None,
+    scheduled: bool = False,
 ) -> dict:
     """Spawn ``command`` detached so it outlives the tool call and the backend.
 
     No job object, stdin devnull, stdout/stderr to a log file, no inherited
     pipe. Returns the PID and log path; with ``ready_port`` the call blocks
     until the port accepts a connection or the timeout expires.
+
+    ``scheduled`` (#1441): the spawning run is an unattended scheduled
+    fire. The registry row carries the unattended stamp, and the notice
+    the watcher delivers for this spawn is stamped with it too -- a later
+    scheduled fire's boundary drain refuses to persist it as model input.
     """
     if not command or not str(command).strip():
         return {"error": "command is required: the command line to launch detached"}
@@ -1288,7 +1347,8 @@ async def spawn_detached(
 
     _record(proc.pid, command=str(command), cwd=str(cwd),
             log_path=log_file, conversation_id=conversation_id,
-            run_generation=_generation_of(conversation_id) if conversation_id else None)
+            run_generation=_generation_of(conversation_id) if conversation_id else None,
+            unattended_stamp=scheduled)
 
     log.info("spawn_detached pid=%s cmd=%s log=%s", proc.pid, str(command), log_file)
 
@@ -1359,11 +1419,15 @@ def _kill_tree(pid, *, getpgid=None, killpg=None, kill=None) -> bool:
         return False
 
 
-async def stop_process(workspace, pid, conversation_id=None) -> dict:
+async def stop_process(workspace, pid, conversation_id=None,
+                       scheduled=False) -> dict:
     """Kill a process the backend recorded as agent-spawned (tree, not root).
 
     Refuses any PID absent from the registry: stopping by PID kills an
-    arbitrary process, so the registry is the gate.
+    arbitrary process, so the registry is the gate. ``conversation_id``
+    and ``scheduled`` are the dispatch funnel's injections (#303/#1441);
+    this executor reads neither -- the stop posture belongs to the
+    registry row, not the caller's run.
     """
     entry = _recorded(pid)
     if entry is None:
@@ -1516,7 +1580,9 @@ def processes_payload() -> dict:
     return {"processes": rows, "known": len(rows)}
 
 
-async def list_processes_tool(workspace: str = "") -> dict:
+async def list_processes_tool(workspace: str = "",
+                              conversation_id=None,
+                              scheduled=False) -> dict:
     """Agent-facing listing of the processes this backend started (#770).
 
     Takes no arguments: the registry is machine-wide, not chat-scoped, so a

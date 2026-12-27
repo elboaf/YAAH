@@ -48,7 +48,10 @@ async def test_split_stamped_items_go_server_side(monkeypatch):
     assert [it["text"] for it in plain] == ["plain user text"]
     assert calls == [(cid, ["<task-notification>..."],
                       {"workspace": "ws", "model": "",
-                       "effort": None, "subagent_scope": ""})], calls
+                       "effort": None, "subagent_scope": "",
+                       # #1441: the consuming turn's posture rides the
+                       # notice fire (an interactive drain: False).
+                       "scheduled": False})], calls
 
 
 @pytest.mark.asyncio
