@@ -2047,6 +2047,12 @@ def purge_conversation_state(conversation_id: int,
     # Scheduler-side tape buffer (interactive + scheduled runs share the
     # map, keyed by conversation id for local chats).
     _sched.purge_conversation_tape(cid)
+    # Hub-side tape cursor (#1417): every tape append advances it and it
+    # is a one-way ratchet - without this drop a deleted conversation's
+    # cursor survives for the process lifetime and a reused rowid would
+    # inherit the dead chat's baseline.
+    from backend.agent import hub as _hub
+    _hub.purge_conversation(cid)
     # Detached-process generation registry + its claim keys.
     _detached.purge_conversation(cid)
     # A LIVE run's cancel signal: only the delete route asks for this

@@ -259,6 +259,21 @@ def tape_cursor(conversation_id) -> int:
         return _tape_seqs.get(key, 0)
 
 
+def purge_conversation(conversation_id) -> None:
+    """Drop this conversation's tape cursor after the row was deleted
+    (#1417): the cursor is keyed by conversation id and never purged on
+    the delete path, so a deleted chat's entry survives for the process
+    lifetime - and ``note_tape_seq`` is a one-way ratchet, so a reused
+    rowid would inherit the dead conversation's baseline and silently
+    drop the fresh conversation's early tape events for reconnecting
+    clients. The key goes through the same normalization as
+    ``note_tape_seq``/``tape_cursor`` (#1203), locked like every other
+    cursor mutation."""
+    key = _hub_key(conversation_id)
+    with _state_lock:
+        _tape_seqs.pop(key, None)
+
+
 def _parse_event(line: str) -> dict | None:
     try:
         ev = json.loads(line)

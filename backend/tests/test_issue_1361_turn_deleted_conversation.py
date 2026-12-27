@@ -24,6 +24,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from backend.agent import detached as detached_mod
+from backend.agent import hub as hub_mod
 from backend.agent import loop as loop_mod
 from backend.agent import scheduler as scheduler_mod
 from backend.db.database import create_conversation, delete_conversation
@@ -55,6 +56,9 @@ def _clean_registries():
                 ]
             with scheduler_mod._tape_lock:
                 scheduler_mod._tape_buffers.pop(cid, None)
+            # #1417: the hub tape cursor is a per-conversation
+            # registry too - the fixture used to miss it.
+            hub_mod.purge_conversation(cid)
 
     _purge_all()
     yield
