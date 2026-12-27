@@ -2364,9 +2364,13 @@ async def test_scheduled_fire_holds_the_earlier_stops_queued_notices(
     async def _fake_claimed(*a, **k):
         # The fire's natural-completion end drain: the earlier Stop's
         # held notice must stay in the queue, NOT ride the hand-off.
+        # Round 3: the drain carries the fire's claim-time origin -- the
+        # earlier notice is stamped gen-1, so the generation match holds
+        # it regardless of the origin.
         remaining = loop_mod._handoff_end_items(
             conv, workspace="", fire_after_release=True,
-            hold_notices=True)
+            hold_notices=True,
+            hold_notices_origin=detached._generation_of(conv))
         assert remaining == [], remaining
         return
         yield  # pragma: no cover - makes this an async generator
@@ -2386,7 +2390,8 @@ async def test_scheduled_fire_holds_the_earlier_stops_queued_notices(
     # handed to the post-release continuation.
     assert loop_mod.queue_items(conv) == [earlier], loop_mod.queue_items(conv)
     assert delivered == [], delivered
-    # The hold is untouched by the fire's claim.
+    # The hold is untouched by the fire's claim (the lift did not fire:
+    # the hold stamp is gen-1, the fire's generation is gen).
     assert loop_mod.hold_after_stop(conv, gen - 1) is True
     loop_mod._message_queues.pop(conv, None)
     loop_mod._stopped_generations.pop(conv, None)
@@ -2475,5 +2480,95 @@ async def test_boundary_drain_holds_the_earlier_stops_notice(monkeypatch):
     assert [it["text"] for it in items] == ["plain user text"], items
     assert persisted == ["plain user text"], persisted
     assert loop_mod.queue_items(conv) == [earlier], loop_mod.queue_items(conv)
+    loop_mod._message_queues.pop(conv, None)
+    loop_mod._stopped_generations.pop(conv, None)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_separates_same_generation_notices(monkeypatch):
+    """#1421 review round 3 (the coverage the bot asked for): an earlier
+    held notice AND the fire's OWN completion both stamped with the SAME
+    generation ``g``, without advancing the generation. The
+    generation-keyed hold alone cannot tell them apart; the continuation's
+    origin stamp does. The earlier notice must stay held through the
+    fire's end drain, the fire's own completion must ride the
+    post-release flush, and a NEW Stop during a continuation must hold
+    the fire's completions too."""
+    from backend.agent import loop as loop_mod
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    detached.note_run_started(conv)
+    gen = detached._generation_of(conv)
+
+    # An earlier run at the SAME generation g ended in a hard Stop; its
+    # queued notice (queued BEFORE the fire claims, so it carries no
+    # origin) is held. The fire keeps the generation (#1421), so the
+    # fire's completions will carry the SAME stamp g.
+    loop_mod.note_run_stopped(conv, gen)
+    earlier = loop_mod.enqueue_message(conv, "earlier held notice",
+                                       run_generation=gen)
+    assert earlier.get("origin") is None, earlier
+
+    flushed: list = []
+    monkeypatch.setattr(loop_mod, "_flush_pending_notices",
+                        lambda cid, **kw: flushed.extend(
+                            loop_mod._pending_notices.pop(cid, None) or []))
+    delivered: list = []
+    monkeypatch.setattr(detached, "deliver_notices",
+                        lambda cid, items, **kw: delivered.extend(items))
+
+    async def _fake_claim(cid):
+        return True
+
+    async def _fake_claimed(*a, **k):
+        # The fire's OWN spawn completion lands mid-run, stamped g: the
+        # auto-origin marker (the fire claimed g as its continuation
+        # origin) tags it as the fire's own. The earlier notice carries
+        # no origin: it belongs to the stopped run.
+        own = loop_mod.enqueue_message(conv, "fire's own completion",
+                                       run_generation=gen)
+        assert own.get("origin") == gen, own
+        assert earlier.get("origin") is None, earlier
+        # The fire's natural-completion end drain: the fire's own
+        # completion rides the pending-notices hold; the earlier notice
+        # stays in the queue.
+        remaining = loop_mod._handoff_end_items(
+            conv, workspace="", fire_after_release=True,
+            hold_notices=True, hold_notices_origin=gen)
+        assert remaining == [], remaining
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(loop_mod, "_try_begin_run_excluding_remote_lease",
+                        _fake_claim)
+    monkeypatch.setattr(loop_mod, "register_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "unregister_run_loop", lambda cid: None)
+    monkeypatch.setattr(loop_mod, "_run_agent_claimed", _fake_claimed)
+    monkeypatch.setattr(loop_mod, "_drain_in_flight", lambda cid: [])
+    monkeypatch.setattr(loop_mod, "_persist_interruption",
+                        lambda cid, *a, **k: None)
+
+    [ev async for ev in loop_mod.run_agent(conv, "hi", "", scheduled=True)]
+
+    # The earlier notice is STILL queued; the fire's own completion left
+    # the queue and rode the post-release flush (the run ended naturally:
+    # no Stop hold sits on the fire's generation, so the flush runs).
+    assert loop_mod.queue_items(conv) == [earlier], loop_mod.queue_items(conv)
+    assert [it["text"] for it in flushed] == ["fire's own completion"], flushed
+    assert delivered == [], delivered
+
+    # A NEW hard Stop during a continuation re-stamps the generation and
+    # kills the origin marker: the continuation's OWN same-generation
+    # completions are now held like any other notice (nothing auto-fires
+    # after Stop).
+    loop_mod.note_run_stopped(conv, gen)
+    assert conv not in loop_mod._continuation_origins
+    later = loop_mod.enqueue_message(conv, "held by a new stop",
+                                     run_generation=gen)
+    assert later.get("origin") is None, later
+    items = await loop_mod._take_injections(conv, held_stop=True,
+                                            held_stop_origin=gen)
+    assert items == [], items
+    assert loop_mod.queue_items(conv) == [earlier, later]
     loop_mod._message_queues.pop(conv, None)
     loop_mod._stopped_generations.pop(conv, None)
