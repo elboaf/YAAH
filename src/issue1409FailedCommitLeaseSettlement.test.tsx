@@ -132,7 +132,7 @@ describe('#1409 a failed commit settles the dead lease', () => {
     expect(screen.getByText('Cancel edit')).toBeTruthy()
   })
 
-  it('a retry after the failure re-acquires a fresh lease and the pending message clears', async () => {
+  it('a retry after the failure re-acquires a fresh lease, keeps the edited draft, and clears the pending message', async () => {
     vi.useFakeTimers()
     getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
     getRemoteDeviceSnapshot.mockResolvedValue({
@@ -158,16 +158,20 @@ describe('#1409 a failed commit settles the dead lease', () => {
 
     fireEvent.click(screen.getByText('Edit transcript'))
     await flush()
+
+    // #1409 review (Minor): the retry exercises the RETAINED EDITED DRAFT -
+    // change a message BEFORE the first save so the assertions below prove
+    // the draft survives the failure and the retry commits it.
+    fireEvent.change(screen.getByLabelText('Edit assistant message 2'), { target: { value: 'hi there - edited' } })
     fireEvent.click(screen.getByText('Save changes'))
     await flush()
     expect(syncMessageText()).toContain('Changes remain pending locally')
+    // The draft is retained through the failure (no Cancel, no re-edit).
+    expect((screen.getByLabelText('Edit assistant message 2') as HTMLTextAreaElement).value).toBe('hi there - edited')
 
-    // The user's working path: Cancel exits cleanly, Edit re-acquires,
-    // Save commits.
-    fireEvent.click(screen.getByText('Cancel edit'))
-    await flush()
-    expect(screen.getByText('Edit transcript')).toBeTruthy()
-
+    // The user's working path: Save changes again re-acquires a fresh lease
+    // and commits the retained draft - WITHOUT cancelling (Cancel would
+    // discard it) and WITHOUT re-entering Edit.
     acquireRemoteDeviceLease.mockResolvedValue({
       ok: true, lease_token: 'lease-3', expires_at: Date.now() + 120_000,
       revision: 'r:1', lease_seconds: 120,
@@ -175,15 +179,55 @@ describe('#1409 a failed commit settles the dead lease', () => {
     commitRemoteDeviceSnapshot.mockResolvedValue({
       ok: true, commit_id: 'c1', revision: 'r:2', message_count: 2, replayed: false,
     })
-    fireEvent.click(screen.getByText('Edit transcript'))
-    await flush()
-    expect(acquireRemoteDeviceLease).toHaveBeenCalledTimes(2)
+    expect(acquireRemoteDeviceLease).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByText('Save changes'))
     await flush()
 
-    // Two commit attempts total: the failed one, then the retry's.
+    // Two commit attempts total: the failed one, then the retry's - and the
+    // retry's commit carries the EDITED text on the FRESH lease token.
     expect(commitRemoteDeviceSnapshot).toHaveBeenCalledTimes(2)
+    const retryCommit = commitRemoteDeviceSnapshot.mock.calls[1]
+    expect(retryCommit[2].lease_token).toBe('lease-3')
+    const committedRows: StoredMessage[] = retryCommit[2].messages
+    const editedRow = committedRows.find((row) => row.id === 102)
+    expect(editedRow?.content).toBe('hi there - edited')
     expect(syncMessageText()).toContain('Changes saved to device')
     expect(releaseRemoteDeviceLease).toHaveBeenCalledWith('host-a', '42', 'lease-3')
+  })
+
+  it('Cancel edit is the explicit discard path: reopening edit starts from the stored snapshot', async () => {
+    vi.useFakeTimers()
+    getRemoteDeviceMessages.mockResolvedValue(snapshotRows())
+    getRemoteDeviceSnapshot.mockResolvedValue({
+      conversation: { id: 42, title: 'nightly', workspace: null },
+      messages: snapshotRows(),
+      revision: 'r:1',
+    })
+    acquireRemoteDeviceLease.mockResolvedValue({
+      ok: true, lease_token: 'lease-1', expires_at: Date.now() + 120_000,
+      revision: 'r:1', lease_seconds: 120,
+    })
+    releaseRemoteDeviceLease.mockResolvedValue({ ok: true, released: true })
+
+    const flush = async (ms = 0) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    }
+
+    render(
+      <RemoteTranscriptDialog hostId="host-a" conversationId="42" title="nightly" deviceName="A" online onClose={() => {}} />
+    )
+    await flush()
+
+    fireEvent.click(screen.getByText('Edit transcript'))
+    await flush()
+    fireEvent.change(screen.getByLabelText('Edit assistant message 2'), { target: { value: 'draft that is discarded' } })
+    fireEvent.click(screen.getByText('Cancel edit'))
+    await flush()
+    expect(screen.getByText('Edit transcript')).toBeTruthy()
+
+    // Reopening edit shows the STORED snapshot text, not the discarded draft.
+    fireEvent.click(screen.getByText('Edit transcript'))
+    await flush()
+    expect((screen.getByLabelText('Edit assistant message 2') as HTMLTextAreaElement).value).toBe('hi there.')
   })
 })
