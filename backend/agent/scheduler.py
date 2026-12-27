@@ -29,6 +29,7 @@ from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
+    cas_next_fire_with_status as _db_cas_with_status,
     compare_and_set_next_fire as _db_cas_next_fire,
     get_agent,
     get_conversation_meta,
@@ -823,12 +824,51 @@ async def fire_agent(
                 agent["schedule_type"], agent["schedule_spec"], now
             ).isoformat(timespec="seconds")
         )
-    await _patch(aid, **fire_fields)
-    if state is not None and "next_fire_at" in fire_fields:
+    parked_slot = fire_fields.get("next_fire_at")
+    if parked_slot is not None:
+        # #1426: the park write is a compare-and-set on the slot this fire's
+        # row read saw. A schedule edit (the PATCH handler's idle recompute)
+        # committing between that read and this write owns a fresh slot; the
+        # WHERE clause makes the fire's stale park a no-op instead of
+        # re-timing the row from the OLD schedule. When the park DOES land,
+        # the slot's movement away from the handler's entry read is visible
+        # to the PATCH handler's post-write recovery -- even for a fire that
+        # stamps AND settles inside the handler, a shape the marker check
+        # alone cannot see (its stamp returns to None).
+        # The caller's dict is a pre-fire row read: a caller that never
+        # stored next_fire_at (run-now tests, manual fire_agent calls)
+        # carries None, which no stored row matches -- the CAS would drop
+        # the park for every row that HAS a slot. Fall back to a fresh
+        # row read so the expected value is what the database actually
+        # holds; the CAS still loses to any edit that commits in between,
+        # which is exactly #1426's window.
+        expected_slot = agent.get("next_fire_at")
+        if expected_slot is None:
+            fresh_row = await get_agent(aid)
+            expected_slot = (fresh_row or {}).get("next_fire_at")
+        # #1426 review (atomicity): the slot CAS and the run-status write
+        # commit in ONE transaction -- as two autocommit writes a crash
+        # between them leaves the slot advanced with no status (the missed
+        # fire has no durable evidence). A lost CAS still writes the status
+        # standalone: the row never stays last_status='running' without a
+        # run behind it, and the concurrent edit's slot survives.
+        landed = await _db_cas_with_status(
+            aid, expected_slot, parked_slot,
+            {"last_fired_at": fire_fields["last_fired_at"],
+             "last_status": fire_fields["last_status"]},
+        )
+        if not landed:
+            log.info(
+                "agent %s fire park aborted: slot moved between read and "
+                "write (concurrent schedule edit?)", aid,
+            )
+    else:
+        await _patch(aid, **fire_fields)
+    if state is not None and parked_slot is not None:
         # #1373 review: remember the slot THIS fire parked, so the miss
         # settle can postpone only while the stored slot is still it (a
         # schedule edit that committed during the race must survive).
-        state["parked_slot"] = fire_fields["next_fire_at"]
+        state["parked_slot"] = parked_slot
 
     # Effective prompt (issue #41): the user's prompt verbatim + standing
     # instructions. No auto-prepended context, no template variables.
