@@ -44,6 +44,15 @@ def _clean_registries():
             loop_mod._stopped_generations.pop(cid, None)
             loop_mod._pending_notices.pop(cid, None)
             loop_mod._reserved_cancel_events.pop(cid, None)
+            # #1432: the pre-admission stop marker and the driver cancel
+            # event are per-conversation registries too. cancel_agent's
+            # last-resort branch (no run event, no reservation, no driver
+            # event) leaves a marker that is consumed only by a FUTURE run
+            # on the same id - with no run ever starting, it leaks into
+            # every later test in the worker and kills an unrelated turn
+            # with stopped(cancelled by user).
+            loop_mod._pre_admission_stops.discard(cid)
+            loop_mod._cancel_events.pop(cid, None)
             loop_mod._handoff_custody.pop(cid, None)
             loop_mod._server_runs.pop(cid, None)
             detached_mod._convs.pop(cid, None)
