@@ -18,7 +18,6 @@ from datetime import datetime
 import pytest
 
 from backend.db.database import (
-    RemoteProtocolError,
     acquire_remote_edit_lease,
     create_agent,
     create_conversation,
@@ -84,13 +83,15 @@ async def test_mid_handler_lease_refusal_rolls_back_both_rows(
             (cid, token, "phone-1", expires_at),
         )
         granted["lease"] = {"lease_token": token, "expires_at": expires_at}
-        # The fault raises the refusal directly (the seam shape: a lease
-        # appears between the route's pre-check and the conversation
-        # delete). open_db rolls the transaction back - the agent-row
-        # delete goes with it.
-        raise RemoteProtocolError(
-            "lease_held", holder_id="phone-1", expires_at=expires_at,
-        )
+        # The seam shape: a lease appears between the route's pre-check
+        # and the conversation delete. Delegate to the REAL helper on the
+        # route's own connection: its inner lease check refuses from
+        # inside the route's open transaction, so this exercises the
+        # new ``db=`` branch AND the route rollback together (raising the
+        # refusal directly here would pass even if the helper stopped
+        # checking leases). open_db rolls the transaction back - the
+        # agent-row delete goes with it.
+        return await real(cid, db=db)
 
     monkeypatch.setattr(main_mod, "delete_conversation", faulted)
 

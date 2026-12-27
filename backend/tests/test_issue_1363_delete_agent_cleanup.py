@@ -18,6 +18,7 @@ from backend.db.database import (
     create_conversation,
     get_agent,
     get_conversation_meta,
+    update_agent,
 )
 
 from backend.tests.test_scheduler import make_agent, drain_pending
@@ -176,3 +177,11 @@ async def test_delete_raises_keeps_retry_state_and_both_rows(monkeypatch, tmp_pa
     assert await get_agent(agent_row["id"]) is not None, (
         "the raised delete did not roll the agent-row delete back")
     assert await get_conversation_meta(conv) is not None
+
+    # Teardown: the rolled-back delete leaves this test's enabled,
+    # immediately-due agent and its retry entry behind; a later test's
+    # direct sched._tick() would process the leftover through that test's
+    # run_agent stub. Clear the retry entry and disable the agent so no
+    # shared state leaks into another test.
+    sched.clear_retry_state(agent_row["id"])
+    await update_agent(agent_row["id"], {"enabled": 0})
