@@ -17,6 +17,7 @@ from backend.agent.config import load_config, save_config
 from backend.main import api_remote_device_messages, app
 from backend.db.database import (
     _cache_purge_generations,
+    get_cache_purge_generation,
     get_remote_messages,
     list_remote_conversations,
     pending_remote_commits,
@@ -293,6 +294,7 @@ async def test_fence_check_races_a_purge_committed_after_the_check(monkeypatch):
     )
     assert await list_remote_conversations(HOST) == []
     assert not await get_remote_messages(HOST, "42")
+    gen_after_first_purge = get_cache_purge_generation(HOST)
 
     # The purge bumped the generation: a stale token from before the purge
     # is fenced when the writer's check runs after the purge committed,
@@ -306,6 +308,81 @@ async def test_fence_check_races_a_purge_committed_after_the_check(monkeypatch):
         purge_generation=0,
     )
     assert await list_remote_conversations(HOST) == []
+
+    # Checkpoint AFTER the generation check: the writer passes its check
+    # (its token still matches) and pauses BEFORE its write; the purge
+    # races in during that pause. A check that does not hold the write
+    # lock lets the purge commit inside the pause window, and the
+    # writer's write then lands on purged state - the stale row must not
+    # survive. (Round 2 review: the pre-fix test paused only at the BEGIN,
+    # never after the check.)
+    paused2 = asyncio.Event()
+    release2 = asyncio.Event()
+
+    class _PausingDB2:
+        def __init__(self, db):
+            self._db = db
+
+        async def execute(self, sql, *args, **kwargs):
+            result = await self._db.execute(sql, *args, **kwargs)
+            stripped = sql.strip()
+            if (stripped.startswith("SELECT sync_status FROM remote_conversations")
+                    and not paused2.is_set()):
+                # Paused AFTER the generation check passed and BEFORE any
+                # write of this transaction.
+                paused2.set()
+                await release2.wait()
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._db, name)
+
+        async def __aenter__(self):
+            await self._db.__aenter__()
+            return self
+
+        async def __aexit__(self, *exc):
+            return await self._db.__aexit__(*exc)
+
+    @contextlib.asynccontextmanager
+    async def _pausing_open_db2():
+        async with real_open_db() as db:
+            yield _PausingDB2(db)
+
+    monkeypatch.setattr(database_mod, "open_db", _pausing_open_db2)
+
+    writer2 = asyncio.create_task(upsert_remote_conversation(
+        HOST,
+        {"id": 42, "title": "Racing refresh", "workspace": None,
+         "updated_at": "2026-12-07T00:00:00", "revision": "r:5"},
+        [{"id": "m5", "role": "user", "content": "racing"}],
+        purge_generation=gen_after_first_purge,
+    ))
+    await asyncio.wait_for(paused2.wait(), timeout=30)
+    # Writer paused after its check, before its write. Pre-fix (deferred
+    # BEGIN, no write lock across the check) the purge commits right
+    # here; with the check under BEGIN IMMEDIATE it must block instead.
+    purge_task2 = asyncio.create_task(purge_remote_device_cache(HOST))
+    await asyncio.sleep(0.3)
+    assert not purge_task2.done(), (
+        "the purge committed while the writer was paused between its "
+        "generation check and its write (the check does not hold the "
+        "write lock)"
+    )
+    release2.set()
+    await asyncio.wait_for(writer2, timeout=30)
+    removed2 = await asyncio.wait_for(purge_task2, timeout=30)
+    # The writer's write landed first (it passed the check while the
+    # purge was blocked); the purge then removed that row. The stale
+    # writer's row must not survive the purge.
+    assert removed2 == 1, (
+        f"purge removed {removed2} row(s) - the writer slipped past the "
+        "fence between its check and its write and recreated a row for "
+        "the removed device"
+    )
+    assert await list_remote_conversations(HOST) == []
+    assert not await get_remote_messages(HOST, "42")
+
     await upsert_remote_conversation(
         HOST,
         {"id": 42, "title": "Fresh device", "workspace": None,
