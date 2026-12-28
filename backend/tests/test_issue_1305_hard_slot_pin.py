@@ -628,6 +628,46 @@ async def test_statusless_bootstrap_attributes_the_observed_pin(
 
 
 @pytest.mark.asyncio
+async def test_statusless_bootstrap_skips_when_pinned_desk_is_busy(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review finding (c1): the pin attribution needs an IDLE pinned
+    desk. The slot lock does not hold other chats' model calls, so a
+    desk the pin names can turn BUSY mid-window - a sibling's
+    completion in flight. Photographing it as BASE publishes a
+    stranger's state to every later conversation, the exact wrong-BASE
+    harm the #1304 guard exists to prevent. The flush side already
+    retains on a busy sibling (Round 12); the bootstrap's pin path
+    must hold the same line: busy pinned desk -> skip, gate owned."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    # The pinned desk (slot 3) is mid-task in the post-probe snapshot.
+    router.slot = [
+        dict(s, is_processing=(s["id"] == 3)) for s in router.slot
+    ]
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    async def _fake_chat(*a, **kw):
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to the busy slot 3.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), f"busy pinned desk was photographed as BASE: {router.posts}"
+
+
+@pytest.mark.asyncio
 async def test_statusless_bootstrap_without_observed_pin_still_skips(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):

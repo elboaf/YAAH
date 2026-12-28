@@ -1928,10 +1928,14 @@ async def _gate_inner(
                 # fingerprints are not same-child evidence. But the pin
                 # (#1305) is an IDENTITY-FREE attribution: the pin names
                 # the desk this conversation's own actions targeted, and
-                # the aux prefill below ran under the slot lock with no
-                # other desk under management - so when the pin's desk is
-                # OBSERVED in the post-probe snapshot, the conversation's
-                # desk IS established, child identity notwithstanding.
+                # the aux prefill below ran under the slot lock - so
+                # when the pin's desk is OBSERVED in the post-probe
+                # snapshot AND idle, the conversation's desk IS
+                # established, child identity notwithstanding. The idle
+                # check mirrors the flush's busy-sibling retain (Round
+                # 12): a desk that turned busy mid-window is a stranger
+                # in flight, and photographing it as BASE is the wrong-
+                # BASE harm this guard exists to prevent.
                 # Without this shape the live status-less router never
                 # banks a pin (every save action banks one), the pin tier
                 # of _select_slot stays empty forever, and the biggest-
@@ -1952,7 +1956,7 @@ async def _gate_inner(
                         (
                             s
                             for s in (post_slots or [])
-                            if pin is not None and s.get("id") == pin
+                            if s.get("id") == pin and not s.get("is_processing")
                         ),
                         None,
                     )
@@ -1961,9 +1965,10 @@ async def _gate_inner(
                 if pin_desk is None:
                     log.info(
                         "slotcache: status-less router (no child identity) "
-                        "and no observed pinned desk - the bootstrap "
-                        "landing is not attributable; skipping the BASE "
-                        "save (#1304 review)"
+                        "and no observed IDLE pinned desk (pin %s) - the "
+                        "bootstrap landing is not attributable; skipping "
+                        "the BASE save (#1304 review)",
+                        pin,
                     )
                     _own_gate()
                     return
