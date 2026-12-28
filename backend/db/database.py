@@ -1722,11 +1722,51 @@ async def _refill_remote_messages(db, host_id: str, conversation_id: str, messag
         )
 
 
-async def upsert_remote_conversation(host_id: str, conversation: dict, messages: list[dict]) -> None:
-    """Replace one cached remote transcript atomically; IDs are host-scoped."""
+# #1414 review (CodeRabbit): purge generations fence in-flight cache writers.
+# A conversations/snapshot/messages refresh holds its session across remote
+# awaits and can finish AFTER the device removal purged its cache, recreating
+# rows for a device that no longer exists. purge_remote_device_cache bumps the
+# generation inside its BEGIN IMMEDIATE; upsert_remote_conversation samples it
+# before the awaits and re-checks inside the write transaction, so a refresh
+# that started before the purge is skipped instead of orphaning rows.
+_cache_purge_generations: dict[str, int] = {}
+
+
+def get_cache_purge_generation(host_id: str) -> int:
+    """Current purge generation for one device (0 until its first purge)."""
+    return _cache_purge_generations.get(host_id, 0)
+
+
+async def upsert_remote_conversation(
+    host_id: str, conversation: dict, messages: list[dict],
+    *, purge_generation: int | None = None,
+) -> None:
+    """Replace one cached remote transcript atomically; IDs are host-scoped.
+
+    #1414 review: callers that hold a device session across remote awaits
+    # sample the purge generation BEFORE those awaits and pass it as
+    # ``purge_generation``; a refresh that started before a device removal
+    # purged its cache is fenced instead of recreating orphan rows. A
+    # caller that sampled nothing (a fresh add, a direct call) passes no
+    # token and writes with the live generation.
+    """
     cid = str(conversation["id"])
+    # Sampled BEFORE any remote await the caller may still be inside.
+    gen = (get_cache_purge_generation(host_id)
+           if purge_generation is None else purge_generation)
     async with open_db() as db:
-        await db.execute("BEGIN")
+        # BEGIN IMMEDIATE takes the write lock BEFORE the generation check
+        # (#1414 review): a deferred BEGIN does not lock, so a writer could
+        # pass the check and commit only after the purge committed. With the
+        # write lock held across the check, the purge's own BEGIN IMMEDIATE
+        # waits for this writer, and a writer that paused here waits for the
+        # purge - the check can never slip past a purge that already landed.
+        await db.execute("BEGIN IMMEDIATE")
+        # Re-checked under the write lock: a purge that landed after this
+        # writer sampled its generation is fenced.
+        if get_cache_purge_generation(host_id) != gen:
+            await db.commit()
+            return
         cur = await db.execute(
             "SELECT sync_status FROM remote_conversations WHERE host_id=? AND conversation_id=?",
             (host_id, cid),
@@ -1821,6 +1861,31 @@ async def list_remote_conversations(host_id: str) -> list[dict]:
             (host_id,),
         )
         return [dict(row) for row in await cur.fetchall()]
+
+
+async def purge_remote_device_cache(host_id: str) -> int:
+    """Drop every cached row keyed by a removed device's host_id (#1414).
+
+    Deleting the parent rows cascades to the child tables when FKs are
+    enforced (PRAGMA foreign_keys = ON per connection), but the children
+    are also deleted explicitly so the purge holds even if enforcement is
+    ever off. Returns the number of remote_conversations rows removed.
+    """
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        # Fence in-flight cache writers (#1414 review): any upsert that
+        # sampled the generation before this commit is skipped when it
+        # re-checks inside its own transaction, so the purge cannot be
+        # followed by a recreated row for a removed device.
+        _cache_purge_generations[host_id] = get_cache_purge_generation(host_id) + 1
+        cur = await db.execute(
+            "DELETE FROM remote_conversations WHERE host_id=?", (host_id,)
+        )
+        removed = cur.rowcount
+        await db.execute("DELETE FROM remote_messages WHERE host_id=?", (host_id,))
+        await db.execute("DELETE FROM remote_pending_commits WHERE host_id=?", (host_id,))
+        await db.commit()
+        return removed
 
 
 def _revision_token(counter: int) -> str:
