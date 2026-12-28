@@ -39,6 +39,7 @@ chat) — follow-ups tracked in the issue.
 """
 import asyncio
 import contextlib
+import itertools
 import json
 import logging
 import os
@@ -387,10 +388,17 @@ def _busy_refusal(line: str) -> bool:
 # a lease that is continuously renewed for hours.
 LEASE_RETRY_DELAY_SECONDS = 125
 LEASE_RETRY_MAX_ATTEMPTS = 3
-# Conversations waiting out a lease refusal, with their attempt counts.
-# The count rises across retries and resets only when a fire's stream ends
-# cleanly (the wake landed) or the drain fails on its own terms.
-_lease_retries: dict[int, int] = {}
+# Conversations waiting out a lease refusal, with their retry state:
+# the attempt count, the chain id (so a pop can be guarded by ownership -
+# a late pop from an older chain must not erase a newer chain's budget),
+# the watcher generation it was scheduled under, and its pending timer.
+_lease_retries: dict[int, dict] = {}
+_lease_chains = itertools.count(1)
+# Pending retry timers, tagged with the watcher generation they belong to:
+# stop_wake_watcher cancels them, so a disabled/reconfigured bridge never
+# fires a stale retry turn (already-started drains keep running).
+_lease_retry_tasks: set[tuple[int, asyncio.Task]] = set()
+_watcher_generation = 0
 
 
 def _schedule_lease_retry(conversation_id: int, prompt: str) -> None:
@@ -401,10 +409,17 @@ def _schedule_lease_retry(conversation_id: int, prompt: str) -> None:
     re-enters this same recovery on another lease refusal. The prompt text
     is the only carried state - the scope lives on the conversation row.
     """
-    attempts = _lease_retries.get(conversation_id, 0) + 1
-    _lease_retries[conversation_id] = attempts
+    state = _lease_retries.get(conversation_id)
+    if state is None or state["generation"] != _watcher_generation:
+        # No chain (or a chain from a previous watcher generation): start
+        # a fresh one. A stale generation never inherits its budget.
+        state = {"attempts": 0, "chain": next(_lease_chains),
+                 "generation": _watcher_generation, "task": None}
+        _lease_retries[conversation_id] = state
+    state["attempts"] += 1
+    attempts = state["attempts"]
     if attempts > LEASE_RETRY_MAX_ATTEMPTS:
-        _lease_retries.pop(conversation_id, None)
+        _pop_lease_retry(conversation_id, state["chain"])
         log.warning("wake target conversation %s refused by a remote edit "
                     "lease %s times: the wake is lost (the lease is held "
                     "continuously)", conversation_id,
@@ -416,6 +431,11 @@ def _schedule_lease_retry(conversation_id: int, prompt: str) -> None:
             await asyncio.sleep(LEASE_RETRY_DELAY_SECONDS)
         except asyncio.CancelledError:
             raise
+        # A retry that fires under a NEWER watcher generation (the bridge
+        # was stopped and restarted while this sleep ran) drops: the old
+        # generation’s retries are invalid.
+        if state["generation"] != _watcher_generation:
+            return
         # _fire_wake re-checks the cheap gates itself (busy -> queue,
         # gone -> log) and re-drains with the SAME lease recovery, so a
         # retry is a plain re-fire: another lease refusal re-enters this
@@ -423,7 +443,20 @@ def _schedule_lease_retry(conversation_id: int, prompt: str) -> None:
         # starts the turn and the drain pops the budget. The outcome
         # carries no landing signal - "started" only means the drain task
         # was spawned, so it is logged, not acted on.
-        outcome = await _fire_wake(conversation_id, prompt)
+        try:
+            outcome = await _fire_wake(conversation_id, prompt)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The re-fire failed before any drain existed (meta read /
+            # scope resolution): nothing else will pop this chain’s
+            # budget, so the failure is contained here - clear the
+            # chain’s state and log the loss with the conversation id,
+            # never silent.
+            _pop_lease_retry(conversation_id, state["chain"])
+            log.exception("wake retry fire for conversation %s failed",
+                          conversation_id)
+            return
         log.info("wake retry for conversation %s (attempt %s/%s) -> %s",
                  conversation_id, attempts, LEASE_RETRY_MAX_ATTEMPTS,
                  outcome)
@@ -431,6 +464,38 @@ def _schedule_lease_retry(conversation_id: int, prompt: str) -> None:
     task = asyncio.create_task(_retry())
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
+    state["task"] = task
+    _lease_retry_tasks.add((_watcher_generation, task))
+
+    def _done(t: asyncio.Task,
+              _c: int = conversation_id, _s: dict = state) -> None:
+        _lease_retry_tasks.discard((_s["generation"], t))
+        # When the timer ends, the entry retires ONLY if this timer is
+        # still the entry's owner: a retry that refused again re-scheduled
+        # through the same chain and replaced state["task"] with the newer
+        # timer - this stale timer's pop is then a no-op and the count
+        # keeps climbing (the bound is enforced across retries). A landed
+        # retry already popped the entry at its clean stream end.
+        cur = _lease_retries.get(_c)
+        if (_s.get("task") is t and cur is not None
+                and cur["chain"] == _s["chain"]):
+            _lease_retries.pop(_c, None)
+
+    task.add_done_callback(_done)
+
+
+def _pop_lease_retry(conversation_id: int, chain: int) -> None:
+    """Remove a retry chain’s budget entry, guarded by chain ownership.
+
+    A pop carrying an older chain id must not erase the entry a newer
+    chain already took over: two wakes refused within one lease window
+    each schedule through this budget, and a late pop from the older one
+    would otherwise reset the newer chain’s count - the bound would not
+    be enforced. The entry is removed only when the stored chain matches.
+    """
+    state = _lease_retries.get(conversation_id)
+    if state is not None and state["chain"] == chain:
+        _lease_retries.pop(conversation_id, None)
 
 
 def _refusal_kind(line: str, kind: str) -> bool:
@@ -531,13 +596,23 @@ def start_wake_watcher() -> bool:
 
 
 def stop_wake_watcher() -> None:
-    global _watcher, _task
+    global _watcher, _task, _watcher_generation
     if _task is not None and not _task.done():
         _task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             pass
     _task = None
     _watcher = None
+    # #1418 review: a pending lease-retry timer must not outlive the
+    # bridge - after a stop (wake block disabled or target reconfigured,
+    # backend/main.py) the retry could still start a turn for a disabled
+    # watcher or a re-pointed target. Cancel the pending timers and bump
+    # the generation: a retry that already passed its sleep checks the
+    # generation before re-firing, so a stopped bridge never fires one.
+    _watcher_generation += 1
+    for _g, _t in list(_lease_retry_tasks):
+        if not _t.done():
+            _t.cancel()
     # Runs already in flight finish naturally: the per-conversation run
     # lock owns them, and killing a started turn would strand the chat's
     # transcript mid-run.
