@@ -1972,20 +1972,60 @@ async def _gate_inner(
                     )
                     _own_gate()
                     return
+                # Review hardening (CodeRabbit #1447): the pin names
+                # WHERE the conversation's desk is; it does not prove
+                # the bootstrap prefill LANDED there. The aux call
+                # carries no slot target (the OpenAI-style API has
+                # none - the router places it), and a stale pin can
+                # name a desk a sibling re-served: the post-probe's
+                # idle-pin observation would then photograph the
+                # sibling's content as the persona's BASE. The one
+                # landing fact the observations can add: the pinned
+                # desk's observed size CHANGED across the bootstrap
+                # window, and it is the ONLY desk that changed - a
+                # second mover is indistinguishable from sibling
+                # activity, and no change means the prefill left no
+                # footprint where it ran. Require both before saving.
+                # (Computed locally: the shared pre/post maps are built
+                # further down for the identity-bearing paths, which do
+                # not run on the pin path.)
+                _pre_sizes = {s.get("id"): _n_obs(s) for s in _slots_snapshot}
+                _post_sizes = {s.get("id"): _n_obs(s) for s in (post_slots or [])}
+                changed_ids = [
+                    sid
+                    for sid in _post_sizes
+                    if sid in _pre_sizes and _post_sizes[sid] != _pre_sizes[sid]
+                ]
+                pin_footprint = (
+                    _n_obs(pin_desk) != _pre_sizes.get(pin_desk.get("id"))
+                    and len(changed_ids) == 1
+                    and changed_ids[0] == pin_desk.get("id")
+                )
+                if not pin_footprint:
+                    log.info(
+                        "slotcache: status-less router - the pinned desk "
+                        "%s shows NO sole bootstrap footprint (changed "
+                        "desks: %s) - the prefill's landing is not "
+                        "evidenced; skipping the BASE save (#1447 "
+                        "review)",
+                        pin_desk.get("id"), changed_ids,
+                    )
+                    _own_gate()
+                    return
                 log.info(
                     "slotcache: status-less router - the conversation's "
                     "pin names desk %s, observed in the post-probe "
-                    "snapshot; attributing the bootstrap landing to it "
+                    "snapshot WITH the bootstrap's size footprint; "
+                    "attributing the bootstrap landing to it "
                     "(identity-free pin attribution)",
                     pin_desk.get("id"),
                 )
                 boot_observed = pin_desk
                 boot_slot = pin_desk.get("id")
-                # The pin IS the attribution: skip the footprint/anchor
-                # machinery below entirely (it reads id_task continuity
-                # across the window, which a recycled task id cannot
-                # corroborate on a status-less router - the pin's desk
-                # observation replaces it).
+                # The pin + the observed footprint ARE the attribution:
+                # skip the anchor machinery below (it reads id_task
+                # continuity across the window, which a recycled task id
+                # cannot corroborate on a status-less router).
                 pin_attributed = True
             remembered = (
                 state.get("slot")
@@ -2839,6 +2879,7 @@ async def _flush_inner(
             and not (
                 _read_pin(api_base, preset, conversation_id)
                 == slot.get("id")
+                and measured is None
             )
         ):
             # Issue #1304 review (minor, turn-end flush): a

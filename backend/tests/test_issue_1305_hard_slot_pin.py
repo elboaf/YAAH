@@ -599,8 +599,15 @@ async def test_statusless_bootstrap_attributes_the_observed_pin(
 
     # The aux bootstrap prefill is a real model call: fake it (the
     # bootstrap's landing is observed on the router's own snapshot,
-    # which this test pins by hand below).
+    # which this test pins by hand below). The fake ALSO records the
+    # prefill's footprint (review hardening #1447): the pinned desk's
+    # observed size changes across the window - the way a real
+    # router's /slots snapshot reports it after the aux call.
     async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(s, n_prompt_tokens=(900 if s.get("id") == 3 else s.get("n_prompt_tokens")))
+            for s in router.slot
+        ]
         return {"choices": [{"message": {"content": ""}}]}
     monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
 
@@ -625,6 +632,51 @@ async def test_statusless_bootstrap_attributes_the_observed_pin(
     assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 3
     assert any(b["file"] == base_name and b["kind"] == "base"
                for b in ledger["bins"]), ledger["bins"]
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_retains_when_pinned_desk_has_no_footprint(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review hardening (CodeRabbit #1447): the pin names WHERE the
+    conversation's desk is; it does not prove the bootstrap prefill
+    LANDED there. The aux call carries no slot target (the OpenAI-style
+    API has none), so a stale pin can name a desk a sibling re-served -
+    the idle-pin observation alone would photograph the sibling's
+    content as the persona's BASE. The pinned desk's observed size must
+    CHANGE across the bootstrap window (and be the ONLY desk that
+    changed): no footprint -> skip, gate owned."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # The prefill leaves NO footprint: the snapshot is unchanged across
+    # the window (the fake chat does not touch the slots).
+    async def _fake_chat(*a, **kw):
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to slot 3 (observed idle in the post-probe).
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), f"no-footprint pinned desk was photographed as BASE: {router.posts}"
+    # The skip keeps the gate owned (the flush can still checkpoint).
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the no-footprint skip must publish gate ownership for conv 42"
 
 
 @pytest.mark.asyncio
@@ -665,6 +717,17 @@ async def test_statusless_bootstrap_skips_when_pinned_desk_is_busy(
         fname == base_name and "action=save" in url
         for url, fname in router.posts
     ), f"busy pinned desk was photographed as BASE: {router.posts}"
+    # The skip must leave the gate OWNED (review nitpick): the busy-pin
+    # branch calls _own_gate() before the early return, so the turn-end
+    # flush can still checkpoint. Without this assertion, deleting the
+    # _own_gate() call would still pass - and _flush_inner would then
+    # skip the checkpoint because the state no longer names conv 42.
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the busy-pin skip must publish gate ownership for conv 42"
 
 
 @pytest.mark.asyncio
@@ -695,6 +758,14 @@ async def test_statusless_bootstrap_without_observed_pin_still_skips(
         fname == base_name and "action=save" in url
         for url, fname in router.posts
     ), f"unattributed status-less bootstrap saved: {router.posts}"
+    # Same ownership check as the busy-pin test (review nitpick): the
+    # no-pin skip keeps the gate owned for the turn-end flush.
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the no-pin skip must publish gate ownership for conv 42"
 
 
 @pytest.mark.asyncio
@@ -737,6 +808,43 @@ async def test_statusless_flush_saves_when_pin_agrees_with_probe(
         f"got {router.posts}"
     )
     assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 1
+
+
+@pytest.mark.asyncio
+async def test_statusless_flush_retains_when_pin_agrees_but_measurement_unmatched(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review hardening (CodeRabbit #1447): the pin-agreement exemption
+    holds ONLY while no measurement exists. With a measurement present
+    but matching ZERO desks (identified None), the selected desk does
+    NOT hold the turn's measured content - photographing it overwrites
+    the checkpoint with a stranger's state. The pin agreement repeats
+    _select_slot's own pin preference in that shape; it is not landing
+    evidence. Retain (#1304 shape)."""
+    router = _Router()
+    router.n_saved = 900
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # Conv 42's pin: slot 1. The probe's selection lands on slot 1.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    sc._SLOT_STATE[key] = {
+        "boot": None, "conversation_id": 42, "id_task": 5,
+        "prompt_key": None, "slot": 1,
+    }
+    router.posts.clear()
+    # usage carries a measurement (99999) that matches NO desk's
+    # observed size - the turn's content is not on any desk.
+    await sc.flush(
+        model="", effort="", conversation_id=42, system_prompt=SP,
+        usage={"prompt_tokens": 99999}, tools=TOOLS, history=[],
+    )
+    assert not any(
+        fname == sc.conv_bin_name(42) and "action=save" in url
+        for url, fname in router.posts
+    ), f"pin agreement with an unmatched measurement saved: {router.posts}"
 
 
 @pytest.mark.asyncio
