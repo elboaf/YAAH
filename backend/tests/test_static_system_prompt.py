@@ -7,6 +7,10 @@ skills), so with the per-provider static flag on, the head must freeze
 on the first model call and replay byte-identically afterwards.
 """
 import json
+import tempfile
+from pathlib import Path
+
+from backend.agent import incidents
 
 import pytest
 
@@ -77,6 +81,24 @@ def static_provider(monkeypatch):
             "completion_verifier": False,
         },
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_incident_log(monkeypatch):
+    """#1354 (#1444 review): the incident log's reader rides a per-turn
+    tail message. These tests run with the Default pseudo-workspace
+    ("."), whose log resolves to the user's real home - a live
+    ~/.yaah/incidents.log makes the tail differ between turns and breaks
+    the strict-prefix invariants this file pins. Redirect the log to a
+    fixed empty directory: the reader then shows nothing, exactly the
+    clean-workspace case these tests were written against. (NOT
+    tmp_path_factory: an mktemp per test would give each test a DIFFERENT
+    path, and the tests compare captured prompts byte-for-byte across
+    turns and tests.)"""
+    monkeypatch.setattr(incidents, "log_path",
+                        lambda ws: Path(tempfile.gettempdir())
+                        / "yaah-static-prompt-incidents" / ".yaah"
+                        / "incidents.log")
 
 
 @pytest.fixture

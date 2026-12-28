@@ -125,9 +125,14 @@ def log_path(workspace) -> Path:
     # class) so gate tests that pass no workspace never append to the
     # user's real ~/.yaah/incidents.log. An explicit workspace is
     # unaffected: the redirect only replaces the HOME fallback.
-    ws = (workspace or "").strip()
+    # Only the EMPTY/absent form (the Default pseudo-workspace) takes the
+    # redirect. "." and any explicit path are real workspaces: their log
+    # stays in their own tree. (A suite passing "." must not have its
+    # incident log silently relocated -- the tail-message reader would
+    # then show another directory's log inside a strict-prefix test,
+    # breaking the prefix-stability invariants those tests pin.)
     override = os.environ.get("YAAH_INCIDENTS_DIR")
-    if override and (not ws or ws == "."):
+    if override and not (workspace or "").strip():
         root = Path(override)
     else:
         root = workspace_root(workspace)
