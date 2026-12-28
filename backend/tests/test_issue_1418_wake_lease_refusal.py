@@ -305,7 +305,7 @@ async def test_overlapping_wakes_keep_their_chain_budgets(monkeypatch, caplog):
 
         # A LATE pop from chain A (its drain's clean end arriving after
         # chain B took over) must NOT erase chain B's budget.
-        wake._pop_lease_retry_for_chain(conv, chain_a)
+        wake._retire_lease_retry_chain(conv, chain_a)
         assert wake._lease_retries.get(conv) is state_b, (
             f"a late pop from chain {chain_a} erased chain "
             f"{chain_b}'s budget (retries={wake._lease_retries!r})"
@@ -340,3 +340,146 @@ async def test_overlapping_wakes_keep_their_chain_budgets(monkeypatch, caplog):
     finally:
         wake.stop_wake_watcher()
         wake._lease_retries.clear()
+
+
+async def test_delayed_refusal_after_timer_finish_keeps_the_budget(monkeypatch, caplog):
+    """The retry timer finishing does NOT retire the chain's budget
+    (review of PR #1439, second round): _fire_wake returns right after
+    spawning the drain task, so a refusal that lands AFTER the timer
+    finished must still increment the SAME chain's count - the old
+    shape popped the budget in the timer's done callback and let the
+    delayed refusal start a fresh chain, bypassing the bound forever.
+    """
+    refusals = []
+
+    async def refuses(cid, prompt, workspace, **kw):
+        refusals.append((cid, prompt))
+        yield _refusal_line("claim_refused")
+
+    monkeypatch.setattr(loop, "run_agent", refuses)
+    # Long enough that the first timer is still out when we inspect, then
+    # short enough for the retry to fire inside the test.
+    monkeypatch.setattr(wake, "LEASE_RETRY_DELAY_SECONDS", 0.1)
+    monkeypatch.setattr(wake, "LEASE_RETRY_MAX_ATTEMPTS", 3)
+    wake._lease_retries.clear()
+    wake._lease_chains.clear()
+    conv = await create_conversation("lease delayed", workspace="C:/ws")
+    try:
+        assert await wake._fire_wake(conv, "the wake prompt") == "started"
+        # The first refusal schedules chain A at attempts=1.
+        for _ in range(400):
+            state = wake._lease_retries.get(conv)
+            if state and state["attempts"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        state_a = wake._lease_retries.get(conv)
+        assert state_a is not None
+        chain_a = state_a["chain"]
+        # Cancel the timer's sleep by letting it fire: wait until the
+        # retry has re-fired and refused a SECOND time. The delay is
+        # 0.1s; the second refusal re-enters the SAME chain.
+        for _ in range(400):
+            state = wake._lease_chains.get(chain_a)
+            if state is not None and state["attempts"] >= 2:
+                break
+            await asyncio.sleep(0.01)
+        state_a = wake._lease_chains.get(chain_a)
+        assert state_a is not None and state_a["attempts"] == 2, (
+            f"the delayed refusal did not increment chain {chain_a}'s own "
+            f"budget (chains={wake._lease_chains!r}, "
+            f"retries={wake._lease_retries!r})"
+        )
+        # Let it run to exhaustion: with MAX_ATTEMPTS=3 the loss must be
+        # logged and every entry dropped.
+        with caplog.at_level("WARNING", logger="yaah.wake"):
+            for _ in range(1000):
+                if any("the wake is lost" in r.getMessage()
+                       for r in caplog.records):
+                    break
+                await asyncio.sleep(0.01)
+        assert any("the wake is lost" in r.getMessage()
+                   and str(conv) in r.getMessage()
+                   for r in caplog.records), (
+            f"exhaustion was silent: {[r.getMessage() for r in caplog.records]}"
+        )
+        assert not wake._lease_chains, (
+            f"chain entries survived exhaustion (chains={wake._lease_chains!r})"
+        )
+        assert not wake._lease_retries
+        # Four refusals total: first + three retries (attempts 1,2,3 then
+        # the fourth exceeds the budget).
+        assert len(refusals) == 4, (
+            f"the retry count was wrong (refusals={len(refusals)}) - the "
+            "budget was reset somewhere"
+        )
+    finally:
+        wake.stop_wake_watcher()
+        wake._lease_retries.clear()
+        wake._lease_chains.clear()
+
+
+async def test_overlapping_chain_retry_increments_its_own_budget(monkeypatch):
+    """A retry fired from an OLDER chain increments ITS OWN chain's
+    budget, not the newer chain's (review of PR #1439, second round):
+    the chain entry is keyed by chain id, so a newer chain replacing the
+    conversation's pointer cannot steal the older chain's count - and
+    the older chain's refusals cannot inflate the newer chain's count
+    either.
+    """
+    refusals = []
+
+    async def refuses(cid, prompt, workspace, **kw):
+        refusals.append((cid, prompt))
+        yield _refusal_line("claim_refused")
+
+    monkeypatch.setattr(loop, "run_agent", refuses)
+    monkeypatch.setattr(wake, "LEASE_RETRY_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(wake, "LEASE_RETRY_MAX_ATTEMPTS", 5)
+    wake._lease_retries.clear()
+    wake._lease_chains.clear()
+    conv = await create_conversation("lease two chains", workspace="C:/ws")
+    try:
+        # Chain A: first fire refuses, schedules A's retry timer.
+        assert await wake._fire_wake(conv, "wake A") == "started"
+        for _ in range(400):
+            state = wake._lease_retries.get(conv)
+            if state and state["attempts"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        state_a = wake._lease_retries.get(conv)
+        assert state_a is not None
+        chain_a = state_a["chain"]
+        # Chain B: a second overlapping fire refuses and REPLACES the
+        # conversation's pointer with chain B.
+        assert await wake._fire_wake(conv, "wake B") == "started"
+        for _ in range(400):
+            state = wake._lease_retries.get(conv)
+            if state and state["chain"] != chain_a:
+                break
+            await asyncio.sleep(0.01)
+        state_b = wake._lease_retries.get(conv)
+        assert state_b is not None and state_b["chain"] != chain_a
+        chain_b = state_b["chain"]
+        # Chain A's retry timer fires: it carries chain A, so its next
+        # refusal must increment chain A's OWN entry - not chain B's.
+        for _ in range(400):
+            state_a = wake._lease_chains.get(chain_a)
+            if state_a is not None and state_a["attempts"] >= 2:
+                break
+            await asyncio.sleep(0.01)
+        state_a = wake._lease_chains.get(chain_a)
+        state_b = wake._lease_chains.get(chain_b)
+        assert state_a is not None and state_a["attempts"] >= 2, (
+            f"chain A's retry did not increment its own budget "
+            f"(chains={wake._lease_chains!r})"
+        )
+        assert state_b is not None and state_b["attempts"] == 1, (
+            f"chain B's budget was inflated by chain A's retry "
+            f"(chains={wake._lease_chains!r})"
+        )
+        # Both chains' attempts are independent: A climbed to 2 while B
+        # stayed at 1.
+    finally:
+        wake.stop_wake_watcher()
+        wake._lease_retries.clear()
+        wake._lease_chains.clear()

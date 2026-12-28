@@ -266,18 +266,33 @@ class WakeFileWatcher:
             await _fire_wake(self.conversation_id, self.prompt_for(count))
 
 
-def _pop_lease_retry_for_chain(conversation_id: int,
-                               chain: "int | None") -> None:
-    """Retire a fire's retry-chain budget entry, chain-guarded.
+def _retire_lease_retry_chain(conversation_id: int,
+                              chain: "int | None") -> None:
+    """Retire ONE fire's retry chain when its drain reports an outcome.
+
+    The chain’s budget entry lives in _lease_chains (a per-chain
+    bookkeeping dict keyed by chain id), so overlapping fires each hold
+    their own budget: a late retire from one chain never touches
+    another chain's entry, and a retry that fires after its timer
+    already finished still increments ITS OWN chain's count instead of
+    a fresh chain's (review of PR #1439, second round: the timer's done
+    callback no longer pops the budget - only a drain outcome report or
+    exhaustion retires it).
 
     A fire whose chain id is None (it never scheduled a retry, or it
-    started under no chain) carries no ownership: the pop is a no-op, so
-    it can never erase another fire's pending retry chain (review of PR
-    #1439 - overlapping wakes each hold their own budget, and the bound
-    is enforced per chain)."""
+    started under no chain) carries no ownership: the retire is a
+    no-op, so it can never erase another fire's pending retry chain.
+    """
     if chain is None:
         return
-    _pop_lease_retry(conversation_id, chain)
+    state = _lease_chains.pop(chain, None)
+    if state is None:
+        return
+    # Drop the conversation's pointer only when it still points at this
+    # chain - a newer chain that took the entry keeps its pointer.
+    cur = _lease_retries.get(conversation_id)
+    if cur is not None and cur.get("chain") == chain:
+        _lease_retries.pop(conversation_id, None)
 
 
 async def _fire_wake(conversation_id: int, prompt: str,
@@ -378,12 +393,12 @@ async def _fire_wake(conversation_id: int, prompt: str,
             # #1439): an overlapping fire's retry chain keeps its own
             # budget - the bound is enforced per chain, and one fire
             # landing never erases another chain's pending retries.
-            _pop_lease_retry_for_chain(conversation_id, chain)
+            _retire_lease_retry_chain(conversation_id, chain)
         except Exception:  # noqa: BLE001 — a failed wake must not kill the watcher
             # #1418: the drain failed on its own terms, not on a lease
             # refusal - this fire's chain's budget does not carry it,
             # and another chain's budget survives (chain-guarded).
-            _pop_lease_retry_for_chain(conversation_id, chain)
+            _retire_lease_retry_chain(conversation_id, chain)
             log.exception("wake-fired run on conversation %s failed", conversation_id)
 
     task = asyncio.create_task(_drain())
@@ -424,7 +439,12 @@ LEASE_RETRY_MAX_ATTEMPTS = 3
 # a late pop from an older chain must not erase a newer chain's budget),
 # the watcher generation it was scheduled under, and its pending timer.
 _lease_retries: dict[int, dict] = {}
-_lease_chains = itertools.count(1)
+# Per-chain budget bookkeeping (review of PR #1439, second round): each
+# retry chain holds its own state entry, keyed by its chain id, so a
+# chain's count survives the conversation pointer moving to a newer
+# chain. _lease_chain_ids is the chain-id source.
+_lease_chains: dict[int, dict] = {}
+_lease_chain_ids = itertools.count(1)
 # Pending retry timers, tagged with the watcher generation they belong to:
 # stop_wake_watcher cancels them, so a disabled/reconfigured bridge never
 # fires a stale retry turn (already-started drains keep running).
@@ -445,25 +465,32 @@ def _schedule_lease_retry(conversation_id: int, prompt: str,
     when the caller passed no chain), so the fire's drain can guard its
     later pops with it.
     """
-    state = _lease_retries.get(conversation_id)
-    if (chain is None or state is None
-            or state["generation"] != _watcher_generation):
+    state = _lease_chains.get(chain) if chain is not None else None
+    if state is None or state["generation"] != _watcher_generation:
         # No chain (or a chain from a previous watcher generation): start
         # a fresh one. A stale generation never inherits its budget.
-        chain = next(_lease_chains)
-        state = {"attempts": 0, "chain": chain,
+        # The chain's entry is keyed by the chain id itself
+        # (_lease_chains), never by the conversation: a retry carrying
+        # its chain ALWAYS finds its own entry, even after a newer
+        # chain replaced the conversation's pointer, so the count is
+        # per-chain and a delayed refusal can never reset it (review of
+        # PR #1439, second round).
+        chain = next(_lease_chain_ids)
+        state = {"attempts": 0, "chain": chain, "conv": conversation_id,
                  "generation": _watcher_generation, "task": None}
+        _lease_chains[chain] = state
         _lease_retries[conversation_id] = state
     state["attempts"] += 1
     attempts = state["attempts"]
     if attempts > LEASE_RETRY_MAX_ATTEMPTS:
         # Exhaustion invalidates the WHOLE conversation's retry state
         # (review of PR #1439): every pending retry timer for this
-        # conversation is cancelled and the budget entries dropped, so
-        # no pending timer's later pop can meet a fresh chain and reset
-        # the count - the bound holds across overlapping wakes.
+        # conversation is cancelled and every chain budget entry it
+        # holds is dropped, so no pending timer's later refusal can
+        # meet a fresh chain and reset the count - the bound holds
+        # across overlapping wakes.
         _cancel_conversation_retries(conversation_id)
-        _pop_lease_retry(conversation_id, chain)
+        _retire_lease_retry_chain(conversation_id, chain)
         log.warning("wake target conversation %s refused by a remote edit "
                     "lease %s times: the wake is lost (the lease is held "
                     "continuously)", conversation_id,
@@ -498,7 +525,7 @@ def _schedule_lease_retry(conversation_id: int, prompt: str,
             # budget, so the failure is contained here - clear the
             # chain’s state and log the loss with the conversation id,
             # never silent.
-            _pop_lease_retry(conversation_id, state["chain"])
+            _retire_lease_retry_chain(conversation_id, state["chain"])
             log.exception("wake retry fire for conversation %s failed",
                           conversation_id)
             return
@@ -515,42 +542,38 @@ def _schedule_lease_retry(conversation_id: int, prompt: str,
     def _done(t: asyncio.Task,
               _c: int = conversation_id, _s: dict = state) -> None:
         _lease_retry_tasks.discard((_s["generation"], _c, t))
-        # When the timer ends, the entry retires ONLY if this timer is
-        # still the entry's owner: a retry that refused again re-scheduled
-        # through the same chain and replaced state["task"] with the newer
-        # timer - this stale timer's pop is then a no-op and the count
-        # keeps climbing (the bound is enforced across retries). A landed
-        # retry already popped the entry at its clean stream end.
-        cur = _lease_retries.get(_c)
-        if (_s.get("task") is t and cur is not None
-                and cur["chain"] == _s["chain"]):
-            _lease_retries.pop(_c, None)
+        # Timer completion does NOT retire the chain's budget
+        # (review of PR #1439, second round): the timer's job was only
+        # to re-fire _fire_wake, whose drain reports the outcome
+        # separately. _fire_wake returns right after spawning the drain
+        # task, so the timer can be done while the drain has not yet
+        # seen its lease refusal - popping here would erase the chain's
+        # count and let that refusal start a FRESH budget, bypassing
+        # the bound. The chain entry is retired only when a drain
+        # reports an outcome (_retire_lease_retry_chain) or exhaustion
+        # cancels the conversation's timers and entries.
 
     task.add_done_callback(_done)
 
 
 def _cancel_conversation_retries(conversation_id: int) -> None:
     """Cancel every pending retry timer scheduled for a conversation and
-    drop its budget entry (#1418 review, PR #1439): exhaustion means the
-    lease is held continuously, so the pending timers - possibly from an
-    overlapping fire's chain - must not fire (and their done-callbacks
-    must not meet a fresh chain) past it."""
+    drop every chain budget entry it holds (#1418 review, PR #1439):
+    exhaustion means the lease is held continuously, so the pending
+    timers - possibly from an overlapping fire's chain - must not fire
+    (and their chains' budgets must not survive to reset a fresh chain's
+    count) past it. The timers' done callbacks no longer retire the
+    chains (a timer finishing says nothing about the drain's outcome),
+    so the entries are dropped HERE, by the exhausting fire that owns
+    the invalidation."""
     for _gen, cid, task in list(_lease_retry_tasks):
         if cid == conversation_id and not task.done():
             task.cancel()
-
-
-def _pop_lease_retry(conversation_id: int, chain: int) -> None:
-    """Remove a retry chain’s budget entry, guarded by chain ownership.
-
-    A pop carrying an older chain id must not erase the entry a newer
-    chain already took over: two wakes refused within one lease window
-    each schedule through this budget, and a late pop from the older one
-    would otherwise reset the newer chain’s count - the bound would not
-    be enforced. The entry is removed only when the stored chain matches.
-    """
-    state = _lease_retries.get(conversation_id)
-    if state is not None and state["chain"] == chain:
+    for chain, state in list(_lease_chains.items()):
+        if state.get("conv") == conversation_id:
+            _lease_chains.pop(chain, None)
+    cur = _lease_retries.get(conversation_id)
+    if cur is not None:
         _lease_retries.pop(conversation_id, None)
 
 
