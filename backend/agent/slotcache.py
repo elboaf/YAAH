@@ -2219,6 +2219,39 @@ async def _gate_inner(
                     "replaced",
                     conversation_id,
                 )
+                # #1354: a post-write verification read that came back
+                # empty is the verify-mismatch incident class (#1349).
+                # Metadata only; the workspace resolves best-effort from
+                # the pinned conversation.
+                try:
+                    from backend.agent import incidents as _inc
+                    _ws = ""
+                    _ws_known = False
+                    try:
+                        from backend.db.database import (
+                            get_conversation_meta as _meta,
+                        )
+
+                        _conv = await _meta(conversation_id)
+                        if _conv is not None:
+                            # #1444 review: a FAILED lookup must not fall
+                            # back to the home workspace - the incident
+                            # would land in the wrong log. Only a
+                            # successful row (even with an empty/default
+                            # workspace) establishes the destination.
+                            _ws_known = True
+                            _ws = (_conv or {}).get("workspace") or ""
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if _ws_known:
+                        _inc.log_incident(
+                            _ws, f"conv-{conversation_id}",
+                            _inc.EVENT_VERIFY_MISMATCH,
+                            "slotcache ledger reread came back empty after "
+                            "the base save - ledger write skipped",
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
                 # Issue #1349 review (finding 2): record the CONFIRMED
                 # save desk, not the pre-call probe's desk. _own_gate()
                 # publishes slot.get("id") - the probe's selection - but

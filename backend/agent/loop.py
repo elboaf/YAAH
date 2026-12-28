@@ -37,6 +37,7 @@ from backend.agent import compaction as _compaction_mod
 from backend.agent import compaction_engine as _compaction_engine
 
 from backend.agent import file_changes
+from backend.agent import incidents as incidents_mod
 from backend.agent import goal as goal_mod
 from backend.agent import loop_guard as _loop_guard
 from backend.agent.config import load_config, save_config
@@ -178,11 +179,38 @@ async def _emit_file_changes(
         return None
     try:
         current = await file_changes.snapshot_workspace(workspace)
+        changed = file_changes.diff_snapshots(baseline, current)
         summary = await file_changes.summarize_file_changes(
-            file_changes.diff_snapshots(baseline, current),
+            changed,
             baseline=baseline,
             current=current,
         )
+        # #1354 v1 collision detector: best-effort by construction. This
+        # run's changed paths join the live-run memo; any OTHER live run's
+        # memo paths that overlap are a "possible collision" (false
+        # positives are still useful signal - the registry that would make
+        # this exact is #1362's write journal).
+        try:
+            mine = {row.get("path") for row in changed if row.get("path")}
+            others = {
+                cid: (ws, paths)
+                for cid, (ws, paths) in _live_run_files.items()
+                if cid != _conversation_id and paths and ws == workspace
+            }
+            _live_run_files[_conversation_id] = (workspace, mine)
+            for cid, (_ws, paths) in others.items():
+                overlap = sorted(mine & paths)
+                if overlap:
+                    incidents_mod.log_incident(
+                        workspace, f"conv-{_conversation_id}",
+                        incidents_mod.EVENT_COLLISION,
+                        f"possible collision with conv-{cid} on "
+                        f"{', '.join(overlap[:5])} "
+                        f"({len(overlap)} file(s)) - both runs touched "
+                        "these files in the same window",
+                    )
+        except Exception:  # noqa: BLE001
+            pass
         return summary
     except Exception:
         # File accounting must never turn an otherwise successful run into an
@@ -1312,6 +1340,13 @@ def _marshal_run(fn, args) -> None:
 # same conversation would clobber its _cancel_events entry and interleave
 # two streams into one chat, so it is rejected.
 _running_convs: set[int] = set()
+
+# #1354 v1 collision detector (best-effort by construction): a memo of the
+# file paths each LIVE run has touched (its end-of-run change summary), so
+# a run finishing in the same window can name another run's paths as a
+# "possible collision". NOT a dirty-file registry - that is #1362's write
+# journal. Entries live only while their run lives.
+_live_run_files: dict[int, tuple[str, set[str]]] = {}
 
 def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
@@ -2944,7 +2979,7 @@ async def _exit_plan(
 
 async def _await_approval(
     conversation_id: int, call_id: str, name: str, cancel_ev: asyncio.Event,
-    args: dict | None = None,
+    args: dict | None = None, workspace: str | None = None,
 ) -> dict | None:
     """Ask mode: block until the user approves or denies this tool call
     (same future machinery as ask_user; the frontend renders an approval
@@ -2964,8 +2999,21 @@ async def _await_approval(
     if answer == _APPROVE:
         return None
     if answer == _DENY:
+        # #1354: an access-mode denial is a surprise moment - one
+        # incident line (tool name only; args are NEVER logged).
+        # Fire-and-forget; the run is unaffected by construction.
+        incidents_mod.log_incident(
+            workspace, f"conv-{conversation_id}",
+            incidents_mod.EVENT_ACCESS_DENIED,
+            f"user denied the {name} tool call",
+        )
         return {"error": f"user denied the {name} tool call"}
     # Free-text answer: a denial carrying guidance for the model.
+    incidents_mod.log_incident(
+        workspace, f"conv-{conversation_id}",
+        incidents_mod.EVENT_ACCESS_DENIED,
+        f"user denied the {name} tool call",
+    )
     return {"error": f"user denied the {name} tool call: {answer}"}
 
 
@@ -2977,6 +3025,7 @@ async def run_gate(
     cancel_ev: asyncio.Event,
     mode: str | None = None,
     emit=None,
+    workspace: str | None = None,
 ) -> dict | None:
     """Access-mode decision for one tool call, shared by the main loop and
     the sub-agent runner. Returns None to execute, or an error-result dict
@@ -3007,6 +3056,15 @@ async def run_gate(
     if risk == "read" or mode == "full":
         return None
     if mode == "plan":
+        # #1354 (#1444 review): a plan-mode denial is a surprise moment
+        # too - one incident line (tool name only; args never logged).
+        # Metadata only, fire-and-forget; the result is unchanged.
+        if workspace is not None:
+            incidents_mod.log_incident(
+                workspace, f"conv-{conversation_id}",
+                incidents_mod.EVENT_ACCESS_DENIED,
+                f"plan mode refused the {name} tool call",
+            )
         return _plan_block_result(name)
     if emit:
         emit(
@@ -3020,7 +3078,8 @@ async def run_gate(
     # #1229 review round 16: the real call args ride the hydration
     # record (the card renders them).
     result = await _await_approval(conversation_id, call_id, name,
-                                   cancel_ev, args=args)
+                                   cancel_ev, args=args,
+                                   workspace=workspace)
     if emit:
         emit(
             {
@@ -4549,6 +4608,8 @@ async def run_agent(
             # single guaranteed release point for the run.
             gen = _run_gen.pop(conversation_id, None)
             _running_convs.discard(conversation_id)
+            # #1354: the collision memo lives only while the run lives.
+            _live_run_files.pop(conversation_id, None)
             # #1420 (PR #1437 review round, bounded tombstone): the claim
             # release is the third event that can end a purge's suppression
             # window. The claim set stays the run's own lifecycle (the tape
@@ -5336,6 +5397,20 @@ async def _run_agent_claimed(
                     messages.append(_host_tail)
         except Exception:  # noqa: BLE001 — a turn must never die here
             log.warning("host_mcp_tail_failed")
+    # #1354 (#1444 review ruling Q1): the incident log rides a TAIL message,
+    # NOT the frozen head. The head freezes on the first model call, so a
+    # head-baked incident block went stale: incidents written after turn one
+    # never appeared in that conversation, old incidents stayed after the
+    # feature was turned off, and frozen conversations never saw it at all.
+    # Fresh every turn here (empty when the file does not exist: a clean
+    # workspace stays clean); after the fold boundary so the mid-turn rebuild
+    # keeps it. Being a tail only costs a tail re-prefill, never a cache miss.
+    try:
+        _incident_tail = incidents_mod.prompt_block(workspace)
+        if _incident_tail:
+            messages.append({"role": "user", "content": _incident_tail})
+    except Exception:  # noqa: BLE001 - optional context must never break a turn
+        log.debug("incident_tail_failed")
     # Static mode, invoked skills: the this-turn-only instruction bodies ride
     # a tail message AFTER the history so the chip block is the last message.
     # Being after the history (and after the stable objective/todo tails) means
@@ -8028,6 +8103,7 @@ async def _run_agent_claimed(
                                 conversation_id,
                                 cancel_ev,
                                 mode=mode,
+                                workspace=turn_workspace,
                             )
                             if mode == "ask":
                                 yield _ndjson(
@@ -8298,6 +8374,7 @@ async def _run_agent_claimed(
                             conversation_id,
                             cancel_ev,
                             emit=_emit,
+                            workspace=turn_workspace,
                         )
 
                 batch = asyncio.create_task(

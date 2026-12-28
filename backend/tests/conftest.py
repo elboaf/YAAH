@@ -19,6 +19,10 @@ os.environ["YAAH_MEMORY_PATH"] = os.path.join(_TMP, "memory")
 # Images too (#406): imagedata honors this override so pytest never
 # touches the real backend/data/images either.
 os.environ["YAAH_IMAGES_DIR"] = os.path.join(_TMP, "images")
+# #1354 (#1444 review): the incident log's home fallback redirects too -
+# gate tests that pass no workspace would otherwise append to the real
+# ~/.yaah/incidents.log during the suite.
+os.environ["YAAH_INCIDENTS_DIR"] = os.path.join(_TMP, "incidents")
 # Skip mDNS LAN advertising: every TestClient(app) runs the app lifespan,
 # and Zeroconf registration costs ~10s per boot (verified by profiling).
 # No test exercises advertising; YAAH_NO_HOSTING is the supported switch.

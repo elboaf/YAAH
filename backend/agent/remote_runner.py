@@ -762,6 +762,12 @@ async def _run_claimed(
                         )
                     elif (current_access_mode() == "plan"
                             and tool_risk(name) != "read"):
+                        # #1354 (#1444 review): a plan-mode denial is a
+                        # surprise moment - one incident line (tool name
+                        # only). The remote workspace is namespaced
+                        # ("remote:..."), which the incident writer does
+                        # not resolve locally - skip the append rather
+                        # than write it to the wrong (home) log.
                         result = _plan_block_result(name)
                     else:
                         yield _ndjson({"type": "tool_start", "name": name,

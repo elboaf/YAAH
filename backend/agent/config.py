@@ -154,6 +154,12 @@ DEFAULTS = {
     # bare flag: `memory_enabled` is taken by the scheduled-agent history
     # flag, #41.)
     "memory": {"enabled": True},
+    # #1354: the incident log (.yaah/incidents.log) - the workspace's
+    # plain-text record of surprise moments, enabled by DEFAULT. With
+    # the flag off the file is never created (the writer checks the flag
+    # on every append). Deleting the file disables nothing; the writer
+    # recreates it on the next incident.
+    "incidents_log": {"enabled": True},
     # Image generation via a stable-diffusion.cpp server (sd-server).
     # Deliberately NOT an entry in the chat providers map: an sd-server
     # can't serve chat turns, and load_config derives the chat connection
