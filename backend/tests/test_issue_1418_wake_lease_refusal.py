@@ -798,3 +798,108 @@ async def test_exhaustion_watermark_bars_a_later_started_fire(
         wake._lease_retries.clear()
         wake._lease_chains.clear()
         wake._exhausted_fire_watermark.clear()
+
+
+async def test_exhaustion_watermark_bars_a_later_started_retry_drain(
+        monkeypatch, caplog):
+    """A fire started AFTER the exhausting fire's first fire but whose
+    drain is STILL in flight when the exhaustion lands may never claim
+    a fresh budget (review of PR #1439, fifth round): hold A's final
+    retry drain, start B, let A exhaust, then release B. B's fire id
+    was issued before the exhaustion, so the issued-max watermark
+    covers B even though B started after A's chain began - the old
+    watermark (A's own fire id) let B's delayed refusal slip past.
+    """
+    refusals = []
+    b_seen = asyncio.Event()
+    a_retry_seen = asyncio.Event()
+    a_retry_hold = asyncio.Event()
+    queued = []
+
+    async def refuses(cid, prompt, workspace, **kw):
+        refusals.append(prompt)
+        if prompt == "wake A":
+            # A's retry re-fires (second refusal of "wake A"): park
+            # BEFORE reporting so A's drain stays in flight, holding
+            # its chain, while the exhaustion is triggered.
+            if len([q for q in refusals if q == "wake A"]) >= 2:
+                a_retry_seen.set()
+                await a_retry_hold.wait()
+        elif prompt == "wake B":
+            # B starts after A's chain began; B's drain parks so its
+            # chain-claim call lands after A's exhaustion.
+            b_seen.set()
+            await a_retry_hold.wait()
+        yield _refusal_line("claim_refused")
+
+    monkeypatch.setattr(loop, "run_agent", refuses)
+    monkeypatch.setattr(loop, "enqueue_message",
+                        lambda cid, text, **kw: queued.append((cid, text)))
+    monkeypatch.setattr(wake, "LEASE_RETRY_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(wake, "LEASE_RETRY_MAX_ATTEMPTS", 1)
+    wake._lease_retries.clear()
+    wake._lease_chains.clear()
+    wake._exhausted_fire_watermark.clear()
+    conv = await create_conversation("lease later retry drain",
+                                     workspace="C:/ws")
+    try:
+        # Fire A: first refusal reports, schedules A's retry timer.
+        assert await wake._fire_wake(conv, "wake A") == "started"
+        for _ in range(400):
+            state = wake._lease_retries.get(conv)
+            if state is not None and state["attempts"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        state_a = wake._lease_retries.get(conv)
+        assert state_a is not None
+        chain_a = state_a["chain"]
+        # A's retry re-fires and PARKS before reporting (a_retry_seen):
+        # A's drain is in flight, holding chain A, when the exhaustion
+        # lands.
+        for _ in range(400):
+            if a_retry_seen.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert a_retry_seen.is_set(), "A's retry drain never parked"
+        # Fire B AFTER A's chain began: B's fire id is stamped before
+        # the exhaustion lands, so the issued-max watermark must cover
+        # B even though B started after A's chain.
+        assert await wake._fire_wake(conv, "wake B") == "started"
+        for _ in range(400):
+            if b_seen.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert b_seen.is_set(), "B's drain never reached its hold"
+        # Release A: its chain attempts=1 and exhausts while B is held.
+        a_retry_hold.set()
+        with caplog.at_level("WARNING", logger="yaah.wake"):
+            for _ in range(2000):
+                if any("the wake is lost" in r.getMessage()
+                       for r in caplog.records):
+                    break
+                await asyncio.sleep(0.01)
+        assert any("the wake is lost" in r.getMessage()
+                   and str(conv) in r.getMessage()
+                   for r in caplog.records), (
+            f"exhaustion was silent: "
+            f"{[r.getMessage() for r in caplog.records]}"
+        )
+        # B's delayed refusal must start NO fresh chain: its fire id is
+        # <= the issued-max watermark.
+        for _ in range(600):
+            await asyncio.sleep(0.01)
+        assert len(refusals) == 3, (
+            f"the bound was bypassed: refusals={refusals!r} - a fire "
+            "started before the exhaustion claimed a fresh budget"
+        )
+        assert not wake._lease_chains, (
+            f"a fresh chain was created after exhaustion "
+            f"(chains={wake._lease_chains!r})"
+        )
+        assert not wake._lease_retries
+    finally:
+        a_retry_hold.set()
+        wake.stop_wake_watcher()
+        wake._lease_retries.clear()
+        wake._lease_chains.clear()
+        wake._exhausted_fire_watermark.clear()
