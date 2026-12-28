@@ -483,3 +483,114 @@ async def test_overlapping_chain_retry_increments_its_own_budget(monkeypatch):
         wake.stop_wake_watcher()
         wake._lease_retries.clear()
         wake._lease_chains.clear()
+
+
+async def test_exhaustion_invalidates_a_held_drain_no_fresh_budget(
+        monkeypatch, caplog):
+    """Exhaustion must not let an overlapping fire's held drain start a
+    FRESH budget (review of PR #1439, third round): chain B's drain is
+    suspended before its refusal is reported while chain A runs to
+    exhaustion. The old shape popped every chain entry at exhaustion, so
+    B's later refusal met no chain and claimed a fresh one - bypassing
+    the bound forever. With the fire watermark the refusal of a fire in
+    flight at exhaustion starts NO budget: the refusal count stays at
+    the bound (A's first fire + 3 retries + B's held refusal = 5).
+
+    The interleaving is staged with two holds: A's first refusal parks
+    before reporting (its chain is claimed only after the hold
+    releases), B is fired and parks before reporting too, then both
+    holds release - A's chain climbs to exhaustion while B's drain is
+    suspended, and B's chain-claim call lands only AFTER the exhaustion
+    raised the conversation's fire watermark.
+    """
+    refusals = []
+    b_seen = asyncio.Event()
+    a_hold = asyncio.Event()
+    release = asyncio.Event()
+    queued = []
+
+    async def refuses(cid, prompt, workspace, **kw):
+        refusals.append(prompt)
+        if prompt == "wake A":
+            # A's first refusal parks BEFORE reporting: the chain
+            # claim (attempts=1) and the retry timer only start once
+            # the hold releases.
+            await a_hold.wait()
+        elif prompt == "wake B":
+            # B's drain parks before its refusal is reported: the
+            # chain-claim call that follows is what the test gates -
+            # it must land only after A exhausted.
+            b_seen.set()
+            await release.wait()
+        yield _refusal_line("claim_refused")
+
+    monkeypatch.setattr(loop, "run_agent", refuses)
+    # A queued prompt is parked, not consumed: count it instead of
+    # letting the queue's persistence path touch the test DB.
+    monkeypatch.setattr(loop, "enqueue_message",
+                        lambda cid, text, **kw: queued.append((cid, text)))
+    monkeypatch.setattr(wake, "LEASE_RETRY_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(wake, "LEASE_RETRY_MAX_ATTEMPTS", 3)
+    wake._lease_retries.clear()
+    wake._lease_chains.clear()
+    conv = await create_conversation("lease held drain", workspace="C:/ws")
+    try:
+        # Fire A (parks) and fire B (parks before reporting).
+        assert await wake._fire_wake(conv, "wake A") == "started"
+        assert await wake._fire_wake(conv, "wake B") == "started"
+        for _ in range(400):
+            if b_seen.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert b_seen.is_set(), "B's drain never reached its hold"
+        # Release A: its refusal reports, its chain claims attempts=1,
+        # and its retry timer starts. B stays held.
+        a_hold.set()
+        for _ in range(400):
+            state = wake._lease_retries.get(conv)
+            if state and state["attempts"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        state_a = wake._lease_retries.get(conv)
+        assert state_a is not None
+        chain_a = state_a["chain"]
+        # Run A to exhaustion while B's drain is held: A's chain climbs
+        # 2, 3 (each re-fire refuses and re-enters its OWN chain), the
+        # 4th refusal exhausts, cancels the pending timers and raises
+        # the conversation's fire watermark.
+        with caplog.at_level("WARNING", logger="yaah.wake"):
+            for _ in range(2000):
+                if any("the wake is lost" in r.getMessage()
+                       for r in caplog.records):
+                    break
+                await asyncio.sleep(0.01)
+        assert any("the wake is lost" in r.getMessage()
+                   and str(conv) in r.getMessage()
+                   for r in caplog.records), (
+            f"exhaustion was silent: "
+            f"{[r.getMessage() for r in caplog.records]}"
+        )
+        # Now release B: its refusal reports AFTER the exhaustion and
+        # its chain-claim call must start NO fresh budget.
+        release.set()
+        # Give any fresh-chain scheduling a chance to happen (it must
+        # not): the refusal count is frozen at the bound.
+        for _ in range(600):
+            await asyncio.sleep(0.01)
+        assert len(refusals) == 5, (
+            f"the bound was bypassed: refusals={refusals!r} - a held "
+            "drain's delayed refusal started a fresh budget after "
+            "exhaustion"
+        )
+        # No chain beyond A and B was ever created: the delayed refusal
+        # claimed nothing.
+        assert len(wake._lease_chains) <= 2, (
+            f"a fresh chain was created after exhaustion "
+            f"(chains={wake._lease_chains!r})"
+        )
+    finally:
+        a_hold.set()
+        release.set()
+        wake.stop_wake_watcher()
+        wake._lease_retries.clear()
+        wake._lease_chains.clear()

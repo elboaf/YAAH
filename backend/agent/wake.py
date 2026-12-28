@@ -310,6 +310,15 @@ async def _fire_wake(conversation_id: int, prompt: str,
     fire's pending retry chain (review of PR #1439)."""
     from backend.agent import loop as loop_mod
 
+    # Stamp this fire with the next fire id (review of PR #1439, third
+    # round): the drain carries it into its refusal's chain-claim call,
+    # where the exhaustion watermark decides whether the refusal may
+    # start a fresh chain. EVERY fire is stamped - a retry re-fire
+    # carries its chain (the watermark never gates it), but a fire
+    # that started BEFORE an exhaustion must not be able to claim a
+    # fresh chain even if its own chain entry was retired meanwhile.
+    fire_id = next(_lease_fires_iter)
+
     if loop_mod.agent_is_running(conversation_id):
         loop_mod.enqueue_message(conversation_id, prompt)
         return "queued"
@@ -372,10 +381,13 @@ async def _fire_wake(conversation_id: int, prompt: str,
                     # This fire joins the chain the refusal schedules
                     # through (a fresh chain when none exists): later
                     # pops - clean end, failure, exhaustion - are
-                    # guarded by this id.
+                    # guarded by this id. The fire id rides along so a
+                    # fire in flight when exhaustion hit can never
+                    # claim a fresh chain (review of PR #1439, third
+                    # round).
                     nonlocal chain
                     chain = _schedule_lease_retry(
-                        conversation_id, prompt, chain)
+                        conversation_id, prompt, chain, fire_id=fire_id)
                     return
                 # #1403: the conversation was deleted between this fire's
                 # meta read and the claim (#1361's conversation_gone
@@ -450,10 +462,21 @@ _lease_chain_ids = itertools.count(1)
 # fires a stale retry turn (already-started drains keep running).
 _lease_retry_tasks: set[tuple[int, int, asyncio.Task]] = set()
 _watcher_generation = 0
+# Per-conversation fire watermark (review of PR #1439, third round):
+# every fire claims a global fire id, and exhaustion records the
+# highest id in flight at that moment. A drain whose fire id is <= the
+# watermark was in flight when the conversation's budget was exhausted:
+# its later refusal starts NO fresh chain (the bound holds across
+# overlapping wakes). A fire AFTER the watermark is a genuinely new
+# wake and may claim a fresh chain. The watermark is cleared when the
+# bridge stops: a restart is a new era.
+_lease_fires_iter = itertools.count(1)
+_exhausted_fire_watermark: dict[int, int] = {}
 
 
 def _schedule_lease_retry(conversation_id: int, prompt: str,
-                          chain: "int | None" = None) -> int:
+                          chain: "int | None" = None,
+                          fire_id: "int | None" = None) -> "int | None":
     """Retry one wake after the lease window instead of dropping it (#1418).
 
     The retry is a plain re-fire of _fire_wake: it re-resolves the scope
@@ -462,9 +485,23 @@ def _schedule_lease_retry(conversation_id: int, prompt: str,
     is the only carried state - the scope lives on the conversation row.
 
     Returns the chain id this refusal was scheduled through (a fresh one
-    when the caller passed no chain), so the fire's drain can guard its
-    later pops with it.
+    when the caller passed no chain), or None when the refusal starts NO
+    budget: a fire that was in flight when the conversation's retry
+    budget was exhausted is not allowed to claim a fresh chain (review
+    of PR #1439, third round) - its refusal is logged as lost instead.
+
+    ``fire_id`` is the fire this refusal's drain belongs to. An explicit
+    ``chain`` is authoritative and always finds its own entry; the
+    watermark only gates FRESH chain claims (chain is None).
     """
+    if chain is None and fire_id is not None:
+        watermark = _exhausted_fire_watermark.get(conversation_id)
+        if watermark is not None and fire_id <= watermark:
+            log.warning("wake target conversation %s refused by a remote "
+                        "edit lease after its retry budget was exhausted: "
+                        "the wake is lost (no fresh budget)",
+                        conversation_id)
+            return None
     state = _lease_chains.get(chain) if chain is not None else None
     if state is None or state["generation"] != _watcher_generation:
         # No chain (or a chain from a previous watcher generation): start
@@ -486,9 +523,15 @@ def _schedule_lease_retry(conversation_id: int, prompt: str,
         # Exhaustion invalidates the WHOLE conversation's retry state
         # (review of PR #1439): every pending retry timer for this
         # conversation is cancelled and every chain budget entry it
-        # holds is dropped, so no pending timer's later refusal can
-        # meet a fresh chain and reset the count - the bound holds
-        # across overlapping wakes.
+        # holds is dropped. The conversation's fire watermark is
+        # raised to the highest fire id seen: a drain whose fire was
+        # in flight at this moment reports a refusal that starts NO
+        # fresh chain (the bound holds across overlapping wakes -
+        # review of PR #1439, third round).
+        _exhausted_fire_watermark[conversation_id] = max(
+            _exhausted_fire_watermark.get(conversation_id, 0),
+            fire_id if fire_id is not None else 0,
+        )
         _cancel_conversation_retries(conversation_id)
         _retire_lease_retry_chain(conversation_id, chain)
         log.warning("wake target conversation %s refused by a remote edit "
@@ -692,6 +735,9 @@ def stop_wake_watcher() -> None:
     for _g, _cid, _t in list(_lease_retry_tasks):
         if not _t.done():
             _t.cancel()
+    # The exhaustion watermark dies with the bridge: a restart is a new
+    # era, and stale watermarks must not block fresh wakes (#1418).
+    _exhausted_fire_watermark.clear()
     # Runs already in flight finish naturally: the per-conversation run
     # lock owns them, and killing a started turn would strand the chat's
     # transcript mid-run.
