@@ -2219,6 +2219,30 @@ async def _gate_inner(
                     "replaced",
                     conversation_id,
                 )
+                # #1354: a post-write verification read that came back
+                # empty is the verify-mismatch incident class (#1349).
+                # Metadata only; the workspace resolves best-effort from
+                # the pinned conversation.
+                try:
+                    from backend.agent import incidents as _inc
+                    _ws = ""
+                    try:
+                        from backend.db.database import (
+                            get_conversation_meta as _meta,
+                        )
+
+                        _conv = await _meta(conversation_id)
+                        _ws = (_conv or {}).get("workspace") or ""
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _inc.log_incident(
+                        _ws or None, f"conv-{conversation_id}",
+                        _inc.EVENT_VERIFY_MISMATCH,
+                        "slotcache ledger reread came back empty after "
+                        "the base save - ledger write skipped",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 # Issue #1349 review (finding 2): record the CONFIRMED
                 # save desk, not the pre-call probe's desk. _own_gate()
                 # publishes slot.get("id") - the probe's selection - but

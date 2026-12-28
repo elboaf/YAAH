@@ -28,6 +28,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
+from backend.agent import incidents as incidents_mod
 from backend.db.database import (
     cas_next_fire_with_status as _db_cas_with_status,
     compare_and_set_next_fire as _db_cas_next_fire,
@@ -1491,6 +1492,23 @@ async def _run_and_settle(
         _settle_source(ok, error_text),
     )
     await _patch(aid, last_finished_at=now_iso, last_status=status)
+    # #1354 AC3: a fire that settled error (retries exhausted) is a
+    # surprise moment - one incident line with the agent id and the settle
+    # status. The line carries metadata only (never the error payload);
+    # the workspace comes from the pinned conversation, best-effort.
+    if not ok:
+        _ws = ""
+        try:
+            _conv = await get_conversation_meta(conv_id) if conv_id else None
+            _ws = (_conv or {}).get("workspace") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        incidents_mod.log_incident(
+            _ws or None, f"agent-{aid}",
+            incidents_mod.EVENT_FIRE_FAILED,
+            f"scheduler fire failed and settled {status} "
+            f"(agent {aid}, conv {conv_id})",
+        )
     # #1139: no retention trim for scheduled agents — every run stays.
 
 

@@ -695,7 +695,18 @@ async def branch_select(
     # or a branch checked out in another registered worktree.
     rc, out = await gitinfo._run_git(root, "checkout", branch)
     if rc != 0:
-        return {"ok": False, "error": (out or "").strip() or "checkout failed"}
+        # #1354: a git refusal is a surprise moment - one incident line
+        # (git's own words, truncated to metadata; never file bodies).
+        from backend.agent import incidents as incidents_mod
+
+        err = (out or "").strip() or "checkout failed"
+        incidents_mod.log_incident(
+            workspace, f"conv-{conversation_id}" if conversation_id else "tool-branch",
+            incidents_mod.EVENT_GIT_REFUSAL,
+            f"branch switch to {branch} refused by git: "
+            f"{err.splitlines()[0][:200]}",
+        )
+        return {"ok": False, "error": err}
     gitinfo.invalidate_git_caches(root)
     return {"ok": True, "branch": branch, "created": not exists}
 
