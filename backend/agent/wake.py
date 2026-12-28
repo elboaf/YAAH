@@ -464,12 +464,15 @@ _lease_retry_tasks: set[tuple[int, int, asyncio.Task]] = set()
 _watcher_generation = 0
 # Per-conversation fire watermark (review of PR #1439, third round):
 # every fire claims a global fire id, and exhaustion records the
-# highest id in flight at that moment. A drain whose fire id is <= the
-# watermark was in flight when the conversation's budget was exhausted:
-# its later refusal starts NO fresh chain (the bound holds across
-# overlapping wakes). A fire AFTER the watermark is a genuinely new
-# wake and may claim a fresh chain. The watermark is cleared when the
-# bridge stops: a restart is a new era.
+# highest fire id ISSUED so far - not merely the highest id in flight
+# at that moment. A fire id <= the watermark was issued before the
+# exhaustion, so it may never start a fresh chain even if its own
+# chain entry was already retired by a later pop (a drain held while
+# another fire exhausted still carries its chain), and even if the
+# drain never scheduled a retry and carries no id at all. A fire
+# AFTER the watermark is a genuinely new wake and may claim a fresh
+# chain. The watermark is cleared when the bridge stops: a restart is
+# a new era.
 _lease_fires_iter = itertools.count(1)
 _exhausted_fire_watermark: dict[int, int] = {}
 
@@ -494,24 +497,45 @@ def _schedule_lease_retry(conversation_id: int, prompt: str,
     ``chain`` is authoritative and always finds its own entry; the
     watermark only gates FRESH chain claims (chain is None).
     """
-    if chain is None and fire_id is not None:
-        watermark = _exhausted_fire_watermark.get(conversation_id)
-        if watermark is not None and fire_id <= watermark:
-            log.warning("wake target conversation %s refused by a remote "
-                        "edit lease after its retry budget was exhausted: "
-                        "the wake is lost (no fresh budget)",
-                        conversation_id)
-            return None
+    # The exhaustion watermark gates EVERY fresh chain claim, not only
+    # the chain-less refusal (review of PR #1439, fourth round): the
+    # watermark is raised to the highest fire id issued so far, so a
+    # fire issued before the exhaustion may never claim a fresh budget
+    # even when it still carries its chain id - exhaustion drops the
+    # chain entries, and the old `chain is None`-only check let a held
+    # drain with a live chain straight through to a fresh budget. A
+    # retry re-fire carries an explicit chain from BEFORE the
+    # exhaustion, so its fire id is <= the watermark too and cannot
+    # resurrect a dropped entry.
+    watermark = _exhausted_fire_watermark.get(conversation_id)
+    if fire_id is not None and watermark is not None and fire_id <= watermark:
+        log.warning("wake target conversation %s refused by a remote "
+                    "edit lease after its retry budget was exhausted: "
+                    "the wake is lost (no fresh budget)",
+                    conversation_id)
+        return None
     state = _lease_chains.get(chain) if chain is not None else None
     if state is None or state["generation"] != _watcher_generation:
-        # No chain (or a chain from a previous watcher generation): start
-        # a fresh one. A stale generation never inherits its budget.
-        # The chain's entry is keyed by the chain id itself
-        # (_lease_chains), never by the conversation: a retry carrying
-        # its chain ALWAYS finds its own entry, even after a newer
-        # chain replaced the conversation's pointer, so the count is
-        # per-chain and a delayed refusal can never reset it (review of
-        # PR #1439, second round).
+        # No usable chain (or a chain from a previous watcher
+        # generation): start a fresh one. A stale generation never
+        # inherits its budget. The chain's entry is keyed by the chain
+        # id itself (_lease_chains), never by the conversation: a
+        # retry carrying its chain ALWAYS finds its own entry, even
+        # after a newer chain replaced the conversation's pointer, so
+        # the count is per-chain and a delayed refusal can never reset
+        # it (review of PR #1439, second round).
+        if fire_id is None:
+            # A fire with no id (a retry re-fire stamped before this
+            # module's fire-id scheme, or a direct _fire_wake call)
+            # cannot be watermark-checked: it is only allowed a fresh
+            # chain while no exhaustion has been recorded for this
+            # conversation, so it can never ride past a bound.
+            if watermark is not None:
+                log.warning("wake target conversation %s refused by a "
+                            "remote edit lease after its retry budget was "
+                            "exhausted: the wake is lost (no fresh budget)",
+                            conversation_id)
+                return None
         chain = next(_lease_chain_ids)
         state = {"attempts": 0, "chain": chain, "conv": conversation_id,
                  "generation": _watcher_generation, "task": None}
@@ -524,13 +548,18 @@ def _schedule_lease_retry(conversation_id: int, prompt: str,
         # (review of PR #1439): every pending retry timer for this
         # conversation is cancelled and every chain budget entry it
         # holds is dropped. The conversation's fire watermark is
-        # raised to the highest fire id seen: a drain whose fire was
-        # in flight at this moment reports a refusal that starts NO
-        # fresh chain (the bound holds across overlapping wakes -
-        # review of PR #1439, third round).
+        # raised to the HIGHEST fire id issued so far - the next id
+        # minus one, not this exhausting fire's own id (review of PR
+        # #1439, fourth round): a later-started fire that was already
+        # in flight when the exhaustion lands carries a HIGHER id, and
+        # recording only the exhausting fire's id let that drain claim
+        # a fresh budget. With the issued-max watermark every fire
+        # whose id was stamped before this moment - in flight or held
+        # - is barred from a fresh chain (the bound holds across
+        # overlapping wakes).
         _exhausted_fire_watermark[conversation_id] = max(
             _exhausted_fire_watermark.get(conversation_id, 0),
-            fire_id if fire_id is not None else 0,
+            next(_lease_fires_iter) - 1,
         )
         _cancel_conversation_retries(conversation_id)
         _retire_lease_retry_chain(conversation_id, chain)
