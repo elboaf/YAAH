@@ -1316,11 +1316,27 @@ def agent_is_running(conversation_id: int) -> bool:
     return conversation_id in _running_convs
 
 
+_run_gen: dict[int, int] = {}
+_run_gen_next = 0
+
+
+def current_run_generation(conversation_id: int) -> int | None:
+    """The generation of the conversation's CURRENT claim, or None when
+    unclaimed. #1420 (PR #1437 review round): the claim-release hook
+    reports this generation so a purge's tombstone is dropped only by
+    the release of the claim the purge interrupted - an after-release
+    purge (idle conversation) is the purge's own job to drop."""
+    return _run_gen.get(conversation_id)
+
+
 def try_begin_run(conversation_id: int) -> bool:
     """Atomically claim a conversation for a run; False if already claimed."""
+    global _run_gen_next
     if conversation_id in _running_convs:
         return False
     _running_convs.add(conversation_id)
+    _run_gen_next += 1
+    _run_gen[conversation_id] = _run_gen_next
     return True
 
 
@@ -2034,10 +2050,42 @@ _queue_seq = 0
 # clear needed, and a newer run can never be blocked by an older Stop.
 _stopped_generations: dict[int, int] = {}
 
+# #1421 review round 3: conversation -> the generation the LAST
+# continuation (notification / wake / scheduled fire) claimed WITHOUT
+# advancing it. A continuation's OWN spawn completions carry that
+# generation as their stamp -- the same generation an EARLIER hard Stop's
+# held notices carry (the exemption keeps the generation across the
+# claim, which is the point). The generation-keyed hold cannot separate
+# the two; this marker can: while a continuation holds the claim, any
+# notice stamped with ITS claimed generation is the continuation's OWN
+# completion and rides its drains, while same-generation unmarked items
+# belong to the earlier stopped run and stay held. Set at claim, dropped
+# when the claim releases or a real run stamps past the generation.
+_continuation_origins: dict[int, int] = {}
+
+
+def _note_continuation_origin(conversation_id: int) -> None:
+    """Record this continuation's claimed generation as its origin."""
+    from backend.agent import detached as _detached
+    _continuation_origins[int(conversation_id)] = (
+        _detached._generation_of(conversation_id))
+
+
+def _drop_continuation_origin(conversation_id: int) -> None:
+    _continuation_origins.pop(int(conversation_id), None)
+
 
 def note_run_stopped(conversation_id: int, generation: int) -> None:
     """Record that the run of THIS generation ended in a hard Stop."""
     _stopped_generations[int(conversation_id)] = int(generation)
+    # #1421 review round 3: a hard Stop ends the conversation's auto-fire
+    # posture -- including a CONTINUATION's own completions (the user
+    # stopped; nothing fires after Stop). The continuation's origin
+    # marker dies with the stop: while it lived, the drain guards exempted
+    # same-generation items as "the continuation's own" -- with the stop
+    # stamped on that same generation, those items are now the stopped
+    # run's held notices and must be held like any other.
+    _continuation_origins.pop(int(conversation_id), None)
 
 
 def hold_after_stop(conversation_id: int, generation: int | None) -> bool:
@@ -2067,10 +2115,11 @@ def purge_conversation_state(conversation_id: int,
     from backend.agent import detached as _detached
     from backend.agent import scheduler as _sched
 
-    # Message queue + steer flag + hard-Stop hold.
+    # Message queue + steer flag + hard-Stop hold + continuation origin.
     _message_queues.pop(cid, None)
     _steer_flags.pop(cid, None)
     _stopped_generations.pop(cid, None)
+    _continuation_origins.pop(cid, None)
     # Notices held at the run-end drain + handoff custody records.
     _pending_notices.pop(cid, None)
     # Compaction registries (#883/#884): the circuit breaker and the last
@@ -2115,6 +2164,19 @@ def purge_conversation_state(conversation_id: int,
             # the run adopts it and reads it set at its next boundary.
             marshal_shared(cid, reserved_ev.set)
         cancel_agent(cid)
+    # #1420 (PR #1437 review round, bot correction, round 3): the idle
+    # tombstone drop is NOT part of the cancel branch. The delete route
+    # passes cancel_live_run=True even for an idle conversation, so an
+    # elif here would never run for the very route the correction names:
+    # the drop must be independent of the cancellation branch. No run
+    # will ever release a claim it does not hold, so an unclaimed id's
+    # tombstone (stamped None by the purge) would strand until a
+    # snapshot or reuse - the purge drops it here. A claimed id is left
+    # alone in BOTH branches: the run's own release drops the tombstone
+    # at its release point, and the suppression window covers only the
+    # claimed-at-purge run's unwind.
+    if cid not in _running_convs:
+        _sched._tape_note_claim_released(cid, None)
 
 
 def enqueue_message(
@@ -2125,6 +2187,7 @@ def enqueue_message(
     attachments: list[dict] | None = None,
     run_generation: int | None = None,
     stable_id: int | None = None,
+    origin: int | None = None,
 ) -> dict:
     """Queue a user message for the running conversation; returns the item.
 
@@ -2133,6 +2196,17 @@ def enqueue_message(
     moved to a newer run before any consumer drained it) is dropped at the
     drain instead of being persisted as ordinary user text. Ordinary user
     messages carry none and are never dropped.
+
+    origin (#1421 review round 3): the generation whose RUN enqueued this
+    item -- a continuation stamps its OWN spawn completions with its
+    claim-time generation. Two notices sharing a run_generation can come
+    from DIFFERENT runs: an earlier Stop's held notice and the
+    continuation's own completion both stamped ``g``. The generation-keyed
+    Stop hold alone cannot tell them apart; ``origin`` can. A continuation
+    draining around a live Stop hold puts back only the items the hold
+    belongs to -- same generation AND NOT stamped with this continuation's
+    own origin -- so the continuation's completions ride while the earlier
+    run's notices stay held.
 
     stable_id (PR #1135 review): the queue id a RE-QUEUED notice keeps.
     The finalization-window rescue watches ONE item id; a plain re-queue
@@ -2160,6 +2234,20 @@ def enqueue_message(
     }
     if run_generation is not None:
         item["run_generation"] = int(run_generation)
+    # #1421 review round 3: auto-stamp the origin. A stamped notice queued
+    # WHILE a continuation holds the claim is the continuation's OWN
+    # spawn completion (the watcher queues it between the spawn's exit
+    # and the run's end); the marker lets the continuation's drain guards
+    # separate it from an earlier Stop's same-generation held notices.
+    # An explicit origin wins; a plain user message (no stamp) is never
+    # marked.
+    if origin is None and run_generation is not None:
+        own = _continuation_origins.get(int(conversation_id))
+        if (own is not None and int(run_generation) == own
+                and not hold_after_stop(conversation_id, own)):
+            origin = own
+    if origin is not None:
+        item["origin"] = int(origin)
     _message_queues.setdefault(conversation_id, []).append(item)
     return item
 
@@ -2196,6 +2284,8 @@ def _handoff_end_items(
     effort_override: str | None = None,
     subagent_scope: str = "",
     fire_after_release: bool = False,
+    hold_notices: bool = False,
+    hold_notices_origin: int | None = None,
 ) -> list[dict]:
     """Split a run-end drain for the ``queued_autosend`` hand-off (#1133).
 
@@ -2218,6 +2308,12 @@ def _handoff_end_items(
     ending run as busy and re-queue under a fresh id with no hand-off left
     to carry it). False for callers that run with no claim held (the
     steer endpoint's run-ended path): fire immediately, as before.
+
+    ``hold_notices`` (#1421 review round 2): the draining run is a
+    continuation holding an EARLIER hard Stop. Stamped notices whose
+    generation matches that held Stop stay in the queue held -- they must
+    not ride this run's fire/hold/flush path, or the continuation would
+    release the stopped run's notices after its claim release.
     """
     # #1133: split BEFORE the stale filter -- _drain_queue drops stamped
     # items whose generation has moved on (correct for the boundary/injection
@@ -2229,6 +2325,50 @@ def _handoff_end_items(
     items = _message_queues.get(conversation_id) or []
     if items:
         _message_queues[conversation_id] = []
+    if hold_notices:
+        # #1421 review round 2: the continuation must not drain away the
+        # stopped run's held notices -- put them back, stamps kept, so
+        # they stay held until a real run moves the generation. The
+        # predicate is the LIVE hold (same generation-keyed check the
+        # rescue uses): a notice whose generation matches the live Stop
+        # hold stays in the queue; everything else drains normally.
+        #
+        # #1421 review round 3: the generation alone cannot separate an
+        # earlier Stop's held notice from the CONTINUATION'S OWN
+        # completions when both carry stamp ``g`` (the exemption keeps
+        # the generation across the claim). The origin stamp tells them
+        # apart: an item stamped with the continuation's own origin IS
+        # this continuation's completion and must ride the drain; an
+        # unoriginated same-generation item belongs to the earlier run
+        # and stays held.
+        own_origin = hold_notices_origin
+        held_gen = _stopped_generations.get(int(conversation_id))
+        if held_gen is not None or own_origin is not None:
+            def _belongs(it: dict) -> bool:
+                if it.get("run_generation") is None:
+                    return False
+                stamp = int(it["run_generation"])
+                own = it.get("origin")
+                if (own_origin is not None and own is not None
+                        and int(own) == own_origin):
+                    # The continuation's OWN completion: rides.
+                    return False
+                if held_gen is not None and stamp == held_gen:
+                    # The live hold's run's notice: stays held.
+                    return True
+                if (own_origin is not None and stamp == own_origin
+                        and own is None):
+                    # Same generation as the continuation but no origin
+                    # stamp: queued BEFORE the continuation claimed --
+                    # an earlier run's notice (the exemption kept the
+                    # generation across the claim, so the live hold may
+                    # already be lifted). Stays held.
+                    return True
+                return False
+            held = [it for it in items if _belongs(it)]
+            if held:
+                _message_queues.setdefault(conversation_id, []).extend(held)
+                items = [it for it in items if it not in held]
     stamped = [it for it in items if it.get("run_generation") is not None]
     plain = [it for it in items if it.get("run_generation") is None]
     if stamped:
@@ -2371,10 +2511,42 @@ def _flush_pending_notices(conversation_id: int, *, workspace: str,
         _detached._requeue_items(conversation_id, held)
 
 
-def _drain_queue(conversation_id: int) -> list[dict]:
+def _drain_queue(conversation_id: int, *, held_stop: bool = False,
+                 held_stop_origin: int | None = None) -> list[dict]:
     items = _message_queues.get(conversation_id) or []
     if items:
         _message_queues[conversation_id] = []
+    # #1421 review round 2: a continuation draining around an EARLIER hard
+    # Stop holds that Stop's stamped notices in the queue -- they are put
+    # back (stamps kept) so they survive the continuation's boundary
+    # instead of being persisted into it. The stopped run's notices stay
+    # held until a real run moves the generation and drops them here.
+    # #1421 review round 3: same origin separation as the end-drain guard
+    # -- the continuation's OWN completions (origin == its claim-time
+    # generation) ride the boundary even when they share the held
+    # generation.
+    if held_stop and items:
+        held_gen = _stopped_generations.get(int(conversation_id))
+        own_origin = held_stop_origin
+        if held_gen is not None or own_origin is not None:
+            def _belongs(it: dict) -> bool:
+                if it.get("run_generation") is None:
+                    return False
+                stamp = int(it["run_generation"])
+                own = it.get("origin")
+                if (own_origin is not None and own is not None
+                        and int(own) == own_origin):
+                    return False
+                if held_gen is not None and stamp == held_gen:
+                    return True
+                if (own_origin is not None and stamp == own_origin
+                        and own is None):
+                    return True
+                return False
+            held = [it for it in items if _belongs(it)]
+            if held:
+                _message_queues.setdefault(conversation_id, []).extend(held)
+                items = [it for it in items if it not in held]
     # Review #1112 round 6: a queued NOTIFICATION whose run generation has
     # moved on (the conversation started a newer run before any consumer
     # drained it) is stale -- dropping it here keeps it from being
@@ -2391,14 +2563,16 @@ def _drain_queue(conversation_id: int) -> list[dict]:
 
 
 async def _take_injections(
-    conversation_id: int, *, steered: bool = False
+    conversation_id: int, *, steered: bool = False, held_stop: bool = False,
+    held_stop_origin: int | None = None,
 ) -> list[dict]:
     """Drain queued messages at a step boundary and persist each as a user
     row (the transcript reads chronologically; replay feeds them to the
     model in order). Caller emits the user_injected events and appends the
     in-memory messages entries. `steered` stamps each row with the steer
     marker (#949) so replay frames it as a labeled steer."""
-    items = _drain_queue(conversation_id)
+    items = _drain_queue(conversation_id, held_stop=held_stop,
+                         held_stop_origin=held_stop_origin)
     for it in items:
         await add_message(
             conversation_id, "user", it["text"], images=it.get("images") or None,
@@ -4093,8 +4267,50 @@ async def run_agent(
     # Wake-fired turns are continuations too (#1105 family): the bridge
     # fires the same queue/start-or-fire posture, and a stamp from them
     # would drop sibling detached spawns' completions just the same.
-    if not (is_notification or is_wake):
+    # #1421: a scheduled fire is a third continuation shape - the fire is
+    # a fire-and-continue continuation of its own pinned chat (the tape
+    # machinery already keeps the fire's buffer via
+    # rearm_interactive_tape(scheduled=True)), so stamping here would
+    # advance the generation and drop the fire's own sibling spawns'
+    # completions as 'superseded'.
+    if not (is_notification or is_wake or scheduled):
         detached_mod.note_run_started(conversation_id)
+        # #1421 review round 3: the generation moved - any earlier
+        # continuation's origin marker is stale (its items are now
+        # superseded) and must not tag this run's enqueues.
+        _drop_continuation_origin(conversation_id)
+    else:
+        # #1421 review: the generation-keyed Stop hold protects the
+        # STOPPED run's finalization window - a queued notice must stay
+        # held until the generation moves on. A continuation claiming the
+        # conversation does NOT move the generation (that is the point of
+        # the exemption above), so without a lift an earlier Stop would
+        # strand the continuation's OWN queued completions: the rescue's
+        # hold check matches, the notice is never delivered, and the next
+        # user run stamps past the generation and drops it as stale.
+        # #1421 review round 2: the lift is SCOPED to the continuation's
+        # own spawns - it fires only when the hold sits on the generation
+        # the continuation's detached spawns will carry
+        # (``_generation_of``). A hold stamped under a DIFFERENT
+        # generation belongs to an earlier stopped run: its queued notices
+        # stay HELD and the drain-time hold guard below keeps them out of
+        # this continuation's queue drains. A NEW hard Stop during the
+        # continuation re-stamps this generation and holds its own
+        # completions.
+        if hold_after_stop(conversation_id,
+                           detached_mod._generation_of(conversation_id)):
+            _stopped_generations.pop(int(conversation_id), None)
+        _note_continuation_origin(conversation_id)
+        if scheduled:
+            # #1421 review: claim-time handoff retirement was carried by
+            # ``note_run_started`` (a new claim supersedes any retained
+            # queued_autosend batch - the client's catch-up must not
+            # re-fire prompts a later run already owns). A scheduled fire
+            # skips the stamp, so it retires the batch here: the tape
+            # snapshot must not keep advertising a batch that belongs to
+            # an earlier run. Notification/wake continuations keep the
+            # old behavior - they are not new user-facing claims.
+            clear_handoff_custody(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,
@@ -4120,6 +4336,17 @@ async def run_agent(
             # completion verifier there (run_agent only used the flag for
             # the tape buffer before).
             scheduled=scheduled,
+            # #1421 review round 2: this run is a continuation claiming
+            # around a possibly-live Stop hold - its drains hold the
+            # stopped run's notices (the guard reads the live hold, so a
+            # new Stop during the fire holds this run's completions too).
+            hold_stopped_notices=bool(is_notification or is_wake
+                                      or scheduled),
+            # #1421 review round 3: None unless this run is a continuation
+            # (the drain guards only consult it under their hold).
+            hold_stopped_origin=(
+                detached_mod._generation_of(conversation_id)
+                if (is_notification or is_wake or scheduled) else None),
             cancel_event=cancel_event,
             # #1229 review: propagate the endpoint's claim verdict so
             # a refusal inside the claimed body reaches the POST.
@@ -4186,6 +4413,10 @@ async def run_agent(
         # turn of the same conversation.
         _pre_admission_stops.discard(conversation_id)
         _steer_flags.pop(conversation_id, None)
+        # #1421 review round 3: this run's continuation-origin marker dies
+        # with its claim. A stale marker would let a LATER run's queue
+        # enqueue stamp items as this run's own origin.
+        _drop_continuation_origin(conversation_id)
         # #1056: a run that ends with tool calls still in flight was torn
         # down mid-tool (stream death, crash, Stop) - persist the trace a
         # silent teardown used to leave behind. Best-effort: the claim
@@ -4213,19 +4444,47 @@ async def run_agent(
             # teardown completes correctly. This finally always runs last
             # (it wraps the whole claimed-body iteration), so it is the
             # single guaranteed release point for the run.
+            gen = _run_gen.pop(conversation_id, None)
             _running_convs.discard(conversation_id)
+            # #1420 (PR #1437 review round, bounded tombstone): the claim
+            # release is the third event that can end a purge's suppression
+            # window. The claim set stays the run's own lifecycle (the tape
+            # layer never touches it), but the release POINT tells the tape
+            # layer the run has unwound, so a deleted conversation's
+            # tombstone is dropped here even when no later snapshot or
+            # rowid reuse would ever come. The release reports the
+            # generation the claim was taken under (round 2): the tombstone
+            # is dropped only on a generation match, so a purge that landed
+            # AFTER this release belongs to the purge's own idle branch,
+            # not to this hook. No-op for ids that were never purged; a
+            # reused rowid's tombstone was already cleared by its rearm, so
+            # a new run is never suppressed.
+            scheduler_mod._tape_note_claim_released(conversation_id, gen)
             # #1133 review: the notices held at the run-end drain (a
             # natural completion splits them off in _handoff_end_items)
             # fire NOW -- the claim above is released, so the continuation
             # never sees this run as busy and never re-queues. A hard-Stop
             # exit never held anything, and the Stop hold stays intact.
-            _flush_pending_notices(
-                conversation_id,
-                workspace="",
-                model=model_override,
-                effort=effort_override,
-                subagent_scope=subagent_scope,
-            )
+            #
+            # #1421 review round 3: a hard Stop DURING a continuation
+            # (notification/wake/scheduled) DOES hold notices -- the
+            # stop path re-stamps this generation and the drain guards
+            # kept the run's own completions in _pending_notices. The
+            # user stopped; nothing auto-fires after Stop: the flush is
+            # skipped and the held notices stay for the next real run's
+            # boundary drain.
+            _held_gen = _stopped_generations.get(int(conversation_id))
+            _is_cont = bool(is_notification or is_wake or scheduled)
+            if not (_is_cont and _held_gen is not None
+                    and _held_gen
+                    == detached_mod._generation_of(conversation_id)):
+                _flush_pending_notices(
+                    conversation_id,
+                    workspace="",
+                    model=model_override,
+                    effort=effort_override,
+                    subagent_scope=subagent_scope,
+                )
 
 
 async def _run_agent_claimed(
@@ -4257,6 +4516,17 @@ async def _run_agent_claimed(
     # the model's natural completion, matching the #1139 v1 fixed
     # profile (no questions, no voice, no verifier).
     scheduled: bool = False,
+    # #1421 review round 2: True when this run is a CONTINUATION (scheduled
+    # fire / notification / wake turn) that claimed around a possibly-live
+    # Stop hold. The drains below then hold the held Stop's stamped notices
+    # in the queue (guards read the LIVE hold, so a new hard Stop during
+    # this run holds this run's own completions too): the earlier Stop's
+    # notices must survive the continuation's drains.
+    hold_stopped_notices: bool = False,
+    # #1421 review round 3: this continuation's claim-time generation --
+    # the origin its drains exempt from the Stop hold (its own spawn
+    # completions share the held generation under the exemption).
+    hold_stopped_origin: int | None = None,
     # #1223 review (Minor): the endpoint-reserved cancel signal - this
     # run's cancel event IS that object, so a Stop landing anywhere in
     # the admission window hits the exact signal registered here.
@@ -4354,7 +4624,13 @@ async def _run_agent_claimed(
         8) so the finalization-window rescue keeps any queued notice held.
         Every `stopped` exit of the turn goes through here -- the boundary
         checks and the ModelCancelled path alike -- so no stop path can
-        leave the rescue free to restart the conversation."""
+        leave the rescue free to restart the conversation.
+
+        # #1421 review round 3: note_run_stopped also drops the
+        # continuation-origin marker, so this run's own notices are no
+        # longer exempted as "its own" -- and run_agent's finally skips
+        # the post-release flush while a Stop hold sits on this run's
+        # generation, leaving them held like any other notice."""
         from backend.agent import detached as detached_mod
         note_run_stopped(conversation_id,
                          detached_mod._generation_of(conversation_id))
@@ -5433,6 +5709,10 @@ async def _run_agent_claimed(
                         effort_override=effort_override,
                         subagent_scope=subagent_scope,
                         fire_after_release=True,
+                        # #1421 review round 2: a continuation holds the
+                        # earlier Stop's notices in the queue (live read).
+                        hold_notices=hold_stopped_notices,
+                        hold_notices_origin=hold_stopped_origin,
                     )
                     if remaining:
                         yield _ndjson({
@@ -5774,6 +6054,10 @@ async def _run_agent_claimed(
                                 effort_override=effort_override,
                                 subagent_scope=subagent_scope,
                                 fire_after_release=True,
+                                # #1421 review round 2: a continuation holds the
+                                # earlier Stop's notices in the queue (live read).
+                                hold_notices=hold_stopped_notices,
+                                hold_notices_origin=hold_stopped_origin,
                             )
                             if remaining:
                                 yield _ndjson(
@@ -7031,6 +7315,10 @@ async def _run_agent_claimed(
                     # stamped notices fire after the release in run_agent's
                     # finally, not now (the continuation would see busy).
                     fire_after_release=True,
+                    # #1421 review round 2: a continuation holds the
+                    # earlier Stop's notices in the queue (live read).
+                    hold_notices=hold_stopped_notices,
+                    hold_notices_origin=hold_stopped_origin,
                 )
                 if remaining:
                     yield _ndjson({"type": "queued_autosend", "items": remaining})
@@ -7067,7 +7355,9 @@ async def _run_agent_claimed(
             if _steered_no_tool:
                 steer_ev.clear()
             for inj in await _take_injections(
-                conversation_id, steered=_steered_no_tool
+                conversation_id, steered=_steered_no_tool,
+                held_stop=hold_stopped_notices,
+                held_stop_origin=hold_stopped_origin
             ):
                 yield _ndjson(
                     {"type": "user_injected", "text": inj["text"], "id": inj["id"], "images": inj.get("images", []), "attachments": inj.get("attachments", []), "skills": inj.get("skills", []), **({"steered": True} if _steered_no_tool else {})}
@@ -7757,7 +8047,9 @@ async def _run_agent_claimed(
                 if _steered_here:
                     steer_ev.clear()
                 for inj in await _take_injections(
-                    conversation_id, steered=_steered_here
+                    conversation_id, steered=_steered_here,
+                    held_stop=hold_stopped_notices,
+                    held_stop_origin=hold_stopped_origin
                 ):
                     yield _ndjson(
                         {
@@ -8096,7 +8388,10 @@ async def _run_agent_claimed(
                 # budget-exhaustion tail below - a message queued after
                 # the last tool-result drain would otherwise never
                 # auto-send (the run returns before the boundary drain).
-                for _inj in await _take_injections(conversation_id):
+                for _inj in await _take_injections(
+                    conversation_id, held_stop=hold_stopped_notices,
+                    held_stop_origin=hold_stopped_origin
+                ):
                     yield _ndjson({
                         "type": "user_injected",
                         "text": _inj["text"],
@@ -8112,6 +8407,10 @@ async def _run_agent_claimed(
                     effort_override=effort_override,
                     subagent_scope=subagent_scope,
                     fire_after_release=True,
+                    # #1421 review round 2: a continuation holds the
+                    # earlier Stop's notices in the queue (live read).
+                    hold_notices=hold_stopped_notices,
+                    hold_notices_origin=hold_stopped_origin,
                 )
                 if _lg_remaining and not cancel_ev.is_set():
                     yield _ndjson({"type": "queued_autosend", "items": _lg_remaining})
@@ -8140,7 +8439,10 @@ async def _run_agent_claimed(
         # remains belongs to the ending: natural completion and errors
         # auto-send (queued meant "this matters regardless"), a hard Stop
         # holds the queue so explicit silence wins.
-        for inj in await _take_injections(conversation_id):
+        for inj in await _take_injections(
+            conversation_id, held_stop=hold_stopped_notices,
+            held_stop_origin=hold_stopped_origin
+        ):
             yield _ndjson(
                 {
                     "type": "user_injected",
@@ -8161,6 +8463,10 @@ async def _run_agent_claimed(
             # Review round: the run still holds its claim until run_agent's
             # finally -- the stamped notices fire after the release.
             fire_after_release=True,
+            # #1421 review round 2: a continuation holds the
+            # earlier Stop's notices in the queue (live read).
+            hold_notices=hold_stopped_notices,
+            hold_notices_origin=hold_stopped_origin,
         )
         if remaining and not cancel_ev.is_set():
             yield _ndjson({"type": "queued_autosend", "items": remaining})
@@ -8228,6 +8534,10 @@ async def _run_agent_claimed(
                 # Review round: the run still holds its claim until
                 # run_agent's finally -- the stamped notices fire after.
                 fire_after_release=True,
+                # #1421 review round 2: a continuation holds the
+                # earlier Stop's notices in the queue (live read).
+                hold_notices=hold_stopped_notices,
+                hold_notices_origin=hold_stopped_origin,
             )
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})
@@ -8257,6 +8567,10 @@ async def _run_agent_claimed(
                 # Review round: the run still holds its claim until
                 # run_agent's finally -- the stamped notices fire after.
                 fire_after_release=True,
+                # #1421 review round 2: a continuation holds the
+                # earlier Stop's notices in the queue (live read).
+                hold_notices=hold_stopped_notices,
+                hold_notices_origin=hold_stopped_origin,
             )
             if remaining:
                 yield _ndjson({"type": "queued_autosend", "items": remaining})

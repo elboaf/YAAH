@@ -263,7 +263,7 @@ CREATE TABLE IF NOT EXISTS agents (
     next_fire_at TEXT,                        -- ISO local; skipped when in the past on boot
     last_fired_at TEXT,
     last_finished_at TEXT,
-    last_status TEXT,                         -- 'running' | 'ok' | 'error' | 'error_quiet' | 'busy_missed' | 'lease_missed' (toast source)
+    last_status TEXT,                         -- 'running' | 'ok' | 'error' | 'error_quiet' | 'busy_missed' | 'lease_missed' | 'gone_missed' (toast source)
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -1250,21 +1250,31 @@ async def _conversation_columns() -> set[str]:
         return {r[1] for r in await cur.fetchall()}
 
 
-async def delete_conversation(conversation_id: int) -> bool:
-    """Delete a conversation and all its messages (FK cascade)."""
-    async with open_db() as db:
-        # BEGIN IMMEDIATE only when no write transaction is already open: SQLite
-        # refuses a nested BEGIN ("cannot start a transaction within a
-        # transaction"), so callers that hold a shared transaction across the
-        # lease check and their own writes (#1389 agent-delete route) rely on
-        # their open transaction as the write lock instead.
-        if not db.in_transaction:
-            await db.execute("BEGIN IMMEDIATE")
+async def delete_conversation(
+    conversation_id: int, *, db=None
+) -> bool:
+    """Delete a conversation and all its messages (FK cascade).
+
+    ``db`` (#1397) joins a caller's OPEN transaction: the agent-delete
+    route passes its own connection with a BEGIN IMMEDIATE already held,
+    so the lease check and the DELETE land inside that caller's
+    transaction and roll back with it if anything after this point fails.
+    This function must then NOT commit - the caller owns the commit.
+    Without ``db`` the delete is standalone: own connection, own write
+    lock, own commit."""
+    if db is not None:
         await assert_no_active_remote_edit_lease(db, conversation_id)
         cur = await db.execute(
             "DELETE FROM conversations WHERE id = ?", (conversation_id,)
         )
-        await db.commit()
+        return cur.rowcount > 0
+    async with open_db() as own_db:
+        await own_db.execute("BEGIN IMMEDIATE")
+        await assert_no_active_remote_edit_lease(own_db, conversation_id)
+        cur = await own_db.execute(
+            "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        await own_db.commit()
         return cur.rowcount > 0
 
 
@@ -1313,9 +1323,43 @@ def _validate_remote_commit_rows(messages: list[dict]) -> None:
             or any(not isinstance(c, dict) for c in tool_calls)
         ):
             raise RemoteProtocolError("invalid_tool_calls", index=index)
+        # #1407 review: the persist-time repair reads
+        # tc["function"]["arguments"], so a non-object `function` (a legacy
+        # row the pre-repair commit stored verbatim, echoed back by the
+        # editor on an unrelated text change) would raise a bare
+        # AttributeError inside the repair - an internal error that rolls
+        # back the whole save instead of a client error. Reject the shape
+        # BEFORE the transaction mutates anything; malformed argument
+        # strings stay repairable (the repair handles them).
+        for tc in (tool_calls or []):
+            fn = tc.get("function")
+            if fn is not None and not isinstance(fn, dict):
+                raise RemoteProtocolError("invalid_tool_calls", index=index)
         sub = message.get("sub_agent_transcript")
         if sub is not None and not isinstance(sub, dict):
             raise RemoteProtocolError("invalid_sub_agent_transcript", index=index)
+        # #1410: the scalar columns are bound directly as SQL parameters -
+        # a dict/list value passes the JSON-column checks above, reaches
+        # the INSERT, and crashes sqlite3 with ProgrammingError (a bare 500
+        # with no machine-readable code). Same posture as #1386 for the
+        # JSON columns: reject BEFORE the transaction mutates anything.
+        # bool is a subclass of int, so duration_ms must exclude it.
+        content = message.get("content", "")
+        if not isinstance(content, str):
+            raise RemoteProtocolError("invalid_message_shape", index=index)
+        for field in ("tool_call_id", "say", "created_at"):
+            value = message.get(field)
+            if value is not None and not isinstance(value, str):
+                raise RemoteProtocolError("invalid_message_shape", index=index)
+        duration = message.get("duration_ms")
+        if duration is not None and (
+            not isinstance(duration, int)
+            or isinstance(duration, bool)
+            # SQLite only binds signed 64-bit integers; anything wider
+            # raises OverflowError at the INSERT (a bare 500).
+            or not (-(2**63) <= duration <= 2**63 - 1)
+        ):
+            raise RemoteProtocolError("invalid_message_shape", index=index)
 
 
 async def assert_no_active_remote_edit_lease(db, conversation_id: int) -> None:
@@ -1678,11 +1722,51 @@ async def _refill_remote_messages(db, host_id: str, conversation_id: str, messag
         )
 
 
-async def upsert_remote_conversation(host_id: str, conversation: dict, messages: list[dict]) -> None:
-    """Replace one cached remote transcript atomically; IDs are host-scoped."""
+# #1414 review (CodeRabbit): purge generations fence in-flight cache writers.
+# A conversations/snapshot/messages refresh holds its session across remote
+# awaits and can finish AFTER the device removal purged its cache, recreating
+# rows for a device that no longer exists. purge_remote_device_cache bumps the
+# generation inside its BEGIN IMMEDIATE; upsert_remote_conversation samples it
+# before the awaits and re-checks inside the write transaction, so a refresh
+# that started before the purge is skipped instead of orphaning rows.
+_cache_purge_generations: dict[str, int] = {}
+
+
+def get_cache_purge_generation(host_id: str) -> int:
+    """Current purge generation for one device (0 until its first purge)."""
+    return _cache_purge_generations.get(host_id, 0)
+
+
+async def upsert_remote_conversation(
+    host_id: str, conversation: dict, messages: list[dict],
+    *, purge_generation: int | None = None,
+) -> None:
+    """Replace one cached remote transcript atomically; IDs are host-scoped.
+
+    #1414 review: callers that hold a device session across remote awaits
+    # sample the purge generation BEFORE those awaits and pass it as
+    # ``purge_generation``; a refresh that started before a device removal
+    # purged its cache is fenced instead of recreating orphan rows. A
+    # caller that sampled nothing (a fresh add, a direct call) passes no
+    # token and writes with the live generation.
+    """
     cid = str(conversation["id"])
+    # Sampled BEFORE any remote await the caller may still be inside.
+    gen = (get_cache_purge_generation(host_id)
+           if purge_generation is None else purge_generation)
     async with open_db() as db:
-        await db.execute("BEGIN")
+        # BEGIN IMMEDIATE takes the write lock BEFORE the generation check
+        # (#1414 review): a deferred BEGIN does not lock, so a writer could
+        # pass the check and commit only after the purge committed. With the
+        # write lock held across the check, the purge's own BEGIN IMMEDIATE
+        # waits for this writer, and a writer that paused here waits for the
+        # purge - the check can never slip past a purge that already landed.
+        await db.execute("BEGIN IMMEDIATE")
+        # Re-checked under the write lock: a purge that landed after this
+        # writer sampled its generation is fenced.
+        if get_cache_purge_generation(host_id) != gen:
+            await db.commit()
+            return
         cur = await db.execute(
             "SELECT sync_status FROM remote_conversations WHERE host_id=? AND conversation_id=?",
             (host_id, cid),
@@ -1777,6 +1861,31 @@ async def list_remote_conversations(host_id: str) -> list[dict]:
             (host_id,),
         )
         return [dict(row) for row in await cur.fetchall()]
+
+
+async def purge_remote_device_cache(host_id: str) -> int:
+    """Drop every cached row keyed by a removed device's host_id (#1414).
+
+    Deleting the parent rows cascades to the child tables when FKs are
+    enforced (PRAGMA foreign_keys = ON per connection), but the children
+    are also deleted explicitly so the purge holds even if enforcement is
+    ever off. Returns the number of remote_conversations rows removed.
+    """
+    async with open_db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        # Fence in-flight cache writers (#1414 review): any upsert that
+        # sampled the generation before this commit is skipped when it
+        # re-checks inside its own transaction, so the purge cannot be
+        # followed by a recreated row for a removed device.
+        _cache_purge_generations[host_id] = get_cache_purge_generation(host_id) + 1
+        cur = await db.execute(
+            "DELETE FROM remote_conversations WHERE host_id=?", (host_id,)
+        )
+        removed = cur.rowcount
+        await db.execute("DELETE FROM remote_messages WHERE host_id=?", (host_id,))
+        await db.execute("DELETE FROM remote_pending_commits WHERE host_id=?", (host_id,))
+        await db.commit()
+        return removed
 
 
 def _revision_token(counter: int) -> str:
@@ -1942,9 +2051,17 @@ async def commit_remote_conversation(
     import hashlib
 
     request = {"revision": revision, "conversation": conversation, "messages": messages}
-    request_hash = hashlib.sha256(
-        json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
+    # A lone surrogate in any request string raises UnicodeEncodeError
+    # here, before open_db() - the route catches only
+    # RemoteProtocolError, so it would escape as a bare 500. Map it to
+    # invalid_message_shape. ensure_ascii=False stays: switching it would
+    # change hashes for existing requests and break replay matching.
+    try:
+        request_hash = hashlib.sha256(
+            json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+    except UnicodeEncodeError:
+        raise RemoteProtocolError("invalid_message_shape") from None
     async with open_db() as db:
         await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
@@ -2042,13 +2159,21 @@ async def commit_remote_conversation(
             # attachment chips, and the persisted say lines. JSON columns are
             # encoded like add_message encodes them; say_is_fallback collapses
             # to the add_message 1/0/None contract.
+            # #1058: the commit is a persist path too - an assistant row's
+            # tool-call arguments are repaired exactly like add_message
+            # repairs them, so a client that echoes a malformed (or empty)
+            # arguments string can never store a poisoned row that no local
+            # write can produce.
+            tool_calls = message.get("tool_calls")
+            if role == "assistant" and tool_calls:
+                tool_calls = _sanitize_tool_calls(tool_calls)
             columns = ("conversation_id, role, content, tool_calls, tool_call_id,"
                        " images, attachments, sub_agent_transcript, say,"
                        " say_is_fallback, meta, duration_ms")
             say_is_fallback = message.get("say_is_fallback")
             values = [
                 conversation_id, role, message.get("content", ""),
-                json.dumps(message["tool_calls"]) if message.get("tool_calls") is not None else None,
+                json.dumps(tool_calls) if tool_calls is not None else None,
                 message.get("tool_call_id"),
                 json.dumps(message["images"]) if message.get("images") else None,
                 json.dumps(message["attachments"]) if message.get("attachments") else None,
@@ -2678,10 +2803,93 @@ async def compare_and_set_next_fire(
         return cur.rowcount > 0
 
 
-async def delete_agent(agent_id: str) -> bool:
+async def cas_next_fire_with_status(
+    agent_id: str, expected: str | None, value: str, status_fields: dict
+) -> bool:
+    """CAS the slot AND write the run-status fields in ONE transaction.
+
+    #1426 review (atomicity): fire_agent's park advances next_fire_at and
+    then records the run's status. As two separate autocommit writes a
+    crash between them leaves the slot advanced with NO status -- the
+    missed fire has no durable evidence and the UI watcher sees the
+    previous run's status forever. One transaction makes the pair atomic:
+    either both land or neither does.
+
+    The lost-CAS behavior is preserved deliberately: a concurrent edit
+    that changed the slot first makes the CAS a no-op, but the status
+    write STILL commits (standalone) -- the row must never stay
+    last_status='running' without a run behind it. Returns True when the
+    CAS landed (slot + status committed together)."""
+    allowed = set(AGENT_FIELDS)
+    fields = {k: v for k, v in status_fields.items() if k in allowed}
+    sets = ", ".join(f"{k} = ?" for k in fields)
     async with open_db() as db:
-        cur = await db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+        cur = await db.execute(
+            "UPDATE agents SET next_fire_at = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND next_fire_at IS ?",
+            (value, agent_id, expected),
+        )
+        if cur.rowcount > 0:
+            await db.execute(
+                f"UPDATE agents SET {sets}, updated_at = datetime('now')"
+                " WHERE id = ?",
+                (*fields.values(), agent_id),
+            )
+            await db.commit()
+            return True
+        # Lost CAS: roll the slot attempt back, then commit the status
+        # write standalone so the run's status is never dropped.
+        await db.rollback()
+    async with open_db() as db:
+        await db.execute(
+            f"UPDATE agents SET {sets}, updated_at = datetime('now')"
+            " WHERE id = ?",
+            (*fields.values(), agent_id),
+        )
         await db.commit()
+    return False
+
+
+async def cas_next_fire_if(
+    agent_id: str, expected_slot: str | None, expected_stype: str,
+    expected_spec: str, value: str
+) -> bool:
+    """Write next_fire_at = value ONLY while the stored slot AND the stored
+    schedule (type + spec) still equal what a prior read saw.
+
+    #1426 review (PATCH recovery race): the handler's post-write recovery
+    re-reads the row and recomputes the slot, then writes it. An idle PATCH
+    moves next_fire_at itself, so recovery can fire with no fire at all;
+    a SECOND concurrent PATCH committing a different schedule between the
+    re-read and this write would then land the first handler's old-cadence
+    slot under the second handler's schedule -- schedule and slot disagree,
+    and ensure_scheduled preserves the wrong future slot. The WHERE clause
+    makes the write conditional on the observed row: a concurrent edit
+    lands first and this write is a no-op. Returns True when it landed."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE agents SET next_fire_at = ?, updated_at = datetime('now')"
+            " WHERE id = ? AND next_fire_at IS ?"
+            " AND schedule_type = ? AND schedule_spec = ?",
+            (value, agent_id, expected_slot, expected_stype, expected_spec),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def delete_agent(agent_id: str, *, db=None) -> bool:
+    """Delete one agent row.
+
+    ``db`` (#1397) runs the DELETE on a caller's open transaction and
+    does NOT commit - the caller owns the commit, so a later failure in
+    the caller's transaction rolls this delete back too. Without ``db``
+    the delete is standalone: own connection, own commit."""
+    if db is not None:
+        cur = await db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+        return cur.rowcount > 0
+    async with open_db() as own_db:
+        cur = await own_db.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+        await own_db.commit()
         return cur.rowcount > 0
 
 

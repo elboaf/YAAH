@@ -29,6 +29,7 @@ from datetime import datetime, timedelta
 
 from backend.agent.config import load_config, qualify_model_scope, save_config
 from backend.db.database import (
+    cas_next_fire_with_status as _db_cas_with_status,
     compare_and_set_next_fire as _db_cas_next_fire,
     get_agent,
     get_conversation_meta,
@@ -147,6 +148,62 @@ TAPE_EVENT_CAP = 400
 # functions below; nothing else about the buffer shape changes.
 _tape_buffers: dict[object, dict] = {}
 
+# #1420 (PR #1437 review round): the purge tombstone set. The delete
+# route's cancel is cooperative, so between purge and the run's own
+# unwind the live claim set still holds the deleted id - and the
+# snapshot's claim fallback would report a phantom running run on a
+# conversation whose row is already gone. The purge records the id
+# here (alongside retiring its buffer) so the snapshot can suppress
+# that fallback for exactly the unwind window. The set is what makes
+# the suppression ID-REUSE safe: `rearm_interactive_tape` clears the
+# tombstone the moment a new run claims the key, so a reused rowid's
+# new run reads as running again instead of being suppressed forever.
+# #1420 (PR #1437 review round, bounded-tombstone round 2): the tombstone
+# set became a dict id -> generation so the claim-release hook can drop
+# ONLY the purge generation the releasing run belongs to. A run stamps
+# its claim generation at the claim (run_agent's finally releases with
+# it); a purge stamps the CURRENT generation of the claim it interrupts
+# (None when unclaimed at purge time). The release hook drops the
+# tombstone only on a generation match - a purge that landed AFTER the
+# release (idle conversation, or a claim released before the purge) is
+# dropped by the purge itself (purge_conversation_state's idle drop,
+# which runs for the delete route too - cancel_live_run=True does not
+# skip it), and a purge that landed DURING a run keeps the suppression
+# for the run's whole unwind window. A reused rowid's tombstone is
+# cleared by its own rearm, so a stale generation can never suppress a
+# new run.
+_tape_purged: dict[object, int | None] = {}
+# #1420 (PR #1437 review round, bounded-tombstone correction): the
+# claim-release hook. The tombstone set is bounded ONLY by the events
+# that end a purge's suppression window: a snapshot read, a rearm on a
+# reused rowid, or the purged run's claim release. The run's own finally
+# releases the claim without consulting the tape layer, so a deleted
+# conversation whose run unwinds and is never snapshotted or reused
+# again would strand its tombstone forever - one leaked entry per
+# deleted chat with no live run left. The run's claim-release point
+# calls _tape_note_claim_released, and a purged id whose run just
+# released drops its tombstone immediately - without waiting for a
+# later snapshot. The hook fires ONLY for a purged id whose run just
+# released, so it can never shorten a live run's suppression window.
+def _tape_note_claim_released(conv_id, gen=None) -> None:
+    """The claim for conv_id was just released (the run's own finally).
+
+    PR #1437 review round (bounded tombstone, round 2): the tombstone
+    carries the generation of the claim the purge interrupted (None =
+    unclaimed at purge time). The releasing run reports the generation
+    its claim was taken under: a MATCH drops the tombstone here, at the
+    release itself, instead of waiting for a snapshot that may never
+    come. A MISMATCH (the purge landed after this run's release, or the
+    tombstone belongs to another generation) leaves it alone: an
+    after-release purge is dropped by the purge itself, and a during-run
+    purge owns the unwind window until this release. Ids that were never
+    purged are untouched; a reused rowid's tombstone was already cleared
+    by its rearm, so a release can never suppress a new run.
+    """
+    with _tape_lock:
+        if conv_id in _tape_purged and _tape_purged[conv_id] == gen:
+            del _tape_purged[conv_id]
+
 # #1182 review round 11 (CodeRabbit): guards every read-modify-write of
 # the tape buffers. The interactive writer (loop.py's tap) and the REST
 # reader (tape_snapshot) can run on DIFFERENT threads - the LAN host
@@ -258,10 +315,32 @@ def _tape_snapshot_locked(conv_id, after: int) -> dict:
     # id); a remote-qualified key has no entry there, so its running
     # truth comes from the buffer flag alone (the remote driver arms and
     # settles its own buffer).
-    locally_claimed = isinstance(conv_id, int) and agent_is_running(conv_id)
+    # #1420: a purged (deleted) conversation's id must never read as
+    # running while the cooperative cancel unwinds - the claim set
+    # legitimately still holds the id until the run's own finally
+    # releases it, so the purge tombstone suppresses the fallback for
+    # that window. rearm_interactive_tape clears the tombstone when a
+    # new run claims the key (reused-rowid safety), and the prune below
+    # drops it once the purged run has unwound - the set stays bounded
+    # to ids whose runs are still finishing.
+    purged = False
+    if conv_id in _tape_purged:
+        if not agent_is_running(conv_id):
+            # The purged run has unwound: its finally released the claim,
+            # so the suppression window is over and the tombstone is
+            # dropped (the set stays bounded to ids still unwinding).
+            _tape_purged.pop(conv_id, None)
+        else:
+            purged = True
+    locally_claimed = (
+        isinstance(conv_id, int)
+        and agent_is_running(conv_id)
+        and not purged
+    )
     if buf is None:
         # No buffer: only a claimed run (interactive or a fire about to
-        # stamp) can be running.
+        # stamp) can be running - and never for a purged id (the
+        # tombstone suppressed the claim fallback above).
         return {"running": locally_claimed, "offset": after, "events": []}
     return {
         # The buffer flag is authoritative while its owner runs (the
@@ -353,6 +432,11 @@ def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
             "running": True, "events": [], "owner": "interactive",
         }
         _tape_buffers[conv_id] = armed
+        # #1420: arming the tape IS the id being claimed again - a new
+        # run on a reused rowid must read as running (the snapshot's
+        # purged suppression only ever covers the purged run's own
+        # unwind window, and ends here).
+        _tape_purged.pop(conv_id, None)
         return armed
 
 
@@ -361,9 +445,50 @@ def purge_conversation_tape(conv_id) -> None:
     """Drop this conversation's catch-up buffer after the conversation row
     was deleted (#1361): the buffer is keyed by conversation id and never
     purged on the delete path, so a reused rowid would resurrect a deleted
-    chat's stale events. Locked like every other buffer mutation."""
+    chat's stale events. Locked like every other buffer mutation.
+
+    #1420: settle a LIVE, unsettled buffer before popping it. The delete
+    route's cancel is cooperative - between the purge and the run's own
+    unwind the live claim set still holds the id, so a bare pop left the
+    tape layer unable to answer for the conversation: the snapshot's
+    buffer-side running flag (the only one this layer owns) was destroyed
+    by the pop while the claim set kept reading `running: True` - a
+    phantom running run on a deleted chat, for however long the run's
+    current step runs. Retirement (running False + settled True, the
+    #1182 shape) makes the drop honest: the tape layer no longer
+    contradicts the claim set, whose lifecycle stays owned by the run's
+    own finally. The claim set is NOT touched here - it is the run's
+    registry, not the tape layer's.
+
+    PR #1437 review round: the retirement alone does not reach the
+    PUBLIC snapshot - the pop then leaves `_tape_snapshot_locked` on its
+    no-buffer branch, which reads `running` straight off the claim set
+    (the phantom the issue describes, still True through the unwind
+    window). The purge therefore also tombstones the id in
+    `_tape_purged`, and the snapshot suppresses the claim fallback for
+    a purged id. `rearm_interactive_tape` clears the tombstone, so the
+    suppression covers exactly the purged run's unwind window and never
+    a reused rowid's new run.
+    The tombstone is bounded by three release events: a snapshot
+    read after the run unwinds, a rearm on a reused rowid, and - so
+    an unwind with no later snapshot or reuse cannot strand it - the
+    purged run's own claim release (_tape_note_claim_released, called
+    from the run's finally in loop.py).
+
+    The settle is a no-op in every other shape: a settled buffer is
+    already retired, and a buffer with no live run is not running."""
     with _tape_lock:
+        buf = _tape_buffers.get(conv_id)
+        if buf is not None and buf.get("running") and not buf.get("settled"):
+            buf["running"] = False
+            buf["settled"] = True
         _tape_buffers.pop(conv_id, None)
+        # #1420 (round 2): stamp the generation of the claim this purge
+        # interrupts - the gen the unwinding run's release will report
+        # (None = unclaimed at purge time; the purge's own idle branch
+        # in purge_conversation_state drops the tombstone then).
+        from backend.agent.loop import current_run_generation
+        _tape_purged[conv_id] = current_run_generation(conv_id)
 
 
 def mark_persisted_text(conv_id, row_id: int) -> None:
@@ -446,14 +571,23 @@ def _tape_append(conv_id, event: dict, expected: dict | None = None) -> bool:
     # takes the hub's own lock; no ordering hazard, and the note is a
     # catch-up aid that must never hold the tape lock across modules).
     with _tape_lock:
-        buf = _tape_buffers.setdefault(
-            conv_id, {"seq": 0, "running": False, "events": []}
-        )
-        if expected is not None and buf is not expected:
-            # The caller's buffer was REPLACED after it stamped (an
-            # interactive run rearmed over a scheduled stamp): this event
-            # belongs to a tape the caller no longer owns.
-            return False
+        # PR #1437 review round: the identity check runs BEFORE any entry
+        # is created. A late event from a purged run (the delete landed
+        # mid-unwind) used to go through `setdefault` first, recreating an
+        # empty buffer that nothing would ever remove - one leaked dict
+        # per deleted conversation that received a late event.
+        buf = _tape_buffers.get(conv_id)
+        if expected is not None:
+            if buf is not expected:
+                # The caller's buffer was REPLACED or POPPED after it
+                # stamped (an interactive run rearmed over a scheduled
+                # stamp, or the conversation was purged): this event
+                # belongs to a tape the caller no longer owns - drop it
+                # without touching the map.
+                return False
+        elif buf is None:
+            buf = {"seq": 0, "running": False, "events": []}
+            _tape_buffers[conv_id] = buf
         # #1182 review round 14: the event carries its sequence on the
         # wire - the client's catch-up drain records each drained
         # event's sequence into its delivered-sequence dedup state, so
@@ -629,6 +763,10 @@ async def fire_agent(
     # _run_and_settle) -- a claim race landing during fire_agent's awaits
     # is recorded here and answered as "busy" below.
     late_busy: list[bool] = [False]
+    # #1402: the late conversation-gone flag -- a mid-race deletion of the
+    # pinned chat (the settle's conversation_gone refusal) is answered
+    # "gone", the honest verdict fire_agent's pre-check already uses.
+    late_gone: list[bool] = [False]
     # #1116: the fire path reads only workspace + existence - narrow read.
     conv = await get_conversation_meta(conv_id) if conv_id else None
     if conv is None:
@@ -636,11 +774,24 @@ async def fire_agent(
         await _patch(aid, enabled=False, last_status="error",
                            last_finished_at=datetime.now().isoformat(timespec="seconds"))
         _retry_state.pop(aid, None)
+        # #1427 review round 2: NO sweep here, ever. A fire owns its
+        # marker from the set_run_marker stamp BELOW -- before it claims
+        # the conversation -- and ownership can continue after the claim
+        # releases, so a marker with no live claim can still be owned.
+        # An early sweep raced a fire that stamped between the meta read
+        # above and this return (the claim check cannot see a fire that
+        # has not claimed yet). The owning fire's settle path clears its
+        # marker by identity; the boot roll-forward owns truly stale
+        # markers, not a later fire's pre-check.
         return "gone"
     if not agent.get("enabled") and not one_shot:
         # Defense in depth: the tick already skips disabled agents, but a
         # run-now on a paused agent must not start (or resurrect a past slot)
         # either. Any stale next_fire_at stays stale until the agent resumes.
+        # #1427 review round 2: NO sweep here, ever -- same contract as
+        # the gone return above: a fire owns its marker before the claim,
+        # and ownership can outlive the claim, so a later fire cannot tell
+        # an owned marker from a leak. The owner settles it by identity.
         return "disabled"
     parked = one_shot
     if loop_mod.agent_is_running(conv_id):
@@ -653,6 +804,14 @@ async def fire_agent(
                 next_fire_at=(datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS))
                 .isoformat(timespec="seconds"),
             )
+        # #1427 review (Major): NO sweep here. The busy pre-check proves a
+        # live run owns the conversation, so any marker present belongs to
+        # that run or a fire still winding down on it -- the ownership is
+        # indistinguishable from a leak at this point, and an unguarded
+        # clear loses the busy-edit settlement signal when the claim
+        # releases between a PATCH's write and settlement consuming the
+        # stash. The marker stays; the owning fire's settle path clears it
+        # by identity.
         return "busy"
 
     now = datetime.now()
@@ -686,16 +845,68 @@ async def fire_agent(
                 agent["schedule_type"], agent["schedule_spec"], now
             ).isoformat(timespec="seconds")
         )
-    await _patch(aid, **fire_fields)
-    if state is not None and "next_fire_at" in fire_fields:
+    parked_slot = fire_fields.get("next_fire_at")
+    if parked_slot is not None:
+        # #1426: the park write is a compare-and-set on the slot this fire's
+        # row read saw. A schedule edit (the PATCH handler's idle recompute)
+        # committing between that read and this write owns a fresh slot; the
+        # WHERE clause makes the fire's stale park a no-op instead of
+        # re-timing the row from the OLD schedule. When the park DOES land,
+        # the slot's movement away from the handler's entry read is visible
+        # to the PATCH handler's post-write recovery -- even for a fire that
+        # stamps AND settles inside the handler, a shape the marker check
+        # alone cannot see (its stamp returns to None).
+        # The caller's dict is a pre-fire row read: a caller that never
+        # stored next_fire_at (run-now tests, manual fire_agent calls)
+        # carries None, which no stored row matches -- the CAS would drop
+        # the park for every row that HAS a slot. Fall back to a fresh
+        # row read so the expected value is what the database actually
+        # holds; the CAS still loses to any edit that commits in between,
+        # which is exactly #1426's window.
+        expected_slot = agent.get("next_fire_at")
+        if expected_slot is None:
+            fresh_row = await get_agent(aid)
+            expected_slot = (fresh_row or {}).get("next_fire_at")
+        # #1426 review (atomicity): the slot CAS and the run-status write
+        # commit in ONE transaction -- as two autocommit writes a crash
+        # between them leaves the slot advanced with no status (the missed
+        # fire has no durable evidence). A lost CAS still writes the status
+        # standalone: the row never stays last_status='running' without a
+        # run behind it, and the concurrent edit's slot survives.
+        landed = await _db_cas_with_status(
+            aid, expected_slot, parked_slot,
+            {"last_fired_at": fire_fields["last_fired_at"],
+             "last_status": fire_fields["last_status"]},
+        )
+        if not landed:
+            log.info(
+                "agent %s fire park aborted: slot moved between read and "
+                "write (concurrent schedule edit?)", aid,
+            )
+    else:
+        # #1427 review round 2: the awaits below sit between
+        # the stamp and the settle task: a cancellation here
+        # must drop this fire's marker by identity before
+        # propagating -- no settle task exists yet to run
+        # its own clears.
+        try:
+            await _patch(aid, **fire_fields)
+        except BaseException:
+            clear_run_marker(aid, marker_token)
+            raise
+    if state is not None and parked_slot is not None:
         # #1373 review: remember the slot THIS fire parked, so the miss
         # settle can postpone only while the stored slot is still it (a
         # schedule edit that committed during the race must survive).
-        state["parked_slot"] = fire_fields["next_fire_at"]
+        state["parked_slot"] = parked_slot
 
     # Effective prompt (issue #41): the user's prompt verbatim + standing
     # instructions. No auto-prepended context, no template variables.
-    instructions = await list_instructions(aid)
+    try:
+        instructions = await list_instructions(aid)
+    except BaseException:
+        clear_run_marker(aid, marker_token)
+        raise
     prompt = agent["prompt"]
     if instructions:
         lines = "\n".join(f"- {i['content']}" for i in instructions)
@@ -729,34 +940,74 @@ async def fire_agent(
     # never a later fire's.
     claim_verdict = asyncio.Event()
     claim_late = asyncio.Event()
-    task = asyncio.create_task(
-        _run_and_settle(
-            aid,
-            conv_id,
-            prompt,
-            conv.get("workspace") or "",
-            # #132: qualify a legacy bare id at the fire site too -- the
-            # repair pass normally handles old rows at boot, but a boot
-            # where providers were unreachable retries NEXT boot; a fire
-            # in that window must not drift to ambient active_provider.
-            qualify_model_scope(agent.get("model") or ""),
-            agent.get("effort") or "",
-            one_shot=one_shot,
-            # #383: fire through the agent's own sub-agent pin (qualified
-            # like model -- same #132 bare-id reasoning as above).
-            subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
-            # #1378 review (race round 2): the fire's run marker token.
-            run_token=marker_token,
-            # #1376 review round: the late-busy flag (see _run_and_settle).
-            late_busy=late_busy,
-            # #1376 review round (round 3): the claim verdict signal.
-            claim_verdict=claim_verdict,
-            # #1376 review round 4: the post-timeout refusal signal.
-            claim_late=claim_late,
+    # #1427 review (Major): the stamp-to-task gap. Between set_run_marker
+    # above and the settle task below, fire_agent awaits (_patch, the
+    # instruction list read). A cancellation landing in THAT window never
+    # reaches _run_and_settle -- its #1398 CancelledError handler is not
+    # installed yet -- so this fire's marker would leak forever. The task
+    # creation itself can also raise (loop closed at shutdown). The sweep
+    # is identity-guarded: a newer fire's marker (stamped after ours in
+    # the same window) survives.
+    try:
+        task = asyncio.create_task(
+            _run_and_settle(
+                aid,
+                conv_id,
+                prompt,
+                conv.get("workspace") or "",
+                # #132: qualify a legacy bare id at the fire site too -- the
+                # repair pass normally handles old rows at boot, but a boot
+                # where providers were unreachable retries NEXT boot; a fire
+                # in that window must not drift to ambient active_provider.
+                qualify_model_scope(agent.get("model") or ""),
+                agent.get("effort") or "",
+                one_shot=one_shot,
+                # #383: fire through the agent's own sub-agent pin (qualified
+                # like model -- same #132 bare-id reasoning as above).
+                subagent_model=qualify_model_scope(agent.get("subagent_model") or ""),
+                # #1378 review (race round 2): the fire's run marker token.
+                run_token=marker_token,
+                # #1376 review round: the late-busy flag (see _run_and_settle).
+                late_busy=late_busy,
+                # #1402: the late conversation-gone flag (see _run_and_settle).
+                late_gone=late_gone,
+                # #1376 review round (round 3): the claim verdict signal.
+                claim_verdict=claim_verdict,
+                # #1376 review round 4: the post-timeout refusal signal.
+                claim_late=claim_late,
+            )
         )
-    )
+    except BaseException:
+        # The settle task never exists to clear the marker: drop it by
+        # identity before propagating.
+        clear_run_marker(aid, marker_token)
+        raise
     _fire_tasks.add(task)
-    task.add_done_callback(_fire_tasks.discard)
+
+    # #1427 review round 2: the pre-start cancellation sweep. A
+    # cancellation landing BEFORE the settle coroutine's first step never
+    # reaches its #1398 CancelledError handler (the handler lives inside
+    # the coroutine body), and a settle that already cleared its marker
+    # cannot be undone -- the task's done-callback runs exactly once,
+    # after the coroutine unwinds (however it ended), and drops this
+    # fire's marker by identity: only THIS fire's token pops, a newer
+    # fire's marker survives. On the normal settle path the clear is
+    # already done and this is a no-op.
+    def _on_fire_done(t: "asyncio.Task", _aid: str = aid,
+                      _token: str = marker_token) -> None:
+        # #1376 bookkeeping: retrieve the outcome (a cancelled task
+        # raises here -- swallowed: the settle path already handled it).
+        with contextlib.suppress(BaseException):
+            t.result()
+        clear_run_marker(_aid, _token)
+        # #1376 bookkeeping: drop this task from the keep-alive set. The
+        # callback runs via call_soon AFTER the task is done; a waiter
+        # that polls task.done() can otherwise see the task done while
+        # it is still in _fire_tasks (the stale-entry race the
+        # _fire_tasks-based tests hit).
+        _fire_tasks.discard(t)
+
+    task.add_done_callback(_on_fire_done)
     try:
         await asyncio.wait_for(claim_verdict.wait(), timeout=claim_wait)
     except asyncio.TimeoutError:
@@ -771,8 +1022,12 @@ async def fire_agent(
                                        timeout=late_wait)
             except asyncio.TimeoutError:
                 return "started"
+            if late_gone[0]:
+                return "gone"
             return "busy" if late_busy[0] else "started"
         return "started"
+    if late_gone[0]:
+        return "gone"
     if late_busy[0]:
         return "busy"
     return "started"
@@ -810,6 +1065,10 @@ def _settle_source(ok: bool, error_text: str) -> str:
 def _signal_late_refusal(
     claim_late: "asyncio.Event | None",
     late_busy: list[bool] | None,
+    # #1402: a mid-race conversation-gone refusal wakes the caller's
+    # waiter with "gone" instead of "busy" (the honest verdict the
+    # pre-check's conversation-gone path already uses).
+    late_gone: list[bool] | None = None,
 ) -> None:
     """#1376 review round 5: wake fire_agent's post-timeout waiter.
 
@@ -824,6 +1083,8 @@ def _signal_late_refusal(
     """
     if claim_late is not None:
         claim_late.set()
+    if late_gone is not None:
+        late_gone[0] = True
     if late_busy is not None:
         late_busy[0] = True
 
@@ -846,6 +1107,9 @@ async def _run_and_settle(
     # written by reference so the fire's return sees the claim race's
     # refusal and can answer "busy" instead of "started").
     late_busy: list[bool] | None = None,
+    # #1402: fire_agent's late conversation-gone flag (a one-element list,
+    # written by reference so a mid-race deletion is answered "gone").
+    late_gone: list[bool] | None = None,
     # #1376 review round (round 3): fire_agent's claim-verdict signal --
     # forwarded to run_agent's #1229 claim_verdict so the fire's bounded
     # wait wakes exactly when the claim verdict is final (refused or
@@ -874,6 +1138,13 @@ async def _run_and_settle(
     # event is fatal=False with no run-level verdict), so only the status
     # vocabulary changes on that path.
     lease_refused = False
+    # #1402: the conversation-gone refusal kind is carried separately too.
+    # The conversation row was deleted between fire_agent's meta pre-check
+    # and the settle's claim (#1361's refusal shape, kind="conversation_gone",
+    # fatal=False) -- the run never started, but unlike the busy and lease
+    # races there is no slot worth retrying: the agent's pinned chat is
+    # gone, and fire_agent's next tick disables the agent anyway.
+    conv_gone = False
     # Reserve the fire's buffer without disturbing a concurrent interactive
     # claim. run_agent writes after claiming; only this fire settles it.
     own_buf: dict | None = None
@@ -939,6 +1210,8 @@ async def _run_and_settle(
                 # past busy_timeout) must still wake the waiter: the
                 # refusal already happened, and the caller's honest
                 # verdict does not depend on the row write succeeding.
+                # #1402: late_gone deliberately NOT passed -- a busy race
+                # is not a deletion; the caller answers "busy".
                 _signal_late_refusal(claim_late, late_busy)
             elif event.get("kind") == "claim_refused":
                 # #1376 review round: the remote-edit lease refused the
@@ -953,7 +1226,23 @@ async def _run_and_settle(
                 if late_busy is not None:
                     late_busy[0] = True
                 # Round 5: signal at observation time (see the busy branch).
+                # #1402: late_gone deliberately NOT passed -- a lease
+                # refusal is not a deletion; the caller answers "busy".
                 _signal_late_refusal(claim_late, late_busy)
+            elif event.get("kind") == "conversation_gone":
+                # #1402: the conversation was deleted between fire_agent's
+                # meta pre-check and the settle's claim (#1361's refusal
+                # shape). Same discipline as the other refusals: the run
+                # never started, so it must not settle as success. Carried
+                # to fire_agent's caller like the busy race -- a late
+                # deletion is answered "gone", the honest verdict the
+                # pre-check's conversation-gone path already uses.
+                missed = True
+                conv_gone = True
+                # Signal at observation time (see the busy branch) -- the
+                # gone flag rides the call and late_busy stays None, so
+                # the caller's waiter wakes with "gone", not "busy".
+                _signal_late_refusal(claim_late, None, late_gone)
     except asyncio.CancelledError:
         # #1398: a cooperatively cancelled fire (pause or delete landing
         # mid-run) never reaches ANY settlement path below - every
@@ -1003,57 +1292,109 @@ async def _run_and_settle(
         # re-time the edited schedule. updated_at is not a revision column
         # (second resolution, bumped by every merge-write), so the slot
         # value itself is the compare-and-set token.
-        miss_fields = {
-            "last_finished_at": datetime.now().isoformat(timespec="seconds"),
-            # #1376 review round: the lease-refusal variant settles with
-            # its own vocabulary so a lease refusal is distinguishable
-            # from an interactive busy race in the row and the log.
-            "last_status": "lease_missed" if lease_refused else "busy_missed",
-        }
-        row = await get_agent(aid)
-        state = _retry_state.get(aid)
-        parked_slot = (state or {}).get("parked_slot")
-        stored = (row or {}).get("next_fire_at")
-        # #1373 review (round 2): the read above only DECIDES the branch --
-        # a schedule edit can commit between this read and the write, so
-        # the postpone itself goes through an atomic compare-and-set
-        # (WHERE next_fire_at IS the parked slot). The stale-write window
-        # is closed at the database, not at the read.
-        postpone_to = None
-        if not one_shot and parked_slot and stored == parked_slot:
-            postpone_to = (
-                datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
-            ).isoformat(timespec="seconds")
-        postponed = False
-        if postpone_to is not None:
-            postponed = await _db_cas_next_fire(aid, parked_slot, postpone_to)
-        if postponed:
-            reason = "slot still the parked one"
-        elif one_shot:
-            reason = "one-shot (#199)"
-        elif not parked_slot:
-            reason = "slot untracked"
-        elif postpone_to is None:
-            reason = "slot changed mid-race (schedule edit?)"
-        else:
-            reason = "slot changed between read and CAS (schedule edit?)"
-        log.info(
-            "agent %s fire missed (%s); %s",
-            aid,
-            "remote edit lease held (claim_refused mid-race)"
-            if lease_refused else "conversation claimed mid-race",
-            f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
-            else f"slot not postponed ({reason})",
-        )
-        # Status + finish-time settle unconditionally; the slot only moves
-        # through the CAS above, so an edit that commits in between wins.
-        await _patch(aid, **miss_fields)
-        # #1376 review round 5: the late signal moved UP to the refusal
-        # branches -- it must not ride on the settlement writes below.
-        # #1378 review (race round 2): a missed fire never ran, so its row
-        # marker (if this fire stamped one) is dropped by identity -- a
-        # newer fire's marker must survive.
-        clear_run_marker(aid, run_token)
+        # #1402 review (round 2): the WHOLE miss settlement sits in one
+        # try/finally with the marker clear in the finally -- not just the
+        # status write. The row read (get_agent) and the postpone CAS run
+        # before the settle write, so an exception from EITHER of those
+        # (SQLite locked past busy_timeout, a corrupt row read) previously
+        # escaped and leaked THIS fire's token, permanently freezing the
+        # PATCH handler's idle guards (`marker_now is None`) on a row
+        # whose fire has already exited. The late signal already moved UP
+        # to the refusal branches, so it never rides on these writes
+        # anyway.
+        try:
+
+            miss_fields = {
+                "last_finished_at": datetime.now().isoformat(timespec="seconds"),
+                # #1376 review round: the lease-refusal variant settles with
+                # its own vocabulary so a lease refusal is distinguishable
+                # from an interactive busy race in the row and the log.
+                # #1402: the conversation-gone variant carries its own too --
+                # a deleted chat is a third miss shape, not a retryable race.
+                "last_status": ("gone_missed" if conv_gone
+                                else "lease_missed" if lease_refused
+                                else "busy_missed"),
+            }
+            row = await get_agent(aid)
+            state = _retry_state.get(aid)
+            parked_slot = (state or {}).get("parked_slot")
+            stored = (row or {}).get("next_fire_at")
+            # #1373 review (round 2): the read above only DECIDES the branch --
+            # a schedule edit can commit between this read and the write, so
+            # the postpone itself goes through an atomic compare-and-set
+            # (WHERE next_fire_at IS the parked slot). The stale-write window
+            # is closed at the database, not at the read.
+            postpone_to = None
+            # #1402: a conversation-gone miss NEVER postpones -- there is no
+            # slot worth retrying for a deleted chat. The agent stays
+            # enabled=1 with a NULL conversation_id until its parked slot next
+            # comes due: _tick only fires due agents, and that due fire's
+            # conversation-gone pre-check then disables it. A run-now on the
+            # stale row also answers 409 "gone" and disables the agent. The
+            # slot stays exactly as it is; that disable path owns it.
+            if not one_shot and not conv_gone and parked_slot and stored == parked_slot:
+                postpone_to = (
+                    datetime.now() + timedelta(seconds=BUSY_RETRY_SECONDS)
+                ).isoformat(timespec="seconds")
+            postponed = False
+            if postpone_to is not None:
+                postponed = await _db_cas_next_fire(aid, parked_slot, postpone_to)
+            if postponed:
+                reason = "slot still the parked one"
+            elif conv_gone:
+                # #1402: honest wording -- nothing is owed to a deleted chat's
+                # schedule; the tick's disable path owns the row from here.
+                reason = "conversation gone (#1402) - no slot to retry"
+            elif one_shot:
+                reason = "one-shot (#199)"
+            elif not parked_slot:
+                reason = "slot untracked"
+            elif postpone_to is None:
+                reason = "slot changed mid-race (schedule edit?)"
+            else:
+                reason = "slot changed between read and CAS (schedule edit?)"
+            log.info(
+                "agent %s fire missed (%s); %s",
+                aid,
+                ("conversation deleted mid-race (conversation_gone)" if conv_gone
+                 else "remote edit lease held (claim_refused mid-race)"
+                 if lease_refused else "conversation claimed mid-race"),
+                f"postponed {BUSY_RETRY_SECONDS}s ({reason})" if postponed
+                else f"slot not postponed ({reason})",
+            )
+            # Status + finish-time settle unconditionally; the slot only moves
+            # through the CAS above, so an edit that commits in between wins.
+            # #1402 review: the settlement writes sit in try/finally with the
+            # marker clear in the finally -- a _patch that raises (SQLite
+            # locked past busy_timeout) must still release THIS fire's token
+            # by identity: a leaked marker permanently freezes the PATCH
+            # handler's idle guards (`marker_now is None`) on a row whose fire
+            # has already exited. The late signal already moved UP to the
+            # refusal branches, so it never rides on these writes anyway.
+            await _patch(aid, **miss_fields)
+            # #1402 review: resolve or retire the busy-edit stash a
+            # schedule PATCH delegated to this fire. The row's schedule
+            # columns hold the EDITED schedule (the PATCH committed the
+            # definition and left the recompute to the marker-owning
+            # fire), so a stale edit must be applied through
+            # _ensure_future_slot's CAS-guarded roll instead of dropped:
+            # otherwise the agent list shows the old next-fire time beside
+            # the newly saved schedule, and automatic disable can wait
+            # for that old slot. A gone miss retires the slot's future
+            # (the disable path owns the row), but the edited schedule is
+            # still the stored one -- consuming the stash keeps the row
+            # self-consistent. Non-gone misses keep their postpone CAS
+            # above; _ensure_future_slot only rolls when overdue or the
+            # stored schedule is stale-edit shaped, so the two writes
+            # cannot fight (the CAS keeps whichever landed first).
+            if conv_gone:
+                await _ensure_future_slot(aid, run_token)
+
+        finally:
+            # #1378 review (race round 2): a missed fire never ran, so its
+            # row marker (if this fire stamped one) is dropped by identity
+            # -- a newer fire's marker must survive.
+            clear_run_marker(aid, run_token)
         return
 
     if one_shot:

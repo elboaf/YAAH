@@ -3337,6 +3337,14 @@ export function RemoteTranscriptDialog({
     if (!token) return
     const renew = () => {
       void renewRemoteDeviceLease(hostId, conversationId, token).catch((error) => {
+        // #1409 review (Major): clearing the held token disarms the interval,
+        // but a renewal request already IN FLIGHT when the token was released
+        // (e.g. the failed-commit settlement cleared it) can still reject
+        // afterwards. The teardown must not fire for a stale rejection:
+        // holdLease(null) cleared the ref synchronously, so comparing the ref
+        // against this request's token drops the late rejection instead of
+        // wiping a draft that was deliberately retained.
+        if (leaseTokenRef.current !== token) return
         setLeaseToken(null)
         setEditing(false)
         setDraftMessages(null)
@@ -3421,8 +3429,38 @@ export function RemoteTranscriptDialog({
   }
 
   const saveEditing = async () => {
-    if (!leaseToken || !revision || !draftMessages) return
-    const token = leaseToken
+    // #1409 review (Major): after a failed commit the settlement clears the
+    // held token but RETAINS edit mode and the draft (the pending-commit
+    // message promises a retry path). Reaching Save changes with no token is
+    // that retry: acquire a fresh lease and save the retained edits, instead
+    // of returning silently. If the revision moved while the draft was
+    // pending, preserve the draft and surface the conflict - never commit
+    // against a stale revision. Cancel edit stays the explicit discard path.
+    if (!revision || !draftMessages) return
+    let token = leaseToken
+    if (!token) {
+      savingRef.current = true
+      setBusy(true)
+      setSyncMessage(null)
+      try {
+        const snapshot = await getRemoteDeviceSnapshot(hostId, conversationId)
+        if (snapshot.revision !== revision) {
+          throw new Error('the device changed since these edits - cancel and re-edit to reload its latest version')
+        }
+        const lease = await acquireRemoteDeviceLease(hostId, conversationId, snapshot.revision, `yaah-${Date.now()}`)
+        if (!mountedRef.current) {
+          void releaseRemoteDeviceLease(hostId, conversationId, lease.lease_token).catch(() => {})
+          return
+        }
+        holdLease(lease.lease_token)
+        token = lease.lease_token
+      } catch (error) {
+        setSyncMessage(`Could not acquire edit lease for retry: ${errorMessage(error)}`)
+        savingRef.current = false
+        setBusy(false)
+        return
+      }
+    }
     savingRef.current = true
     // #1395 review (Major, follow-up): the save-owned renewal loop covers
     // the whole save window, mounted or not - an unmount mid-save hands the
@@ -3503,6 +3541,16 @@ export function RemoteTranscriptDialog({
       // host-local writes until expiry: the unmount cleanup has already
       // skipped it once for the in-flight save, and this is the settlement.
       void releaseRemoteDeviceLease(hostId, conversationId, token).catch(() => {})
+      // #1409: release the component's held token too, not just the host's
+      // lease row. The renewal effect keys on leaseToken state: a token
+      // left held after the failure kept the 45s interval armed on the dead
+      // token, and the host's next rejection tore down edit mode and wiped
+      // the pending message 45s later - the teardown this message promises
+      // will not happen. Clearing the state disarms the interval AND the
+      // unmount cleanup (which compares leaseTokenRef), so the release
+      // above stays the single settlement. The draft, edit mode, and this
+      // message stay: retry re-acquires via Edit, Cancel exits cleanly.
+      holdLease(null)
       setSyncMessage(`Changes remain pending locally. Retry sync when the device reconnects: ${errorMessage(error)}`)
       void syncPendingRemoteDeviceCommits(hostId, conversationId).catch(() => {})
       // The failed commit never landed: the held token is dead weight and

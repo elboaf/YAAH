@@ -732,6 +732,8 @@ from backend.db.database import (
     release_remote_edit_lease,
     get_remote_conversation_snapshot,
     commit_remote_conversation,
+    get_cache_purge_generation,
+    purge_remote_device_cache,
     pending_remote_commits,
     queue_remote_commit,
     acknowledge_remote_commit,
@@ -2610,6 +2612,7 @@ from backend.db.database import (
     list_agents_for_conversation,
     list_agents as db_list_agents,
     list_instructions,
+    cas_next_fire_if,
     update_agent as db_update_agent,
     update_conversation,
     update_instruction,
@@ -3128,6 +3131,11 @@ async def api_agents_update(agent_id: str, request: Request):
     # not run against it. updated_at (the old epoch) has second resolution
     # and cannot see a same-second fire; the marker can.
     marker_at_entry = scheduler_mod.run_marker(agent_id)
+    # #1426: the schedule slot captured at entry. A fire that stamps AND
+    # settles inside this handler's awaits is invisible to the marker check
+    # (its stamp returns to None); the slot's own movement is the second,
+    # independent signal the post-write recovery checks.
+    slot_at_entry = existing.get("next_fire_at")
     # #1139: the retired knobs are rejected by extra="forbid" at the parse
     # above (mapped to a 400); a full-record replace leaves their stored
     # (dead) columns untouched.
@@ -3211,6 +3219,27 @@ async def api_agents_update(agent_id: str, request: Request):
     # and skip the recompute + retry-state clear (the fire owns them).
     fresh = await db_get_agent(agent_id)
     marker_now = scheduler_mod.run_marker(agent_id)
+    # #1426: the slot's own movement is the second signal. A fire that
+    # stamped AND settled inside this handler's awaits returns the marker
+    # to None -- marker_now == marker_at_entry, and the marker check alone
+    # cannot see it. The fire's park write moves next_fire_at away from
+    # what this handler's entry read saw (and, with #1426's CAS-guarded
+    # park, never over the handler's own idle recompute -- a CAS abort
+    # leaves the slot AT the handler's recompute, so the movement check
+    # below stays quiet and the recompute wins, which is correct).
+    slot_now = (fresh or {}).get("next_fire_at")
+    # #1426 review (marker-owning settle): the movement signal counts ONLY
+    # when NO marker is up. A marker present NOW is a fire's settlement in
+    # progress (it stamped during this handler's awaits, or entered before
+    # it): its retry-park write (`_patch(next_fire_at=retry_at)`) commits
+    # BEFORE `clear_run_marker` runs, so a rename-only PATCH reading the
+    # row in that await window sees the moved retry slot with
+    # marker_now == marker_at_entry -- fire_moved_slot alone would let the
+    # handler's recovery replace the retry slot with the regular schedule
+    # slot (losing the retry, keeping _retry_state). With marker_now up,
+    # the fire's settle path owns the slot from here; the marker-changed
+    # signal below stays unchanged.
+    fire_moved_slot = slot_now != slot_at_entry and marker_now is None
     fire_mid_handler = (
         marker_now is not None and marker_now != marker_at_entry
     )
@@ -3225,21 +3254,33 @@ async def api_agents_update(agent_id: str, request: Request):
             scheduler_mod.record_busy_schedule_edit(agent_id, stype, spec)
     elif (
         fresh is not None
-        and marker_now != marker_at_entry
+        and (marker_now != marker_at_entry or fire_moved_slot)
         and not (conv_id and agent_is_running(conv_id))
     ):
-        # No fire owns the row now, but the marker moved during the
-        # handler (a fire stamped AND settled within it): the settle's roll
-        # already applied the stored schedule -- recompute from the FRESH
-        # row so this handler's write cannot re-time it from the stale one.
+        # No fire owns the row now, but the row moved during the handler
+        # (a fire stamped AND settled within it, or a fire that only
+        # parked: its marker is gone but its slot write is visible). The
+        # settle's roll already applied the stored schedule -- recompute
+        # from the FRESH row so this handler's write cannot re-time it
+        # from the stale one.
         stype_f = fresh.get("schedule_type") or "interval"
         spec_f = fresh.get("schedule_spec") or "{}"
-        await db_update_agent(agent_id, {
-            "next_fire_at": scheduler_mod.compute_next_fire(
-                stype_f, spec_f
-            ).isoformat(timespec="seconds"),
-        })
-        record = await db_get_agent(agent_id) or record
+        # #1426 review (recovery race): the write is conditional on the
+        # observed row -- an idle PATCH moves next_fire_at itself, so
+        # recovery can fire with no fire at all, and a SECOND concurrent
+        # PATCH committing a different schedule between this re-read and
+        # the write below would get this handler's old-cadence slot landed
+        # under its newer schedule. The WHERE clause compares the slot AND
+        # the schedule this read saw; a concurrent edit lands first and
+        # this write is a no-op (it owns the row from there).
+        landed = await cas_next_fire_if(
+            agent_id, slot_now, stype_f, spec_f,
+            scheduler_mod.compute_next_fire(stype_f, spec_f).isoformat(
+                timespec="seconds"
+            ),
+        )
+        if landed:
+            record = await db_get_agent(agent_id) or record
     # A schedule edit invalidates any parked retry state: the state's
     # scheduled_next belongs to the OLD schedule, and its presence would
     # make the next due tick re-enter as a retry (is_retry=True) and write
@@ -3282,23 +3323,23 @@ async def api_agents_remove(agent_id: str):
     # #1389 (review round): a held remote-edit lease must block the WHOLE
     # delete, so the lease check and both deletes share ONE transaction -
     # the refusal happens at the removal boundary, before any agent row or
-    # scheduler state is touched. Without the shared transaction, a lease
-    # granted between a separate pre-check and delete_conversation's own
-    # write lock would leave the agent row already committed: an orphaned
-    # conversation, a retry-DELETE that 404s, and no route-level cleanup
-    # path. delete_conversation's inner check is belt-and-suspenders; its
-    # BEGIN IMMEDIATE skips when a write transaction is already open, so
-    # this open transaction carries the write lock for both deletes. The
-    # error mapping lives OUTSIDE the transaction: open_db rolls back and
-    # re-raises on any exception, so a raw RemoteProtocolError escaping the
-    # with-block would bypass _remote_protocol_error and surface as a bare
-    # 500 (the exact pre-#1389 failure shape). Retry-state clearing follows
-    # the agent row: a lease refusal raises BEFORE db_delete_agent and
-    # deliberately PRESERVES the parked retry state (#1389), but once the
-    # agent row is gone a raised delete must still clear it (#1363) - a
-    # leftover entry would make a later due tick treat the retry as a
-    # fresh fire.
-    _agent_row_gone = False
+    # scheduler state is touched. #1397 made that transaction REAL: the
+    # route holds one open connection with a BEGIN IMMEDIATE write lock
+    # across both deletes, so a lease granted between the route's
+    # pre-check and delete_conversation's inner check rolls the agent-row
+    # delete back too - no orphaned conversation, no retry-DELETE that
+    # 404s, no route-level cleanup gap. The error mapping lives OUTSIDE
+    # the transaction: open_db rolls back and re-raises on any exception,
+    # so a raw RemoteProtocolError escaping the with-block would bypass
+    # _remote_protocol_error and surface as a bare 500 (the exact pre-#1389
+    # failure shape). Retry-state clearing follows the COMMIT, not the
+    # agent row: a lease refusal raises BEFORE any delete and deliberately
+    # PRESERVES the parked retry state (#1389), and a raised delete ROLLS
+    # BOTH ROWS BACK (#1397) so the agent row survives the rollback and its
+    # retry state must survive too - only a committed delete clears it
+    # (#1363), because a leftover entry after a successful delete would
+    # make a later due tick treat the retry as a fresh fire.
+    _delete_committed = False
     try:
         async with open_db() as db:
             if conv_id:
@@ -3310,29 +3351,46 @@ async def api_agents_remove(agent_id: str):
             # docstring promises delete clears it).
             if conv_id and agent_is_running(conv_id):
                 scheduler_mod.cancel_agent_run(conv_id)
-            await db_delete_agent(agent_id)
-            _agent_row_gone = True
+            # One write lock across BOTH deletes (#1397): aiosqlite defaults
+            # to isolation_level=None (autocommit), so each statement
+            # commits on its own - without this BEGIN, the agent row's
+            # DELETE would be durably gone before delete_conversation's
+            # inner lease check ever ran, and a mid-handler lease refusal
+            # would orphan the conversation behind a correct-looking 423.
+            # BEGIN IMMEDIATE takes the write lock up front; delete_agent
+            # and delete_conversation run on this SAME connection and
+            # commit nothing themselves - one commit at the end of the
+            # block is the single point of durability for BOTH deletes,
+            # and open_db rolls BOTH back on any exception.
+            await db.execute("BEGIN IMMEDIATE")
+            await db_delete_agent(agent_id, db=db)
             if conv_id:
-                await delete_conversation(conv_id)
-                # #1361: the conversation row is gone, but its in-process
-                # state (queue, notices, custody, tape, detached keys) must
-                # go with it - same purge as the conversation delete route.
+                await delete_conversation(conv_id, db=db)
+            # Commit before the in-process purge (#1361): the purge must
+            # never run for rows a later failure rolls back, and the
+            # commit is the point where both deletes become durable
+            # together.
+            await db.commit()
+            if conv_id:
                 from backend.agent.loop import purge_conversation_state
 
                 purge_conversation_state(conv_id)
+        # Committed: the agent row is durably gone, so clear the parked
+        # retry state on every exit path where the delete landed (#1363).
+        _delete_committed = True
     except RemoteProtocolError as error:
         # The transaction has unwound and rolled back (nothing deleted, no
         # scheduler state touched); map the refusal to 423 lease_held now.
         raise _remote_protocol_error(error)
     finally:
-        # Clear on EVERY exit path once the agent row is gone: a fire
-        # suspended at its conversation read can park retry state once
-        # control returns, and a raised delete must not leave the parked
-        # state behind either (#1363 review). On a lease refusal the agent
-        # row survives and the parked retry state is deliberately
-        # PRESERVED: the refused DELETE leaves the schedule untouched, and
-        # a later DELETE (once the lease ends) completes normally (#1389).
-        if _agent_row_gone:
+        # Clear only on a COMMITTED delete: a lease refusal raises BEFORE
+        # any delete and deliberately PRESERVES the parked retry state,
+        # and a raised delete ROLLS BOTH ROWS BACK (#1397) - the agent row
+        # survives the rollback, so clearing retry state on a rolled-back
+        # delete would silently strip the schedule of an agent whose row
+        # is still there. A later DELETE (once the fault clears) completes
+        # normally.
+        if _delete_committed:
             scheduler_mod.clear_retry_state(agent_id)
     return {"ok": True}
 
@@ -5287,11 +5345,14 @@ async def api_remote_device_conversations(host_id: str):
     session = remote_mod.get_remote(host_id)
     if session is not None:
         try:
+            # #1414 review: sampled BEFORE the remote awaits, so a device
+            # removal purging mid-refresh fences the stale write below.
+            gen = get_cache_purge_generation(host_id)
             remote_rows = await _proxy_or_503(session, "GET", "/api/remote/conversations", detail="remote device unavailable")
             for row in remote_rows:
                 conv_id = str(row["id"])
                 messages = await _proxy_or_503(session, "GET", f"/api/remote/conversations/{conv_id}/messages", detail="remote device unavailable")
-                await upsert_remote_conversation(host_id, row, messages)
+                await upsert_remote_conversation(host_id, row, messages, purge_generation=gen)
         except HTTPException as exc:
             cached = await list_remote_conversations(host_id)
             if not cached:
@@ -5305,6 +5366,8 @@ async def api_remote_device_snapshot(host_id: str, conversation_id: str):
     session = _remote_device_session(host_id)
     if session is None:
         raise HTTPException(status_code=503, detail="remote device is offline; edits require a live owner")
+    # #1414 review: sampled BEFORE the sync/proxy awaits (see conversations).
+    gen = get_cache_purge_generation(host_id)
     try:
         sync_result = await api_remote_device_sync_pending(host_id, conversation_id)
         if sync_result.get("pending", 0):
@@ -5313,7 +5376,7 @@ async def api_remote_device_snapshot(host_id: str, conversation_id: str):
                 detail={"code": "pending_sync_conflict", "pending": sync_result["pending"], "conflict": sync_result.get("conflict")},
             )
         snapshot = await _proxy_or_503(session, "GET", f"/api/remote/conversations/{conversation_id}/snapshot", detail="could not refresh remote conversation")
-        await upsert_remote_conversation(host_id, snapshot["conversation"], snapshot["messages"])
+        await upsert_remote_conversation(host_id, snapshot["conversation"], snapshot["messages"], purge_generation=gen)
         return snapshot
     except (httpx.HTTPError, HTTPException) as exc:
         raise HTTPException(status_code=503, detail="could not refresh remote conversation") from exc
@@ -5639,12 +5702,14 @@ async def api_remote_device_messages(host_id: str, conversation_id: str):
     session = remote_mod.get_remote(host_id)
     if session is not None:
         try:
+            # #1414 review: sampled BEFORE the remote awaits (see above).
+            gen = get_cache_purge_generation(host_id)
             rows = await _proxy_or_503(session, "GET", "/api/remote/conversations", detail="remote device unavailable")
             conversation = next((row for row in rows if str(row.get("id")) == str(conversation_id)), None)
             if conversation is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
             messages = await _proxy_or_503(session, "GET", f"/api/remote/conversations/{conversation_id}/messages", detail="remote device unavailable")
-            await upsert_remote_conversation(host_id, conversation, messages)
+            await upsert_remote_conversation(host_id, conversation, messages, purge_generation=gen)
         except (httpx.HTTPError, HTTPException):
             pass
     messages = await get_remote_messages(host_id, conversation_id)
@@ -5771,6 +5836,10 @@ async def api_disconnect_remote_device(host_id: str):
 async def api_remove_remote_device(host_id: str):
     remote_mod.unregister_remote(host_id)
     _save_remote_device_profiles([profile for profile in _remote_device_profiles() if profile.get("host_id") != host_id])
+    # Purge the removed device's cached transcripts and queued commit intents
+    # in the same breath (#1414): the tables are unreachable once the profile
+    # is gone, so anything left behind would persist forever.
+    await purge_remote_device_cache(host_id)
     return {"ok": True}
 
 

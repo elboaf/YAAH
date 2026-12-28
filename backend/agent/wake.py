@@ -270,9 +270,7 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
     'gone'. Idle targets get run_agent in a held-ref background task (a
     wake run is fire-and-forget, like a scheduler fire); a busy target
     gets the prompt via the queue; an idle->busy claim race is recovered
-    from run_agent's kind=busy refusal by enqueueing; a remote-edit-lease
-    claim refusal (#1418, kind=claim_refused) is recovered by a bounded
-    delayed retry instead of a silent drop."""
+    from run_agent's kind=busy refusal by enqueueing."""
     from backend.agent import loop as loop_mod
 
     if loop_mod.agent_is_running(conversation_id):
@@ -317,7 +315,10 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
                 # non-fatal `kind: busy` event — recover the wake through
                 # the queue instead of dropping the events on the floor
                 # (the queue drains at the running turn's next boundary).
-                if '"kind": "busy"' in line or '"kind":"busy"' in line:
+                # #1424: parsed match, not substring -- a tool_start's
+                # model-supplied args containing the quoted shape are not
+                # the refusal (same class as the #1403 review's gone fix).
+                if _busy_refusal(line):
                     loop_mod.enqueue_message(conversation_id, prompt)
                     return
                 # #1418: a remote edit lease held the conversation (the
@@ -357,6 +358,26 @@ async def _fire_wake(conversation_id: int, prompt: str) -> str:
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
     return "started"
+
+
+def _busy_refusal(line: str) -> bool:
+    """True when the line is the idle->busy claim refusal event: top-level
+    ``type == "error"`` and ``kind == "busy"`` (#1373's refusal shape).
+
+    A raw substring match is not enough (#1424, same class as the #1403
+    review's gone fix): a ``tool_start`` event carries model-supplied
+    ``args``, and args or results that happen to contain the quoted shape
+    would false-positive -- the consumer would abandon the live run's
+    stream and re-enqueue the wake into the still-running conversation,
+    duplicating it. Parse the line and require the top-level fields.
+    """
+    if '"busy"' not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return ev.get("type") == "error" and ev.get("kind") == "busy"
 
 
 # #1418: lease-refusal retry budget. The lease TTL is 120s (database.py's
@@ -431,16 +452,30 @@ def _refusal_kind(line: str, kind: str) -> bool:
     return ev.get("type") == "error" and ev.get("kind") == kind
 
 
-def _gone_refusal(line: str) -> bool:
-    """True when the line is the #1361 conversation_gone refusal event."""
-    return _refusal_kind(line, "conversation_gone")
-
-
 def _lease_refusal(line: str) -> bool:
     """True when the line is the #1418 claim refusal: a remote edit lease
     held the conversation (run_agent's kind=claim_refused, fatal=False).
     """
     return _refusal_kind(line, "claim_refused")
+
+
+def _gone_refusal(line: str) -> bool:
+    """True when the line is the #1361 conversation_gone refusal event:
+    top-level ``type == "error"`` and ``kind == "conversation_gone"``.
+
+    A raw substring match is not enough (review of #1403): a
+    ``tool_start`` event carries model-supplied ``args``, and args that
+    happen to contain the substring would false-positive the check -- the
+    consumer would log a live conversation as lost and stop draining its
+    stream. Parse the line and require the top-level fields.
+    """
+    if '"conversation_gone"' not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return ev.get("type") == "error" and ev.get("kind") == "conversation_gone"
 
 
 async def _watch_loop() -> None:
