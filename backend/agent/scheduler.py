@@ -366,7 +366,8 @@ def _tape_snapshot_locked(conv_id, after: int) -> dict:
     }
 
 
-def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
+def rearm_interactive_tape(conv_id, scheduled: bool = False,
+                           reserved: dict | None = None) -> dict:
     """Arm the tape for the run that just claimed `conv_id`; returns the
     buffer object this run owns (the writer passes it back as
     `_tape_append(..., expected=...)` so its ownership check and its
@@ -397,11 +398,21 @@ def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
     refusal) must never be mistaken for a live one. Its run_agent is
     refused BEFORE the claim body that would call this, so a refused fire
     neither re-arms nor retires anything here.
-    """
+
+    #1441 grill ruling (Q3): `reserved` is the buffer object the CALLER
+    stamped before claiming (the scheduler fire holds its `own_buf`).
+    A scheduled caller with a `reserved` buffer may only get THAT buffer
+    back - never a competing fire's live buffer it never stamped. Without
+    `reserved` (a scheduled continuation such as the notice-delivery
+    follow-up, which never stamps a buffer) a live buffer is NOT the
+    caller's: it may belong to a refused fire that has not settled yet,
+    and appending into it would interleave events on a tape the caller
+    does not own. Such a caller always arms a fresh buffer; the sequence
+    continues from the live buffer's seq so catch-up readers see no gap."""
     with _tape_lock:
         buf = _tape_buffers.get(conv_id)
         live = bool(buf is not None and buf.get("running") and not buf.get("settled"))
-        if live and scheduled:
+        if live and scheduled and reserved is not None and buf is reserved:
             # The claimed generator is this tape's one writer: it
             # appends only into the buffer object it stamped (identity-
             # checked, atomically, in _tape_append). A fire that LOST the
@@ -409,6 +420,16 @@ def rearm_interactive_tape(conv_id, scheduled: bool = False) -> dict:
             # the claim body that calls rearm - so a live buffer is its
             # own, never a competitor's.
             return buf
+        if live and scheduled and reserved is not None and buf is not reserved:
+            # #1441 grill ruling (Q3): the caller stamped a DIFFERENT
+            # buffer than the live one -- the live buffer belongs to
+            # another run (e.g. a refused fire's stamp that has not
+            # settled yet). Do not adopt it. Settle the caller's own
+            # stale reservation (if the map still holds it), then arm a
+            # fresh buffer below, continuing the sequence.
+            if _tape_buffers.get(conv_id) is reserved:
+                reserved["running"] = False
+                reserved["settled"] = True
         if live and not scheduled:
             # An interactive run claimed the conversation; a still-live
             # SCHEDULED buffer is a fire that lost the claim race (its
@@ -1184,6 +1205,11 @@ async def _run_and_settle(
             # collapse it to a chip; content stays the model input verbatim.
             user_meta={"agent_prompt": True},
             scheduled=True,
+            # #1441 grill ruling (Q3): the fire's own reserved buffer rides
+            # into the claim, so rearm returns THIS object only - a live
+            # buffer the fire never stamped (a refused fire's unsettled
+            # stamp) is never adopted as the fire's tape.
+            tape_reserved=own_buf,
         ):
             # The generator owns recording and fan-out. The scheduler
             # only observes fatal errors to decide whether to retry.

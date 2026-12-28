@@ -845,7 +845,11 @@ def test_rearm_leaves_a_live_fire_buffer_untouched(monkeypatch):
     live = {"seq": 0, "running": True, "events": [], "owner": "scheduled"}
     scheduler_mod._tape_buffers[CONV] = live
     try:
-        armed = scheduler_mod.rearm_interactive_tape(CONV, scheduled=True)
+        # #1441 grill ruling Q3: a fire passes its RESERVED buffer --
+        # the identity check returns it only when it IS the live map
+        # buffer (the successful-fire path this test covers).
+        armed = scheduler_mod.rearm_interactive_tape(
+            CONV, scheduled=True, reserved=live)
         assert scheduler_mod._tape_buffers[CONV] is live
         assert scheduler_mod._tape_buffers[CONV]["owner"] == "scheduled"
         # The writer gets its own buffer back to pass as `expected=`.
