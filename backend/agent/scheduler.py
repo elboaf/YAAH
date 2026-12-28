@@ -1497,14 +1497,12 @@ async def _run_and_settle(
     # status. The line carries metadata only (never the error payload);
     # the workspace comes from the pinned conversation, best-effort.
     if not ok:
-        _ws = ""
-        try:
-            _conv = await get_conversation_meta(conv_id) if conv_id else None
-            _ws = (_conv or {}).get("workspace") or ""
-        except Exception:  # noqa: BLE001
-            pass
+        # #1444 review: use the workspace THIS fire ran with - the
+        # _run_and_settle argument - not a best-effort conversation
+        # lookup that can fail and fall back to the home workspace,
+        # writing the incident to the wrong log (or home).
         incidents_mod.log_incident(
-            _ws or None, f"agent-{aid}",
+            workspace or None, f"agent-{aid}",
             incidents_mod.EVENT_FIRE_FAILED,
             f"scheduler fire failed and settled {status} "
             f"(agent {aid}, conv {conv_id})",

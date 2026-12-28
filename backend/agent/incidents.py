@@ -24,6 +24,18 @@ Design rules (the issue's spec):
   out-of-the-box rule); `.yaah/` is created on first append.
 - Off switch: config `incidents_log.enabled`, default ON. With the flag
   off the file is never created.
+
+Known limit (owner ruling, #1444 review): the cap is enforced with a
+PROCESS-level lock only. Two backend processes sharing one workspace
+can both pass the count check and overshoot MAX_LINES by a few lines.
+Accepted: the cap is a soft guard against unbounded growth, not a
+security boundary; a cross-process lock is not worth platform-specific
+code in a best-effort writer.
+
+Reader ruling (#1444 review): the prompt surface is a per-turn TAIL
+message (the objective/todo tail class), never part of the frozen
+system-prompt head - fresh incidents must appear in every conversation,
+including frozen ones, and the off switch must work live.
 """
 
 from __future__ import annotations
@@ -85,14 +97,44 @@ def enabled() -> bool:
         return True
 
 
+class _PathOutsideWorkspace(Exception):
+    """The resolved incident path escapes the workspace root (#1444
+    review, Major): a cloned repo can ship a symlinked `.yaah` (or
+    `incidents.log`) pointing outside - the reader would feed an
+    outside file's content to the model and the writer would append to
+    an outside file. Rejected before any I/O."""
+
+
 def log_path(workspace) -> Path:
     """The incident file for a workspace: `<root>/.yaah/incidents.log`.
     The root resolves through tools.workspace_root (Default pseudo-
     workspace = home; any path works, git or not - the out-of-the-box
-    rule)."""
+    rule).
+
+    Containment (#1444 review): the path is resolved and must stay
+    inside the resolved workspace root. A symlinked `.yaah` directory
+    or `incidents.log` that escapes the root raises
+    _PathOutsideWorkspace - callers swallow it like every other writer
+    failure (the incident is lost; the outside file is not touched)."""
+    import os
+
     from backend.agent.tools import workspace_root
 
-    return workspace_root(workspace) / _DIR_NAME / _FILE_NAME
+    # YAAH_INCIDENTS_DIR (#1444 review): the test suite redirects the
+    # Default pseudo-workspace's incident log here (the YAAH_MEMORY_PATH
+    # class) so gate tests that pass no workspace never append to the
+    # user's real ~/.yaah/incidents.log. An explicit workspace is
+    # unaffected: the redirect only replaces the HOME fallback.
+    ws = (workspace or "").strip()
+    override = os.environ.get("YAAH_INCIDENTS_DIR")
+    if override and (not ws or ws == "."):
+        root = Path(override)
+    else:
+        root = workspace_root(workspace)
+    path = (root / _DIR_NAME / _FILE_NAME).resolve()
+    if path != root and root not in path.parents:
+        raise _PathOutsideWorkspace(str(path))
+    return path
 
 
 def _format_line(run_id, event_type: str, message: str) -> str:
@@ -107,31 +149,49 @@ def _format_line(run_id, event_type: str, message: str) -> str:
     return f"{ts} | {safe(run_id)} | {safe(event_type)} | {safe(message)}"
 
 
-def _count_lines(path: Path) -> int:
+def _count_lines(path: Path) -> int | None:
+    """The line count, or None when it cannot be read (#1444 review:
+    returning 0 treated an unreadable file as an EMPTY log - a
+    write-only file with 501 lines accepted append #502, bypassing the
+    cap indefinitely. None blocks the append instead)."""
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             return sum(1 for _ in fh)
     except OSError:
-        return 0
+        return None
 
 
 def _append_sync(workspace, run_id, event_type: str, message: str) -> None:
     """The single append helper body. Never raises."""
     if not enabled():
         return
-    path = log_path(workspace)
-    key = str(path)
-    if _FULL_MEMO.get(key):
+    try:
+        path = log_path(workspace)
+    except _PathOutsideWorkspace:
+        log.debug("incidents path escaped the workspace; skipped",
+                  exc_info=True)
         return
+    key = str(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Deleted-while-running: the file is gone -> a human (or prune)
-        # reset it; the memo must not keep suppressing.
+        # reset it; the memo must not keep suppressing. Checked BEFORE
+        # the memo return (#1444 review): a memo set on a file that was
+        # later deleted suppressed logging forever - the deletion check
+        # never ran.
         if not path.exists():
             _FULL_MEMO.pop(key, None)
             count = 0
         else:
+            if _FULL_MEMO.get(key):
+                return
             count = _count_lines(path)
+            if count is None:
+                # Unreadable count: an unknown-size log is NOT an empty
+                # one - block the append rather than bypass the cap.
+                log.debug("incidents line count unreadable; append "
+                          "skipped for %s", key)
+                return
         if count >= MAX_LINES:
             # Exactly one "log full" line, then silence. The memo is set
             # ONLY when the line landed, so a failed append retries next
@@ -179,7 +239,12 @@ def prompt_block(workspace, tail_lines: int = 20) -> str:
     Never raises: optional context must never break a turn."""
     if not enabled():
         return ""
-    path = log_path(workspace)
+    try:
+        path = log_path(workspace)
+    except _PathOutsideWorkspace:
+        # A symlinked escape is not this workspace's log: show nothing
+        # rather than an outside file's content (#1444 review, Major).
+        return ""
     try:
         if not path.exists():
             return ""

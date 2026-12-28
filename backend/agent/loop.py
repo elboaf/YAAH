@@ -3056,6 +3056,15 @@ async def run_gate(
     if risk == "read" or mode == "full":
         return None
     if mode == "plan":
+        # #1354 (#1444 review): a plan-mode denial is a surprise moment
+        # too - one incident line (tool name only; args never logged).
+        # Metadata only, fire-and-forget; the result is unchanged.
+        if workspace is not None:
+            incidents_mod.log_incident(
+                workspace, f"conv-{conversation_id}",
+                incidents_mod.EVENT_ACCESS_DENIED,
+                f"plan mode refused the {name} tool call",
+            )
         return _plan_block_result(name)
     if emit:
         emit(
@@ -5051,13 +5060,6 @@ async def _run_agent_claimed(
         if memory_notes:
             system_prompt = f"{system_prompt}\n\n---\n\n{memory_notes}"
 
-        # #1354: the incident log - this workspace's surprise moments, read
-        # fresh each turn (empty when the file does not exist: a clean
-        # workspace stays clean).
-        incident_notes = incidents_mod.prompt_block(workspace)
-        if incident_notes:
-            system_prompt = f"{system_prompt}\n\n---\n\n{incident_notes}"
-
         # Plan mode tells the model what it cannot do, so it plans instead of
         # hitting blocked-tool errors all turn.
         if current_access_mode() == "plan":
@@ -5395,6 +5397,20 @@ async def _run_agent_claimed(
                     messages.append(_host_tail)
         except Exception:  # noqa: BLE001 — a turn must never die here
             log.warning("host_mcp_tail_failed")
+    # #1354 (#1444 review ruling Q1): the incident log rides a TAIL message,
+    # NOT the frozen head. The head freezes on the first model call, so a
+    # head-baked incident block went stale: incidents written after turn one
+    # never appeared in that conversation, old incidents stayed after the
+    # feature was turned off, and frozen conversations never saw it at all.
+    # Fresh every turn here (empty when the file does not exist: a clean
+    # workspace stays clean); after the fold boundary so the mid-turn rebuild
+    # keeps it. Being a tail only costs a tail re-prefill, never a cache miss.
+    try:
+        _incident_tail = incidents_mod.prompt_block(workspace)
+        if _incident_tail:
+            messages.append({"role": "user", "content": _incident_tail})
+    except Exception:  # noqa: BLE001 - optional context must never break a turn
+        log.debug("incident_tail_failed")
     # Static mode, invoked skills: the this-turn-only instruction bodies ride
     # a tail message AFTER the history so the chip block is the last message.
     # Being after the history (and after the stable objective/todo tails) means

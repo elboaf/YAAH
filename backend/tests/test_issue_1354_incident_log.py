@@ -323,3 +323,129 @@ def test_verify_mismatch_wired_in_slotcache():
     src = inspect.getsource(slotcache)
     assert "EVENT_VERIFY_MISMATCH" in src
     assert "verify-mismatch" in incidents.EVENT_VERIFY_MISMATCH
+
+
+# ------------------------------------------------- #1444 review-round tests
+
+
+def test_symlinked_dir_escape_is_rejected(tmp_path):
+    """#1444 review (Major): a symlinked `.yaah` pointing outside the
+    workspace is rejected before any I/O - the writer never appends to
+    the outside file, the reader shows nothing."""
+    import os
+
+    ws = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    target = outside / "secret.log"
+    target.write_text("do not read" + chr(10), encoding="utf-8")
+    try:
+        os.symlink(str(outside), str(ws / ".yaah"))
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform")
+
+    # Writer: the incident is lost (swallowed), the outside file untouched.
+    incidents.log_incident(str(ws), "run-1", incidents.EVENT_GIT_REFUSAL,
+                           "should not land")
+    assert target.read_text(encoding="utf-8") == "do not read" + chr(10)
+    # Reader: nothing shown - an outside file's content never reaches the
+    # model through the prompt block.
+    assert incidents.prompt_block(str(ws)) == ""
+
+
+def test_unreadable_count_blocks_the_append(tmp_path, monkeypatch):
+    """#1444 review: a line count that cannot be read is NOT an empty
+    log - the append is blocked instead of bypassing the cap."""
+    ws = str(tmp_path / "ws")
+    path = incidents.log_path(ws)
+    path.parent.mkdir(parents=True)
+    path.write_text("x" + chr(10) * 5, encoding="utf-8")
+
+    monkeypatch.setattr(incidents, "_count_lines",
+                        lambda p: (_ for _ in ()).throw(OSError("boom")))
+    incidents.log_incident(ws, "run-1", incidents.EVENT_GIT_REFUSAL,
+                           "count unreadable")
+    # The original content is untouched: no appended line.
+    assert path.read_text(encoding="utf-8") == "x" + chr(10) * 5
+
+
+def test_memo_does_not_suppress_after_deletion(tmp_path):
+    """#1444 review: after the log-full memo is set, deleting the file
+    restores appending - the deletion check runs BEFORE the memo return."""
+    ws = str(tmp_path / "ws")
+    path = incidents.log_path(ws)
+    path.parent.mkdir(parents=True)
+    # Fill to the cap so the next append writes log-full and sets the memo.
+    lines = "".join(
+        f"2026-12-28T00:00:00Z | run-1 | git-refusal | line {i}" + chr(10)
+        for i in range(incidents.MAX_LINES))
+    path.write_text(lines, encoding="utf-8")
+    incidents.log_incident(ws, "run-1", incidents.EVENT_GIT_REFUSAL,
+                           "trigger log-full")
+    assert incidents._FULL_MEMO.get(str(path)) is True
+    # A human deletes the file.
+    path.unlink()
+    # The next incident recreates and appends (the memo was cleared).
+    incidents.log_incident(ws, "run-2", incidents.EVENT_COLLISION,
+                           "after deletion")
+    assert path.exists()
+    assert "collision" in path.read_text(encoding="utf-8")
+
+
+def test_default_workspace_honors_the_test_redirect(tmp_path, monkeypatch):
+    """#1444 review: YAAH_INCIDENTS_DIR redirects the Default
+    pseudo-workspace's log (the conftest isolation) - a workspace-less
+    append never touches the real home."""
+    monkeypatch.setenv("YAAH_INCIDENTS_DIR", str(tmp_path / "inc"))
+    incidents.log_incident("", "run-1", incidents.EVENT_GIT_REFUSAL,
+                           "redirected")
+    assert (tmp_path / "inc" / ".yaah" / "incidents.log").exists()
+    # An EXPLICIT workspace is unaffected by the redirect.
+    ws = str(tmp_path / "explicit")
+    incidents.log_incident(ws, "run-1", incidents.EVENT_GIT_REFUSAL, "x")
+    assert incidents.log_path(ws).is_file()
+
+
+def test_git_refusal_line_carries_no_raw_output(tmp_path):
+    """#1444 review (Major): the incident line carries metadata only -
+    a fixed refusal message plus the exit status. The merged git output
+    (which a filter could fill with file content) never lands in the log.
+    """
+    from backend.agent import tools as tools_mod
+
+    import subprocess
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # A real repo; `other` carries a DIFFERENT committed version and the
+    # working tree is dirty -- the checkout is refused by git with its
+    # own error text on stderr (the raw-output case the finding probes).
+    subprocess.run(["git", "init", "-b", "main", str(ws)],
+                   check=True, capture_output=True)
+    (ws / "f.txt").write_text("v1" + chr(10), encoding="utf-8")
+    subprocess.run(["git", "-C", str(ws), "add", "f.txt"],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "-c", "user.name=t",
+                    "-c", "user.email=t@t", "commit", "-m", "c1"],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "-c", "user.name=t",
+                    "-c", "user.email=t@t", "checkout", "-b", "other"],
+                   check=True, capture_output=True)
+    (ws / "f.txt").write_text("other version" + chr(10), encoding="utf-8")
+    subprocess.run(["git", "-C", str(ws), "-c", "user.name=t",
+                    "-c", "user.email=t@t", "commit", "-am", "c2"],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "checkout", "main"],
+                   check=True, capture_output=True)
+    (ws / "f.txt").write_text("dirty local edit" + chr(10), encoding="utf-8")
+    result = asyncio.run(tools_mod.branch_select(
+        workspace=str(ws), branch="other", create=False, conversation_id=9))
+    assert result.get("ok") is False
+    text = incidents.log_path(str(ws)).read_text(encoding="utf-8")
+    assert "git-refusal" in text
+    # The line is metadata: it names the branch and the exit status, and
+    # never carries git's raw words ("is not a git command" etc.).
+    assert "other" in text
+    assert "would be overwritten" not in text
+    assert "(exit " in text

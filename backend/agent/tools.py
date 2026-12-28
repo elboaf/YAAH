@@ -695,16 +695,22 @@ async def branch_select(
     # or a branch checked out in another registered worktree.
     rc, out = await gitinfo._run_git(root, "checkout", branch)
     if rc != 0:
-        # #1354: a git refusal is a surprise moment - one incident line
-        # (git's own words, truncated to metadata; never file bodies).
+        # #1354: a git refusal is a surprise moment - one incident line.
+        # #1444 review (Major): the line carries METADATA only - a fixed
+        # refusal message plus the exit status. The merged stdout+stderr
+        # first line is NOT logged: git filters can print file content
+        # through it (verified probe: a failing smudge filter's synthetic
+        # private-file body became the first line), which would violate
+        # the metadata-only rule and leak into later prompt inclusion.
+        # The detailed git words stay in the tool result, unchanged.
         from backend.agent import incidents as incidents_mod
 
         err = (out or "").strip() or "checkout failed"
         incidents_mod.log_incident(
             workspace, f"conv-{conversation_id}" if conversation_id else "tool-branch",
             incidents_mod.EVENT_GIT_REFUSAL,
-            f"branch switch to {branch} refused by git: "
-            f"{err.splitlines()[0][:200]}",
+            f"branch switch to {branch} refused by git "
+            f"(exit {rc}; details in the tool result)",
         )
         return {"ok": False, "error": err}
     gitinfo.invalidate_git_caches(root)

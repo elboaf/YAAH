@@ -2226,21 +2226,30 @@ async def _gate_inner(
                 try:
                     from backend.agent import incidents as _inc
                     _ws = ""
+                    _ws_known = False
                     try:
                         from backend.db.database import (
                             get_conversation_meta as _meta,
                         )
 
                         _conv = await _meta(conversation_id)
-                        _ws = (_conv or {}).get("workspace") or ""
+                        if _conv is not None:
+                            # #1444 review: a FAILED lookup must not fall
+                            # back to the home workspace - the incident
+                            # would land in the wrong log. Only a
+                            # successful row (even with an empty/default
+                            # workspace) establishes the destination.
+                            _ws_known = True
+                            _ws = (_conv or {}).get("workspace") or ""
                     except Exception:  # noqa: BLE001
                         pass
-                    _inc.log_incident(
-                        _ws or None, f"conv-{conversation_id}",
-                        _inc.EVENT_VERIFY_MISMATCH,
-                        "slotcache ledger reread came back empty after "
-                        "the base save - ledger write skipped",
-                    )
+                    if _ws_known:
+                        _inc.log_incident(
+                            _ws, f"conv-{conversation_id}",
+                            _inc.EVENT_VERIFY_MISMATCH,
+                            "slotcache ledger reread came back empty after "
+                            "the base save - ledger write skipped",
+                        )
                 except Exception:  # noqa: BLE001
                     pass
                 # Issue #1349 review (finding 2): record the CONFIRMED
