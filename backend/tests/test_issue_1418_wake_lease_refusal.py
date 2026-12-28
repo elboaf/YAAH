@@ -128,8 +128,11 @@ async def test_stop_wake_watcher_cancels_a_pending_retry(monkeypatch):
         yield _refusal_line("claim_refused")
 
     monkeypatch.setattr(loop, "run_agent", refuses)
-    # Long enough that the retry is still sleeping when the stop lands.
-    monkeypatch.setattr(wake, "LEASE_RETRY_DELAY_SECONDS", 5.0)
+    # Short enough that the retry WOULD have fired within the wait below
+    # if the stop had not cancelled it (review of PR #1439: a wait shorter
+    # than the delay proves nothing - a still-sleeping timer also shows no
+    # call).
+    monkeypatch.setattr(wake, "LEASE_RETRY_DELAY_SECONDS", 0.1)
     wake._lease_retries.clear()
     conv = await create_conversation("lease target stop", workspace="C:/ws")
     try:
@@ -140,9 +143,19 @@ async def test_stop_wake_watcher_cancels_a_pending_retry(monkeypatch):
                 break
             await asyncio.sleep(0.01)
         assert wake._lease_retries.get(conv)["attempts"] == 1
+        pending = wake._lease_retries.get(conv)["task"]
         wake.stop_wake_watcher()
-        # Past the retry delay: the cancelled timer must not have fired.
-        await asyncio.sleep(0.2)
+        # The stop cancelled the pending timer itself.
+        for _ in range(200):
+            if pending.done():
+                break
+            await asyncio.sleep(0.01)
+        assert pending.cancelled(), (
+            f"stop_wake_watcher left the pending retry uncanceled "
+            f"(done={pending.done()}, cancelled={pending.cancelled()})"
+        )
+        # AND past the retry delay: the cancelled retry never fired.
+        await asyncio.sleep(0.3)
         assert calls == [(conv, "the wake prompt")], (
             f"the retry fired after the watcher stopped (calls={calls!r})"
         )
@@ -238,3 +251,92 @@ def test_lease_refusal_requires_top_level_fields():
     assert not wake._lease_refusal(_refusal_line("busy"))
     assert wake._gone_refusal(_refusal_line("conversation_gone"))
     assert not wake._gone_refusal(_refusal_line("claim_refused"))
+
+
+async def test_overlapping_wakes_keep_their_chain_budgets(monkeypatch, caplog):
+    """Overlapping wakes each hold their own retry chain (review of PR
+    #1439): a late pop from one chain never erases another chain's
+    budget, and exhaustion cancels the conversation's pending retry
+    timers instead of leaving them to reset a fresh chain's count.
+
+    The timers are kept asleep (a long delay) so every state transition
+    below is observed deterministically - the race this guards is a
+    scheduling race, not a timing one."""
+    refusals = []
+
+    async def refuses(cid, prompt, workspace, **kw):
+        refusals.append((cid, prompt))
+        yield _refusal_line("claim_refused")
+
+    monkeypatch.setattr(loop, "run_agent", refuses)
+    # Long enough that no scheduled timer fires mid-test; the drain
+    # refusals themselves happen immediately.
+    monkeypatch.setattr(wake, "LEASE_RETRY_DELAY_SECONDS", 30.0)
+    monkeypatch.setattr(wake, "LEASE_RETRY_MAX_ATTEMPTS", 1)
+    wake._lease_retries.clear()
+    conv = await create_conversation("lease overlap", workspace="C:/ws")
+    try:
+        # Fire 1: its refusal schedules chain A at attempts=1, with a
+        # pending (still sleeping) timer.
+        assert await wake._fire_wake(conv, "wake one") == "started"
+        for _ in range(200):
+            state = wake._lease_retries.get(conv)
+            if state and state["attempts"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        state_a = wake._lease_retries.get(conv)
+        assert state_a is not None
+        chain_a = state_a["chain"]
+        task_a = state_a["task"]
+        assert not task_a.done()
+
+        # Fire 2 (overlapping): its refusal schedules chain B at
+        # attempts=1, replacing the entry. Chain A's pending timer is
+        # still out there.
+        assert await wake._fire_wake(conv, "wake two") == "started"
+        for _ in range(200):
+            state = wake._lease_retries.get(conv)
+            if state and state["chain"] != chain_a:
+                break
+            await asyncio.sleep(0.01)
+        state_b = wake._lease_retries.get(conv)
+        assert state_b is not None and state_b["chain"] != chain_a
+        chain_b = state_b["chain"]
+
+        # A LATE pop from chain A (its drain's clean end arriving after
+        # chain B took over) must NOT erase chain B's budget.
+        wake._pop_lease_retry_for_chain(conv, chain_a)
+        assert wake._lease_retries.get(conv) is state_b, (
+            f"a late pop from chain {chain_a} erased chain "
+            f"{chain_b}'s budget (retries={wake._lease_retries!r})"
+        )
+
+        # Chain B exhausts on its next refusal: the loss is logged, the
+        # entry is dropped, and EVERY pending retry timer for the
+        # conversation - chain A's included - is cancelled, so no
+        # pending timer can fire past the exhausted budget or meet a
+        # fresh chain and reset the count.
+        with caplog.at_level("WARNING", logger="yaah.wake"):
+            wake._schedule_lease_retry(conv, "wake two", chain_b)
+        assert any("the wake is lost" in r.getMessage()
+                   and str(conv) in r.getMessage()
+                   for r in caplog.records), (
+            f"chain {chain_b}'s exhaustion was silent: "
+            f"{[r.getMessage() for r in caplog.records]}"
+        )
+        assert not wake._lease_retries, (
+            f"the exhausted entry survived (retries={wake._lease_retries!r})"
+        )
+        # Chain A's timer was still sleeping, so exhaustion must have
+        # CANCELLED it outright (the cancel needs a loop cycle to land).
+        for _ in range(200):
+            if task_a.done():
+                break
+            await asyncio.sleep(0.01)
+        assert task_a.cancelled(), (
+            "exhaustion left chain A's pending retry timer alive - it "
+            "could fire past the exhausted budget and meet a fresh chain"
+        )
+    finally:
+        wake.stop_wake_watcher()
+        wake._lease_retries.clear()
