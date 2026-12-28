@@ -2745,8 +2745,6 @@ async def test_scheduled_spawn_records_the_unattended_stamp(monkeypatch):
     )
     assert result.get("pid"), result
     pid = int(result["pid"])
-    _test_procs.append(subprocess.Popen([sys.executable, "-c",
-                                         "import time; time.sleep(30)"]))
     try:
         entry = detached._recorded(pid)
         assert entry is not None
@@ -2754,15 +2752,56 @@ async def test_scheduled_spawn_records_the_unattended_stamp(monkeypatch):
             "scheduled spawn's registry row lost the unattended stamp")
         assert entry["run_generation"] == gen
     finally:
+        # PR review (minor): kill the SPAWNED child by its pid. The
+        # detached ``sleep 30`` outlives the tool call by design, and
+        # spawn_detached does not return a Popen handle -- without this
+        # the child keeps running after the test returns.
+        try:
+            import psutil
+
+            psutil.Process(pid).kill()
+        except Exception:
+            pass
         with detached._lock:
             detached._REGISTRY.pop(pid, None)
-        for proc in _test_procs:
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=5)
-            except Exception:
-                pass
+
+
+@pytest.mark.asyncio
+async def test_execute_with_progress_forwards_the_scheduled_posture(monkeypatch):
+    """#1441 (PR review, tools.py:4020 finding): the REAL dispatch path
+    reaches execute_tool only through ``_execute_with_progress``. The
+    scheduled posture must ride that path for SCHEDULED_TOOLS too --
+    otherwise a spawn made BY a scheduled fire records the interactive
+    posture on its registry row and its completion notice launders into
+    a later fire's drain (the direct ``spawn_detached`` call the stamp
+    test above makes never exercises this path)."""
+    from backend.agent import loop as loop_mod
+
+    seen: dict = {}
+
+    async def _fake_execute_tool(name, arguments, workspace, **kw):
+        seen["kw"] = kw
+        return {"ok": True}
+
+    monkeypatch.setattr(loop_mod, "execute_tool", _fake_execute_tool)
+
+    box: dict = {}
+    async for _ in loop_mod._execute_with_progress(
+        "spawn_detached", {}, ".", "tc1", box,
+        conversation_id=7, scheduled=True,
+    ):
+        pass
+    assert seen["kw"].get("scheduled") is True, seen
+
+    # Control: an interactive run forwards False (the default posture).
+    seen.clear()
+    box = {}
+    async for _ in loop_mod._execute_with_progress(
+        "spawn_detached", {}, ".", "tc2", box,
+        conversation_id=7, scheduled=False,
+    ):
+        pass
+    assert seen["kw"].get("scheduled") is False, seen
 
 
 @pytest.mark.asyncio

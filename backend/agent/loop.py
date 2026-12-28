@@ -45,6 +45,7 @@ from backend.agent import skills as skill_registry
 from backend.agent import subagents as subagents_mod
 from backend.agent.tools import (
     CONTEXT_TOOLS,
+    SCHEDULED_TOOLS,
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
     execute_tool,
@@ -3551,6 +3552,16 @@ async def _execute_with_progress(
         # injection itself lives in execute_tool (#303) so every path
         # (direct, gate re-exec, sub-agents) gets it — this kwarg feeds it.
         tool_kwargs["conversation_id"] = conversation_id
+    if name in SCHEDULED_TOOLS:
+        # #1441 (PR review): the real dispatch path reaches execute_tool
+        # ONLY through here -- without this, a spawn made BY a scheduled
+        # fire would record the interactive posture on its registry row
+        # and its completion notice would launder into a later fire's
+        # drain. The posture is injected for the detached tools (the
+        # allowlist execute_tool mirrors); stop_process/list_processes
+        # accept and ignore it -- their stop/list posture is the registry
+        # row's, not the caller's.
+        tool_kwargs["scheduled"] = scheduled
     if name in ("TodoWrite", "TodoRead"):
         # #855: the goal checklist is conversation-scoped state (the
         # conversation row's `session_todos`). Inject the id the same way
