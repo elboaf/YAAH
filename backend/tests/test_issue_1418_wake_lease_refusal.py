@@ -809,9 +809,17 @@ async def test_exhaustion_watermark_bars_a_later_started_retry_drain(
     was issued before the exhaustion, so the issued-max watermark
     covers B even though B started after A's chain began - the old
     watermark (A's own fire id) let B's delayed refusal slip past.
+
+    The two drains park on SEPARATE events (review of PR #1439, sixth
+    round): A's retry drain holds on ``a_retry_hold``, B's drain holds
+    on ``b_hold``. The test waits for A's exhaustion log, THEN releases
+    B, and ``b_done`` marks B's refusal actually processed - the
+    ordering never depends on the two drains' scheduling order.
     """
     refusals = []
     b_seen = asyncio.Event()
+    b_hold = asyncio.Event()
+    b_done = asyncio.Event()
     a_retry_seen = asyncio.Event()
     a_retry_hold = asyncio.Event()
     queued = []
@@ -826,10 +834,13 @@ async def test_exhaustion_watermark_bars_a_later_started_retry_drain(
                 a_retry_seen.set()
                 await a_retry_hold.wait()
         elif prompt == "wake B":
-            # B starts after A's chain began; B's drain parks so its
-            # chain-claim call lands after A's exhaustion.
+            # B starts after A's chain began; B's drain parks on its
+            # OWN event so its chain-claim call lands only after the
+            # test has seen A's exhaustion - released explicitly, not
+            # by A's release racing B's scheduler order.
             b_seen.set()
-            await a_retry_hold.wait()
+            await b_hold.wait()
+            b_done.set()
         yield _refusal_line("claim_refused")
 
     monkeypatch.setattr(loop, "run_agent", refuses)
@@ -870,7 +881,9 @@ async def test_exhaustion_watermark_bars_a_later_started_retry_drain(
                 break
             await asyncio.sleep(0.01)
         assert b_seen.is_set(), "B's drain never reached its hold"
-        # Release A: its chain attempts=1 and exhausts while B is held.
+        # Release A: its chain attempts=1 and exhausts while B is held
+        # on its OWN event (b_hold) - B's drain cannot be released by
+        # A's release, so the ordering below is explicit, not a race.
         a_retry_hold.set()
         with caplog.at_level("WARNING", logger="yaah.wake"):
             for _ in range(2000):
@@ -884,10 +897,15 @@ async def test_exhaustion_watermark_bars_a_later_started_retry_drain(
             f"exhaustion was silent: "
             f"{[r.getMessage() for r in caplog.records]}"
         )
-        # B's delayed refusal must start NO fresh chain: its fire id is
-        # <= the issued-max watermark.
+        # A's exhaustion is observed. NOW release B: its delayed
+        # refusal must start NO fresh chain - its fire id is <= the
+        # issued-max watermark. b_done marks the refusal processed.
+        b_hold.set()
         for _ in range(600):
+            if b_done.is_set():
+                break
             await asyncio.sleep(0.01)
+        assert b_done.is_set(), "B's delayed refusal was never processed"
         assert len(refusals) == 3, (
             f"the bound was bypassed: refusals={refusals!r} - a fire "
             "started before the exhaustion claimed a fresh budget"
@@ -899,6 +917,7 @@ async def test_exhaustion_watermark_bars_a_later_started_retry_drain(
         assert not wake._lease_retries
     finally:
         a_retry_hold.set()
+        b_hold.set()
         wake.stop_wake_watcher()
         wake._lease_retries.clear()
         wake._lease_chains.clear()
