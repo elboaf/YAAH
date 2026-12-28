@@ -30,16 +30,22 @@ from backend.agent import loop as loop_mod
 from backend.db.database import create_conversation
 
 
-async def test_purge_with_cancel_live_run_leaves_the_marker_today():
-    """Criterion 1: the leak's mechanism, pinned as behavior. The
-    marker's only consumer is a future run on a reused rowid; with no
-    run ever starting it survives - which is exactly why the fixtures
-    must sweep it."""
+async def test_purge_with_cancel_live_run_drops_the_marker_today():
+    """Criterion 1 (REVERSED by #1412): the marker's mechanism was
+    pinned here as surviving the purge - #1412 made
+    purge_conversation_state discard the marker after its cancel, so a
+    purged conversation with no live run no longer leaks it. The
+    fixture sweeps below stay as the suite-level backstop (a marker can
+    still exist WITHOUT a purge: a plain cancel_agent on an idle chat
+    that is never deleted)."""
     cid = await create_conversation("1432-marker-shape")
+
+    loop_mod.cancel_agent(cid)
+    assert cid in loop_mod._pre_admission_stops
 
     loop_mod.purge_conversation_state(cid, cancel_live_run=True)
 
-    assert cid in loop_mod._pre_admission_stops
+    assert cid not in loop_mod._pre_admission_stops
     # Cleanup: never leave the marker for a later test in this worker.
     loop_mod._pre_admission_stops.discard(cid)
 
