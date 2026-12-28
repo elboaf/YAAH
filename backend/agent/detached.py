@@ -196,6 +196,20 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # enqueue_message falls back to a fresh id then).
             stable_id=stable if isinstance(stable, int) else None,
         )
+        # #1441 grill ruling (Q2): a re-queued UNATTENDED notice re-arms
+        # the rescue. Without this, a notice re-queued by a busy drain and
+        # again by the run-end follow-up outlives the original rescue
+        # window, and a later interactive run advances the generation and
+        # drops it as stale -- the user never learns the process finished.
+        # The fresh rescue watches the SAME (stable) id; the existing
+        # busy-sweep in _rescue keeps it alive across further hops.
+        if item.get("unattended_stamp") and isinstance(stable, int):
+            _schedule_queue_rescue(
+                conversation_id, stable,
+                str(item.get("text") or ""),
+                item.get("run_generation"),
+                unattended_stamp=True,
+            )
 
 
 

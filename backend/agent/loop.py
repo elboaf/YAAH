@@ -2554,7 +2554,8 @@ def _flush_pending_notices(conversation_id: int, *, workspace: str,
 
 def _drain_queue(conversation_id: int, *, held_stop: bool = False,
                  held_stop_origin: int | None = None,
-                 scheduled: bool = False) -> list[dict]:
+                 scheduled: bool = False,
+                 plain_unattended: bool = False) -> list[dict]:
     items = _message_queues.get(conversation_id) or []
     if items:
         _message_queues[conversation_id] = []
@@ -2618,12 +2619,25 @@ def _drain_queue(conversation_id: int, *, held_stop: bool = False,
             from backend.agent import detached as _detached
             _detached._requeue_items(conversation_id, dropped)
         items = kept
+    # #1441 grill ruling (Q6): one clean rule -- an unattended run never
+    # consumes user-authored text as model input. The stamped-notice
+    # refusal above covers notices; this covers the PLAIN user messages
+    # the same drain would otherwise persist. When plain_unattended is
+    # set, plain items are re-queued (ids kept) for the next interactive
+    # consumer instead. The end-drain path (_handoff_end_items) does NOT
+    # set it: its plain items ride the client hand-off (queued_autosend /
+    # custody), which is the user-facing delivery the rule preserves.
+    if scheduled and plain_unattended and items:
+        from backend.agent import detached as _detached
+        _detached._requeue_items(conversation_id, items)
+        items = []
     return items
 
 
 async def _take_injections(
     conversation_id: int, *, steered: bool = False, held_stop: bool = False,
     held_stop_origin: int | None = None, scheduled: bool = False,
+    plain_unattended: bool = False,
 ) -> list[dict]:
     """Drain queued messages at a step boundary and persist each as a user
     row (the transcript reads chronologically; replay feeds them to the
@@ -2634,7 +2648,8 @@ async def _take_injections(
     fire must not persist another unattended run's notice as model input."""
     items = _drain_queue(conversation_id, held_stop=held_stop,
                          held_stop_origin=held_stop_origin,
-                         scheduled=scheduled)
+                         scheduled=scheduled,
+                         plain_unattended=plain_unattended)
     for it in items:
         await add_message(
             conversation_id, "user", it["text"], images=it.get("images") or None,
@@ -4109,6 +4124,12 @@ async def run_agent(
     # #1346: also forwarded into the claimed body, which suppresses the
     # session-goal write and the completion verifier on unattended fires.
     scheduled: bool = False,
+    # #1441 grill ruling (Q3): the buffer object a scheduled fire stamped
+    # BEFORE claiming (scheduler's own_buf). The claimed body may only get
+    # THAT buffer back from rearm -- a live buffer the caller never stamped
+    # belongs to another run and must not be adopted. None for every other
+    # caller shape (interactive, notification, wake, continuations).
+    tape_reserved: "dict | None" = None,
     # #1223 review (Minor): the run's cancel signal, reserved by the
     # endpoint BEFORE the run's first await. When present, this run uses
     # THAT event everywhere (its own cancel event, the pre-admission-stop
@@ -4326,7 +4347,7 @@ async def run_agent(
     _entry: dict | None = (_channel or {}).get("entry")
 
     _own_tape = scheduler_mod.rearm_interactive_tape(
-        conversation_id, scheduled=scheduled,
+        conversation_id, scheduled=scheduled, reserved=tape_reserved,
     )
     # #1229 review round 6: hand the armed buffer to the driver's
     # registry entry - identity-guarded (never a successor's entry:
@@ -4382,7 +4403,17 @@ async def run_agent(
             # snapshot must not keep advertising a batch that belongs to
             # an earlier run. Notification/wake continuations keep the
             # old behavior - they are not new user-facing claims.
-            clear_handoff_custody(conversation_id)
+            #
+            # #1441 grill ruling (Q1): the retirement is scoped to a run
+            # that RESERVED its own tape buffer before claiming -- the
+            # real scheduled fire, a user-facing claim. A scheduled
+            # CONTINUATION (the notice-delivery follow-up, which never
+            # stamps a buffer and passes tape_reserved=None) does NOT
+            # retire custody: it is a notice delivery, not a new claim,
+            # and retiring the batch there stranded a user message the
+            # client may never have seen (CodeRabbit's major finding).
+            if tape_reserved is not None:
+                clear_handoff_custody(conversation_id)
     try:
         async for event in _run_agent_claimed(
             conversation_id,
@@ -7436,6 +7467,7 @@ async def _run_agent_claimed(
                 held_stop=hold_stopped_notices,
                 held_stop_origin=hold_stopped_origin,
                 scheduled=scheduled,
+                plain_unattended=scheduled,
             ):
                 yield _ndjson(
                     {"type": "user_injected", "text": inj["text"], "id": inj["id"], "images": inj.get("images", []), "attachments": inj.get("attachments", []), "skills": inj.get("skills", []), **({"steered": True} if _steered_no_tool else {})}
@@ -8129,6 +8161,7 @@ async def _run_agent_claimed(
                     held_stop=hold_stopped_notices,
                     held_stop_origin=hold_stopped_origin,
                     scheduled=scheduled,
+                    plain_unattended=scheduled,
                 ):
                     yield _ndjson(
                         {
@@ -8470,7 +8503,8 @@ async def _run_agent_claimed(
                 for _inj in await _take_injections(conversation_id,
                                                    held_stop=hold_stopped_notices,
                                                    held_stop_origin=hold_stopped_origin,
-                                                   scheduled=scheduled):
+                                                   scheduled=scheduled,
+                                                   plain_unattended=scheduled):
                     yield _ndjson({
                         "type": "user_injected",
                         "text": _inj["text"],
@@ -8522,7 +8556,8 @@ async def _run_agent_claimed(
         for inj in await _take_injections(conversation_id,
                                           held_stop=hold_stopped_notices,
                                           held_stop_origin=hold_stopped_origin,
-                                          scheduled=scheduled):
+                                          scheduled=scheduled,
+                                          plain_unattended=scheduled):
             yield _ndjson(
                 {
                     "type": "user_injected",
