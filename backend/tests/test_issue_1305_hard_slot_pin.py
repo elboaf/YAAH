@@ -565,3 +565,166 @@ async def test_flush_skips_checkpoint_write_on_failed_reread(
     assert state.get("wrote") is None, (
         "no ledger write may follow an empty reread"
     )
+
+
+# ---------------------------------------------------------------------------
+# The live router's status-less shape: the pin is the attribution
+# ---------------------------------------------------------------------------
+
+
+def _statusless_models_payload():
+    """The live router's flat OpenAI-style /v1/models entry: NO status
+    field at all (verified live 2026-12-22 against 192.168.1.170:8080).
+    No child identity to fingerprint - boot_fingerprint is None."""
+    return {"data": [{"id": PRESET}]}
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_attributes_the_observed_pin(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """THE live-shape regression: on a status-less router the bootstrap
+    landing used to be unattributable (two missing fingerprints are not
+    same-child evidence - #1304 review), so the BASE save never fired,
+    no save action ever ran, and the pin was NEVER banked - every
+    turn's selection fell to biggest-desk and every massive
+    conversation paid full prefill. The pin is IDENTITY-FREE desk
+    evidence: when the pinned desk is observed in the post-probe
+    snapshot, the conversation's desk is established and the BASE save
+    lands on it, banking the pin."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # The aux bootstrap prefill is a real model call: fake it (the
+    # bootstrap's landing is observed on the router's own snapshot,
+    # which this test pins by hand below).
+    async def _fake_chat(*a, **kw):
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to slot 3 (its desk, not the biggest one).
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    posts_before = router.posts
+
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert (
+        "http://h:8080/slots/3?action=save", base_name
+    ) in posts_before, (
+        f"the status-less bootstrap must save the observed pinned desk: "
+        f"{posts_before}"
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 3
+    assert any(b["file"] == base_name and b["kind"] == "base"
+               for b in ledger["bins"]), ledger["bins"]
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_without_observed_pin_still_skips(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """The #1304 guard survives the fix: with NO pin (or a pin naming a
+    desk the snapshot does not observe), the status-less bootstrap
+    landing stays unattributable and the BASE save is skipped - the
+    identity guard is bypassed ONLY by a positively observed pin."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    async def _fake_chat(*a, **kw):
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+    # No pin banked at all.
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), f"unattributed status-less bootstrap saved: {router.posts}"
+
+
+@pytest.mark.asyncio
+async def test_statusless_flush_saves_when_pin_agrees_with_probe(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """The flush's twin: on a status-less router with no unique
+    measurement match, the retain guard used to fire on the None ==
+    None agreement (two missing fingerprints are not evidence). The
+    pin is: when the conversation's pin names the probe's selection,
+    the desk IS established and the turn-end conv save fires - a
+    massive conversation's checkpoint (and its pin re-bank) must not
+    stay blocked forever, or the next turn re-prefills everything."""
+    router = _Router()
+    router.n_saved = 900
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # Conv 42's pin: slot 1. The probe's selection (memory dead, pin
+    # idle) lands on slot 1 too.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    # Gate ownership with NO usable child identity (boot None) - the
+    # shape a status-less gate publishes.
+    sc._SLOT_STATE[key] = {
+        "boot": None, "conversation_id": 42, "id_task": 5,
+        "prompt_key": None, "slot": 1,
+    }
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42, system_prompt=SP,
+        usage=None,  # no measurement: the pin is the only desk evidence
+        tools=TOOLS, history=[],
+    )
+    assert (
+        "http://h:8080/slots/1?action=save", sc.conv_bin_name(42)
+    ) in router.posts, (
+        f"the status-less flush must save the pin-agreeing desk, "
+        f"got {router.posts}"
+    )
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 1
+
+
+@pytest.mark.asyncio
+async def test_statusless_flush_retains_when_pin_disagrees(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """The guard's other half: no pin names the probe's selection - the
+    conversation's desk is NOT established by the pin, and the retain
+    stands exactly as before (the #1304 shape)."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+    # A pin for ANOTHER conversation (slot 1) - conv 42 has none, and
+    # the probe's selection is slot 1 (biggest desk): the pin-agreement
+    # check reads conv 42's own pin (None), never the sibling's.
+    sc._bank_pin(API.rstrip("/"), PRESET, 77, 1)
+    key = sc._state_key(API.rstrip("/"), PRESET)
+    sc._SLOT_STATE[key] = {
+        "boot": None, "conversation_id": 42, "id_task": 5,
+        "prompt_key": None, "slot": 1,
+    }
+    router.posts.clear()
+    await sc.flush(
+        model="", effort="", conversation_id=42, system_prompt=SP,
+        usage=None, tools=TOOLS, history=[],
+    )
+    assert not any(
+        fname == sc.conv_bin_name(42) and "action=save" in url
+        for url, fname in router.posts
+    ), f"unpinned status-less flush saved: {router.posts}"

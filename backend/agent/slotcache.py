@@ -1922,14 +1922,66 @@ async def _gate_inner(
             # alive then). Simply rejecting every status-less save would
             # defeat #1304 - the gate and the flush keep working, only
             # the identity-blind BASE save is skipped.
+            pin_attributed = False
             if boot is None:
-                log.info(
-                    "slotcache: status-less router (no child identity) - "
-                    "the bootstrap landing is not attributable; skipping "
-                    "the BASE save (#1304 review)"
+                # #1304 review's identity guard: two missing
+                # fingerprints are not same-child evidence. But the pin
+                # (#1305) is an IDENTITY-FREE attribution: the pin names
+                # the desk this conversation's own actions targeted, and
+                # the aux prefill below ran under the slot lock with no
+                # other desk under management - so when the pin's desk is
+                # OBSERVED in the post-probe snapshot, the conversation's
+                # desk IS established, child identity notwithstanding.
+                # Without this shape the live status-less router never
+                # banks a pin (every save action banks one), the pin tier
+                # of _select_slot stays empty forever, and the biggest-
+                # desk fallback parks every turn on one desk - which pays
+                # full prefill on every massive conversation. The pin
+                # names a DESK, never a bin: a replacement child's bin
+                # directory is per-boot, so a recycled pin can at worst
+                # misdirect a restore onto a desk holding a sibling's
+                # leftovers, and the erase-then-restore bounds that damage
+                # to one cold prefill - the exact bound _bank_pin's
+                # docstring already accepted for stale pins.
+                pin = (
+                    _read_pin(api_base, preset, conversation_id)
+                    if conversation_id is not None else None
                 )
-                _own_gate()
-                return
+                pin_desk = (
+                    next(
+                        (
+                            s
+                            for s in (post_slots or [])
+                            if pin is not None and s.get("id") == pin
+                        ),
+                        None,
+                    )
+                    if pin is not None else None
+                )
+                if pin_desk is None:
+                    log.info(
+                        "slotcache: status-less router (no child identity) "
+                        "and no observed pinned desk - the bootstrap "
+                        "landing is not attributable; skipping the BASE "
+                        "save (#1304 review)"
+                    )
+                    _own_gate()
+                    return
+                log.info(
+                    "slotcache: status-less router - the conversation's "
+                    "pin names desk %s, observed in the post-probe "
+                    "snapshot; attributing the bootstrap landing to it "
+                    "(identity-free pin attribution)",
+                    pin_desk.get("id"),
+                )
+                boot_observed = pin_desk
+                boot_slot = pin_desk.get("id")
+                # The pin IS the attribution: skip the footprint/anchor
+                # machinery below entirely (it reads id_task continuity
+                # across the window, which a recycled task id cannot
+                # corroborate on a status-less router - the pin's desk
+                # observation replaces it).
+                pin_attributed = True
             remembered = (
                 state.get("slot")
                 if state.get("boot") == boot and state.get("slot") is not None
@@ -1947,7 +1999,9 @@ async def _gate_inner(
                 if s.get("id") in pre_sizes
                 and post_sizes[s.get("id")] != pre_sizes[s.get("id")]
             ]
-            if remembered is not None:
+            if pin_attributed:
+                pass  # the pin's observed desk IS the attribution above
+            elif remembered is not None:
                 desk = next(
                     (s for s in (post_slots or []) if s.get("id") == remembered),
                     None,
@@ -2768,7 +2822,19 @@ async def _flush_inner(
         elif (
             boot is None
             and identified is None
-            and (measured is None or record_slot == slot.get("id"))
+            # The pin (#1305) is identity-free desk evidence, same shape
+            # as the bootstrap side's: when the conversation's pin names
+            # the probe's selection, the desk IS established - a massive
+            # conversation's turn-end save must not stay blocked on a
+            # status-less router just because two missing fingerprints
+            # are not same-child evidence. The pin names the desk the
+            # conversation's OWN actions targeted; the probe's selection
+            # agreed with it, so photographing that desk is photographing
+            # the conversation's desk.
+            and not (
+                _read_pin(api_base, preset, conversation_id)
+                == slot.get("id")
+            )
         ):
             # Issue #1304 review (minor, turn-end flush): a
             # status-less router carries no child identity, and
