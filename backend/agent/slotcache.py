@@ -2185,11 +2185,60 @@ async def _gate_inner(
                     )
                 )
                 _pin_still_busy = bool(pin_desk.get("is_processing"))
+                # Review round 6 (CodeRabbit #1447): the landing probe
+                # is a SEPARATE HTTP read taken after the aux prefill
+                # returns, not an atomic observation of its completion.
+                # A sibling can finish on the pinned desk in the gap -
+                # before that read - and the probe then photographs the
+                # CUMULATIVE state: the prefill's footprint plus the
+                # sibling's tick, indistinguishable from a clean window
+                # in every observation the guards above collect. The
+                # prefill is the window's ONLY model call and the slot
+                # lock keeps it from interleaving with itself, and the
+                # router mints a fresh id_task per completion whose
+                # value IS the desk's prior value + 1 - so a window
+                # carrying N completions advances the desk's id_task
+                # by exactly N, and an advance of EXACTLY 1 across the
+                # whole window is the single-completion shape. Any
+                # other count - a sibling's tick before the landing
+                # probe folds into the first post-prefill observation
+                # and can never be unwoven from the cumulative counts -
+                # carries no attribution: skip. (The check is a COUNT,
+                # not the value 1: the router's ids need not start near
+                # zero - round 4's lesson, kept.) A missing router shape
+                # (absent or non-numeric id_task on either side) also
+                # carries no evidence: skip, same direction as a failed
+                # landing read.
+                _pin_open_t_raw = _pre_call_tasks.get(pin_desk.get("id"))
+                _pin_post_t_raw = _post_task_ids.get(pin_desk.get("id"))
+
+                def _pos_int(v):
+                    return isinstance(v, int) and not isinstance(v, bool)
+
+                _pin_single_advance = (
+                    _pos_int(_pin_open_t_raw)
+                    and _pos_int(_pin_post_t_raw)
+                    and _pin_post_t_raw == _pin_open_t_raw + 1
+                )
+                # NAMED, BOUNDED LIMIT (kept, not closed): a sibling
+                # that finished on the pinned desk BEFORE the window
+                # opened is baked into the window opening value and
+                # invisible to the advance count - the pre-call probe
+                # snapshot IS the window's opening observation, and no
+                # observation inside this window predates it. A
+                # pre-window tick therefore looks identical to a clean
+                # window in every count this guard collects. The bound
+                # is the one _bank_pin's docstring already accepted for
+                # stale pins: a misattributed desk's leftovers cost at
+                # most one cold prefill, because the erase-then-restore
+                # at restore time wipes whatever the desk holds before
+                # the conversation's own content lands.
                 if not (pin_footprint and pin_task_advanced
                         and not _other_task_movers
                         and _pin_positively_advanced
                         and _pin_landing_holds
-                        and not _pin_still_busy):
+                        and not _pin_still_busy
+                        and _pin_single_advance):
                     log.info(
                         "slotcache: status-less router - the pinned desk "
                         "%s shows no attributable bootstrap footprint "
@@ -2197,13 +2246,15 @@ async def _gate_inner(
                         "the window: %s, other movers: %s, positively "
                         "advanced past the window's opening: %s, the "
                         "landing probe holds: %s, still busy at the "
-                        "post-probe: %s; changed desks: %s) - the "
-                        "prefill's landing is not evidenced; skipping the "
-                        "BASE save (#1447 review)",
+                        "post-probe: %s, the window's task advance is "
+                        "exactly the prefill's own single completion: %s; "
+                        "changed desks: %s) - the prefill's landing is "
+                        "not evidenced; skipping the BASE save "
+                        "(#1447 review)",
                         pin_desk.get("id"), pin_footprint,
                         pin_task_advanced, _other_task_movers,
                         _pin_positively_advanced, _pin_landing_holds,
-                        _pin_still_busy, changed_ids,
+                        _pin_still_busy, _pin_single_advance, changed_ids,
                     )
                     _own_gate()
                     return
