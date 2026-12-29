@@ -2012,33 +2012,56 @@ async def _gate_inner(
                 # mid-window while THIS bootstrap runs elsewhere with no
                 # size change (an equal-size landing leaves no footprint
                 # of its own) - the sole-change check would then accept
-                # the sibling's footprint as the prefill's landing. The
-                # pinned desk must ALSO be undisturbed across the whole
-                # window: a sibling request ticks the task id of the
-                # desk it touches (the router mints a fresh task id per
-                # completion), so a moved id_task on the pinned desk is
-                # sibling activity, and the prefill's landing is not
-                # evidenced. Same shape as the identity-bearing anchor
-                # path's anchor_held_across (round 14).
+                # the sibling's footprint as the prefill's landing.
+                # Review round 3 (CodeRabbit #1447): the round-2
+                # undisturbed-task-id check (id_task must HOLD) proved
+                # too weak in both directions:
+                # - two missing ids compare equal, so a sibling that
+                #   moves the pinned desk at an equal size slips past
+                #   the hold check while the bootstrap lands elsewhere;
+                # - a real bootstrap completion ADVANCES the landing
+                #   desk's id_task, so the hold check would skip the
+                #   save the attribution is meant to make.
+                # The correct evidence is POSITIVE and on BOTH sides:
+                # the router mints a fresh task id per completion (the
+                # round-14 shape the identity-bearing paths rely on),
+                # so the pinned desk's id_task must ADVANCE across the
+                # window, and NO other desk's id_task may move (a
+                # sibling request ticks the id of the desk it touches -
+                # a second mover is indistinguishable from sibling
+                # activity on the pinned desk). Both facts together
+                # show the pinned desk served exactly one request - the
+                # bootstrap - and nothing else touched any desk.
                 _pre_task_ids = {
                     s.get("id"): s.get("id_task") for s in _slots_snapshot
                 }
                 _post_task_ids = {
                     s.get("id"): s.get("id_task") for s in (post_slots or [])
                 }
-                pin_held_across = (
-                    _pre_task_ids.get(pin_desk.get("id"))
-                    == _post_task_ids.get(pin_desk.get("id"))
+                pin_task_advanced = (
+                    _pre_task_ids.get(pin_desk.get("id")) is not None
+                    and _post_task_ids.get(pin_desk.get("id")) is not None
+                    and _post_task_ids.get(pin_desk.get("id"))
+                    != _pre_task_ids.get(pin_desk.get("id"))
                 )
-                if not (pin_footprint and pin_held_across):
+                _other_task_movers = [
+                    sid
+                    for sid in set(_pre_task_ids) | set(_post_task_ids)
+                    if sid != pin_desk.get("id")
+                    and _pre_task_ids.get(sid) != _post_task_ids.get(sid)
+                ]
+                if not (pin_footprint and pin_task_advanced
+                        and not _other_task_movers):
                     log.info(
                         "slotcache: status-less router - the pinned desk "
                         "%s shows no attributable bootstrap footprint "
-                        "(sole size change: %s, task id held across the "
-                        "window: %s; changed desks: %s) - the prefill's "
-                        "landing is not evidenced; skipping the BASE "
-                        "save (#1447 review)",
-                        pin_desk.get("id"), pin_footprint, pin_held_across,
+                        "(sole size change: %s, task id advanced across "
+                        "the window: %s, other movers: %s; changed "
+                        "desks: %s) - the prefill's landing is not "
+                        "evidenced; skipping the BASE save (#1447 "
+                        "review)",
+                        pin_desk.get("id"), pin_footprint,
+                        pin_task_advanced, _other_task_movers,
                         changed_ids,
                     )
                     _own_gate()
@@ -2046,9 +2069,10 @@ async def _gate_inner(
                 log.info(
                     "slotcache: status-less router - the conversation's "
                     "pin names desk %s, observed in the post-probe "
-                    "snapshot WITH the bootstrap's size footprint and an "
-                    "undisturbed task id; attributing the bootstrap "
-                    "landing to it (identity-free pin attribution)",
+                    "snapshot WITH the bootstrap's size footprint and a "
+                    "fresh task id, and no other desk moved; attributing "
+                    "the bootstrap landing to it (identity-free pin "
+                    "attribution)",
                     pin_desk.get("id"),
                 )
                 boot_observed = pin_desk

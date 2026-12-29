@@ -603,9 +603,19 @@ async def test_statusless_bootstrap_attributes_the_observed_pin(
     # prefill's footprint (review hardening #1447): the pinned desk's
     # observed size changes across the window - the way a real
     # router's /slots snapshot reports it after the aux call.
+    # Review round 3 (CodeRabbit #1447): a real bootstrap completion
+    # ADVANCES the landing desk's id_task (the router mints a fresh
+    # task id per completion), so the fake ticks slot 3's task id
+    # alongside the size change.
     async def _fake_chat(*a, **kw):
         router.slot = [
-            dict(s, n_prompt_tokens=(900 if s.get("id") == 3 else s.get("n_prompt_tokens")))
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 1 if s.get("id") == 3
+                         else s.get("id_task")),
+            )
             for s in router.slot
         ]
         return {"choices": [{"message": {"content": ""}}]}
@@ -655,12 +665,16 @@ async def test_statusless_bootstrap_skips_when_sibling_moves_pinned_desk(
 
     # The aux bootstrap prefill runs elsewhere and leaves NO size
     # footprint; a sibling completion changes the pinned desk's (slot
-    # 3) size AND ticks its id_task mid-window - before the post-probe
-    # reads the snapshot.
+    # 3) size mid-window - before the post-probe reads the snapshot.
+    # Review round 3 (CodeRabbit #1447): the sibling does NOT tick
+    # id_task here - the round-2 fake ticked it, which made the
+    # round-2 undisturbed check fire for the wrong reason. The
+    # round-3 guard requires a POSITIVE task-id advance on the pinned
+    # desk (the bootstrap's own landing); a sibling's un-ticked size
+    # change must not pass.
     async def _fake_chat(*a, **kw):
         router.slot = [
-            dict(s, n_prompt_tokens=999,
-                 id_task=(s.get("id_task") or 0) + 1)
+            dict(s, n_prompt_tokens=999)
             if s.get("id") == 3 else dict(s)
             for s in router.slot
         ]
@@ -825,6 +839,175 @@ async def test_statusless_bootstrap_without_observed_pin_still_skips(
         ]
         == 42
     ), "the no-pin skip must publish gate ownership for conv 42"
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_saves_when_completion_advances_pinned_task(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 3 (CodeRabbit #1447): a REAL bootstrap completion
+    ADVANCES the landing desk's id_task (the router mints a fresh task
+    id per completion). The round-2 undisturbed-task-id check (id_task
+    must HOLD) would skip the save the pin attribution exists to make -
+    the positive regression. The pinned desk's task id advancing (with
+    the sole size footprint and no other mover) IS the landing
+    evidence: the BASE save lands on the pinned desk and the pin
+    survives."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # The aux bootstrap prefill lands on the pinned desk (slot 3):
+    # its observed size grows AND its id_task advances - the way a
+    # real router reports the desk after serving the completion.
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 1 if s.get("id") == 3
+                         else s.get("id_task")),
+            )
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to slot 3 (its desk, not the biggest one).
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    posts_before = router.posts
+
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert (
+        "http://h:8080/slots/3?action=save", base_name
+    ) in posts_before, (
+        f"the advancing-task pinned desk (a real completion) must still "
+        f"save: {posts_before}"
+    )
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 3
+    assert any(b["file"] == base_name and b["kind"] == "base"
+               for b in ledger["bins"]), ledger["bins"]
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_skips_when_task_ids_are_missing(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 3 (CodeRabbit #1447): two MISSING id_task values
+    compare equal - the round-2 undisturbed check passed vacuously, so
+    a sibling that changes the pinned desk's size at an equal task id
+    (or with the bootstrap landing elsewhere at equal size) slipped
+    past. Without an ADVANCED task id on the pinned desk there is no
+    positive landing evidence: skip the BASE save, keep the gate
+    owned."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # Strip every id_task: the router's snapshot carries none (the
+    # status-less shape's task ids are absent/unmappable).
+    router.slot = [dict(s, id_task=None) for s in router.slot]
+
+    # The pinned desk's size grows across the window (the only size
+    # change) but NO task id ever advances - the size change alone
+    # cannot say the prefill landed there.
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(s, n_prompt_tokens=(999 if s.get("id") == 3
+                                     else s.get("n_prompt_tokens")))
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to the desk that grew.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), (
+        f"the missing-task-id pinned desk was saved as BASE without "
+        f"landing evidence: {router.posts}"
+    )
+    # The skip keeps the gate owned (the flush can still checkpoint).
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the missing-task-id skip must publish gate ownership for conv 42"
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_skips_when_sibling_ticks_other_task(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 3 (CodeRabbit #1447): the pinned desk's task id
+    advancing is landing evidence ONLY while NO other desk's task id
+    moved. A sibling request ticks the id of the desk it touches - a
+    second mover during the window makes the pinned desk's advance
+    indistinguishable from sibling activity, and the save is skipped
+    with the gate owned."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # The pinned desk (slot 3) grows and its task advances, AND a
+    # sibling ticks slot 0's task mid-window.
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 1
+                         if s.get("id") in (3, 0) else s.get("id_task")),
+            )
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to the desk that grew.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), (
+        f"a sibling-ticked window saved the pinned desk as BASE: "
+        f"{router.posts}"
+    )
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the sibling-mover skip must publish gate ownership for conv 42"
 
 
 @pytest.mark.asyncio
