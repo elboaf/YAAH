@@ -1499,151 +1499,268 @@ async def test_statusless_bootstrap_sibling_after_postprobe_skips_at_reval(
 
 
 @pytest.mark.asyncio
-async def test_statusless_bootstrap_banks_receipt_and_reval_passes(
+
+async def test_statusless_bootstrap_verifies_save_and_ledgers(
+
     monkeypatch, tmp_path, clean_env, router_cfg,
+
 ):
-    """Review round 7 (CodeRabbit #1447): the clean single-completion
-    window saves AND banks the save's attribution receipt in the
-    ledger - the desk state the revalidation read observed immediately
-    before the POST. The receipt makes the bin verifiable at restore
-    time (_receipt_matches)."""
+
+    """Review round 8 (CodeRabbit #1447): the clean single-completion
+
+    window saves, the post-save verification read confirms the desk
+
+    (the save's own bump moves id_task ABOVE the revalidation value,
+
+    the size still matches the attribution), and the ledger entry
+
+    records the verified desk state. The ledgered bin IS the verified
+
+    bin - the receipt check is at the save, not at the restore."""
+
     router = _Router()
+
     router.models = _statusless_models_payload()
+
     router.install(monkeypatch)
+
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
 
+
+
     async def _fake_chat(*a, **kw):
+
         router.slot = [
+
             dict(
+
                 s,
+
                 n_prompt_tokens=(900 if s.get("id") == 3
+
                                  else s.get("n_prompt_tokens")),
+
                 id_task=((s.get("id_task") or 0) + 1
+
                          if s.get("id") == 3 else s.get("id_task")),
+
             )
+
             for s in router.slot
+
         ]
+
         return {"choices": [{"message": {"content": ""}}]}
+
     monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+
 
     sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
 
+
+
     await sc.gate(
+
         model="", effort="", conversation_id=42,
+
         is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+
         history=[],
+
     )
+
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+
     assert (
+
         "http://h:8080/slots/3?action=save", base_name
+
     ) in router.posts, f"the clean window must save: {router.posts}"
+
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+
     entry = next(b for b in ledger["bins"] if b["file"] == base_name)
-    receipt = entry.get("attrib")
-    assert receipt, f"the save must bank an attribution receipt: {entry}"
-    # The receipt photographs the desk at the revalidation read: the
-    # prefill landed (size 900, id_task 6) and nothing moved after.
-    assert receipt["id_task"] == 6, receipt
-    assert receipt["n_tokens"] == 900, receipt
+
+    attrib = entry.get("attrib")
+
+    assert attrib and attrib.get("verified") is True, entry
+
+    # The verification read saw the save's OWN bump: id_task above the
+
+    # revalidation value (6), size still the attribution's 900.
+
+    assert attrib["id_task"] > 6, attrib
+
+    assert attrib["n_tokens"] == 900, attrib
 
 
-def test_receipt_matches_detects_post_save_replacement():
-    """Round 7 quarantine: a desk that still matches its receipt
-    verifies True; a desk whose id_task or size moved since the save
-    is a definite mismatch (False) - the bin's content was replaced
-    after the save; no receipt or no live id_task is unverifiable
-    (None), the #1179 rule."""
-    entry = {"attrib": {"id_task": 6, "n_tokens": 900, "ts": 1.0}}
-    assert sc._receipt_matches(
-        entry, {"id": 3, "id_task": 6, "n_prompt_tokens": 900}
-    ) is True
-    assert sc._receipt_matches(
-        entry, {"id": 3, "id_task": 7, "n_prompt_tokens": 900}
-    ) is False
-    assert sc._receipt_matches(
-        entry, {"id": 3, "id_task": 6, "n_prompt_tokens": 55936}
-    ) is False
-    assert sc._receipt_matches(
-        {}, {"id_task": 6, "n_prompt_tokens": 900}
-    ) is None
-    assert sc._receipt_matches(
-        entry, {"id": 3, "n_prompt_tokens": 900}
-    ) is None
-    assert sc._receipt_matches(entry, None) is None
+
 
 
 @pytest.mark.asyncio
-async def test_receipt_mismatch_quarantines_base_and_incidents_log(
+
+async def test_statusless_bootstrap_sibling_between_reval_and_save_no_ledger(
+
     monkeypatch, tmp_path, clean_env, router_cfg,
+
 ):
-    """Round 7 quarantine, end to end: a BASE bin whose banked receipt
-    no longer matches the desk it names is refused at the seed restore,
-    dropped from the ledger, logged as a verify-mismatch incident, and
-    the turn bootstraps a fresh BASE instead of publishing the
-    replaced content."""
-    inc_path = _test_incidents(monkeypatch, tmp_path)
+
+    """Review round 8 (CodeRabbit #1447) - the round-7 objection, now
+
+    closed: a sibling completion lands between the revalidation read
+
+    and the save POST. The pre-save receipt was true when taken; the
+
+    bot is right that it does not establish what the save WROTE. The
+
+    POST-SAVE verification read does: the desk's size no longer
+
+    matches the attribution (the sibling's content is on it), so the
+
+    ledger write is SKIPPED - the bin stays on the router's disk but
+
+    is never a restore candidate, and gate ownership is published."""
+
     router = _Router()
+
     router.models = _statusless_models_payload()
+
     router.install(monkeypatch)
+
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
 
+
+
     async def _fake_chat(*a, **kw):
+
         router.slot = [
+
             dict(
+
                 s,
+
                 n_prompt_tokens=(900 if s.get("id") == 3
+
                                  else s.get("n_prompt_tokens")),
+
                 id_task=((s.get("id_task") or 0) + 1
+
                          if s.get("id") == 3 else s.get("id_task")),
+
             )
+
             for s in router.slot
+
         ]
+
         return {"choices": [{"message": {"content": ""}}]}
+
     monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
 
+
+
     sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+
+
+    # The SIBLING fires between the revalidation read and the save
+
+    # POST: it swaps the pinned desk's content to a sibling size while
+
+    # the save is in flight. Read order: pre-call probe (1), landing
+
+    # probe (2), post-probe (3), revalidation (4), VERIFICATION (5) -
+
+    # the tick fires after read 5 is served (i.e. the router applies
+
+    # it while the save POST is in flight; the verification read still
+
+    # sees the post-save state INCLUDING the sibling's swap - which is
+
+    # the point: the verification read observes what the desk holds
+
+    # after the save, and the sibling's swap breaks the size match).
+
+    reads = {"n": 0}
+
+    _orig_get = router.get
+
+
+
+    async def _get_with_sibling_in_save_gap(url, **kw):
+
+        if "/slots?" in url:
+
+            reads["n"] += 1
+
+            if reads["n"] == 5:
+
+                router.slot = [
+
+                    dict(
+
+                        s,
+
+                        n_prompt_tokens=(55936 if s.get("id") == 3
+
+                                         else s.get("n_prompt_tokens")),
+
+                        id_task=((s.get("id_task") or 0) + 1
+
+                                 if s.get("id") == 3
+
+                                 else s.get("id_task")),
+
+                    )
+
+                    for s in router.slot
+
+                ]
+
+        return await _orig_get(url, **kw)
+
+
+
+    monkeypatch.setattr(router, "get", _get_with_sibling_in_save_gap)
+
+
+
     await sc.gate(
+
         model="", effort="", conversation_id=42,
+
         is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+
         history=[],
+
     )
+
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+
     assert (
+
         "http://h:8080/slots/3?action=save", base_name
-    ) in router.posts
 
-    # The SIBLING's completion lands after the save: the desk moves
-    # past the receipted state before the next conversation's gate.
-    router.slot = [
-        dict(
-            s,
-            id_task=((s.get("id_task") or 0) + 1
-                     if s.get("id") == 3 else s.get("id_task")),
-        )
-        for s in router.slot
-    ]
+    ) in router.posts, "the save POST still ran (no conditional save)"
 
-    # A NEW conversation seeds against the same persona: the receipt
-    # check fires BEFORE the restore and quarantines the bin.
-    await sc.gate(
-        model="", effort="", conversation_id=77,
-        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
-        history=[],
-    )
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+
     assert not any(
-        b["file"] == base_name for b in ledger["bins"]
-    ), f"the mismatched bin must be dropped from the ledger: {ledger}"
-    from backend.agent import incidents as _inc
-    if getattr(_inc, "drain_incidents", None) is not None:
-        # #1445's background writer landed on master after this branch
-        # forked; when present, drain it so the assertion sees the line.
-        _inc.drain_incidents()
-        text = inc_path.read_text(encoding="utf-8")
-        assert "verify-mismatch" in text
-        assert base_name in text
-    # The turn then bootstraps a fresh BASE. On this fake the desk
-    # holds the sibling's content, so the status-less attribution
-    # correctly refuses to bank - the safe direction: no bin at all
-    # beats a stranger's bin. (A clean desk re-banks the name with a
-    # fresh matching receipt - _bank_attrib runs on every save.)
+
+        b["file"] == base_name for b in ledger.get("bins", [])
+
+    ), f"the unverified bin must NOT be ledgered: {ledger}"
+
+    assert (
+
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+
+            "conversation_id"
+
+        ]
+
+        == 42
+
+    ), "the unverified skip must publish gate ownership for conv 42"
+
