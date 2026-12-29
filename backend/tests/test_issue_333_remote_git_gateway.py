@@ -139,6 +139,43 @@ async def test_gateway_local_none_only_for_local_failure(tmp_path):
     assert isinstance(rc, int)
 
 
+@pytest.mark.asyncio
+async def test_gateway_local_timeout_never_raises(monkeypatch, tmp_path):
+    # Production incident 2026-12-28: the git-info poll hit its 5s
+    # timeout branch, and the child exited between the timeout firing
+    # and proc.kill() — _check_proc raised ProcessLookupError out of
+    # _run_git_local, escaping the endpoint ("never raises" contract).
+    # Simulate the race: communicate() times out; by the time the kill
+    # runs the process is already gone.
+    import asyncio
+
+    class _DeadProc:
+        returncode = 0
+
+        async def communicate(self):
+            # The wait_for(..., timeout=5.0) around this raises
+            # TimeoutError — the exact branch where the race lives.
+            raise asyncio.TimeoutError
+
+        def kill(self):
+            # asyncio.Process.kill() on an exited-and-reaped process:
+            # _check_proc raises ProcessLookupError.
+            raise ProcessLookupError
+
+        async def wait(self):
+            return 0
+
+    async def _fake_spawn(*args, **kwargs):
+        return _DeadProc()
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", _fake_spawn, raising=False
+    )
+    rc, out = await gitexec._run_git_local(str(tmp_path), "status", "--porcelain")
+    assert rc == 124
+    assert "timed out" in out
+
+
 # ---- remote path: correctness through the channel ----
 
 
