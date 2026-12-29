@@ -327,13 +327,27 @@ async def _quarantine_attrib_mismatch(
         _write_ledger(api_base, preset, dropped)
     try:
         from backend.agent import incidents as _inc
-        _inc.log_incident(
-            "", "slotcache",
-            _inc.EVENT_VERIFY_MISMATCH,
-            f"BASE bin {bin_name} quarantined: its save-time receipt "
-            "no longer matches the desk it names - the bin's content "
-            "was replaced after the save",
-        )
+        # #1445: this runs on the event loop - the background writer
+        # twin keeps the file I/O off it. (The twin landed on master
+        # after this branch forked; the branch-local fallback keeps
+        # branch-local runs working until the merge.)
+        twin = getattr(_inc, "log_incident_async", None)
+        if twin is not None:
+            await twin(
+                "", "slotcache",
+                _inc.EVENT_VERIFY_MISMATCH,
+                f"BASE bin {bin_name} quarantined: its save-time receipt "
+                "no longer matches the desk it names - the bin's content "
+                "was replaced after the save",
+            )
+        else:
+            _inc.log_incident(
+                "", "slotcache",
+                _inc.EVENT_VERIFY_MISMATCH,
+                f"BASE bin {bin_name} quarantined: its save-time receipt "
+                "no longer matches the desk it names - the bin's content "
+                "was replaced after the save",
+            )
     except Exception:  # noqa: BLE001 - the incident is best-effort
         pass
     _ = conversation_id  # reserved for a per-conversation quarantine cap

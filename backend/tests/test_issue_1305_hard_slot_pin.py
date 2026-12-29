@@ -1634,6 +1634,12 @@ async def test_receipt_mismatch_quarantines_base_and_incidents_log(
     assert not any(
         b["file"] == base_name for b in ledger["bins"]
     ), f"the mismatched bin must be dropped from the ledger: {ledger}"
+    from backend.agent import incidents as _inc
+    drain = getattr(_inc, "drain_incidents", None)
+    if drain is not None:
+        # #1445's background writer landed on master after this branch
+        # forked; when present, drain it so the assertion sees the line.
+        drain()
     text = inc_path.read_text(encoding="utf-8")
     assert "verify-mismatch" in text
     assert base_name in text
