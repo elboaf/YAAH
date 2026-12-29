@@ -154,8 +154,12 @@ async def test_history_rebuild_skips_empty_tool_call_id(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_rate_limited_retry_is_quiet(monkeypatch):
     """A 429/quota fire with retries remaining settles 'error_quiet' (no
-    toast — the watcher only fires on exact 'error'); a non-rate-limit
-    failure still settles 'error'."""
+    toast — the watcher only fires on exact 'error').
+
+    #1408 (owner ruling, shape 2): a non-rate-limit failure with retries
+    remaining is quiet too — 'error' is the exhausted settle's vocabulary
+    only; the pause/resume-reset shape and any mid-chain failure must not
+    read as exhausted. The loud status lands on the FINAL failure."""
     from backend.tests.test_scheduler import make_agent, drain_pending
 
     conv = await create_conversation("agent chat", chat_type="agent")
@@ -181,12 +185,21 @@ async def test_rate_limited_retry_is_quiet(monkeypatch):
     row = await get_agent(agent_row["id"])
     assert row["last_status"] == "error_quiet", "rate-limited retry must not toast"
 
-    # Non-rate-limit failures keep the loud status.
+    # #1408: a non-rate-limit failure with retries remaining is quiet too —
+    # the loud 'error' is the exhausted settle's vocabulary only.
     async def fake_run_502(cid, prompt, workspace, **kw):
         raise RuntimeError("provider 502")
         yield  # pragma: no cover
 
     monkeypatch.setattr(loop, "run_agent", fake_run_502)
+    agent = await get_agent(agent_row["id"])
+    assert await sched.fire_agent(agent, is_retry=True) == "started"
+    await drain_pending()
+    row = await get_agent(agent_row["id"])
+    assert row["last_status"] == "error_quiet", (
+        "mid-chain failure must not read as exhausted (#1408)")
+
+    # The FINAL failure (budget spent) settles loud 'error'.
     agent = await get_agent(agent_row["id"])
     assert await sched.fire_agent(agent, is_retry=True) == "started"
     await drain_pending()

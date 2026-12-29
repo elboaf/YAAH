@@ -349,7 +349,10 @@ async def test_fire_failure_schedules_global_backoff_retry(monkeypatch):
     assert await sched.fire_agent(agent) == "started"
     await drain_pending()
     row = await get_agent(agent_row["id"])
-    assert row["last_status"] == "error"
+    # #1408 (owner ruling, shape 2): a non-final failure with retries still
+    # to come settles 'error_quiet', never 'error' (the "retries exhausted"
+    # vocabulary); only the exhausted settle below reads 'error'.
+    assert row["last_status"] == "error_quiet"
     # Retry parked ~backoff minutes out, regular slot preserved.
     retry_at = datetime.fromisoformat(row["next_fire_at"])
     delta = retry_at - datetime.now()
@@ -379,6 +382,9 @@ async def test_retry_exhaustion_leaves_error_and_clears_state(monkeypatch):
     agent = await get_agent(agent_row["id"])
     await sched.fire_agent(agent)  # initial attempt fails
     await drain_pending()
+    # #1408: the non-final failure settles 'error_quiet' — retries remain.
+    row_mid = await get_agent(agent_row["id"])
+    assert row_mid["last_status"] == "error_quiet"
     agent = await get_agent(agent_row["id"])
     await sched.fire_agent(agent, is_retry=True)  # retry 1 of 1 fails
     await drain_pending()
@@ -1326,3 +1332,85 @@ async def test_bare_fire_runs_in_the_tree_without_landing_settings(fake_model, t
     summary = _json.loads(summaries[-1]["content"])["file_changes"]
     assert summary["commit"] is None  # uncommitted: the agent chose not to
     assert "worktree" not in _json.dumps(summary)
+
+
+@pytest.mark.asyncio
+async def test_resume_after_pause_settles_honest_retry_posture(monkeypatch):
+    """#1408 (owner ruling, shape 2): a pause mid-backoff deliberately
+    resets the retry chain (#1329's "Clear on EVERY pause" stands) - the
+    post-resume failure parks attempts=1 AND its settle must NOT read as
+    exhausted ('error'). A fresh chain with retries remaining settles
+    'error_quiet' like every other non-final failure."""
+    from httpx import ASGITransport, AsyncClient
+
+    from backend.main import app
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace="C:/ws",
+        conversation_id=conv,
+    ))
+    aid = agent_row["id"]
+
+    async def flaky_run(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", flaky_run)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+
+    body = {
+        "workspace": "C:/ws", "name": "nightly",
+        "prompt": "summarize commits",
+        "schedule_type": "interval", "schedule_spec": {"minutes": 30},
+        "model": "", "effort": "", "subagent_model": "",
+        "notify_on_success": False, "enabled": True,
+    }
+    async with AsyncClient(transport=ASGITransport(app=app),
+                           base_url="http://t") as c:
+        # 1. A regular fire fails -> retry state parked (attempts=1).
+        agent = await get_agent(aid)
+        assert await sched.fire_agent(agent) == "started"
+        await drain_pending()
+        state = sched._retry_state.get(aid)
+        assert state is not None and state["attempts"] == 1
+        row = await get_agent(aid)
+        assert row["last_status"] == "error_quiet"
+
+        # 2. Pause (the UI's togglePause: full-record PATCH, enabled=false)
+        #    clears the parked retry state - deliberate, #1329 stands.
+        r = await c.patch(f"/api/agents/{aid}", json={**body, "enabled": False})
+        assert r.status_code == 200
+        assert aid not in sched._retry_state  # pause clears it - correct
+
+        # 3. Resume (full-record PATCH, enabled=true, same schedule).
+        r = await c.patch(f"/api/agents/{aid}", json=body)
+        assert r.status_code == 200
+
+        # 4. The next fire fails -> the chain restarts (attempts=1, the
+        #    ruling's accepted behavior) BUT the settle must be honest:
+        #    retries remain, so 'error_quiet' - never 'error'.
+        agent = await get_agent(aid)
+        assert await sched.fire_agent(agent) == "started"
+        await drain_pending()
+        row = await get_agent(aid)
+        state = sched._retry_state.get(aid)
+        assert state is not None and state["attempts"] == 1, (
+            "the post-resume failure restarts the chain at 1 (shape 2)")
+        assert row["last_status"] == "error_quiet", (
+            "a fresh chain with retries remaining must not settle 'error' "
+            "(the retries-exhausted vocabulary)")
+
+        # 5. The chain runs out: attempt 2 fails (attempts=2 == retry_count,
+        #    still parked), attempt 3 fails -> exhausted, settles 'error'.
+        agent = await get_agent(aid)
+        assert await sched.fire_agent(agent, is_retry=True) == "started"
+        await drain_pending()
+        state = sched._retry_state.get(aid)
+        assert state is not None and state["attempts"] == 2
+        agent = await get_agent(agent_row["id"])
+        assert await sched.fire_agent(agent, is_retry=True) == "started"
+        await drain_pending()
+        row = await get_agent(aid)
+        assert row["last_status"] == "error"
+        assert aid not in sched._retry_state  # retries exhausted

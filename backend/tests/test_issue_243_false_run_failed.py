@@ -33,7 +33,14 @@ from backend.tests.test_scheduler import drain_pending, make_agent
 @pytest.mark.asyncio
 async def test_claim_refusal_settles_error(monkeypatch):
     """AC 3: a fire that can't claim the conversation (lease held / turn
-    already running) IS a genuine failure — it settles 'error'."""
+    already running) IS a genuine failure — it settles the failure
+    vocabulary.
+
+    #1408 (owner ruling, shape 2): with retries remaining the settle is
+    'error_quiet' — 'error' is the exhausted settle's vocabulary only.
+    With retry_count=0 no retry is ever parked, so the first failure IS
+    the final settle and still reads 'error'."""
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (0, 5))
     conv = await create_conversation("agent chat", chat_type="agent")
     agent_row = await create_agent(make_agent(
         conversation_id=conv,
@@ -139,6 +146,10 @@ async def test_fatal_error_event_still_settles_error(monkeypatch):
             "fatal": True,
         }) + "\n"
 
+    # #1408 (owner ruling, shape 2): a fatal error with retries remaining
+    # settles 'error_quiet' — 'error' is the exhausted settle's vocabulary.
+    # retry_count=0 makes this fire the FINAL settle, which stays loud.
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (0, 5))
     monkeypatch.setattr(loop, "run_agent", fake_run)
     agent = await get_agent(agent_row["id"])
     assert await sched.fire_agent(agent) == "started"
@@ -150,7 +161,11 @@ async def test_fatal_error_event_still_settles_error(monkeypatch):
 @pytest.mark.asyncio
 async def test_unmarked_error_event_defaults_fatal(monkeypatch):
     """Back-compat: error events without a `fatal` marker (older code paths)
-    keep today's behavior — they settle 'error'."""
+    keep today's behavior — they settle the failure vocabulary.
+
+    #1408 (owner ruling, shape 2): with retries remaining the settle is
+    'error_quiet'; retry_count=0 makes this fire the final settle, loud."""
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (0, 5))
     conv = await create_conversation("agent chat", chat_type="agent")
     agent_row = await create_agent(make_agent(
         conversation_id=conv,

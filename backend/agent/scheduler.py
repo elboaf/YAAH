@@ -1465,7 +1465,17 @@ async def _run_and_settle(
             # toast watcher only fires on exact 'error' — so one outage
             # doesn't spam the user with a toast per retry fire. The final
             # failure after retries are exhausted still settles 'error'.
-            status = "error_quiet" if _is_rate_limit(error_text) else "error"
+            #
+            # #1408 (owner ruling: shape 2): a failed fire whose budget is
+            # NOT spent is never the "retries exhausted" settle either. A
+            # pause/resume cycle mid-backoff deliberately resets the chain
+            # (#1329's "Clear on EVERY pause" ruling stands), so the first
+            # post-resume failure parks attempts=1 with retries still to
+            # come — settling 'error' there would misreport a restarted
+            # chain as an exhausted one. Every non-final failure (rate
+            # limit or not) settles 'error_quiet'; only the exhausted
+            # settle below reads 'error'.
+            status = "error_quiet"
             await _patch(
                 aid,
                 next_fire_at=retry_at,
