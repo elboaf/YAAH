@@ -65,11 +65,11 @@ def test_blocking_append_does_not_block_the_event_loop(tmp_path, monkeypatch):
     Round 5 (CodeRabbit #1448 review): the old form awaited the ticker
     to completion before asserting, so a COMPLETED ticker proved
     nothing - all 15 entries land even when every tick ran late behind
-    a stalled loop. The reworked scenario synchronizes with the worker
-    ENTERING the append (the held window is real), then asserts that
-    enough ticker events occur WITHIN A DEADLINE while the append is
-    still held - the loop's liveness is measured during the hold, not
-    from the ticker's final count."""
+    a stalled loop. The reworked scenario measures liveness ONLY while
+    the append is held: the timer starts when the worker ENTERS the
+    append (ticks from before the hold cannot count), a 200 ms deadline
+    demands ticks that a 200 ms stall alone could not produce, and the
+    append is released only AFTER the timed progress check."""
     ws = str(tmp_path / "ws")
     release = threading.Event()
     entered = threading.Event()
@@ -84,6 +84,14 @@ def test_blocking_append_does_not_block_the_event_loop(tmp_path, monkeypatch):
     monkeypatch.setattr(incidents, "_append_sync", _slow_append)
 
     async def _scenario():
+        await incidents.log_incident_async(
+            ws, "run-1", incidents.EVENT_COLLISION, "slow")
+        # Wait for the worker to ENTER the append (the held window is
+        # open). The timer starts HERE - not before - so only ticks
+        # inside the held window count.
+        assert await asyncio.get_running_loop().run_in_executor(
+            None, entered.wait, 2.0), "the worker never entered the append"
+
         # A timer that ticks every 10 ms while the incident write is
         # held open.
         async def _ticker():
@@ -92,19 +100,16 @@ def test_blocking_append_does_not_block_the_event_loop(tmp_path, monkeypatch):
                 ticks.append(time.monotonic())
 
         t = asyncio.ensure_future(_ticker())
-        await incidents.log_incident_async(
-            ws, "run-1", incidents.EVENT_COLLISION, "slow")
-        # Wait for the worker to ENTER the append (the held window is
-        # open), then measure loop liveness DURING the hold: the timer
-        # must keep ticking while the file I/O is blocked.
-        assert await asyncio.get_running_loop().run_in_executor(
-            None, entered.wait, 2.0), "the worker never entered the append"
-        deadline = time.monotonic() + 0.5
-        while len(ticks) < 10 and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
-        assert len(ticks) >= 10, (
+        # The deadline (0.2 s) matches a 200 ms stall: a loop stalled
+        # for the whole probe could produce at most one tick, so
+        # demanding 8 ticks within the deadline fails the stall.
+        deadline = time.monotonic() + 0.2
+        while len(ticks) < 8 and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        assert len(ticks) >= 8, (
             f"the event loop stalled during the held append: "
-            f"{len(ticks)} ticks in 0.5s")
+            f"{len(ticks)} ticks in 0.2s")
+        # Release only after the timed progress check.
         release.set()
         await t
 
