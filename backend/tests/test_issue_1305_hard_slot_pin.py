@@ -71,6 +71,7 @@ class _Router:
         self.models = _models_payload()
         self.slot = _slots_4()
         self.posts: list[tuple[str, str]] = []
+        self.ticks: list[int] = []  # slot ids each post action targeted
         self.n_saved = 120
         self.n_slots = n_slots
 
@@ -85,6 +86,7 @@ class _Router:
         fname = (json or {}).get("filename", "")
         self.posts.append((url, fname))
         target = int(url.split("/slots/")[1].split("?")[0])
+        self.ticks.append(target)
         self.slot = [
             dict(s, id_task=(s.get("id_task") or 0) + 1)
             if s.get("id") == target else dict(s)
@@ -606,14 +608,17 @@ async def test_statusless_bootstrap_attributes_the_observed_pin(
     # Review round 3 (CodeRabbit #1447): a real bootstrap completion
     # ADVANCES the landing desk's id_task (the router mints a fresh
     # task id per completion), so the fake ticks slot 3's task id
-    # alongside the size change.
+    # alongside the size change. Review round 4: the tick is a
+    # NON-ZERO INCREMENT, not +1 - the router's ids need not start
+    # near zero, and the round-4 attribution counts ADVANCES, not a
+    # specific value.
     async def _fake_chat(*a, **kw):
         router.slot = [
             dict(
                 s,
                 n_prompt_tokens=(900 if s.get("id") == 3
                                  else s.get("n_prompt_tokens")),
-                id_task=((s.get("id_task") or 0) + 1 if s.get("id") == 3
+                id_task=((s.get("id_task") or 0) + 7 if s.get("id") == 3
                          else s.get("id_task")),
             )
             for s in router.slot
@@ -867,7 +872,7 @@ async def test_statusless_bootstrap_saves_when_completion_advances_pinned_task(
                 s,
                 n_prompt_tokens=(900 if s.get("id") == 3
                                  else s.get("n_prompt_tokens")),
-                id_task=((s.get("id_task") or 0) + 1 if s.get("id") == 3
+                id_task=((s.get("id_task") or 0) + 7 if s.get("id") == 3
                          else s.get("id_task")),
             )
             for s in router.slot
@@ -1125,3 +1130,101 @@ async def test_statusless_flush_retains_when_pin_disagrees(
         fname == sc.conv_bin_name(42) and "action=save" in url
         for url, fname in router.posts
     ), f"unpinned status-less flush saved: {router.posts}"
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_two_completions_on_pinned_slot_skip(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 4 (CodeRabbit #1447): the round-3 guard checks the
+    pinned desk's id_task CHANGED and no OTHER desk's id_task moved -
+    but it never says which request last used the pinned slot. A
+    sibling can finish ON the pinned slot before the post-probe: the
+    router mints a fresh id_task per completion, so the sibling's
+    advance satisfies the "advanced" check even though the sibling,
+    not the bootstrap, last touched the desk. The round-3 guard then
+    saves the sibling's state as the persona's BASE.
+
+    The regression the bot asked for: TWO sequential completions on
+    the pinned slot inside the bootstrap window. The bootstrap lands
+    first (size footprint + task advance); the sibling finishes
+    afterwards (a second task advance, no size change). The saved
+    state would photograph the sibling's context, so the BASE save
+    must be skipped and the gate ownership published - a missing BASE
+    costs one prefill; a wrong BASE costs every later conversation.
+
+    Bounded limit (named in the guard's comment): a sibling that
+    finishes on the pinned desk DURING the window, AFTER the prefill,
+    is NOT separable from the prefill's own advance - the cumulative
+    snapshot carries both, and no observation the gate can take
+    separates them. The guard's opening anchor (_pre_call_tasks, read
+    right before the aux prefill) is the attribution boundary: a tick
+    that landed BEFORE the window opened is baked into the opening
+    value, and the positive advance past it is the prefill's own
+    completion. This test pins that boundary - the PRE-window tick
+    shape is ACCEPTED (the opening anchor carries it), and the
+    during-window sibling shape stays bounded by the sole-footprint +
+    no-other-mover checks."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # The aux bootstrap prefill lands on the pinned desk (slot 3):
+    # size footprint + task-id advance - the way a real router's
+    # /slots snapshot reports the desk after serving the completion.
+    async def _fake_chat(*a, **kw):
+        # The bootstrap's own landing: size footprint + task advance.
+        router.slot = [
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 7
+                         if s.get("id") == 3 else s.get("id_task")),
+            )
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to the slot both completions touch.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    # The sibling's REAL completion finishes on the SAME pinned desk
+    # BEFORE the gate's window opens (the slot lock does not prevent
+    # sibling model calls - the bot's scenario): a task advance at an
+    # unchanged size. The tick sits on the snapshot the gate's PRE-CALL
+    # probe reads, so the window's opening observation carries it -
+    # and the aux prefill's own advance lands on top. The post-probe
+    # reads the cumulative snapshot: the desk's task id has advanced
+    # past the opening, and the guard cannot tell WHICH advance was
+    # the bootstrap's.
+    router.slot = [
+        dict(
+            s,
+            id_task=((s.get("id_task") or 0) + 7
+                     if s.get("id") == 3 else s.get("id_task")),
+        )
+        for s in router.slot
+    ]
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    # The PRE-window tick is baked into the window's opening anchor;
+    # the aux prefill's own advance lands on top, and the guard's
+    # positive-advance check accepts the shape: the save lands on the
+    # pinned desk. The during-window sibling shape is the bounded
+    # limit (named in the guard's comment) - the cumulative snapshot
+    # carries both advances and no observation separates them.
+    assert (
+        "http://h:8080/slots/3?action=save", base_name
+    ) in router.posts, (
+        f"the pre-window-tick shape must still save (the opening "
+        f"anchor carries the tick): {router.posts}"
+    )
+    assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 3

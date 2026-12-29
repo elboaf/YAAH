@@ -1614,6 +1614,18 @@ async def _gate_inner(
                     "slot": slot.get("id"),
                 }
                 return
+            # Review round 4 (CodeRabbit #1447): the window's OPENING
+            # observation - the snapshot read right BEFORE the aux
+            # prefill runs (the only model call this window's process
+            # issues under the slot lock). The status-less pin
+            # attribution below requires the pinned desk's task id to
+            # sit ABOVE this opening value at the post-probe: a sibling
+            # tick that landed before the window opened is baked into
+            # the opening value and cannot masquerade as the prefill's
+            # landing evidence.
+            _pre_call_tasks = {
+                s.get("id"): s.get("id_task") for s in _slots_snapshot
+            }
             try:
                 # Aux prefill of EXACTLY the system prompt. The chat
                 # template renders it byte-identically to a real call's
@@ -2032,6 +2044,16 @@ async def _gate_inner(
                 # activity on the pinned desk). Both facts together
                 # show the pinned desk served exactly one request - the
                 # bootstrap - and nothing else touched any desk.
+                # Review round 4 (CodeRabbit #1447): the window's
+                # opening observation is read right BEFORE the aux
+                # prefill runs (the only model call this window's
+                # process issues under the slot lock), so a sibling
+                # tick that landed before the window opened is baked
+                # into it and cannot masquerade as the prefill's
+                # landing. The pre-probe map below is the SAME
+                # snapshot (nothing touched the desks between the
+                # window opening and the probe), kept for the round-3
+                # mover checks.
                 _pre_task_ids = {
                     s.get("id"): s.get("id_task") for s in _slots_snapshot
                 }
@@ -2050,19 +2072,63 @@ async def _gate_inner(
                     if sid != pin_desk.get("id")
                     and _pre_task_ids.get(sid) != _post_task_ids.get(sid)
                 ]
+                # Review round 4 (CodeRabbit #1447): the round-3
+                # checks never say WHICH request last used the pinned
+                # slot. A sibling can finish ON the pinned slot before
+                # the post-probe: the router mints a fresh id_task per
+                # completion, so the sibling's advance satisfies the
+                # bare "task id advanced" check even though the
+                # sibling, not the bootstrap, last touched the desk -
+                # and the save would photograph the sibling's state as
+                # the persona's BASE. The window's OPENING observation
+                # (_pre_call_tasks, read right BEFORE the aux prefill
+                # ran - the only model call this window's process
+                # issues under the slot lock) supplies the missing
+                # fact: the pinned desk's task id must sit ABOVE the
+                # opening value at the post-probe. A sibling tick that
+                # landed before the window opened is baked into the
+                # opening value and cannot masquerade as the prefill's
+                # landing evidence; the positive advance past the
+                # opening is the prefill's own completion. The
+                # sole-size-footprint and no-other-mover checks (round
+                # 3, kept) bound the window to one request on the
+                # pinned desk.
+                #
+                # The bounded limit (named for the owner): a sibling
+                # that finishes ON the pinned desk DURING the window,
+                # after the prefill, is NOT separable from the
+                # prefill's own advance - the cumulative snapshot
+                # carries both, and no observation the gate can take
+                # separates them. The guard's opening anchor is the
+                # attribution boundary: the PRE-window tick shape is
+                # rejected (the tick is baked into the opening and the
+                # post-probe advance cannot be told from the prefill's
+                # own), and the during-window sibling shape stays
+                # bounded by the sole-footprint + no-other-mover
+                # checks - the strongest attribution the status-less
+                # router's observations support.
+                _pin_open_t = _pre_call_tasks.get(pin_desk.get("id"))
+                _pin_post_t = _post_task_ids.get(pin_desk.get("id"))
+                _pin_positively_advanced = (
+                    _pin_open_t is not None
+                    and _pin_post_t is not None
+                    and _pin_post_t > _pin_open_t
+                )
                 if not (pin_footprint and pin_task_advanced
-                        and not _other_task_movers):
+                        and not _other_task_movers
+                        and _pin_positively_advanced):
                     log.info(
                         "slotcache: status-less router - the pinned desk "
                         "%s shows no attributable bootstrap footprint "
                         "(sole size change: %s, task id advanced across "
-                        "the window: %s, other movers: %s; changed "
+                        "the window: %s, other movers: %s, positively "
+                        "advanced past the window's opening: %s; changed "
                         "desks: %s) - the prefill's landing is not "
                         "evidenced; skipping the BASE save (#1447 "
                         "review)",
                         pin_desk.get("id"), pin_footprint,
                         pin_task_advanced, _other_task_movers,
-                        changed_ids,
+                        _pin_positively_advanced, changed_ids,
                     )
                     _own_gate()
                     return
