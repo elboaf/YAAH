@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import signal
+import stat
 import subprocess
 from pathlib import Path
 
@@ -143,6 +144,24 @@ def resolve_path(workspace: str, rel_path: str) -> Path:
     """
     root = workspace_root(workspace)
     return (root / rel_path).resolve()
+
+
+def _reject_special(p: Path):
+    """Error dict when p is not a regular file (FIFOs, devices, sockets).
+
+    #1450 review: with no containment gate, a model-supplied path can name
+    a FIFO - opening one for read/write with no peer blocks the open. Tools
+    run as asyncio tasks (no worker thread), so the block would also wedge
+    Stop handling. Regular files anywhere (inside or outside the workspace)
+    pass; only the file type is checked, never the location.
+    """
+    try:
+        st = p.stat()
+    except OSError:
+        return None  # missing/unstatable: the callers' own checks handle it
+    if not stat.S_ISREG(st.st_mode):
+        return {"error": f"Not a regular file: {p}"}
+    return None
 
 
 # ---------------------------------------------------------------- schemas
@@ -1519,8 +1538,9 @@ async def read_file(
     p = resolve_path(workspace, path)
     if not p.exists():
         return {"error": f"File not found: {path}"}
-    if p.is_dir():
-        return {"error": f"Is a directory: {path}"}
+    special = _reject_special(p)
+    if special is not None:
+        return special
     try:
         text = p.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
@@ -1554,6 +1574,10 @@ async def read_file(
 async def write_file(workspace: str, path: str, content: str) -> dict:
     """Write content to a file (create parent dirs); full overwrite."""
     p = resolve_path(workspace, path)
+    if p.exists():
+        special = _reject_special(p)
+        if special is not None:
+            return special
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
@@ -1571,6 +1595,9 @@ async def edit_file(workspace: str, path: str, old_text: str, new_text: str) -> 
     p = resolve_path(workspace, path)
     if not p.exists():
         return {"error": f"File not found: {path}"}
+    special = _reject_special(p)
+    if special is not None:
+        return special
     try:
         text = p.read_text(encoding="utf-8")
         count = text.count(old_text)
