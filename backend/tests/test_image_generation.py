@@ -702,14 +702,16 @@ def test_upscale_image_accepts_paths_outside_workspace(configured, tmp_path, mon
     secret.write_bytes(_png(64, 64))
     for good in (
         "../secret.png",
-        "..\\secret.png",
+        # A backslash is NOT a path separator on POSIX runners, so a
+        # Windows-style backslash path is a literal (missing) filename
+        # there; it resolves on Windows, where it names the same file.
         str(secret),  # absolute, outside workspace
     ):
         result = asyncio.run(
             tools.execute_tool("upscale_image", {"path": good, "repeats": 1}, workspace=str(ws))
         )
         assert not result.get("error"), (good, result)
-    assert _FakeClient.upscale_calls == 3
+    assert _FakeClient.upscale_calls == 2
     # a legitimate in-workspace path still reads fine
     (ws / "ai-images" / "ok.png").write_bytes(_png(64, 64))
     ok = asyncio.run(

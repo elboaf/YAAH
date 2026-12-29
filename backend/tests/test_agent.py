@@ -168,9 +168,13 @@ def test_default_workspace_is_home():
     for ws in ("", ".", None):
         assert workspace_root(ws) == Path.home().resolve()
     # Relative paths still resolve against home; escaping paths resolve too
-    # (#1450: no containment gate).
-    assert str(resolve_path("", "notes.txt")).startswith(str(Path.home().resolve()))
-    assert resolve_path("", "../outside.txt") == (Path.home().parent / "outside.txt").resolve()
+    # (#1450: no containment gate). The expected parent comes from the
+    # RESOLVED home: on runners whose $HOME is a symlink (the herp pool's
+    # /home/<user> -> /srv/home/<user>), the unresolved home's parent is a
+    # different directory than the resolved workspace root's parent.
+    home = Path.home().resolve()
+    assert str(resolve_path("", "notes.txt")).startswith(str(home))
+    assert resolve_path("", "../outside.txt") == (home.parent / "outside.txt").resolve()
 
 
 # ---------------------------------------------------------------- loop
