@@ -505,6 +505,18 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN session_todos TEXT"
         )
+    if "scheduled_todos" not in conv_cols:
+        # #1394: a scheduled fire's checklist lives in its OWN column so it
+        # can never displace the goal's checklist (#855). The verifier
+        # (#1276 audit) and the goal overlay consume `session_todos` only;
+        # a fire's TodoWrite routes here (the tool-side twin of the #1369
+        # objective suppression), and nothing in the visible surface reads
+        # it - a fire's checklist is hidden from the overlay by design.
+        # Written only by the agent loop via TodoWrite on the scheduled
+        # posture; NULL/empty = feature inactive.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN scheduled_todos TEXT"
+        )
     if "persisted_skill_tail" not in conv_cols:
         # Persisted load_skill tail: the byte-exact "# Loaded skill" tail
         # message a static-mode conversation accumulated through the
@@ -1400,6 +1412,7 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "persisted_skill_tail_ws",
         "session_goal",
         "session_todos",
+        "scheduled_todos",
         "compaction_summary",
         "compaction_watermark",
         "model",
@@ -1421,6 +1434,9 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     # NULL so the column can never hold a meaningless empty string.
     if "session_todos" in updates and not updates["session_todos"].strip():
         updates["session_todos"] = None
+    # #1394: same rule for the fire-scoped checklist column.
+    if "scheduled_todos" in updates and not updates["scheduled_todos"].strip():
+        updates["scheduled_todos"] = None
     if not updates:
         return False
     if updates.get("model"):

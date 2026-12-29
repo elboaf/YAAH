@@ -88,7 +88,10 @@ TODO_WRITE_SCHEMA = {
             "'pending' for the rest. Use this to break a multi-part objective "
             "into a visible checklist so the goal card crosses items off as you "
             "finish them. Keep every item you want the user to see; drop items "
-            "only once they are completed."
+            "only once they are completed. On an unattended scheduled fire the "
+            "write is fire-scoped: it is stored in its own column (#1394) and "
+            "never replaces the goal checklist, so TodoRead still returns the "
+            "goal checklist afterwards."
         ),
         "parameters": {
             "type": "object",
