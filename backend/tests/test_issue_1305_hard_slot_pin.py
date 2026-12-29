@@ -88,6 +88,14 @@ class _Router:
         # exists (the failed-conv-fallback shape).
         self.fail_restores: set[str] = set()
         self.posts: list[tuple[str, str]] = []
+        # Round 10 (CodeRabbit #1447): content tracking. Each desk
+        # carries a content marker (the sibling swaps it), and the
+        # router records the marker the SAVE POST captured from its
+        # target desk - the content evidence a save test asserts on.
+        self.desk_content: dict[int, str] = {
+            s["id"]: f"desk{s['id']}-content" for s in _slots_4()
+        }
+        self.saved_content: list[tuple[int, str]] = []
         self.ticks: list[int] = []  # slot ids each post action targeted
         self.n_saved = 120
         self.n_slots = n_slots
@@ -102,6 +110,11 @@ class _Router:
     async def post(self, url, json=None, **kw):
         fname = (json or {}).get("filename", "")
         self.posts.append((url, fname))
+        if "action=save" in url:
+            target = int(url.split("/slots/")[1].split("?")[0])
+            self.saved_content.append(
+                (target, self.desk_content.get(target, ""))
+            )
         if "action=restore" in url and fname in self.fail_restores:
             # Round 9: the router fails the restore (a bin file that no
             # longer exists) - the restore action does not tick.
@@ -291,10 +304,15 @@ async def test_two_conversations_keep_own_slots_across_turns(
     # interesting one): the pin must direct the restore.
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
     sc._write_ledger(API.rstrip("/"), PRESET, {
+        # Round 10 (CodeRabbit #1447): the seeded BASE carries the
+        # verified post-save receipt - eligibility requires it.
         "bins": [dict(
             file=base_name, kind="base", n_tokens=900, n_written=900,
             boot=sc.boot_fingerprint(router.models["data"][0]),
-            id_task_at_save=5, prompt_key=base_name, ts=1,
+            id_task_at_save=5, prompt_key=base_name,
+            attrib={"id_task": 5, "n_tokens": 900, "verified": True,
+                    "ts": 1},
+            ts=1,
         )],
     })
 
@@ -376,10 +394,15 @@ async def test_gate_occupied_pin_falls_back_not_evicts(
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
     sc._write_ledger(API.rstrip("/"), PRESET, {
+        # Round 10 (CodeRabbit #1447): the seeded BASE carries the
+        # verified post-save receipt - eligibility requires it.
         "bins": [dict(
             file=base_name, kind="base", n_tokens=900, n_written=900,
             boot=sc.boot_fingerprint(router.models["data"][0]),
-            id_task_at_save=5, prompt_key=base_name, ts=1,
+            id_task_at_save=5, prompt_key=base_name,
+            attrib={"id_task": 5, "n_tokens": 900, "verified": True,
+                    "ts": 1},
+            ts=1,
         )],
     })
     # Conv 42 pinned to slot 3, but slot 3 is BUSY (sibling in flight).
@@ -1817,7 +1840,10 @@ async def test_statusless_bootstrap_same_size_replacement_before_save_no_ledger(
         fname = (json or {}).get("filename", "")
         if "action=save" in url and fname:
             # The sibling lands WHILE the save is in flight: different
-            # content, same token count, plus its own task bump.
+            # content, same token count, plus its own task bump. The
+            # content marker moves with it (round 10: the test tracks
+            # WHAT the save POST captured, not just task ids).
+            router.desk_content[3] = "sibling-content"
             router.slot = [
                 dict(
                     s,
@@ -1843,6 +1869,14 @@ async def test_statusless_bootstrap_same_size_replacement_before_save_no_ledger(
     assert (
         "http://h:8080/slots/3?action=save", base_name
     ) in router.posts, "the save POST still ran (no conditional save)"
+    # Round 10: CONTENT assertion. The sibling's swap landed inside the
+    # save POST handler, so the desk's marker was the sibling's at the
+    # capture: the save POST took the sibling's content - exactly why
+    # the ledger must never record this bin.
+    assert (3, "sibling-content") in router.saved_content, (
+        f"the save must capture the sibling's content at the POST: "
+        f"{router.saved_content}"
+    )
     ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
     assert not any(
         b["file"] == base_name for b in ledger.get("bins", [])
@@ -1946,3 +1980,77 @@ async def test_receipt_guard_holds_on_failed_conv_fallback_path(
     # the selection the turn's own probe made; the pin's desk was
     # busy-free but the probe prefers the in-process memory's desk).
     assert ("http://h:8080/slots/1?action=restore", base_name) in router.posts
+
+
+def _legacy_bin_entry():
+    """A pre-redesign BASE ledger entry: no attrib receipt block."""
+    return {
+        "file": "sys-x.bin",
+        "kind": "base",
+        "n_tokens": 90,
+        "n_written": 900,
+        "boot": "bootA",
+        "id_task_at_save": 6,
+        "prompt_key": "sys-x.bin",
+        "ts": 1,
+    }
+
+
+def _ledger_of(*bins):
+    return {"bins": list(bins)}
+
+
+def test_legacy_base_without_receipt_is_never_a_restore_candidate():
+    """Review round 10 (CodeRabbit #1447) - the demanded eligibility
+    rule: ledger membership alone does not verify a BASE. An entry
+    WITHOUT the post-save receipt (``attrib.verified``) - a pre-
+    redesign legacy bin - is never a restore candidate in EITHER
+    decide() path (the seed and the base-fallback): the turn
+    bootstraps a fresh BASE, the conservative direction #1179 applies
+    to unverifiable conv bins. A receipted entry still restores - the
+    mutation control that keeps the test honest in both directions."""
+    verified = dict(_legacy_bin_entry(), attrib={"id_task": 6,
+                                                 "verified": True, "ts": 1})
+    legacy = _legacy_bin_entry()  # no attrib block at all
+    corrupt = dict(_legacy_bin_entry(),
+                   attrib={"id_task": 6, "verified": False})
+
+    # Seed path (new conversation): verified restores, legacy/corrupt
+    # bootstrap.
+    d = sc.decide(
+        {"id_task": 9}, None, "bootA", _ledger_of(verified), 77, True,
+        "sys-x.bin",
+    )
+    assert d == {"action": "restore", "bin": "sys-x.bin", "reason": "seed"}
+    d = sc.decide(
+        {"id_task": 9}, None, "bootA", _ledger_of(legacy), 77, True,
+        "sys-x.bin",
+    )
+    assert d == {
+        "action": "bootstrap", "bin": "sys-x.bin", "reason": "need-base",
+    }
+    d = sc.decide(
+        {"id_task": 9}, None, "bootA", _ledger_of(corrupt), 77, True,
+        "sys-x.bin",
+    )
+    assert d["action"] == "bootstrap"
+
+    # Base-fallback path (existing conversation, no conv bin): same rule.
+    d = sc.decide(
+        {"id_task": 9}, None, "bootA", _ledger_of(verified), 42, False,
+        "sys-x.bin",
+    )
+    assert d == {
+        "action": "restore", "bin": "sys-x.bin", "reason": "base-fallback",
+    }
+    d = sc.decide(
+        {"id_task": 9}, None, "bootA", _ledger_of(legacy), 42, False,
+        "sys-x.bin",
+    )
+    assert d["action"] == "bootstrap"
+
+    # The helper itself: only a verified receipt passes.
+    assert sc._base_entry_verified(verified) is True
+    assert sc._base_entry_verified(legacy) is False
+    assert sc._base_entry_verified(corrupt) is False
+    assert sc._base_entry_verified(None) is False

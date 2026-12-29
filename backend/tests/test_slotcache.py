@@ -76,6 +76,11 @@ BASE = {
     "boot": "bootA",
     "id_task_at_save": 6,
     "prompt_key": "sys-x.bin",
+    # Round 10 (CodeRabbit #1447): the post-redesign BASE shape carries
+    # the post-save attribution receipt - a restore candidate ONLY when
+    # the entry is verified (the pure decide() tests below pin both
+    # directions).
+    "attrib": {"id_task": 6, "n_tokens": 90, "verified": True, "ts": 1},
     "ts": 1,
 }
 
@@ -941,14 +946,17 @@ def _fake_chat(monkeypatch, calls: list, payload=None, raise_exc=None,
 
 def _seed_base_ledger(monkeypatch, tmp_path, system_prompt, attrib=None):
     """Seed the ledger with the persona BASE under its REAL computed name
-    (base_bin_name hashes api_base+model+system_prompt). ``attrib``
-    banks a save-time attribution receipt on the entry (round 7); the
-    default keeps entries receipt-less (unverifiable -> restore)."""
+    (base_bin_name hashes api_base+model+system_prompt). Round 10
+    (CodeRabbit #1447): the seeded entry carries the VERIFIED
+    post-save receipt by default - the restore-candidate rule now
+    requires ``attrib.verified``; pass ``attrib={...}`` to override the
+    receipt shape on the entry."""
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     name = sc.base_bin_name("http://h:8080/v1", "x2.m", system_prompt, TOOLS)
     entry = dict(BASE, file=name, prompt_key=name)
-    if attrib is not None:
-        entry["attrib"] = attrib
+    entry["attrib"] = dict(attrib) if attrib is not None else {
+        "id_task": 6, "n_tokens": 90, "verified": True, "ts": 1
+    }
     sc._write_ledger(
         "http://h:8080/v1",
         "x2.m",
@@ -2052,6 +2060,7 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
         attrib={
             "id_task": mint1["id_task_at_save"],
             "n_tokens": mint1["n_tokens"],
+            "verified": True,
             "ts": 1,
         },
     )

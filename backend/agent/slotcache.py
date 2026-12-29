@@ -711,6 +711,22 @@ def _bin_entry(ledger: dict, name: str) -> dict | None:
     return None
 
 
+def _base_entry_verified(entry: dict | None) -> bool:
+    """Review round 10 (CodeRabbit #1447): a BASE bin is a restore
+    candidate ONLY when its ledger entry carries the post-save
+    attribution receipt (``attrib.verified``) - the save's verification
+    read confirmed the desk it wrote. Ledger membership ALONE does not
+    verify a legacy entry: bins written before this receipt existed
+    have no ``attrib`` block, and membership cannot prove their content
+    passed any attribution check. Unverified entries are ineligible -
+    the turn bootstraps a fresh BASE (the conservative direction, the
+    same policy #1179 applies to unverifiable conv bins). One cold
+    prefill re-banks a verified entry over the legacy one."""
+    if not entry:
+        return False
+    return bool((entry.get("attrib") or {}).get("verified"))
+
+
 def _drop_bin(ledger: dict, name: str) -> dict | None:
     """Remove one bin entry from the ledger. Returns the updated ledger,
     or None when the entry was not present (nothing to write)."""
@@ -1269,7 +1285,15 @@ def decide(
             # bot's own round-7 objection ("a pre-save receipt does
             # not establish what the save wrote") - and a bin that
             # passed that check is trusted at restore like any other.)
-            return {"action": "restore", "bin": base_name, "reason": "seed"}
+            # Round 10 (CodeRabbit #1447): trusted means VERIFIED - an
+            # entry without the post-save receipt (a pre-redesign legacy
+            # bin) is never a restore candidate; bootstrap re-banks one.
+            if _base_entry_verified(base_entry):
+                return {
+                    "action": "restore",
+                    "bin": base_name,
+                    "reason": "seed",
+                }
         return {"action": "bootstrap", "bin": base_name, "reason": "need-base"}
     # A conv bin is only eligible while its prompt head still matches
     # (issue #557 review round 1): a bin baked under an old system prompt
@@ -1320,10 +1344,18 @@ def decide(
                 else "its recorded chain no longer matches the replayed "
                 "history",
             )
-    if base_entry:
+    if _base_entry_verified(base_entry):
         # (Round 8: the base-fallback receipt check is retired with the
         # seed one - see the is_new_conversation branch above.)
-        return {"action": "restore", "bin": base_name, "reason": "base-fallback"}
+        # Round 10 (CodeRabbit #1447): ...and the fallback candidate is
+        # the VERIFIED BASE only - ledger membership alone does not
+        # verify a legacy entry; an unverifiable BASE falls through to
+        # the bootstrap below instead.
+        return {
+            "action": "restore",
+            "bin": base_name,
+            "reason": "base-fallback",
+        }
     # No checkpoint of any kind: bootstrapping the persona BASE also warms
     # this slot for the turn (the aux prefill replaces whatever stale
     # content the slot holds - its [system] prefix survives either way).
@@ -1563,17 +1595,22 @@ async def _gate_inner(
             candidates = [decision["bin"]]
             # Review round 7→9 (CodeRabbit #1447): the fallback
             # candidate here is the persona BASE - the same bin the
-            # round-7 objection covers. Under the redesigned guard a
-            # ledgered BASE only exists when its save's POST-SAVE
-            # verification read confirmed the desk (revalidation state
-            # held + EXACTLY the save's own +1 bump + the attributed
-            # size), so no receipt check is needed on this path:
-            # membership in the ledger IS the verification - the bot's
+            # round-7 objection covers. A ledgered BASE only exists
+            # when its save's POST-SAVE verification read confirmed
+            # the desk (revalidation state held + EXACTLY the save's
+            # own +1 bump + the attributed size). Round 10
+            # (CodeRabbit #1447): a pre-redesign entry (no attrib
+            # block) is NOT a candidate either - the membership test
+            # below requires the verified receipt, so the bot's
             # demanded "failed conv-bin fallback with an unverified
-            # BASE" cannot reach a restore candidate. A pre-redesign
-            # entry (no attrib block) restores as before - the #1179
-            # unverifiable rule.
-            if decision["bin"] != base_name and _bin_entry(ledger, base_name):
+            # BASE" cannot reach a restore candidate. Round 10 (CodeRabbit #1447): the
+            # membership test is now the VERIFICATION test - only a
+            # receipt-carrying (post-save-verified) entry joins the
+            # candidate list; a legacy entry without attrib is never a
+            # fallback candidate.
+            if decision["bin"] != base_name and _base_entry_verified(
+                _bin_entry(ledger, base_name)
+            ):
                 candidates.append(base_name)
             restored = None
             for cand in candidates:
