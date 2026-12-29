@@ -1476,11 +1476,22 @@ async def _run_and_settle(
             # limit or not) settles 'error_quiet'; only the exhausted
             # settle below reads 'error'.
             status = "error_quiet"
+            # #1408 review: the quiet settle removed the loud 'error' trace,
+            # so the parked retry itself must be durable: if the backend
+            # stays down past retry_at, startup recovery would otherwise
+            # roll the overdue slot forward with no failure notification.
+            # The row carries the park's metadata while the retry is parked
+            # (NULL = no retry parked); the boot roll-forward reads it.
             await _patch(
                 aid,
                 next_fire_at=retry_at,
                 last_finished_at=datetime.now().isoformat(timespec="seconds"),
                 last_status=status,
+                retry_meta=json.dumps({
+                    "attempts": attempts,
+                    "scheduled_next": (state or {}).get("scheduled_next"),
+                    "retry_at": retry_at,
+                }),
             )
             # #1378 review (race round 2): the fire's run settles even on
             # the retry-park path -- the marker must not outlive the run
@@ -1501,7 +1512,10 @@ async def _run_and_settle(
         "agent %s settled %s (source: %s)", aid, status,
         _settle_source(ok, error_text),
     )
-    await _patch(aid, last_finished_at=now_iso, last_status=status)
+    # #1408 review: a success or an exhausted settle ends the parked
+    # retry - the durable metadata goes with it (NULL = no retry parked).
+    await _patch(aid, last_finished_at=now_iso, last_status=status,
+                 retry_meta=None)
     # #1354 AC3: a fire that settled error (retries exhausted) is a
     # surprise moment - one incident line with the agent id and the settle
     # status. The line carries metadata only (never the error payload);
@@ -1621,6 +1635,18 @@ def clear_retry_state(agent_id: str):
     _busy_schedule_edits.pop(agent_id, None)
 
 
+async def clear_retry_state_durable(agent_id: str):
+    """#1408 review: async twin that ALSO drops the row's durable parked-retry
+    metadata (retry_meta). Pause/delete/cancel must clear it too: a paused
+    agent's parked retry is deliberately dropped (#1329's Clear on EVERY
+    pause), so the durable record must not survive to notify a retry that
+    was never going to run. Callers on the event loop use this; the sync
+    clear_retry_state keeps the in-memory tables only."""
+    _retry_state.pop(agent_id, None)
+    _busy_schedule_edits.pop(agent_id, None)
+    await _patch(agent_id, retry_meta=None)
+
+
 async def _tick():
     """Fire every due enabled agent — each as its own task, so agents run
     in parallel with each other and with the user's active turn."""
@@ -1674,6 +1700,7 @@ async def startup_roll_forward():
                 next_fire_at=compute_next_fire(
                     agent["schedule_type"], agent["schedule_spec"], now
                 ).isoformat(timespec="seconds"),
+                retry_meta=None,
             )
             continue
         try:
@@ -1681,11 +1708,33 @@ async def startup_roll_forward():
         except ValueError:
             overdue = True
         if overdue:
+            # #1408 review: an overdue slot may be a PARKED RETRY, not a
+            # regular slot - the park is in-memory, so a restart across
+            # retry_at used to roll it forward silently: the failure never
+            # notified (#1408's quiet settle removed the loud trace). The
+            # durable retry_meta distinguishes the two: it is written ONLY
+            # while a retry is parked and cleared on every settle, pause,
+            # delete, and roll - so its presence on an overdue row marks a
+            # dropped retry. The dropped retry gets ONE fire-failed
+            # incident line - the same vocabulary as the exhausted settle,
+            # never "retries exhausted" (the chain was NOT spent; the
+            # backend was down across the retry deadline). The meta is
+            # cleared with the roll; a regular slot (no meta) rolls exactly
+            # as before.
+            if agent.get("retry_meta"):
+                await incidents_mod.log_incident_async(
+                    agent.get("workspace"), f"agent-{agent['id']}",
+                    incidents_mod.EVENT_FIRE_FAILED,
+                    f"scheduled retry dropped while the backend was down "
+                    f"(agent {agent['id']}, retry slot {nxt} overdue; "
+                    f"execution resumes at the next regular slot)",
+                )
             await _patch(
                 agent["id"],
                 next_fire_at=compute_next_fire(
                     agent["schedule_type"], agent["schedule_spec"], now
                 ).isoformat(timespec="seconds"),
+                retry_meta=None,
             )
 
 

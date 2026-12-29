@@ -565,6 +565,16 @@ async def get_db() -> aiosqlite.Connection:
         # model-effort endpoint from the pinned chat's sub-agent picker,
         # same contract as model/effort.
         await db.execute("ALTER TABLE agents ADD COLUMN subagent_model TEXT NOT NULL DEFAULT ''")
+    if "retry_meta" not in agent_cols:
+        # #1408 review: durable parked-retry metadata. The retry park is
+        # in-memory (_retry_state), so a restart across retry_at used to
+        # roll the overdue retry slot forward silently - the failure never
+        # notified (#1408's quiet settle removed the only trace). The row
+        # carries {attempts, scheduled_next, retry_at} while a retry is
+        # parked; startup recovery distinguishes a parked retry from a
+        # regular slot and emits one fire-failed incident for a dropped
+        # retry. NULL = no retry parked.
+        await db.execute("ALTER TABLE agents ADD COLUMN retry_meta TEXT")
     # #365: same in-place drop for the dead landing columns (#359).
     for col in sorted({"landing_mode", "landing_branch"} & agent_cols):
         await db.execute(f"ALTER TABLE agents DROP COLUMN {col}")
@@ -2716,6 +2726,7 @@ AGENT_FIELDS = (
     "allow_ask_user", "retention",
     "notify_on_success", "enabled", "conversation_id",
     "next_fire_at", "last_fired_at", "last_finished_at", "last_status",
+    "retry_meta",
 )
 
 

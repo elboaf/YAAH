@@ -1414,3 +1414,97 @@ async def test_resume_after_pause_settles_honest_retry_posture(monkeypatch):
         row = await get_agent(aid)
         assert row["last_status"] == "error"
         assert aid not in sched._retry_state  # retries exhausted
+
+
+async def test_parked_retry_dropped_by_restart_notifies_once(monkeypatch, tmp_path):
+    """#1408 review (CodeRabbit round): a non-rate-limit failure parks a
+    retry; if the backend stays down past retry_at, the boot roll-forward
+    used to advance the overdue slot SILENTLY - the quiet settle removed
+    the loud trace, so the failure never notified. The durable retry_meta
+    distinguishes a parked retry from a regular slot: the dropped retry
+    gets ONE fire-failed incident line (never 'retries exhausted' - the
+    chain was not spent), the meta is cleared, and the slot rolls forward.
+    A regular overdue slot (no meta) rolls exactly as before."""
+    from pathlib import Path
+
+    from backend.agent import incidents as inc
+
+    monkeypatch.setenv("YAAH_INCIDENTS_DIR", str(tmp_path / "inc"))
+    inc._FULL_MEMO.clear()
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path),
+        conversation_id=conv,
+    ))
+    aid = agent_row["id"]
+
+    async def flaky_run(cid, prompt, workspace, **kw):
+        raise RuntimeError("provider 502")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(loop, "run_agent", flaky_run)
+    monkeypatch.setattr(sched, "get_retry_settings", lambda: (2, 5))
+
+    # 1. A regular fire fails -> retry parked, quiet settle, durable meta.
+    agent = await get_agent(aid)
+    assert await sched.fire_agent(agent) == "started"
+    await drain_pending()
+    row = await get_agent(aid)
+    assert row["last_status"] == "error_quiet"
+    meta = json.loads(row["retry_meta"])
+    assert meta["attempts"] == 1
+    retry_at = row["next_fire_at"]
+    assert meta["retry_at"] == retry_at
+
+    # 2. The backend stays down past retry_at: simulate the restart by
+    #    pushing the parked slot into the past, then roll forward.
+    await update_agent(aid, {"next_fire_at": (
+        datetime.now() - timedelta(minutes=1)
+    ).isoformat(timespec="seconds")})
+    await sched.startup_roll_forward()
+    await drain_pending()
+
+    # 3. The dropped retry notified ONCE, in the fire-failed vocabulary.
+    log_file = inc.log_path(str(tmp_path))
+    assert log_file.exists(), "the dropped retry must leave an incident line"
+    lines = [ln for ln in log_file.read_text(encoding="utf-8").splitlines()
+             if f"agent-{aid}" in ln and inc.EVENT_FIRE_FAILED in ln]
+    assert len(lines) == 1, "exactly ONE notification for the dropped retry"
+    assert "retries exhausted" not in lines[0], (
+        "the chain was NOT spent - never the exhausted vocabulary")
+
+    # 4. The slot rolled forward and the durable meta is cleared.
+    row = await get_agent(aid)
+    assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now()
+    assert row["retry_meta"] is None
+
+
+async def test_regular_overdue_slot_rolls_without_notification(monkeypatch, tmp_path):
+    """#1408 review: a regular slot with NO parked retry rolls forward
+    silently, exactly as before - the durable meta must not turn the
+    skip-missed-fires roll (#41) into a notification source."""
+    from backend.agent import incidents as inc
+
+    monkeypatch.setenv("YAAH_INCIDENTS_DIR", str(tmp_path / "inc"))
+    inc._FULL_MEMO.clear()
+
+    conv = await create_conversation("agent chat", chat_type="agent")
+    overdue = (datetime.now() - timedelta(minutes=5)).isoformat(
+        timespec="seconds")
+    agent_row = await create_agent(make_agent(
+        workspace=str(tmp_path),
+        conversation_id=conv,
+        next_fire_at=overdue,
+    ))
+    aid = agent_row["id"]
+    assert (await get_agent(aid))["retry_meta"] is None
+
+    await sched.startup_roll_forward()
+    await drain_pending()
+
+    row = await get_agent(aid)
+    assert datetime.fromisoformat(row["next_fire_at"]) > datetime.now()
+    log_file = inc.log_path(str(tmp_path))
+    assert not log_file.exists() or aid not in log_file.read_text(
+        encoding="utf-8"), "a regular slot must never notify"
