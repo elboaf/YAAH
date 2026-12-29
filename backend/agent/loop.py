@@ -49,6 +49,7 @@ from backend.agent.tools import (
     SCHEDULED_TOOLS,
     USER_TEXT_TOOLS,
     MEMORY_TOOLS,
+    _PEER_TOOL_NAMES,
     execute_tool,
     get_schemas,
     memory_workspace_for,
@@ -3763,6 +3764,14 @@ async def _execute_with_progress(
         # the dispatch funnel can drop an echoed fire-prompt objective on
         # unattended fires (the tool-side twin of #1346's direct-write
         # guard). execute_tool ignores the kwarg for every other tool.
+        tool_kwargs["scheduled"] = scheduled
+    if name in _PEER_TOOL_NAMES:
+        # #1333: the peer-note channel is conversation-scoped too - the
+        # sender IS the calling conversation, and the executor's scheduled
+        # guard needs the run's posture. Without both, every real
+        # dispatch injected conversation_id=None (send_note refused
+        # everything) and the scheduled posture never reached the guard.
+        tool_kwargs["conversation_id"] = conversation_id
         tool_kwargs["scheduled"] = scheduled
     if name in MEMORY_TOOLS:
         # #346: the canonical workspace root this turn resolved for

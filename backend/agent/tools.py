@@ -4572,19 +4572,27 @@ async def execute_tool(
         # Settings; crucially, the error must NOT name the config key or
         # file (the old message taught agents to bypass the toggle).
         return {"info": _SANDBOX_DISABLED_MSG}
-    if name in _PEER_TOOL_NAMES and (scheduled or remote_target):
+    if name in _PEER_TOOL_NAMES:
         # #1333: the executor's posture guard (the schema-side braces in
         # get_schemas). A scheduled fire or a remote session that still
         # calls the tools (schemas sent before a posture flip) is refused
-        # here, with the reason - nothing queues silently.
-        return {
-            "error": (
-                "The peer-note tools are offered to interactive local chats "
-                "only; this run is "
-                + ("scheduled" if scheduled else "remote")
-                + ". Route the message to the owner instead."
-            )
-        }
+        # here, with the reason - nothing queues silently. The remote
+        # posture derives from the workspace namespace and the active
+        # connection exactly like get_schemas computes it - an earlier
+        # draft referenced an undefined `remote_target` here, which made
+        # EVERY interactive call raise NameError before the guard ran.
+        _remote_target = (
+            namespaced is not None or remote_mod.get_remote() is not None
+        )
+        if scheduled or _remote_target:
+            return {
+                "error": (
+                    "The peer-note tools are offered to interactive local "
+                    "chats only; this run is "
+                    + ("scheduled" if scheduled else "remote")
+                    + ". Route the message to the owner instead."
+                )
+            }
     if name in _IMAGE_GEN_TOOLS and not image_generation_configured():
         # Same degrade-gracefully posture as memory/sandbox: the image
         # provider was unconfigured (or wiped) after the schemas were
@@ -4598,7 +4606,14 @@ async def execute_tool(
     if name in _PEER_TOOL_NAMES:
         # #1333: same funnel for the peer-note channel. The SENDER is the
         # calling conversation — the model never names itself, so a note's
-        # attribution cannot be forged from tool arguments.
+        # attribution cannot be forged from tool arguments. The schema's
+        # optional `workspace` is the TARGET workspace; the harness
+        # supplies the SENDER's workspace positionally (fn(workspace=...,
+        # **arguments)), so the model's key is remapped here - passing it
+        # through unrenamed would bind `workspace` twice and fail.
+        if "workspace" in arguments:
+            arguments = dict(arguments)
+            arguments["workspace_target"] = arguments.pop("workspace")
         arguments = {**arguments, "conversation_id": conversation_id}
     if name in SCHEDULED_TOOLS:
         # #1441: the run's scheduled posture rides the same funnel as the

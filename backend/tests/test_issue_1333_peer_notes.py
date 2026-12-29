@@ -458,3 +458,82 @@ async def test_delete_receiver_drops_pending_notes():
     assert loop.queue_items(peer)
     loop.purge_conversation_state(peer)
     assert not loop.queue_items(peer)
+
+
+# ------------------------------------- dispatch-path (review round)
+# The direct-helper tests above call tools.send_note directly; these go
+# through the REAL parent dispatch path (run_agent -> _execute_with_progress
+# -> execute_tool), which is where the posture binding, the caller context
+# and the schema-argument mapping live (CodeRabbit nitpick, folded in).
+
+class _PeerToolClient(FakeClient):
+    """Step 1 emits the given peer-tool call(s); step 2 answers."""
+
+    def __init__(self, tool_name, tool_args, hook=None):
+        super().__init__(hook=hook)
+        self._tool_name = tool_name
+        self._tool_args = tool_args
+
+    async def chat(self, messages, tools=None, stream=False, **kw):
+        # Unlike the base FakeClient, the peer-tool call is step 1 ALWAYS
+        # (no hook needed): the dispatch path itself is what is under test.
+        self.calls += 1
+        step1 = self.calls == 1
+        if step1:
+            return _FakeStream([
+                {
+                    "type": "tool_calls",
+                    "tool_calls": [
+                        {
+                            "id": "peer1",
+                            "type": "function",
+                            "function": {
+                                "name": self._tool_name,
+                                "arguments": json.dumps(self._tool_args),
+                            },
+                        },
+                    ],
+                },
+                {"type": "finish"},
+            ])
+        return _FakeStream([
+            {"type": "content", "text": "done"}, {"type": "finish"}])
+
+
+@pytest.mark.asyncio
+async def test_dispatch_list_peers_through_run_agent(patch_model):
+    """The fake model calls list_peers through run_agent: the dispatch
+    path must inject the calling conversation (the executor's caller
+    exclusion) and never NameError on the posture guard."""
+    sender = await create_conversation("dispatch-sender", workspace=WS_A)
+    peer = await create_conversation("dispatch-peer", workspace=WS_A)
+    patch_model(_PeerToolClient("list_peers", {}))
+    events = await _collect(loop.run_agent(sender, "go", WS_A))
+    res = next(e for e in events
+               if e["type"] == "tool_result" and e["name"] == "list_peers")
+    assert "error" not in res["result"], res["result"]
+    names = [p["name"] for p in res["result"]["peers"]]
+    # The caller never lists itself; the peer does.
+    assert "dispatch-peer" in names
+    assert "dispatch-sender" not in names
+
+
+@pytest.mark.asyncio
+async def test_dispatch_send_note_with_workspace_argument(patch_model):
+    """The fake model calls send_note WITH the schema's optional
+    `workspace` argument: dispatch remaps it to workspace_target (the
+    harness supplies the sender workspace positionally), the caller
+    context arrives, and the note delivers - no duplicate-keyword error,
+    no 'needs a calling conversation' refusal."""
+    sender = await create_conversation("wsmap-sender", workspace=WS_A)
+    peer = await create_conversation("wsmap-peer", workspace=WS_A)
+    patch_model(_PeerToolClient(
+        "send_note",
+        {"target": "wsmap-peer", "text": "dispatched note",
+         "workspace": WS_A},
+    ))
+    events = await _collect(loop.run_agent(sender, "go", WS_A))
+    res = next(e for e in events
+               if e["type"] == "tool_result" and e["name"] == "send_note")
+    assert "error" not in res["result"], res["result"]
+    assert res["result"].get("delivered") is True
