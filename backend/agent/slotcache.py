@@ -1935,7 +1935,12 @@ async def _gate_inner(
                 # check mirrors the flush's busy-sibling retain (Round
                 # 12): a desk that turned busy mid-window is a stranger
                 # in flight, and photographing it as BASE is the wrong-
-                # BASE harm this guard exists to prevent.
+                # BASE harm this guard exists to prevent. Review round 2
+                # (CodeRabbit #1447) added the landing-evidence half:
+                # the pinned desk must show the bootstrap's SOLE size
+                # footprint AND an undisturbed task id across the window
+                # (below) - a sibling's mid-window activity on the pinned
+                # desk is not the prefill's landing.
                 # Without this shape the live status-less router never
                 # banks a pin (every save action banks one), the pin tier
                 # of _select_slot stays empty forever, and the biggest-
@@ -2001,31 +2006,58 @@ async def _gate_inner(
                     and len(changed_ids) == 1
                     and changed_ids[0] == pin_desk.get("id")
                 )
-                if not pin_footprint:
+                # Review round 2 (CodeRabbit #1447): a sole size change
+                # on the pinned desk is not landing evidence BY ITSELF.
+                # A sibling completion can change the pinned desk's size
+                # mid-window while THIS bootstrap runs elsewhere with no
+                # size change (an equal-size landing leaves no footprint
+                # of its own) - the sole-change check would then accept
+                # the sibling's footprint as the prefill's landing. The
+                # pinned desk must ALSO be undisturbed across the whole
+                # window: a sibling request ticks the task id of the
+                # desk it touches (the router mints a fresh task id per
+                # completion), so a moved id_task on the pinned desk is
+                # sibling activity, and the prefill's landing is not
+                # evidenced. Same shape as the identity-bearing anchor
+                # path's anchor_held_across (round 14).
+                _pre_task_ids = {
+                    s.get("id"): s.get("id_task") for s in _slots_snapshot
+                }
+                _post_task_ids = {
+                    s.get("id"): s.get("id_task") for s in (post_slots or [])
+                }
+                pin_held_across = (
+                    _pre_task_ids.get(pin_desk.get("id"))
+                    == _post_task_ids.get(pin_desk.get("id"))
+                )
+                if not (pin_footprint and pin_held_across):
                     log.info(
                         "slotcache: status-less router - the pinned desk "
-                        "%s shows NO sole bootstrap footprint (changed "
-                        "desks: %s) - the prefill's landing is not "
-                        "evidenced; skipping the BASE save (#1447 "
-                        "review)",
-                        pin_desk.get("id"), changed_ids,
+                        "%s shows no attributable bootstrap footprint "
+                        "(sole size change: %s, task id held across the "
+                        "window: %s; changed desks: %s) - the prefill's "
+                        "landing is not evidenced; skipping the BASE "
+                        "save (#1447 review)",
+                        pin_desk.get("id"), pin_footprint, pin_held_across,
+                        changed_ids,
                     )
                     _own_gate()
                     return
                 log.info(
                     "slotcache: status-less router - the conversation's "
                     "pin names desk %s, observed in the post-probe "
-                    "snapshot WITH the bootstrap's size footprint; "
-                    "attributing the bootstrap landing to it "
-                    "(identity-free pin attribution)",
+                    "snapshot WITH the bootstrap's size footprint and an "
+                    "undisturbed task id; attributing the bootstrap "
+                    "landing to it (identity-free pin attribution)",
                     pin_desk.get("id"),
                 )
                 boot_observed = pin_desk
                 boot_slot = pin_desk.get("id")
-                # The pin + the observed footprint ARE the attribution:
-                # skip the anchor machinery below (it reads id_task
-                # continuity across the window, which a recycled task id
-                # cannot corroborate on a status-less router).
+                # The pin + the observed footprint + the undisturbed
+                # task id ARE the attribution: skip the anchor machinery
+                # below (it reads id_task continuity across the window,
+                # which a recycled task id cannot corroborate on a
+                # status-less router).
                 pin_attributed = True
             remembered = (
                 state.get("slot")
@@ -2867,20 +2899,17 @@ async def _flush_inner(
         elif (
             boot is None
             and identified is None
-            # The pin (#1305) is identity-free desk evidence, same shape
-            # as the bootstrap side's: when the conversation's pin names
-            # the probe's selection, the desk IS established - a massive
-            # conversation's turn-end save must not stay blocked on a
-            # status-less router just because two missing fingerprints
-            # are not same-child evidence. The pin names the desk the
-            # conversation's OWN actions targeted; the probe's selection
-            # agreed with it, so photographing that desk is photographing
-            # the conversation's desk.
-            and not (
-                _read_pin(api_base, preset, conversation_id)
-                == slot.get("id")
-                and measured is None
-            )
+            # Review round 2 (CodeRabbit #1447): the pin-agreement
+            # exemption that briefly lived here is RETIRED. On a
+            # status-less router _select_slot already prefers the idle
+            # pin, so pin agreement REPEATS the selection - it does not
+            # establish where the completed request ran. With no unique
+            # completion measurement the agreement is the only
+            # attribution, and photographing the agreed desk can
+            # overwrite the checkpoint with a sibling's state (the
+            # completion may have run on another desk). The #1304
+            # retain stands unconditionally: a unique measurement still
+            # saves (identified), everything else retains.
         ):
             # Issue #1304 review (minor, turn-end flush): a
             # status-less router carries no child identity, and

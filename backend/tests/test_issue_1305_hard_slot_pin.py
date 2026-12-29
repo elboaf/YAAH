@@ -635,6 +635,65 @@ async def test_statusless_bootstrap_attributes_the_observed_pin(
 
 
 @pytest.mark.asyncio
+async def test_statusless_bootstrap_skips_when_sibling_moves_pinned_desk(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 2 (CodeRabbit #1447): a sole size change on the
+    pinned desk is not landing evidence BY ITSELF. The bootstrap could
+    run on ANOTHER desk with no size change (an equal-size landing
+    leaves no footprint of its own) while a sibling completion changes
+    the PINNED desk's size and ticks its task id before the post-probe
+    reads - the sole-change check would then accept the sibling's
+    footprint as the prefill's landing and bank the sibling's state as
+    the persona's BASE. The pinned desk must also be UNDISTURBED
+    across the window (task id held): a moved id_task is sibling
+    activity, and the save is skipped with the gate owned."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # The aux bootstrap prefill runs elsewhere and leaves NO size
+    # footprint; a sibling completion changes the pinned desk's (slot
+    # 3) size AND ticks its id_task mid-window - before the post-probe
+    # reads the snapshot.
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(s, n_prompt_tokens=999,
+                 id_task=(s.get("id_task") or 0) + 1)
+            if s.get("id") == 3 else dict(s)
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to the desk the sibling moved.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), (
+        f"the sibling's footprint on the pinned desk was saved as "
+        f"BASE: {router.posts}"
+    )
+    # The skip keeps the gate owned (the flush can still checkpoint),
+    # same contract as the other attribution skips.
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the sibling-move skip must publish gate ownership for conv 42"
+
+
+@pytest.mark.asyncio
 async def test_statusless_bootstrap_retains_when_pinned_desk_has_no_footprint(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
@@ -769,16 +828,18 @@ async def test_statusless_bootstrap_without_observed_pin_still_skips(
 
 
 @pytest.mark.asyncio
-async def test_statusless_flush_saves_when_pin_agrees_with_probe(
+async def test_statusless_flush_retains_when_pin_agrees_with_probe(
     monkeypatch, tmp_path, clean_env, router_cfg,
 ):
-    """The flush's twin: on a status-less router with no unique
-    measurement match, the retain guard used to fire on the None ==
-    None agreement (two missing fingerprints are not evidence). The
-    pin is: when the conversation's pin names the probe's selection,
-    the desk IS established and the turn-end conv save fires - a
-    massive conversation's checkpoint (and its pin re-bank) must not
-    stay blocked forever, or the next turn re-prefills everything."""
+    """Review round 2 (CodeRabbit #1447): the pin-agreement exemption
+    is RETIRED. On a status-less router _select_slot already prefers
+    the idle pin, so pin agreement REPEATS the selection - it does not
+    establish where the completed request ran. With no unique
+    completion measurement (usage absent) the agreement is the only
+    attribution, and the completion may have run on another desk:
+    photographing the agreed desk can overwrite the checkpoint with a
+    sibling's state. The #1304 retain stands unconditionally; a unique
+    measurement still saves (the identified branch above)."""
     router = _Router()
     router.n_saved = 900
     router.models = _statusless_models_payload()
@@ -786,7 +847,8 @@ async def test_statusless_flush_saves_when_pin_agrees_with_probe(
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
 
     # Conv 42's pin: slot 1. The probe's selection (memory dead, pin
-    # idle) lands on slot 1 too.
+    # idle) lands on slot 1 too - the agreement shape the exemption
+    # used to save on.
     sc._bank_pin(API.rstrip("/"), PRESET, 42, 1)
     key = sc._state_key(API.rstrip("/"), PRESET)
     # Gate ownership with NO usable child identity (boot None) - the
@@ -801,12 +863,16 @@ async def test_statusless_flush_saves_when_pin_agrees_with_probe(
         usage=None,  # no measurement: the pin is the only desk evidence
         tools=TOOLS, history=[],
     )
-    assert (
-        "http://h:8080/slots/1?action=save", sc.conv_bin_name(42)
-    ) in router.posts, (
-        f"the status-less flush must save the pin-agreeing desk, "
-        f"got {router.posts}"
+    assert not any(
+        fname == sc.conv_bin_name(42) and "action=save" in url
+        for url, fname in router.posts
+    ), (
+        f"pin agreement alone saved the conversation checkpoint: "
+        f"{router.posts}"
     )
+    # The retain publishes no prompt head (round 15) and keeps the
+    # pin: the conversation's home is not re-banked onto a stranger's
+    # desk.
     assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 1
 
 
