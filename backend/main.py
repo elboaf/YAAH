@@ -1473,7 +1473,9 @@ async def api_delete_conversation(conversation_id: int):
     # bookkeeping too - the agent rows themselves stay (the UI confirms
     # the delete; a scheduled agent's pinned chat is the agent).
     for _aid in pinned_agent_ids:
-        scheduler_mod.clear_retry_state(_aid)
+        # #1408 review: the durable twin also drops the row's parked-retry
+        # metadata, so a deleted agent's retry can never notify at boot.
+        await scheduler_mod.clear_retry_state_durable(_aid)
     return {"ok": True}
 
 
@@ -3295,7 +3297,9 @@ async def api_agents_update(agent_id: str, request: Request):
         # (the bot's race: the claim released mid-handler, the fire has not
         # settled yet) would lose the edit before settlement applies it.
         # The fire's own settle path pops its retry state and stash.
-        scheduler_mod.clear_retry_state(agent_id)
+        # #1408 review: durable twin - a parked retry's row metadata goes
+        # with it, so an idle cleanup never leaves a stale retry_meta.
+        await scheduler_mod.clear_retry_state_durable(agent_id)
     if existing.get("enabled") and not record.get("enabled"):
         # Pausing a mid-run agent stops that run too: the user unchecking
         # "enabled" expects the agent to go quiet now, not after the current
@@ -3305,7 +3309,10 @@ async def api_agents_update(agent_id: str, request: Request):
         # Clear on EVERY pause: during backoff no run is active, yet the
         # parked state would otherwise carry its stale attempt budget into
         # the resumed schedule.
-        scheduler_mod.clear_retry_state(agent_id)
+        # #1408 review: durable twin - the deliberate pause reset drops the
+        # row's parked-retry metadata too, so a paused agent never fires a
+        # boot notification for a retry that was deliberately cleared.
+        await scheduler_mod.clear_retry_state_durable(agent_id)
     await scheduler_mod.ensure_scheduled()
     return await _agent_view(record)
 
@@ -3391,7 +3398,9 @@ async def api_agents_remove(agent_id: str):
         # is still there. A later DELETE (once the fault clears) completes
         # normally.
         if _delete_committed:
-            scheduler_mod.clear_retry_state(agent_id)
+            # #1408 review: durable twin - the deleted agent's parked-retry
+            # metadata goes with it.
+            await scheduler_mod.clear_retry_state_durable(agent_id)
     return {"ok": True}
 
 
