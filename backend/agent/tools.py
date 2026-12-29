@@ -706,7 +706,9 @@ async def branch_select(
         from backend.agent import incidents as incidents_mod
 
         err = (out or "").strip() or "checkout failed"
-        incidents_mod.log_incident(
+        # #1445: async twin - the append runs on the bounded background
+        # writer, never on this coroutine's event loop.
+        await incidents_mod.log_incident_async(
             workspace, f"conv-{conversation_id}" if conversation_id else "tool-branch",
             incidents_mod.EVENT_GIT_REFUSAL,
             f"branch switch to {branch} refused by git "

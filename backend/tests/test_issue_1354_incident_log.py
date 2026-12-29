@@ -152,6 +152,8 @@ def test_collision_detector_names_both_runs(tmp_path):
             asyncio.run(loop._emit_file_changes(102, ws, before))
         finally:
             file_changes.snapshot_workspace = orig
+        # #1445: the incident rode the background writer - drain it.
+        incidents.drain_incidents(timeout=5)
         path = incidents.log_path(ws)
         assert path.exists()
         text = path.read_text(encoding="utf-8")
@@ -260,6 +262,8 @@ def test_git_refusal_logs_one_line(tmp_path):
         conversation_id=9,
     ))
     assert result.get("ok") is False
+    # #1445: the incident rode the background writer - drain it.
+    incidents.drain_incidents(timeout=5)
     text = incidents.log_path(str(ws)).read_text(encoding="utf-8")
     assert "git-refusal" in text
     assert "other" in text
@@ -305,6 +309,8 @@ def test_fire_failed_settle_logs_agent_and_status(tmp_path):
          scheduler.get_conversation_meta) = orig
         loop_mod.run_agent = orig_run
         scheduler._retry_state.clear()
+    # #1445: the incident rode the background writer - drain it.
+    incidents.drain_incidents(timeout=5)
     text = incidents.log_path(ws).read_text(encoding="utf-8")
     assert "fire-failed" in text
     assert "agent-x" in text
@@ -442,6 +448,8 @@ def test_git_refusal_line_carries_no_raw_output(tmp_path):
     result = asyncio.run(tools_mod.branch_select(
         workspace=str(ws), branch="other", create=False, conversation_id=9))
     assert result.get("ok") is False
+    # #1445: the incident rode the background writer - drain it.
+    incidents.drain_incidents(timeout=5)
     text = incidents.log_path(str(ws)).read_text(encoding="utf-8")
     assert "git-refusal" in text
     # The line is metadata: it names the branch and the exit status, and

@@ -201,7 +201,8 @@ async def _emit_file_changes(
             for cid, (_ws, paths) in others.items():
                 overlap = sorted(mine & paths)
                 if overlap:
-                    incidents_mod.log_incident(
+                    # #1445: async twin - bounded background writer.
+                    await incidents_mod.log_incident_async(
                         workspace, f"conv-{_conversation_id}",
                         incidents_mod.EVENT_COLLISION,
                         f"possible collision with conv-{cid} on "
@@ -3002,17 +3003,22 @@ async def _await_approval(
         # #1354: an access-mode denial is a surprise moment - one
         # incident line (tool name only; args are NEVER logged).
         # Fire-and-forget; the run is unaffected by construction.
-        incidents_mod.log_incident(
+        # #1445: async twin - bounded background writer. wait=True: the
+        # denial result returns to the caller and its tests assert the
+        # file right after - the drain keeps that contract.
+        await incidents_mod.log_incident_async(
             workspace, f"conv-{conversation_id}",
             incidents_mod.EVENT_ACCESS_DENIED,
             f"user denied the {name} tool call",
+            wait=True,
         )
         return {"error": f"user denied the {name} tool call"}
     # Free-text answer: a denial carrying guidance for the model.
-    incidents_mod.log_incident(
+    await incidents_mod.log_incident_async(
         workspace, f"conv-{conversation_id}",
         incidents_mod.EVENT_ACCESS_DENIED,
         f"user denied the {name} tool call",
+        wait=True,
     )
     return {"error": f"user denied the {name} tool call: {answer}"}
 
@@ -3060,7 +3066,8 @@ async def run_gate(
         # too - one incident line (tool name only; args never logged).
         # Metadata only, fire-and-forget; the result is unchanged.
         if workspace is not None:
-            incidents_mod.log_incident(
+            # #1445: async twin - bounded background writer.
+            await incidents_mod.log_incident_async(
                 workspace, f"conv-{conversation_id}",
                 incidents_mod.EVENT_ACCESS_DENIED,
                 f"plan mode refused the {name} tool call",
