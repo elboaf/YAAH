@@ -72,9 +72,24 @@ async def test_file_exists_probe(tmp_path):
 @pytest.mark.asyncio
 async def test_file_exists_missing_workspace(tmp_path):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        # Missing relative target under a missing workspace: still False.
         r = await c.get(
             "/api/files/exists",
             params={"workspace": str(tmp_path / "gone"), "path": "x.txt"},
         )
         assert r.status_code == 200
         assert r.json() == {"exists": False}
+
+        # #1450 review: an EXISTING absolute file is linkable even when the
+        # workspace directory itself is missing.
+        outside = tmp_path / "gone-outside.txt"
+        outside.write_text("x")
+        try:
+            r = await c.get(
+                "/api/files/exists",
+                params={"workspace": str(tmp_path / "gone"), "path": str(outside)},
+            )
+            assert r.status_code == 200
+            assert r.json() == {"exists": True}
+        finally:
+            outside.unlink(missing_ok=True)

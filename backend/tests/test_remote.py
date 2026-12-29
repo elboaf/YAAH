@@ -1600,6 +1600,22 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
     finally:
         sibling.unlink(missing_ok=True)
 
+    # #1450 review: paths returned by the listing stay reusable verbatim -
+    # no whitespace stripping. A directory whose name ends in a space must
+    # be listable by the exact path the API returned. Windows mkdir strips
+    # trailing spaces, so this is POSIX-only.
+    if os.name != "nt":
+        spaced = tmp_path / "dir "
+        spaced.mkdir()
+        (spaced / "inner.txt").write_text("x")
+        async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
+            res = await c.get(
+                "/api/files/children",
+                params={"workspace": str(tmp_path), "path": "dir "},
+            )
+        assert res.status_code == 200
+        assert {e["name"] for e in res.json()["entries"]} == {"inner.txt"}
+
 
 @pytest.mark.asyncio
 async def test_children_proxied_with_namespace(monkeypatch):

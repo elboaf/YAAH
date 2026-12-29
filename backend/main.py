@@ -2229,8 +2229,11 @@ async def api_save_attachment(body: NewAttachment):
     if len(body.content.encode("utf-8")) > 2_000_000:
         raise HTTPException(status_code=413, detail="attachment exceeds the 2 MB limit")
     name = os.path.basename(body.name.replace("\\", "/")) or "attachment"
-    folder = resolve_path(body.workspace, ".yaah-attachments")
-    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        folder = resolve_path(body.workspace, ".yaah-attachments")
+        folder.mkdir(parents=True, exist_ok=True)
+    except ValueError as e:  # embedded null byte in workspace/path
+        raise HTTPException(status_code=400, detail=str(e))
     stem, dot, ext = name.rpartition(".")
     candidate = folder / name
     n = 1
@@ -3722,7 +3725,7 @@ async def api_file_children(workspace: str, path: str):
     root = workspace_root(workspace)
     # #1450: no containment gate - absolute paths browse as-is, relative
     # paths resolve against the workspace root.
-    raw = (path or "").strip()
+    raw = path or ""  # no strip(): valid POSIX names may end in whitespace
     dirpath = (
         _Path(raw).resolve() if os.path.isabs(raw) else (root / raw).resolve()
     )
@@ -3773,8 +3776,10 @@ async def api_file_exists(workspace: str, path: str):
         return _proxy_result(res)
 
     root = workspace_root(workspace)
-    if not root.exists():
-        return {"exists": False}
+    # #1450 review: an existing absolute file is linkable even when
+    # the workspace directory itself is missing; missing relative
+    # targets still answer False (resolution against a missing root
+    # never exists).
     target = (root / path).resolve()
     return {"exists": target.is_file()}
 
