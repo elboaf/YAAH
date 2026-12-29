@@ -1807,35 +1807,32 @@ async def test_statusless_bootstrap_same_size_replacement_before_save_no_ledger(
 
     # The SIBLING's completion fires inside the revalidation→save gap:
     # it swaps the pinned desk to a DIFFERENT context at the SAME
-    # token count (900) and adds its own id_task bump. Read order:
-    # pre-call probe (1), landing probe (2), post-probe (3),
-    # revalidation (4), VERIFICATION (5) - the swap fires after read
-    # 5 is served, i.e. while the save POST is in flight; the
-    # verification read sees the post-save state including it.
-    reads = {"n": 0}
-    _orig_get = router.get
+    # token count (900) and adds its own id_task bump. The swap runs
+    # from the router's SAVE-POST handler - BEFORE the save's own
+    # tick lands - so the sibling is ON the desk while the save
+    # writes, and the verification read observes the desk after both.
+    _orig_post = router.post
 
-    async def _get_with_same_size_swap(url, **kw):
-        if "/slots?" in url:
-            reads["n"] += 1
-            if reads["n"] == 5:
-                router.slot = [
-                    dict(
-                        s,
-                        # Same size the attribution photographed...
-                        n_prompt_tokens=(900 if s.get("id") == 3
-                                         else s.get("n_prompt_tokens")),
-                        # ...but a SECOND task bump: sibling completion
-                        # + the save's own = advance of two.
-                        id_task=((s.get("id_task") or 0) + 2
-                                 if s.get("id") == 3
-                                 else s.get("id_task")),
-                    )
-                    for s in router.slot
-                ]
-        return await _orig_get(url, **kw)
+    async def _post_with_swap_in_save_gap(url, json=None, **kw):
+        fname = (json or {}).get("filename", "")
+        if "action=save" in url and fname:
+            # The sibling lands WHILE the save is in flight: different
+            # content, same token count, plus its own task bump.
+            router.slot = [
+                dict(
+                    s,
+                    # Same size the attribution photographed...
+                    n_prompt_tokens=(900 if s.get("id") == 3
+                                     else s.get("n_prompt_tokens")),
+                    # ...plus its own bump on top of the save's.
+                    id_task=((s.get("id_task") or 0) + 1
+                             if s.get("id") == 3 else s.get("id_task")),
+                )
+                for s in router.slot
+            ]
+        return await _orig_post(url, json=json, **kw)
 
-    monkeypatch.setattr(router, "get", _get_with_same_size_swap)
+    monkeypatch.setattr(router, "post", _post_with_swap_in_save_gap)
 
     await sc.gate(
         model="", effort="", conversation_id=42,
@@ -1902,19 +1899,29 @@ async def test_receipt_guard_holds_on_failed_conv_fallback_path(
     entry = next(b for b in ledger["bins"] if b["file"] == base_name)
     assert entry.get("attrib", {}).get("verified") is True, entry
 
-    # Turn 2: conv 42 continues, decides a conv-bin restore... whose
-    # RESTORE fails (the router 500s the conv bin). The fallback then
-    # tries the persona BASE - the exact line the round-7 objection
-    # names. The BASE candidate is ledgered-and-verified, so the
-    # fallback restores it.
+    # Turn 2: conv 42 continues. The replayed history carries a
+    # MATCHING chain (keyed exactly as #1179 computes it), so decide()
+    # selects the CONV bin - and the router 500s that restore. The
+    # fallback then tries the persona BASE - the exact line the
+    # round-7 objection names. The BASE candidate is
+    # ledgered-and-verified, so the fallback restores it.
+    history = [
+        {"role": "user", "content": f"turn message {i}"} for i in range(10)
+    ]
+    key, n = sc.chain_key_of(history)
     ledger_path = tmp_path / "led.json"
     led = json.loads(ledger_path.read_text("utf-8"))
     conv_entry = {
         "file": sc.conv_bin_name(42), "kind": "turn",
-        "n_tokens": 5000, "n_written": 5000, "boot": None,
+        # 60000 tokens: above the junk guard's soft check (the desk
+        # observes 900 - the check needs conv_tokens >= observed // 4,
+        # and 60000 clears it easily), so decide() selects the conv
+        # bin for the restore.
+        "n_tokens": 60000, "n_written": 5000, "boot": None,
         "id_task_at_save": entry["attrib"]["id_task"],
         "conversation_id": 42, "prompt_key": base_name,
         "slot_target": 3, "ts": 2,
+        "chain_key": key, "chain_len": n,
     }
     ledger_path.write_text(
         json.dumps({"bins": led["bins"] + [conv_entry]}), encoding="utf-8"
@@ -1925,9 +1932,14 @@ async def test_receipt_guard_holds_on_failed_conv_fallback_path(
     await sc.gate(
         model="", effort="", conversation_id=42,
         is_new_conversation=False, system_prompt=SP, tools=TOOLS,
-        history=[],
+        history=history,
     )
     actions = [u.rsplit("action=", 1)[1] for u, _ in router.posts]
+    # The conversation-bin restore was ATTEMPTED first (the chain
+    # matched), failed, and only then did the BASE fallback fire.
+    assert (
+        "http://h:8080/slots/1?action=restore", sc.conv_bin_name(42)
+    ) in router.posts, f"the conv restore must be attempted first: {router.posts}"
     assert "restore" in actions, f"the fallback must restore the BASE: {router.posts}"
     # The BASE the fallback landed is the verified persona bin (on the
     # desk the conversation's pin names at THIS turn - slot 1 here,
