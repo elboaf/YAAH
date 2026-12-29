@@ -40,6 +40,7 @@ including frozen ones, and the off switch must work live.
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import collections
 import logging
@@ -118,8 +119,20 @@ def _get_queue() -> "queue.Queue":
 
 
 def _worker_loop() -> None:
-    """The single writer: take items, append, exit when the queue is
-    empty AND drained. Never raises (the append body swallows)."""
+    """The single writer: take items, append, exit ONLY on the poison
+    pill. Never raises (the append body swallows).
+
+    Round 5 (CodeRabbit #1448 review): the old "exit when the queue is
+    empty" retirement raced a producer - after the worker observed an
+    empty queue, a submission could enqueue an item and call
+    _ensure_worker() while the old worker was still exiting: startup
+    saw the worker alive (not yet unregistered) and did nothing, then
+    the worker cleared _worker without processing the new item - the
+    incident sat queued until another submission or a drain started a
+    worker, and shutdown never starts one, so it could be lost at exit.
+    The worker now waits on q.get() until the poison pill: an idle
+    worker blocks on the queue, so a submission always finds a live
+    worker (or starts one - the queue is never orphaned)."""
     global _worker
     q = _get_queue()
     try:
@@ -131,13 +144,18 @@ def _worker_loop() -> None:
                 break
             workspace, run_id, event_type, message = item
             try:
-                _append_sync(workspace, run_id, event_type, message)
+                # Round 5 (CodeRabbit #1448 review): the SAME lock as
+                # log_incident's sync surface - the cap check, the
+                # append, and the memo update must stay serialized
+                # across BOTH APIs. Without it, a worker append and a
+                # sync append can both read a count of MAX_LINES and
+                # write two "log full" markers.
+                with _thread_lock:
+                    _append_sync(workspace, run_id, event_type, message)
             except Exception:  # noqa: BLE001 - worker never dies
                 log.debug("incidents worker append failed", exc_info=True)
             finally:
                 q.task_done()
-            if q.empty():
-                break
     finally:
         _worker_idle.set()
         with _incident_queue_lock:
@@ -382,8 +400,14 @@ async def log_incident_async(workspace, run_id, event_type: str,
         log.debug("incidents log failed", exc_info=True)
         return
     if wait:
+        # Round 5 (CodeRabbit #1448 review): the drain polls with
+        # time.sleep() - calling it directly would block the event
+        # loop for up to the drain timeout, defeating this API's whole
+        # latency-isolation purpose. Run it in a thread and await the
+        # result: the wait behavior is preserved, the loop stays free.
         try:
-            drain_incidents()
+            await asyncio.to_thread(
+                drain_incidents, 5.0)  # bounded, same as the sync path
         except Exception:  # noqa: BLE001
             log.debug("incidents drain wait failed", exc_info=True)
 

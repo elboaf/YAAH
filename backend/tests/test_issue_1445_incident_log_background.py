@@ -60,13 +60,24 @@ def test_blocking_append_does_not_delay_the_async_caller(
 
 def test_blocking_append_does_not_block_the_event_loop(tmp_path, monkeypatch):
     """AC1 on the loop: a held incident append must not stop a
-    concurrent timer - the exact probe from the issue."""
+    concurrent timer - the exact probe from the issue.
+
+    Round 5 (CodeRabbit #1448 review): the old form awaited the ticker
+    to completion before asserting, so a COMPLETED ticker proved
+    nothing - all 15 entries land even when every tick ran late behind
+    a stalled loop. The reworked scenario synchronizes with the worker
+    ENTERING the append (the held window is real), then asserts that
+    enough ticker events occur WITHIN A DEADLINE while the append is
+    still held - the loop's liveness is measured during the hold, not
+    from the ticker's final count."""
     ws = str(tmp_path / "ws")
     release = threading.Event()
+    entered = threading.Event()
     ticks = []
     real_append = incidents._append_sync
 
     def _slow_append(*args, **kwargs):
+        entered.set()
         release.wait(timeout=5)
         return real_append(*args, **kwargs)
 
@@ -74,7 +85,7 @@ def test_blocking_append_does_not_block_the_event_loop(tmp_path, monkeypatch):
 
     async def _scenario():
         # A timer that ticks every 10 ms while the incident write is
-        # held open for 150 ms.
+        # held open.
         async def _ticker():
             for _ in range(15):
                 await asyncio.sleep(0.01)
@@ -83,13 +94,21 @@ def test_blocking_append_does_not_block_the_event_loop(tmp_path, monkeypatch):
         t = asyncio.ensure_future(_ticker())
         await incidents.log_incident_async(
             ws, "run-1", incidents.EVENT_COLLISION, "slow")
-        await asyncio.sleep(0.15)
+        # Wait for the worker to ENTER the append (the held window is
+        # open), then measure loop liveness DURING the hold: the timer
+        # must keep ticking while the file I/O is blocked.
+        assert await asyncio.get_running_loop().run_in_executor(
+            None, entered.wait, 2.0), "the worker never entered the append"
+        deadline = time.monotonic() + 0.5
+        while len(ticks) < 10 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert len(ticks) >= 10, (
+            f"the event loop stalled during the held append: "
+            f"{len(ticks)} ticks in 0.5s")
         release.set()
         await t
 
     asyncio.run(_scenario())
-    # The timer kept running while the append was held: ~15 ticks.
-    assert len(ticks) >= 10
     assert incidents.drain_incidents(timeout=5)
 
 
@@ -260,3 +279,102 @@ def test_sync_surface_stays_inline(tmp_path):
     ws = str(tmp_path / "ws")
     incidents.log_incident(ws, "run-1", incidents.EVENT_COLLISION, "inline")
     assert incidents.log_path(ws).read_text(encoding="utf-8").strip()
+def test_two_apis_share_the_append_lock(tmp_path, monkeypatch):
+    """Round 5 (CodeRabbit #1448 review): the worker append and the
+    sync surface share _thread_lock - a concurrent log_incident() and
+    worker append cannot both pass the cap check and write two
+    "log full" markers. The lock is held across the count check, the
+    append, and the memo update in BOTH paths."""
+    ws = str(tmp_path / "ws")
+    path = incidents.log_path(ws)
+    path.parent.mkdir(parents=True)
+    lines = "".join(
+        f"2026-12-28T00:00:00Z | run-1 | git-refusal | line {i}" + "\n"
+        for i in range(incidents.MAX_LINES))
+    path.write_text(lines, encoding="utf-8")
+
+    # Submit through the async twin (the worker path) AND fire the sync
+    # surface; both must serialize under the lock.
+    asyncio.run(incidents.log_incident_async(
+        ws, "run-1", incidents.EVENT_COLLISION, "async side"))
+    incidents.log_incident(ws, "run-2", incidents.EVENT_GIT_REFUSAL,
+                           "sync side")
+    assert incidents.drain_incidents(timeout=5)
+    text = path.read_text(encoding="utf-8")
+    # Exactly ONE log-full marker: the two appends serialized, so only
+    # the first saw count == MAX_LINES.
+    assert text.count("log-full") == 1, (
+        f"two log-full markers - the APIs did not share the lock: {text}")
+
+
+def test_worker_retirement_never_orphans_a_submission(tmp_path, monkeypatch):
+    """Round 5 (CodeRabbit #1448 review): the worker exits ONLY on the
+    poison pill - an idle worker blocks on q.get(), so a submission
+    after the queue drained always finds a live worker (or starts one).
+    The old "exit when empty" retirement could orphan an incident: the
+    worker observed an empty queue, a producer enqueued while the old
+    worker was still exiting (startup saw it alive and did nothing),
+    and the worker then exited without processing the item - lost at
+    exit (shutdown never starts a worker).
+
+    The race is forced, not hoped for: the FIRST append is held open,
+    so the worker is mid-item while the queue empties; the second
+    submission lands in that window. With retire-on-empty the worker
+    observes the empty queue after the held append and breaks out,
+    orphaning item 2; with wait-on-queue it takes item 2 from the
+    queue and processes it."""
+    ws = str(tmp_path / "ws")
+    real_append = incidents._append_sync
+
+    # The orphan window is between the worker's q.empty() check and its
+    # exit: the worker sees an empty queue, a producer enqueues while the
+    # worker is still exiting (startup sees it alive and does nothing),
+    # and the worker then exits without processing the item. Force that
+    # window deterministically: the queue's empty() reports True ONCE -
+    # the worker's retirement check - while a second item is actually
+    # queued. With retire-on-empty the worker breaks out and the item is
+    # orphaned; with wait-on-queue the worker never checks empty() and
+    # takes the item from the queue.
+    class _LyingQueue:
+        """Wraps the real queue; empty() lies True exactly once."""
+
+        def __init__(self, inner):
+            self._inner = inner
+            self._lied = False
+
+        def get(self):
+            return self._inner.get()
+
+        def task_done(self):
+            self._inner.task_done()
+
+        def empty(self):
+            if not self._lied:
+                self._lied = True
+                return True
+            return self._inner.empty()
+
+        def put_nowait(self, item):
+            self._inner.put_nowait(item)
+
+        @property
+        def unfinished_tasks(self):
+            return self._inner.unfinished_tasks
+
+    real_queue = incidents._get_queue()
+    monkeypatch.setattr(
+        incidents, "_get_queue", lambda: _LyingQueue(real_queue))
+
+    async def _scenario():
+        await incidents.log_incident_async(
+            ws, "run-1", incidents.EVENT_COLLISION, "first")
+        # The worker takes item 1, appends it, then checks empty() -
+        # which lies True while item 2 is already queued.
+        await incidents.log_incident_async(
+            ws, "run-2", incidents.EVENT_COLLISION, "second")
+        assert incidents.drain_incidents(timeout=5)
+
+    asyncio.run(_scenario())
+    text = incidents.log_path(ws).read_text(encoding="utf-8")
+    assert "first" in text and "second" in text, (
+        f"the submission inside the retirement window was orphaned: {text}")
