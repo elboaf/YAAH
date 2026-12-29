@@ -1558,13 +1558,20 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
 
     from backend.agent import tools as tools_mod
 
-    (tmp_path / "a" / "b" / "c").mkdir(parents=True)
-    (tmp_path / "a" / "b" / "deep.txt").write_text("x")
-    (tmp_path / "top.txt").write_text("x")
+    # Isolated root, NOT tmp_path itself: pytest's tmp_path parent is
+    # SHARED across xdist workers, and this test's own `..` check writes
+    # sibling bakes ("sibling-<name>.txt") there. A sibling worker's
+    # in-flight bake raced this listing and leaked into the strict set
+    # assertions (release gate, rc.10). Own a private subdir; the `..`
+    # sibling check below still targets the shared parent on purpose.
+    root = tmp_path / "ws"
+    (root / "a" / "b" / "c").mkdir(parents=True)
+    (root / "a" / "b" / "deep.txt").write_text("x")
+    (root / "top.txt").write_text("x")
     from httpx import ASGITransport, AsyncClient as _AC
 
     async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
-        res = await c.get("/api/files", params={"workspace": str(tmp_path)})
+        res = await c.get("/api/files", params={"workspace": str(root)})
     tree = {e["name"]: e for e in res.json()["tree"]}
     assert "top.txt" in tree
     # Level 2 dir is returned lazy: no children of a/b appear
@@ -1577,7 +1584,7 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
     async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
         res = await c.get(
             "/api/files/children",
-            params={"workspace": str(tmp_path), "path": "a/b"},
+            params={"workspace": str(root), "path": "a/b"},
         )
     entries = res.json()["entries"]
     assert {e["name"] for e in entries} == {"c", "deep.txt"}
@@ -1589,10 +1596,18 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
     sibling = tmp_path.parent / ("sibling-" + tmp_path.name + ".txt")
     sibling.write_text("x")
     try:
+        # List the bake's directory itself, NOT via workspace + "..":
+        # workspace_root() RESOLVES the root, and pytest's tmp_path is a
+        # symlink (e.g. /tmp -> /private/tmp on macOS) - ".." from the
+        # resolved root walks the RESOLVED tree, one level off from where
+        # the bake actually lives. Passing the resolved parent as the
+        # workspace and "" (the root itself) lists the exact directory.
+        from httpx import ASGITransport, AsyncClient as _AC
+
         async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
             res = await c.get(
                 "/api/files/children",
-                params={"workspace": str(tmp_path), "path": ".."},
+                params={"workspace": str(tmp_path.parent.resolve()), "path": ""},
             )
         assert res.status_code == 200
         names = {e["name"] for e in res.json()["entries"]}
@@ -1605,13 +1620,13 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
     # be listable by the exact path the API returned. Windows mkdir strips
     # trailing spaces, so this is POSIX-only.
     if os.name != "nt":
-        spaced = tmp_path / "dir "
+        spaced = root / "dir "
         spaced.mkdir()
         (spaced / "inner.txt").write_text("x")
         async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
             res = await c.get(
                 "/api/files/children",
-                params={"workspace": str(tmp_path), "path": "dir "},
+                params={"workspace": str(root), "path": "dir "},
             )
         assert res.status_code == 200
         assert {e["name"] for e in res.json()["entries"]} == {"inner.txt"}
