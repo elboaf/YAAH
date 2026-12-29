@@ -768,7 +768,11 @@ async def test_statusless_bootstrap_skips_when_pinned_desk_is_busy(
     stranger's state to every later conversation, the exact wrong-BASE
     harm the #1304 guard exists to prevent. The flush side already
     retains on a busy sibling (Round 12); the bootstrap's pin path
-    must hold the same line: busy pinned desk -> skip, gate owned."""
+    must hold the same line: busy pinned desk -> skip, gate owned.
+    (Review round 5: the busy check moved from the pin_desk selection
+    into the attribution guard's _pin_still_busy - same skip, same
+    gate ownership, and the log line now names the busy desk as its
+    own unattributable evidence.)"""
     router = _Router()
     router.models = _statusless_models_payload()
     # The pinned desk (slot 3) is mid-task in the post-probe snapshot.
@@ -1153,18 +1157,16 @@ async def test_statusless_bootstrap_two_completions_on_pinned_slot_skip(
     must be skipped and the gate ownership published - a missing BASE
     costs one prefill; a wrong BASE costs every later conversation.
 
-    Bounded limit (named in the guard's comment): a sibling that
-    finishes on the pinned desk DURING the window, AFTER the prefill,
-    is NOT separable from the prefill's own advance - the cumulative
-    snapshot carries both, and no observation the gate can take
-    separates them. The guard's opening anchor (_pre_call_tasks, read
-    right before the aux prefill) is the attribution boundary: a tick
-    that landed BEFORE the window opened is baked into the opening
-    value, and the positive advance past it is the prefill's own
-    completion. This test pins that boundary - the PRE-window tick
-    shape is ACCEPTED (the opening anchor carries it), and the
-    during-window sibling shape stays bounded by the sole-footprint +
-    no-other-mover checks."""
+    Review round 5 (CodeRabbit #1447) superseded the old bounded
+    limit: the LANDING PROBE (a /slots read taken right after the aux
+    prefill, inside the window's slot lock) separates the window's own
+    landing from a sibling's post-prefill completion. The pinned desk
+    must hold the landing probe's task id AND size at the post-probe.
+    This test pins the PRE-window tick shape: the sibling's tick is
+    baked into the window's opening observation BEFORE the window
+    opens, the aux prefill's own advance lands on top, and the landing
+    probe - read after the prefill - observes the cumulative state, so
+    the shape is ACCEPTED (the save lands on the pinned desk)."""
     router = _Router()
     router.models = _statusless_models_payload()
     router.install(monkeypatch)
@@ -1228,3 +1230,156 @@ async def test_statusless_bootstrap_two_completions_on_pinned_slot_skip(
         f"anchor carries the tick): {router.posts}"
     )
     assert sc._read_pin(API.rstrip("/"), PRESET, 42) == 3
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_during_window_sibling_skip(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 5 (CodeRabbit #1447) - the demanded regression:
+    TWO completions during the bootstrap window. The aux prefill lands
+    on the pinned slot first (size footprint + task advance), then a
+    sibling finishes on the SAME pinned slot AFTER the prefill but
+    BEFORE the post-probe: a second task advance at an unchanged size.
+
+    The cumulative post-probe snapshot carries both advances and the
+    round-4 checks cannot tell which advance was the prefill's - the
+    pre-window tick shape and this shape look identical in it. The
+    LANDING PROBE separates them: the /slots read taken right after the
+    aux prefill (inside the window's slot lock) observes the desk's
+    state BEFORE the sibling's completion lands. The pinned desk must
+    hold the landing probe's task id AND size at the post-probe; the
+    sibling's post-prefill tick breaks the match, so the BASE save is
+    skipped and the gate ownership published - the sibling's state is
+    never photographed as the persona's BASE."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    # The aux bootstrap prefill lands on the pinned desk (slot 3):
+    # size footprint + task advance.
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 7
+                         if s.get("id") == 3 else s.get("id_task")),
+            )
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Conv 42 is pinned to the slot both completions touch.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    # The SIBLING's completion lands AFTER the prefill: a second task
+    # advance on the same desk at an unchanged size. The landing probe
+    # (the gate's own /slots read right after the aux prefill) must
+    # observe the desk BEFORE this tick - so the fake chat schedules
+    # the sibling tick to fire when the gate reads /slots AFTER the
+    # prefill completed. The _Router.get hook below applies it on the
+    # FIRST /slots read that follows the prefill.
+    # Read order of /slots inside the gate: pre-call probe (1),
+    # landing probe (2), post-probe (3). The sibling's tick fires
+    # between read 2 (the landing probe - it observes the prefill-only
+    # state) and read 3 (the post-probe - it sees the cumulative
+    # state with both advances).
+    reads = {"n": 0}
+    _orig_get = router.get
+
+    async def _get_with_sibling(url, **kw):
+        if "/slots?" in url:
+            reads["n"] += 1
+            if reads["n"] == 3:
+                # The post-probe read: apply the sibling's tick FIRST
+                # (it lands between the landing probe and the
+                # post-probe), then serve the cumulative snapshot.
+                router.slot = [
+                    dict(
+                        s,
+                        id_task=((s.get("id_task") or 0) + 9
+                                 if s.get("id") == 3 else s.get("id_task")),
+                    )
+                    for s in router.slot
+                ]
+        return await _orig_get(url, **kw)
+
+    monkeypatch.setattr(router, "get", _get_with_sibling)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), f"during-window sibling was photographed as BASE: {router.posts}"
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the during-window skip must publish gate ownership for conv 42"
+
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_landing_probe_read_failure_skips(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 5 (CodeRabbit #1447): the landing probe's read is
+    load-bearing evidence. When it fails (transport blip), the window
+    has NO landing observation - the guard skips the BASE save rather
+    than attributing the cumulative post-probe snapshot to the
+    bootstrap. A missing BASE costs one prefill; a wrong BASE costs
+    every later conversation."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 7
+                         if s.get("id") == 3 else s.get("id_task")),
+            )
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    # The landing probe's /slots read FAILS (the post-probe still
+    # works - only the probe taken right after the aux prefill fails).
+    _orig_get = router.get
+    failed = {"n": 0}
+
+    async def _get_with_blip(url, **kw):
+        if "/slots?" in url:
+            failed["n"] += 1
+            if failed["n"] == 2:
+                # Read order: pre-call probe (1), landing probe (2 -
+                # fails), post-probe (3 - succeeds).
+                raise sc._Degraded("blip")
+        return await _orig_get(url, **kw)
+
+    monkeypatch.setattr(router, "get", _get_with_blip)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert not any(
+        fname == base_name and "action=save" in url
+        for url, fname in router.posts
+    ), f"a failed landing probe must skip the save: {router.posts}"

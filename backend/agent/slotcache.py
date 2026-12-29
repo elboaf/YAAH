@@ -1626,6 +1626,11 @@ async def _gate_inner(
             _pre_call_tasks = {
                 s.get("id"): s.get("id_task") for s in _slots_snapshot
             }
+            # The landing probe's snapshot (round 5): read right after
+            # the aux prefill below, inside this window's slot lock.
+            # None when the read failed - the pin attribution then has
+            # no landing evidence and skips the save (conservative).
+            _landing_slots = None
             try:
                 # Aux prefill of EXACTLY the system prompt. The chat
                 # template renders it byte-identically to a real call's
@@ -1669,6 +1674,36 @@ async def _gate_inner(
                     )
                 )
                 await _race_model_call(call, cancel_ev)
+                # Review round 5 (CodeRabbit #1447): the window's
+                # LANDING PROBE - the one observation that separates
+                # the bootstrap's own completion from a sibling's. The
+                # aux prefill is the only model call THIS window's
+                # process issues under the slot lock, so a /slots read
+                # taken right after it shows the window's own landing
+                # (size footprint + task advance) BEFORE any sibling's
+                # post-prefill completion can land. The status-less
+                # attribution below requires the pinned desk to hold
+                # THIS snapshot's footprint: a sibling that finishes on
+                # the pinned desk AFTER the prefill ticks the desk past
+                # the landing probe's observation, and the cumulative
+                # post-probe snapshot no longer matches it - the save
+                # is skipped instead of photographing the sibling's
+                # state as BASE. A failed read carries no evidence:
+                # _landing_slots stays None and the guard skips (the
+                # conservative direction - a missing BASE costs one
+                # prefill, a wrong BASE costs every later conversation).
+                _landing_slots = None
+                try:
+                    _landing_snapshot = await _get_json(
+                        _router_base(api_base), f"/slots?model={preset}",
+                        3.0, api_key=api_key,
+                    )
+                    if isinstance(_landing_snapshot, list):
+                        _landing_slots = [
+                            s for s in _landing_snapshot if isinstance(s, dict)
+                        ] or None
+                except Exception:  # noqa: BLE001 - no landing evidence
+                    _landing_slots = None
             except model_client.ModelCancelled:
                 log.info("slotcache: base bootstrap %s cancelled", base_name)
                 return
@@ -1968,12 +2003,16 @@ async def _gate_inner(
                     _read_pin(api_base, preset, conversation_id)
                     if conversation_id is not None else None
                 )
+                # Round 5: the busy flag is NOT filtered here - a busy
+                # pinned desk is caught below by _pin_still_busy, which
+                # logs it as its own unattributable evidence (the
+                # generic "no observed idle desk" line loses it).
                 pin_desk = (
                     next(
                         (
                             s
                             for s in (post_slots or [])
-                            if s.get("id") == pin and not s.get("is_processing")
+                            if s.get("id") == pin
                         ),
                         None,
                     )
@@ -2094,19 +2133,13 @@ async def _gate_inner(
                 # 3, kept) bound the window to one request on the
                 # pinned desk.
                 #
-                # The bounded limit (named for the owner): a sibling
-                # that finishes ON the pinned desk DURING the window,
-                # after the prefill, is NOT separable from the
-                # prefill's own advance - the cumulative snapshot
-                # carries both, and no observation the gate can take
-                # separates them. The guard's opening anchor is the
-                # attribution boundary: the PRE-window tick shape is
-                # rejected (the tick is baked into the opening and the
-                # post-probe advance cannot be told from the prefill's
-                # own), and the during-window sibling shape stays
-                # bounded by the sole-footprint + no-other-mover
-                # checks - the strongest attribution the status-less
-                # router's observations support.
+                # Review round 5 (CodeRabbit #1447): the during-window
+                # sibling shape (a sibling finishing on the pinned desk
+                # AFTER the prefill) is no longer a bounded limit - the
+                # landing probe below separates it. The pre-window tick
+                # shape stays rejected (the tick is baked into the
+                # opening and the post-probe advance cannot be told
+                # from the prefill's own).
                 _pin_open_t = _pre_call_tasks.get(pin_desk.get("id"))
                 _pin_post_t = _post_task_ids.get(pin_desk.get("id"))
                 _pin_positively_advanced = (
@@ -2114,21 +2147,63 @@ async def _gate_inner(
                     and _pin_post_t is not None
                     and _pin_post_t > _pin_open_t
                 )
+                # Review round 5 (CodeRabbit #1447): the checks above
+                # are task-id and size evidence only - the cumulative
+                # post-probe snapshot carries BOTH completions when a
+                # sibling finishes on the pinned desk DURING the window,
+                # after the prefill, and no fact in it separates the
+                # sibling's tick from the prefill's own. The LANDING
+                # PROBE (_landing_slots, read right after the aux
+                # prefill - the only model call this window's process
+                # issues under the slot lock) is the separating
+                # observation: it shows the window's own landing BEFORE
+                # any sibling's post-prefill completion can land. The
+                # pinned desk must hold THIS snapshot's task id AND size
+                # at the post-probe: a sibling completion after the
+                # landing probe ticks the desk's id_task past the probe's
+                # observation, and the cumulative post-probe snapshot no
+                # longer matches the landing probe - the save is skipped
+                # instead of photographing the sibling's state as BASE.
+                # A failed landing read (_landing_slots None) carries no
+                # evidence: skip (a missing BASE costs one prefill, a
+                # wrong BASE costs every later conversation). The busy
+                # flag is checked too: a desk mid-task at the post-probe
+                # has a request in flight on it - unattributable.
+                _landing_pin = next(
+                    (
+                        s
+                        for s in (_landing_slots or [])
+                        if s.get("id") == pin_desk.get("id")
+                    ),
+                    None,
+                )
+                _pin_landing_holds = (
+                    _landing_pin is not None
+                    and _n_obs(_landing_pin) == _n_obs(pin_desk)
+                    and _landing_pin.get("id_task") == _post_task_ids.get(
+                        pin_desk.get("id")
+                    )
+                )
+                _pin_still_busy = bool(pin_desk.get("is_processing"))
                 if not (pin_footprint and pin_task_advanced
                         and not _other_task_movers
-                        and _pin_positively_advanced):
+                        and _pin_positively_advanced
+                        and _pin_landing_holds
+                        and not _pin_still_busy):
                     log.info(
                         "slotcache: status-less router - the pinned desk "
                         "%s shows no attributable bootstrap footprint "
                         "(sole size change: %s, task id advanced across "
                         "the window: %s, other movers: %s, positively "
-                        "advanced past the window's opening: %s; changed "
-                        "desks: %s) - the prefill's landing is not "
-                        "evidenced; skipping the BASE save (#1447 "
-                        "review)",
+                        "advanced past the window's opening: %s, the "
+                        "landing probe holds: %s, still busy at the "
+                        "post-probe: %s; changed desks: %s) - the "
+                        "prefill's landing is not evidenced; skipping the "
+                        "BASE save (#1447 review)",
                         pin_desk.get("id"), pin_footprint,
                         pin_task_advanced, _other_task_movers,
-                        _pin_positively_advanced, changed_ids,
+                        _pin_positively_advanced, _pin_landing_holds,
+                        _pin_still_busy, changed_ids,
                     )
                     _own_gate()
                     return
