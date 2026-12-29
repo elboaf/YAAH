@@ -1454,13 +1454,47 @@ async def api_delete_conversation(conversation_id: int):
     # also answer an already-committed delete with an error, and a
     # repeated DELETE returns 404 before the cleanup ever runs.
     pinned_agent_ids = await list_agents_for_conversation(conversation_id)
-    try:
-        ok = await delete_conversation(conversation_id)
-    except RemoteProtocolError as error:
-        raise _remote_protocol_error(error)
-    if not ok:
+    # #1415 (owner ruling, remedy A): the agent's pinned chat IS the
+    # agent, so a conversation delete takes the pinned agent rows with it
+    # - one transaction covering BOTH deletes (the #1397 shape): the
+    # conversation row, every pinned agent row, and the SET NULL FK sweep
+    # commit together, so no half-state can strand a zombie agent row
+    # (kept, silent, unrepairable via the UI) behind a failed commit.
+    # agent_instructions cleans up via its own FK cascade.
+    from backend.agent.loop import agent_is_running
 
-        raise HTTPException(status_code=404, detail="conversation not found")
+    _delete_committed = False
+    try:
+        async with open_db() as db:
+            if agent_is_running(conversation_id):
+                # #1415, symmetric with the agent-delete route (#1363):
+                # ask an in-flight scheduled run to stop BEFORE its
+                # conversation row is deleted under it.
+                scheduler_mod.cancel_agent_run(conversation_id)
+            await db.execute("BEGIN IMMEDIATE")
+            ok = await delete_conversation(conversation_id, db=db)
+            if not ok:
+                raise HTTPException(
+                    status_code=404, detail="conversation not found"
+                )
+            for _aid in pinned_agent_ids:
+                await db_delete_agent(_aid, db=db)
+            # Commit before the in-process purge (#1361): the purge must
+            # never run for rows a later failure rolls back.
+            await db.commit()
+            _delete_committed = True
+    except RemoteProtocolError as error:
+        # The transaction has unwound and rolled back - nothing deleted,
+        # no scheduler state touched (the agent-delete route's mapping).
+        raise _remote_protocol_error(error)
+    finally:
+        # Clear retry state only on a COMMITTED delete (#1363/#1397): a
+        # lease refusal raises BEFORE any delete and a raised delete
+        # ROLLS BOTH ROWS BACK, so the agent rows survive and their
+        # parked retry state must survive too.
+        if _delete_committed:
+            for _aid in pinned_agent_ids:
+                scheduler_mod.clear_retry_state(_aid)
     # #1361: purge the per-conversation in-process registries (message
     # queue, steer flag, stop hold, pending notices, handoff custody,
     # reserved cancel event, tape buffer, detached-process keys) so a
@@ -1470,10 +1504,11 @@ async def api_delete_conversation(conversation_id: int):
 
     purge_conversation_state(conversation_id, cancel_live_run=True)
     # Scheduled agents pinned to this conversation lose their retry
-    # bookkeeping too - the agent rows themselves stay (the UI confirms
-    # the delete; a scheduled agent's pinned chat is the agent).
+    # bookkeeping too - and the agent rows themselves now go with the
+    # conversation (#1415, remedy A), so a deleted agent's retry can
+    # never fire again.
     for _aid in pinned_agent_ids:
-        # #1408 review: the durable twin also drops the row's parked-retry
+        # #1408 review: the durable twin drops the row's parked-retry
         # metadata, so a deleted agent's retry can never notify at boot.
         await scheduler_mod.clear_retry_state_durable(_aid)
     return {"ok": True}

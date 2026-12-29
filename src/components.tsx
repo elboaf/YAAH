@@ -5533,7 +5533,14 @@ export function ConversationList({
       {deleteTarget && (
         <ConfirmDialog
           title="Delete conversation?"
-          body={`"${deleteTarget.title}" and all its messages will be removed. This cannot be undone.`}
+          body={`"${deleteTarget.title}" and all its messages will be removed. This cannot be undone.${
+            // #1415 (owner ruling): a silent agent loss was part of the bug -
+            // an agent chat's confirm must NAME the pinned agent, because the
+            // delete now removes the agent row with the conversation.
+            agentByConv.get(deleteTarget.id)
+              ? ` This chat is the pinned agent "${agentByConv.get(deleteTarget.id)!.name}" - deleting it deletes the agent too.`
+              : ''
+          }`}
           onCancel={() => setDeleteTarget(null)}
           onConfirm={() => {
             deleteConversation(deleteTarget.id)
