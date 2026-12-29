@@ -62,3 +62,22 @@ async def test_strips_path_components_from_name(workspace_dir):
     assert res.status_code == 200
     staged = list((workspace_dir / ".yaah-attachments").iterdir())
     assert [p.name for p in staged] == ["evil.txt"]
+
+
+@pytest.mark.asyncio
+async def test_null_byte_workspace_is_a_400(workspace_dir):
+    # #1450 review: an embedded null byte makes resolve_path raise
+    # ValueError at the OS layer; the handler must map it to HTTP 400,
+    # not let it escape as a 500.
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        res = await client.post(
+            "/api/attachments",
+            json={
+                "workspace": str(workspace_dir) + "\x00bad",
+                "name": "a.txt",
+                "content": "x",
+            },
+        )
+    assert res.status_code == 400

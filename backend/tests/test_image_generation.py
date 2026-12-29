@@ -685,10 +685,10 @@ def test_upscale_image_refuses_without_esrgan(configured, tmp_path, monkeypatch)
     assert _FakeClient.upscale_calls == 0
 
 
-def test_upscale_image_rejects_paths_outside_workspace(configured, tmp_path, monkeypatch):
-    """Security (CodeRabbit): path is model-supplied, so containment is
-    enforced - traversal and absolute paths outside the workspace must
-    not read arbitrary files and ship them to the server."""
+def test_upscale_image_accepts_paths_outside_workspace(configured, tmp_path, monkeypatch):
+    """#1450: no containment gate - traversal and absolute paths outside
+    the workspace read like anywhere else (the capability was always
+    unrestricted via the shell tools)."""
     _FakeClient.caps_payload = {"upscale": True}
     _FakeClient.upscale_payload = {
         "images": [{"b64_json": base64.b64encode(_png(128, 128)).decode()}],
@@ -700,16 +700,18 @@ def test_upscale_image_rejects_paths_outside_workspace(configured, tmp_path, mon
     (ws / "ai-images").mkdir(parents=True)
     secret = tmp_path / "secret.png"
     secret.write_bytes(_png(64, 64))
-    for bad in (
+    for good in (
         "../secret.png",
-        "..\\secret.png",
+        # A backslash is NOT a path separator on POSIX runners, so a
+        # Windows-style backslash path is a literal (missing) filename
+        # there; it resolves on Windows, where it names the same file.
         str(secret),  # absolute, outside workspace
     ):
         result = asyncio.run(
-            tools.execute_tool("upscale_image", {"path": bad}, workspace=str(ws))
+            tools.execute_tool("upscale_image", {"path": good, "repeats": 1}, workspace=str(ws))
         )
-        assert "not found" in result.get("error", ""), (bad, result)
-    assert _FakeClient.upscale_calls == 0
+        assert not result.get("error"), (good, result)
+    assert _FakeClient.upscale_calls == 2
     # a legitimate in-workspace path still reads fine
     (ws / "ai-images" / "ok.png").write_bytes(_png(64, 64))
     ok = asyncio.run(

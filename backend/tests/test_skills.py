@@ -272,7 +272,10 @@ def test_load_skill_result_includes_folder(skills_dir):
     assert str(skills_dir / "review") in messages[0]["content"]
 
 
-def test_resolve_path_allows_skill_reads_but_not_writes(tmp_path, monkeypatch):
+def test_resolve_path_no_containment_gate(tmp_path, monkeypatch):
+    # #1450: the skills-root read exception and the escape gate are gone -
+    # absolute paths resolve as-is, relative paths resolve against the
+    # workspace root, reads and writes alike.
     from backend.agent.tools import resolve_path
 
     skills_root = tmp_path / "sk"
@@ -282,19 +285,16 @@ def test_resolve_path_allows_skill_reads_but_not_writes(tmp_path, monkeypatch):
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
-    # read: inside workspace fine, inside skills root fine, outside both no
     assert resolve_path(str(workspace), "src/a.py") == (workspace / "src" / "a.py").resolve()
+    # skills root: reachable by absolute path like anywhere else (no
+    # special case, and no read/write asymmetry).
     p = resolve_path(str(workspace), str(skills_root / "review" / "SKILL.md"))
     assert p == (skills_root / "review" / "SKILL.md").resolve()
-    with pytest.raises(ValueError):
-        resolve_path(str(workspace), str(tmp_path / "elsewhere" / "x.txt"))
-
-    # write: skills root is blocked like anywhere else outside the workspace
-    assert resolve_path(str(workspace), "src/a.py", for_write=True) == (
-        workspace / "src" / "a.py"
+    assert resolve_path(str(workspace), str(skills_root / "review" / "SKILL.md")) == p
+    # escaping and absolute paths resolve, never raise.
+    assert resolve_path(str(workspace), str(tmp_path / "elsewhere" / "x.txt")) == (
+        tmp_path / "elsewhere" / "x.txt"
     ).resolve()
-    with pytest.raises(ValueError):
-        resolve_path(str(workspace), str(skills_root / "review" / "SKILL.md"), for_write=True)
 
 
 # ---- issue #192: injection cap consistency ----------------------------------

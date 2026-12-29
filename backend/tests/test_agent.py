@@ -155,9 +155,11 @@ async def test_edit_requires_unique_match(tmp_path):
     assert "matches 3" in r["error"]
 
 
-def test_path_escape_blocked(tmp_path):
-    with pytest.raises(ValueError):
-        resolve_path(str(tmp_path), "../outside.txt")
+def test_path_escape_allowed(tmp_path):
+    # #1450: no containment gate - escaping paths resolve, not raise.
+    p = resolve_path(str(tmp_path), "../outside.txt")
+    assert p == (tmp_path / ".." / "outside.txt").resolve()
+    assert p.parent == tmp_path.parent.resolve()
 
 
 def test_default_workspace_is_home():
@@ -165,10 +167,14 @@ def test_default_workspace_is_home():
 
     for ws in ("", ".", None):
         assert workspace_root(ws) == Path.home().resolve()
-    # File tools resolve against home and still block escapes outside it.
-    assert str(resolve_path("", "notes.txt")).startswith(str(Path.home().resolve()))
-    with pytest.raises(ValueError):
-        resolve_path("", "../outside.txt")
+    # Relative paths still resolve against home; escaping paths resolve too
+    # (#1450: no containment gate). The expected parent comes from the
+    # RESOLVED home: on runners whose $HOME is a symlink (the herp pool's
+    # /home/<user> -> /srv/home/<user>), the unresolved home's parent is a
+    # different directory than the resolved workspace root's parent.
+    home = Path.home().resolve()
+    assert str(resolve_path("", "notes.txt")).startswith(str(home))
+    assert resolve_path("", "../outside.txt") == (home.parent / "outside.txt").resolve()
 
 
 # ---------------------------------------------------------------- loop
@@ -862,9 +868,19 @@ async def test_read_file_line_range(tmp_path):
     assert "l10" in r["content"] and "l13" not in r["content"]
     assert r["truncated"] is True
 @pytest.mark.asyncio
-async def test_search_escape_blocked(tmp_path):
+async def test_write_outside_workspace_works(tmp_path):
+    # #1450: reads and writes accept escaping paths alike - the write lands
+    # next to the workspace, and an absolute outside path works for both.
     r = await execute_tool("write_file", {"path": "../evil.txt", "content": "x"}, str(tmp_path))
-    assert "error" in r
+    assert not r.get("error"), r
+    sibling = tmp_path.parent / "evil.txt"
+    assert sibling.read_text() == "x"
+    outside = tmp_path.parent / "abs.txt"
+    r = await execute_tool("write_file", {"path": str(outside), "content": "y"}, str(tmp_path))
+    assert not r.get("error"), r
+    assert outside.read_text() == "y"
+    r = await execute_tool("read_file", {"path": str(outside)}, str(tmp_path))
+    assert "y" in r.get("content", ""), r
 
 
 # ---------------------------------------------------------------- loop extras

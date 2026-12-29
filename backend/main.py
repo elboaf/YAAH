@@ -2230,10 +2230,10 @@ async def api_save_attachment(body: NewAttachment):
         raise HTTPException(status_code=413, detail="attachment exceeds the 2 MB limit")
     name = os.path.basename(body.name.replace("\\", "/")) or "attachment"
     try:
-        folder = resolve_path(body.workspace, ".yaah-attachments", for_write=True)
-    except ValueError as e:
+        folder = resolve_path(body.workspace, ".yaah-attachments")
+        folder.mkdir(parents=True, exist_ok=True)
+    except ValueError as e:  # embedded null byte in workspace/path
         raise HTTPException(status_code=400, detail=str(e))
-    folder.mkdir(parents=True, exist_ok=True)
     stem, dot, ext = name.rpartition(".")
     candidate = folder / name
     n = 1
@@ -3675,7 +3675,10 @@ def _list_dir(dirpath: _Path, root: _Path, depth: int) -> list:
     for child in children[:500]:
         if child.name in IGNORED_DIRS or child.name.startswith("."):
             continue
-        rel = child.relative_to(root).as_posix()
+        try:
+            rel = child.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(child)  # outside the workspace (#1450): absolute name
         if child.is_dir():
             if depth > 1:
                 entries.append({"name": child.name, "path": rel, "type": "dir", "children": _list_dir(child, root, depth - 1)})
@@ -3720,9 +3723,12 @@ async def api_file_children(workspace: str, path: str):
         return _proxy_result(res)
 
     root = workspace_root(workspace)
-    dirpath = (root / path).resolve()
-    if dirpath != root and root not in dirpath.parents:
-        raise HTTPException(status_code=400, detail="path escapes workspace")
+    # #1450: no containment gate - absolute paths browse as-is, relative
+    # paths resolve against the workspace root.
+    raw = path or ""  # no strip(): valid POSIX names may end in whitespace
+    dirpath = (
+        _Path(raw).resolve() if os.path.isabs(raw) else (root / raw).resolve()
+    )
     entries = await asyncio.to_thread(_list_dir, dirpath, root, 1)
     return {"entries": entries}
 
@@ -3754,12 +3760,12 @@ async def api_file_preview(body: PreviewRequest):
 
 @app.get("/api/files/exists")
 async def api_file_exists(workspace: str, path: str):
-    """Containment-checked existence probe for chat path linkification (#258).
+    """Existence probe for chat path linkification (#258).
 
-    True only for an existing FILE whose resolved location stays inside the
-    workspace — a path escaping the workspace must never become a link (the
-    probe deliberately answers False rather than 400 so a malicious message
-    can't distinguish outside paths from missing ones)."""
+    True only for an existing FILE (#1450: no containment gate - a path
+    outside the workspace is linkable like any other). The probe
+    deliberately answers False rather than 400 so a message can't use it
+    as an error oracle for missing paths."""
     host = _workspace_host(workspace)
     if host is not None:
         res = await host.proxy(
@@ -3770,11 +3776,11 @@ async def api_file_exists(workspace: str, path: str):
         return _proxy_result(res)
 
     root = workspace_root(workspace)
-    if not root.exists():
-        return {"exists": False}
+    # #1450 review: an existing absolute file is linkable even when
+    # the workspace directory itself is missing; missing relative
+    # targets still answer False (resolution against a missing root
+    # never exists).
     target = (root / path).resolve()
-    if target != root and root not in target.parents:
-        return {"exists": False}
     return {"exists": target.is_file()}
 
 

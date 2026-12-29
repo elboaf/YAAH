@@ -1584,13 +1584,37 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
     cdir = next(e for e in entries if e["name"] == "c")
     assert cdir.get("lazy") is True and "children" not in cdir
 
-    # escape attempt refused
-    async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
-        res = await c.get(
-            "/api/files/children",
-            params={"workspace": str(tmp_path), "path": "../../etc"},
-        )
-    assert res.status_code == 400
+    # #1450: no containment gate - an escaping relative path browses the
+    # parent directory like any other (200 with real entries), not 400.
+    sibling = tmp_path.parent / ("sibling-" + tmp_path.name + ".txt")
+    sibling.write_text("x")
+    try:
+        async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
+            res = await c.get(
+                "/api/files/children",
+                params={"workspace": str(tmp_path), "path": ".."},
+            )
+        assert res.status_code == 200
+        names = {e["name"] for e in res.json()["entries"]}
+        assert sibling.name in names
+    finally:
+        sibling.unlink(missing_ok=True)
+
+    # #1450 review: paths returned by the listing stay reusable verbatim -
+    # no whitespace stripping. A directory whose name ends in a space must
+    # be listable by the exact path the API returned. Windows mkdir strips
+    # trailing spaces, so this is POSIX-only.
+    if os.name != "nt":
+        spaced = tmp_path / "dir "
+        spaced.mkdir()
+        (spaced / "inner.txt").write_text("x")
+        async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
+            res = await c.get(
+                "/api/files/children",
+                params={"workspace": str(tmp_path), "path": "dir "},
+            )
+        assert res.status_code == 200
+        assert {e["name"] for e in res.json()["entries"]} == {"inner.txt"}
 
 
 @pytest.mark.asyncio

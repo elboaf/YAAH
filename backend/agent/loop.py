@@ -747,7 +747,7 @@ def _local_env_line(workspace: str = "") -> str:
         f"Runtime environment: {platform.system()} {platform.release()} "
         f"({platform.machine()}). The selected workspace is "
         f"{ws_path}; shell commands start there and file-tool paths resolve "
-        f"relative to it; paths outside the workspace must be absolute. The "
+        f"relative to it; absolute paths are used as-is. The "
         f"bash tool runs commands through "
         f"{_shell_phrase(os.name == 'nt')}; use commands and paths valid "
         f"for THIS operating system."

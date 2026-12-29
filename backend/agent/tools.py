@@ -1,8 +1,9 @@
 """Tool registry: schema definitions + safe execution.
 
 Tools are the agent's hands. Each tool has an OpenAI-format JSON schema for
-the model and an async executor. All paths are resolved against a workspace
-root and validated to prevent escapes.
+the model and an async executor. File paths resolve against a workspace root
+for relative paths; absolute paths are used as-is (#1450: no containment
+gate - the capability was always unrestricted via the shell tools).
 """
 import asyncio
 import codecs
@@ -12,6 +13,7 @@ import logging
 import os
 import re
 import signal
+import stat
 import subprocess
 from pathlib import Path
 
@@ -132,24 +134,34 @@ def workspace_root(workspace: str | None) -> Path:
     return Path(ws).resolve()
 
 
-def resolve_path(workspace: str, rel_path: str, for_write: bool = False) -> Path:
-    """Resolve rel_path inside workspace; raise ValueError on escape.
+def resolve_path(workspace: str, rel_path: str) -> Path:
+    """Resolve a file path: absolute paths are used as-is, relative paths
+    resolve against the workspace root.
 
-    Read-only exception: paths under the skills root (~/.yaah/skills) are
-    allowed, so multi-file skills can have the model read their own
-    supporting files. Writes there stay blocked — skills are user-authored.
+    No containment gate (#1450): reads and writes alike accept any path the
+    process can reach. The old skills-root read exception became moot - the
+    skills root is reachable like anywhere else, no special case needed.
     """
     root = workspace_root(workspace)
-    p = (root / rel_path).resolve()
-    if p == root or root in p.parents:
-        return p
-    if not for_write:
-        skills_root = Path(
-            os.environ.get("YAAH_SKILLS_PATH") or Path.home() / ".yaah" / "skills"
-        ).resolve()
-        if p == skills_root or skills_root in p.parents:
-            return p
-    raise ValueError(f"Path escapes workspace: {rel_path}")
+    return (root / rel_path).resolve()
+
+
+def _reject_special(p: Path):
+    """Error dict when p is not a regular file (FIFOs, devices, sockets).
+
+    #1450 review: with no containment gate, a model-supplied path can name
+    a FIFO - opening one for read/write with no peer blocks the open. Tools
+    run as asyncio tasks (no worker thread), so the block would also wedge
+    Stop handling. Regular files anywhere (inside or outside the workspace)
+    pass; only the file type is checked, never the location.
+    """
+    try:
+        st = p.stat()
+    except OSError:
+        return None  # missing/unstatable: the callers' own checks handle it
+    if not stat.S_ISREG(st.st_mode):
+        return {"error": f"Not a regular file: {p}"}
+    return None
 
 
 # ---------------------------------------------------------------- schemas
@@ -545,8 +557,8 @@ HELP_DOCS: dict = {
     "write_file": (
         "Overwrites the entire file - read it first if you need to "
         "preserve content you haven't seen. Creates parent "
-        "directories. Paths resolve inside the workspace; escapes are "
-        "rejected."
+        "directories. Relative paths resolve against the workspace; "
+        "absolute paths are used as-is."
     ),
     "edit_file": (
         "Replaces the FIRST exact occurrence of old_text; it must be "
@@ -557,8 +569,8 @@ HELP_DOCS: dict = {
     ),
     "create_file": (
         "Fails if the file already exists (use write_file to "
-        "overwrite). Creates parent directories. Paths resolve inside "
-        "the workspace; escapes are rejected."
+        "overwrite). Creates parent directories. Relative paths resolve "
+        "against the workspace; absolute paths are used as-is."
     ),
     "delete_file": (
         "Deletes a file or an EMPTY directory; refuses the workspace "
@@ -1526,8 +1538,9 @@ async def read_file(
     p = resolve_path(workspace, path)
     if not p.exists():
         return {"error": f"File not found: {path}"}
-    if p.is_dir():
-        return {"error": f"Is a directory: {path}"}
+    special = _reject_special(p)
+    if special is not None:
+        return special
     try:
         text = p.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
@@ -1560,7 +1573,11 @@ async def read_file(
 
 async def write_file(workspace: str, path: str, content: str) -> dict:
     """Write content to a file (create parent dirs); full overwrite."""
-    p = resolve_path(workspace, path, for_write=True)
+    p = resolve_path(workspace, path)
+    if p.exists():
+        special = _reject_special(p)
+        if special is not None:
+            return special
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
@@ -1575,9 +1592,12 @@ async def write_file(workspace: str, path: str, content: str) -> dict:
 
 async def edit_file(workspace: str, path: str, old_text: str, new_text: str) -> dict:
     """Exact-match single replacement; fails loudly on ambiguity or no match."""
-    p = resolve_path(workspace, path, for_write=True)
+    p = resolve_path(workspace, path)
     if not p.exists():
         return {"error": f"File not found: {path}"}
+    special = _reject_special(p)
+    if special is not None:
+        return special
     try:
         text = p.read_text(encoding="utf-8")
         count = text.count(old_text)
@@ -1603,7 +1623,7 @@ IGNORED_DIRS = {
 
 async def create_file(workspace: str, path: str, content: str) -> dict:
     """Create a new file; refuses to clobber an existing one."""
-    p = resolve_path(workspace, path, for_write=True)
+    p = resolve_path(workspace, path)
     if p.exists():
         return {"error": f"File already exists: {path}. Use write_file to overwrite."}
     try:
@@ -1616,7 +1636,7 @@ async def create_file(workspace: str, path: str, content: str) -> dict:
 
 async def delete_file(workspace: str, path: str) -> dict:
     """Delete a file or an empty directory inside the workspace."""
-    p = resolve_path(workspace, path, for_write=True)
+    p = resolve_path(workspace, path)
     if p == workspace_root(workspace):
         return {"error": "Refusing to delete the workspace root"}
     if not p.exists():
@@ -1633,8 +1653,8 @@ async def delete_file(workspace: str, path: str) -> dict:
 
 async def move_file(workspace: str, src: str, dst: str) -> dict:
     """Move/rename within the workspace."""
-    s = resolve_path(workspace, src, for_write=True)
-    d = resolve_path(workspace, dst, for_write=True)
+    s = resolve_path(workspace, src)
+    d = resolve_path(workspace, dst)
     if not s.exists():
         return {"error": f"Source not found: {src}"}
     if d.exists():
@@ -2831,14 +2851,10 @@ def _read_image_argument(path: str, workspace: str):
         from backend.agent.remote import parse_ns
 
         if parse_ns(workspace) is None:
-            # resolve_path enforces workspace containment (the path is
-            # model-supplied: without it, ../ or absolute paths would read
-            # any file the backend can reach and ship it to the server).
-            try:
-                cand = resolve_path(workspace, p, for_write=False)
-            except ValueError:
-                cand = None
-            if cand is not None and cand.is_file():
+            # #1450: no containment gate - a model-supplied path reads
+            # any file the backend can reach, same as the file tools.
+            cand = resolve_path(workspace, p)
+            if cand.is_file():
                 return cand.read_bytes()
     except OSError:
         pass
