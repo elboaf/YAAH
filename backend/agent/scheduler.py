@@ -1501,7 +1501,9 @@ async def _run_and_settle(
         # _run_and_settle argument - not a best-effort conversation
         # lookup that can fail and fall back to the home workspace,
         # writing the incident to the wrong log (or home).
-        incidents_mod.log_incident(
+        # #1445: async twin - the append runs on the bounded
+        # background writer, never on this coroutine's event loop.
+        await incidents_mod.log_incident_async(
             workspace or None, f"agent-{aid}",
             incidents_mod.EVENT_FIRE_FAILED,
             f"scheduler fire failed and settled {status} "

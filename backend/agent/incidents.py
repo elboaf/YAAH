@@ -40,8 +40,12 @@ including frozen ones, and the off switch must work live.
 
 from __future__ import annotations
 
+import atexit
+import collections
 import logging
+import queue
 import re
+import time
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,6 +77,123 @@ _thread_lock = threading.Lock()
 # 500 lines on every suppressed append. Reset whenever the file is missing
 # (a human deleted or pruned it).
 _FULL_MEMO: dict[str, bool] = {}
+
+# ---------------------------------------------------------------- #1445
+# Bounded background writer.
+#
+# The file I/O behind an incident append (mkdir, the cap line count,
+# the append) is sync and can block on slow storage. #1445's spec:
+# a slow/blocking incident write must never delay the calling run or
+# block the event loop. The submission below is nonblocking: the caller
+# puts ONE tuple on a bounded queue and returns. One lazily-started
+# daemon worker thread does the sync append. Overflow drops the
+# incident with a debug log - the fire-and-forget contract holds even
+# when the queue is full or the worker is wedged.
+# ----------------------------------------------------------------
+
+# Bounded on purpose: an unbounded queue would grow the process heap
+# without limit under a wedged disk - the exact failure the writer must
+# survive. 100 pending one-line incidents is far past any burst a run
+# produces; anything past it is a storage failure in progress.
+QUEUE_MAX = 100
+
+_incident_queue: "queue.Queue[tuple | None]" | None = None
+_incident_queue_lock = threading.Lock()
+_worker: threading.Thread | None = None
+# Set once the worker thread has drained the queue and exited (or when
+# no worker was ever started): drain() must not spin on an empty queue.
+_worker_idle = threading.Event()
+_worker_idle.set()
+_atexit_registered = False
+
+
+def _get_queue() -> "queue.Queue":
+    """The process queue, created on first use."""
+    global _incident_queue
+    if _incident_queue is None:
+        with _incident_queue_lock:
+            if _incident_queue is None:
+                _incident_queue = queue.Queue(maxsize=QUEUE_MAX)
+    return _incident_queue
+
+
+def _worker_loop() -> None:
+    """The single writer: take items, append, exit when the queue is
+    empty AND drained. Never raises (the append body swallows)."""
+    global _worker
+    q = _get_queue()
+    try:
+        while True:
+            item = q.get()
+            if item is None:
+                # Poison pill from _shutdown(): exit now.
+                q.task_done()
+                break
+            workspace, run_id, event_type, message = item
+            try:
+                _append_sync(workspace, run_id, event_type, message)
+            except Exception:  # noqa: BLE001 - worker never dies
+                log.debug("incidents worker append failed", exc_info=True)
+            finally:
+                q.task_done()
+            if q.empty():
+                break
+    finally:
+        _worker_idle.set()
+        with _incident_queue_lock:
+            _worker = None
+
+
+def _ensure_worker() -> None:
+    """Start the worker thread on demand (daemon: a wedged writer must
+    never hold the process open at exit - the atexit flush below is the
+    bounded last chance)."""
+    global _worker
+    with _incident_queue_lock:
+        if _worker is None or not _worker.is_alive():
+            _worker_idle.clear()
+            _worker = threading.Thread(
+                target=_worker_loop, name="yaah-incidents-writer",
+                daemon=True,
+            )
+            _worker.start()
+
+
+def _register_atexit() -> None:
+    global _atexit_registered
+    if not _atexit_registered:
+        _atexit_registered = True
+        atexit.register(_shutdown)
+
+
+def _shutdown(timeout: float = 2.0) -> None:
+    """Bounded flush at process exit: poison the queue and join with a
+    deadline. A wedged worker loses the remainder - fire-and-forget by
+    construction, the exit never blocks long."""
+    q = _get_queue()
+    _register_atexit()
+    try:
+        q.put_nowait(None)
+    except queue.Full:
+        # Queue full: the worker is behind; drain what it can and go.
+        pass
+    with _incident_queue_lock:
+        w = _worker
+    if w is not None and w.is_alive():
+        w.join(timeout)
+
+
+def drain_incidents(timeout: float = 5.0) -> bool:
+    """Wait until every submitted incident has been appended (tests and
+    shutdown paths). Returns True when the queue drained within the
+    timeout, False when it is still busy. Never raises."""
+    q = _get_queue()
+    _ensure_worker()
+    _register_atexit()
+    deadline = time.monotonic() + timeout
+    while q.unfinished_tasks > 0 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return q.unfinished_tasks == 0
 
 _LINE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \| \S+ \| "
@@ -222,14 +343,49 @@ def _append_sync(workspace, run_id, event_type: str, message: str) -> None:
 
 
 def log_incident(workspace, run_id, event_type: str, message: str) -> None:
-    """Fire-and-forget entry point. Formats one line and appends it;
-    swallows every failure. Call sites pass event metadata ONLY - never
-    tool arguments, never file bodies, never secrets."""
+    """Fire-and-forget entry point - the SYNC surface, kept exactly as
+    before #1445: the append runs inline on the calling thread and the
+    file is on disk when the call returns (the existing tests, and the
+    sync call sites, depend on that contract). Async call sites use
+    `log_incident_async` instead - #1445's latency isolation lives
+    there, never here. Swallows every failure. Call sites pass event
+    metadata ONLY - never tool arguments, never file bodies, never
+    secrets."""
     try:
         with _thread_lock:
             _append_sync(workspace, run_id, event_type, message)
     except Exception:  # noqa: BLE001 - the last-resort net
         log.debug("incidents log failed", exc_info=True)
+
+
+async def log_incident_async(workspace, run_id, event_type: str,
+                             message: str,
+                             wait: bool = False) -> None:
+    """The async twin (#1445): for call sites that run ON the event
+    loop. Submission is a bounded queue put and RETURNS - the file I/O
+    runs on the background writer, so a slow disk can never delay the
+    calling run or block the loop. Overflow drops the incident with a
+    debug log (a full queue IS the storage-failure case the
+    fire-and-forget contract covers). `wait=True` additionally waits
+    for the drain (bounded by the worker's own progress) - for call
+    sites whose callers assert the file right after. Never raises."""
+    try:
+        q = _get_queue()
+        _register_atexit()
+        q.put_nowait((workspace, run_id, event_type, message))
+        _ensure_worker()
+    except queue.Full:
+        log.debug("incidents queue full; incident dropped "
+                  "(%s %s)", event_type, run_id)
+        return
+    except Exception:  # noqa: BLE001 - the last-resort net
+        log.debug("incidents log failed", exc_info=True)
+        return
+    if wait:
+        try:
+            drain_incidents()
+        except Exception:  # noqa: BLE001
+            log.debug("incidents drain wait failed", exc_info=True)
 
 
 def incident_line_re() -> re.Pattern:
@@ -254,10 +410,21 @@ def prompt_block(workspace, tail_lines: int = 20) -> str:
         if not path.exists():
             return ""
         with path.open("r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
-        recent = [ln.rstrip("\n") for ln in lines[-tail_lines:] if ln.strip()]
+            # #1445: capped tail read. The block shows the last
+            # tail_lines only; a whole-file readlines() on a huge log
+            # is unbounded work on the caller - sync or loop. Keep a
+            # rolling window of at most tail_lines lines and count the
+            # skipped ones: exact "older lines" count, bounded memory,
+            # one pass.
+            keep = collections.deque(maxlen=max(1, tail_lines))
+            total = 0
+            for line in fh:
+                total += 1
+                keep.append(line)
+            lines = list(keep)
+        recent = [ln.rstrip("\n") for ln in lines if ln.strip()]
         shown = "\n".join(recent)
-        more = len(lines) - len(recent)
+        more = max(0, total - len(recent))
         head = (
             "# Incident log (.yaah/incidents.log)\n\n"
             "This workspace records surprise moments in its runs here. "

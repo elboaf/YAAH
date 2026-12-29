@@ -2244,7 +2244,8 @@ async def _gate_inner(
                     except Exception:  # noqa: BLE001
                         pass
                     if _ws_known:
-                        _inc.log_incident(
+                        # #1445: async twin - bounded background writer.
+                        await _inc.log_incident_async(
                             _ws, f"conv-{conversation_id}",
                             _inc.EVENT_VERIFY_MISMATCH,
                             "slotcache ledger reread came back empty after "
