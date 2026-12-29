@@ -290,17 +290,22 @@ def test_reference_images_degrade_on_legacy_capsless(configured, tmp_path, monke
     assert _FakeClient.submit_calls == 0
 
 
-def test_ref_image_outside_workspace_refused(configured, tmp_path, monkeypatch):
-    """Path guard: references must resolve inside the workspace/store
-    (parity with upscale_image) - invalid input is a hard error."""
+def test_ref_image_outside_workspace_accepted(configured, tmp_path, monkeypatch):
+    """#1450: no containment gate - a reference outside the workspace
+    reads like anywhere else (parity with upscale_image)."""
     _caps_feat(configured, monkeypatch, ref_images=True, lora=True, hires=True)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "sibling" / "ref.png"
+    outside.parent.mkdir()
+    outside.write_bytes(_real_png(64, 64))
     r = _run(
         "generate_image",
-        {"prompt": "x", "reference_images": ["../../windows/win.ini"]},
-        str(tmp_path),
+        {"prompt": "x", "reference_images": ["../sibling/ref.png"]},
+        str(ws),
     )
-    assert "reference image:" in r.get("error", "")
-    assert _FakeClient.submit_calls == 0
+    assert not r.get("error"), r
+    assert _FakeClient.submit_calls == 1
 
 
 def test_too_many_refs_is_a_hard_error(configured, tmp_path, monkeypatch):
