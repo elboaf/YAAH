@@ -110,10 +110,14 @@ async def test_scheduled_fire_todowrite_objective_never_writes_session_goal(
         "scheduled fire left the fire-prompt blob on session_goal via "
         "TodoWrite: " + repr(goal[:140])
     )
-    # The checklist still persists - only the objective is suppressed.
-    todos = json.loads((row or {}).get("session_todos") or "[]")
+    # #1394: the fire's checklist is fire-scoped - it lands in its OWN
+    # column, never the goal checklist column.
+    todos = json.loads((row or {}).get("scheduled_todos") or "[]")
     assert todos == [{"content": "step one", "status": "in_progress",
                       "priority": "high"}]
+    assert (row or {}).get("session_todos") is None, (
+        "scheduled fire displaced the goal checklist column"
+    )
 
 
 def test_scheduled_fire_todowrite_schema_has_no_objective():
@@ -138,7 +142,8 @@ def test_scheduled_fire_todowrite_schema_has_no_objective():
 @pytest.mark.asyncio
 async def test_execute_tool_scheduled_drops_objective_keeps_todos():
     """Dispatch funnel: execute_tool(scheduled=True) reaches the executor
-    with the posture; the checklist persists, the goal does not."""
+    with the posture; the checklist persists (fire-scoped, #1394), the goal
+    does not."""
     from backend.db.database import (
         create_conversation, get_conversation, update_conversation,
     )
@@ -157,7 +162,12 @@ async def test_execute_tool_scheduled_drops_objective_keeps_todos():
         "scheduled funnel echoed a suppressed objective"
     )
     row = await get_conversation(cid)
-    assert json.loads(row["session_todos"]) == items
+    # #1394: the fire's checklist is fire-scoped - it lands in its own
+    # column and never displaces the goal checklist.
+    assert json.loads(row["scheduled_todos"]) == items
+    assert row["session_todos"] is None, (
+        "scheduled TodoWrite displaced the goal checklist column"
+    )
     assert row["session_goal"] == "Original objective", (
         "scheduled TodoWrite clobbered the stored goal"
     )
@@ -256,7 +266,12 @@ async def test_delegated_scheduled_todowrite_preserves_goal_persists_checklist(
     assert row["session_goal"] == "Original objective", (
         "delegated scheduled TodoWrite clobbered the parent's goal"
     )
-    stored = json.loads(row["session_todos"])
+    # #1394: the delegated fire checklist is fire-scoped too - it lands in
+    # its own column and never displaces the parent's goal checklist.
+    stored = json.loads(row["scheduled_todos"])
     assert parse_todo_result({"todos": stored})[0] == items, (
         "the child checklist did not persist"
+    )
+    assert row["session_todos"] is None, (
+        "delegated scheduled TodoWrite displaced the goal checklist column"
     )

@@ -1878,16 +1878,31 @@ async def _todo_write_executor(
     if conversation_id is not None:
         try:
             import json
-            # #868: an explicit objective refreshes the durable summary so the
-            # goal card shows the agent's current understanding (survives
-            # restart). Persist it alongside the checklist in the same write;
-            # a None objective leaves the existing session_goal untouched.
-            await database.update_conversation(
-                conversation_id,
-                touch_updated_at=False,
-                session_todos=json.dumps(items),
-                session_goal=objective,
-            )
+            # #1394: a scheduled fire's checklist is fire-scoped state. It
+            # writes to its OWN column (`scheduled_todos`) so it can never
+            # displace the goal's checklist (`session_todos`) - the verifier
+            # (#1276 audit) and the goal overlay consume the goal scope
+            # only. This is the checklist-half twin of the #1369 objective
+            # suppression above: the fire's write lands somewhere durable,
+            # but never in the state a later interactive turn or audit
+            # reads. Interactive runs keep the `session_todos` write.
+            if scheduled:
+                await database.update_conversation(
+                    conversation_id,
+                    touch_updated_at=False,
+                    scheduled_todos=json.dumps(items),
+                )
+            else:
+                # #868: an explicit objective refreshes the durable summary so the
+                # goal card shows the agent's current understanding (survives
+                # restart). Persist it alongside the checklist in the same write;
+                # a None objective leaves the existing session_goal untouched.
+                await database.update_conversation(
+                    conversation_id,
+                    touch_updated_at=False,
+                    session_todos=json.dumps(items),
+                    session_goal=objective,
+                )
         except Exception as e:  # #855/#856: the checklist is an anchor, not a
             # gate — a write failure must not wedge the turn — but it must also
             # not report a durable update that never happened. Return an error
