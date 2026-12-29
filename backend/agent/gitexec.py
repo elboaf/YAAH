@@ -84,7 +84,15 @@ async def _run_git_local(
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
     except asyncio.TimeoutError:
-        proc.kill()
+        # Race (production incident 2026-12-28): the child can exit
+        # between the timeout firing and the kill — Process.kill() then
+        # raises ProcessLookupError, which would escape this executor
+        # and its "never raises" contract. An already-dead child is the
+        # outcome we wanted anyway.
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
         await proc.wait()
         return 124, "git timed out"
     return proc.returncode, out.decode("utf-8", errors="replace").strip()
