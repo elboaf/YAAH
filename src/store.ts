@@ -107,8 +107,11 @@ export interface ChatMessage {
   implementsPlan?: string
   /** #198: structural tag from the persisted row — a scheduled fire's
    *  effective prompt carries {"agent_prompt": true} and renders as a
-   *  collapsed chip instead of a full-text bubble. */
-  meta?: { agent_prompt?: boolean } | null
+   *  collapsed chip instead of a full-text bubble. #1333: a peer-note
+   *  row carries {"peer_note": {...}} and renders as a labeled chip. */
+  meta?: { agent_prompt?: boolean;
+           peer_note?: { sender_conv_id?: number | null;
+                         sender_name?: string } } | null
   /** #1386: attribution flag of the persisted `say` line - true when the
    *  line is the heuristic fallback, not a model briefing. Round-tripped by
    *  the remote transcript edit (the local path re-reads it from history). */

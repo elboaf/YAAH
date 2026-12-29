@@ -270,8 +270,12 @@ export interface StoredMessage {
    *  (the backend collapses either form to its 1/0/None contract). */
   say_is_fallback?: number | boolean | null
   /** #198: structural tag on the row, e.g. {"agent_prompt": true} for a
-   *  scheduled fire's persisted effective prompt (rendered as a chip). */
-  meta?: { agent_prompt?: boolean } | null
+   *  scheduled fire's persisted effective prompt (rendered as a chip).
+   *  #1333: {"peer_note": {...}} marks a peer-note row (rendered as a
+   *  labeled peer-note chip). */
+  meta?: { agent_prompt?: boolean;
+           peer_note?: { sender_conv_id?: number | null;
+                         sender_name?: string } } | null
   images?: string[] | null
   /** Structured text attachments (#142), parsed from the messages column. */
   attachments?: Array<{ name: string; size: number; content?: string; path?: string }> | null

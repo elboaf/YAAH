@@ -1,0 +1,460 @@
+"""Peer notes between live chats (issue #1333): list_peers + send_note.
+
+Two delivery paths, both reusing existing machinery: a RUNNING receiver
+gets one queue item that drains at its next step boundary as a labeled
+peer-note row (the #7 queue + the peer frame); an IDLE receiver gets the
+detached follow-up turn carrying the note. Caps: 4,000 characters and 5
+notes per minute per sender. Cross-workspace reach crosses the
+related-workspaces gate only, and only when the link exists in BOTH
+directions (owner grill ruling 2026-12-30).
+"""
+
+import asyncio
+import json
+
+import pytest
+
+from backend.agent import detached, loop, subagents, tools
+from backend.db.database import (
+    add_message,
+    create_conversation,
+    get_conversation,
+    get_messages,
+    set_related_workspaces,
+)
+
+WS_A = "C:\\ws\\alpha"
+WS_B = "C:\\ws\\beta"
+
+
+@pytest.fixture(autouse=True)
+def _clean_peer_state():
+    """The burst cap is process-lifetime in-memory state: reset around
+    every test so caps never leak between tests (or into other files),
+    and the message queue starts empty per test."""
+    tools._peer_note_burst.clear()
+    loop._message_queues.clear()
+    yield
+    tools._peer_note_burst.clear()
+    loop._message_queues.clear()
+
+
+# ------------------------------------------------------------- harness
+# The same fake-model pattern test_queue.py uses: step 1 calls a bash
+# tool (so a step boundary exists to drain the queue at), step 2 answers.
+
+class _FakeStream:
+    def __init__(self, events):
+        self._events = list(events)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._events:
+            raise StopAsyncIteration
+        return self._events.pop(0)
+
+
+class FakeClient:
+    def __init__(self, hook=None):
+        self.calls = 0
+        self.hook = hook  # async fn run before step 1's model call
+
+    async def chat(self, messages, tools=None, stream=False, **kw):
+        if self.calls == 0 and self.hook:
+            self.calls += 1
+            await self.hook(self)
+            step1 = True
+        else:
+            self.calls += 1
+            step1 = False
+        if step1:
+            return _FakeStream([
+                {
+                    "type": "tool_calls",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps(
+                                    {"command": "echo tool ran"}),
+                            },
+                        },
+                    ],
+                },
+                {"type": "finish"},
+            ])
+        return _FakeStream([
+            {"type": "content", "text": "done"}, {"type": "finish"}])
+
+
+@pytest.fixture()
+def patch_model(monkeypatch):
+    import backend.agent.model_client as mc
+
+    def _install(client):
+        async def fake_chat(messages, tools=None, stream=False,
+                            model="", effort=""):
+            return await client.chat(messages, tools=tools, stream=stream)
+
+        monkeypatch.setattr(mc, "chat", fake_chat)
+
+    return _install
+
+
+async def _collect(gen):
+    out = []
+    async for line in gen:
+        out.append(json.loads(line))
+    return out
+
+
+async def _drain_fires():
+    """Await every detached fire task the deliver path spawned, then
+    return the (conversation_id, text, user_meta) triples it captured.
+    The fake run_agent yields one event so the fire's stream ends
+    cleanly; nothing here touches the network."""
+    fires: list[tuple] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fires.append((conv_id, text, kw.get("user_meta")))
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    orig = loop.run_agent
+    loop.run_agent = _fake_run_agent
+    try:
+        tasks = [t for t in detached._run_tasks]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop.run_agent = orig
+    return fires
+
+
+# ------------------------------------------------- send_note refusals
+
+@pytest.mark.asyncio
+async def test_send_note_refuses_oversize():
+    """A note over the 4,000-character cap is refused with the reason
+    echoed back; nothing queues."""
+    sender = await create_conversation("oversize-sender", workspace=WS_A)
+    peer = await create_conversation("oversize-peer", workspace=WS_A)
+    res = await tools.send_note(
+        WS_A, target="oversize-peer",
+        text="x" * (tools.PEER_NOTE_MAX_CHARS + 1),
+        conversation_id=sender,
+    )
+    assert "error" in res and "too long" in res["error"]
+    assert not loop.queue_items(peer)
+
+
+@pytest.mark.asyncio
+async def test_send_note_refuses_empty_text():
+    sender = await create_conversation("empty-sender", workspace=WS_A)
+    res = await tools.send_note(WS_A, target="peer", text="   ",
+                                conversation_id=sender)
+    assert "error" in res and "empty" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_burst_cap_counts_across_targets(monkeypatch):
+    """The burst cap counts a sender's notes across ALL targets: the 6th
+    note inside the window is refused with the reason; the sender's run
+    survives every refusal (an error tool result, never a crash)."""
+    sender = await create_conversation("burst-sender", workspace=WS_A)
+    p1 = await create_conversation("burst-p1", workspace=WS_A)
+    p2 = await create_conversation("burst-p2", workspace=WS_A)
+    # Keep the idle-target follow-up fires from racing the queue reads:
+    # a fake run_agent captures the hand instead of running a turn.
+    fires: list = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fires.append((conv_id, text))
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    monkeypatch.setattr(loop, "run_agent", _fake_run_agent)
+    for i in range(tools.PEER_NOTE_BURST_MAX):
+        target = "burst-p1" if i % 2 == 0 else "burst-p2"
+        res = await tools.send_note(
+            WS_A, target=target, text=f"note {i}",
+            conversation_id=sender,
+        )
+        assert res.get("delivered") is True, res
+    res = await tools.send_note(
+        WS_A, target="burst-p1", text="one too many",
+        conversation_id=sender,
+    )
+    assert "error" in res and "burst cap" in res["error"]
+    # The refused note queued nothing. All five allowed targets are idle,
+    # so their items left the queue into the detached follow-up hand (the
+    # #1133 custody rule) - the queue is empty and every allowed note was
+    # handed off exactly once. The fires are background tasks: await them.
+    assert not loop.queue_items(p1)
+    assert not loop.queue_items(p2)
+    tasks = list(detached._run_tasks)
+    assert tasks
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(fires) == tools.PEER_NOTE_BURST_MAX
+
+
+@pytest.mark.asyncio
+async def test_send_note_needs_a_calling_conversation():
+    res = await tools.send_note(WS_A, target="peer", text="hi")
+    assert "error" in res and "calling conversation" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_send_note_unknown_and_ambiguous_target():
+    sender = await create_conversation("resolve-sender", workspace=WS_A)
+    await create_conversation("dup", workspace=WS_A)
+    await create_conversation("dup", workspace=WS_A)
+    res = await tools.send_note(WS_A, target="nope", text="hi",
+                                conversation_id=sender)
+    assert "unknown target" in res["error"]
+    res = await tools.send_note(WS_A, target="dup", text="hi",
+                                conversation_id=sender)
+    assert "ambiguous target" in res["error"]
+    assert "id" in res["error"]  # candidates listed with their ids
+
+
+@pytest.mark.asyncio
+async def test_send_note_never_to_self():
+    sender = await create_conversation("self-sender", workspace=WS_A)
+    res = await tools.send_note(
+        WS_A, target=str(sender), text="hi", conversation_id=sender,
+    )
+    assert "error" in res and "itself" in res["error"]
+
+
+# ------------------------------------------------- list_peers
+
+@pytest.mark.asyncio
+async def test_list_peers_lists_workspace_peers_only():
+    """list_peers shows the workspace's other chats with name and state;
+    a chat never lists itself; another workspace's chats never appear."""
+    me = await create_conversation("lister", workspace=WS_A)
+    peer = await create_conversation("listed", workspace=WS_A)
+    other = await create_conversation("other-ws", workspace=WS_B)
+    res = await tools.list_peers(WS_A, conversation_id=me)
+    ids = [p["conversation_id"] for p in res["peers"]]
+    assert me not in ids
+    assert peer in ids
+    assert other not in ids
+    entry = next(p for p in res["peers"]
+                 if p["conversation_id"] == peer)
+    assert entry["name"] == "listed"
+    assert entry["state"] == "idle"
+    loop._running_convs.add(peer)
+    try:
+        res = await tools.list_peers(WS_A, conversation_id=me)
+        entry = next(p for p in res["peers"]
+                     if p["conversation_id"] == peer)
+        assert entry["state"] == "running"
+    finally:
+        loop._running_convs.discard(peer)
+
+
+# ------------------------------------------- cross-workspace gate
+
+@pytest.mark.asyncio
+async def test_cross_workspace_unrelated_refused():
+    """A note to an UNRELATED workspace is refused: the related-config
+    gate is the only cross path."""
+    sender = await create_conversation("xw-sender", workspace=WS_A)
+    await create_conversation("xw-target", workspace=WS_B)
+    res = await tools.send_note(
+        WS_A, target="xw-target", text="hi",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    assert "error" in res and "not related" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_cross_workspace_one_way_link_refused():
+    """The link must exist in BOTH directions (owner grill ruling 2): a
+    one-way link is refused - no silent trap where the reply path dies."""
+    sender = await create_conversation("ow-sender", workspace=WS_A)
+    await create_conversation("ow-target", workspace=WS_B)
+    await set_related_workspaces(WS_A, [WS_B])  # one way only
+    res = await tools.send_note(
+        WS_A, target="ow-target", text="hi",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    assert "error" in res and "BOTH" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_cross_workspace_bidirectional_delivers():
+    """Related-config gate allows a BOTH-direction link: the note
+    delivers into the target workspace, and the receiving chat appears
+    there as an ordinary chat (owner-opacity) - no agent chat fits, so
+    an ordinary chat is created and the labeled queue item rides to it."""
+    sender = await create_conversation("xw2-sender", workspace=WS_A)
+    await create_conversation("xw2-target", workspace=WS_B)
+    await set_related_workspaces(WS_A, [WS_B])
+    await set_related_workspaces(WS_B, [WS_A])
+    res = await tools.send_note(
+        WS_A, target="xw2-target", text="schema changed",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    assert res.get("delivered") is True, res
+    assert res.get("cross_workspace") is True
+    # No idle agent chat in WS_B fits the name -> a new ordinary chat
+    # was created there (owner-opacity: it appears as an ordinary chat);
+    # the note rode the follow-up path with the labeled stamp.
+    fired = await _drain_fires()
+    assert fired, "the follow-up fire never ran"
+    conv_id, text, user_meta = fired[0]
+    assert user_meta and user_meta.get("peer_note", {}).get(
+        "sender_name") == "xw2-sender"
+    assert user_meta["peer_note"]["sender_conv_id"] == sender
+    assert "schema changed" in text
+    # The created chat exists in the TARGET workspace, as an ordinary one.
+    conv = await get_conversation(conv_id)
+    assert conv is not None and conv["workspace"] == WS_B
+    assert conv["chat_type"] == "chat"
+    # The queue is empty: the hand-off took custody (the #1133 rule).
+    assert not loop.queue_items(conv_id)
+
+
+# ------------------------------------------------- delivery paths
+
+@pytest.mark.asyncio
+async def test_send_to_running_peer_queues_labeled_item():
+    """A note to a RUNNING peer queues one labeled item at its next step
+    boundary - the in-flight tool call is never interrupted."""
+    sender = await create_conversation("busy-sender", workspace=WS_A)
+    peer = await create_conversation("busy-peer", workspace=WS_A)
+    loop._running_convs.add(peer)
+    try:
+        res = await tools.send_note(
+            WS_A, target="busy-peer", text="check the logs",
+            conversation_id=sender,
+        )
+    finally:
+        loop._running_convs.discard(peer)
+    assert res.get("delivered") is True
+    assert res["mode"] == "queued"
+    items = loop.queue_items(peer)
+    assert len(items) == 1
+    assert items[0]["peer_note"] == {
+        "sender_conv_id": sender, "sender_name": "busy-sender",
+    }
+    assert "check the logs" in items[0]["text"]
+    assert items[0]["text"].startswith("[peer note from 'busy-sender'")
+
+
+@pytest.mark.asyncio
+async def test_protocol_boundary_inject_labeled_row(patch_model):
+    """Protocol-level: send -> boundary inject -> labeled transcript row,
+    in-process, no network. The queued peer note drains at the receiver's
+    next step boundary: announced as user_injected carrying the peer_note
+    stamp, persisted as a row with the labeled meta."""
+    sender = await create_conversation("proto-sender", workspace=WS_A)
+    peer = await create_conversation("proto-peer", workspace=WS_A)
+
+    async def send_mid_run(client):
+        res = await tools.send_note(
+            WS_A, target="proto-peer",
+            text="schema changed: amount is now minor units",
+            conversation_id=sender,
+        )
+        assert res.get("delivered") is True, res
+
+    patch_model(FakeClient(hook=send_mid_run))
+    events = await _collect(loop.run_agent(peer, "go", WS_A))
+    types = [e["type"] for e in events]
+    assert "user_injected" in types
+    inj = next(e for e in events if e["type"] == "user_injected")
+    assert inj["peer_note"]["sender_name"] == "proto-sender"
+    assert inj["peer_note"]["sender_conv_id"] == sender
+    assert "schema changed" in inj["text"]
+    assert types[-1] == "done"
+    rows = await get_messages(peer)
+    note_rows = [r for r in rows if loop.is_peer_note_row(r)]
+    assert len(note_rows) == 1
+    meta = note_rows[0]["meta"]["peer_note"]
+    assert meta["sender_name"] == "proto-sender"
+    assert meta["sender_conv_id"] == sender
+
+
+@pytest.mark.asyncio
+async def test_replay_frame_byte_identical_to_live_frame():
+    """The acceptance criterion: the replay frame is byte-identical to
+    the live frame - replay a conversation containing a peer-note row and
+    diff the framed content against what the live injection builds."""
+    sender = await create_conversation("replay-sender", workspace=WS_A)
+    peer = await create_conversation("replay-peer", workspace=WS_A)
+    body = "note body line\nsecond line"
+    pn = {"sender_conv_id": sender, "sender_name": "replay-sender"}
+    header = tools._peer_note_header("replay-sender", sender)
+    queued_text = f"{header}\n{body}"
+    await add_message(peer, "user", queued_text,
+                      meta=loop.peer_note_meta(sender, "replay-sender"))
+    replayed = loop._replay_rows(await get_messages(peer))
+    note_msg = next(m for m in replayed
+                    if isinstance(m.get("content"), str)
+                    and "note body line" in m["content"])
+    live = loop._injection_frame(
+        {"text": queued_text, "peer_note": pn}, steered=False)
+    assert note_msg["content"] == live
+
+
+@pytest.mark.asyncio
+async def test_scheduled_fire_never_sees_peer_tools():
+    """The v1 cut: interactive parent chats only. A scheduled fire's
+    schemas strip both tools, its prose names neither, and a direct call
+    from a scheduled posture is refused at the executor."""
+    schemas = tools.get_schemas(scheduled=True)
+    names = {s["function"]["name"] for s in schemas}
+    assert "list_peers" not in names
+    assert "send_note" not in names
+    prompt = loop._default_system_prompt("", scheduled=True)
+    # The CORE tool prose must not name the peer tools (the sub-agent
+    # descriptions may legitimately mention them - sub-agents never get
+    # the schemas: _ALWAYS_EXCLUDED).
+    core = prompt.split("Guidelines:")[0]
+    assert "list_peers" not in core
+    assert "send_note" not in core
+    res = await tools.execute_tool(
+        "send_note", {"target": "x", "text": "hi"}, WS_A,
+        conversation_id=None, scheduled=True,
+    )
+    assert "error" in res and "interactive local chats" in res["error"]
+
+
+def test_subagents_exclude_peer_tools():
+    """Sub-agents are parent-pinned and short-lived: the body's v1 cut
+    excludes them from the channel entirely."""
+    assert "list_peers" in subagents._ALWAYS_EXCLUDED
+    assert "send_note" in subagents._ALWAYS_EXCLUDED
+
+
+@pytest.mark.asyncio
+async def test_delete_receiver_drops_pending_notes():
+    """Deleting the receiver conversation drops its pending queued notes
+    (the existing queue-cleanup path, #1361). The receiver is marked
+    RUNNING so the note takes the queue path (the busy shape); an idle
+    receiver's item leaves custody into the follow-up fire instead."""
+    sender = await create_conversation("del-sender", workspace=WS_A)
+    peer = await create_conversation("del-peer", workspace=WS_A)
+    loop._running_convs.add(peer)
+    try:
+        await tools.send_note(WS_A, target="del-peer", text="hi",
+                              conversation_id=sender)
+    finally:
+        loop._running_convs.discard(peer)
+    assert loop.queue_items(peer)
+    loop.purge_conversation_state(peer)
+    assert not loop.queue_items(peer)

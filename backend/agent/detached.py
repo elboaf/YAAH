@@ -191,6 +191,11 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # must not launder an unattended notice into a form a later
             # scheduled fire's drain would accept.
             unattended_stamp=bool(item.get("unattended_stamp")),
+            # #1333: same discipline for the peer-note stamp -- a re-queued
+            # peer note keeps its sender identity, so every recovery route
+            # (busy drain, claim race, failed fire) lands the SAME labeled
+            # row instead of plain user text.
+            peer_note=item.get("peer_note"),
             # PR #1135 review: keep the queue id (only for real ints --
             # synthesized hand-off items may lack it or carry sentinels;
             # enqueue_message falls back to a fresh id then).
@@ -357,7 +362,8 @@ def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
 def deliver_notices(conversation_id: int, items: list[dict], *,
                     workspace: str, model: str = "", effort=None,
                     subagent_scope: str = "",
-                    scheduled: bool = False) -> None:
+                    scheduled: bool = False,
+                    user_meta: dict | None = None) -> None:
     """Server-side continuation for generation-STAMPED queue items (#1133).
 
     A queued detached notice that survives into a run-end drain must never
@@ -386,7 +392,7 @@ def deliver_notices(conversation_id: int, items: list[dict], *,
         _deliver_notices_turn(conversation_id, items,
                               workspace=workspace, model=model,
                               effort=effort, subagent_scope=subagent_scope,
-                              scheduled=scheduled)
+                              scheduled=scheduled, user_meta=user_meta)
     )
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
@@ -395,7 +401,8 @@ def deliver_notices(conversation_id: int, items: list[dict], *,
 async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
                                 workspace: str, model: str, effort,
                                 subagent_scope: str,
-                                scheduled: bool = False) -> None:
+                                scheduled: bool = False,
+                                user_meta: dict | None = None) -> None:
     """Resolve the fire scope when the caller passed a blank one, then hand
     the stamped items to ``_followup_turn`` (see ``deliver_notices``).
 
@@ -437,7 +444,10 @@ async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
         conversation_id, items,
         workspace=workspace, model=model, effort=effort,
         subagent_scope=subagent_scope,
-        user_meta={"detached_notice_handoff": True},
+        # #1333: a caller's own meta rides through (the peer-note fire
+        # stamps the persisted row with the sender identity); the default
+        # keeps the #1133 notice-handoff tag for every other caller.
+        user_meta=user_meta or {"detached_notice_handoff": True},
         # #1441: the consuming turn's posture -- an unattended fire never
         # persists another unattended run's notice as its model input.
         scheduled=scheduled,
@@ -508,6 +518,14 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
         images.extend(item.get("images") or [])
         attachments.extend(item.get("attachments") or [])
         skills.extend(item.get("skills") or [])
+    # #1333: a peer-note item carries its sender identity on the ITEM, so
+    # the follow-up persists the row labeled even when the caller passed
+    # no explicit meta (the re-queue / claim-race routes keep the stamp).
+    if user_meta is None:
+        pn = next((it.get("peer_note") for it in items
+                   if isinstance(it.get("peer_note"), dict)), None)
+        if pn is not None:
+            user_meta = {"peer_note": dict(pn)}
 
     # The items this fire was asked to deliver. run_agent persists them
     # as the user row BEFORE its later setup reads; once the stream has
