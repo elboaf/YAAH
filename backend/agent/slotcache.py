@@ -329,19 +329,13 @@ async def _quarantine_attrib_mismatch(
         from backend.agent import incidents as _inc
         # #1445: this runs on the event loop - the background writer
         # twin keeps the file I/O off it. (The twin landed on master
-        # after this branch forked; the branch-local fallback keeps
-        # branch-local runs working until the merge.)
+        # after this branch forked; before the merge a branch-local run
+        # simply skips the line - the incident is metadata, and the
+        # fire-and-forget contract already treats a lost line as
+        # acceptable.)
         twin = getattr(_inc, "log_incident_async", None)
         if twin is not None:
             await twin(
-                "", "slotcache",
-                _inc.EVENT_VERIFY_MISMATCH,
-                f"BASE bin {bin_name} quarantined: its save-time receipt "
-                "no longer matches the desk it names - the bin's content "
-                "was replaced after the save",
-            )
-        else:
-            _inc.log_incident(
                 "", "slotcache",
                 _inc.EVENT_VERIFY_MISMATCH,
                 f"BASE bin {bin_name} quarantined: its save-time receipt "
