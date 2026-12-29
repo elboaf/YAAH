@@ -296,6 +296,105 @@ def _bank_pin(api_base: str, model: str, conversation_id: int,
         log.warning("slotcache: pin ledger write failed: %s", e)
 
 
+async def _quarantine_attrib_mismatch(
+    api_base: str, preset: str, bin_name: str,
+    conversation_id: int | None = None,
+) -> None:
+    """Drop a bin whose attribution receipt no longer matches the desk
+    it names (#1447 review round 7).
+
+    The bin file itself stays on the router's disk (the router exposes
+    no delete action - the #557 rule); dropping the LEDGER entry is
+    what removes it from every restore candidacy, and the next gate's
+    bootstrap re-banks the name with a fresh, matching receipt. The
+    incident line makes the corruption class visible (verify-mismatch,
+    the #1354 set) instead of silently re-prefilling.
+
+    Best-effort by contract: the strict read - a failed read (None)
+    skips the drop, because persisting from it would REPLACE the
+    on-disk ledger (the #1349 rule)."""
+    ledger = _read_ledger_strict(api_base, preset)
+    if ledger is None or not ledger:
+        log.warning(
+            "slotcache: ledger read failed before the quarantine drop "
+            "of %s - skipping the write so the on-disk ledger is not "
+            "replaced",
+            bin_name,
+        )
+        return
+    dropped = _drop_bin(ledger, bin_name)
+    if dropped is not None:
+        _write_ledger(api_base, preset, dropped)
+    try:
+        from backend.agent import incidents as _inc
+        _inc.log_incident(
+            "", "slotcache",
+            _inc.EVENT_VERIFY_MISMATCH,
+            f"BASE bin {bin_name} quarantined: its save-time receipt "
+            "no longer matches the desk it names - the bin's content "
+            "was replaced after the save",
+        )
+    except Exception:  # noqa: BLE001 - the incident is best-effort
+        pass
+    _ = conversation_id  # reserved for a per-conversation quarantine cap
+
+
+def _bank_attrib(api_base: str, model: str, bin_name: str,
+                 receipt: dict) -> None:
+    """Bank a bin's attribution RECEIPT into its ledger entry (#1447
+    review round 7).
+
+    The receipt is the desk state OBSERVED AT THE SAVE - the revalidation
+    read's id_task and token size, taken immediately before the save POST.
+    It is evidence of what the bin CLAIMED to hold when it was written,
+    not proof of what it holds now; the restore side consumes it
+    (_receipt_matches) to detect a bin whose content no longer matches its
+    save-time claim (a sibling's post-save completion photographed as BASE).
+
+    Best-effort by contract: a failed strict read skips the write outright
+    (the #1349 rule - persisting from a failed read would REPLACE the
+    on-disk ledger)."""
+    try:
+        ledger = _read_ledger_strict(api_base, model)
+        if ledger is None or not ledger:
+            return
+        entry = _bin_entry(ledger, bin_name)
+        if entry is None:
+            return
+        entry = dict(entry, attrib=receipt)
+        ledger = _upsert_bin(ledger, entry)
+        _write_ledger(api_base, model, ledger)
+    except OSError as e:  # noqa: BLE001 - best-effort, never fatal
+        log.warning("slotcache: attrib receipt write failed: %s", e)
+
+
+def _receipt_matches(entry: dict | None, slot: dict | None) -> bool | None:
+    """Compare a bin's banked attribution receipt against a live desk.
+
+    True - the desk's id_task AND token size both equal the receipt: the
+    desk holds exactly what the save photographed. False - the desk is
+    present and OBSERVABLE but disagrees with the receipt on either
+    dimension: the bin's content was replaced after the save (or the
+    desk moved on without this bin). None - nothing to compare (no
+    receipt, no slot, or the slot's id_task is missing from the
+    snapshot): unverifiable, and the caller decides.
+    """
+    if not entry or not isinstance(entry.get("attrib"), dict) or not slot:
+        return None
+    receipt = entry["attrib"]
+    rec_task = receipt.get("id_task")
+    rec_size = receipt.get("n_tokens")
+    live_task = slot.get("id_task")
+    if rec_task is None or rec_size is None or live_task is None:
+        return None
+    try:
+        same_task = int(rec_task) == int(live_task)
+        same_size = int(rec_size) == _n_obs(slot)
+    except (TypeError, ValueError):
+        return None
+    return same_task and same_size
+
+
 def _read_pin(api_base: str, model: str, conversation_id: int) -> int | None:
     """Issue #1305: the conversation's pin, or None when absent/malformed.
     Read-only and cheap; a failed read degrades to None (no pin, no harm)."""
@@ -1207,6 +1306,8 @@ def decide(
     is_new_conversation: bool,
     base_name: str,
     history: list | None = None,
+    api_base: str = "",
+    preset: str = "",
 ) -> dict:
     """Pure gate decision: what should happen before this turn's first
     model call.
@@ -1239,6 +1340,14 @@ def decide(
     matches None, so the hot path simply never fires on a status-less
     router - the conservative direction (the conversation restores its
     bin or the BASE instead of trusting a stale hot-check).
+
+    Review round 7 (CodeRabbit #1447): ``api_base``/``preset`` thread
+    the ledger identity for the receipt-mismatch quarantine (the BASE
+    bin's save-time receipt is checked against the live desk before any
+    BASE restore; a mismatched bin is dropped and the turn bootstraps a
+    fresh BASE). Empty strings (every pure test) leave the quarantine
+    bookkeeping a no-op drop - the decision itself never depends on
+    them.
     """
     if slot is None:
         return {"action": "skip", "bin": None, "reason": "no-slot-info"}
@@ -1258,6 +1367,35 @@ def decide(
     base_entry = _bin_entry(ledger, base_name)
     if is_new_conversation:
         if base_entry:
+            # Review round 7 (CodeRabbit #1447): the attribution
+            # RECEIPT, checked against the live desk BEFORE the
+            # restore. A bin whose save-time receipt no longer matches
+            # the desk it names was overwritten after the save (a
+            # sibling's completion landed in the revalidation→save
+            # gap, or the desk moved on without this bin) - restoring
+            # it would publish a stranger's content as the persona's
+            # BASE. The receipt is compared through _receipt_matches:
+            # False is a definite mismatch and QUARANTINES the entry
+            # (the caller drops it from the ledger, logs the incident,
+            # and the turn bootstraps a fresh BASE - one cold prefill
+            # re-banks it clean); None (no receipt - pre-round-7
+            # entries, or a desk whose id_task the snapshot omits)
+            # restores as before, the #1179 unverifiable rule.
+            verdict = _receipt_matches(base_entry, slot)
+            if verdict is False:
+                log.info(
+                    "slotcache: BASE bin %s quarantined - its save-time "
+                    "receipt %s no longer matches the desk %s it names "
+                    "(the bin's content was replaced after the save) "
+                    "(#1447 review round 7)",
+                    base_name, base_entry.get("attrib"),
+                    {
+                        "id_task": slot.get("id_task"),
+                        "n_prompt_tokens": slot.get("n_prompt_tokens"),
+                    },
+                )
+                return {"action": "bootstrap", "bin": base_name,
+                        "reason": "receipt-mismatch"}
             return {"action": "restore", "bin": base_name, "reason": "seed"}
         return {"action": "bootstrap", "bin": base_name, "reason": "need-base"}
     # A conv bin is only eligible while its prompt head still matches
@@ -1310,6 +1448,18 @@ def decide(
                 "history",
             )
     if base_entry:
+        # Round 7 receipt check for the base-fallback restore (the same
+        # contract as the seed restore above).
+        verdict = _receipt_matches(base_entry, slot)
+        if verdict is False:
+            log.info(
+                "slotcache: BASE bin %s quarantined on the base-fallback "
+                "restore - its save-time receipt no longer matches the "
+                "desk it names (#1447 review round 7)",
+                base_name,
+            )
+            return {"action": "bootstrap", "bin": base_name,
+                    "reason": "receipt-mismatch"}
         return {"action": "restore", "bin": base_name, "reason": "base-fallback"}
     # No checkpoint of any kind: bootstrapping the persona BASE also warms
     # this slot for the turn (the aux prefill replaces whatever stale
@@ -1513,8 +1663,19 @@ async def _gate_inner(
             is_new_conversation,
             base_name,
             history=history,
+            api_base=api_base,
+            preset=preset,
         )
         restore_failed = False  # every candidate stale -> bootstrap below
+        # Review round 7 (CodeRabbit #1447): decide() verdicts a
+        # receipt-mismatched BASE bin; the gate performs the quarantine
+        # bookkeeping (ledger drop + incident line) before the
+        # bootstrap branch re-banks the name with a fresh receipt.
+        if decision["reason"] == "receipt-mismatch":
+            await _quarantine_attrib_mismatch(
+                api_base, preset, base_name,
+                conversation_id=conversation_id,
+            )
         if decision["action"] == "restore":
             # ROUND6: a restore onto a slot holding ANY prior content
             # (warm-up prefill, previous conversation) silently poisons
@@ -2523,6 +2684,70 @@ async def _gate_inner(
                     return
 
 
+            # Review round 7 (CodeRabbit #1447): the attribution
+            # evidence above was collected against the post-probe
+            # snapshot, but the save POST happens AFTER it - the gate
+            # awaits model identity reads in between, and the slot lock
+            # does not serialize SIBLING model calls. A sibling can
+            # complete on the attributed desk inside that gap, and the
+            # save would photograph the sibling's state as BASE from
+            # evidence that was true when taken. The save therefore
+            # carries its OWN observation: one revalidation /slots read
+            # immediately before the POST. The attributed desk must
+            # still hold EXACTLY the state the window attributed - the
+            # same task id AND the same token size, idle - or the save
+            # skips. This narrows the gap to the space between the
+            # revalidation read and the save POST; it cannot close it
+            # (no router primitive saves conditionally), so the receipt
+            # banked with the save below plus the restore-side
+            # quarantine is the bound that holds: a sibling that lands
+            # in even THIS gap produces a bin whose content no longer
+            # matches its receipt, and the restore side refuses it.
+            _reval_slots = None
+            try:
+                _reval = await _get_json(
+                    _router_base(api_base), f"/slots?model={preset}",
+                    3.0, api_key=api_key,
+                )
+                if isinstance(_reval, list):
+                    _reval_slots = [
+                        s for s in _reval if isinstance(s, dict)
+                    ] or None
+            except Exception:  # noqa: BLE001 - no revalidation evidence
+                _reval_slots = None
+            _reval_desk = next(
+                (
+                    s
+                    for s in (_reval_slots or [])
+                    if s.get("id") == boot_slot
+                ),
+                None,
+            )
+            _reval_ok = (
+                _reval_desk is not None
+                and _reval_desk.get("id_task")
+                == boot_observed.get("id_task")
+                and _n_obs(_reval_desk) == _n_obs(boot_observed)
+                and not _reval_desk.get("is_processing")
+            )
+            if not _reval_ok:
+                log.info(
+                    "slotcache: the attributed desk %s no longer holds "
+                    "the attributed state at the save (revalidation "
+                    "read: %s) - a sibling's completion may have landed "
+                    "between the post-probe and the save; skipping the "
+                    "BASE save (#1447 review round 7)",
+                    boot_slot,
+                    "no snapshot" if _reval_desk is None else {
+                        "id_task": _reval_desk.get("id_task"),
+                        "n_prompt_tokens": _reval_desk.get(
+                            "n_prompt_tokens"
+                        ),
+                        "is_processing": _reval_desk.get("is_processing"),
+                    },
+                )
+                _own_gate()
+                return
             try:
                 # #1148: the aux prefill above ran under the router's
                 # placement; the BASE is saved from the OBSERVED slot,
@@ -2635,6 +2860,20 @@ async def _gate_inner(
                     # the NEXT gate (even with dead memory) has ledger
                     # corroboration for the conversation's desk.
                     "slot_target": boot_slot,
+                    # Review round 7 (CodeRabbit #1447): the save's
+                    # attribution RECEIPT - the desk state the
+                    # revalidation read observed immediately before this
+                    # POST. The restore side compares it against the
+                    # live desk (_receipt_matches) and quarantines the
+                    # bin on a mismatch: a sibling that completes in
+                    # the revalidation→save gap photographs itself into
+                    # the bin, and the bin then names a desk state it
+                    # no longer holds.
+                    "attrib": {
+                        "id_task": _reval_desk.get("id_task"),
+                        "n_tokens": _n_obs(_reval_desk),
+                        "ts": time.time(),
+                    },
                     "ts": time.time(),
                 },
             )

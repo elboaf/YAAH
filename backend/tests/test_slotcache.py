@@ -703,7 +703,7 @@ def _slot_payload(id_task=5, n_prompt=1000):
              "n_prompt_tokens": n_prompt}]
 
 
-def _prefill_slot_payload(id_task=5):
+def _prefill_slot_payload(id_task=5, n_prompt=300):
     """The single desk AFTER the aux bootstrap prefill landed on it: a
     full-context replacement at the prefill's size (a 2000-char system
     prompt + template overhead renders to a few hundred tokens).
@@ -712,7 +712,7 @@ def _prefill_slot_payload(id_task=5):
     attribution requires the anchored desk's id_task to be undisturbed
     from the pre-window through the post-probe."""
     return [{"id": 0, "is_processing": False, "id_task": id_task,
-             "n_prompt_tokens": 300}]
+             "n_prompt_tokens": n_prompt}]
 
 
 def _seed_conv_record(tmp_path, conversation_id, slot_id=0, ts=1,
@@ -931,22 +931,28 @@ def _fake_chat(monkeypatch, calls: list, payload=None, raise_exc=None,
             # that as the attributable landing (issue #1148).
             router.bumped_for_prefill = True
             router.slot = _prefill_slot_payload(
-                id_task=(router.slot[0].get("id_task") or 0) if router.slot else 5
+                id_task=(router.slot[0].get("id_task") or 0) if router.slot else 5,
+                n_prompt=getattr(router, "n_saved", 120),
             )
         return payload or {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
 
 
-def _seed_base_ledger(monkeypatch, tmp_path, system_prompt):
+def _seed_base_ledger(monkeypatch, tmp_path, system_prompt, attrib=None):
     """Seed the ledger with the persona BASE under its REAL computed name
-    (base_bin_name hashes api_base+model+system_prompt)."""
+    (base_bin_name hashes api_base+model+system_prompt). ``attrib``
+    banks a save-time attribution receipt on the entry (round 7); the
+    default keeps entries receipt-less (unverifiable -> restore)."""
     monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
     name = sc.base_bin_name("http://h:8080/v1", "x2.m", system_prompt, TOOLS)
+    entry = dict(BASE, file=name, prompt_key=name)
+    if attrib is not None:
+        entry["attrib"] = attrib
     sc._write_ledger(
         "http://h:8080/v1",
         "x2.m",
-        {"bins": [dict(BASE, file=name, prompt_key=name)]},
+        {"bins": [entry]},
     )
 
 
@@ -2034,7 +2040,24 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     # (Round 7: the #971 record corroborating mint 1's landing is
     # seeded here - mint 1's own ledger write replaced the file, and
     # the restore path itself needs no record. Round 8: the anchor must
-    # be tied to the CURRENT prompt head.)
+    # be tied to the CURRENT prompt head. Round 7 receipts: the mint-1
+    # save banked its revalidation receipt (id_task 5 - the pre-bump
+    # value - and the save's size); the seeded entry REPLACES mint 1's
+    # so the file carries exactly one persona bin with the receipt.)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    mint1 = [b for b in ledger["bins"] if b["kind"] == "base"][0]
+    others = [b for b in ledger["bins"] if b["kind"] != "base"]
+    mint1_receipted = dict(
+        mint1,
+        attrib={
+            "id_task": mint1["id_task_at_save"],
+            "n_tokens": mint1["n_tokens"],
+            "ts": 1,
+        },
+    )
+    (tmp_path / "led.json").write_text(
+        json.dumps({"bins": others + [mint1_receipted]}), encoding="utf-8"
+    )
     _seed_conv_record(
         tmp_path, 99,
         prompt_key=sc.base_bin_name(
@@ -2044,6 +2067,11 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     sc.reset_state()
     chats.clear()
     router.posts.clear()
+    # The desk at mint 2's gate: the mint-1 save's receipted state -
+    # id_task 5 (the prefill's landing; the fake child's save bump
+    # happens AFTER the revalidation read, so the receipt carries the
+    # PRE-bump id) and the save's own size.
+    router.slot = _slot_payload(id_task=5, n_prompt=router.n_saved)
     await sc.gate(
         model="", effort="", conversation_id=99,
         is_new_conversation=True, system_prompt=core + MEM.replace(
@@ -2060,9 +2088,13 @@ async def test_new_conversation_restores_base_despite_volatile_tail(
     assert [b["file"] for b in ledger["bins"] if b["kind"] == "base"] == [name]
 
     # Mint 3: tail unchanged - still a restore, still the same single bin.
+    # The desk still sits at the mint-1 receipted state (mint 2's
+    # restore targeted the same desk; the fake router's save-bump
+    # never ran - no save happened since).
     sc.reset_state()
     chats.clear()
     router.posts.clear()
+    router.slot = _slot_payload(id_task=5, n_prompt=router.n_saved)
     await sc.gate(
         model="", effort="", conversation_id=111,
         is_new_conversation=True, system_prompt=core + MEM,
@@ -2174,12 +2206,26 @@ async def test_unloaded_cold_preset_bootstraps_base(monkeypatch, tmp_path, clean
                       "tools": tools})
         # The warm load completed: the router now reports the child loaded.
         router.models = _models_payload()
-        router.slot = _slot_payload(id_task=1)
-        if messages and messages[0].get("role") == "system":
+        if not any(m.get("role") == "system" for m in messages):
+            if sc._SLOT_STATE:
+                # A later turn's warm-up (a save already landed this
+                # session): the desk keeps the RECEIPTED state - the
+                # warm prefill is discarded, it does not replace the
+                # desk's content.
+                return {"choices": [{"message": {"content": ""}}]}
+            # First-ever warm: the fresh child's desk state - the state
+            # the #971 record banks and round 13's attribution checks.
+            router.slot = _slot_payload(id_task=1)
+        else:
+            router.slot = _slot_payload(id_task=1)
             # The aux bootstrap prefill landed on the desk: a
             # full-context replacement at the prefill's size (the
-            # round-3 attribution's evidence).
-            router.slot = _prefill_slot_payload(id_task=1)
+            # round-3 attribution's evidence). Round 7 receipts: the
+            # desk KEEPS the prefill's size through the revalidation
+            # read and the save, so the banked receipt (pre-bump task
+            # id, save size) matches the desk the next gate sees.
+            router.slot = _prefill_slot_payload(id_task=1,
+                                                n_prompt=router.n_saved)
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -2337,11 +2383,29 @@ async def test_second_new_conversation_after_cold_bootstrap_restores(
         chats.append({"messages": messages, "max_tokens": max_tokens,
                       "tools": tools})
         router.models = _models_payload()
-        router.slot = _slot_payload(id_task=1)
+        if messages == [{"role": "user", "content": "."}] and (
+                router.slot[0].get("id_task") == 1
+                and router.slot[0].get("n_prompt_tokens") == router.n_saved):
+            # Turn 2's warm-up: the desk sits at the RECEIPTED state -
+            # keep it. The warm load spins the child up but its
+            # discarded prefill does not replace the desk's content.
+            # (Turn 1's warm chat is the same shape but the desk is
+            # still at the fixture's initial id_task 5, so this guard
+            # does not fire and the reset below lands the fresh child's
+            # id_task 1 - the state the #971 record banks.)
+            pass
+        else:
+            router.slot = _slot_payload(id_task=1)
         if messages and messages[0].get("role") == "system":
             # The aux bootstrap prefill landed on the desk: a
-            # full-context replacement at the prefill's size.
-            router.slot = _prefill_slot_payload(id_task=1)
+            # full-context replacement at the prefill's size. Round 7
+            # receipts: the desk KEEPS the prefill's size through the
+            # revalidation read and the save (the save's own bump is
+            # what moves id_task afterwards - the receipt carries the
+            # pre-bump task id and the save's size, so the next gate's
+            # desk here holds BOTH at the restore check).
+            router.slot = _prefill_slot_payload(id_task=1,
+                                                n_prompt=router.n_saved)
         return {"choices": [{"message": {"content": ""}}]}
 
     monkeypatch.setattr("backend.agent.model_client.chat", chat)
@@ -2354,7 +2418,11 @@ async def test_second_new_conversation_after_cold_bootstrap_restores(
     assert ("http://h:8080/slots/0?action=save", base) in router.posts
 
     # Second turn: preset unloaded again, but the BASE now exists.
+    # The desk still holds the receipted state (the fake child's save
+    # bump never ran after the bootstrap - the snapshot keeps the
+    # prefill's size and task id the receipt banked).
     router.models = {"data": [{"id": "x2.m", "status": {"value": "unloaded"}}]}
+    router.slot = _prefill_slot_payload(id_task=1, n_prompt=router.n_saved)
     router.posts.clear()
     chats.clear()
     await sc.gate(model="", effort="", conversation_id=77,
@@ -3104,10 +3172,10 @@ async def test_statusless_flush_saves_on_uniquely_matched_measurement(
     await sc.flush(
         model="", effort="", conversation_id=42,
         system_prompt="S" * 2000,
-        # The desk observes 300 tokens after the gate's bootstrap
-        # prefill (the fixture's _prefill_slot_payload) - a measurement
-        # of 300 matches exactly that one desk.
-        usage={"prompt_tokens": 300},
+        # The desk observes the gate's bootstrap prefill size (the
+        # fixture lands the prefill at n_saved) - a measurement of that
+        # exact size matches exactly that one desk.
+        usage={"prompt_tokens": 120},
         tools=TOOLS,
     )
     assert (
