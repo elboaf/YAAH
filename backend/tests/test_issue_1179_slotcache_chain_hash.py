@@ -308,9 +308,15 @@ def router_cfg(monkeypatch):
 
 
 def _seed(tmp_path, base_name, conv_entry):
+    # Round 10 (CodeRabbit #1447): the seeded BASE carries the verified
+    # post-save receipt - the fallback-candidate rule now requires
+    # ``attrib.verified``; these tests are about the CONV entry, not
+    # the BASE's eligibility.
     sc._write_ledger(API, PRESET, {"bins": [
         {"file": base_name, "kind": "base", "n_tokens": 90, "n_written": 900,
          "boot": "bootA", "id_task_at_save": 6, "prompt_key": base_name,
+         "attrib": {"id_task": 6, "n_tokens": 90, "verified": True,
+                    "ts": 1},
          "ts": 1},
         conv_entry,
     ]})
@@ -330,6 +336,8 @@ async def test_flush_records_chain_and_gate_restores_on_match(
     sc._write_ledger(API, PRESET, {"bins": [
         {"file": base_name, "kind": "base", "n_tokens": 90, "n_written": 900,
          "boot": "bootA", "id_task_at_save": 6, "prompt_key": base_name,
+         "attrib": {"id_task": 6, "n_tokens": 90, "verified": True,
+                    "ts": 1},
          "ts": 1},
     ]})
     # The gate establishes ownership (BASE exists -> restore path, or hot).
@@ -376,6 +384,8 @@ async def test_flush_without_history_records_no_chain(
     sc._write_ledger(API, PRESET, {"bins": [
         {"file": base_name, "kind": "base", "n_tokens": 90, "n_written": 900,
          "boot": "bootA", "id_task_at_save": 6, "prompt_key": base_name,
+         "attrib": {"id_task": 6, "n_tokens": 90, "verified": True,
+                    "ts": 1},
          "ts": 1},
     ]})
     await sc.gate(

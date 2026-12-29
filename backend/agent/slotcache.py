@@ -711,6 +711,22 @@ def _bin_entry(ledger: dict, name: str) -> dict | None:
     return None
 
 
+def _base_entry_verified(entry: dict | None) -> bool:
+    """Review round 10 (CodeRabbit #1447): a BASE bin is a restore
+    candidate ONLY when its ledger entry carries the post-save
+    attribution receipt (``attrib.verified``) - the save's verification
+    read confirmed the desk it wrote. Ledger membership ALONE does not
+    verify a legacy entry: bins written before this receipt existed
+    have no ``attrib`` block, and membership cannot prove their content
+    passed any attribution check. Unverified entries are ineligible -
+    the turn bootstraps a fresh BASE (the conservative direction, the
+    same policy #1179 applies to unverifiable conv bins). One cold
+    prefill re-banks a verified entry over the legacy one."""
+    if not entry:
+        return False
+    return bool((entry.get("attrib") or {}).get("verified"))
+
+
 def _drop_bin(ledger: dict, name: str) -> dict | None:
     """Remove one bin entry from the ledger. Returns the updated ledger,
     or None when the entry was not present (nothing to write)."""
@@ -1258,7 +1274,26 @@ def decide(
     base_entry = _bin_entry(ledger, base_name)
     if is_new_conversation:
         if base_entry:
-            return {"action": "restore", "bin": base_name, "reason": "seed"}
+            # (Round 8: the round-7 restore-time receipt check is
+            # RETIRED. Comparing a save-time receipt against the desk
+            # at restore time failed legitimate checkpoints for free -
+            # the desk legitimately moves between saves (the turn's own
+            # traffic, a warm-up), and a receipt on an OLD bin named a
+            # desk state the CURRENT turn never promised. The receipt's
+            # real consumer is POST-SAVE: a verification read right
+            # after the save POST proves what the save WROTE - the
+            # bot's own round-7 objection ("a pre-save receipt does
+            # not establish what the save wrote") - and a bin that
+            # passed that check is trusted at restore like any other.)
+            # Round 10 (CodeRabbit #1447): trusted means VERIFIED - an
+            # entry without the post-save receipt (a pre-redesign legacy
+            # bin) is never a restore candidate; bootstrap re-banks one.
+            if _base_entry_verified(base_entry):
+                return {
+                    "action": "restore",
+                    "bin": base_name,
+                    "reason": "seed",
+                }
         return {"action": "bootstrap", "bin": base_name, "reason": "need-base"}
     # A conv bin is only eligible while its prompt head still matches
     # (issue #557 review round 1): a bin baked under an old system prompt
@@ -1309,8 +1344,18 @@ def decide(
                 else "its recorded chain no longer matches the replayed "
                 "history",
             )
-    if base_entry:
-        return {"action": "restore", "bin": base_name, "reason": "base-fallback"}
+    if _base_entry_verified(base_entry):
+        # (Round 8: the base-fallback receipt check is retired with the
+        # seed one - see the is_new_conversation branch above.)
+        # Round 10 (CodeRabbit #1447): ...and the fallback candidate is
+        # the VERIFIED BASE only - ledger membership alone does not
+        # verify a legacy entry; an unverifiable BASE falls through to
+        # the bootstrap below instead.
+        return {
+            "action": "restore",
+            "bin": base_name,
+            "reason": "base-fallback",
+        }
     # No checkpoint of any kind: bootstrapping the persona BASE also warms
     # this slot for the turn (the aux prefill replaces whatever stale
     # content the slot holds - its [system] prefix survives either way).
@@ -1548,7 +1593,24 @@ async def _gate_inner(
             # stale does the turn fall through to the bootstrap branch,
             # which prefills + saves a fresh BASE this same turn.
             candidates = [decision["bin"]]
-            if decision["bin"] != base_name and _bin_entry(ledger, base_name):
+            # Review round 7→9 (CodeRabbit #1447): the fallback
+            # candidate here is the persona BASE - the same bin the
+            # round-7 objection covers. A ledgered BASE only exists
+            # when its save's POST-SAVE verification read confirmed
+            # the desk (revalidation state held + EXACTLY the save's
+            # own +1 bump + the attributed size). Round 10
+            # (CodeRabbit #1447): a pre-redesign entry (no attrib
+            # block) is NOT a candidate either - the membership test
+            # below requires the verified receipt, so the bot's
+            # demanded "failed conv-bin fallback with an unverified
+            # BASE" cannot reach a restore candidate. Round 10 (CodeRabbit #1447): the
+            # membership test is now the VERIFICATION test - only a
+            # receipt-carrying (post-save-verified) entry joins the
+            # candidate list; a legacy entry without attrib is never a
+            # fallback candidate.
+            if decision["bin"] != base_name and _base_entry_verified(
+                _bin_entry(ledger, base_name)
+            ):
                 candidates.append(base_name)
             restored = None
             for cand in candidates:
@@ -1614,6 +1676,23 @@ async def _gate_inner(
                     "slot": slot.get("id"),
                 }
                 return
+            # Review round 4 (CodeRabbit #1447): the window's OPENING
+            # observation - the snapshot read right BEFORE the aux
+            # prefill runs (the only model call this window's process
+            # issues under the slot lock). The status-less pin
+            # attribution below requires the pinned desk's task id to
+            # sit ABOVE this opening value at the post-probe: a sibling
+            # tick that landed before the window opened is baked into
+            # the opening value and cannot masquerade as the prefill's
+            # landing evidence.
+            _pre_call_tasks = {
+                s.get("id"): s.get("id_task") for s in _slots_snapshot
+            }
+            # The landing probe's snapshot (round 5): read right after
+            # the aux prefill below, inside this window's slot lock.
+            # None when the read failed - the pin attribution then has
+            # no landing evidence and skips the save (conservative).
+            _landing_slots = None
             try:
                 # Aux prefill of EXACTLY the system prompt. The chat
                 # template renders it byte-identically to a real call's
@@ -1657,6 +1736,36 @@ async def _gate_inner(
                     )
                 )
                 await _race_model_call(call, cancel_ev)
+                # Review round 5 (CodeRabbit #1447): the window's
+                # LANDING PROBE - the one observation that separates
+                # the bootstrap's own completion from a sibling's. The
+                # aux prefill is the only model call THIS window's
+                # process issues under the slot lock, so a /slots read
+                # taken right after it shows the window's own landing
+                # (size footprint + task advance) BEFORE any sibling's
+                # post-prefill completion can land. The status-less
+                # attribution below requires the pinned desk to hold
+                # THIS snapshot's footprint: a sibling that finishes on
+                # the pinned desk AFTER the prefill ticks the desk past
+                # the landing probe's observation, and the cumulative
+                # post-probe snapshot no longer matches it - the save
+                # is skipped instead of photographing the sibling's
+                # state as BASE. A failed read carries no evidence:
+                # _landing_slots stays None and the guard skips (the
+                # conservative direction - a missing BASE costs one
+                # prefill, a wrong BASE costs every later conversation).
+                _landing_slots = None
+                try:
+                    _landing_snapshot = await _get_json(
+                        _router_base(api_base), f"/slots?model={preset}",
+                        3.0, api_key=api_key,
+                    )
+                    if isinstance(_landing_snapshot, list):
+                        _landing_slots = [
+                            s for s in _landing_snapshot if isinstance(s, dict)
+                        ] or None
+                except Exception:  # noqa: BLE001 - no landing evidence
+                    _landing_slots = None
             except model_client.ModelCancelled:
                 log.info("slotcache: base bootstrap %s cancelled", base_name)
                 return
@@ -1922,14 +2031,312 @@ async def _gate_inner(
             # alive then). Simply rejecting every status-less save would
             # defeat #1304 - the gate and the flush keep working, only
             # the identity-blind BASE save is skipped.
+            pin_attributed = False
             if boot is None:
-                log.info(
-                    "slotcache: status-less router (no child identity) - "
-                    "the bootstrap landing is not attributable; skipping "
-                    "the BASE save (#1304 review)"
+                # #1304 review's identity guard: two missing
+                # fingerprints are not same-child evidence. But the pin
+                # (#1305) is an IDENTITY-FREE attribution: the pin names
+                # the desk this conversation's own actions targeted, and
+                # the aux prefill below ran under the slot lock - so
+                # when the pin's desk is OBSERVED in the post-probe
+                # snapshot AND idle, the conversation's desk IS
+                # established, child identity notwithstanding. The idle
+                # check mirrors the flush's busy-sibling retain (Round
+                # 12): a desk that turned busy mid-window is a stranger
+                # in flight, and photographing it as BASE is the wrong-
+                # BASE harm this guard exists to prevent. Review round 2
+                # (CodeRabbit #1447) added the landing-evidence half:
+                # the pinned desk must show the bootstrap's SOLE size
+                # footprint AND an undisturbed task id across the window
+                # (below) - a sibling's mid-window activity on the pinned
+                # desk is not the prefill's landing.
+                # Without this shape the live status-less router never
+                # banks a pin (every save action banks one), the pin tier
+                # of _select_slot stays empty forever, and the biggest-
+                # desk fallback parks every turn on one desk - which pays
+                # full prefill on every massive conversation. The pin
+                # names a DESK, never a bin: a replacement child's bin
+                # directory is per-boot, so a recycled pin can at worst
+                # misdirect a restore onto a desk holding a sibling's
+                # leftovers, and the erase-then-restore bounds that damage
+                # to one cold prefill - the exact bound _bank_pin's
+                # docstring already accepted for stale pins.
+                pin = (
+                    _read_pin(api_base, preset, conversation_id)
+                    if conversation_id is not None else None
                 )
-                _own_gate()
-                return
+                # Round 5: the busy flag is NOT filtered here - a busy
+                # pinned desk is caught below by _pin_still_busy, which
+                # logs it as its own unattributable evidence (the
+                # generic "no observed idle desk" line loses it).
+                pin_desk = (
+                    next(
+                        (
+                            s
+                            for s in (post_slots or [])
+                            if s.get("id") == pin
+                        ),
+                        None,
+                    )
+                    if pin is not None else None
+                )
+                if pin_desk is None:
+                    log.info(
+                        "slotcache: status-less router (no child identity) "
+                        "and no observed IDLE pinned desk (pin %s) - the "
+                        "bootstrap landing is not attributable; skipping "
+                        "the BASE save (#1304 review)",
+                        pin,
+                    )
+                    _own_gate()
+                    return
+                # Review hardening (CodeRabbit #1447): the pin names
+                # WHERE the conversation's desk is; it does not prove
+                # the bootstrap prefill LANDED there. The aux call
+                # carries no slot target (the OpenAI-style API has
+                # none - the router places it), and a stale pin can
+                # name a desk a sibling re-served: the post-probe's
+                # idle-pin observation would then photograph the
+                # sibling's content as the persona's BASE. The one
+                # landing fact the observations can add: the pinned
+                # desk's observed size CHANGED across the bootstrap
+                # window, and it is the ONLY desk that changed - a
+                # second mover is indistinguishable from sibling
+                # activity, and no change means the prefill left no
+                # footprint where it ran. Require both before saving.
+                # (Computed locally: the shared pre/post maps are built
+                # further down for the identity-bearing paths, which do
+                # not run on the pin path.)
+                _pre_sizes = {s.get("id"): _n_obs(s) for s in _slots_snapshot}
+                _post_sizes = {s.get("id"): _n_obs(s) for s in (post_slots or [])}
+                changed_ids = [
+                    sid
+                    for sid in _post_sizes
+                    if sid in _pre_sizes and _post_sizes[sid] != _pre_sizes[sid]
+                ]
+                pin_footprint = (
+                    _n_obs(pin_desk) != _pre_sizes.get(pin_desk.get("id"))
+                    and len(changed_ids) == 1
+                    and changed_ids[0] == pin_desk.get("id")
+                )
+                # Review round 2 (CodeRabbit #1447): a sole size change
+                # on the pinned desk is not landing evidence BY ITSELF.
+                # A sibling completion can change the pinned desk's size
+                # mid-window while THIS bootstrap runs elsewhere with no
+                # size change (an equal-size landing leaves no footprint
+                # of its own) - the sole-change check would then accept
+                # the sibling's footprint as the prefill's landing.
+                # Review round 3 (CodeRabbit #1447): the round-2
+                # undisturbed-task-id check (id_task must HOLD) proved
+                # too weak in both directions:
+                # - two missing ids compare equal, so a sibling that
+                #   moves the pinned desk at an equal size slips past
+                #   the hold check while the bootstrap lands elsewhere;
+                # - a real bootstrap completion ADVANCES the landing
+                #   desk's id_task, so the hold check would skip the
+                #   save the attribution is meant to make.
+                # The correct evidence is POSITIVE and on BOTH sides:
+                # the router mints a fresh task id per completion (the
+                # round-14 shape the identity-bearing paths rely on),
+                # so the pinned desk's id_task must ADVANCE across the
+                # window, and NO other desk's id_task may move (a
+                # sibling request ticks the id of the desk it touches -
+                # a second mover is indistinguishable from sibling
+                # activity on the pinned desk). Both facts together
+                # show the pinned desk served exactly one request - the
+                # bootstrap - and nothing else touched any desk.
+                # Review round 4 (CodeRabbit #1447): the window's
+                # opening observation is read right BEFORE the aux
+                # prefill runs (the only model call this window's
+                # process issues under the slot lock), so a sibling
+                # tick that landed before the window opened is baked
+                # into it and cannot masquerade as the prefill's
+                # landing. The pre-probe map below is the SAME
+                # snapshot (nothing touched the desks between the
+                # window opening and the probe), kept for the round-3
+                # mover checks.
+                _pre_task_ids = {
+                    s.get("id"): s.get("id_task") for s in _slots_snapshot
+                }
+                _post_task_ids = {
+                    s.get("id"): s.get("id_task") for s in (post_slots or [])
+                }
+                pin_task_advanced = (
+                    _pre_task_ids.get(pin_desk.get("id")) is not None
+                    and _post_task_ids.get(pin_desk.get("id")) is not None
+                    and _post_task_ids.get(pin_desk.get("id"))
+                    != _pre_task_ids.get(pin_desk.get("id"))
+                )
+                _other_task_movers = [
+                    sid
+                    for sid in set(_pre_task_ids) | set(_post_task_ids)
+                    if sid != pin_desk.get("id")
+                    and _pre_task_ids.get(sid) != _post_task_ids.get(sid)
+                ]
+                # Review round 4 (CodeRabbit #1447): the round-3
+                # checks never say WHICH request last used the pinned
+                # slot. A sibling can finish ON the pinned slot before
+                # the post-probe: the router mints a fresh id_task per
+                # completion, so the sibling's advance satisfies the
+                # bare "task id advanced" check even though the
+                # sibling, not the bootstrap, last touched the desk -
+                # and the save would photograph the sibling's state as
+                # the persona's BASE. The window's OPENING observation
+                # (_pre_call_tasks, read right BEFORE the aux prefill
+                # ran - the only model call this window's process
+                # issues under the slot lock) supplies the missing
+                # fact: the pinned desk's task id must sit ABOVE the
+                # opening value at the post-probe. A sibling tick that
+                # landed before the window opened is baked into the
+                # opening value and cannot masquerade as the prefill's
+                # landing evidence; the positive advance past the
+                # opening is the prefill's own completion. The
+                # sole-size-footprint and no-other-mover checks (round
+                # 3, kept) bound the window to one request on the
+                # pinned desk.
+                #
+                # Review round 5 (CodeRabbit #1447): the during-window
+                # sibling shape (a sibling finishing on the pinned desk
+                # AFTER the prefill) is no longer a bounded limit - the
+                # landing probe below separates it. The pre-window tick
+                # shape stays rejected (the tick is baked into the
+                # opening and the post-probe advance cannot be told
+                # from the prefill's own).
+                _pin_open_t = _pre_call_tasks.get(pin_desk.get("id"))
+                _pin_post_t = _post_task_ids.get(pin_desk.get("id"))
+                _pin_positively_advanced = (
+                    _pin_open_t is not None
+                    and _pin_post_t is not None
+                    and _pin_post_t > _pin_open_t
+                )
+                # Review round 5 (CodeRabbit #1447): the checks above
+                # are task-id and size evidence only - the cumulative
+                # post-probe snapshot carries BOTH completions when a
+                # sibling finishes on the pinned desk DURING the window,
+                # after the prefill, and no fact in it separates the
+                # sibling's tick from the prefill's own. The LANDING
+                # PROBE (_landing_slots, read right after the aux
+                # prefill - the only model call this window's process
+                # issues under the slot lock) is the separating
+                # observation: it shows the window's own landing BEFORE
+                # any sibling's post-prefill completion can land. The
+                # pinned desk must hold THIS snapshot's task id AND size
+                # at the post-probe: a sibling completion after the
+                # landing probe ticks the desk's id_task past the probe's
+                # observation, and the cumulative post-probe snapshot no
+                # longer matches the landing probe - the save is skipped
+                # instead of photographing the sibling's state as BASE.
+                # A failed landing read (_landing_slots None) carries no
+                # evidence: skip (a missing BASE costs one prefill, a
+                # wrong BASE costs every later conversation). The busy
+                # flag is checked too: a desk mid-task at the post-probe
+                # has a request in flight on it - unattributable.
+                _landing_pin = next(
+                    (
+                        s
+                        for s in (_landing_slots or [])
+                        if s.get("id") == pin_desk.get("id")
+                    ),
+                    None,
+                )
+                _pin_landing_holds = (
+                    _landing_pin is not None
+                    and _n_obs(_landing_pin) == _n_obs(pin_desk)
+                    and _landing_pin.get("id_task") == _post_task_ids.get(
+                        pin_desk.get("id")
+                    )
+                )
+                _pin_still_busy = bool(pin_desk.get("is_processing"))
+                # Review round 6 (CodeRabbit #1447): the landing probe
+                # is a SEPARATE HTTP read taken after the aux prefill
+                # returns, not an atomic observation of its completion.
+                # A sibling can finish on the pinned desk in the gap -
+                # before that read - and the probe then photographs the
+                # CUMULATIVE state: the prefill's footprint plus the
+                # sibling's tick, indistinguishable from a clean window
+                # in every observation the guards above collect. The
+                # prefill is the window's ONLY model call and the slot
+                # lock keeps it from interleaving with itself, and the
+                # router mints a fresh id_task per completion whose
+                # value IS the desk's prior value + 1 - so a window
+                # carrying N completions advances the desk's id_task
+                # by exactly N, and an advance of EXACTLY 1 across the
+                # whole window is the single-completion shape. Any
+                # other count - a sibling's tick before the landing
+                # probe folds into the first post-prefill observation
+                # and can never be unwoven from the cumulative counts -
+                # carries no attribution: skip. (The check is a COUNT,
+                # not the value 1: the router's ids need not start near
+                # zero - round 4's lesson, kept.) A missing router shape
+                # (absent or non-numeric id_task on either side) also
+                # carries no evidence: skip, same direction as a failed
+                # landing read.
+                _pin_open_t_raw = _pre_call_tasks.get(pin_desk.get("id"))
+                _pin_post_t_raw = _post_task_ids.get(pin_desk.get("id"))
+
+                def _pos_int(v):
+                    return isinstance(v, int) and not isinstance(v, bool)
+
+                _pin_single_advance = (
+                    _pos_int(_pin_open_t_raw)
+                    and _pos_int(_pin_post_t_raw)
+                    and _pin_post_t_raw == _pin_open_t_raw + 1
+                )
+                # NAMED, BOUNDED LIMIT (kept, not closed): a sibling
+                # that finished on the pinned desk BEFORE the window
+                # opened is baked into the window opening value and
+                # invisible to the advance count - the pre-call probe
+                # snapshot IS the window's opening observation, and no
+                # observation inside this window predates it. A
+                # pre-window tick therefore looks identical to a clean
+                # window in every count this guard collects. The bound
+                # is the one _bank_pin's docstring already accepted for
+                # stale pins: a misattributed desk's leftovers cost at
+                # most one cold prefill, because the erase-then-restore
+                # at restore time wipes whatever the desk holds before
+                # the conversation's own content lands.
+                if not (pin_footprint and pin_task_advanced
+                        and not _other_task_movers
+                        and _pin_positively_advanced
+                        and _pin_landing_holds
+                        and not _pin_still_busy
+                        and _pin_single_advance):
+                    log.info(
+                        "slotcache: status-less router - the pinned desk "
+                        "%s shows no attributable bootstrap footprint "
+                        "(sole size change: %s, task id advanced across "
+                        "the window: %s, other movers: %s, positively "
+                        "advanced past the window's opening: %s, the "
+                        "landing probe holds: %s, still busy at the "
+                        "post-probe: %s, the window's task advance is "
+                        "exactly the prefill's own single completion: %s; "
+                        "changed desks: %s) - the prefill's landing is "
+                        "not evidenced; skipping the BASE save "
+                        "(#1447 review)",
+                        pin_desk.get("id"), pin_footprint,
+                        pin_task_advanced, _other_task_movers,
+                        _pin_positively_advanced, _pin_landing_holds,
+                        _pin_still_busy, _pin_single_advance, changed_ids,
+                    )
+                    _own_gate()
+                    return
+                log.info(
+                    "slotcache: status-less router - the conversation's "
+                    "pin names desk %s, observed in the post-probe "
+                    "snapshot WITH the bootstrap's size footprint and a "
+                    "fresh task id, and no other desk moved; attributing "
+                    "the bootstrap landing to it (identity-free pin "
+                    "attribution)",
+                    pin_desk.get("id"),
+                )
+                boot_observed = pin_desk
+                boot_slot = pin_desk.get("id")
+                # The pin + the observed footprint + the undisturbed
+                # task id ARE the attribution: skip the anchor machinery
+                # below (it reads id_task continuity across the window,
+                # which a recycled task id cannot corroborate on a
+                # status-less router).
+                pin_attributed = True
             remembered = (
                 state.get("slot")
                 if state.get("boot") == boot and state.get("slot") is not None
@@ -1947,7 +2354,9 @@ async def _gate_inner(
                 if s.get("id") in pre_sizes
                 and post_sizes[s.get("id")] != pre_sizes[s.get("id")]
             ]
-            if remembered is not None:
+            if pin_attributed:
+                pass  # the pin's observed desk IS the attribution above
+            elif remembered is not None:
                 desk = next(
                     (s for s in (post_slots or []) if s.get("id") == remembered),
                     None,
@@ -2176,6 +2585,123 @@ async def _gate_inner(
                     return
 
 
+            # Review round 7 (CodeRabbit #1447), REDESIGNED round 8: the
+
+            # attribution evidence above was collected against the
+
+            # post-probe snapshot, but the save POST happens AFTER it -
+
+            # the gate awaits model identity reads in between, and the
+
+            # slot lock does not serialize SIBLING model calls. A
+
+            # sibling can complete on the attributed desk inside that
+
+            # gap, and the save would photograph the sibling's state as
+
+            # BASE from evidence that was true when taken. The save
+
+            # therefore carries its OWN evidence, on BOTH sides of the
+
+            # POST:
+
+            #
+
+            # BEFORE: one revalidation /slots read. The attributed desk
+
+            # must still hold the attributed state - the same task id
+
+            # AND the same token size, idle - or the save skips. This
+
+            # narrows the gap; it cannot close it (no router primitive
+
+            # saves conditionally).
+
+            #
+
+            # AFTER (the half that binds, round 8): a verification
+
+            # /slots read right after the POST. The save bumps the
+
+            # desk's id_task itself (every slot action does), so the
+
+            # VERIFIED desk must show id_task ABOVE the revalidation
+
+            # value and the SAME size: the save ran on a desk that held
+
+            # the attributed content and was not retasked in between.
+
+            # A sibling that lands between the revalidation read and
+
+            # the save POST breaks one of the two facts - the desk's
+
+            # size no longer matches the attribution, or an extra task
+
+            # bump shows the desk was retasked inside the gap - and the
+
+            # ledger write below is SKIPPED (the pre-save receipt does
+
+            # not establish what the save wrote; the post-save read
+
+            # does). The only shape this cannot see is a sibling
+
+            # landing between the verification read and the router's
+
+            # own write, which leaves the DESK wrong but the BIN right
+
+            # (the save completed before the sibling touched it): the
+
+            # bin holds the persona's prefix, and the next turn's
+
+            # attribution treats the dirtied desk as unattributed for
+
+            # its own saves.
+
+            _reval_slots = None
+            try:
+                _reval = await _get_json(
+                    _router_base(api_base), f"/slots?model={preset}",
+                    3.0, api_key=api_key,
+                )
+                if isinstance(_reval, list):
+                    _reval_slots = [
+                        s for s in _reval if isinstance(s, dict)
+                    ] or None
+            except Exception:  # noqa: BLE001 - no revalidation evidence
+                _reval_slots = None
+            _reval_desk = next(
+                (
+                    s
+                    for s in (_reval_slots or [])
+                    if s.get("id") == boot_slot
+                ),
+                None,
+            )
+            _reval_ok = (
+                _reval_desk is not None
+                and _reval_desk.get("id_task")
+                == boot_observed.get("id_task")
+                and _n_obs(_reval_desk) == _n_obs(boot_observed)
+                and not _reval_desk.get("is_processing")
+            )
+            if not _reval_ok:
+                log.info(
+                    "slotcache: the attributed desk %s no longer holds "
+                    "the attributed state at the save (revalidation "
+                    "read: %s) - a sibling's completion may have landed "
+                    "between the post-probe and the save; skipping the "
+                    "BASE save (#1447 review round 7)",
+                    boot_slot,
+                    "no snapshot" if _reval_desk is None else {
+                        "id_task": _reval_desk.get("id_task"),
+                        "n_prompt_tokens": _reval_desk.get(
+                            "n_prompt_tokens"
+                        ),
+                        "is_processing": _reval_desk.get("is_processing"),
+                    },
+                )
+                _own_gate()
+                return
             try:
                 # #1148: the aux prefill above ran under the router's
                 # placement; the BASE is saved from the OBSERVED slot,
@@ -2189,6 +2715,93 @@ async def _gate_inner(
                 )
             except (_Degraded, httpx.HTTPError) as e:
                 log.warning("slotcache: base save %s failed: %s", base_name, e)
+                return
+            # Review round 8 (CodeRabbit #1447): VERIFY what the save
+            # wrote - one /slots read right after the POST. The save
+            # bumps the desk's id_task itself, so the desk must show a
+            # task id ABOVE the revalidation value AND the attributed
+            # size: the save ran on the attributed content and was not
+            # retasked in between. Any other shape - a size that no
+            # longer matches, a desk gone busy, a read failure - means
+            # the window's evidence no longer describes what landed in
+            # the bin: the save stays on the router's disk (no delete
+            # API, #557) but the LEDGER never records it, so it is
+            # never a restore candidate (the ledger is the candidacy
+            # list, the same quarantine direction as the #1179 chain
+            # check). Gate ownership is published so the turn's flush
+            # still checkpoints the conversation.
+            _verif_slots = None
+            try:
+                _verif = await _get_json(
+                    _router_base(api_base), f"/slots?model={preset}",
+                    3.0, api_key=api_key,
+                )
+                if isinstance(_verif, list):
+                    _verif_slots = [
+                        s for s in _verif if isinstance(s, dict)
+                    ] or None
+            except Exception:  # noqa: BLE001 - no verification evidence
+                _verif_slots = None
+            _verif_desk = next(
+                (
+                    s
+                    for s in (_verif_slots or [])
+                    if s.get("id") == boot_slot
+                ),
+                None,
+            )
+            _reval_task = (
+                _reval_desk.get("id_task") if _reval_desk else None
+            )
+            _verif_task = (
+                _verif_desk.get("id_task") if _verif_desk else None
+            )
+
+            def _pos_int(v):
+                return isinstance(v, int) and not isinstance(v, bool)
+
+            _verif_ok = (
+                _verif_desk is not None
+                and _pos_int(_reval_task)
+                and _pos_int(_verif_task)
+                # Round 9 (CodeRabbit #1447): EXACTLY +1, not "any
+                # increase". The save's own retask is one completion -
+                # the same count discipline the round-6 window guard
+                # uses. A sibling completing in the revalidation→save
+                # gap adds its OWN bump, so the gap shows two: _verif_ok
+                # fails and the bin is not ledgered. (The +1 count does
+                # not save the same-size-replacement shape by itself -
+                # the SIZE check below is what rejects it: a same-size
+                # sibling replacement swaps content the attribution
+                # never photographed, and the post-save size no longer
+                # matches boot_observed.)
+                and _verif_task == _reval_task + 1
+                and _n_obs(_verif_desk) == _n_obs(boot_observed)
+                and not _verif_desk.get("is_processing")
+            )
+            if not _verif_ok:
+                log.info(
+                    "slotcache: the save's verification read does not "
+                    "confirm the attributed desk %s (revalidation task %s, "
+                    "post-save task %s, size %s vs the attributed %s, "
+                    "busy: %s) - a sibling may have landed between the "
+                    "revalidation read and the save POST; NOT ledgering "
+                    "the bin (#1447 review round 8)",
+                    boot_slot, _reval_task, _verif_task,
+                    _n_obs(_verif_desk) if _verif_desk else None,
+                    _n_obs(boot_observed),
+                    _verif_desk.get("is_processing")
+                    if _verif_desk else None,
+                )
+                _SLOT_STATE[key] = {
+                    "boot": boot,
+                    "conversation_id": conversation_id,
+                    "id_task": _verif_task
+                    if _pos_int(_verif_task)
+                    else boot_observed.get("id_task"),
+                    "prompt_key": None,
+                    "slot": boot_slot,
+                }
                 return
             if int(save_resp.get("n_saved") or 0) <= 0:
                 log.info("slotcache: base save %s reported 0 tokens", base_name)
@@ -2289,6 +2902,19 @@ async def _gate_inner(
                     # the NEXT gate (even with dead memory) has ledger
                     # corroboration for the conversation's desk.
                     "slot_target": boot_slot,
+                    # Review round 8 (CodeRabbit #1447): the VERIFIED
+                    # save - this entry only exists because the
+                    # post-save read confirmed the desk above. The
+                    # attrib block records what the verification read
+                    # saw (the save's own bump included), for
+                    # diagnostics and for any future consumer that
+                    # needs the save-time desk state.
+                    "attrib": {
+                        "id_task": _verif_task,
+                        "n_tokens": _n_obs(_verif_desk),
+                        "verified": True,
+                        "ts": time.time(),
+                    },
                     "ts": time.time(),
                 },
             )
@@ -2769,7 +3395,17 @@ async def _flush_inner(
         elif (
             boot is None
             and identified is None
-            and (measured is None or record_slot == slot.get("id"))
+            # Review round 2 (CodeRabbit #1447): the pin-agreement
+            # exemption that briefly lived here is RETIRED. On a
+            # status-less router _select_slot already prefers the idle
+            # pin, so pin agreement REPEATS the selection - it does not
+            # establish where the completed request ran. With no unique
+            # completion measurement the agreement is the only
+            # attribution, and photographing the agreed desk can
+            # overwrite the checkpoint with a sibling's state (the
+            # completion may have run on another desk). The #1304
+            # retain stands unconditionally: a unique measurement still
+            # saves (identified), everything else retains.
         ):
             # Issue #1304 review (minor, turn-end flush): a
             # status-less router carries no child identity, and

@@ -109,6 +109,10 @@ BASE = {
     "boot": "bootA",
     "id_task_at_save": 6,
     "prompt_key": "sys-x.bin",
+    # Round 10 (CodeRabbit #1447): the post-redesign BASE shape carries
+    # the post-save attribution receipt - restore eligibility requires
+    # ``attrib.verified`` (#1447 review round 10).
+    "attrib": {"id_task": 6, "n_tokens": 90, "verified": True, "ts": 1},
     "ts": 1,
 }
 
