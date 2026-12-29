@@ -1563,7 +1563,7 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
     # sibling bakes ("sibling-<name>.txt") there. A sibling worker's
     # in-flight bake raced this listing and leaked into the strict set
     # assertions (release gate, rc.10). Own a private subdir; the `..`
-    # check below still targets the shared parent on purpose.
+    # sibling check below still targets the shared parent on purpose.
     root = tmp_path / "ws"
     (root / "a" / "b" / "c").mkdir(parents=True)
     (root / "a" / "b" / "deep.txt").write_text("x")
@@ -1596,10 +1596,18 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
     sibling = tmp_path.parent / ("sibling-" + tmp_path.name + ".txt")
     sibling.write_text("x")
     try:
+        # List the bake's directory itself, NOT via workspace + "..":
+        # workspace_root() RESOLVES the root, and pytest's tmp_path is a
+        # symlink (e.g. /tmp -> /private/tmp on macOS) - ".." from the
+        # resolved root walks the RESOLVED tree, one level off from where
+        # the bake actually lives. Passing the resolved parent as the
+        # workspace and "" (the root itself) lists the exact directory.
+        from httpx import ASGITransport, AsyncClient as _AC
+
         async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
             res = await c.get(
                 "/api/files/children",
-                params={"workspace": str(tmp_path), "path": ".."},
+                params={"workspace": str(tmp_path.parent.resolve()), "path": ""},
             )
         assert res.status_code == 200
         names = {e["name"] for e in res.json()["entries"]}
