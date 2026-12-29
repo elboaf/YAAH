@@ -1593,27 +1593,26 @@ async def test_file_tree_is_depth_limited_and_lazy(tmp_path):
 
     # #1450: no containment gate - an escaping relative path browses the
     # parent directory like any other (200 with real entries), not 400.
-    sibling = tmp_path.parent / ("sibling-" + tmp_path.name + ".txt")
+    # The bake lives in a PRIVATE tree, never the shared tmp_path
+    # parent: xdist workers share that directory, and it holds hundreds
+    # of entries - a sibling worker's in-flight files raced the listing,
+    # and _list_dir's 500-entry cap truncated the bake away entirely
+    # (release-gate failures). A private outside/ tree with a ws/ subdir
+    # keeps the escape check deterministic AND still exercises the
+    # escape: workspace=ws, path=".." lists outside/.
+    outside = tmp_path / "outside"
+    ws2 = outside / "ws"
+    ws2.mkdir(parents=True)
+    sibling = outside / ("sibling-" + tmp_path.name + ".txt")
     sibling.write_text("x")
-    try:
-        # List the bake's directory itself, NOT via workspace + "..":
-        # workspace_root() RESOLVES the root, and pytest's tmp_path is a
-        # symlink (e.g. /tmp -> /private/tmp on macOS) - ".." from the
-        # resolved root walks the RESOLVED tree, one level off from where
-        # the bake actually lives. Passing the resolved parent as the
-        # workspace and "" (the root itself) lists the exact directory.
-        from httpx import ASGITransport, AsyncClient as _AC
-
-        async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
-            res = await c.get(
-                "/api/files/children",
-                params={"workspace": str(tmp_path.parent.resolve()), "path": ""},
-            )
-        assert res.status_code == 200
-        names = {e["name"] for e in res.json()["entries"]}
-        assert sibling.name in names
-    finally:
-        sibling.unlink(missing_ok=True)
+    async with _AC(transport=ASGITransport(app=app), base_url="http://test") as c:
+        res = await c.get(
+            "/api/files/children",
+            params={"workspace": str(ws2), "path": ".."},
+        )
+    assert res.status_code == 200
+    names = {e["name"] for e in res.json()["entries"]}
+    assert sibling.name in names
 
     # #1450 review: paths returned by the listing stay reusable verbatim -
     # no whitespace stripping. A directory whose name ends in a space must
