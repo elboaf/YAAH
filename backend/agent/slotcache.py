@@ -1561,15 +1561,18 @@ async def _gate_inner(
             # stale does the turn fall through to the bootstrap branch,
             # which prefills + saves a fresh BASE this same turn.
             candidates = [decision["bin"]]
-            # Review round 7→8 (CodeRabbit #1447): the fallback
+            # Review round 7→9 (CodeRabbit #1447): the fallback
             # candidate here is the persona BASE - the same bin the
             # round-7 objection covers. Under the redesigned guard a
             # ledgered BASE only exists when its save's POST-SAVE
-            # verification read confirmed the desk (the pre-save
-            # receipt alone never ledgered anything), so no receipt
-            # check is needed on this path: membership in the ledger
-            # IS the verification. A pre-redesign entry (no attrib
-            # block) restores as before - the #1179 unverifiable rule.
+            # verification read confirmed the desk (revalidation state
+            # held + EXACTLY the save's own +1 bump + the attributed
+            # size), so no receipt check is needed on this path:
+            # membership in the ledger IS the verification - the bot's
+            # demanded "failed conv-bin fallback with an unverified
+            # BASE" cannot reach a restore candidate. A pre-redesign
+            # entry (no attrib block) restores as before - the #1179
+            # unverifiable rule.
             if decision["bin"] != base_name and _bin_entry(ledger, base_name):
                 candidates.append(base_name)
             restored = None
@@ -2724,7 +2727,18 @@ async def _gate_inner(
                 _verif_desk is not None
                 and _pos_int(_reval_task)
                 and _pos_int(_verif_task)
-                and _verif_task > _reval_task
+                # Round 9 (CodeRabbit #1447): EXACTLY +1, not "any
+                # increase". The save's own retask is one completion -
+                # the same count discipline the round-6 window guard
+                # uses. A sibling completing in the revalidation→save
+                # gap adds its OWN bump, so the gap shows two: _verif_ok
+                # fails and the bin is not ledgered. (The +1 count does
+                # not save the same-size-replacement shape by itself -
+                # the SIZE check below is what rejects it: a same-size
+                # sibling replacement swaps content the attribution
+                # never photographed, and the post-save size no longer
+                # matches boot_observed.)
+                and _verif_task == _reval_task + 1
                 and _n_obs(_verif_desk) == _n_obs(boot_observed)
                 and not _verif_desk.get("is_processing")
             )

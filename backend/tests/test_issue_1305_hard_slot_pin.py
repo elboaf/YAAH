@@ -83,6 +83,10 @@ class _Router:
     def __init__(self, n_slots=4):
         self.models = _models_payload()
         self.slot = _slots_4()
+        # Round 9: names in this set make action=restore return 500 -
+        # the way the real router fails on a bin file that no longer
+        # exists (the failed-conv-fallback shape).
+        self.fail_restores: set[str] = set()
         self.posts: list[tuple[str, str]] = []
         self.ticks: list[int] = []  # slot ids each post action targeted
         self.n_saved = 120
@@ -98,6 +102,10 @@ class _Router:
     async def post(self, url, json=None, **kw):
         fname = (json or {}).get("filename", "")
         self.posts.append((url, fname))
+        if "action=restore" in url and fname in self.fail_restores:
+            # Round 9: the router fails the restore (a bin file that no
+            # longer exists) - the restore action does not tick.
+            return _FakeResp(500, {"error": "Unable to restore slot"})
         target = int(url.split("/slots/")[1].split("?")[0])
         self.ticks.append(target)
         self.slot = [
@@ -1764,3 +1772,165 @@ async def test_statusless_bootstrap_sibling_between_reval_and_save_no_ledger(
 
     ), "the unverified skip must publish gate ownership for conv 42"
 
+
+@pytest.mark.asyncio
+async def test_statusless_bootstrap_same_size_replacement_before_save_no_ledger(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 9 (CodeRabbit #1447) - the demanded regression: a
+    sibling replaces the pinned desk's contents with DIFFERENT content
+    of the SAME token count inside the revalidation→save gap. The size
+    check alone cannot see it; the task-id COUNT does: the sibling's
+    completion adds its own bump on top of the save's own +1, so the
+    verification read shows an advance of two, not exactly one - the
+    bin is not ledgered and gate ownership is published."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 1
+                         if s.get("id") == 3 else s.get("id_task")),
+            )
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+
+    # The SIBLING's completion fires inside the revalidation→save gap:
+    # it swaps the pinned desk to a DIFFERENT context at the SAME
+    # token count (900) and adds its own id_task bump. Read order:
+    # pre-call probe (1), landing probe (2), post-probe (3),
+    # revalidation (4), VERIFICATION (5) - the swap fires after read
+    # 5 is served, i.e. while the save POST is in flight; the
+    # verification read sees the post-save state including it.
+    reads = {"n": 0}
+    _orig_get = router.get
+
+    async def _get_with_same_size_swap(url, **kw):
+        if "/slots?" in url:
+            reads["n"] += 1
+            if reads["n"] == 5:
+                router.slot = [
+                    dict(
+                        s,
+                        # Same size the attribution photographed...
+                        n_prompt_tokens=(900 if s.get("id") == 3
+                                         else s.get("n_prompt_tokens")),
+                        # ...but a SECOND task bump: sibling completion
+                        # + the save's own = advance of two.
+                        id_task=((s.get("id_task") or 0) + 2
+                                 if s.get("id") == 3
+                                 else s.get("id_task")),
+                    )
+                    for s in router.slot
+                ]
+        return await _orig_get(url, **kw)
+
+    monkeypatch.setattr(router, "get", _get_with_same_size_swap)
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    assert (
+        "http://h:8080/slots/3?action=save", base_name
+    ) in router.posts, "the save POST still ran (no conditional save)"
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    assert not any(
+        b["file"] == base_name for b in ledger.get("bins", [])
+    ), f"the same-size-replaced bin must NOT be ledgered: {ledger}"
+    assert (
+        sc._SLOT_STATE[sc._state_key(API.rstrip("/"), PRESET)][
+            "conversation_id"
+        ]
+        == 42
+    ), "the unverified skip must publish gate ownership for conv 42"
+
+
+@pytest.mark.asyncio
+async def test_receipt_guard_holds_on_failed_conv_fallback_path(
+    monkeypatch, tmp_path, clean_env, router_cfg,
+):
+    """Review round 9 (CodeRabbit #1447) - the demanded regression for
+    the failed-conversation-bin fallback: a conversation whose conv-bin
+    restore FAILS falls back to the persona BASE candidate (the
+    line-1727 path). The BASE here was LEDGERED by an earlier window
+    whose post-save verification read confirmed the desk - the only
+    way a BASE entry exists at all. Membership in the ledger IS the
+    verification, so the fallback restores the verified bin; the test
+    pins that the fallback fires and lands the restore."""
+    router = _Router()
+    router.models = _statusless_models_payload()
+    router.install(monkeypatch)
+    monkeypatch.setattr(sc, "_ledger_path", lambda a, m: tmp_path / "led.json")
+
+    async def _fake_chat(*a, **kw):
+        router.slot = [
+            dict(
+                s,
+                n_prompt_tokens=(900 if s.get("id") == 3
+                                 else s.get("n_prompt_tokens")),
+                id_task=((s.get("id_task") or 0) + 1
+                         if s.get("id") == 3 else s.get("id_task")),
+            )
+            for s in router.slot
+        ]
+        return {"choices": [{"message": {"content": ""}}]}
+    monkeypatch.setattr("backend.agent.model_client.chat", _fake_chat)
+
+    # Turn 1: the clean bootstrap banks a VERIFIED BASE (the post-save
+    # verification read confirms the desk) and banks conv 42's pin.
+    sc._bank_pin(API.rstrip("/"), PRESET, 42, 3)
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=True, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    base_name = sc.base_bin_name(API.rstrip("/"), PRESET, SP, TOOLS)
+    ledger = json.loads((tmp_path / "led.json").read_text("utf-8"))
+    entry = next(b for b in ledger["bins"] if b["file"] == base_name)
+    assert entry.get("attrib", {}).get("verified") is True, entry
+
+    # Turn 2: conv 42 continues, decides a conv-bin restore... whose
+    # RESTORE fails (the router 500s the conv bin). The fallback then
+    # tries the persona BASE - the exact line the round-7 objection
+    # names. The BASE candidate is ledgered-and-verified, so the
+    # fallback restores it.
+    ledger_path = tmp_path / "led.json"
+    led = json.loads(ledger_path.read_text("utf-8"))
+    conv_entry = {
+        "file": sc.conv_bin_name(42), "kind": "turn",
+        "n_tokens": 5000, "n_written": 5000, "boot": None,
+        "id_task_at_save": entry["attrib"]["id_task"],
+        "conversation_id": 42, "prompt_key": base_name,
+        "slot_target": 3, "ts": 2,
+    }
+    ledger_path.write_text(
+        json.dumps({"bins": led["bins"] + [conv_entry]}), encoding="utf-8"
+    )
+    router.fail_restores.add(sc.conv_bin_name(42))
+    router.posts.clear()
+
+    await sc.gate(
+        model="", effort="", conversation_id=42,
+        is_new_conversation=False, system_prompt=SP, tools=TOOLS,
+        history=[],
+    )
+    actions = [u.rsplit("action=", 1)[1] for u, _ in router.posts]
+    assert "restore" in actions, f"the fallback must restore the BASE: {router.posts}"
+    # The BASE the fallback landed is the verified persona bin (on the
+    # desk the conversation's pin names at THIS turn - slot 1 here,
+    # the selection the turn's own probe made; the pin's desk was
+    # busy-free but the probe prefers the in-process memory's desk).
+    assert ("http://h:8080/slots/1?action=restore", base_name) in router.posts
