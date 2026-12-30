@@ -464,8 +464,11 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     rows.map((q) => resolveRecommended(q) ?? null),
   )
   const [openIdx, setOpenIdx] = useState<number | null>(null)
-  const [customOpen, setCustomOpen] = useState(false)
-  const [custom, setCustom] = useState('')
+  // #1456 review: custom drafts are PER QUESTION (a Map keyed by row
+  // index), not card-wide - a draft typed under question 1 must not
+  // follow focus to question 2 and get Set onto the wrong row.
+  const [customFor, setCustomFor] = useState<Map<number, string>>(new Map())
+  const custom = openIdx !== null ? customFor.get(openIdx) : undefined
 
   const changedCount = rows.reduce(
     (n, q, i) => {
@@ -520,22 +523,34 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
   // same shape the PTT router dispatches); a transcript matching nothing
   // stages into the free text (same forgiving matcher as the
   // single-question card).
-  useVoiceAnswer('yaah-answer-ask', pending.callId, submitting, (ans) => {
+  useVoiceAnswer('yaah-answer-ask', pending.callId, submitting, (ans, detail) => {
     const allLabels = rows.flatMap((q) =>
       q.options.map((o) => `${q.question} — ${o.label}`),
     )
     const picked = matchOptionLabel(ans, allLabels)
     if (typeof picked === 'string') {
       const target = picked.includes(' — ') ? picked.split(' — ').slice(1).join(' — ') : picked
-      const idx = rows.findIndex((q) => q.options.some((o) => o.label === target))
+      // #1456 review: when the router already resolved the row (PTT
+      // carries roundIdx), trust it - shared labels (Yes/No) must not
+      // collapse to the first matching row.
+      const byRouter = detail?.roundIdx
+      const idx = typeof byRouter === 'number' && byRouter >= 0 && byRouter < rows.length
+        ? byRouter
+        : rows.findIndex((q) => q.options.some((o) => o.label === target))
       if (idx >= 0) {
-        setPicks((prev) => prev.map((p, i) => (i === idx ? rows[idx].options.find((o) => o.label === target)!.label : p)))
+        const label = typeof byRouter === 'number'
+          ? (rows[idx].options.find((o) => o.label === target)?.label ?? target)
+          : rows[idx].options.find((o) => o.label === target)!.label
+        setPicks((prev) => prev.map((p, i) => (i === idx ? label : p)))
         setOpenIdx(idx)
         return
       }
     }
-    setCustomOpen(true)
-    setCustom(ans)
+    // Unmatched transcript: stage into row 0's draft (the voice
+    // answer carries no row identity; the user sees it under the
+    // first row and can Set it there).
+    setOpenIdx(0)
+    setCustomFor((prev) => new Map(prev).set(0, ans))
   })
 
   // The composer's Enter dispatches this while the round card is up
@@ -561,7 +576,23 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
       sub={`#live · ${rows.length} question${rows.length === 1 ? '' : 's'} · pick, then approve`}
       err={err}
     >
-      <div className="lg-sheet" style={{ maxHeight: '40vh', overflowY: 'auto' }}>
+      {/* #1456 review: card-level Enter approves the round - Enter on a
+          focused question row otherwise only toggles that row. The
+          free-text input stops propagation (its Enter sets the typed
+          answer); button rows keep their native activation (focusing a
+          row to open its options is a deliberate user action). Enter
+          approves from anywhere else in the card. */}
+      <div
+        className="lg-sheet"
+        style={{ maxHeight: '40vh', overflowY: 'auto' }}
+        onKeyDown={(e) => {
+          if (e.key !== 'Enter' || submitting) return
+          const t = e.target as HTMLElement
+          if (t.closest('.lg-inputrow') || t.closest('button')) return
+          e.preventDefault()
+          approve()
+        }}
+      >
         {rows.map((q, i) => {
           const rec = resolveRecommended(q)
           const pick = picks[i]
@@ -601,22 +632,21 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                       disabled={submitting}
                       onClick={() => {
                         setPicks((prev) => prev.map((p, k) => (k === i ? o.label : p)))
-                        setCustomOpen(false)
-                        setCustom('')
+                        setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
                       }}
                     />
                   ))}
-                  {!customOpen && (
+                  {custom === undefined && (
                     <button
                       className="lg-row lg-row--else"
                       disabled={submitting}
-                      onClick={() => { setCustomOpen(true); setCustom('') }}
+                      onClick={() => setCustomFor((prev) => new Map(prev).set(i, ''))}
                     >
                       <span aria-hidden="true" className="lg-key lg-key--faint">…</span>
                       <span className="lg-val lg-else">Type your own answer…</span>
                     </button>
                   )}
-                  {customOpen && (
+                  {custom !== undefined && (
                     <div className="lg-inputrow">
                       <span aria-hidden="true" className="lg-key lg-key--faint">✎</span>
                       <input
@@ -624,13 +654,19 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                         className="lg-input"
                         placeholder="Type your own answer…"
                         value={custom}
-                        onChange={(e) => setCustom(e.target.value)}
+                        onChange={(e) => {
+                          const v = e.target.value
+                          setCustomFor((prev) => new Map(prev).set(i, v))
+                        }}
                         onKeyDown={(e) => {
+                          // The free-text input keeps its own Enter
+                          // (set the typed answer); it must not bubble
+                          // into the card-level approve.
+                          e.stopPropagation()
                           if (e.key === 'Enter' && custom.trim()) {
                             e.preventDefault()
                             setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
-                            setCustomOpen(false)
-                            setCustom('')
+                            setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
                           }
                         }}
                       />
@@ -639,8 +675,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                         disabled={!custom.trim() || submitting}
                         onClick={() => {
                           setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
-                          setCustomOpen(false)
-                          setCustom('')
+                          setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
                         }}
                       >
                         Set
@@ -946,7 +981,12 @@ function AskRoundTrace({ tc }: { tc: ToolCall }) {
   return (
     <div>
       {questions.map((q, i) => {
-        const row = answers.find((a) => a.question === q.question)
+        // #1456 review: associate by POSITION, not question text - the
+        // schema and normalizer permit repeated question text, and a
+        // find() by text would show the FIRST row's answer (and changed
+        // badge) on every identical row. The submit payload is built
+        // row-by-row, so positions always align.
+        const row = answers[i]
         const answer = row && typeof row.answer === 'string' ? row.answer : null
         const changed = Boolean(row?.changed)
         const rec = resolveRecommended(q)
@@ -10829,9 +10869,15 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       if (spokenQuestionRef.current !== pendingQuestion.callId) {
         spokenQuestionRef.current = pendingQuestion.callId
         if (pendingQuestion.round && pendingQuestion.round.length > 0) {
-          for (const rq of pendingQuestion.round) {
-            speakQuestion(`${pendingQuestion.callId}:${rq.question}`, rq.question)
-          }
+          // #1456 review: ONE utterance for the whole round - the
+          // player keeps only 3 pending emissions and drops the
+          // oldest, so enqueueing 8 separate utterances would never
+          // speak questions 2-5. Concatenating keeps the complete
+          // batch in the queue.
+          speakQuestion(
+            pendingQuestion.callId,
+            pendingQuestion.round.map((rq) => rq.question).join(' '),
+          )
         } else {
           speakQuestion(pendingQuestion.callId, pendingQuestion.question)
         }
@@ -11418,6 +11464,15 @@ export function Composer({
   useEffect(() => {
     anyQuestionRef.current = anyQuestion
   }, [anyQuestion])
+  // #1456 review: sync the conversation-scoped pending question into
+  // the PTT ref too - before this the ref was never assigned, so the
+  // round-router branch below could never fire and a dictated answer
+  // fell through to steering (whose pending-question guard then
+  // dropped it).
+  const pendingQuestionForPtt = useAgent((s) => s.pendingQuestions[s.bufferKey()] ?? null)
+  useEffect(() => {
+    pendingQuestionRef.current = pendingQuestionForPtt
+  }, [pendingQuestionForPtt])
   const anyApprovalRef = useRef<PendingApproval | null>(null)
   const anyApproval = useAgent((s) => Object.values(s.pendingApprovals)[0] ?? null)
   useEffect(() => {
@@ -11560,9 +11615,22 @@ export function Composer({
             return
           }
           clearOrphanedDraftPin()
+          // #1456 review: carry the matched row's identity so the card
+          // never re-resolves a shared label (Yes/No repeats) back to
+          // the wrong question.
+          const rowIdx = typeof picked === 'string'
+            ? (() => {
+                const target = picked.includes(' — ')
+                  ? picked.split(' — ').slice(1).join(' — ')
+                  : picked
+                return q.round.findIndex((rq) =>
+                  rq.options.some((o) => o.label === target),
+                )
+              })()
+            : -1
           window.dispatchEvent(
             new CustomEvent('yaah-answer-ask', {
-              detail: { callId: q.callId, answer: picked ?? text.trim() },
+              detail: { callId: q.callId, answer: picked ?? text.trim(), roundIdx: rowIdx },
             }),
           )
           return
@@ -13930,7 +13998,26 @@ export function Composer({
                 else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
                   // #1456: Enter approves a live grill round (the round
                   // card's contract); a single question keeps steering.
-                  window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                  // #1456 review: dictated composer text is applied to the
+                  // matching question row BEFORE the approve - otherwise the
+                  // transcript stays in the composer while the existing picks
+                  // submit in its place.
+                  const dictated = input.trim()
+                  if (dictated) {
+                    window.dispatchEvent(new CustomEvent('yaah-answer-ask', {
+                      detail: { callId: pendingQuestion.callId, answer: dictated },
+                    }))
+                    // The card applies the answer on this tick but its
+                    // approve listener re-subscribes with fresh picks only
+                    // after re-render - dispatch the approve on the next
+                    // tick so it submits the applied answer, not the old
+                    // picks.
+                    queueMicrotask(() => {
+                      window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                    })
+                  } else {
+                    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                  }
                 }
 
                   } else {
@@ -13975,7 +14062,26 @@ export function Composer({
                 else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
                   // #1456: Enter approves a live grill round (the round
                   // card's contract); a single question keeps steering.
-                  window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                  // #1456 review: dictated composer text is applied to the
+                  // matching question row BEFORE the approve - otherwise the
+                  // transcript stays in the composer while the existing picks
+                  // submit in its place.
+                  const dictated = input.trim()
+                  if (dictated) {
+                    window.dispatchEvent(new CustomEvent('yaah-answer-ask', {
+                      detail: { callId: pendingQuestion.callId, answer: dictated },
+                    }))
+                    // The card applies the answer on this tick but its
+                    // approve listener re-subscribes with fresh picks only
+                    // after re-render - dispatch the approve on the next
+                    // tick so it submits the applied answer, not the old
+                    // picks.
+                    queueMicrotask(() => {
+                      window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                    })
+                  } else {
+                    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
+                  }
                 }
 
                 return

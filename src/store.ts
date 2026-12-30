@@ -215,6 +215,10 @@ export function resolveRecommended(q: RoundQuestion): string | undefined {
   if (typeof rec !== 'string') return undefined
   const hit = q.options.find((o) => o.label === rec)
   if (hit) return hit.label
+  // #1456 review: Number('') and Number(' ') are both 0, so a blank
+  // recommendation would silently pre-select option 0. Blank stays
+  // unanswered; a valid numeric index still resolves by position.
+  if (rec.trim() === '') return undefined
   const idx = Number(rec)
   if (Number.isInteger(idx) && idx >= 0 && idx < q.options.length) {
     return q.options[idx].label

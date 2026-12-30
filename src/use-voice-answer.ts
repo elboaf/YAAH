@@ -8,13 +8,15 @@ export function useVoiceAnswer(
   event: string,
   callId: string,
   submitting: boolean,
-  onAnswer: (answer: string) => void
+  onAnswer: (answer: string, detail?: { roundIdx?: number }) => void
 ) {
   useEffect(() => {
     const onVoiceAnswer = (e: Event) => {
-      const { callId: evtCallId, answer } = (e as CustomEvent<{ callId: string; answer: string }>).detail
-      if (evtCallId !== callId || !answer || submitting) return
-      onAnswer(answer)
+      const d = ((e as CustomEvent<{ callId: string; answer: string; roundIdx?: number }>).detail ?? {}) as {
+        callId?: string; answer?: string; roundIdx?: number
+      }
+      if (d.callId !== callId || !d.answer || submitting) return
+      onAnswer(d.answer, { roundIdx: d.roundIdx })
     }
     window.addEventListener(event, onVoiceAnswer)
     return () => window.removeEventListener(event, onVoiceAnswer)

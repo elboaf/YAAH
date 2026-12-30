@@ -57,6 +57,12 @@ describe('resolveRecommended / normalizeRoundQuestions', () => {
   it('degrades an unknown recommendation to undefined', () => {
     expect(resolveRecommended({ question: 'q', options: [{ label: 'A' }], recommended: 'ZZZ' })).toBeUndefined()
   })
+  // #1456 review: Number('') is 0 - a blank recommendation must NOT
+  // silently pre-select option 0.
+  it('leaves a blank recommendation unanswered', () => {
+    expect(resolveRecommended({ question: 'q', options: [{ label: 'A' }, { label: 'B' }], recommended: '' })).toBeUndefined()
+    expect(resolveRecommended({ question: 'q', options: [{ label: 'A' }, { label: 'B' }], recommended: '  ' })).toBeUndefined()
+  })
   it('normalizes a malformed questions payload to []', () => {
     expect(normalizeRoundQuestions('nope')).toEqual([])
     expect(normalizeRoundQuestions([null, { question: '' }, { question: 'q', options: 'bad', recommended: 5 }]))
@@ -104,6 +110,12 @@ describe('AskRoundCard', () => {
 
   it('a 409 retires the card (the asking run is gone)', async () => {
     setup()
+    // #1456 review: seed the store entry the card retires - without the
+    // seed the assertion passes vacuously (an entry that was never there
+    // reads as null either way), so removing the 409 handler would still
+    // pass.
+    useAgent.setState({ pendingQuestions: { '7': ROUND } })
+    expect(useAgent.getState().pendingQuestions['7']).toBeTruthy()
     fetchMock.mockResolvedValue(jsonResponse({ detail: 'no pending question' }, 409))
     render(<AskRoundCard pending={ROUND} />)
     fireEvent.click(screen.getByText(/approve all 2/))
