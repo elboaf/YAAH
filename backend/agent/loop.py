@@ -2368,15 +2368,27 @@ def steer_agent(conversation_id: int) -> bool:
 
 def _server_batch_user_meta(items: list[dict]) -> dict | None:
     """The ``user_meta`` for a server-side hand-off batch (#1333 review
-    round 4): a batch that is ONE sender's peer notes carries that sender's
-    identity, so the follow-up turn persists the labeled row. A mixed or
-    plain batch returns None -- ``_followup_turn`` derives the meta from the
-    items themselves (the first item's peer stamp), which stays correct."""
+    round 4/5): a batch that is ONE sender's peer notes carries that
+    sender's identity, so the follow-up turn persists the labeled row. A
+    MIXED batch (peer notes from different senders, or notes beside plain
+    items) carries ``{"peer_rows": [...]}`` -- one entry per peer note
+    ({"id", "user_meta"}) -- and ``_followup_turn`` splits the batch and
+    fires each sender's notes as its own labeled follow-up; the single-row
+    persist shape cannot frame two senders. A plain batch returns None."""
     pns = [it.get("peer_note") for it in items
            if isinstance(it.get("peer_note"), dict)]
     if pns and len(pns) == len(items) and all(
             p == pns[0] for p in pns):
         return {"peer_note": dict(pns[0])}
+    if pns and not (len(pns) == len(items)
+                    and all(p == pns[0] for p in pns)):
+        rows = []
+        for it in items:
+            pn = it.get("peer_note")
+            if isinstance(pn, dict):
+                rows.append({"id": it.get("id"),
+                             "user_meta": {"peer_note": dict(pn)}})
+        return {"peer_rows": rows}
     return None
 
 

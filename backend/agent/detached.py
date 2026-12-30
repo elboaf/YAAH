@@ -526,6 +526,44 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                    if isinstance(it.get("peer_note"), dict)), None)
         if pn is not None:
             user_meta = {"peer_note": dict(pn)}
+    # #1333 review round 5 (CodeRabbit, mixed batch): the joined-text
+    # shape persists ONE user row, so one sender's frame must never be
+    # applied to a batch carrying another sender's note (or the owner's
+    # plain words). A batch the caller flagged mixed (``peer_rows``) --
+    # or any batch whose peer stamps disagree -- is split: each peer
+    # note fires as its OWN labeled follow-up (its sender's frame, its
+    # own row), and plain items ride one unlabeled follow-up. No batch
+    # shape persists two senders in one row.
+    _pn_stamps = [it.get("peer_note") for it in items
+                  if isinstance(it.get("peer_note"), dict)]
+    mixed = (isinstance(user_meta, dict)
+             and isinstance(user_meta.get("peer_rows"), list))
+    if not mixed and len(_pn_stamps) > 1:
+        mixed = any(p != _pn_stamps[0] for p in _pn_stamps)
+    if mixed:
+        peer_items = [it for it in items
+                      if isinstance(it.get("peer_note"), dict)]
+        plain_items = [it for it in items
+                       if not isinstance(it.get("peer_note"), dict)]
+        if plain_items:
+            _plain_meta = (None if isinstance(user_meta, dict)
+                           and user_meta.get("peer_rows") is not None
+                           else user_meta)
+            await _followup_turn(
+                conversation_id, plain_items,
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=_plain_meta, scheduled=scheduled,
+            )
+        for it in peer_items:
+            await _followup_turn(
+                conversation_id, [it],
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta={"peer_note": dict(it["peer_note"])},
+                scheduled=scheduled,
+            )
+        return
 
     # The items this fire was asked to deliver. run_agent persists them
     # as the user row BEFORE its later setup reads; once the stream has

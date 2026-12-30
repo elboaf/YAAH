@@ -550,6 +550,115 @@ async def test_peer_rescue_silent_when_a_drain_wins(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_mixed_sender_batch_fires_separate_labeled_followups(
+        monkeypatch):
+    """Review round 5 (CodeRabbit, MAJOR - thread tools.py:2079): a
+    server batch carrying notes from TWO senders (or a note beside a
+    detached notice) must never persist one joined row under the first
+    item's sender frame. ``_server_batch_user_meta`` flags the batch
+    (``peer_rows``), ``_followup_turn`` splits it, and each note fires
+    its own labeled follow-up with its own sender meta."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
+    cid = 9107
+    loop._message_queues.pop(cid, None)
+    detached._convs[cid] = 5
+    note_a = {"id": 1, "text": "[peer note from 'A'] first",
+              "peer_note": {"sender_conv_id": 11, "sender_name": "A"}}
+    note_b = {"id": 2, "text": "[peer note from 'B'] second",
+              "peer_note": {"sender_conv_id": 22, "sender_name": "B"}}
+    assert loop._server_batch_user_meta([note_a, note_b]) == {
+        "peer_rows": [
+            {"id": 1, "user_meta": {"peer_note": {
+                "sender_conv_id": 11, "sender_name": "A"}}},
+            {"id": 2, "user_meta": {"peer_note": {
+                "sender_conv_id": 22, "sender_name": "B"}}},
+        ],
+    }
+    user_meta = loop._server_batch_user_meta([note_a, note_b])
+    fires: list[tuple] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fires.append((conv_id, text, kw.get("user_meta")))
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    orig = loop.run_agent
+    loop.run_agent = _fake_run_agent
+    try:
+        await detached._followup_turn(
+            cid, [note_a, note_b],
+            workspace=WS_A, model="", effort=None,
+            subagent_scope="", user_meta=user_meta,
+        )
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop.run_agent = orig
+    assert len(fires) == 2, fires
+    # fires entries are (conv_id, text, user_meta) triples: one row per
+    # note, each under its OWN sender's meta - never one joined row under
+    # the first sender's frame.
+    by_sender = {meta["peer_note"]["sender_name"]: txt
+                 for _, txt, meta in fires}
+    assert by_sender == {"A": "[peer note from 'A'] first",
+                         "B": "[peer note from 'B'] second"}
+
+
+@pytest.mark.asyncio
+async def test_mixed_batch_note_beside_plain_item_never_labels_the_plain(
+        monkeypatch):
+    """Review round 5 (CodeRabbit - detached.py:513 probe): a batch
+    carrying a detached notice and a peer note must not label the notice
+    text as the peer's. The peer note fires its own labeled follow-up;
+    the plain item fires separately WITHOUT peer meta."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
+    cid = 9108
+    loop._message_queues.pop(cid, None)
+    detached._convs[cid] = 5
+    notice = {"id": 1, "text": "spawn finished",
+              "run_generation": 5}
+    note = {"id": 2, "text": "[peer note from 'A'] hello",
+            "peer_note": {"sender_conv_id": 11, "sender_name": "A"}}
+    user_meta = loop._server_batch_user_meta([notice, note])
+    assert isinstance(user_meta, dict)
+    assert user_meta.get("peer_note") is None  # not a single-sender batch
+    assert isinstance(user_meta.get("peer_rows"), list)
+    fires: list[tuple] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fires.append((conv_id, text, kw.get("user_meta")))
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    orig = loop.run_agent
+    loop.run_agent = _fake_run_agent
+    try:
+        await detached._followup_turn(
+            cid, [notice, note],
+            workspace=WS_A, model="", effort=None,
+            subagent_scope="", user_meta=user_meta,
+        )
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop.run_agent = orig
+    assert len(fires) == 2, fires
+    peer_fire = next(f for f in fires if "peer note" in f[1])
+    plain_fire = next(f for f in fires if "spawn finished" in f[1])
+    assert peer_fire[2] == {"peer_note": {"sender_conv_id": 11,
+                                          "sender_name": "A"}}
+    assert not (plain_fire[2] or {}).get("peer_note")
+
+
+@pytest.mark.asyncio
 async def test_protocol_boundary_inject_labeled_row(patch_model, monkeypatch):
     """Protocol-level: send -> boundary inject -> labeled transcript row,
     in-process, no network. The queued peer note drains at the receiver's
