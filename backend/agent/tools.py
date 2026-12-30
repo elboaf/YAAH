@@ -1113,6 +1113,12 @@ TOOLS_SCHEMA += [
                             "required": ["question", "options", "recommended"],
                         },
                         "description": "The round's questions (2-8)",
+                        # #1456 review: encode the advertised count in the
+                        # schema too. The runtime guard (loop.py) still has
+                        # the last word - it rejects a round whose USABLE
+                        # question count is zero regardless of these bounds.
+                        "minItems": 2,
+                        "maxItems": 8,
                     },
                 },
                 "required": ["questions"],

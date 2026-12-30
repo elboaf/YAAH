@@ -243,6 +243,20 @@ def test_ask_round_schema_and_prose_present():
     assert "ask_round" in prompt
 
 
+def test_ask_round_schema_carries_count_bounds():
+    """#1456 review: the schema encodes the advertised 2-8 question
+    count with minItems/maxItems (the runtime guard in loop.py stays
+    the last word for USABLE-question count, but the schema now says
+    the advertised range too)."""
+    schema = next(
+        s for s in tools.get_schemas(workspace=None)
+        if s["function"]["name"] == "ask_round"
+    )
+    questions = schema["function"]["parameters"]["properties"]["questions"]
+    assert questions["minItems"] == 2
+    assert questions["maxItems"] == 8
+
+
 def test_ask_round_excluded_from_subagents():
     from backend.agent import subagents
 
@@ -309,3 +323,15 @@ def test_ask_round_omitted_from_remote_owned_turns():
     }
     assert "ask_round" not in offered
     assert "ask_user" in offered  # the skill's fallback stays available
+
+    # #1456 review: the prose follows the schema filter's key - the
+    # workspace's owning host, not the resolved session. An offline
+    # namespaced workspace resolves host=None but STILL executes
+    # remotely, so its prompt must omit ask_round too (mirroring the
+    # #1428 workspace_map rule).
+    # The core-list annotation is the prose entry; the static sub-agent
+    # exception list legitimately names the tool regardless of target.
+    offline = loop._default_system_prompt("remote:offline-host-1456:/tmp/ws")
+    assert "ask_round (put a whole round" not in offline
+    local_prompt = loop._default_system_prompt("")
+    assert "ask_round (put a whole round" in local_prompt  # local keeps it

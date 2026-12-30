@@ -274,7 +274,12 @@ export function matchOptionLabel(
   labels: string[],
   whisperLang?: string | null,
 ): string | null | false {
-  const t = transcript.trim().toLowerCase().replace(/[.!?,:;]+$/g, '').trim()
+  // #1456 review: strip trailing punctuation and whitespace. The
+  // character class must stay single-line: a literal newline inside a
+  // regex class is a syntax error in some transforms, and the previous
+  // form silently left the '?' on the transcript so an exact prefixed
+  // match ("question — label") never fired.
+  const t = transcript.trim().toLowerCase().replace(/[.!?,:;]+$/g, '').replace(/\s+$/, '').trim()
   if (!t || labels.length === 0) return null
   const langOf = (s: string) => {
     const letters = s.match(/\p{L}/gu) ?? []
@@ -297,12 +302,23 @@ export function matchOptionLabel(
     s
       .trim()
       .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, '')
+      // #1456 review: keep the em dash - the round router's prefixed
+      // labels ("question — label") normalize WITH it, and stripping it
+      // here made an exact prefixed transcript fall through to the
+      // fuzzy pass (where "? " noise broke the match).
+      .replace(/[^\p{L}\p{N}\s—-]/gu, '')
       .replace(/\s+/g, ' ')
   const normed = labels.map((l) => ({ raw: l, norm: norm(l) }))
   // 1. Exact (normalized) match.
   const exact = normed.find((x) => x.norm === t)
   if (exact) return exact.raw
+  // #1456 review: the transcript keeps its punctuation (stripping only
+  // the TAIL left the "?" mid-string, e.g. a prefixed "question —
+  // label" phrase), so compare against the punctuations-stripped
+  // transcript before falling through to the fuzzy passes.
+  const tPlain = t.replace(/[.!?,:;]/g, '').replace(/\s+/g, ' ').trim()
+  const exactPlain = normed.find((x) => x.norm === tPlain)
+  if (exactPlain) return exactPlain.raw
   // 2. Bare letter / ordinal: "b", "option b", "the second one" → position.
   const ordinals = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
   const mLetter = t.match(/^(?:option\s+)?([a-z])$/)
@@ -320,6 +336,12 @@ export function matchOptionLabel(
   if (contains) return contains.raw
   // 4. Levenshtein ≤ 1 per word for a single-word label ("Continue" →
   //    "continue" misheard as "continues").
+  // #1456 review: exact matches for short words still win - step 3's
+  // floor (≥4) skips a short label like "Yes", so the fuzzy pass runs
+  // first over the EXACT candidates ("yes" must not become "no" at
+  // edit distance 1).
+  const exactShort = normed.find((x) => x.norm === t && x.norm.length > 0)
+  if (exactShort) return exactShort.raw
   for (const x of normed) {
     if (x.norm.split(' ').length !== 1) continue
     for (const w of t.split(' ')) {
@@ -553,9 +575,69 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     setCustomFor((prev) => new Map(prev).set(0, ans))
   })
 
+  // #1456 review: a dictated transcript can only ever match ONE row,
+  // so the card owns applying it (per-question drafts + the matched
+  // pick), then reports back so the composer's Enter path can approve
+  // only once the card actually reflects the answer. Returns false
+  // when the transcript matched nothing - the caller must NOT approve
+  // then (the existing picks would submit in the transcript's place).
+  const applyDictated = (text: string): boolean => {
+    const allLabels = rows.flatMap((q) =>
+      q.options.map((o) => `${q.question} — ${o.label}`),
+    )
+    const picked = matchOptionLabel(text, allLabels)
+    // #1456 review: the router matches the PREFIXED labels ("question —
+    // label"), so its hit carries the question prefix - strip it here
+    // exactly like the voice lane does; otherwise a bare transcript
+    // ("Myself") never re-finds its row and the pick silently no-ops.
+    const target = typeof picked === 'string'
+      ? (picked.includes(' — ') ? picked.split(' — ').slice(1).join(' — ') : picked)
+      : null
+    if (target === null) return false
+    let idx = rows.findIndex((q) => q.options.some((o) => o.label === target))
+    if (idx < 0) {
+      // Nothing matched cleanly (an ordinal phrase like "second" resolves
+      // to a label the row map cannot re-find): stage it as question 1's
+      // custom answer instead of dropping it.
+      setCustomFor((prev) => new Map(prev).set(0, target))
+      setOpenIdx(0)
+      return true
+    }
+    setPicks((prev) => prev.map((p, i) => (i === idx ? target : p)))
+    // #1456 review: staging a custom transcript explicitly SELECTS its
+    // row - an unmatched-elsewhere transcript stays visible, and the
+    // approve no longer submits picks that ignore it.
+    setCustomFor((prev) => { const m = new Map(prev); m.delete(idx); return m })
+    setOpenIdx(idx)
+    return true
+  }
+
   // The composer's Enter dispatches this while the round card is up
   // (the composer owns the global key handling; the card owns the
   // approve). A focus inside the free-text input keeps its own Enter.
+  useEffect(() => {
+    const onDictate = (e: Event) => {
+      const { callId, text, requestId } =
+        (e as CustomEvent<{ callId: string; text: string; requestId: number }>).detail ?? {}
+      if (callId !== pending.callId) return
+      const applied = applyDictated(text)
+      // Report back on the next tick: the composer's approve listener
+      // re-subscribes with fresh picks only after this render.
+      queueMicrotask(() => {
+        window.dispatchEvent(
+          new CustomEvent('yaah-round-dictated', {
+            detail: { callId: pending.callId, requestId, applied },
+          }),
+        )
+      })
+    }
+    window.addEventListener('yaah-round-dictate', onDictate)
+    return () => window.removeEventListener('yaah-round-dictate', onDictate)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // rows is a fresh array identity per render - depending on it would
+    // re-subscribe (and churn) every render; the listener reads the
+    // closure fresh each subscribe anyway.
+  }, [pending.callId])
   useEffect(() => {
     const onApprove = (e: Event) => {
       const { callId } = (e as CustomEvent<{ callId: string }>).detail ?? {}
@@ -11325,6 +11407,40 @@ export function Composer({
   // Composer editor handle for focus (Lexical composer replaces the old
   // textarea; focus targets the editor root element).
   const composerRef = useRef<ComposerHandle | null>(null)
+  // #1456 review: dictate-before-approve handshake for the round card.
+  // Enter routes the composer's dictated text to the card (yaah-round-
+  // dictate); the card applies it and reports back (yaah-round-
+  // dictated). Only an APPLIED transcript may approve - an unmatched
+  // one leaves the transcript in the composer and does not submit.
+  const roundDictateReq = useRef(0)
+  const roundAwaited = useRef<number | null>(null)
+  useEffect(() => {
+    const onDictated = (e: Event) => {
+      const { callId, requestId, applied } =
+        (e as CustomEvent<{ callId: string; requestId: number; applied: boolean }>).detail ?? {}
+      if (roundAwaited.current !== requestId || requestId === 0) return
+      roundAwaited.current = null
+      if (!applied) {
+        // #1456 review: the unmatched transcript stays visible in the
+        // composer (the user can edit it into an option label) - the
+        // hint only says why Enter did not approve.
+        pushReject('That transcript matches no question on the round card - Enter left it in the composer; pick a row or say an option label')
+        return
+      }
+      // The card re-rendered with the answer applied; approve after the
+      // render flush so the card's approve listener re-subscribes with
+      // the fresh picks (not the ones from before the dictation).
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId } }))
+      }, 0)
+    }
+    window.addEventListener('yaah-round-dictated', onDictated)
+    return () => window.removeEventListener('yaah-round-dictated', onDictated)
+    // The card's report lands in a microtask; the React re-render that
+    // applies it may not have flushed yet, so the approve rides a
+    // macrotask - by then the card's approve listener has re-subscribed
+    // with the fresh picks (not the pre-dictation ones).
+  }, [])
 
   // ---- voice dictation (click-to-toggle; text lands in the input) ----
   const [voiceState, setVoiceState] = useState<'idle' | 'recording' | 'transcribing'>('idle')
@@ -13998,23 +14114,19 @@ export function Composer({
                 else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
                   // #1456: Enter approves a live grill round (the round
                   // card's contract); a single question keeps steering.
-                  // #1456 review: dictated composer text is applied to the
-                  // matching question row BEFORE the approve - otherwise the
-                  // transcript stays in the composer while the existing picks
-                  // submit in its place.
+                  // #1456 review: dictated composer text goes to the CARD
+                  // (which owns per-question matching and drafts) and the
+                  // approve fires only after the card reports the answer
+                  // was applied - otherwise the transcript stays in the
+                  // composer while the existing picks submit in its place,
+                  // and an unmatched transcript must never approve at all.
                   const dictated = input.trim()
                   if (dictated) {
-                    window.dispatchEvent(new CustomEvent('yaah-answer-ask', {
-                      detail: { callId: pendingQuestion.callId, answer: dictated },
+                    const requestId = ++roundDictateReq.current
+                    roundAwaited.current = requestId
+                    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+                      detail: { callId: pendingQuestion.callId, text: dictated, requestId },
                     }))
-                    // The card applies the answer on this tick but its
-                    // approve listener re-subscribes with fresh picks only
-                    // after re-render - dispatch the approve on the next
-                    // tick so it submits the applied answer, not the old
-                    // picks.
-                    queueMicrotask(() => {
-                      window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
-                    })
                   } else {
                     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
                   }
@@ -14062,23 +14174,19 @@ export function Composer({
                 else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
                   // #1456: Enter approves a live grill round (the round
                   // card's contract); a single question keeps steering.
-                  // #1456 review: dictated composer text is applied to the
-                  // matching question row BEFORE the approve - otherwise the
-                  // transcript stays in the composer while the existing picks
-                  // submit in its place.
+                  // #1456 review: dictated composer text goes to the CARD
+                  // (which owns per-question matching and drafts) and the
+                  // approve fires only after the card reports the answer
+                  // was applied - otherwise the transcript stays in the
+                  // composer while the existing picks submit in its place,
+                  // and an unmatched transcript must never approve at all.
                   const dictated = input.trim()
                   if (dictated) {
-                    window.dispatchEvent(new CustomEvent('yaah-answer-ask', {
-                      detail: { callId: pendingQuestion.callId, answer: dictated },
+                    const requestId = ++roundDictateReq.current
+                    roundAwaited.current = requestId
+                    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+                      detail: { callId: pendingQuestion.callId, text: dictated, requestId },
                     }))
-                    // The card applies the answer on this tick but its
-                    // approve listener re-subscribes with fresh picks only
-                    // after re-render - dispatch the approve on the next
-                    // tick so it submits the applied answer, not the old
-                    // picks.
-                    queueMicrotask(() => {
-                      window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
-                    })
                   } else {
                     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
                   }

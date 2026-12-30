@@ -1162,9 +1162,15 @@ def _default_system_prompt(workspace: str = "",
         # device is reachable the turn is remote-owned and the schema is
         # filtered out there (#1456 review), so the prose omits it too -
         # the grilling skill's ask_user fallback covers remote turns.
+        # #1456 review: the schema filter (_schemas_for drops ask_round
+        # on ANY remote-owned turn) keys off the workspace's owning host,
+        # not the resolved session - so the prose omits it for a
+        # namespaced workspace even when the owning host is offline
+        # (host=None there still executes remotely, mirroring #1428's
+        # workspace_map rule above).
         ("ask_round (put a whole round of questions to the user at once; "
          "one approve submits all answers - #1456)"
-         if host is None else ""),
+         if host is None and remote_mod.parse_ns(workspace) is None else ""),
         "load_skill",
         "branch_select (switch the workspace to a branch, on the user's "
         "request; creates it when missing)",

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import React from 'react'
 import { useAgent, tapeQuestionAction, normalizeRoundQuestions, resolveRecommended } from './store'
-import { AskRoundCard } from './components'
+import { AskRoundCard, matchOptionLabel } from './components'
 
 const fetchMock = vi.fn()
 
@@ -123,6 +123,91 @@ describe('AskRoundCard', () => {
     await waitFor(() =>
       expect(useAgent.getState().pendingQuestions['7'] ?? null).toBeNull(),
     )
+  })
+})
+
+describe('round dictate-before-approve (#1456 review round 2)', () => {
+  const onceDictated = (): Promise<boolean> =>
+    new Promise((resolve) => {
+      const onDictated = (e: Event) => {
+        window.removeEventListener('yaah-round-dictated', onDictated)
+        resolve((e as CustomEvent<{ applied: boolean }>).detail.applied)
+      }
+      window.addEventListener('yaah-round-dictated', onDictated)
+    })
+  it('a shared label heard plainly never fuzzy-collapses to a sibling ("yes" stays "Yes", not "No")', () => {
+    // Step 3's floor (>=4 chars) skips short labels, and "no" sits at
+    // Levenshtein 1 from "yes" - the exact-match-before-fuzzy pass must
+    // pin the plain word to its own label.
+    expect(matchOptionLabel('yes', ['Yes', 'No'])).toBe('Yes')
+    expect(matchOptionLabel('no', ['Yes', 'No'])).toBe('No')
+  })
+
+  it('the card applies a dictated transcript to the right row, then Enter approves the applied answer', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    // The composer's Enter path: dispatch the dictate, then approve once
+    // the card reports the answer was applied (the handshake the real
+    // composer wires). The transcript carries the question prefix exactly
+    // as the PTT router's prefixed-label match returns it.
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r1', text: 'Test on the VM harness? — Myself', requestId: 1 },
+    }))
+    expect(await dictated).toBe(true)
+    await waitFor(() => expect(screen.getByText('picked')).toBeTruthy())
+    // The composer half of the handshake (approve after the applied
+    // report) lives in the app component; here we dispatch the approve
+    // the same way and check the SUBMITTED payload carries the applied
+    // answer, not the pre-dictation picks.
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const [, init] = fetchMock.mock.calls[0]
+    const payload = JSON.parse((init as RequestInit).body as string).answer
+    expect(JSON.parse(payload as string)).toEqual([
+      { question: 'Test on the VM harness?', answer: 'Myself', changed: true },
+      { question: 'Commit directly?', answer: 'No', changed: false },
+    ])
+  })
+
+  it('a dictated transcript that matches nothing reports applied=false and changes no pick', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r1', text: 'purple elephant', requestId: 2 },
+    }))
+    // The card reports applied=false, so the composer's handshake never
+    // dispatches the approve: nothing is submitted on this path at all.
+    expect(await dictated).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalled()
+    // No row shows the swapped-pick badge - the transcript changed no
+    // answer; the pre-filled recommendations stand.
+    expect(screen.queryByText('picked')).toBeNull()
+    expect(screen.getByText('VM harness')).toBeTruthy()
+  })
+
+  it('an ordinal transcript ("the second one") lands on the labeled row, not a shared-label collapse', async () => {
+    setup()
+    render(<AskRoundCard pending={ROUND} />)
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r1', text: 'the second one', requestId: 3 },
+    }))
+    // "the second one" -> "No" equals the pre-filled recommendation, so
+    // no `picked` badge appears; wait for the card's applied report.
+    const applied = await onceDictated()
+    expect(applied).toBe(true)
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r1' } }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const [, init] = fetchMock.mock.calls[0]
+    const payload = JSON.parse((init as RequestInit).body as string).answer
+    // "the second one" resolves positionally to "No" (row 2); question 1
+    // keeps its recommendation and the row map never re-matches the
+    // shared "No" label back to row 1's options.
+    expect(JSON.parse(payload as string)).toEqual([
+      { question: 'Test on the VM harness?', answer: 'VM harness', changed: false },
+      { question: 'Commit directly?', answer: 'No', changed: false },
+    ])
   })
 })
 
