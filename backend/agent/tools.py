@@ -1841,24 +1841,28 @@ def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
                 pn = {"sender_conv_id": int(sender_id),
                       "sender_name": sender_name}
                 item = {"id": item_id, "text": text, "peer_note": pn}
-                # Review round 5 (CodeRabbit): a same-sender BATCH of
-                # peer notes persists ONE row per fire, so the rescue
-                # must never deliver a batch member ALONE. When the
-                # queue holds more peer notes than this rescue's item
-                # (the batch case), hand the WHOLE queue's peer batch
-                # to the metadata-preserving path (one row per note);
-                # a lone queued note keeps the single-item delivery.
+                # Review round 7 (CodeRabbit): the claim above REMOVED
+                # the watched item, so a sweep of the queue alone would
+                # see only the REMAINING peer notes and drop the claimed
+                # one. Preserve the claimed item IN the batch: deliver
+                # [claimed] + every remaining queued peer note through
+                # the metadata-preserving path (one row per note); a
+                # lone claimed note keeps the single-item delivery.
                 _others = [it for it in loop_mod.queue_items(conversation_id)
-                           if isinstance(it.get("peer_note"), dict)
-                           and it.get("id") != item_id]
-                if _others:
-                    _peer_notes_at_claim_release(conversation_id)
-                    return
-                detached_mod.deliver_notices(
-                    conversation_id, [item],
-                    workspace=workspace,
-                    user_meta={"peer_note": dict(pn)},
-                )
+                           if isinstance(it.get("peer_note"), dict)]
+                _batch = [item] + _others
+                if len(_batch) > 1:
+                    detached_mod.deliver_notices(
+                        conversation_id, _batch,
+                        workspace=workspace,
+                        user_meta=loop_mod._server_batch_user_meta(_batch),
+                    )
+                else:
+                    detached_mod.deliver_notices(
+                        conversation_id, [item],
+                        workspace=workspace,
+                        user_meta={"peer_note": dict(pn)},
+                    )
                 return
         except Exception:  # the rescue must not kill the watcher
             logging.getLogger(__name__).exception(

@@ -487,6 +487,56 @@ async def test_peer_rescue_fires_when_receiver_goes_idle(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_peer_rescue_batch_keeps_the_claimed_note(monkeypatch):
+    """Review round 7 (CodeRabbit): the watcher claims the watched note
+    OUT of the queue before it sweeps - the sweep then saw only the
+    REMAINING notes and dropped the claimed one. The rescue now
+    preserves the claimed item IN the batch: both notes deliver.
+    The watcher is ON - the claim is the watcher's own remove_queued."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 5)
+    fired: list = []
+
+    def _fake_deliver(cid, items, **kw):
+        fired.append((cid, items, kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    cid = 9113
+    loop._message_queues.pop(cid, None)
+    pn = {"sender_conv_id": 42, "sender_name": "x"}
+    watched = loop.enqueue_message(cid, "[peer note from 'x'] first",
+                                  peer_note=dict(pn))
+    loop.enqueue_message(cid, "[peer note from 'x'] second",
+                         peer_note=dict(pn))
+    try:
+        tools._schedule_peer_rescue(
+            cid, int(watched["id"]), watched["text"],
+            sender_id=42, sender_name="x",
+        )
+        for _ in range(200):
+            if fired:
+                break
+            await asyncio.sleep(0.01)
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop._message_queues.pop(cid, None)
+    assert fired, "the rescue must deliver the batch"
+    got_cid, items, kw = fired[0]
+    assert got_cid == cid
+    # BOTH notes are in the batch - the claimed one is preserved.
+    assert len(items) == 2
+    texts = [it["text"] for it in items]
+    assert "[peer note from 'x'] first" in texts
+    assert "[peer note from 'x'] second" in texts
+    # The batch carries the metadata-preserving shape - downstream
+    # the follow-up splits a multi-note batch per note.
+    assert isinstance(kw["user_meta"], dict)
+    assert loop.queue_items(cid) == []
+
+
+@pytest.mark.asyncio
 async def test_steered_drain_persists_peer_meta_not_steer_meta():
     """Review round 4 (CodeRabbit, thread 1): the steered drain used to
     store STEER_META even for a peer-note item, while live framing gives
