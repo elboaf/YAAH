@@ -1679,6 +1679,12 @@ export interface AgentEvent {
   say?: string
   /** Soft injection landed (#7): the queued message is now a real turn. */
   id?: number
+  /** #1333: the peer-note sender identity when the injection carries a
+   *  peer note (rendered as the labeled chip; no local echo exists). */
+  peer_note?: { sender_conv_id?: number | null; sender_name?: string }
+  /** #949: the injection delivered as a hard steer (framed as a
+   *  re-prioritization, not a failed action). */
+  steered?: boolean
   images?: string[]
   /** Structured text attachments riding the injected message (#142). */
   attachments?: Array<Record<string, unknown>>

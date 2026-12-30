@@ -385,6 +385,37 @@ describe('RunHubMirror (#1182)', () => {
     expect(tapeCalls).toEqual([])
   })
 
+  it('mirrors a peer-note injection into a labeled user row (no echo)', async () => {
+    // #1333 review round 5 (CodeRabbit): the mirror had no user_injected
+    // handling - a peer note delivered mid-run rendered only after a
+    // reload. The event lands with the peer stamp and NO local echo:
+    // the mirror must append the labeled row itself.
+    const useAgent = await mount()
+    emit(42, {
+      type: 'user_injected',
+      id: 7,
+      text: "[peer note from 'chat A'] schema changed",
+      peer_note: { sender_conv_id: 3, sender_name: 'chat A' },
+    })
+    await waitFor(() => {
+      const msgs = useAgent.getState().messagesByConv['42'] ?? []
+      const row = msgs.find((m) => m.role === 'user')
+      if (!row) throw new Error('peer-note row not appended yet')
+      if (!row.meta?.peer_note) throw new Error('row lacks peer meta')
+    })
+    const msgs = useAgent.getState().messagesByConv['42'] ?? []
+    const row = msgs.find((m) => m.role === 'user')
+    expect(row.content).toContain('schema changed')
+    expect(row.meta.peer_note.sender_name).toBe('chat A')
+    // A plain (non-peer) injection carries no row on the mirror: the
+    // queued-echo promotion is the initiating client's path.
+    const before = msgs.length
+    emit(42, { type: 'user_injected', id: 8, text: 'plain queued msg' })
+    await new Promise((r) => setTimeout(r, 50))
+    expect((useAgent.getState().messagesByConv['42'] ?? []).length)
+      .toBe(before)
+  })
+
   it('uses mode-only sync while subscribed and recovers text after a fallback poll', async () => {
     const useAgent = await mount()
     const { AgentChatLiveFollow } = await import('./components')

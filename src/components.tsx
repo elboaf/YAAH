@@ -7802,6 +7802,22 @@ export function RunHubMirror() {
           role: 'system',
           content: JSON.stringify({ note: ev.text ?? '' }),
         })
+      } else if (ev.type === 'user_injected') {
+        // #1333 review round 5 (CodeRabbit): the mirror had no injection
+        // handling - a peer note delivered mid-run (no local echo exists
+        // on this client) rendered only after a reload. Append the
+        // labeled row; the queued-echo promotion is the initiating
+        // client's path and never mirrors here.
+        if (ev.peer_note && typeof ev.peer_note === 'object') {
+          st.appendRawMessage(key, {
+            id: `inj-${ev.id ?? `${key}-${Date.now()}`}`,
+            role: 'user',
+            content: ev.text ?? '',
+            images: ev.images,
+            skills: ev.skills,
+            meta: { peer_note: ev.peer_note },
+          })
+        }
       }
     }
     // Restore the row but never flash a gate whose answer already arrived:
@@ -11701,6 +11717,21 @@ export function Composer({
       const echo = echoes.find((e) => e.id === ev.id)
       if (echo) {
         useAgent.getState().reconcileInjected(bufKey, echo.tempId, ev.images ?? echo.images, ev.skills ?? echo.skills)
+      } else if (ev.peer_note && typeof ev.peer_note === 'object') {
+        // #1333 review round 5 (CodeRabbit): a peer note has NO local
+        // queue echo (the sender queued it from another chat), so the
+        // echo-reconcile path inserts nothing and the owner would see the
+        // note only after a history reload. Append the labeled row here:
+        // the same meta shape the persisted row carries, so the chip
+        // renders live exactly as it does after reload.
+        useAgent.getState().appendRawMessage(bufKey, {
+          id: `inj-${ev.id ?? Date.now()}`,
+          role: 'user',
+          content: ev.text ?? '',
+          images: ev.images,
+          skills: ev.skills,
+          meta: { peer_note: ev.peer_note },
+        })
       }
       setSteerFlag(bufKey, false)
       setQueueEcho(
