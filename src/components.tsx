@@ -306,6 +306,12 @@ export function matchOptionLabel(
       // labels ("question — label") normalize WITH it, and stripping it
       // here made an exact prefixed transcript fall through to the
       // fuzzy pass (where "? " noise broke the match).
+      // #1456 review round 4: apostrophes are invisible to speech -
+      // "Owner's choice?" dictated comes back as "the owners choice"
+      // or "the owner's choice" alike. Strip them BEFORE the character
+      // filter so an apostrophe never breaks the exact pass (the failure
+      // routed the transcript through the ordinal pass onto the wrong row).
+      .replace(/['\u2018\u2019\u02BC\u02BB\u0022\u201C\u201D]/gu, '')
       .replace(/[^\p{L}\p{N}\s—-]/gu, '')
       .replace(/\s+/g, ' ')
   const normed = labels.map((l) => ({ raw: l, norm: norm(l) }))
@@ -316,7 +322,10 @@ export function matchOptionLabel(
   // the TAIL left the "?" mid-string, e.g. a prefixed "question —
   // label" phrase), so compare against the punctuations-stripped
   // transcript before falling through to the fuzzy passes.
-  const tPlain = t.replace(/[.!?,:;]/g, '').replace(/\s+/g, ' ').trim()
+  // #1456 review round 4: tPlain must strip apostrophes too - norm() strips
+  // them from the LABEL side, so a transcript keeping its apostrophe never
+  // equals the label's normalized form ("owner's choice" vs "owners choice").
+  const tPlain = t.replace(/['\u2018\u2019\u02BC\u02BB\u0022\u201C\u201D']/g, '').replace(/[.!?,:;]/g, '').replace(/\s+/g, ' ').trim()
   const exactPlain = normed.find((x) => x.norm === tPlain)
   if (exactPlain) return exactPlain.raw
   // 2. Bare letter / ordinal: "b", "option b", "the second one" → position.
@@ -354,6 +363,55 @@ export function matchOptionLabel(
       if (w.length < 4 && w !== x.norm) continue
       if (levenshtein(w, x.norm) <= 1) return x.raw
     }
+  }
+  return null
+}
+
+/** #1456 review round 4: parse the router's serialized pair ("row:<n>|label:<text>")
+ *  back into {row, label}. Returns null for a plain transcript (the card
+ *  then resolves it itself through resolveRoundHit). */
+export function parseRoundPair(s: string): { row: number; label: string } | null {
+  const m = /^row:(\d+)\|label:(.*)$/.exec(s)
+  if (!m) return null
+  const row = Number(m[1])
+  if (!Number.isInteger(row) || row < 0) return null
+  return { row, label: m[2] }
+}
+
+/** #1456 review round 4: resolve a dictated transcript to a ROW + LABEL
+ *  pair for a round card. Two passes:
+ *  - the prefixed pass ("question — label"): the question prefix up to
+ *    the FIRST em dash names the row, so a shared label pins its row
+ *    exactly and a question that CONTAINS " — " never breaks a split;
+ *  - the bare pass ("Myself"): pins the row only when the label is unique
+ *    across the round - a shared label is ambiguous and resolves to null.
+ *  Returns null when the transcript is not a clean pick; the caller
+ *  decides between staging it as free text or refusing to approve. */
+export function resolveRoundHit(
+  text: string,
+  rows: Array<{ question: string; options: Array<{ label: string; description?: string }> }>,
+): { row: number; label: string } | null {
+  const allLabels = rows.flatMap((q) => q.options.map((o) => `${q.question} — ${o.label}`))
+  const prefixed = matchOptionLabel(text, allLabels)
+  if (typeof prefixed === 'string' && prefixed.includes(' — ')) {
+    // #1456 review round 4: split at the LAST em dash - a question that
+    // CONTAINS " — " would break the first-dash split (the label half
+    // would carry the rest of the question).
+    const sep = prefixed.lastIndexOf(' — ')
+    const qPrefix = prefixed.slice(0, sep)
+    const label = prefixed.slice(sep + 3)
+    const idx = rows.findIndex(
+      (q) => q.question === qPrefix && q.options.some((o) => o.label === label),
+    )
+    if (idx >= 0) return { row: idx, label }
+  }
+  const allBare = rows.flatMap((q) => q.options.map((o) => o.label))
+  const bare = matchOptionLabel(text, allBare)
+  if (typeof bare === 'string') {
+    const hits = rows
+      .map((q, i) => (q.options.some((o) => o.label === bare) ? i : -1))
+      .filter((i) => i >= 0)
+    if (hits.length === 1) return { row: hits[0], label: bare }
   }
   return null
 }
@@ -490,6 +548,15 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
   // index), not card-wide - a draft typed under question 1 must not
   // follow focus to question 2 and get Set onto the wrong row.
   const [customFor, setCustomFor] = useState<Map<number, string>>(new Map())
+  // #1456 review round 4: the router's resolved PAIR (row index + label)
+  // for the voice answer it dispatched - the card pins the row DIRECTLY
+  // from it and never re-matches the transcript. Cleared whenever the
+  // user edits that row by hand (the pin is stale then).
+  const [roundPin, setRoundPin] = useState<{ row: number; label: string } | null>(null)
+  // #1456 review round 4: an ambiguous shared bare label sets this - the
+  // round refuses to approve until the user disambiguates (a hand pick,
+  // a prefixed dictation, or a typed answer clears it).
+  const [ambiguousFor, setAmbiguousFor] = useState<string | null>(null)
   const custom = openIdx !== null ? customFor.get(openIdx) : undefined
 
   const changedCount = rows.reduce(
@@ -513,6 +580,20 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
         return
       }
     }
+    // #1456 review round 4: a pinned voice answer whose row still shows
+    // no pick means the round never resolved it - never approve past it.
+    if (roundPin !== null && picks[roundPin.row] === null) {
+      setErr(`"${roundPin.label}" needs a row - pick one or say the question and the answer`)
+      setOpenIdx(roundPin.row)
+      return
+    }
+    // #1456 review round 4: an ambiguous shared label was dictated - the
+    // round does not know which row it answered; refuse until the user
+    // disambiguates (the composer's Enter must not submit the picks).
+    if (ambiguousFor !== null) {
+      setErr(`"${ambiguousFor}" answers more than one question - say the question and the answer, or pick a row`)
+      return
+    }
     setErr(null)
     setSubmitting(true)
     const payload = JSON.stringify(
@@ -525,6 +606,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     sendAnswer(payload)
       .then(() => {
         setSubmitting(false)
+        setRoundPin(null)
         setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
       })
       .catch((e) => {
@@ -532,6 +614,7 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
         // #1056 discipline: a 409 means the asking run is gone - retire.
         if (/^409\s*:/.test(msg)) {
           setSubmitting(false)
+          setRoundPin(null)
           setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
           return
         }
@@ -540,36 +623,25 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
       })
   }
 
-  // Voice: a dictated answer routes to the row whose labels match
-  // ("question — label" prefixed labels are unique across the round, the
-  // same shape the PTT router dispatches); a transcript matching nothing
-  // stages into the free text (same forgiving matcher as the
-  // single-question card).
+  // Voice: the router resolves the transcript to a ROW + LABEL pair and
+  // dispatches the pair (#1456 review round 4); the card pins that pair
+  // directly - no re-matching in the card (an em-dash question or an
+  // apostrophe in either text can never break a split). A transcript
+  // that matched nothing stages into row 0's free-text draft.
   useVoiceAnswer('yaah-answer-ask', pending.callId, submitting, (ans) => {
-    const allLabels = rows.flatMap((q) =>
-      q.options.map((o) => `${q.question} — ${o.label}`),
-    )
-    const picked = matchOptionLabel(ans, allLabels)
-    if (typeof picked === 'string' && picked.includes(' — ')) {
-      // #1456 review round 3: a prefixed hit carries its row identity -
-      // the prefix up to the FIRST em dash is the question, the rest is
-      // the label. Trust that pair: re-finding the row by bare label
-      // collapsed shared labels (Yes/No repeats) to the first row.
-      const sep = picked.indexOf(' — ')
-      const qPrefix = picked.slice(0, sep)
-      const label = picked.slice(sep + 3)
-      const idx = rows.findIndex((q) =>
-        q.question === qPrefix && q.options.some((o) => o.label === label),
-      )
-      if (idx >= 0) {
-        setPicks((prev) => prev.map((p, i) => (i === idx ? label : p)))
-        setOpenIdx(idx)
-        return
-      }
+    const pair = parseRoundPair(ans) ?? resolveRoundHit(ans, rows)
+    if (pair) {
+      setRoundPin(pair)
+      setAmbiguousFor(null)
+      setPicks((prev) => prev.map((p, i) => (i === pair.row ? pair.label : p)))
+      setCustomFor((prev) => { const m = new Map(prev); m.delete(pair.row); return m })
+      setOpenIdx(pair.row)
+      return
     }
     // Unmatched transcript: stage into row 0's draft (the voice
     // answer carries no row identity; the user sees it under the
     // first row and can Set it there).
+    setRoundPin(null)
     setOpenIdx(0)
     setCustomFor((prev) => new Map(prev).set(0, ans))
   })
@@ -577,58 +649,38 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
   // #1456 review: a dictated transcript can only ever match ONE row,
   // so the card owns applying it (per-question drafts + the matched
   // pick), then reports back so the composer's Enter path can approve
-  // only once the card actually reflects the answer. Returns false
-  // when the transcript matched nothing - the caller must NOT approve
-  // then (the existing picks would submit in the transcript's place).
+  // only once the card actually reflects the answer. Returns false when
+  // the transcript is NOT a resolved pick (no match, or a shared label
+  // that names more than one row) - the caller must NOT approve then:
+  // the existing picks would submit in the transcript's place.
   const applyDictated = (text: string): boolean => {
-    const allLabels = rows.flatMap((q) =>
-      q.options.map((o) => `${q.question} — ${o.label}`),
-    )
-    // #1456 review round 3: match in two passes. The prefixed pass
-    // carries the row identity (question prefix up to the FIRST em dash
-    // + label) - a shared label on two rows pins the row exactly. The
-    // bare-label pass catches transcripts that say only the label
-    // ("Myself"), which the prefixed pass never matches; it pins the
-    // row only when the label is unique across the round.
-    const prefixed = matchOptionLabel(text, allLabels)
-    if (typeof prefixed === 'string' && prefixed.includes(' — ')) {
-      const sep = prefixed.indexOf(' — ')
-      const label = prefixed.slice(sep + 3)
-      const idx = rows.findIndex((q) =>
-        q.question === prefixed.slice(0, sep) && q.options.some((o) => o.label === label),
-      )
-      if (idx >= 0) {
-        setPicks((prev) => prev.map((p, i) => (i === idx ? label : p)))
-        setCustomFor((prev) => { const m = new Map(prev); m.delete(idx); return m })
-        setOpenIdx(idx)
-        return true
-      }
+    // #1456 review round 4: the router carries the matched PAIR as a row
+    // index + label (resolveRoundHit), so the card pins the row directly
+    // and never re-matches a transcript string.
+    const pair = parseRoundPair(text) ?? resolveRoundHit(text, rows)
+    if (pair) {
+      setRoundPin(pair)
+      setAmbiguousFor(null)
+      setPicks((prev) => prev.map((p, i) => (i === pair.row ? pair.label : p)))
+      setCustomFor((prev) => { const m = new Map(prev); m.delete(pair.row); return m })
+      setOpenIdx(pair.row)
+      return true
     }
-    const bare = matchOptionLabel(text, rows.flatMap((q) => q.options.map((o) => o.label)))
-    if (typeof bare === 'string') {
-      const hits = rows
-        .map((q, i) => (q.options.some((o) => o.label === bare) ? i : -1))
-        .filter((i) => i >= 0)
-      if (hits.length === 1) {
-        setPicks((prev) => prev.map((p, i) => (i === hits[0] ? bare : p)))
-        setCustomFor((prev) => { const m = new Map(prev); m.delete(hits[0]); return m })
-        setOpenIdx(hits[0])
-        return true
-      }
+    // A bare label that names MORE THAN ONE row is ambiguous: the round
+    // cannot know which row the user meant, so nothing is applied and
+    // the composer must not approve (#1456 review round 4 - staging it
+    // as row 1's draft would submit the existing picks as the answer).
+    const allBare = rows.flatMap((q) => q.options.map((o) => o.label))
+    const bare = matchOptionLabel(text, allBare)
+    if (typeof bare === 'string' && allBare.filter((l) => l === bare).length > 1) {
+      setErr(`"${bare}" answers more than one question - say the question and the answer, or pick a row`)
+      setAmbiguousFor(bare)
+      return false
     }
-    // Nothing matched cleanly (an ordinal phrase like "second" resolves
-    // to a label the row map cannot re-find, or a shared label is
-    // ambiguous): stage it as question 1's custom answer instead of
-    // dropping it.
-    const target = typeof prefixed === 'string'
-      ? (prefixed.includes(' — ') ? prefixed.slice(prefixed.indexOf(' — ') + 3) : prefixed)
-      : typeof bare === 'string' ? bare : null
-    if (target === null) return false
-    // Stage as question 1's custom draft: the transcript stays visible
-    // and the user can Set it on the right row.
-    setCustomFor((prev) => new Map(prev).set(0, target))
-    setOpenIdx(0)
-    return true
+    // Nothing matched: the transcript stays in the composer untouched
+    // and Enter does not approve (the composer keeps it visible so the
+    // user can edit it into an option label or a question).
+    return false
   }
 
   // The composer's Enter dispatches this while the round card is up
@@ -665,9 +717,11 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
     window.addEventListener('yaah-round-approve', onApprove)
     return () => window.removeEventListener('yaah-round-approve', onApprove)
     // approve closes over the current picks/rows; re-subscribing on
-    // every state change keeps the listener honest.
+    // every state change keeps the listener honest. ambiguousFor is in
+    // the deps too: the ambiguous dictation's guard must be live by the
+    // time the composer's approve arrives (#1456 review round 4).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending.callId, picks, rows, submitting])
+  }, [pending.callId, picks, rows, submitting, ambiguousFor])
 
   return (
     <ApprovalCardShell
@@ -734,6 +788,10 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                       onClick={() => {
                         setPicks((prev) => prev.map((p, k) => (k === i ? o.label : p)))
                         setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
+                        // #1456 review round 4: a hand pick supersedes the voice pin
+                        // and resolves any ambiguous dictation.
+                        setRoundPin((pin) => (pin && pin.row === i ? null : pin))
+                        setAmbiguousFor(null)
                       }}
                     />
                   ))}
@@ -768,6 +826,10 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                             e.preventDefault()
                             setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
                             setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
+                            // #1456 review round 4: a hand-set answer supersedes the voice pin
+                            // and resolves any ambiguous dictation.
+                            setRoundPin((pin) => (pin && pin.row === i ? null : pin))
+                            setAmbiguousFor(null)
                           }
                         }}
                       />
@@ -777,6 +839,10 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
                         onClick={() => {
                           setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
                           setCustomFor((prev) => { const m = new Map(prev); m.delete(i); return m })
+                          // #1456 review round 4: a hand-set answer supersedes the voice pin
+                          // and resolves any ambiguous dictation.
+                          setRoundPin((pin) => (pin && pin.row === i ? null : pin))
+                          setAmbiguousFor(null)
                         }}
                       >
                         Set
@@ -790,9 +856,13 @@ export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; re
         })}
         <div className="lg-round-footer">
           <span className="lg-round-hint">
-            {changedCount > 0
-              ? `${changedCount} of ${rows.length} changed · enter = approve round`
-              : `enter = approve round`}
+            {/* #1456 review round 4: the pinned voice answer names the row
+                it waits on, so an unresolved dictation is visible, not silent. */}
+            {roundPin !== null && picks[roundPin.row] === null
+              ? `voice: "${roundPin.label}" needs a row - pick one or say the question and the answer`
+              : changedCount > 0
+                ? `${changedCount} of ${rows.length} changed · enter = approve round`
+                : `enter = approve round`}
           </span>
           {/* Enter approves the round while the card is up, even with the
               focus in the composer or an option row (the mockup's contract:
@@ -11440,10 +11510,10 @@ export function Composer({
       if (roundAwaited.current !== requestId || requestId === 0) return
       roundAwaited.current = null
       if (!applied) {
-        // #1456 review: the unmatched transcript stays visible in the
-        // composer (the user can edit it into an option label) - the
-        // hint only says why Enter did not approve.
-        pushReject('That transcript matches no question on the round card - Enter left it in the composer; pick a row or say an option label')
+        // #1456 review round 4: the card owns the user-facing message
+        // (an ambiguous shared label explains itself on the card and in
+        // the footer); the composer adds no toast - the transcript stays
+        // in the composer and nothing is submitted.
         return
       }
       // The card re-rendered with the answer applied; approve after the
@@ -11738,25 +11808,34 @@ export function Composer({
         // across the round); a transcript matching nothing stages into
         // the card's free text through the same event.
         if (q.round && q.round.length > 0) {
-          const allLabels = q.round.flatMap((rq) =>
-            rq.options.map((o) => `${rq.question} — ${o.label}`),
-          )
-          const picked = matchOptionLabel(text, allLabels, language)
-          if (picked === false) {
-            clearOrphanedDraftPin()
-            pushReject(
-              `Heard "${text.trim().slice(0, 40)}" — dictated in a different language than the options; use one of the labels or Something else…`,
+          // #1456 review round 4: the router resolves the transcript to a
+          // ROW + LABEL pair (resolveRoundHit) and dispatches the PAIR as
+          // an object; the card pins the row directly - no re-matching in
+          // the card, so an em-dash question or an apostrophe can never
+          // break a split. An ambiguous shared bare label resolves to no
+          // pair, and the transcript stages as free text on the card.
+          const hit = resolveRoundHit(text, q.round)
+          if (!hit) {
+            // Language gate (the matcher's own rejection) or no clean
+            // pair: keep the free-text staging path below.
+            const allLabels = q.round.flatMap((rq) =>
+              rq.options.map((o) => `${rq.question} — ${o.label}`),
             )
-            return
+            const picked = matchOptionLabel(text, allLabels, language)
+            if (picked === false) {
+              clearOrphanedDraftPin()
+              pushReject(
+                `Heard "${text.trim().slice(0, 40)}" — dictated in a different language than the options; use one of the labels or Something else…`,
+              )
+              return
+            }
           }
           clearOrphanedDraftPin()
-          // #1456 review round 3: carry the matched PAIR (question +
-          // label), not a bare label the card would re-find by row
-          // scan - a shared label (Yes/No repeats) collapsed to the
-          // first matching row. The card trusts the pair directly.
           window.dispatchEvent(
             new CustomEvent('yaah-answer-ask', {
-              detail: { callId: q.callId, answer: picked ?? text.trim() },
+              detail: hit
+                ? { callId: q.callId, roundHit: hit }
+                : { callId: q.callId, answer: text.trim() },
             }),
           )
           return

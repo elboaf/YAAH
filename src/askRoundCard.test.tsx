@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import React from 'react'
 import { useAgent, tapeQuestionAction, normalizeRoundQuestions, resolveRecommended } from './store'
-import { AskRoundCard, matchOptionLabel } from './components'
+import { AskRoundCard, matchOptionLabel, resolveRoundHit } from './components'
 
 const fetchMock = vi.fn()
 
@@ -277,6 +277,51 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
       { question: 'Test on the VM harness?', answer: 'VM harness', changed: false },
       { question: 'Commit directly?', answer: 'No', changed: false },
     ])
+  })
+
+  // #1456 review round 4: the router carries a resolved {row, label} pair;
+  // an ambiguous shared bare label never applies and never approves.
+  it('resolveRoundHit: the apostrophe question routes "the fourth one" to the right row', () => {
+    const rows = [
+      { question: "Owner's choice?", options: [{ label: 'Yes' }, { label: 'No' }] },
+      { question: 'Push after commit?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    ]
+    // The bot's exact scenario: "the fourth one" resolves through the
+    // ROUTER's prefixed labels to row 1's second option ("No"); the card
+    // pins that pair directly - the apostrophe never enters a split.
+    expect(resolveRoundHit('the fourth one', rows)).toEqual({ row: 1, label: 'No' })
+  })
+
+  it('resolveRoundHit: a question containing an em dash still pins its row', () => {
+    const rows = [
+      { question: 'Test — the harness?', options: [{ label: 'VM harness' }, { label: 'Myself' }] },
+      { question: 'Commit directly?', options: [{ label: 'Myself' }, { label: 'Other' }] },
+    ]
+    // The label "Myself" is shared; only the prefixed pass pins it. The
+    // question itself contains " — ", which the old split would have
+    // cut at the wrong dash.
+    expect(resolveRoundHit('Test — the harness? — Myself', rows)).toEqual({ row: 0, label: 'Myself' })
+  })
+
+  it('a shared bare label ("No") reports applied=false: no pick, no approve, and the card explains', async () => {
+    setup()
+    render(<AskRoundCard pending={SHARED} />)
+    const dictated = onceDictated()
+    window.dispatchEvent(new CustomEvent('yaah-round-dictate', {
+      detail: { callId: 'r2', text: 'No', requestId: 20 },
+    }))
+    // The bare "No" answers BOTH rows - the round cannot know which was
+    // meant, so nothing applies and the composer must not approve.
+    expect(await dictated).toBe(false)
+    // The card explains on its own surface (err line / footer hint).
+    await waitFor(() => expect(screen.getByText(/answers more than one question/)).toBeTruthy())
+    expect(screen.queryByText('picked')).toBeNull()
+    expect(fetchMock).not.toHaveBeenCalled()
+    // Even a manual approve after the ambiguous dictation must not
+    // submit: the unpicked pin blocks the approve (safety net).
+    window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r2' } }))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })
 

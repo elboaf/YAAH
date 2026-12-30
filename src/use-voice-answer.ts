@@ -12,13 +12,19 @@ export function useVoiceAnswer(
 ) {
   useEffect(() => {
     const onVoiceAnswer = (e: Event) => {
-      // #1456 review round 3: the round router carries the matched
-      // PAIR inside the answer string ("question — label"); the old
-      // roundIdx detail is gone - the card resolves the pair directly.
-      const d = ((e as CustomEvent<{ callId: string; answer: string }>).detail ?? {}) as {
-        callId?: string; answer?: string
+      // #1456 review round 4: the round router may carry the resolved
+      // PAIR as an object (roundHit: {row, label}) instead of a bare
+      // answer string; the callback receives the pair serialized as
+      // "row:<n>|label:<text>" so the card can pin the row directly.
+      const d = ((e as CustomEvent<{ callId: string; answer?: string; roundHit?: { row: number; label: string } }>).detail ?? {}) as {
+        callId?: string; answer?: string; roundHit?: { row: number; label: string }
       }
-      if (d.callId !== callId || !d.answer || submitting) return
+      if (d.callId !== callId || submitting) return
+      if (d.roundHit) {
+        onAnswer(`row:${d.roundHit.row}|label:${d.roundHit.label}`)
+        return
+      }
+      if (!d.answer) return
       onAnswer(d.answer)
     }
     window.addEventListener(event, onVoiceAnswer)
