@@ -51,7 +51,10 @@ async def test_split_stamped_items_go_server_side(monkeypatch):
                        "effort": None, "subagent_scope": "",
                        # #1441: the consuming turn's posture rides the
                        # notice fire (an interactive drain: False).
-                       "scheduled": False})], calls
+                       "scheduled": False,
+                       # #1333 review round 4: a plain notice batch
+                       # carries no peer sender meta.
+                       "user_meta": None})], calls
 
 
 @pytest.mark.asyncio

@@ -2366,6 +2366,20 @@ def steer_agent(conversation_id: int) -> bool:
     return True
 
 
+def _server_batch_user_meta(items: list[dict]) -> dict | None:
+    """The ``user_meta`` for a server-side hand-off batch (#1333 review
+    round 4): a batch that is ONE sender's peer notes carries that sender's
+    identity, so the follow-up turn persists the labeled row. A mixed or
+    plain batch returns None -- ``_followup_turn`` derives the meta from the
+    items themselves (the first item's peer stamp), which stays correct."""
+    pns = [it.get("peer_note") for it in items
+           if isinstance(it.get("peer_note"), dict)]
+    if pns and len(pns) == len(items) and all(
+            p == pns[0] for p in pns):
+        return {"peer_note": dict(pns[0])}
+    return None
+
+
 def _handoff_end_items(
     conversation_id: int,
     *,
@@ -2461,8 +2475,22 @@ def _handoff_end_items(
                 _message_queues.setdefault(conversation_id, []).extend(held)
                 items = [it for it in items if it not in held]
     stamped = [it for it in items if it.get("run_generation") is not None]
-    plain = [it for it in items if it.get("run_generation") is None]
-    if stamped:
+    # #1333 review round 4 (CodeRabbit, MAJOR): a peer-note queue item
+    # carries NO generation stamp, so the stamped/plain split used to
+    # classify it PLAIN -- the client's queued_autosend resend carries no
+    # peer metadata (postAgentTurn posts text/images/skills only), and the
+    # note would persist as ordinary owner input, losing the sender frame
+    # and chip. Peer notes join the SERVER-side continuation instead: same
+    # hold-then-flush discipline as the notices (the item is metadata, not
+    # the owner's words, and must never round-trip the client).
+    peer = [it for it in items
+            if it.get("run_generation") is None
+            and isinstance(it.get("peer_note"), dict)]
+    server = stamped + peer
+    plain = [it for it in items
+             if it.get("run_generation") is None
+             and not isinstance(it.get("peer_note"), dict)]
+    if server:
         from backend.agent import detached as _detached
 
         # Review round: when the OWNING run drains at its end, it still
@@ -2478,12 +2506,12 @@ def _handoff_end_items(
         # run-ended path -- no run holds the claim) fires directly, the
         # old immediate behavior.
         if fire_after_release:
-            _pending_notices.setdefault(conversation_id, []).extend(stamped)
+            _pending_notices.setdefault(conversation_id, []).extend(server)
         else:
             try:
                 _detached.deliver_notices(
                     conversation_id,
-                    stamped,
+                    server,
                     workspace=workspace,
                     model=model_override,
                     effort=effort_override,
@@ -2492,18 +2520,22 @@ def _handoff_end_items(
                     # notice fire -- an unattended fire never persists
                     # another unattended run's notice as its input.
                     scheduled=scheduled,
+                    # #1333: the batch's sender identity (when every
+                    # server item is one peer note) rides through, so the
+                    # follow-up persists the labeled row.
+                    user_meta=_server_batch_user_meta(server),
                 )
-            except Exception:  # noqa: BLE001 - a failed split must not lose the notices
+            except Exception:  # noqa: BLE001 - a failed split must not lose the items
                 log.exception(
                     "server-side notice continuation for %s failed; re-queueing",
                     conversation_id,
                 )
-                # #1151: re-queue ONLY the stamped notices. The plain items
+                # #1151: re-queue ONLY the server items. The plain items
                 # were already drained and are returned below for the client
                 # hand-off -- re-queueing them as well would double-deliver
                 # them (the client sends them as a fresh turn AND the next
                 # boundary drain persists the re-queued copy).
-                _detached._requeue_items(conversation_id, stamped)
+                _detached._requeue_items(conversation_id, server)
     # #1229 review round 6: server-side custody for the plain hand-off.
     # The queue is drained and the items ride ONLY the hub frame - a
     # client that misses that frame (ws-only drop) can no longer
@@ -2598,6 +2630,9 @@ def _flush_pending_notices(conversation_id: int, *, workspace: str,
             model=model,
             effort=effort,
             subagent_scope=subagent_scope,
+            # #1333 review round 4: a held peer-note batch carries its
+            # sender identity into the follow-up turn.
+            user_meta=_server_batch_user_meta(held),
             # #1441: the consuming turn's posture rides the flush too.
             scheduled=scheduled,
         )

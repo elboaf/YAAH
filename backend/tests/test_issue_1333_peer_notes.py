@@ -42,10 +42,13 @@ def _clean_peer_state():
 @pytest.fixture(autouse=True)
 async def _drain_detached_fires():
     """Every test's leaves may include detached fire tasks (an idle
-    receiver's follow-up hand). A fire's aiosqlite thread settles on the
-    test's event loop; a task left unfinished when the loop closes warns
-    (PytestUnhandledThreadException). Drain whatever is left HERE - still
-    inside this test's loop - so no thread ever outlives it."""
+    receiver's follow-up hand) and the queued peer note's
+    finalization-window rescue watcher (#1333 review round 4 - the
+    watcher is registered in the same set). A fire's aiosqlite thread
+    settles on the test's event loop; a task left unfinished when the
+    loop closes warns (PytestUnhandledThreadException). Drain whatever
+    is left HERE - still inside this test's loop - so no thread ever
+    outlives it."""
     yield
     tasks = [t for t in detached._run_tasks if not t.done()]
     if tasks:
@@ -344,9 +347,16 @@ async def test_cross_workspace_bidirectional_delivers():
 # ------------------------------------------------- delivery paths
 
 @pytest.mark.asyncio
-async def test_send_to_running_peer_queues_labeled_item():
+async def test_send_to_running_peer_queues_labeled_item(monkeypatch):
     """A note to a RUNNING peer queues one labeled item at its next step
     boundary - the in-flight tool call is never interrupted."""
+    # The finalization-window rescue (#1333 review round 4) is armed by
+    # the queued branch. NEUTER it here: this test asserts the QUEUED
+    # shape, and a real rescue poll (receiver now idle) would claim the
+    # item and fire a detached turn - racing this test's own assertions
+    # and leaking an aiosqlite thread past the loop close. POLLS=0 arms
+    # no polling at all; the rescue's own tests below cover the behavior.
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
     sender = await create_conversation("busy-sender", workspace=WS_A)
     peer = await create_conversation("busy-peer", workspace=WS_A)
     loop._running_convs.add(peer)
@@ -369,11 +379,158 @@ async def test_send_to_running_peer_queues_labeled_item():
 
 
 @pytest.mark.asyncio
-async def test_protocol_boundary_inject_labeled_row(patch_model):
+async def test_queued_note_never_round_trips_the_client():
+    """Review round 4 (CodeRabbit, MAJOR): a peer-note queue item carries
+    no generation stamp, so the run-end split must NOT classify it plain -
+    the client's queued_autosend resend carries no peer metadata. It joins
+    the server-side continuation instead, and the returned plain hand-off
+    holds nothing."""
+    cid = 9101
+    loop._message_queues.pop(cid, None)
+    loop._pending_notices.pop(cid, None)
+    loop.enqueue_message(cid, "plain owner text")
+    loop.enqueue_message(cid, "[peer note from 'x'] hello", peer_note={
+        "sender_conv_id": 42, "sender_name": "x",
+    })
+    try:
+        plain = loop._handoff_end_items(cid, workspace=WS_A,
+                                        fire_after_release=True)
+        # The plain owner message keeps the client hand-off; the peer note
+        # does NOT ride it (no metadata would survive the resend) - it is
+        # held for the post-release server flush.
+        assert [it["text"] for it in plain] == ["plain owner text"]
+        assert not any(isinstance(it.get("peer_note"), dict) for it in plain)
+        assert len(loop._pending_notices.get(cid, [])) == 1
+    finally:
+        loop._message_queues.pop(cid, None)
+        loop._pending_notices.pop(cid, None)
+
+
+@pytest.mark.asyncio
+async def test_held_peer_batch_flushes_with_sender_meta(monkeypatch):
+    """The owned-drain hold flushes a peer-note batch AFTER the claim
+    release, carrying the sender identity as user_meta (the labeled row
+    survives the server continuation)."""
+    calls: list = []
+
+    def _fake_deliver(cid, items, **kw):
+        calls.append((cid, [it["text"] for it in items], kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    cid = 9102
+    loop._message_queues.pop(cid, None)
+    loop._pending_notices.pop(cid, None)
+    loop.enqueue_message(cid, "[peer note from 'x'] hello", peer_note={
+        "sender_conv_id": 42, "sender_name": "x",
+    })
+    try:
+        loop._handoff_end_items(cid, workspace=WS_A, fire_after_release=True)
+        # The item is held for the post-release flush, not fired now.
+        assert calls == []
+        loop._flush_pending_notices(cid, workspace=WS_A)
+    finally:
+        loop._message_queues.pop(cid, None)
+        loop._pending_notices.pop(cid, None)
+    assert len(calls) == 1
+    got_cid, texts, kw = calls[0]
+    assert got_cid == cid and texts == ["[peer note from 'x'] hello"]
+    assert kw["user_meta"] == {"peer_note": {
+        "sender_conv_id": 42, "sender_name": "x",
+    }}
+
+
+@pytest.mark.asyncio
+async def test_peer_rescue_fires_when_receiver_goes_idle(monkeypatch):
+    """Review round 4 (CodeRabbit, MAJOR): a note queued while the receiver
+    runs may never be drained (its last drain passed). The bounded rescue
+    claims the item back once the receiver is idle and fires the labeled
+    follow-up; a drain that wins the race keeps the rescue silent."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 5)
+    fired: list = []
+
+    def _fake_deliver(cid, items, **kw):
+        fired.append((cid, items, kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    cid = 9103
+    loop._message_queues.pop(cid, None)
+    item = loop.enqueue_message(cid, "[peer note from 'x'] hello", peer_note={
+        "sender_conv_id": 42, "sender_name": "x",
+    })
+    try:
+        tools._schedule_peer_rescue(
+            cid, int(item["id"]), item["text"],
+            sender_id=42, sender_name="x",
+        )
+        # The receiver goes idle: the rescue claims the item and fires.
+        for _ in range(200):
+            if fired:
+                break
+            await asyncio.sleep(0.01)
+        # Drain the watcher task inside THIS loop.
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop._message_queues.pop(cid, None)
+    assert fired, "the rescue must deliver the stranded note"
+    got_cid, items, kw = fired[0]
+    assert got_cid == cid
+    assert items[0]["peer_note"] == {"sender_conv_id": 42,
+                                     "sender_name": "x"}
+    assert kw["user_meta"] == {"peer_note": {
+        "sender_conv_id": 42, "sender_name": "x",
+    }}
+    # The rescue consumed the queue entry (no duplicate delivery).
+    assert loop.queue_items(cid) == []
+
+
+@pytest.mark.asyncio
+async def test_peer_rescue_silent_when_a_drain_wins(monkeypatch):
+    """The race's other side: a running turn drains the queue before the
+    rescue polls - remove_queued returns False and nothing fires twice."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 5)
+    fired: list = []
+
+    def _fake_deliver(cid, items, **kw):
+        fired.append((cid, items, kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    cid = 9104
+    loop._message_queues.pop(cid, None)
+    item = loop.enqueue_message(cid, "[peer note from 'x'] hello", peer_note={
+        "sender_conv_id": 42, "sender_name": "x",
+    })
+    try:
+        tools._schedule_peer_rescue(
+            cid, int(item["id"]), item["text"],
+            sender_id=42, sender_name="x",
+        )
+        # A boundary drain takes the item first (the receiver runs).
+        assert loop.remove_queued(cid, int(item["id"])) is True
+        await asyncio.sleep(0.1)  # several rescue polls pass
+        # Drain the watcher task inside THIS loop.
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop._message_queues.pop(cid, None)
+    assert fired == []
+
+
+@pytest.mark.asyncio
+async def test_protocol_boundary_inject_labeled_row(patch_model, monkeypatch):
     """Protocol-level: send -> boundary inject -> labeled transcript row,
     in-process, no network. The queued peer note drains at the receiver's
     next step boundary: announced as user_injected carrying the peer_note
     stamp, persisted as a row with the labeled meta."""
+    # The receiver RUNS here, so send_note takes the queued branch and
+    # arms the finalization-window rescue (#1333 review round 4). The
+    # run's own drain delivers the note; the watcher is neutered (POLLS=0)
+    # so it can never wake after this test's loop closes.
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
     sender = await create_conversation("proto-sender", workspace=WS_A)
     peer = await create_conversation("proto-peer", workspace=WS_A)
 
@@ -455,11 +612,14 @@ def test_subagents_exclude_peer_tools():
 
 
 @pytest.mark.asyncio
-async def test_delete_receiver_drops_pending_notes():
+async def test_delete_receiver_drops_pending_notes(monkeypatch):
     """Deleting the receiver conversation drops its pending queued notes
     (the existing queue-cleanup path, #1361). The receiver is marked
     RUNNING so the note takes the queue path (the busy shape); an idle
     receiver's item leaves custody into the follow-up fire instead."""
+    # The queued branch arms the finalization-window rescue; neuter the
+    # watcher (POLLS=0) so it never wakes after this test's loop closes.
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
     sender = await create_conversation("del-sender", workspace=WS_A)
     peer = await create_conversation("del-peer", workspace=WS_A)
     loop._running_convs.add(peer)

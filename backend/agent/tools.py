@@ -1794,6 +1794,58 @@ def _peer_burst_release(sender_id: int, stamp: float) -> None:
         stamps.remove(stamp)
 
 
+# #1333 review round 4: the finalization-window rescue for QUEUED peer
+# notes. Same poll shape as detached's notice rescue: a note queued while
+# the receiver runs may sit in a queue no drain ever reaches (the run's
+# last drain passed before the enqueue). Once the receiver is idle again
+# the rescue claims the item back and delivers it as the labeled
+# follow-up; a boundary drain that wins the race makes it silent.
+_PEER_RESCUE_POLL_SECONDS = 2.0
+_PEER_RESCUE_POLLS = 15
+
+
+def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
+                          *, sender_id: int, sender_name: str,
+                          workspace: str = "") -> None:
+    """Watch a queued peer note through the receiver's finalization window
+    (the #1333 review round 4 twin of detached's ``_schedule_queue_rescue``).
+    Best-effort: any failure only strands the note to a later run's
+    boundary drain -- the state it was in before this rescue existed."""
+    from backend.agent import detached as detached_mod
+
+    if _PEER_RESCUE_POLLS <= 0:
+        return  # tests neuter the watcher here; production polls >= 1
+
+    async def _rescue() -> None:
+        from backend.agent import loop as loop_mod
+
+        try:
+            for _ in range(_PEER_RESCUE_POLLS):
+                await asyncio.sleep(_PEER_RESCUE_POLL_SECONDS)
+                if loop_mod.agent_is_running(conversation_id):
+                    continue  # still running: a boundary drain takes it
+                # Taken by a consumer (a boundary drain, or the run-end
+                # split's server hand-off)? Deliver -- stay silent.
+                if not loop_mod.remove_queued(conversation_id, item_id):
+                    return
+                pn = {"sender_conv_id": int(sender_id),
+                      "sender_name": sender_name}
+                item = {"id": item_id, "text": text, "peer_note": pn}
+                detached_mod.deliver_notices(
+                    conversation_id, [item],
+                    workspace=workspace,
+                    user_meta={"peer_note": dict(pn)},
+                )
+                return
+        except Exception:  # the rescue must not kill the watcher
+            logging.getLogger(__name__).exception(
+                "peer-note queue rescue on %s failed", conversation_id)
+
+    task = asyncio.create_task(_rescue())
+    detached_mod._run_tasks.add(task)
+    task.add_done_callback(detached_mod._run_tasks.discard)
+
+
 def _peer_note_header(sender_name: str, sender_id: int | None) -> str:
     """The one-line header naming the sender, shared by the queue text and
     the follow-up prompt so both delivery shapes carry the same label."""
@@ -2186,6 +2238,20 @@ def _deliver_peer_note_sync(
                 "sender_name": sender_name,
             },
         )
+        # #1333 review round 4 (CodeRabbit, MAJOR): the receiver may have
+        # passed its final queue drain already (the finalization window --
+        # file-change accounting and touch_updated_at sit between the last
+        # drain and the claim release). The queued item has no generation
+        # stamp, so the run-end split hands it server-side, but if the run
+        # ends before ANY drain it would strand until an unrelated run.
+        # The bounded rescue (the #1112 watcher's peer twin) claims the
+        # item back once the receiver goes idle and fires it. A running
+        # turn that drains the queue wins the race (remove_queued returns
+        # False) and the rescue stays silent.
+        _schedule_peer_rescue(
+            target_id, int(item["id"]), f"{header}\n{text}",
+            sender_id=int(sender_id), sender_name=sender_name,
+        )
         return {
             "delivered": True,
             "mode": "queued",
@@ -2237,11 +2303,19 @@ async def _deliver_peer_note(
 
     header = _peer_note_header(sender_name, sender_id)
     if loop_mod.agent_is_running(target_id):
-        loop_mod.enqueue_message(
+        item = loop_mod.enqueue_message(
             target_id, f"{header}\n{text}", peer_note={
                 "sender_conv_id": int(sender_id),
                 "sender_name": sender_name,
             },
+        )
+        # #1333 review round 4: the same finalization-window rescue as the
+        # same-workspace queued branch (the target workspace rides the
+        # rescue's follow-up fire).
+        _schedule_peer_rescue(
+            target_id, int(item["id"]), f"{header}\n{text}",
+            sender_id=int(sender_id), sender_name=sender_name,
+            workspace=target_ws or "",
         )
         return {
             "delivered": True,
