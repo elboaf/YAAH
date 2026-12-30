@@ -215,6 +215,26 @@ describe('BoardView (#1462)', () => {
       expect(apiMocks.getBoard).toHaveBeenCalledTimes(2))
     expect((box as HTMLTextAreaElement).value).toBe('draft B')
   })
+  it('an edit while the post is pending survives even a newline-only change (#1462 review)', async () => {
+    apiMocks.getBoard.mockResolvedValue({ entries: [], count: 0 })
+    let resolvePost: (v: unknown) => void = () => {}
+    apiMocks.postBoard.mockImplementation(
+      () => new Promise((res) => { resolvePost = res }))
+    render(<BoardView workspace={WS} onClose={() => {}} />)
+    await waitFor(() => expect(apiMocks.getBoard).toHaveBeenCalled())
+    const box = screen.getByLabelText('Post to the agent board')
+    fireEvent.change(box, { target: { value: 'draft A' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Post$/ }))
+    await waitFor(() => expect(apiMocks.postBoard).toHaveBeenCalled())
+    // A newline-only edit while the post is pending: d.trim() still
+    // equals the submitted text, but the draft is no longer the exact
+    // string submitted - the user's edit must survive.
+    fireEvent.change(box, { target: { value: 'draft A\n' } })
+    resolvePost({ id: 1 })
+    await waitFor(() =>
+      expect(apiMocks.getBoard).toHaveBeenCalledTimes(2))
+    expect((box as HTMLTextAreaElement).value).toBe('draft A\n')
+  })
   it('Back to chat closes the view', async () => {
     apiMocks.getBoard.mockResolvedValue({ entries: [], count: 0 })
     const onClose = vi.fn()

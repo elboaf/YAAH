@@ -107,12 +107,15 @@ export function BoardView({
   const submit = async () => {
     const text = draft.trim()
     if (!text || posting) return
+    const submitted = draft
     setPosting(true)
     try {
       await postBoard(workspace, text)
-      // #1462 review: clear ONLY the submitted draft - text the user
-      // typed while the post was pending stays in the box.
-      setDraft((d) => (d.trim() === text ? '' : d))
+      // #1462 review: clear ONLY the submitted draft, compared against
+      // the EXACT string submitted - any edit while the post was
+      // pending (even appending a newline, which a trimmed comparison
+      // would miss) keeps the user's text in the box.
+      setDraft((d) => (d === submitted ? '' : d))
       // #1462 review: refresh() reports its own outcome and clears the
       // error on success; a failed read keeps its error visible instead
       // of being masked by an unconditional setError(null).

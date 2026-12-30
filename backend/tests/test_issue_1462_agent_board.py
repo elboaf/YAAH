@@ -285,8 +285,23 @@ def test_board_prose_not_advertised_for_remote_workspace(monkeypatch):
     from backend.agent import loop, remote
 
     namespaced = "remote:desktop:C:\\ws\\alpha"
+
+    class _FakeHost:
+        host_id = "desktop"
+        windows = False
+
+        def env_line(self, workspace):
+            return "env: fake remote host"
+
+    # parse_ns mirrors the real contract: (host_id, raw path) for a
+    # "remote:" workspace, None otherwise.
     monkeypatch.setattr(remote, "parse_ns", lambda ws: (
-        namespaced if ws == namespaced else None))
+        ("desktop", "C:\\ws\\alpha") if ws == namespaced else None))
+    monkeypatch.setattr(remote, "remote_for_workspace", lambda ws: (
+        _FakeHost() if remote.parse_ns(ws) is not None else None))
+    # The legacy active connection is off: the namespaced case must not
+    # depend on any ambient remote state.
+    monkeypatch.setattr(remote, "get_remote", lambda host_id=None: None)
     prompt = loop._default_system_prompt(namespaced)
     # The tool-list prose drops both; the sub-agent index's exclusion
     # clause still names them (sub-agents never get them either).
@@ -296,6 +311,36 @@ def test_board_prose_not_advertised_for_remote_workspace(monkeypatch):
     local = loop._default_system_prompt(WS)
     assert "read_board (the newest entries" in local
     assert "post_board (append one entry" in local
+
+
+def test_board_prose_not_advertised_for_legacy_remote(monkeypatch):
+    """#1462 review (round 2): get_schemas' remote_target covers BOTH
+    remote paths - a namespaced workspace AND the legacy active
+    connection. An unnamespaced workspace whose get_remote() resolves a
+    host executes remotely, so the prose must not advertise the board
+    tools there either."""
+    from backend.agent import loop, remote
+
+    class _FakeSession:
+        host_id = "host-a"
+        windows = False
+
+        def env_line(self, workspace):
+            return "env: fake remote host"
+
+    # Unnamespaced workspace + an active legacy connection: parse_ns
+    # stays None, but the resolved host is remote.
+    monkeypatch.setattr(remote, "parse_ns", lambda ws: None)
+    monkeypatch.setattr(
+        remote, "get_remote", lambda host_id=None: _FakeSession())
+    prompt = loop._default_system_prompt(WS)
+    assert "read_board (the newest entries" not in prompt
+    assert "post_board (append one entry" not in prompt
+    # No legacy connection -> the prose keeps both (local guard).
+    monkeypatch.setattr(remote, "get_remote", lambda host_id=None: None)
+    prompt = loop._default_system_prompt(WS)
+    assert "read_board (the newest entries" in prompt
+    assert "post_board (append one entry" in prompt
 
 
 async def test_run_claim_stamps_generation_real_helper():
@@ -337,6 +382,65 @@ async def test_run_claim_stamps_generation_real_helper():
     finally:
         loop._run_gen.pop(cid, None)
         loop._running_convs.discard(cid)
+
+
+async def test_run_claim_discards_generation_on_commit_failure(monkeypatch):
+    """#1462 review (round 2): a db.commit() failure inside the claim
+    helper must discard the generation stamp with the claim - otherwise
+    current_run_generation returns a generation for an UNCLAIMED
+    conversation and keys the per-run board post cap onto a run that
+    never started."""
+    from backend.agent import loop
+
+    cid = await create_conversation("Commit fail test", WS)
+    loop._running_convs.discard(cid)
+    loop._run_gen.pop(cid, None)
+
+    class _CommitFailDb:
+        def __init__(self):
+            self.in_transaction = False
+
+        async def execute(self, sql, *args, **kwargs):
+            sql_u = str(sql).upper()
+            if sql_u.startswith("BEGIN"):
+                self.in_transaction = True
+
+            class _Cursor:
+                async def fetchone(self):
+                    # sql_u is uppercased: match the lease table on its
+                    # uppercase name (no active lease -> None).
+                    if "REMOTE_EDIT_LEASES" in sql_u:
+                        return None
+                    return {"id": 1}  # the conversations row exists
+
+            return _Cursor()
+
+        async def rollback(self):
+            self.in_transaction = False
+
+        async def commit(self):
+            raise RuntimeError("commit boom")
+
+        async def close(self):
+            pass
+
+    async def _fake_get_db():
+        return _CommitFailDb()
+
+    monkeypatch.setattr(loop, "get_db", _fake_get_db)
+    with pytest.raises(RuntimeError, match="commit boom"):
+        await loop._try_begin_run_excluding_remote_lease(cid)
+    # The claim AND the generation are both discarded.
+    assert cid not in loop._running_convs
+    assert loop.current_run_generation(cid) is None
+    # The next real claim still stamps a fresh generation (the fake db
+    # is restored first - the failure path must not poison it).
+    monkeypatch.undo()
+    claimed = await loop._try_begin_run_excluding_remote_lease(cid)
+    assert claimed is True
+    assert isinstance(loop.current_run_generation(cid), int)
+    loop._run_gen.pop(cid, None)
+    loop._running_convs.discard(cid)
 
 
 async def test_board_count_new_count_scopes_workspace():
