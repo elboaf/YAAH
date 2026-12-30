@@ -76,6 +76,52 @@ class SettingsChunkBoundary extends React.Component<
 }
 
 /**
+ * Board-scoped boundary (#1462 review): same containment shape as
+ * SettingsChunkBoundary - a rejected BoardView import is contained to the
+ * board branch instead of reaching the root ErrorBoundary (which replaces
+ * the whole app with Reload-only). The failure screen's Back to chat
+ * closes the board; Reload stays for a fresh page session.
+ */
+class BoardChunkBoundary extends React.Component<
+  { children: React.ReactNode; onBackToChat: () => void },
+  { failed: boolean }
+> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  componentDidCatch(error: Error) {
+    console.error('[BoardChunkBoundary]', error)
+  }
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3">
+          <p className="text-xs text-red-400" role="alert">
+            Board failed to load — reload the app to try the board again.
+          </p>
+          <div className="flex gap-2">
+            <button
+              className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-600"
+              onClick={this.props.onBackToChat}
+            >
+              Back to chat
+            </button>
+            <button
+              className="rounded bg-orange-600 px-3 py-1.5 text-xs text-white hover:bg-orange-500"
+              onClick={() => window.location.reload()}
+            >
+              Reload
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+/**
  * Recovery banner: when any API call finds the backend unreachable, poll
  * /api/health until it answers again, then reload so every panel refetches
  * clean state. The banner never restarts the backend on its own (issue
@@ -455,13 +501,23 @@ function MainApp() {
   const [showBoard, setShowBoard] = useState(false)
   const boardWorkspace = useAgent((s) => s.workspace)
   const { refresh: refreshModels } = useModelList()
+  // #1462 review: the two page swaps are mutually exclusive - opening one
+  // clears the other, so closing a page always returns to chat (an
+  // uncleared flag made Settings open behind the board, then reveal
+  // itself when the board closed).
   useEffect(() => {
-    const open = () => setShowSettings(true)
+    const open = () => {
+      setShowBoard(false)
+      setShowSettings(true)
+    }
     window.addEventListener('settings-opened', open)
     return () => window.removeEventListener('settings-opened', open)
   }, [])
   useEffect(() => {
-    const open = () => setShowBoard(true)
+    const open = () => {
+      setShowSettings(false)
+      setShowBoard(true)
+    }
     window.addEventListener('board-opened', open)
     return () => window.removeEventListener('board-opened', open)
   }, [])
@@ -497,8 +553,10 @@ function MainApp() {
       <SmallScreenNav />
       {showBoard ? (
         /* #1462: the board column swap - same lazy-chunk shape as the
-           Settings branch (a rejected import is contained; the failure
-           screen's Back to chat unmounts it). */
+           Settings branch. #1462 review: the boundary now exists (the
+           comment claimed the containment; the code lacked it) - a
+           rejected import is contained to the board branch. */
+        <BoardChunkBoundary onBackToChat={() => setShowBoard(false)}>
         <Suspense
           fallback={
             <div className="flex flex-1 flex-col items-center justify-center gap-3">
@@ -514,11 +572,17 @@ function MainApp() {
             </div>
           }
         >
+          {/* #1462 review: keyed by workspace - a workspace switch gets a
+              fresh component lifetime, so the previous workspace's
+              entries and draft never cross into the new board (and a
+              retained draft cannot post to the wrong board). */}
           <BoardView
+            key={boardWorkspace ?? ''}
             workspace={boardWorkspace ?? ''}
             onClose={() => setShowBoard(false)}
           />
         </Suspense>
+        </BoardChunkBoundary>
       ) : showSettings ? (
         /* The boundary wraps ONLY the Settings branch: a rejected lazy
            import is contained to the Settings surface, and its failure

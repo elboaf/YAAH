@@ -65,18 +65,39 @@ describe('BoardTicker (#1462)', () => {
     expect(screen.getByText(/Nightly: fire done/)).toBeInTheDocument()
   })
 
-  it('amber dot + count while entries newer than the read mark exist', async () => {
+  it('amber dot + count from the backend new_count (#1462 review)', async () => {
+    // #1462 review: the unread count is the BACKEND's workspace-scoped
+    // new_count (ids are global autoincrements - the ticker no longer
+    // subtracts them). The poll passes the stored seen id as `since`.
+    localStorage.setItem(`yaah-board-seen:${WS}`, '4')
     apiMocks.getBoardCount.mockResolvedValue({
       count: 9,
-      new_count: 0,
+      new_count: 5,
       latest: entry({ id: 9 }),
     })
-    // No read mark stored yet: everything is unread.
     render(<BoardTicker workspace={WS} />)
-    await waitFor(() => expect(screen.getAllByText('9').length).toBeGreaterThan(0))
-    // No read mark: the newest entry is unread -> amber with the count.
+    await waitFor(() =>
+      expect(apiMocks.getBoardCount).toHaveBeenCalledWith(WS, 4))
     const btn = screen.getByRole('button', { name: /agent board/i })
-    expect(btn.getAttribute('aria-label')).toMatch(/9 new entries/)
+    expect(btn.getAttribute('aria-label')).toMatch(/5 new entries/)
+  })
+
+  it('a workspace switch clears the cached preview; click records no cross-workspace id (#1462 review)', async () => {
+    let resolveA: (v: unknown) => void = () => {}
+    apiMocks.getBoardCount.mockImplementation((_ws: string, _since: number) =>
+      new Promise((res) => { resolveA = res }))
+    const { rerender } = render(<BoardTicker workspace={WS} />)
+    await waitFor(() => expect(apiMocks.getBoardCount).toHaveBeenCalled())
+    // Workspace A's poll resolves with A's latest (id 100).
+    resolveA({ count: 1, new_count: 1, latest: entry({ id: 100, workspace: WS }) })
+    await waitFor(() => expect(screen.getByText(/: status update/)).toBeInTheDocument())
+    // Switch to workspace B BEFORE B's poll lands: the cached preview is
+    // cleared, so a click cannot record A's id under B's seen key.
+    rerender(<BoardTicker workspace='C:\\ws\\beta' />)
+    await waitFor(() =>
+      expect(screen.getByText('No entries yet')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: /agent board/i }))
+    expect(localStorage.getItem('yaah-board-seen:C:\\ws\\beta')).toBeNull()
   })
 
   it('clicking opens the board and marks everything seen', async () => {
@@ -150,6 +171,50 @@ describe('BoardView (#1462)', () => {
     expect(apiMocks.getBoard).toHaveBeenCalledTimes(2)
   })
 
+  it('a superseded refresh cannot clobber a freshly posted feed (#1462 review)', async () => {
+    // The initial load is slow; the user posts while it is in flight and
+    // the post-triggered refresh resolves first. The delayed initial
+    // response must NOT replace the newer feed.
+    let resolveInitial: (v: unknown) => void = () => {}
+    apiMocks.getBoard
+      .mockImplementationOnce(() => new Promise((res) => { resolveInitial = res }))
+      .mockResolvedValue({ entries: [entry({ id: 2, text: 'fresh post' })], count: 1 })
+    apiMocks.postBoard.mockResolvedValue({ id: 2 })
+    render(<BoardView workspace={WS} onClose={() => {}} />)
+    await waitFor(() => expect(apiMocks.getBoard).toHaveBeenCalledTimes(1))
+    // Post: the post-triggered refresh (second getBoard call) resolves.
+    const box = screen.getByLabelText('Post to the agent board')
+    fireEvent.change(box, { target: { value: 'fresh post' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Post$/ }))
+    await waitFor(() =>
+      expect(apiMocks.getBoard).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(screen.getByText('fresh post')).toBeInTheDocument())
+    // The delayed INITIAL (empty) response lands now - it must be
+    // rejected as superseded.
+    resolveInitial({ entries: [], count: 0 })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.getByText('fresh post')).toBeInTheDocument()
+  })
+
+  it('text typed while a post is pending survives the post (#1462 review)', async () => {
+    apiMocks.getBoard.mockResolvedValue({ entries: [], count: 0 })
+    let resolvePost: (v: unknown) => void = () => {}
+    apiMocks.postBoard.mockImplementation(
+      () => new Promise((res) => { resolvePost = res }))
+    render(<BoardView workspace={WS} onClose={() => {}} />)
+    await waitFor(() => expect(apiMocks.getBoard).toHaveBeenCalled())
+    const box = screen.getByLabelText('Post to the agent board')
+    fireEvent.change(box, { target: { value: 'draft A' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Post$/ }))
+    await waitFor(() => expect(apiMocks.postBoard).toHaveBeenCalled())
+    // Type draft B while the post is pending.
+    fireEvent.change(box, { target: { value: 'draft B' } })
+    resolvePost({ id: 1 })
+    await waitFor(() =>
+      expect(apiMocks.getBoard).toHaveBeenCalledTimes(2))
+    expect((box as HTMLTextAreaElement).value).toBe('draft B')
+  })
   it('Back to chat closes the view', async () => {
     apiMocks.getBoard.mockResolvedValue({ entries: [], count: 0 })
     const onClose = vi.fn()

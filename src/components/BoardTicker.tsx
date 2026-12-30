@@ -26,22 +26,41 @@ export function BoardTicker({ workspace }: { workspace: string }) {
   const [count, setCount] = useState(0)
   const [newCount, setNewCount] = useState(0)
   const [latest, setLatest] = useState<BoardEntry | null>(null)
+  // #1462 review: the workspace the cached `latest` belongs to. A
+  // workspace switch keeps the old latest until the new poll completes;
+  // the click handler must never record another workspace's entry id
+  // under this workspace's seen key.
+  const [latestWs, setLatestWs] = useState(workspace)
   const [failed, setFailed] = useState(false)
   const wsRef = useRef(workspace)
   wsRef.current = workspace
 
+  // #1462 review: a workspace change clears the cached preview/count -
+  // the stale render belongs to the old workspace's board.
+  useEffect(() => {
+    setLatest(null)
+    setLatestWs(workspace)
+    setNewCount(0)
+  }, [workspace])
+
   useEffect(() => {
     let alive = true
     const poll = () => {
-      getBoardCount(wsRef.current, 0)
+      const ws = wsRef.current
+      // #1462 review: `since` is the stored seen id; the BACKEND counts
+      // this workspace's rows newer than it (ids are global autoincrements
+      // - subtracting them cross-workspace was wrong). since=0 keeps the
+      // poll cheap and the count exact: new_count is the workspace's own.
+      const seen = Number(localStorage.getItem(seenKey(ws)) || 0)
+      const seenId = Number.isFinite(seen) && seen > 0 ? seen : 0
+      getBoardCount(ws, seenId)
         .then((res) => {
-          if (!alive) return
+          if (!alive || wsRef.current !== ws) return
           setFailed(false)
           setCount(res.count)
-          const seen = Number(localStorage.getItem(seenKey(wsRef.current)) || 0)
-          const newest = res.latest?.id ?? 0
-          setNewCount(Math.max(0, newest - seen))
+          setNewCount(res.new_count)
           setLatest(res.latest)
+          setLatestWs(ws)
         })
         .catch(() => {
           if (alive) setFailed(true)
@@ -57,7 +76,11 @@ export function BoardTicker({ workspace }: { workspace: string }) {
 
   // Clicking the ticker opens the board and marks everything seen.
   const open = () => {
-    if (latest) localStorage.setItem(seenKey(workspace), String(latest.id))
+    // #1462 review: record the seen id only when the cached latest is
+    // confirmed to belong to the CURRENT workspace.
+    if (latest && latestWs === workspace) {
+      localStorage.setItem(seenKey(workspace), String(latest.id))
+    }
     setNewCount(0)
     window.dispatchEvent(new CustomEvent('board-opened'))
   }

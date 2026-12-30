@@ -67,17 +67,27 @@ export function BoardView({
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const feedRef = useRef<HTMLDivElement>(null)
+  // #1462 review: request-sequence guard. Refreshes overlap (initial
+  // load, the Refresh button, post completion); a delayed older response
+  // must not clobber the current feed - each request applies its
+  // entries/error/loading updates only while it is still the newest.
+  const reqSeq = useRef(0)
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<boolean> => {
+    const seq = ++reqSeq.current
     setLoading(true)
     try {
       const res = await getBoard(workspace, 100)
+      if (seq !== reqSeq.current) return false
       setEntries(res.entries)
       setError(null)
+      return true
     } catch (e) {
+      if (seq !== reqSeq.current) return false
       setError(String((e as { message?: string }).message ?? e))
+      return false
     } finally {
-      setLoading(false)
+      if (seq === reqSeq.current) setLoading(false)
     }
   }, [workspace])
 
@@ -100,9 +110,13 @@ export function BoardView({
     setPosting(true)
     try {
       await postBoard(workspace, text)
-      setDraft('')
+      // #1462 review: clear ONLY the submitted draft - text the user
+      // typed while the post was pending stays in the box.
+      setDraft((d) => (d.trim() === text ? '' : d))
+      // #1462 review: refresh() reports its own outcome and clears the
+      // error on success; a failed read keeps its error visible instead
+      // of being masked by an unconditional setError(null).
       await refresh()
-      setError(null)
     } catch (e) {
       setError(String((e as { message?: string }).message ?? e))
     } finally {
