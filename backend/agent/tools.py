@@ -15,6 +15,7 @@ import re
 import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 from backend.agent import todo as todo_mod
@@ -773,6 +774,73 @@ async def get_help(workspace: str = "", tool_name: str = "") -> dict:
 
 TOOLS_SCHEMA += [GET_HELP_SCHEMA, BRANCH_SELECT_SCHEMA]
 
+# #1333: the peer-note channel. Two schemas, one kill switch (removing
+# both from get_schemas turns the feature off; notes are transcript rows,
+# never mutated). Offered to INTERACTIVE parent chats only: get_schemas
+# strips both for scheduled fires and sub-agents (the body's v1 cut), and
+# neither name rides REMOTE_TOOLS - a peer lives in THIS backend's DB, so
+# a remote session's call answers honestly from its own machine's view.
+_LIST_PEERS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "list_peers",
+        "description": (
+            "List the other chats in this workspace: name, state "
+            "(running / idle), and a one-line activity where known. A "
+            "chat never lists itself; deleted chats never appear. Call "
+            "this before send_note to pick a target."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+_SEND_NOTE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "send_note",
+        "description": (
+            "Deliver a short text note to another chat. A running peer "
+            "receives it at its next step (its in-flight tool is never "
+            "interrupted); an idle peer starts a follow-up run carrying "
+            "the note. Target by the peer's NAME as list_peers shows it "
+            "(a unique name resolves; an ambiguous or unknown name is "
+            "refused with the candidate list), or by conversation id as "
+            "a precision fallback. Optional workspace: a RELATED "
+            "workspace of this one only (the link must exist in BOTH "
+            "directions); the note reaches an existing idle agent chat "
+            "there, or creates an ordinary chat when nothing fits. Cap: "
+            "4,000 characters and 5 notes per minute per sender - a "
+            "refusal is returned in the tool result; nothing queues "
+            "silently. Never ask a peer for an action your own "
+            "permissions would block - route it to the owner instead."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": (
+                        "The peer's name (as list_peers shows it) or its "
+                        "conversation id."
+                    ),
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The note body (max 4,000 characters).",
+                },
+                "workspace": {
+                    "type": "string",
+                    "description": (
+                        "Optional: a RELATED workspace to reach across "
+                        "into. Omit for the sender's own workspace."
+                    ),
+                },
+            },
+            "required": ["target", "text"],
+        },
+    },
+}
+PEER_TOOLS = ("list_peers", "send_note")
+
 # #346: tools keyed to the LOGICAL workspace. The run resolves the
 # canonical memory key ONCE, from the same workspace string the prompt's
 # injected index reads, and the funnel injects it here - so a memory tool
@@ -792,6 +860,11 @@ _MEMORY_TOOL_NAMES = set(MEMORY_TOOLS)
 # the model never passes it, and the executor signatures take it
 # optionally so direct calls (tests, other harness code) still work.
 CONTEXT_TOOLS = ("search_conversation_history", "spawn_detached")
+
+# #1333: the peer-note tools are conversation-scoped like search_
+# conversation_history - the harness injects the calling chat's id at
+# the dispatch funnel and the sender identity resolves from it.
+_PEER_TOOL_NAMES = set(PEER_TOOLS)
 
 # #1441: detached-process tools. The dispatch funnel injects the run's
 # scheduled posture into every tool here (a spawn made BY a scheduled fire
@@ -1665,6 +1738,722 @@ async def move_file(workspace: str, src: str, dst: str) -> dict:
         return {"src": src, "dst": dst, "moved": True}
     except OSError as e:
         return {"error": str(e)}
+
+
+# ---------------------------------------------------------------- #1333 peer notes
+# The peer-note channel: list_peers + send_note. The delivery spine is the
+# EXISTING queue (loop.enqueue_message + the step-boundary drain for a
+# running receiver) and the EXISTING detached follow-up-turn path
+# (detached.deliver_notices for an idle receiver) - v1 ships WITHOUT a
+# durable spine by design (the #1261 events table stays dead). Caps:
+# 4,000 characters per note, 5 notes per sender per minute (counted per
+# sender across ALL targets). Cross-workspace reach crosses the
+# related-workspaces gate ONLY, and only when the link exists in BOTH
+# directions (the owner's grill ruling 2026-12-30).
+PEER_NOTE_MAX_CHARS = 4000
+PEER_NOTE_BURST_MAX = 5
+PEER_NOTE_BURST_WINDOW_S = 60.0
+
+# sender conversation id -> the monotonic stamps of its recent notes.
+_peer_note_burst: dict[int, list[float]] = {}
+
+
+def _peer_burst_refusal(sender_id: int, now: float) -> tuple[str | None, float]:
+    """The burst-cap check for one send: refuse (with a reason) when the
+    sender already sent PEER_NOTE_BURST_MAX notes inside the rolling
+    window; record this send's stamp when the send is allowed.
+
+    Returns (refusal, stamp): the stamp is the RESERVED slot (recorded
+    before the first await, so concurrent sends cannot exceed the cap).
+    A refusal path AFTER the reservation - a failed lookup, a gate
+    refusal, an unknown/ambiguous target - must call
+    ``_peer_burst_release`` with it: a refused send delivered nothing and
+    must not burn the sender's minute (five refused attempts would
+    otherwise lock out a valid note until the window clears)."""
+    stamps = [t for t in _peer_note_burst.get(sender_id, [])
+              if now - t < PEER_NOTE_BURST_WINDOW_S]
+    if len(stamps) >= PEER_NOTE_BURST_MAX:
+        _peer_note_burst[sender_id] = stamps
+        return (
+            f"burst cap reached: at most {PEER_NOTE_BURST_MAX} peer notes "
+            f"per minute per sender. Nothing was queued.",
+            0.0,
+        )
+    stamps.append(now)
+    _peer_note_burst[sender_id] = stamps
+    return None, now
+
+
+def _peer_burst_release(sender_id: int, stamp: float) -> None:
+    """Give back a burst reservation when the send was refused after the
+    stamp was taken (nothing was delivered)."""
+    if not stamp:
+        return
+    stamps = _peer_note_burst.get(sender_id)
+    if stamps and stamp in stamps:
+        stamps.remove(stamp)
+
+
+# #1333 review round 4: the finalization-window rescue for QUEUED peer
+# notes. Same poll shape as detached's notice rescue: a note queued while
+# the receiver runs may sit in a queue no drain ever reaches (the run's
+# last drain passed before the enqueue). Once the receiver is idle again
+# the rescue claims the item back and delivers it as the labeled
+# follow-up; a boundary drain that wins the race makes it silent.
+# Review round 5 (CodeRabbit): the bound is the FINALIZATION window,
+# not a guess at typical timing - the run's last drain passed before
+# the enqueue and the claim only releases after the file-change
+# accounting, the done event and the pending-notice flush. 15 polls
+# (30 seconds) stranded a note whenever that window ran long; 450
+# polls (15 minutes) covers any realistic finalization (a hung run
+# is the busy case - the watcher just keeps polling while it runs).
+# The watcher is one cheap sleep loop per QUEUED note, and the
+# claim-release hook below is the deterministic delivery for the
+# natural end.
+_PEER_RESCUE_POLL_SECONDS = 2.0
+_PEER_RESCUE_POLLS = 450
+
+
+def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
+                          *, sender_id: int, sender_name: str,
+                          workspace: str = "") -> None:
+    """Watch a queued peer note through the receiver's finalization window
+    (the #1333 review round 4 twin of detached's ``_schedule_queue_rescue``).
+    Best-effort: any failure only strands the note to a later run's
+    boundary drain -- the state it was in before this rescue existed."""
+    from backend.agent import detached as detached_mod
+
+    if _PEER_RESCUE_POLLS <= 0:
+        return  # tests neuter the watcher here; production polls >= 1
+
+    async def _rescue() -> None:
+        from backend.agent import loop as loop_mod
+
+        try:
+            for _ in range(_PEER_RESCUE_POLLS):
+                await asyncio.sleep(_PEER_RESCUE_POLL_SECONDS)
+                if loop_mod.agent_is_running(conversation_id):
+                    continue  # still running: a boundary drain takes it
+                # Review round 8 (CodeRabbit): a hard Stop holds the
+                # queue on purpose -- nothing auto-fires after Stop (the
+                # release sweep's hold, mirrored here). Peer notes carry
+                # no generation stamp, so the hold is membership-based.
+                # Review round 9 (CodeRabbit): the release sweep checks
+                # the Stop marker directly, and the watcher must match
+                # that discipline in the POST-RELEASE shape too -- the
+                # run's finally popped ``_run_gen`` (current_run_generation
+                # returns None) while the marker survives, and the
+                # generation-keyed branch below used to fall through and
+                # deliver. A live Stop hold parks the notes for the next
+                # real run's boundary drain; a newer run moving the claim
+                # past the held generation lifts the hold on its own
+                # (the same key discipline as hold_after_stop).
+                _held = loop_mod._stopped_generations.get(conversation_id)
+                _gen = loop_mod.current_run_generation(conversation_id)
+                if _held is None:
+                    pass  # no Stop hold on this conversation
+                elif _gen is None:
+                    return  # post-release: the marker still holds the queue
+                elif _gen <= _held:
+                    return  # hard Stop: the notes stay held
+                # Taken by a consumer (a boundary drain, or the run-end
+                # split's server hand-off)? Deliver -- stay silent.
+                if not loop_mod.remove_queued(conversation_id, item_id):
+                    return
+                pn = {"sender_conv_id": int(sender_id),
+                      "sender_name": sender_name}
+                item = {"id": item_id, "text": text, "peer_note": pn}
+                # Review round 7 (CodeRabbit): the claim above REMOVED
+                # the watched item, so a sweep of the queue alone would
+                # see only the REMAINING peer notes and drop the claimed
+                # one. Preserve the claimed item IN the batch: deliver
+                # [claimed] + every remaining queued peer note through
+                # the metadata-preserving path (one row per note); a
+                # lone claimed note keeps the single-item delivery.
+                _others = [it for it in loop_mod.queue_items(conversation_id)
+                           if isinstance(it.get("peer_note"), dict)]
+                # Review round 8 (CodeRabbit): deliver_notices' contract
+                # is caller custody -- the caller removes its items
+                # before the hand. Sweep the batch WITHOUT removing it
+                # let a second watcher or run deliver the same note
+                # again: claim every remaining item and keep the ones
+                # this watcher actually took (a concurrent drain
+                # wins a lost claim and it stays silent).
+                _batch = [it for it in _others
+                           if loop_mod.remove_queued(conversation_id,
+                                                      int(it["id"]))]
+                _batch = [item] + _batch
+                if len(_batch) > 1:
+                    detached_mod.deliver_notices(
+                        conversation_id, _batch,
+                        workspace=workspace,
+                        user_meta=loop_mod._server_batch_user_meta(_batch),
+                    )
+                else:
+                    detached_mod.deliver_notices(
+                        conversation_id, [item],
+                        workspace=workspace,
+                        user_meta={"peer_note": dict(pn)},
+                    )
+                return
+        except Exception:  # the rescue must not kill the watcher
+            logging.getLogger(__name__).exception(
+                "peer-note queue rescue on %s failed", conversation_id)
+
+    task = asyncio.create_task(_rescue())
+    detached_mod._run_tasks.add(task)
+    task.add_done_callback(detached_mod._run_tasks.discard)
+
+
+def _peer_notes_at_claim_release(conversation_id: int) -> list[dict]:
+    """The QUEUED peer-note items still in a conversation's queue when a
+    run's claim releases (review round 5, CodeRabbit): the deterministic
+    twin of the bounded poll watcher. The run-end drain hands peer items
+    to the server continuation, but a note enqueued AFTER the final drain
+    (the finalization window) sits in the queue when the claim releases -
+    the poll watcher alone stranded it when the window outlasted its
+    polls. Called from run_agent's release hook; each item is claimed
+    back (a concurrent drain wins and it stays silent) and delivered
+    through the same metadata-preserving path. A hard-Stop hold keeps the
+    queue on purpose: those items stay for the next real run."""
+    from backend.agent import loop as loop_mod
+    from backend.agent import detached as detached_mod
+
+    items = [it for it in loop_mod.queue_items(conversation_id)
+             if isinstance(it.get("peer_note"), dict)]
+    if not items:
+        return []
+    # The hold check is the STOP marker itself: a hard Stop holds the
+    # queue on purpose, whatever generation the conversation last read.
+    # (hold_after_stop's generation argument matches the stopped run's
+    # OWN stamp, which the release hook's generation no longer carries.)
+    if conversation_id in loop_mod._stopped_generations:
+        return items  # a hard Stop holds the queue; nothing auto-fires
+    batch = []
+    for it in items:
+        if loop_mod.remove_queued(conversation_id, int(it["id"])):
+            batch.append(it)
+    if batch:
+        detached_mod.deliver_notices(
+            conversation_id, batch, workspace="",
+            user_meta=loop_mod._server_batch_user_meta(batch),
+        )
+    return batch
+
+
+def _peer_note_header(sender_name: str, sender_id: int | None) -> str:
+    """The one-line header naming the sender, shared by the queue text and
+    the follow-up prompt so both delivery shapes carry the same label.
+    Review round 5 (CodeRabbit): the name rides a conversation TITLE, so
+    line breaks and quote characters are stripped before formatting - a
+    title carrying a newline plus a header-like string must not forge a
+    second "[peer note from ...]" attribution line in the receiver's
+    text. The authoritative sender ID stays in the peer_note metadata."""
+    safe = " ".join(str(sender_name).split()).replace("'", "")
+    if sender_id is None:
+        return f"[peer note from '{safe}']"
+    return f"[peer note from '{safe}' (conversation {sender_id})]"
+
+
+async def _peer_sender_name(conversation_id: int | None) -> str:
+    """The sender's display name for the note header: its conversation
+    title (falls back to a neutral label when the sender cannot be read -
+    a note never fails because its OWN attribution is unreadable)."""
+    if conversation_id is None:
+        return "another chat"
+    try:
+        from backend.db.database import get_conversation_meta
+
+        conv = await get_conversation_meta(conversation_id)
+        return str((conv or {}).get("title") or "another chat")
+    except Exception:  # noqa: BLE001
+        return "another chat"
+
+
+async def list_peers(
+    workspace: str, conversation_id: int | None = None,
+) -> dict:
+    """#1333: the other chats in this workspace - name, state (running /
+    idle), and the owning agent's name where the chat is agent-pinned.
+    A chat never lists itself; deleted conversations never appear (the
+    rows are gone with them)."""
+    from backend.db.database import (
+        list_conversations, list_agents, normalize_workspace,
+    )
+    from backend.agent import loop as loop_mod
+
+    ws = normalize_workspace(workspace)
+    try:
+        convs = await list_conversations()
+        agents = await list_agents(ws)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"peer list failed: {e}"}
+    agent_by_conv: dict[int, dict] = {}
+    for a in agents:
+        cid = a.get("conversation_id")
+        if cid is not None:
+            agent_by_conv[int(cid)] = a
+    peers = []
+    for c in convs:
+        cid = c.get("id")
+        if cid is None or int(cid) == int(conversation_id or -1):
+            continue  # a chat never lists itself
+        if (c.get("workspace") or None) != ws:
+            continue
+        cid = int(cid)
+        agent = agent_by_conv.get(cid)
+        entry = {
+            "conversation_id": cid,
+            "name": str(c.get("title") or "New Task"),
+            "state": "running" if loop_mod.agent_is_running(cid) else "idle",
+        }
+        if agent:
+            entry["agent"] = str(agent.get("name") or "")
+        peers.append(entry)
+    peers.sort(key=lambda p: p["conversation_id"])
+    return {"peers": peers, "count": len(peers)}
+
+
+async def send_note(
+    workspace: str, target: str, text: str,
+    conversation_id: int | None = None,
+    workspace_target: str | None = None,
+) -> dict:
+    """#1333: deliver a short text note to one peer chat.
+
+    Targeting is name-first (the owner's grill ruling): the target is the
+    peer's NAME as list_peers shows it, resolved uniquely; a conversation
+    id works as the precision fallback. An optional target workspace
+    crosses the related-workspaces gate (BOTH directions required) and
+    prefers an existing idle agent chat there, creating an ordinary chat
+    only when nothing fits.
+
+    Delivery: a running receiver gets one queue item carrying the note
+    (drains at its next step boundary as a labeled peer-note row); an
+    idle receiver gets the detached follow-up turn carrying the note.
+    Refusals (oversize, burst cap, unknown/ambiguous target, unlinked
+    workspace, missing sender context) come back as tool-result errors -
+    the sender's run survives every refusal and nothing queues silently.
+    """
+    from backend.db.database import (
+        list_conversations, normalize_workspace, get_related_workspaces,
+    )
+
+    text = str(text or "")
+    if conversation_id is None:
+        return {"error": "send_note needs a calling conversation"}
+    if not text.strip():
+        return {"error": "the note text must not be empty"}
+    if len(text) > PEER_NOTE_MAX_CHARS:
+        # Refused with the reason echoed back, never truncated silently.
+        return {
+            "error": (
+                f"note too long: {len(text)} characters (cap "
+                f"{PEER_NOTE_MAX_CHARS}). Nothing was queued - shorten the "
+                f"note and send again."
+            )
+        }
+    refusal, _burst_stamp = _peer_burst_refusal(
+        int(conversation_id), time.monotonic())
+    if refusal:
+        return {"error": refusal}
+
+    sender_ws = normalize_workspace(workspace)
+    sender_name = await _peer_sender_name(conversation_id)
+    try:
+        convs = await list_conversations()
+    except Exception as e:  # noqa: BLE001
+        _peer_burst_release(int(conversation_id), _burst_stamp)
+        return {"error": f"peer lookup failed: {e}"}
+    by_id = {}
+    for c in convs:
+        if c.get("id") is not None:
+            by_id[int(c["id"])] = c
+
+    target = str(target or "").strip()
+    # An EXPLICIT target workspace is given-or-omitted, never rerouted:
+    # normalize_workspace(".") and normalize_workspace("") both return
+    # None (the Default pseudo-workspace), and `None or sender_ws` used
+    # to silently redirect an explicit Default target into the sender's
+    # own workspace. Omitted stays the sender's workspace; an explicit
+    # Default is refused here with the reason (the cross-branch check
+    # below only sees a reroute when target_ws != sender_ws).
+    _target_given = workspace_target is not None
+    target_ws = normalize_workspace(workspace_target)
+    if _target_given and target_ws is None:
+        _peer_burst_release(int(conversation_id), _burst_stamp)
+        return {
+            "error": (
+                "cannot target the Default pseudo-workspace: it has no "
+                "related-workspace links and no chats of its own to name. "
+                "Name a real workspace path, or omit the workspace "
+                "parameter to stay in the sender's own workspace."
+            )
+        }
+    if not _target_given:
+        target_ws = sender_ws
+
+    if target_ws != sender_ws:
+        # Cross-workspace reach: the related-workspaces config is the ONLY
+        # gate, and the link must exist in BOTH directions (the owner's
+        # grill ruling: no silent one-way trap where the reply path dies).
+        if sender_ws is None or target_ws is None:
+            _peer_burst_release(int(conversation_id), _burst_stamp)
+            return {
+                "error": (
+                    f"cannot reach workspace '{workspace_target}': the "
+                    "Default pseudo-workspace has no related-workspace "
+                    "links. Name a real workspace path, or omit the "
+                    "workspace parameter to stay in the sender's own "
+                    "workspace."
+                )
+            }
+        # Review round 3 (CodeRabbit): a raised related-workspace read is
+        # a pre-delivery failure like any other - the reservation is
+        # released on the exception path too (the stamp was taken before
+        # the first await; stranding it on a raised read let five lookup
+        # failures lock out a valid note). The gate refusals below keep
+        # their own releases.
+        try:
+            fwd = await get_related_workspaces(sender_ws)
+            back = await get_related_workspaces(target_ws)
+        except Exception as e:  # noqa: BLE001
+            _peer_burst_release(int(conversation_id), _burst_stamp)
+            return {"error": f"peer lookup failed: {e}"}
+        if target_ws not in fwd:
+            _peer_burst_release(int(conversation_id), _burst_stamp)
+            return {
+                "error": (
+                    f"workspace '{target_ws}' is not related to the "
+                    "sender's workspace. Cross-workspace notes only cross "
+                    "configured related-workspace links."
+                )
+            }
+        if sender_ws not in back:
+            _peer_burst_release(int(conversation_id), _burst_stamp)
+            return {
+                "error": (
+                    f"workspace '{target_ws}' does not list the sender's "
+                    "workspace as related: the link must exist in BOTH "
+                    "directions for cross-workspace notes (a one-way link "
+                    "would strand the reply path). Add the reverse link, "
+                    "or deliver same-workspace instead."
+                )
+            }
+        result = await _send_note_cross_workspace(
+            target, text, sender_ws, target_ws, conversation_id,
+            sender_name, by_id,
+        )
+        if "error" in result:
+            # A refused cross-workspace send delivered nothing: give the
+            # reservation back (unknown/ambiguous target, self-send).
+            _peer_burst_release(int(conversation_id), _burst_stamp)
+        return result
+
+    # Same-workspace: name-first resolution, id fallback.
+    result = _resolve_and_deliver(
+        target, text, sender_ws, conversation_id, sender_name, by_id,
+    )
+    if "error" in result:
+        _peer_burst_release(int(conversation_id), _burst_stamp)
+    return result
+
+
+async def _send_note_cross_workspace(
+    target: str, text: str, sender_ws: str | None, target_ws: str,
+    sender_id: int, sender_name: str, by_id: dict,
+) -> dict:
+    """The cross-workspace branch (the gate already passed): prefer an
+    existing idle agent chat in the target workspace; create an ordinary
+    chat there only when nothing fits (the owner's grill ruling 1). The
+    receiving chat appears there as an ordinary chat - the labeled
+    peer-note row in its transcript is the only trace (owner-opacity)."""
+    from backend.db.database import (
+        list_agents, create_conversation,
+    )
+    from backend.agent import loop as loop_mod
+
+    # Prefer an existing idle agent chat there.
+    candidates: list[dict] = []
+    try:
+        agents = await list_agents(target_ws)
+        for a in agents:
+            cid = a.get("conversation_id")
+            if cid is None:
+                continue
+            conv = by_id.get(int(cid))
+            if conv is None or int(cid) == int(sender_id):
+                continue
+            # The AGENT row's workspace is not the conversation's: the
+            # PATCH endpoint can move an agent chat to another workspace
+            # without touching the agent row. A candidate whose pinned
+            # conversation now lives elsewhere must not be selected - the
+            # delivery would write into the other workspace's transcript.
+            if (conv.get("workspace") or None) != target_ws:
+                continue
+            if loop_mod.agent_is_running(int(cid)):
+                continue
+            candidates.append({
+                "id": int(cid),
+                "name": str(a.get("name") or
+                          (conv.get("title") or "agent chat")),
+            })
+    except Exception:  # noqa: BLE001 - the agent read only refines the pick
+        pass
+    if target:
+        # Name-first, then the precision fallback the schema advertises
+        # (review round 3, CodeRabbit: the same-workspace resolver's
+        # contract applies here too - a NAME match must not lose to the
+        # id lookup. list_peers advertises candidate names, so a target
+        # that names an idle agent chat resolves to that chat even when
+        # a conversation with that numeric id also exists).
+        exact = [c for c in candidates if c["name"] == target]
+        if len(exact) == 1:
+            return await _deliver_peer_note(
+                exact[0]["id"], text, sender_id, sender_name, target_ws)
+        if len(exact) > 1:
+            return {
+                "error": (
+                    f"ambiguous target '{target}': {len(exact)} idle agent "
+                    "chats in that workspace share the name. Refine with a "
+                    "conversation id."
+                )
+            }
+        # No name matched: the id fallback within the permitted target
+        # workspace. Without this an ID target fell through to
+        # auto-selection (or created a new chat) - the "20" probe
+        # delivered to a different conversation than "A".
+        if target.isdigit():
+            conv = by_id.get(int(target))
+            if conv is not None and int(target) != int(sender_id):
+                if (conv.get("workspace") or None) != target_ws:
+                    return {
+                        "error": (
+                            f"conversation {target} is not in the target "
+                            "workspace. Cross-workspace notes stay in the "
+                            "named workspace."
+                        )
+                    }
+                return await _deliver_peer_note(
+                    int(target), text, sender_id, sender_name, target_ws)
+            # An ID that matches no permitted conversation is refused -
+            # it must never fall through to the auto-pick or to creating
+            # a new chat (the request named a specific peer).
+            return {
+                "error": (
+                    f"unknown target '{target}': no conversation by that "
+                    "id in the target workspace. Call list_peers for the "
+                    "candidate list."
+                )
+            }
+    if len(candidates) == 1:
+        # Nothing fits but one: the single idle agent chat is the pick.
+        return await _deliver_peer_note(
+            candidates[0]["id"], text, sender_id, sender_name, target_ws)
+    # Fall back to creating an ordinary chat in the target workspace.
+    title = f"note from '{sender_name}'"
+    new_id = await create_conversation(
+        title=title, workspace=target_ws, chat_type="chat")
+    return await _deliver_peer_note(
+        int(new_id), text, sender_id, sender_name, target_ws)
+
+
+def _resolve_and_deliver(
+    target: str, text: str, sender_ws: str | None, sender_id: int,
+    sender_name: str, by_id: dict,
+) -> dict:
+    """Same-workspace resolution: the NAME must resolve uniquely first
+    (the name-first contract); a conversation id is the precision
+    fallback ONLY when no title matches (an ambiguous or unknown name is
+    refused with the candidate list). An ID-first order would misroute a
+    numeric target when a chat is literally titled with another chat's
+    id - list_peers advertises titles, so titles win."""
+    # Name-first: match the conversation titles in this workspace.
+    matches = [
+        c for c in by_id.values()
+        if str(c.get("title") or "") == target
+        and (c.get("workspace") or None) == sender_ws
+        and int(c["id"]) != int(sender_id)
+    ]
+    if len(matches) == 1:
+        return _deliver_peer_note_sync(
+            int(matches[0]["id"]), text, sender_id, sender_name)
+    if len(matches) > 1:
+        return {
+            "error": (
+                f"ambiguous target '{target}': {len(matches)} chats in "
+                "this workspace share the name. Candidates: "
+                + ", ".join(
+                    f"'{c.get('title')}' (id {c['id']})" for c in matches)
+                + ". Use a conversation id instead."
+            )
+        }
+    # No title matched: the id fallback (the schema's precision path).
+    if target.isdigit() and int(target) in by_id:
+        conv = by_id[int(target)]
+        if int(target) == int(sender_id):
+            return {"error": "a chat cannot send a note to itself"}
+        if (conv.get("workspace") or None) != sender_ws:
+            return {
+                "error": (
+                    f"conversation {target} is not in the sender's "
+                    "workspace. Same-workspace notes stay in this "
+                    "workspace; name a related workspace explicitly to "
+                    "reach across (the link must exist in both "
+                    "directions)."
+                )
+            }
+        return _deliver_peer_note_sync(
+            int(target), text, sender_id, sender_name)
+    candidates = [
+        f"'{c.get('title')}' (id {c['id']})" for c in by_id.values()
+        if (c.get("workspace") or None) == sender_ws
+        and int(c["id"]) != int(sender_id)
+    ]
+    return {
+        "error": (
+            f"unknown target '{target}': no chat by that name in this "
+            "workspace. Call list_peers for the candidate list."
+            + (" Candidates: " + ", ".join(candidates[:20]) if candidates
+               else " (the workspace has no other chats)")
+        )
+    }
+
+
+def _deliver_peer_note_sync(
+    target_id: int, text: str, sender_id: int, sender_name: str,
+) -> dict:
+    """The same-workspace delivery: queue at the receiver's next step
+    boundary when its run is live, or fire the detached follow-up turn
+    when it is idle. Both shapes persist the SAME labeled peer-note row;
+    the tool result names the shape so the sender's transcript records
+    what happened (nothing crosses silently)."""
+    from backend.agent import loop as loop_mod
+    from backend.agent import detached as detached_mod
+
+    header = _peer_note_header(sender_name, sender_id)
+    if loop_mod.agent_is_running(target_id):
+        item = loop_mod.enqueue_message(
+            target_id, f"{header}\n{text}", peer_note={
+                "sender_conv_id": int(sender_id),
+                "sender_name": sender_name,
+            },
+        )
+        # #1333 review round 4 (CodeRabbit, MAJOR): the receiver may have
+        # passed its final queue drain already (the finalization window --
+        # file-change accounting and touch_updated_at sit between the last
+        # drain and the claim release). The queued item has no generation
+        # stamp, so the run-end split hands it server-side, but if the run
+        # ends before ANY drain it would strand until an unrelated run.
+        # The bounded rescue (the #1112 watcher's peer twin) claims the
+        # item back once the receiver goes idle and fires it. A running
+        # turn that drains the queue wins the race (remove_queued returns
+        # False) and the rescue stays silent.
+        _schedule_peer_rescue(
+            target_id, int(item["id"]), f"{header}\n{text}",
+            sender_id=int(sender_id), sender_name=sender_name,
+        )
+        return {
+            "delivered": True,
+            "mode": "queued",
+            "detail": (
+                f"note delivered to chat {target_id} (mid-run; arrives at "
+                f"its next step boundary as a labeled peer-note row)"
+            ),
+            "queue_id": item["id"],
+        }
+    # Idle receiver: the follow-up turn carries the note (the proven
+    # detached path). The item is REMOVED from the queue before the hand
+    # (the #1133 contract: deliver_notices' caller owns custody - the
+    # fire's claim-race and failure routes re-queue it themselves); the
+    # peer_note stamp tells the follow-up to persist the row with the
+    # labeled meta and frame it.
+    item = loop_mod.enqueue_message(
+        target_id, f"{header}\n{text}", peer_note={
+            "sender_conv_id": int(sender_id),
+            "sender_name": sender_name,
+        },
+    )
+    loop_mod.remove_queued(target_id, item["id"])
+    detached_mod.deliver_notices(
+        target_id, [item], workspace="",
+        user_meta={"peer_note": {
+            "sender_conv_id": int(sender_id),
+            "sender_name": sender_name,
+        }},
+    )
+    return {
+        "delivered": True,
+        "mode": "followup",
+        "detail": (
+            f"note delivered to chat {target_id} (idle; a follow-up turn "
+            "was started carrying the note)"
+        ),
+        "queue_id": item["id"],
+    }
+
+
+async def _deliver_peer_note(
+    target_id: int, text: str, sender_id: int, sender_name: str,
+    target_ws: str,
+) -> dict:
+    """The cross-workspace delivery: the same two paths, with the target
+    workspace resolved for the follow-up turn's scope."""
+    from backend.agent import loop as loop_mod
+    from backend.agent import detached as detached_mod
+
+    header = _peer_note_header(sender_name, sender_id)
+    if loop_mod.agent_is_running(target_id):
+        item = loop_mod.enqueue_message(
+            target_id, f"{header}\n{text}", peer_note={
+                "sender_conv_id": int(sender_id),
+                "sender_name": sender_name,
+            },
+        )
+        # #1333 review round 4: the same finalization-window rescue as the
+        # same-workspace queued branch (the target workspace rides the
+        # rescue's follow-up fire).
+        _schedule_peer_rescue(
+            target_id, int(item["id"]), f"{header}\n{text}",
+            sender_id=int(sender_id), sender_name=sender_name,
+            workspace=target_ws or "",
+        )
+        return {
+            "delivered": True,
+            "mode": "queued",
+            "cross_workspace": True,
+            "conversation_id": target_id,
+            "detail": (
+                f"note delivered to chat {target_id} in workspace "
+                f"'{target_ws}' (mid-run; arrives at its next step "
+                "boundary)"
+            ),
+        }
+    item = loop_mod.enqueue_message(
+        target_id, f"{header}\n{text}", peer_note={
+            "sender_conv_id": int(sender_id),
+            "sender_name": sender_name,
+        },
+    )
+    loop_mod.remove_queued(target_id, item["id"])
+    detached_mod.deliver_notices(
+        target_id, [item], workspace=target_ws or "",
+        user_meta={"peer_note": {
+            "sender_conv_id": int(sender_id),
+            "sender_name": sender_name,
+        }},
+    )
+    return {
+        "delivered": True,
+        "mode": "followup",
+        "cross_workspace": True,
+        "conversation_id": target_id,
+        "detail": (
+            f"note delivered to chat {target_id} in workspace "
+            f"'{target_ws}' (idle; a follow-up turn was started carrying "
+            "the note)"
+        ),
+    }
 
 
 async def search_conversation_history(
@@ -3849,6 +4638,8 @@ TOOLS_SCHEMA += [todo_mod.TODO_WRITE_SCHEMA, todo_mod.TODO_READ_SCHEMA]
 # belongs to the remote host's checkout, and v1 builds no second cache
 # across the exec channel (the executor answers "remote workspaces are
 # not mapped" for a remote target).
+# (The #1333 peer-note schemas are NOT registered here: get_schemas()
+# appends them only for a local interactive chat — see local_interactive.)
 from backend.agent import workspace_map as workspace_map_mod
 
 TOOLS_SCHEMA += [workspace_map_mod.WORKSPACE_MAP_SCHEMA]
@@ -3865,6 +4656,15 @@ if os.name == "nt":
     TOOLS_SCHEMA += SANDBOX_TOOLS_SCHEMA
     EXECUTORS.update(SANDBOX_EXECUTORS)
     _SANDBOX_NAMES = {s["function"]["name"] for s in SANDBOX_TOOLS_SCHEMA}
+
+# #1333: the peer-note channel. get_schemas() appends both schemas for a
+# local interactive chat only (its strip pass drops them for scheduled
+# fires and remote sessions); the executors are registered unconditionally
+# here so every host's EXECUTORS table answers them (the direct-call and
+# sub-agent exclusion rules live in get_schemas/_ALWAYS_EXCLUDED).
+TOOLS_SCHEMA += [_LIST_PEERS_SCHEMA, _SEND_NOTE_SCHEMA]
+EXECUTORS["list_peers"] = list_peers
+EXECUTORS["send_note"] = send_note
 
 SCHEMAS = {s["function"]["name"]: s for s in TOOLS_SCHEMA}
 
@@ -3894,6 +4694,8 @@ _READ_TOOLS = {
     "spawn_agent",
     # conversation history is a read-only transcript query
     "search_conversation_history",
+    # #1333: the peer list is a pure read of the conversation registry
+    "list_peers",
     # #855: reads the conversation's durable todo list — observation only
     "TodoRead",
     # memory reads live outside the workspace but change nothing
@@ -4049,6 +4851,27 @@ async def execute_tool(
         # Settings; crucially, the error must NOT name the config key or
         # file (the old message taught agents to bypass the toggle).
         return {"info": _SANDBOX_DISABLED_MSG}
+    if name in _PEER_TOOL_NAMES:
+        # #1333: the executor's posture guard (the schema-side braces in
+        # get_schemas). A scheduled fire or a remote session that still
+        # calls the tools (schemas sent before a posture flip) is refused
+        # here, with the reason - nothing queues silently. The remote
+        # posture derives from the workspace namespace and the active
+        # connection exactly like get_schemas computes it - an earlier
+        # draft referenced an undefined `remote_target` here, which made
+        # EVERY interactive call raise NameError before the guard ran.
+        _remote_target = (
+            namespaced is not None or remote_mod.get_remote() is not None
+        )
+        if scheduled or _remote_target:
+            return {
+                "error": (
+                    "The peer-note tools are offered to interactive local "
+                    "chats only; this run is "
+                    + ("scheduled" if scheduled else "remote")
+                    + ". Route the message to the owner instead."
+                )
+            }
     if name in _IMAGE_GEN_TOOLS and not image_generation_configured():
         # Same degrade-gracefully posture as memory/sandbox: the image
         # provider was unconfigured (or wiped) after the schemas were
@@ -4058,6 +4881,18 @@ async def execute_tool(
         # #303: one injection point for chat-scoped tools — the model can't
         # pass its own conversation id, and every dispatch path (direct,
         # gate-approved re-exec, sub-agent) funnels through execute_tool.
+        arguments = {**arguments, "conversation_id": conversation_id}
+    if name in _PEER_TOOL_NAMES:
+        # #1333: same funnel for the peer-note channel. The SENDER is the
+        # calling conversation — the model never names itself, so a note's
+        # attribution cannot be forged from tool arguments. The schema's
+        # optional `workspace` is the TARGET workspace; the harness
+        # supplies the SENDER's workspace positionally (fn(workspace=...,
+        # **arguments)), so the model's key is remapped here - passing it
+        # through unrenamed would bind `workspace` twice and fail.
+        if "workspace" in arguments:
+            arguments = dict(arguments)
+            arguments["workspace_target"] = arguments.pop("workspace")
         arguments = {**arguments, "conversation_id": conversation_id}
     if name in SCHEDULED_TOOLS:
         # #1441: the run's scheduled posture rides the same funnel as the
@@ -4172,8 +5007,19 @@ def get_schemas(workspace: str | None = None, scheduled: bool = False) -> list:
     # whose turns execute remotely just the same (execute_tool forwards
     # REMOTE_TOOLS there with no conversation owner).
     remote_target = namespaced or host is not None
+    # #1333: the peer-note channel is LOCAL in-process state (the peers
+    # live in this backend's database; a note never crosses machines).
+    # A remote session's model never sees the two schemas - its calls
+    # would answer from the wrong machine's view. Scheduled fires are
+    # unattended too (the body's v1 cut: interactive parent chats only);
+    # the sub-agent exclusion rides _ALWAYS_EXCLUDED in subagents.py.
+    local_interactive = (host is None and not remote_target
+                         and not scheduled)
     windows = host.windows if host is not None else (os.name == "nt" and not remote_target)
     schemas = TOOLS_SCHEMA + [POWERSHELL_SCHEMA] if windows else TOOLS_SCHEMA
+    if not local_interactive:
+        schemas = [s for s in schemas
+                   if s["function"]["name"] not in _PEER_TOOL_NAMES]
     # Issue #770: the shell guidance must match the TARGET host, not the client
     # that imported this module. The bash/powershell descriptions embed the
     # client-OS _BG_WARN; swap it for the target-host variant so a Windows

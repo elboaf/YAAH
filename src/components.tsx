@@ -1555,6 +1555,36 @@ function AgentPromptChip({ prompt }: { prompt: string }) {
   )
 }
 
+// #1333: a peer-note row renders as a labeled chip - the sender named in
+// the chip line, the note body visible by default (a note is short by
+// contract: the 4,000-character cap). Same chip shape as AgentPromptChip;
+// the label is what tells the owner this row crossed between agents.
+function PeerNoteChip({
+  note,
+  body,
+}: {
+  note: { sender_conv_id?: number | null; sender_name?: string }
+  body: string
+}) {
+  const sender = note?.sender_name || 'another chat'
+  return (
+    <div className="flex justify-start">
+      <div className="flex max-w-[85%] flex-col items-start">
+        <div
+          data-peer-note-chip
+          title={`Note from chat '${sender}' (peer content, not the owner's)`}
+          className="rounded border border-emerald-500/30 bg-emerald-500/5 px-2 py-1 text-[11px] text-emerald-200"
+        >
+          <span className="font-mono text-[10px] uppercase tracking-widest text-emerald-400/80">
+            💬 Peer note · {sender}
+          </span>
+          <div className="mt-0.5 whitespace-pre-wrap break-words">{body}</div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function ExpandableAttachmentChip({
   a,
   workspaceOverride,
@@ -1985,6 +2015,17 @@ const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: 
   // sets it, so hand-typed messages render unchanged in any chat.
   if (isUser && msg.meta?.agent_prompt) {
     return <AgentPromptChip prompt={msg.content} />
+  }
+  // #1333: a peer-note row (meta.peer_note) renders as a labeled chip -
+  // the note's body with the sender named, so the owner can read exactly
+  // what crossed between agents without opening the raw row.
+  if (isUser && msg.meta?.peer_note) {
+    return (
+      <PeerNoteChip
+        note={msg.meta.peer_note}
+        body={msg.content}
+      />
+    )
   }
   if (isUser) {
     return (
@@ -3593,7 +3634,15 @@ export function RemoteTranscriptDialog({
   // a fire prompt unrelated to the objective -- while the objective itself
   // came from the untagged row. The updated selection uses the untagged row
   // for BOTH the source row and the suppression comparison.
-  const remoteObjectiveRow = (renderedMessages ?? []).find((m) => m.role === 'user' && !m.meta?.agent_prompt)
+  // #1365/#1333: a row tagged meta.agent_prompt (a scheduled fire's
+  // effective prompt) or meta.peer_note (a note that crossed from another
+  // chat) is NOT the user's objective — skip both so the goal banner never
+  // re-expands a peer note or a fire prompt as the chat's objective.
+  const remoteObjectiveRow = (renderedMessages ?? []).find(
+    (m) => m.role === 'user'
+      && !m.meta?.agent_prompt
+      && !m.meta?.peer_note,
+  )
   const remoteObjective = remoteObjectiveRow?.content ?? ''
 
   // ---- Remote turn composer (#110) ---------------------------------------
@@ -7834,7 +7883,33 @@ export function RunHubMirror() {
           role: 'system',
           content: JSON.stringify({ note: ev.text ?? '' }),
         })
+      } else if (ev.type === 'user_injected') {
+        // #1333 review round 5 (CodeRabbit): the mirror had no injection
+        // handling - a peer note delivered mid-run (no local echo exists
+        // on this client) rendered only after a reload. Append the
+        // labeled row; the queued-echo promotion is the initiating
+        // client's path and never mirrors here.
+        if (ev.peer_note && typeof ev.peer_note === 'object') {
+          st.appendRawMessage(key, {
+            id: `inj-${ev.id ?? `${key}-${Date.now()}`}`,
+            role: 'user',
+            content: ev.text ?? '',
+            images: ev.images,
+            skills: ev.skills,
+            meta: { peer_note: ev.peer_note },
+          })
+          // #1333 review round 6 (CodeRabbit): the note row ends the
+          // current emission - later text/tool frames must land BELOW
+          // it, not append to the mirrored row above. The fresh row
+          // carries the narration-silence marker in the same step (the
+          // initiating client owns the voice). A null return (buffer
+          // does not end with the user row) leaves curId untouched -
+          // no empty row is appended.
+          const nextId = st.appendMirroredAssistantEmissionAfterUser(key)
+          if (nextId) curId = nextId
+        }
       }
+
     }
     // Restore the row but never flash a gate whose answer already arrived:
     // the call is "answered" once its result or decision is known - from
@@ -11844,6 +11919,21 @@ export function Composer({
       const echo = echoes.find((e) => e.id === ev.id)
       if (echo) {
         useAgent.getState().reconcileInjected(bufKey, echo.tempId, ev.images ?? echo.images, ev.skills ?? echo.skills)
+      } else if (ev.peer_note && typeof ev.peer_note === 'object') {
+        // #1333 review round 5 (CodeRabbit): a peer note has NO local
+        // queue echo (the sender queued it from another chat), so the
+        // echo-reconcile path inserts nothing and the owner would see the
+        // note only after a history reload. Append the labeled row here:
+        // the same meta shape the persisted row carries, so the chip
+        // renders live exactly as it does after reload.
+        useAgent.getState().appendRawMessage(bufKey, {
+          id: `inj-${ev.id ?? Date.now()}`,
+          role: 'user',
+          content: ev.text ?? '',
+          images: ev.images,
+          skills: ev.skills,
+          meta: { peer_note: ev.peer_note },
+        })
       }
       setSteerFlag(bufKey, false)
       setQueueEcho(

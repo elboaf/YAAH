@@ -107,8 +107,11 @@ export interface ChatMessage {
   implementsPlan?: string
   /** #198: structural tag from the persisted row — a scheduled fire's
    *  effective prompt carries {"agent_prompt": true} and renders as a
-   *  collapsed chip instead of a full-text bubble. */
-  meta?: { agent_prompt?: boolean } | null
+   *  collapsed chip instead of a full-text bubble. #1333: a peer-note
+   *  row carries {"peer_note": {...}} and renders as a labeled chip. */
+  meta?: { agent_prompt?: boolean;
+           peer_note?: { sender_conv_id?: number | null;
+                         sender_name?: string } } | null
   /** #1386: attribution flag of the persisted `say` line - true when the
    *  line is the heuristic fallback, not a model briefing. Round-tripped by
    *  the remote transcript edit (the local path re-reads it from history). */
@@ -512,6 +515,13 @@ interface AgentState {
   appendMirroredAssistantPlaceholder: (key: string) => string
   /** Start a fresh assistant emission after injected user rows, optionally with its first text delta. */
   startAssistantEmissionAfterUser: (key: string, firstText?: string) => string | null
+  /** #1333 review round 6 (CodeRabbit): the mirror-side twin of the above -
+   *  opens the fresh emission AND registers its narration-silence marker in
+   *  one step (a mirrored row must never narrate; a plain emission does not
+   *  register, so the say-only mirror cannot narrate either). Returns null
+   *  when the buffer does not end with a user row - the caller keeps the
+   *  previous emission id (no empty row is appended). */
+  appendMirroredAssistantEmissionAfterUser: (key: string, firstText?: string) => string | null
   /** #844: a post-turn verifier rejected a natural completion. Append the
    *  verifier verdict as a system row, then open a fresh empty assistant
    *  emission for the steered re-run, so the goal row sits BETWEEN the two
@@ -1497,6 +1507,30 @@ export const useAgent = create<AgentState>((set, get) => ({
     }))
     return id
   },
+  // #1333 review round 6 (CodeRabbit): the mirror's post-injection emission
+  // opener. Same shape as startAssistantEmissionAfterUser, plus the
+  // narration-silence marker (appendMirroredAssistantPlaceholder's one-step
+  // registration) - the initiating client owns the voice, so a mirrored
+  // emission never narrates, exactly like the run's first placeholder.
+  appendMirroredAssistantEmissionAfterUser: (key, firstText = '') => {
+    const id = genId()
+    let started = false
+    set((s) => {
+      const messages = s.messagesByConv[key] ?? []
+      if (messages[messages.length - 1]?.role !== 'user') return s
+      started = true
+      return {
+        messagesByConv: {
+          ...s.messagesByConv,
+          [key]: [...messages, { id, role: 'assistant', content: firstText }],
+        },
+        mirroredAssistantIds: [...s.mirroredAssistantIds, id],
+        mirroredOwnerByConv: { ...s.mirroredOwnerByConv, [id]: key },
+      }
+    })
+    return started ? id : null
+  },
+
 
   startAssistantEmissionAfterUser: (key, firstText = '') => {
     const id = genId()

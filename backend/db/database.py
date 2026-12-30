@@ -486,6 +486,17 @@ async def get_db() -> aiosqlite.Connection:
         await db.execute(
             "ALTER TABLE conversations ADD COLUMN frozen_voice_gate TEXT"
         )
+    if "frozen_system_prompt_posture" not in conv_cols:
+        # #1333 review round 5: the execution posture the freeze was made
+        # under ("interactive" / "scheduled"). The head names the peer-note
+        # tools for interactive turns only, so a freeze is valid only for
+        # the posture it was built under - a scheduled fire refreezes its
+        # own unattended head instead of replaying peer-tool guidance.
+        # NULL (rows frozen before the gate) reads as interactive.
+        await db.execute(
+            "ALTER TABLE conversations ADD COLUMN "
+            "frozen_system_prompt_posture TEXT"
+        )
     if "session_goal" not in conv_cols:
         # #844: the conversation's durable objective (the ycode "goal card").
         # The root user prompt of each turn is stored here and re-injected
@@ -1418,6 +1429,7 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
         "frozen_system_prompt",
         "frozen_system_prompt_ws",
         "frozen_voice_gate",
+        "frozen_system_prompt_posture",
         "persisted_skill_tail",
         "persisted_skill_tail_ws",
         "session_goal",
@@ -1432,7 +1444,14 @@ async def update_conversation(conversation_id: int, *, touch_updated_at: bool = 
     updates = {
         k: normalize_workspace(v) if k == "workspace" else v
         for k, v in fields.items()
-        if k in allowed and v is not None
+        if k in allowed and (
+            v is not None
+            # #1333 review round 5: the posture stamp is CLEARED by an
+            # explicit None (an interactive freeze reclaims the row from
+            # a stale "scheduled" stamp); every other field keeps the
+            # drop-None rule.
+            or k == "frozen_system_prompt_posture"
+        )
     }
     # #844: an empty objective is the same as "no objective" — normalise it
     # to NULL so the column can never hold a meaningless empty string (the

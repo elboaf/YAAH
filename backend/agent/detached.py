@@ -85,6 +85,14 @@ _PENDING_CAP = 500
 _task: asyncio.Task | None = None
 _loop: asyncio.AbstractEventLoop | None = None
 _run_tasks: set[asyncio.Task] = set()
+# #1333 review round 5 (CodeRabbit): the per-conversation fire chain.
+# A split batch (or a rapid re-fire) schedules SEVERAL _fire tasks for
+# one conversation; competing for the same claim, a busy fire re-queues
+# its items and a re-queue landing after the winning run's final drain
+# strands them. The chain serializes: each fire awaits its predecessor
+# before claiming, so the fires run one after another and every item
+# gets its delivery attempt in order.
+_fire_chains: dict[int, asyncio.Task] = {}
 
 
 def note_run_started(conversation_id: int | None) -> None:
@@ -191,6 +199,11 @@ def _requeue_items(conversation_id: int, items: list[dict]) -> None:
             # must not launder an unattended notice into a form a later
             # scheduled fire's drain would accept.
             unattended_stamp=bool(item.get("unattended_stamp")),
+            # #1333: same discipline for the peer-note stamp -- a re-queued
+            # peer note keeps its sender identity, so every recovery route
+            # (busy drain, claim race, failed fire) lands the SAME labeled
+            # row instead of plain user text.
+            peer_note=item.get("peer_note"),
             # PR #1135 review: keep the queue id (only for real ints --
             # synthesized hand-off items may lack it or carry sentinels;
             # enqueue_message falls back to a fresh id then).
@@ -357,7 +370,8 @@ def _schedule_queue_rescue(conversation_id: int, item_id: int, text: str,
 def deliver_notices(conversation_id: int, items: list[dict], *,
                     workspace: str, model: str = "", effort=None,
                     subagent_scope: str = "",
-                    scheduled: bool = False) -> None:
+                    scheduled: bool = False,
+                    user_meta: dict | None = None) -> None:
     """Server-side continuation for generation-STAMPED queue items (#1133).
 
     A queued detached notice that survives into a run-end drain must never
@@ -386,7 +400,7 @@ def deliver_notices(conversation_id: int, items: list[dict], *,
         _deliver_notices_turn(conversation_id, items,
                               workspace=workspace, model=model,
                               effort=effort, subagent_scope=subagent_scope,
-                              scheduled=scheduled)
+                              scheduled=scheduled, user_meta=user_meta)
     )
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
@@ -395,7 +409,8 @@ def deliver_notices(conversation_id: int, items: list[dict], *,
 async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
                                 workspace: str, model: str, effort,
                                 subagent_scope: str,
-                                scheduled: bool = False) -> None:
+                                scheduled: bool = False,
+                                user_meta: dict | None = None) -> None:
     """Resolve the fire scope when the caller passed a blank one, then hand
     the stamped items to ``_followup_turn`` (see ``deliver_notices``).
 
@@ -437,7 +452,10 @@ async def _deliver_notices_turn(conversation_id: int, items: list[dict], *,
         conversation_id, items,
         workspace=workspace, model=model, effort=effort,
         subagent_scope=subagent_scope,
-        user_meta={"detached_notice_handoff": True},
+        # #1333: a caller's own meta rides through (the peer-note fire
+        # stamps the persisted row with the sender identity); the default
+        # keeps the #1133 notice-handoff tag for every other caller.
+        user_meta=user_meta or {"detached_notice_handoff": True},
         # #1441: the consuming turn's posture -- an unattended fire never
         # persists another unattended run's notice as its model input.
         scheduled=scheduled,
@@ -508,6 +526,55 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
         images.extend(item.get("images") or [])
         attachments.extend(item.get("attachments") or [])
         skills.extend(item.get("skills") or [])
+    # #1333: a peer-note item carries its sender identity on the ITEM, so
+    # the follow-up persists the row labeled even when the caller passed
+    # no explicit meta (the re-queue / claim-race routes keep the stamp).
+    if user_meta is None:
+        pn = next((it.get("peer_note") for it in items
+                   if isinstance(it.get("peer_note"), dict)), None)
+        if pn is not None:
+            user_meta = {"peer_note": dict(pn)}
+    # #1333 review round 5 (CodeRabbit, mixed batch): the joined-text
+    # shape persists ONE user row, so one sender's frame must never be
+    # applied to a batch carrying another sender's note (or the owner's
+    # plain words). A batch the caller flagged mixed (``peer_rows``) --
+    # or any batch whose peer stamps disagree -- is split: each peer
+    # note fires as its OWN labeled follow-up (its sender's frame, its
+    # own row), and plain items ride one unlabeled follow-up. No batch
+    # shape persists two senders in one row.
+    _pn_stamps = [it.get("peer_note") for it in items
+                  if isinstance(it.get("peer_note"), dict)]
+    # ANY batch carrying more than one peer note splits - same sender or
+    # not: one fire persists ONE row, so a same-sender batch of two notes
+    # must not join them into one (review round 5, CodeRabbit follow-up).
+    mixed = (isinstance(user_meta, dict)
+             and isinstance(user_meta.get("peer_rows"), list))
+    if not mixed and len(_pn_stamps) > 1:
+        mixed = True
+    if mixed:
+        peer_items = [it for it in items
+                      if isinstance(it.get("peer_note"), dict)]
+        plain_items = [it for it in items
+                       if not isinstance(it.get("peer_note"), dict)]
+        if plain_items:
+            _plain_meta = (None if isinstance(user_meta, dict)
+                           and user_meta.get("peer_rows") is not None
+                           else user_meta)
+            await _followup_turn(
+                conversation_id, plain_items,
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta=_plain_meta, scheduled=scheduled,
+            )
+        for it in peer_items:
+            await _followup_turn(
+                conversation_id, [it],
+                workspace=workspace, model=model, effort=effort,
+                subagent_scope=subagent_scope,
+                user_meta={"peer_note": dict(it["peer_note"])},
+                scheduled=scheduled,
+            )
+        return
 
     # The items this fire was asked to deliver. run_agent persists them
     # as the user row BEFORE its later setup reads; once the stream has
@@ -595,7 +662,27 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 # the recovery record -- re-queueing would duplicate it.
                 _requeue_items(conversation_id, pending)
 
-    task = asyncio.create_task(_fire(items))
+    # Review round 5: serialize the fires per conversation. A split batch
+    # (or a rapid re-fire) schedules SEVERAL _fire tasks; competing for the
+    # same claim, a busy fire re-queues its items and a re-queue landing
+    # after the winning run's final drain strands them. The chain holds
+    # each fire's task: a new fire joins the CURRENT chain member (shielded
+    # - the wait never cancels it) and becomes the new tail, so the fires
+    # run one after another and every item gets its delivery attempt in
+    # order. Each fire pops only its own entry (a newer fire's tail stays).
+    prev = _fire_chains.get(conversation_id)
+
+    async def _chained() -> None:
+        try:
+            if prev is not None and not prev.done():
+                await asyncio.shield(prev)
+            await _fire(items)
+        finally:
+            if _fire_chains.get(conversation_id) is task:
+                _fire_chains.pop(conversation_id, None)
+
+    task = asyncio.create_task(_chained())
+    _fire_chains[conversation_id] = task
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
 
