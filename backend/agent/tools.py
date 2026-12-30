@@ -852,6 +852,57 @@ _SEND_NOTE_SCHEMA = {
 }
 PEER_TOOLS = ("list_peers", "send_note")
 
+# #1334: the run-end watch. ONE schema (watch_run): create a watch
+# (target), list this chat's watches (no target), or cancel one (target +
+# cancel). Same v1 scope decision as the peer pair: interactive local
+# parent chats only - get_schemas strips it for scheduled fires and
+# remote sessions, and sub-agents stay excluded via
+# subagents._ALWAYS_EXCLUDED. The subscription row is durable; the notice
+# delivery is best-effort process-local (the issue's stated boundary).
+_WATCH_RUN_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "watch_run",
+        "description": (
+            "Watch another chat's run end: subscribe to one conversation "
+            "in THIS workspace and get exactly one labeled notice when "
+            "its current or next run ends (done, error, or cancelled) - "
+            "the target's name, the end state, and a one-line status the "
+            "target authored. No polling, no blind timer. A second watch "
+            "on the same chat REPLACES the first. Watching an already-idle "
+            "chat fires immediately with its last state. Watches expire "
+            "after the timeout (default 12 hours). Call with no target to "
+            "list this chat's watches (an expired watch is reported as "
+            "expired, never silent); target + cancel=true cancels one. "
+            "Deleting either chat cancels the watch."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": (
+                        "The chat's name (as list_peers shows it) or its "
+                        "conversation id. Omit to list this chat's watches."
+                    ),
+                },
+                "timeout_hours": {
+                    "type": "number",
+                    "description": (
+                        "Watch expiry in hours (default 12, max 72)."
+                    ),
+                },
+                "cancel": {
+                    "type": "boolean",
+                    "description": "True: cancel the watch on target.",
+                },
+            },
+        },
+    },
+}
+WATCH_TOOLS = ("watch_run",)
+_WATCH_TOOL_NAMES = set(WATCH_TOOLS)
+
 # #1462: the shared agent board. Two schemas - read_board (free read of the
 # newest entries on this workspace's board) and post_board (one entry per
 # run, the echo-storm cap from the issue's ruling). Offered on EVERY
@@ -4929,6 +4980,15 @@ TOOLS_SCHEMA += [_LIST_PEERS_SCHEMA, _SEND_NOTE_SCHEMA]
 EXECUTORS["list_peers"] = list_peers
 EXECUTORS["send_note"] = send_note
 
+# #1334: the run-end watch. Registered on every host's EXECUTORS table
+# like the peer pair; the schema is offered to local interactive chats
+# only (get_schemas' strip pass drops it for scheduled fires and remote
+# sessions), and the posture guard in execute_tool refuses a scheduled /
+# remote call that still arrives.
+TOOLS_SCHEMA += [_WATCH_RUN_SCHEMA]
+from backend.agent.watch import watch_run as _watch_run_executor
+EXECUTORS["watch_run"] = _watch_run_executor
+
 # #1462: the shared agent board. Registered on every host and every
 # surface (chats, scheduled fires, sub-agents); NOT in REMOTE_TOOLS -
 # the board lives in THIS backend database, so a remote session
@@ -4995,6 +5055,10 @@ _MUTATING_TOOLS = {
     # #1462: appends to the shared board log - a state mutation, gated
     # like a file write
     "post_board",
+    # #1334: creates/cancels a durable watch row (a state mutation, but
+    # the watch never executes anything - it delivers text; the
+    # subscriber's own access mode gates any action a notice motivates)
+    "watch_run",
 }
 _SHELL_TOOLS = {
     "bash", "powershell",
@@ -5128,23 +5192,24 @@ async def execute_tool(
         # Settings; crucially, the error must NOT name the config key or
         # file (the old message taught agents to bypass the toggle).
         return {"info": _SANDBOX_DISABLED_MSG}
-    if name in _PEER_TOOL_NAMES:
-        # #1333: the executor's posture guard (the schema-side braces in
-        # get_schemas). A scheduled fire or a remote session that still
-        # calls the tools (schemas sent before a posture flip) is refused
-        # here, with the reason - nothing queues silently. The remote
-        # posture derives from the workspace namespace and the active
-        # connection exactly like get_schemas computes it - an earlier
-        # draft referenced an undefined `remote_target` here, which made
-        # EVERY interactive call raise NameError before the guard ran.
+    if name in _PEER_TOOL_NAMES or name in _WATCH_TOOL_NAMES:
+        # #1333/#1334: the executor's posture guard (the schema-side
+        # braces in get_schemas). A scheduled fire or a remote session
+        # that still calls the tools (schemas sent before a posture flip)
+        # is refused here, with the reason - nothing queues silently. The
+        # remote posture derives from the workspace namespace and the
+        # active connection exactly like get_schemas computes it - an
+        # earlier draft referenced an undefined `remote_target` here,
+        # which made EVERY interactive call raise NameError before the
+        # guard ran.
         _remote_target = (
             namespaced is not None or remote_mod.get_remote() is not None
         )
         if scheduled or _remote_target:
             return {
                 "error": (
-                    "The peer-note tools are offered to interactive local "
-                    "chats only; this run is "
+                    "The peer-note and watch tools are offered to "
+                    "interactive local chats only; this run is "
                     + ("scheduled" if scheduled else "remote")
                     + ". Route the message to the owner instead."
                 )
@@ -5188,6 +5253,12 @@ async def execute_tool(
         if "workspace" in arguments:
             arguments = dict(arguments)
             arguments["workspace_target"] = arguments.pop("workspace")
+        arguments = {**arguments, "conversation_id": conversation_id}
+    if name in _WATCH_TOOL_NAMES:
+        # #1334: the SUBSCRIBER is the calling conversation - the model
+        # never names itself. The workspace stays positional (the
+        # subscriber's own workspace; watches are same-workspace only, so
+        # there is no target-workspace remap like the peer channel's).
         arguments = {**arguments, "conversation_id": conversation_id}
     if name in SCHEDULED_TOOLS:
         # #1441: the run's scheduled posture rides the same funnel as the
@@ -5315,6 +5386,11 @@ def get_schemas(workspace: str | None = None, scheduled: bool = False) -> list:
     if not local_interactive:
         schemas = [s for s in schemas
                    if s["function"]["name"] not in _PEER_TOOL_NAMES]
+    # #1334: the run-end watch shares the peer channel's scope decision
+    # exactly (interactive local parent chats only).
+    if not local_interactive:
+        schemas = [s for s in schemas
+                   if s["function"]["name"] not in _WATCH_TOOL_NAMES]
     # #1462: the board is LOCAL in-process state (this backend
     # database); a remote session never sees the two schemas -
     # its calls would answer from the wrong machine view.

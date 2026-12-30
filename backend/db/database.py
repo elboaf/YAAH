@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -297,6 +298,29 @@ CREATE TABLE IF NOT EXISTS board_entries (
     workspace TEXT,
     conversation_id INTEGER
 );
+
+-- #1334: run-end watches (watch_run). One durable row per
+-- (subscriber, target) pair - the ROW survives a backend restart; the
+-- NOTICE delivery it motivates is best-effort process-local (the issue's
+-- stated v1 boundary: a fired-without-delivery watch leaves a missing
+-- notice, never a stuck watch). Deleting either conversation settles the
+-- row through the FK cascades - constraints, not code.
+CREATE TABLE IF NOT EXISTS run_watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscriber_conversation_id INTEGER NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    target_conversation_id INTEGER NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    state TEXT NOT NULL DEFAULT 'active'
+        CHECK (state IN ('active', 'fired', 'expired', 'cancelled')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_watches_pair
+    ON run_watches(subscriber_conversation_id, target_conversation_id);
+CREATE INDEX IF NOT EXISTS idx_run_watches_target
+    ON run_watches(target_conversation_id, state);
 """
 
 
@@ -3145,3 +3169,126 @@ async def board_entries_since(
                 "WHERE workspace = ? AND id > ?", (ws, since))
         row = await cur.fetchone()
         return int(row["n"])
+
+
+# ---- #1334: run-end watches (watch_run) ------------------------------------
+# One durable row per (subscriber, target) pair (the unique index above).
+# The row survives a backend restart; the notice it motivates is
+# best-effort process-local. Every state flip goes through the CAS-shaped
+# helpers below (UPDATE ... WHERE state = 'active') so a concurrent settle
+# and list sweep can never double-fire or resurrect a retired watch.
+
+WATCH_DEFAULT_TIMEOUT_HOURS = 12
+WATCH_TIMEOUT_MAX_HOURS = 72
+
+
+async def upsert_run_watch(subscriber_id: int, target_id: int,
+                           timeout_hours: float = WATCH_DEFAULT_TIMEOUT_HOURS,
+                           ) -> dict:
+    """Create or REPLACE the watch on one (subscriber, target) pair
+    (#1334: stacking is the noise trap - a second watch replaces the
+    first, whatever state the first was in). Returns the stored row."""
+    now = datetime.now()
+    expires = (now + timedelta(hours=float(timeout_hours))).isoformat(
+        timespec="seconds")
+    async with open_db() as db:
+        cur = await db.execute(
+            "INSERT INTO run_watches (subscriber_conversation_id,"
+            " target_conversation_id, state, created_at, expires_at)"
+            " VALUES (?, ?, 'active', ?, ?)"
+            " ON CONFLICT(subscriber_conversation_id,"
+            " target_conversation_id) DO UPDATE SET"
+            " state = 'active', created_at = excluded.created_at,"
+            " expires_at = excluded.expires_at",
+            (int(subscriber_id), int(target_id),
+             now.isoformat(timespec="seconds"), expires),
+        )
+        await db.commit()
+        cur = await db.execute(
+            "SELECT * FROM run_watches WHERE subscriber_conversation_id=?"
+            " AND target_conversation_id=?",
+            (int(subscriber_id), int(target_id)))
+        return dict(await cur.fetchone())
+
+
+async def list_run_watches(subscriber_id: int) -> list[dict]:
+    """Every watch row of one subscriber (any state), oldest-first."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM run_watches WHERE subscriber_conversation_id=?"
+            " ORDER BY id", (int(subscriber_id),))
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def cancel_run_watch(subscriber_id: int, target_id: int) -> bool:
+    """Flip one ACTIVE watch to cancelled (the subscriber's own undo).
+    False when no active watch exists on the pair."""
+    async with open_db() as db:
+        cur = await db.execute(
+            "UPDATE run_watches SET state = 'cancelled'"
+            " WHERE subscriber_conversation_id=? AND target_conversation_id=?"
+            " AND state = 'active'",
+            (int(subscriber_id), int(target_id)))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def fire_run_watches_for_target(target_id: int) -> list[dict]:
+    """Claim every ACTIVE watch on one target, CAS to 'fired' (#1334).
+
+    Returns the claimed rows. The state flip IS the claim: a run settling
+    twice (crash + retry) or a concurrent sweep claims each watch once.
+    Expired rows are NOT claimed here (they never fire); the lazy sweep
+    below retires them at settle and list time."""
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    async with open_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM run_watches WHERE target_conversation_id=?"
+            " AND state = 'active'", (int(target_id),))
+        rows = [dict(r) for r in await cur.fetchall()]
+        claimed = []
+        for row in rows:
+            # Expired-at-claim: retire instead of firing (the lazy expiry,
+            # no timer thread). An expired watch never fires.
+            if str(row.get("expires_at") or "") <= now_iso:
+                await db.execute(
+                    "UPDATE run_watches SET state = 'expired' WHERE id=?"
+                    " AND state = 'active'", (row["id"],))
+                continue
+            cur = await db.execute(
+                "UPDATE run_watches SET state = 'fired' WHERE id=?"
+                " AND state = 'active'", (row["id"],))
+            if cur.rowcount > 0:
+                claimed.append(row)
+        await db.commit()
+        return claimed
+
+
+async def sweep_expired_run_watches(subscriber_id: int | None = None) -> None:
+    """Lazy expiry sweep (#1334): flip overdue ACTIVE rows to 'expired'.
+    Called at settle time and at watch_run(list) time - never by a timer
+    thread. An expired watch is visible in the subscriber's list, never
+    silent."""
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    sql = "UPDATE run_watches SET state = 'expired' WHERE state = 'active' AND expires_at <= ?"
+    params: tuple = (now_iso,)
+    if subscriber_id is not None:
+        sql += " AND subscriber_conversation_id = ?"
+        params = (now_iso, int(subscriber_id))
+    async with open_db() as db:
+        await db.execute(sql, params)
+        await db.commit()
+
+
+async def retire_run_watch(subscriber_id: int, target_id: int,
+                           state: str) -> None:
+    """Retire one pair's ACTIVE watch (the idle shortcut's immediate fire:
+    the row is claimed AND retired the moment the notice is delivered -
+    the CAS shape keeps a concurrent settle from resurrecting it)."""
+    async with open_db() as db:
+        await db.execute(
+            "UPDATE run_watches SET state = ?"
+            " WHERE subscriber_conversation_id=? AND target_conversation_id=?"
+            " AND state = 'active'",
+            (state, int(subscriber_id), int(target_id)))
+        await db.commit()

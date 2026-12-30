@@ -2160,6 +2160,33 @@ function PeerNoteChip({
   )
 }
 
+function WatchNoticeChip({
+  notice,
+  body,
+}: {
+  notice: { target_conv_id?: number | null; target_name?: string; end_state?: string }
+  body: string
+}) {
+  const target = notice?.target_name || 'another chat'
+  const state = notice?.end_state || 'done'
+  return (
+    <div className="flex justify-start">
+      <div className="flex max-w-[85%] flex-col items-start">
+        <div
+          data-watch-notice-chip
+          title={`Watch notice: chat '${target}' run ended (${state}) - system event, not the owner's words`}
+          className="rounded border border-sky-500/30 bg-sky-500/5 px-2 py-1 text-[11px] text-sky-200"
+        >
+          <span className="font-mono text-[10px] uppercase tracking-widest text-sky-400/80">
+            ⏱ Watch · {target} · {state}
+          </span>
+          <div className="mt-0.5 whitespace-pre-wrap break-words">{body}</div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function ExpandableAttachmentChip({
   a,
   workspaceOverride,
@@ -2590,6 +2617,17 @@ const MessageView = memo(function MessageView({ msg, live, workspaceOverride }: 
   // sets it, so hand-typed messages render unchanged in any chat.
   if (isUser && msg.meta?.agent_prompt) {
     return <AgentPromptChip prompt={msg.content} />
+  }
+  // #1334: a watch-notice row (meta.watch_notice) renders as a labeled
+  // chip - the same labeled-row family as peer notes: the owner reads
+  // exactly what woke the chat and why.
+  if (isUser && msg.meta?.watch_notice) {
+    return (
+      <WatchNoticeChip
+        notice={msg.meta.watch_notice}
+        body={msg.content}
+      />
+    )
   }
   // #1333: a peer-note row (meta.peer_note) renders as a labeled chip -
   // the note's body with the sender named, so the owner can read exactly
@@ -4209,14 +4247,16 @@ export function RemoteTranscriptDialog({
   // a fire prompt unrelated to the objective -- while the objective itself
   // came from the untagged row. The updated selection uses the untagged row
   // for BOTH the source row and the suppression comparison.
-  // #1365/#1333: a row tagged meta.agent_prompt (a scheduled fire's
-  // effective prompt) or meta.peer_note (a note that crossed from another
-  // chat) is NOT the user's objective — skip both so the goal banner never
-  // re-expands a peer note or a fire prompt as the chat's objective.
+  // #1365/#1333/#1334: a row tagged meta.agent_prompt (a scheduled fire's
+  // effective prompt), meta.peer_note (a note that crossed from another
+  // chat) or meta.watch_notice (a run-end watch notice) is NOT the user's
+  // objective — skip them so the goal banner never re-expands a system
+  // event or a fire prompt as the chat's objective.
   const remoteObjectiveRow = (renderedMessages ?? []).find(
     (m) => m.role === 'user'
       && !m.meta?.agent_prompt
-      && !m.meta?.peer_note,
+      && !m.meta?.peer_note
+      && !m.meta?.watch_notice,
   )
   const remoteObjective = remoteObjectiveRow?.content ?? ''
 
@@ -8504,7 +8544,19 @@ export function RunHubMirror() {
         // on this client) rendered only after a reload. Append the
         // labeled row; the queued-echo promotion is the initiating
         // client's path and never mirrors here.
-        if (ev.peer_note && typeof ev.peer_note === 'object') {
+        if (ev.watch_notice && typeof ev.watch_notice === 'object') {
+          // #1334: the mirror twin of the initiating client's watch row.
+          st.appendRawMessage(key, {
+            id: `inj-${ev.id ?? `${key}-${Date.now()}`}`,
+            role: 'user',
+            content: ev.text ?? '',
+            images: ev.images,
+            skills: ev.skills,
+            meta: { watch_notice: ev.watch_notice },
+          })
+          const nextId = st.appendMirroredAssistantEmissionAfterUser(key)
+          if (nextId) curId = nextId
+        } else if (ev.peer_note && typeof ev.peer_note === 'object') {
           st.appendRawMessage(key, {
             id: `inj-${ev.id ?? `${key}-${Date.now()}`}`,
             role: 'user',
@@ -12644,6 +12696,18 @@ export function Composer({
       const echo = echoes.find((e) => e.id === ev.id)
       if (echo) {
         useAgent.getState().reconcileInjected(bufKey, echo.tempId, ev.images ?? echo.images, ev.skills ?? echo.skills)
+      } else if (ev.watch_notice && typeof ev.watch_notice === 'object') {
+        // #1334: a watch notice has no local queue echo either (it was
+        // queued by the settle path), so append the labeled row here -
+        // the same meta shape the persisted row carries.
+        useAgent.getState().appendRawMessage(bufKey, {
+          id: `inj-${ev.id ?? Date.now()}`,
+          role: 'user',
+          content: ev.text ?? '',
+          images: ev.images,
+          skills: ev.skills,
+          meta: { watch_notice: ev.watch_notice },
+        })
       } else if (ev.peer_note && typeof ev.peer_note === 'object') {
         // #1333 review round 5 (CodeRabbit): a peer note has NO local
         // queue echo (the sender queued it from another chat), so the

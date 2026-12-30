@@ -275,7 +275,11 @@ export interface StoredMessage {
    *  labeled peer-note chip). */
   meta?: { agent_prompt?: boolean;
            peer_note?: { sender_conv_id?: number | null;
-                         sender_name?: string } } | null
+                         sender_name?: string };
+           /** #1334: {"watch_notice": {...}} marks a run-end watch
+            *  notice row (rendered as a labeled watch chip). */
+           watch_notice?: { target_conv_id?: number | null;
+                           target_name?: string; end_state?: string } } | null
   images?: string[] | null
   /** Structured text attachments (#142), parsed from the messages column. */
   attachments?: Array<{ name: string; size: number; content?: string; path?: string }> | null
@@ -1729,6 +1733,10 @@ export interface AgentEvent {
   /** #1333: the peer-note sender identity when the injection carries a
    *  peer note (rendered as the labeled chip; no local echo exists). */
   peer_note?: { sender_conv_id?: number | null; sender_name?: string }
+  /** #1334: the watch identity when the injection carries a run-end
+   *  watch notice (rendered as the labeled chip). */
+  watch_notice?: { target_conv_id?: number | null;
+                   target_name?: string; end_state?: string }
   /** #949: the injection delivered as a hard steer (framed as a
    *  re-prioritization, not a failed action). */
   steered?: boolean
