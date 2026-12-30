@@ -772,6 +772,49 @@ async def test_release_sweep_mixed_batch_stays_sender_separated(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_budget_exit_injection_keeps_peer_stamp(patch_model, monkeypatch):
+    """Review round 5 (CodeRabbit - review body, loop.py:8713): the
+    step-budget exit path built its user_injected events INLINE, dropping
+    the peer_note stamp - a peer note drained on that exit was announced
+    unlabeled while its stored row was tagged. Both terminal drains now
+    ride the ONE ``_injection_event`` builder."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
+    sender = await create_conversation("budget-sender", workspace=WS_A)
+    peer = await create_conversation("budget-peer", workspace=WS_A)
+
+    async def send_mid_run(client):
+        res = await tools.send_note(
+            WS_A, target="budget-peer",
+            text="note that must keep its stamp",
+            conversation_id=sender,
+        )
+        assert res.get("delivered") is True, res
+
+    patch_model(FakeClient(hook=send_mid_run))
+    # Force the step-budget exhaustion exit: the budget resolves from
+    # config.json's max_steps (FakeClient never finishes step 1).
+    # loop.py binds load_config at import (line 43): patch ITS namespace,
+    # keeping the suite config's access_mode so the bash step auto-runs
+    # (a bare {"max_steps": 1} would drop access_mode and wedge the turn
+    # on an approval prompt no test client answers).
+    import json as _json
+    import os as _os
+
+    with open(_os.environ["YAAH_CONFIG_PATH"], encoding="utf-8") as _f:
+        _suite_cfg = _json.load(_f)
+    _suite_cfg["max_steps"] = 1
+    monkeypatch.setattr(loop, "load_config", lambda: dict(_suite_cfg))
+    events = await _collect(loop.run_agent(peer, "go", WS_A))
+    types = [e["type"] for e in events]
+    assert "error" in types  # the budget exit fired
+    inj = next((e for e in events if e["type"] == "user_injected"), None)
+    assert inj is not None, types
+    assert inj.get("peer_note") == {"sender_conv_id": sender,
+                                    "sender_name": "budget-sender"}
+    assert "note that must keep its stamp" in inj["text"]
+
+
+@pytest.mark.asyncio
 async def test_protocol_boundary_inject_labeled_row(patch_model, monkeypatch):
     """Protocol-level: send -> boundary inject -> labeled transcript row,
     in-process, no network. The queued peer note drains at the receiver's

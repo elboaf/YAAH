@@ -8816,14 +8816,11 @@ async def _run_agent_claimed(
                                                    held_stop_origin=hold_stopped_origin,
                                                    scheduled=scheduled,
                                                    plain_unattended=scheduled):
-                    yield _ndjson({
-                        "type": "user_injected",
-                        "text": _inj["text"],
-                        "id": _inj["id"],
-                        "images": _inj.get("images", []),
-                        "attachments": _inj.get("attachments", []),
-                        "skills": _inj.get("skills", []),
-                    })
+                    # #1333 review round 5 (CodeRabbit): the ONE builder -
+                    # an inline event here dropped the peer_note stamp, so
+                    # a peer note drained on this exit was announced
+                    # unlabeled while its stored row was tagged.
+                    yield _ndjson(_injection_event(_inj, steered=False))
                 _lg_remaining = _handoff_end_items(
                     conversation_id,
                     workspace=turn_workspace,
@@ -8869,16 +8866,10 @@ async def _run_agent_claimed(
                                           held_stop_origin=hold_stopped_origin,
                                           scheduled=scheduled,
                                           plain_unattended=scheduled):
-            yield _ndjson(
-                {
-                    "type": "user_injected",
-                    "text": inj["text"],
-                    "id": inj["id"],
-                    "images": inj.get("images", []),
-                    "attachments": inj.get("attachments", []),
-                    "skills": inj.get("skills", []),
-                }
-            )
+            # #1333 review round 5 (CodeRabbit): the ONE builder (the
+            # budget-exhaustion twin above) - the inline shape dropped
+            # the peer_note stamp.
+            yield _ndjson(_injection_event(inj, steered=False))
         # #1133: stamped notices split off to the server-side continuation.
         remaining = _handoff_end_items(
             conversation_id,
