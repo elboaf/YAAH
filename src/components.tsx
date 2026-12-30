@@ -152,6 +152,7 @@ import { transcriptSelection, googleSearchUrl } from './selectionSearch'
 import { openExternal } from './openExternal'
 import { ApprovalCardShell, FreeTextAnswer, useCardSubmit } from "./approvalCards"
 import { SidebarSearch } from './components/SidebarSearch'
+import { BoardTicker } from './components/BoardTicker'
 import { SettingsCard } from './settingsShared'
 // Tauri invoke rejections are plain strings, not Errors — `(e as Error).message`
 // would print "undefined" and hide the real (permission) cause.
@@ -6367,6 +6368,9 @@ export function Sidebar() {
         >
           &larr; close
         </button>
+        {/* #1462: the board ticker - 2-line block above the search box;
+            clicking it opens the board view (App owns the swap). */}
+        <BoardTicker workspace={workspace ?? ''} />
         <SidebarSearch onOpenConversation={openSearchResult} />
         <ConversationList addingDevice={addingDevice} setAddingDevice={setAddingDevice} />
         <UpdateChip />

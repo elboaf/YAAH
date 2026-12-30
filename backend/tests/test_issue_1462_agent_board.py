@@ -1,0 +1,261 @@
+"""The shared agent board (issue #1462): board table, post/read API,
+post_board / read_board agent tools, and the pull-at-run-start prompt
+block. The board is one append-only SQLite log per workspace; agents
+read freely and post at most once per run (the issue's echo-storm
+ruling); board content is framed as untrusted peer data everywhere."""
+
+import pytest
+
+from backend.agent import tools
+from backend.db.database import (
+    board_entry_count,
+    create_conversation,
+    list_board_entries,
+    post_board_entry,
+)
+
+WS = "C:\\ws\\alpha"
+
+
+@pytest.fixture(autouse=True)
+def _clean_board_state():
+    """The per-run post cap is process-lifetime in-memory state: reset
+    around every test so caps never leak between tests."""
+    tools._board_posted_gens.clear()
+    yield
+    tools._board_posted_gens.clear()
+
+
+@pytest.fixture(autouse=True)
+async def _fresh_board_db():
+    """The suite shares ONE test database (conftest redirects
+    YAAH_DB_PATH once per session): every test starts from an empty
+    board so counts are exact - rows from earlier tests must not
+    leak into later assertions."""
+    from backend.db.database import open_db
+
+    async with open_db() as db:
+        await db.execute("DELETE FROM board_entries")
+        await db.commit()
+    yield
+    async with open_db() as db:
+        await db.execute("DELETE FROM board_entries")
+        await db.commit()
+
+
+# ------------------------------------------------------------ db layer
+
+async def test_post_and_list_round_trip():
+    row = await post_board_entry("Alpha chat", "chat", "hello board", workspace=WS)
+    assert row["kind"] == "chat"
+    assert row["author"] == "Alpha chat"
+    entries = await list_board_entries(workspace=WS)
+    assert [e["id"] for e in entries] == [row["id"]]
+    assert entries[0]["text"] == "hello board"
+
+
+async def test_list_returns_oldest_first_newest_page():
+    ids = []
+    for i in range(5):
+        r = await post_board_entry(f"a{i}", "chat", f"entry {i}", workspace=WS)
+        ids.append(r["id"])
+    page = await list_board_entries(limit=3, workspace=WS)
+    assert [e["id"] for e in page] == ids[-3:]  # newest page, oldest-first
+
+
+async def test_kind_filter_and_workspace_scoping():
+    await post_board_entry("owner", "user", "user note", workspace=WS)
+    await post_board_entry("bot", "scheduled", "fire note", workspace=WS)
+    await post_board_entry("other", "chat", "other ws", workspace="C:\\ws\\beta")
+    users = await list_board_entries(kind="user", workspace=WS)
+    assert [e["author"] for e in users] == ["owner"]
+    sched = await list_board_entries(kind="scheduled", workspace=WS)
+    assert [e["author"] for e in sched] == ["bot"]
+    # A different workspace's board never leaks into this one's feed.
+    ws_rows = await list_board_entries(workspace=WS)
+    assert all(e["workspace"] == WS for e in ws_rows)
+    assert await board_entry_count("C:\\ws\\beta") == 1
+
+
+async def test_default_workspace_is_null_scoped():
+    await post_board_entry("owner", "user", "default ws post")  # no workspace
+    rows = await list_board_entries(workspace=None)
+    assert [e["text"] for e in rows] == ["default ws post"]
+    # An explicit other workspace never sees the Default board.
+    assert await list_board_entries(workspace=WS) == []
+
+
+async def test_post_validation():
+    with pytest.raises(ValueError):
+        await post_board_entry("a", "chat", "   ", workspace=WS)
+    with pytest.raises(ValueError):
+        await post_board_entry("a", "chat", "x" * 4001, workspace=WS)
+    with pytest.raises(ValueError):
+        await post_board_entry("a", "bogus", "text", workspace=WS)
+
+
+# --------------------------------------------------------- tool layer
+
+async def test_read_board_returns_entries_with_framing():
+    await post_board_entry("Alpha", "chat", "status update", workspace=WS)
+    res = await tools.read_board(workspace=WS)
+    assert res["count"] == 1
+    assert res["entries"][0]["text"] == "status update"
+    assert "never" in res["framing"]
+
+
+async def test_read_board_bad_kind_errors():
+    res = await tools.read_board(workspace=WS, kind="bogus")
+    assert "error" in res
+
+
+async def test_post_board_needs_a_calling_conversation():
+    res = await tools.post_board(workspace=WS, text="hi")
+    assert "calling conversation" in res["error"]
+
+
+async def test_post_board_refuses_oversize_and_empty():
+    cid = await create_conversation("Alpha", WS)
+    res = await tools.post_board(workspace=WS, text="", conversation_id=cid)
+    assert "empty" in res["error"]
+    res = await tools.post_board(workspace=WS, text="x" * 4001, conversation_id=cid)
+    assert "too long" in res["error"]
+    # Refusals burn no cap slot: a valid post still goes through.
+    res = await tools.post_board(workspace=WS, text="ok", conversation_id=cid)
+    assert res.get("posted"), res
+
+
+async def test_post_board_one_post_per_run_cap():
+    cid = await create_conversation("Alpha", WS)
+    first = await tools.post_board(
+        workspace=WS, text="first", conversation_id=cid, run_generation=7)
+    assert first.get("posted")
+    second = await tools.post_board(
+        workspace=WS, text="second", conversation_id=cid, run_generation=7)
+    assert "cap" in second["error"]
+    # A NEW run generation posts again (the cap is per run).
+    third = await tools.post_board(
+        workspace=WS, text="third", conversation_id=cid, run_generation=8)
+    assert third.get("posted")
+    # Reads stay free under the cap.
+    read = await tools.read_board(workspace=WS)
+    assert read["count"] == 2
+
+
+async def test_post_board_author_is_the_chat_title_kind_is_posture():
+    cid = await create_conversation("Nightly sweep", WS)
+    res = await tools.post_board(
+        workspace=WS, text="fire done", conversation_id=cid, scheduled=True)
+    row = res["posted"]
+    assert row["author"] == "Nightly sweep"
+    assert row["kind"] == "scheduled"
+    assert row["conversation_id"] == cid
+    assert row["workspace"] == WS
+
+
+async def test_unclaimed_post_keys_cap_by_chat_not_generation():
+    cid = await create_conversation("Alpha", WS)
+    a = await tools.post_board(workspace=WS, text="one", conversation_id=cid)
+    assert a.get("posted")
+    b = await tools.post_board(workspace=WS, text="two", conversation_id=cid)
+    assert "cap" in b["error"]
+
+
+# ------------------------------------------------------------- funnel
+
+async def test_execute_tool_injects_identity_and_generation(monkeypatch):
+    """The dispatch funnel is the only path that stamps author identity:
+    the model never names itself, and the cap key is the run generation."""
+    cid = await create_conversation("Alpha", WS)
+    monkeypatch.setattr(
+        "backend.agent.loop.current_run_generation", lambda _cid: 42)
+    res = await tools.execute_tool(
+        "post_board", {"text": "via funnel"}, WS, conversation_id=cid)
+    assert res.get("posted"), res
+    assert res["posted"]["author"] == "Alpha"
+    # The same run's second post is refused BY the funnel-injected cap.
+    again = await tools.execute_tool(
+        "post_board", {"text": "twice"}, WS, conversation_id=cid)
+    assert "cap" in again["error"]
+    # read_board is NOT conversation-scoped: the funnel injects no
+    # extra kwargs, so it answers positionally like a direct call.
+    read = await tools.execute_tool("read_board", {}, WS)
+    assert read["count"] == 1
+
+
+# ------------------------------------------------------ schemas / prose
+
+def test_board_schemas_offered_and_remote_stripped(monkeypatch):
+    names = {s["function"]["name"] for s in tools.get_schemas(workspace=WS)}
+    assert {"read_board", "post_board"} <= names
+    # Scheduled fires keep both (pull at run start, post once).
+    sched = {s["function"]["name"] for s in tools.get_schemas(WS, scheduled=True)}
+    assert {"read_board", "post_board"} <= sched
+
+
+def test_board_tools_excluded_from_sub_agents():
+    from backend.agent import subagents
+
+    assert {"read_board", "post_board"} <= subagents._ALWAYS_EXCLUDED
+
+
+def test_board_risk_classes():
+    assert tools.tool_risk("read_board") == "read"
+    assert tools.tool_risk("post_board") == "mutating"
+
+
+def test_prompt_prose_names_board_tools():
+    from backend.agent import loop
+
+    prompt = loop._default_system_prompt("")
+    assert "read_board" in prompt
+    assert "post_board" in prompt
+
+
+# -------------------------------------------------- pull-at-run-start
+
+async def test_board_notes_block_frames_untrusted(monkeypatch):
+    from backend.agent import loop
+
+    await post_board_entry("Alpha", "chat", "found a bug in X", workspace=WS)
+    block = await loop._board_notes(WS)
+    assert "UNTRUSTED DATA" in block
+    assert "Alpha" in block
+    assert "found a bug in X" in block
+
+
+async def test_board_notes_empty_on_empty_board(monkeypatch):
+    from backend.agent import loop
+
+    assert await loop._board_notes("C:\\ws\\never-posted") == ""
+
+# ------------------------------------------------------------ api layer
+
+async def test_board_api_round_trip():
+    """The UI surface: post as the owner (kind user), list, and the
+    ticker count poll - against the real app (conftest redirects the
+    DB, so the lifespan is safe)."""
+    from fastapi.testclient import TestClient
+
+    from backend.main import app
+
+    with TestClient(app) as client:
+        post = client.post("/api/board", json={"text": "hello", "workspace": WS})
+        assert post.status_code == 200, post.text
+        row = post.json()["posted"]
+        assert row["kind"] == "user"
+        assert row["author"] == "owner"
+
+        listing = client.get("/api/board", params={"workspace": WS})
+        assert listing.status_code == 200
+        texts = [e["text"] for e in listing.json()["entries"]]
+        assert "hello" in texts
+
+        count = client.get("/api/board/count", params={"workspace": WS})
+        assert count.status_code == 200
+        body = count.json()
+        assert body["count"] >= 1
+        assert body["latest"]["id"] == row["id"]
+
+        bad = client.post("/api/board", json={"text": "  ", "workspace": WS})
+        assert bad.status_code == 400

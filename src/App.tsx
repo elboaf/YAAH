@@ -7,6 +7,7 @@ import { AgentChatLiveFollow, AgentRunWatcher, ChatPanel, ImageLightbox, Preview
 // leaves the initial bundle. The import() below is what splits it; the idle
 // prefetch warms the chunk so opening Settings costs no network round-trip.
 const SettingsView = lazy(() => import('./SettingsView').then((m) => ({ default: m.SettingsView })))
+const BoardView = lazy(() => import('./components/BoardView').then((m) => ({ default: m.BoardView })))
 import { NativeMenuGate } from './nativeMenu'
 import { useAgent, persistConversationId } from './store'
 import { NotificationSounds } from './NotificationSounds'
@@ -448,11 +449,21 @@ function MainApp() {
   // A listener here was never added, so the button set a dead local and
   // nothing opened — this is what re-opens the page.
   const [showSettings, setShowSettings] = useState(false)
+  // #1462: the board ticker dispatches `board-opened`; App owns the page
+  // swap (ChatPanel <-> BoardView) exactly like Settings does. The board
+  // is a lazy chunk too - it rides the same Suspense shape.
+  const [showBoard, setShowBoard] = useState(false)
+  const boardWorkspace = useAgent((s) => s.workspace)
   const { refresh: refreshModels } = useModelList()
   useEffect(() => {
     const open = () => setShowSettings(true)
     window.addEventListener('settings-opened', open)
     return () => window.removeEventListener('settings-opened', open)
+  }, [])
+  useEffect(() => {
+    const open = () => setShowBoard(true)
+    window.addEventListener('board-opened', open)
+    return () => window.removeEventListener('board-opened', open)
   }, [])
   return (
     <div className="relative flex h-full w-full bg-[#1e1e1e] text-[#d4d4d4] font-sans">
@@ -484,7 +495,31 @@ function MainApp() {
       {/* #988: "connected to <desktop>" chip, LAN pages only; a no-op on desktop. */}
       <LanConnectedBadge />
       <SmallScreenNav />
-      {showSettings ? (
+      {showBoard ? (
+        /* #1462: the board column swap - same lazy-chunk shape as the
+           Settings branch (a rejected import is contained; the failure
+           screen's Back to chat unmounts it). */
+        <Suspense
+          fallback={
+            <div className="flex flex-1 flex-col items-center justify-center gap-3">
+              <p className="text-xs text-zinc-400" role="status">
+                Loading board…
+              </p>
+              <button
+                className="rounded bg-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-600"
+                onClick={() => setShowBoard(false)}
+              >
+                Back to chat
+              </button>
+            </div>
+          }
+        >
+          <BoardView
+            workspace={boardWorkspace ?? ''}
+            onClose={() => setShowBoard(false)}
+          />
+        </Suspense>
+      ) : showSettings ? (
         /* The boundary wraps ONLY the Settings branch: a rejected lazy
            import is contained to the Settings surface, and its failure
            screen's Back to chat unmounts the failed boundary itself. */

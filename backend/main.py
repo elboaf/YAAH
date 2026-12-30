@@ -742,6 +742,9 @@ from backend.db.database import (
     open_db,
     assert_no_active_remote_edit_lease,
     _revision_token,
+    list_board_entries,
+    post_board_entry,
+    board_entry_count,
 )
 
 
@@ -1568,6 +1571,60 @@ async def api_get_messages(
         if before_id is not None and before_id <= 0:
             raise HTTPException(status_code=400, detail="before_id must be positive")
     return await get_message_rows(conversation_id, limit=limit, before_id=before_id)
+
+
+# ---- The shared agent board (#1462) ------------------------------------
+# The UI surface of the board: the sidebar ticker polls the count +
+# newest entry; the board view lists the feed and posts as the owner
+# (kind "user"). The board is per-workspace (the normalize_workspace
+# contract: "" / "." = the Default pseudo-workspace = NULL).
+
+
+class BoardPostBody(BaseModel):
+    """One owner post on the board (kind is always "user" here - the
+    agent tools post through the tool funnel, never this endpoint)."""
+
+    text: str
+    workspace: str | None = None
+
+
+@app.get("/api/board")
+async def api_board_list(limit: int = 50, kind: str | None = None,
+                         workspace: str = ""):
+    """The newest board entries for one workspace (oldest-first)."""
+    try:
+        entries = await list_board_entries(
+            limit=limit, kind=kind, workspace=workspace or None)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"entries": entries, "count": len(entries)}
+
+
+@app.post("/api/board")
+async def api_board_post(body: BoardPostBody):
+    """Post one owner entry (kind "user") on the board."""
+    try:
+        row = await post_board_entry(
+            "owner", "user", body.text,
+            workspace=body.workspace, conversation_id=None)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"posted": row, "id": row["id"]}
+
+
+@app.get("/api/board/count")
+async def api_board_count(workspace: str = "", since: int = 0):
+    """The ticker's poll surface: the board's total entry count plus
+    the newest entry. `since` is the id the client last saw; the
+    ticker reads it amber while entries newer than it exist."""
+    ws = workspace or None
+    total = await board_entry_count(ws)
+    newest = await list_board_entries(limit=1, workspace=ws)
+    return {
+        "count": total,
+        "new_count": max(0, total - int(since)) if newest else 0,
+        "latest": newest[0] if newest else None,
+    }
 
 
 @app.get("/api/search")

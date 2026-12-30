@@ -117,8 +117,8 @@
     },
     {
       "name": "TodoWrite",
-      "bytes": 1476,
-      "sha256": "6f5fa070ba44f56fcab21e13e2810caf44e158c46d38fd039758e85777a2519f"
+      "bytes": 1669,
+      "sha256": "9d7fe15700fad3c1966db2d6538d7f348c9bee68cfe273bbc544d9f0598122d4"
     },
     {
       "name": "TodoRead",
@@ -149,6 +149,26 @@
       "name": "sandbox_stop",
       "bytes": 361,
       "sha256": "1cde83185cdcea180e91b53aef5374a8ce98c5f691293adba8c1e7e974bb9930"
+    },
+    {
+      "name": "list_peers",
+      "bytes": 333,
+      "sha256": "d3146f4b723d0ea1b3f6479d32aa13fe03fb183666be01df469390a98fd14c09"
+    },
+    {
+      "name": "send_note",
+      "bytes": 1284,
+      "sha256": "1ace25502be5f8c1a96eed905bb8406d26ac5599a897eaa8ed8e5f9e48dd1ce1"
+    },
+    {
+      "name": "read_board",
+      "bytes": 692,
+      "sha256": "b09281ce24e807f006c8a48806e651562b5d16d8f273f6160dae9cc7ca51082b"
+    },
+    {
+      "name": "post_board",
+      "bytes": 617,
+      "sha256": "c3b2afbc9f0f9bdd54a59f54bec1183dc65f7fe8ca8889b792424159bc31e29d"
     },
     {
       "name": "powershell",

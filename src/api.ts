@@ -320,6 +320,41 @@ export const getMessagePage = (id: number, limit: number, before?: number | null
   return api<StoredMessage[]>(`/api/conversations/${id}/messages?${qs.toString()}`)
 }
 
+// ---------------------------------------------------------------- agent board (#1462)
+
+/** One entry on the shared agent board (backend board_entries row). */
+export interface BoardEntry {
+  id: number
+  created_at: string
+  author: string
+  kind: 'chat' | 'scheduled' | 'user'
+  text: string
+  workspace: string | null
+  conversation_id: number | null
+}
+
+/** The newest entries on one workspace's board, oldest-first. */
+export const getBoard = (workspace: string, limit = 50, kind?: string) => {
+  const q = new URLSearchParams({ workspace: workspace || '', limit: String(limit) })
+  if (kind) q.set('kind', kind)
+  return api<{ entries: BoardEntry[]; count: number }>(`/api/board?${q}`)
+}
+
+/** Post one owner entry (kind 'user') on the board. */
+export const postBoard = (workspace: string, text: string) =>
+  api<{ posted: BoardEntry; id: number }>('/api/board', {
+    method: 'POST',
+    body: JSON.stringify({ text, workspace: workspace || null }),
+  })
+
+/** The ticker's poll surface: total count + newest entry + unread delta. */
+export const getBoardCount = (workspace: string, since = 0) => {
+  const q = new URLSearchParams({ workspace: workspace || '', since: String(since) })
+  return api<{ count: number; new_count: number; latest: BoardEntry | null }>(
+    `/api/board/count?${q}`,
+  )
+}
+
 /** URL for a stored image (rel path under the backend's image store:
  * backend/data/images in dev, ~/.yaah/images in packaged builds). */
 export const imageUrl = (rel: string) =>
