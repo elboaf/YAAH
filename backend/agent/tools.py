@@ -1955,7 +1955,18 @@ async def send_note(
                     "workspace."
                 )
             }
-        fwd = await get_related_workspaces(sender_ws)
+        # Review round 3 (CodeRabbit): a raised related-workspace read is
+        # a pre-delivery failure like any other - the reservation is
+        # released on the exception path too (the stamp was taken before
+        # the first await; stranding it on a raised read let five lookup
+        # failures lock out a valid note). The gate refusals below keep
+        # their own releases.
+        try:
+            fwd = await get_related_workspaces(sender_ws)
+            back = await get_related_workspaces(target_ws)
+        except Exception as e:  # noqa: BLE001
+            _peer_burst_release(int(conversation_id), _burst_stamp)
+            return {"error": f"peer lookup failed: {e}"}
         if target_ws not in fwd:
             _peer_burst_release(int(conversation_id), _burst_stamp)
             return {
@@ -1965,7 +1976,6 @@ async def send_note(
                     "configured related-workspace links."
                 )
             }
-        back = await get_related_workspaces(target_ws)
         if sender_ws not in back:
             _peer_burst_release(int(conversation_id), _burst_stamp)
             return {
@@ -2038,25 +2048,12 @@ async def _send_note_cross_workspace(
     except Exception:  # noqa: BLE001 - the agent read only refines the pick
         pass
     if target:
-        # Name-first, then the precision fallback the schema advertises:
-        # an explicit conversation ID resolves through by_id WITHIN the
-        # permitted target workspace. Without this an ID target fell
-        # through to auto-selection (or created a new chat) - the "20"
-        # probe delivered to a different conversation than "A".
-        if target.isdigit() and int(target) in by_id:
-            conv = by_id[int(target)]
-            if int(target) == int(sender_id):
-                return {"error": "a chat cannot send a note to itself"}
-            if (conv.get("workspace") or None) != target_ws:
-                return {
-                    "error": (
-                        f"conversation {target} is not in the target "
-                        "workspace. Cross-workspace notes stay in the "
-                        "named workspace."
-                    )
-                }
-            return await _deliver_peer_note(
-                int(target), text, sender_id, sender_name, target_ws)
+        # Name-first, then the precision fallback the schema advertises
+        # (review round 3, CodeRabbit: the same-workspace resolver's
+        # contract applies here too - a NAME match must not lose to the
+        # id lookup. list_peers advertises candidate names, so a target
+        # that names an idle agent chat resolves to that chat even when
+        # a conversation with that numeric id also exists).
         exact = [c for c in candidates if c["name"] == target]
         if len(exact) == 1:
             return await _deliver_peer_note(
@@ -2069,7 +2066,23 @@ async def _send_note_cross_workspace(
                     "conversation id."
                 )
             }
+        # No name matched: the id fallback within the permitted target
+        # workspace. Without this an ID target fell through to
+        # auto-selection (or created a new chat) - the "20" probe
+        # delivered to a different conversation than "A".
         if target.isdigit():
+            conv = by_id.get(int(target))
+            if conv is not None and int(target) != int(sender_id):
+                if (conv.get("workspace") or None) != target_ws:
+                    return {
+                        "error": (
+                            f"conversation {target} is not in the target "
+                            "workspace. Cross-workspace notes stay in the "
+                            "named workspace."
+                        )
+                    }
+                return await _deliver_peer_note(
+                    int(target), text, sender_id, sender_name, target_ws)
             # An ID that matches no permitted conversation is refused -
             # it must never fall through to the auto-pick or to creating
             # a new chat (the request named a specific peer).

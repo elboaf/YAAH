@@ -675,3 +675,84 @@ async def test_cross_workspace_candidate_must_live_in_target_ws():
     assert res.get("delivered") is True, res
     fired = await _drain_fires()
     assert fired and fired[0][0] != agent
+
+@pytest.mark.asyncio
+async def test_lookup_failures_release_the_burst_reservation(monkeypatch):
+    """Review round 3 (CodeRabbit, thread follow-up): EVERY post-
+    reservation lookup failure releases the burst stamp - not only the
+    unknown-target refusal. A raised related-workspace read is a
+    pre-delivery failure like any other: five of them must not lock out
+    a valid note until the minute window clears."""
+    sender = await create_conversation("lkf-sender", workspace=WS_A)
+    await create_conversation("lkf-peer", workspace=WS_B)
+    await set_related_workspaces(WS_A, [WS_B])
+    await set_related_workspaces(WS_B, [WS_A])
+
+    async def _boom(ws):
+        raise RuntimeError("simulated lookup failure")
+
+    # The related-workspace read raises (the module imports it inside
+    # send_note's body, so the database module's attribute is the seam):
+    # the send is refused with the lookup error and the reservation is
+    # released every time.
+    monkeypatch.setattr(
+        "backend.db.database.get_related_workspaces", _boom)
+    for _ in range(tools.PEER_NOTE_BURST_MAX):
+        res = await tools.send_note(
+            WS_A, target="lkf-peer", text="hi",
+            conversation_id=sender, workspace_target=WS_B,
+        )
+        assert "error" in res, res
+    assert not tools._peer_note_burst.get(sender), \
+        "refused sends stranded the burst reservation"
+    # The cap was never consumed by the failures: undo the patch, and
+    # the real note delivers.
+    monkeypatch.undo()
+    res = await tools.send_note(
+        WS_A, target="lkf-peer", text="real",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    assert res.get("delivered") is True, res
+    tasks = [t for t in detached._run_tasks if not t.done()]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cross_workspace_name_beats_id_on_collision():
+    """Review round 3 (CodeRabbit, thread follow-up): name matching
+    comes BEFORE the id lookup in the cross-workspace branch too. The
+    collision the finding names: an idle agent chat NAMED "20" pinned
+    to one conversation, while ANOTHER conversation in the target
+    workspace carries the id 20 - target "20" must resolve to the NAMED
+    agent's conversation, not to conversation id 20."""
+    from backend.db.database import create_agent
+    sender = await create_conversation("nbc-sender", workspace=WS_A)
+    await set_related_workspaces(WS_A, [WS_B])
+    await set_related_workspaces(WS_B, [WS_A])
+    # The collision the finding names, built deterministically: fill
+    # conversations until one lands on id 20 (ids are sequence-minted),
+    # then pin an agent chat NAMED "20" to a DIFFERENT conversation.
+    # Target "20" must resolve to the named agent's chat, not to
+    # conversation id 20.
+    filler_id = None
+    for _ in range(60):
+        filler = await create_conversation("nbc-fill", workspace=WS_B)
+        if filler == 20:
+            filler_id = filler
+            break
+    if filler_id is None:
+        pytest.skip("conversation id 20 not reachable in this DB state")
+    agent_conv = await create_conversation("nbc-agent", workspace=WS_B)
+    await create_agent({
+        "id": "nbc-agent-row", "workspace": WS_B, "name": "20",
+        "prompt": "p", "conversation_id": agent_conv,
+    })
+    res = await tools.send_note(
+        WS_A, target="20", text="hi",
+        conversation_id=sender, workspace_target=WS_B,
+    )
+    assert res.get("delivered") is True, res
+    fired = await _drain_fires()
+    assert fired and fired[0][0] == agent_conv, \
+        "the named agent chat must win target '20' over conversation 20"
