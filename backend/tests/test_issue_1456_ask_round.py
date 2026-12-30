@@ -225,6 +225,10 @@ async def test_ask_round_registration_carries_kind_for_hydration():
         snap = scheduler_mod.tape_snapshot(CONV)
         assert snap["pending_question"]["kind"] == "ask_round"
         assert snap["pending_question"]["args"] == ROUND_ARGS
+        # #1456 review: the round rides ONLY the question lane - a gate
+        # registration would hydrate a phantom ApprovalCard whose
+        # Approve submits the bare word "approve" as a raw answer.
+        assert snap["pending_gate"] is None
     finally:
         loop.clear_pending_question(CONV)
         scheduler_mod._tape_buffers.pop(CONV, None)
@@ -247,3 +251,61 @@ def test_ask_round_excluded_from_subagents():
         s["function"]["name"] for s in subagents._resolve_tools(defn, workspace=None)
     }
     assert "ask_round" not in resolved
+
+@pytest.mark.asyncio
+async def test_ask_round_empty_questions_never_register_a_wait(fake_model, tmp_path):
+    """#1456 review: a round with no usable question must be answered
+    with an error BEFORE the wait machinery registers - the frontend
+    normalizes an empty round to zero rows, so the phantom card is
+    retired as a 409 and no recovery can restore it."""
+    from backend.db.database import create_conversation
+    cid = await create_conversation("ask_round empty")
+    fake_model.append(
+        [
+            {"type": "content", "text": "Asking an empty round."},
+            {"type": "tool_calls", "tool_calls": [
+                {"id": "r-empty", "type": "function",
+                 "function": {"name": "ask_round",
+                              "arguments": json.dumps({"questions": []})}},
+            ]},
+            {"type": "finish"},
+        ]
+    )
+    fake_model.append([{"type": "content", "text": "Noted."}, {"type": "finish"}])
+    events, _ = await asyncio.gather(
+        collect(loop.run_agent(cid, "go", str(tmp_path))),
+        asyncio.sleep(0.3),
+    )
+    tool_results = [
+        e for e in events
+        if e["type"] == "tool_result" and e.get("call_id") == "r-empty"
+    ]
+    assert tool_results, "expected an ask_round tool_result"
+    assert tool_results[0]["result"].get("error")
+    # No phantom wait was registered for this call.
+    assert f"{cid}:r-empty" not in loop._pending_answers
+
+
+def test_ask_round_gate_lane_excluded():
+    """#1456 review: an ask_round registration must not surface as
+    pending_gate (the approval lane) - only approval and plan gates do."""
+    CONV = "askround-gate-lane"
+    loop.note_pending_question(CONV, "g1", ROUND_ARGS, kind="ask_round")
+    try:
+        assert loop.pending_gate_record(CONV) is None
+    finally:
+        loop.clear_pending_question(CONV)
+
+
+def test_ask_round_omitted_from_remote_owned_turns():
+    """#1456 review: remote dispatch has no ask_round branch, so the
+    schema must not be offered on a remote-owned turn (_schemas_for
+    filters _LOCAL_ONLY_TOOL_NAMES)."""
+    from backend.agent import remote_runner
+
+    offered = {
+        s["function"]["name"]
+        for s in remote_runner._schemas_for(workspace=None)
+    }
+    assert "ask_round" not in offered
+    assert "ask_user" in offered  # the skill's fallback stays available

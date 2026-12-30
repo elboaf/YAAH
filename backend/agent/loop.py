@@ -1155,8 +1155,16 @@ def _default_system_prompt(workspace: str = "",
         "spawn_agent (delegate self-contained work to a sub-agent; see the "
         "sub-agents index below)",
         "ask_user",
-        "ask_round (put a whole round of questions to the user at once; "
-        "one approve submits all answers - #1456)",
+        # #1456 review: remote dispatch has no ask_round branch (the schema
+        # is filtered out for remote-owned turns), so the prose omits it
+        # there too - the grilling skill's ask_user fallback covers it.
+        # Mirrors the host resolution above: when the workspace's owning
+        # device is reachable the turn is remote-owned and the schema is
+        # filtered out there (#1456 review), so the prose omits it too -
+        # the grilling skill's ask_user fallback covers remote turns.
+        ("ask_round (put a whole round of questions to the user at once; "
+         "one approve submits all answers - #1456)"
+         if host is None else ""),
         "load_skill",
         "branch_select (switch the workspace to a branch, on the user's "
         "request; creates it when missing)",
@@ -1584,7 +1592,12 @@ def pending_gate_record(conversation_id, owner_id: str | None = None) -> dict | 
     )
     if rec is None:
         return None
-    if rec.get("kind", "ask_user") == "ask_user":
+    # #1456 review: an ask_round registration rides ONLY the question
+    # lane - exposing it as a gate too would hydrate a phantom
+    # ApprovalCard whose Approve button submits the bare word
+    # "approve" through the round's raw-answer fallback, completing
+    # the round without answer rows.
+    if rec.get("kind", "ask_user") not in ("approval", "plan"):
         return None
     return dict(rec)
 
@@ -8341,6 +8354,20 @@ async def _run_agent_claimed(
                                     "run); decide yourself or note the open "
                                     "questions in your report"
                                 ),
+                            }
+                        elif not _round_recommendations(args):
+                            # #1456 review: no usable question means no
+                            # usable wait - the frontend normalizes an empty
+                            # round to zero rows, so the phantom card gets
+                            # retired as a 409 and no recovery path can
+                            # restore it. Answer the tool instead of
+                            # registering a wait the card can never serve.
+                            result = {
+                                "error": (
+                                    "ask_round needs at least one usable "
+                                    "question; send a single ask_user call "
+                                    "instead"
+                                )
                             }
                         else:
                             result = await _ask_round(
