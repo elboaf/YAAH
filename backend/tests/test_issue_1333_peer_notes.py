@@ -533,7 +533,107 @@ async def test_peer_rescue_batch_keeps_the_claimed_note(monkeypatch):
     # The batch carries the metadata-preserving shape - downstream
     # the follow-up splits a multi-note batch per note.
     assert isinstance(kw["user_meta"], dict)
+    # Review round 8: the queue assertion runs BEFORE any cleanup
+    # (the finally above only pops on teardown - the assert here
+    # proves the rescue CLAIMED both notes, not that the test
+    # emptied the queue): a delivered note is out of the queue.
     assert loop.queue_items(cid) == []
+
+
+@pytest.mark.asyncio
+async def test_peer_rescue_batch_claims_every_item(monkeypatch):
+    """Review round 8 (CodeRabbit): deliver_notices expects the
+    caller to remove its items first. The round-7 batch added the
+    REMAINING queued notes to the hand WITHOUT claiming them - a
+    second watcher or run could deliver the same note again. The
+    rescue now claims every batch item; a lost claim (a concurrent
+    drain won it) stays out of the batch."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 5)
+    fired: list = []
+
+    def _fake_deliver(cid, items, **kw):
+        fired.append((cid, items, kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    cid = 9114
+    loop._message_queues.pop(cid, None)
+    pn = {"sender_conv_id": 42, "sender_name": "x"}
+    watched = loop.enqueue_message(cid, "[peer note from 'x'] first",
+                                  peer_note=dict(pn))
+    second = loop.enqueue_message(cid, "[peer note from 'x'] second",
+                                  peer_note=dict(pn))
+    try:
+        tools._schedule_peer_rescue(
+            cid, int(watched["id"]), watched["text"],
+            sender_id=42, sender_name="x",
+        )
+        for _ in range(200):
+            if fired:
+                break
+            await asyncio.sleep(0.01)
+        # The queue state the bot asked for: checked BEFORE any
+        # cleanup - every batch item is claimed out of the queue.
+        assert loop.queue_items(cid) == []
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop._message_queues.pop(cid, None)
+    assert fired, "the rescue must deliver the batch"
+    items = fired[0][1]
+    assert len(items) == 2
+    ids = {it["id"] for it in items}
+    assert ids == {int(watched["id"]), int(second["id"])}
+
+
+@pytest.mark.asyncio
+async def test_peer_rescue_holds_under_a_hard_stop(monkeypatch):
+    """Review round 8 (CodeRabbit): a hard Stop holds the queue on
+    purpose - the finalization-window rescue must not auto-fire the
+    notes after Stop. The watched note STAYS QUEUED for the next
+    real run's boundary drain; the hold lifts on its own once a
+    newer run claims the conversation (generation moves past)."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 5)
+    fired: list = []
+
+    def _fake_deliver(cid, items, **kw):
+        fired.append((cid, items, kw))
+
+    monkeypatch.setattr(detached, "deliver_notices", _fake_deliver)
+    cid = 9115
+    loop._message_queues.pop(cid, None)
+    pn = {"sender_conv_id": 42, "sender_name": "x"}
+    watched = loop.enqueue_message(cid, "[peer note from 'x'] hello",
+                                  peer_note=dict(pn))
+    try:
+        # The stopped run stamped the hold at generation 7; the
+        # claim has not moved (still 7 or older - nothing newer
+        # claimed after the Stop).
+        loop.note_run_stopped(cid, 7)
+        loop._run_gen[cid] = 7
+        tools._schedule_peer_rescue(
+            cid, int(watched["id"]), watched["text"],
+            sender_id=42, sender_name="x",
+        )
+        await asyncio.sleep(0.15)  # several polls pass under the hold
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        # Held: nothing fired and the watched note stays queued.
+        assert fired == []
+        assert loop.queue_items(cid) != []
+    finally:
+        loop._stopped_generations.pop(cid, None)
+        loop._run_gen.pop(cid, None)
+        loop._message_queues.pop(cid, None)
+    # The hold lifts on its own: a newer run claims the chat
+    # (generation moves past the held one) - the watcher would
+    # deliver then. Proven by the release-sweep twin's discipline
+    # (the generation-keyed hold); no second fire is asserted here
+    # because the watcher task has already ended by design.
+    assert fired == []
 
 
 @pytest.mark.asyncio

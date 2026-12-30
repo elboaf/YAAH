@@ -1834,6 +1834,19 @@ def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
                 await asyncio.sleep(_PEER_RESCUE_POLL_SECONDS)
                 if loop_mod.agent_is_running(conversation_id):
                     continue  # still running: a boundary drain takes it
+                # Review round 8 (CodeRabbit): a hard Stop holds the
+                # queue on purpose -- nothing auto-fires after Stop (the
+                # release sweep's hold, mirrored here). Peer notes carry
+                # no generation stamp, so the hold is membership-based:
+                # a live Stop hold parks the notes for the next real
+                # run's boundary drain; a newer run moving the claim
+                # past the held generation lifts the hold on its own
+                # (the same key discipline as hold_after_stop).
+                _held = loop_mod._stopped_generations.get(conversation_id)
+                _gen = loop_mod.current_run_generation(conversation_id)
+                if (_held is not None and _gen is not None
+                        and _gen <= _held):
+                    return  # hard Stop: the notes stay held
                 # Taken by a consumer (a boundary drain, or the run-end
                 # split's server hand-off)? Deliver -- stay silent.
                 if not loop_mod.remove_queued(conversation_id, item_id):
@@ -1850,7 +1863,17 @@ def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
                 # lone claimed note keeps the single-item delivery.
                 _others = [it for it in loop_mod.queue_items(conversation_id)
                            if isinstance(it.get("peer_note"), dict)]
-                _batch = [item] + _others
+                # Review round 8 (CodeRabbit): deliver_notices' contract
+                # is caller custody -- the caller removes its items
+                # before the hand. Sweep the batch WITHOUT removing it
+                # let a second watcher or run deliver the same note
+                # again: claim every remaining item and keep the ones
+                # this watcher actually took (a concurrent drain
+                # wins a lost claim and it stays silent).
+                _batch = [it for it in _others
+                           if loop_mod.remove_queued(conversation_id,
+                                                      int(it["id"]))]
+                _batch = [item] + _batch
                 if len(_batch) > 1:
                     detached_mod.deliver_notices(
                         conversation_id, _batch,
