@@ -658,7 +658,17 @@ async def test_interactive_driver_failure_reaches_hub_subscribers(_clean_runs, m
             timeout=10,
         )
         assert res.status_code == 200, res.text
-        await _await_driver(cid)
+        # This test's stub turn RAISES on purpose: the driver task ends
+        # on that re-raise after the fan-out (the contract under test),
+        # so the driver await must swallow it - the remote twin below
+        # (test_remote_driver_failure_reports_error_to_subscribers)
+        # already pins exactly this shape.
+        task = loop_mod.server_run_task(cid)
+        if task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=15)
+            except RuntimeError:
+                pass  # the driver re-raises after the fan-out - expected
     events = await _drain_hub(frames)
     types = [e["type"] for e in events]
     assert types[0] == "text", events
