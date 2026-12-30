@@ -57,6 +57,13 @@ vi.mock('./api', async (importOriginal) => {
       historyCalls.push(id)
       return historyRows
     }),
+    // #1455: the tail-only read the components use; the same fixture rows
+    // and the same call tracking (the race tests program it like
+    // getMessages).
+    getMessagePage: vi.fn(async (id: number) => {
+      historyCalls.push(id)
+      return historyRows
+    }),
     getAgentTape: vi.fn(async (_cid: number, after = 0) => {
       tapeCalls.push(after)
       // The backend serves the RETAINED window [after - len, after) with
@@ -437,7 +444,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     ]
     tapeSnapshot = { running: false, offset: 2, epoch: 'race-run', events: [], outcome: { type: 'done' } }
     const apiMod = await import('./api')
-    const gm = apiMod.getMessages as unknown as ReturnType<typeof vi.fn>
+    const gm = apiMod.getMessagePage as unknown as ReturnType<typeof vi.fn>
     gm.mockImplementationOnce(async () => {
       historyCalls.push(42)
       return [{ id: 1, role: 'assistant', content: 'EARLY-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null }]
@@ -464,7 +471,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     ]
     tapeSnapshot = { running: false, offset: 2, epoch: 'epoch-move-run', events: [], outcome: { type: 'done' } }
     const apiMod = await import('./api')
-    const gm = apiMod.getMessages as unknown as ReturnType<typeof vi.fn>
+    const gm = apiMod.getMessagePage as unknown as ReturnType<typeof vi.fn>
     const { hubDeliverForTests } = await import('./runHub')
     // Read 1 (parallel pair): EARLY rows. Read 2 (the re-fetch): a NEWER
     // mirrored run's tool-gap frame bumps the activity epoch MID-FETCH,
@@ -500,7 +507,7 @@ describe('#1204 reattach to backend truth (wake/reconnect)', () => {
     ]
     tapeSnapshot = { running: false, offset: 2, epoch: 'local-run-race', events: [], outcome: { type: 'done' } }
     const apiMod = await import('./api')
-    const gm = apiMod.getMessages as unknown as ReturnType<typeof vi.fn>
+    const gm = apiMod.getMessagePage as unknown as ReturnType<typeof vi.fn>
     gm.mockImplementationOnce(async () => {
       historyCalls.push(42)
       return [{ id: 1, role: 'assistant', content: 'EARLY-TRANSCRIPT', images: [], tool_call_id: null, tool_calls: null, sub_agent_transcript: null }]

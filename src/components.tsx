@@ -6,6 +6,7 @@ import {
   createConversation,
   getConversation,
   getMessages,
+  getMessagePage,
   getConfig,
   updateConfig,
   listLanSessions,
@@ -118,7 +119,6 @@ import { hubIsSubscribed, hubSubscribe, hubUnsubscribe, hubOnEvent, hubOnReconne
 import { createDeltaBuffer } from './deltaBuffer'
 import { normalizeAskOptions } from './askOptions'
 import { buildMessages, type TapeGateAction, convWorkspaceCache, lastAssistantId, resolveSendTarget, resolveSendTargetAsync, tapeQuestionAction, gateActionForEvent, selectMessages, goalIterationCount, useAgent, useError, useStatus, type AccessMode, type ChatMessage, type Toast, type PendingApproval, type PendingPlanApproval, type PendingQuestion, type ToolCall, type SubAgentRun, type AgentStatus, type TodoItem } from './store'
-import { normalizeRoundQuestions, resolveRecommended, type RoundQuestion } from './store'
 import { useUpdateCheck } from './update'
 import { remoteConversationKey, useRemoteConversations } from './remoteConversationStore'
 import { useTts, splitSentences, liveProse, spokenLine, setKokoroShaping } from './speech'
@@ -436,247 +436,6 @@ function AskUserCard({ pending, remote }: { pending: PendingQuestion; remote?: {
     </ApprovalCardShell>
   )
 }
-
-/** #1456 (ez-grill, Variation C): the whole grilling round on ONE card.
- *  Every question row shows only the recommended answer (label + trade-off);
- *  clicking a row pushes its options open INLINE under it (no flyout); a
- *  swapped pick carries the amber `picked` badge and moves the row tick;
- *  the footer counts changed rows and Enter approves the whole round - one
- *  submit returns every answer (the backend's ask_round wait). */
-export function AskRoundCard({ pending, remote }: { pending: PendingQuestion; remote?: { hostId: string; conversationId: string } }) {
-  const conversationId = useAgent((s) => s.conversationId)
-  const setPendingQuestion = useAgent((s) => s.setPendingQuestion)
-  const sendAnswer = (text: string): Promise<unknown> => {
-    return remote
-      ? submitRemoteAnswer(remote.hostId, remote.conversationId, pending.callId, text)
-      : conversationId === null
-        ? Promise.reject(new Error('no conversation'))
-        : submitAnswer(conversationId, pending.callId, text)
-  }
-  // One submit state for the whole card (the round submits once).
-  const [submitting, setSubmitting] = useState(false)
-  const [err, setErr] = useState<string | null>(null)
-  const rows = pending.round ?? []
-  // Per-row state: the chosen answer label (pre-filled with the
-  // recommendation), the expanded row index, and the free-text rows.
-  const [picks, setPicks] = useState<Array<string | null>>(() =>
-    rows.map((q) => resolveRecommended(q) ?? null),
-  )
-  const [openIdx, setOpenIdx] = useState<number | null>(null)
-  const [customOpen, setCustomOpen] = useState(false)
-  const [custom, setCustom] = useState('')
-
-  const changedCount = rows.reduce(
-    (n, q, i) => {
-      const rec = resolveRecommended(q)
-      const pick = picks[i]
-      return n + (pick !== null && pick !== rec ? 1 : 0)
-    },
-    0,
-  )
-
-  const approve = () => {
-    if (submitting) return
-    // Every row must carry an answer; an untouched row without a
-    // recommendation blocks the approve (the model should always
-    // recommend, so this is the model-failure path).
-    for (let i = 0; i < rows.length; i++) {
-      if (picks[i] === null) {
-        setErr(`question ${i + 1} has no answer yet - pick one`)
-        setOpenIdx(i)
-        return
-      }
-    }
-    setErr(null)
-    setSubmitting(true)
-    const payload = JSON.stringify(
-      rows.map((q, i) => {
-        const rec = resolveRecommended(q)
-        const answer = picks[i] as string
-        return { question: q.question, answer, changed: answer !== rec }
-      }),
-    )
-    sendAnswer(payload)
-      .then(() => {
-        setSubmitting(false)
-        setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
-      })
-      .catch((e) => {
-        const msg = e instanceof Error ? e.message : String(e)
-        // #1056 discipline: a 409 means the asking run is gone - retire.
-        if (/^409\s*:/.test(msg)) {
-          setSubmitting(false)
-          setPendingQuestion((q) => (q && q.callId === pending.callId ? null : q))
-          return
-        }
-        setErr(msg)
-        setSubmitting(false)
-      })
-  }
-
-  // Voice: a dictated answer routes to the row whose labels match
-  // ("question — label" prefixed labels are unique across the round, the
-  // same shape the PTT router dispatches); a transcript matching nothing
-  // stages into the free text (same forgiving matcher as the
-  // single-question card).
-  useVoiceAnswer('yaah-answer-ask', pending.callId, submitting, (ans) => {
-    const allLabels = rows.flatMap((q) =>
-      q.options.map((o) => `${q.question} — ${o.label}`),
-    )
-    const picked = matchOptionLabel(ans, allLabels)
-    if (typeof picked === 'string') {
-      const target = picked.includes(' — ') ? picked.split(' — ').slice(1).join(' — ') : picked
-      const idx = rows.findIndex((q) => q.options.some((o) => o.label === target))
-      if (idx >= 0) {
-        setPicks((prev) => prev.map((p, i) => (i === idx ? rows[idx].options.find((o) => o.label === target)!.label : p)))
-        setOpenIdx(idx)
-        return
-      }
-    }
-    setCustomOpen(true)
-    setCustom(ans)
-  })
-
-  // The composer's Enter dispatches this while the round card is up
-  // (the composer owns the global key handling; the card owns the
-  // approve). A focus inside the free-text input keeps its own Enter.
-  useEffect(() => {
-    const onApprove = (e: Event) => {
-      const { callId } = (e as CustomEvent<{ callId: string }>).detail ?? {}
-      if (callId === pending.callId) approve()
-    }
-    window.addEventListener('yaah-round-approve', onApprove)
-    return () => window.removeEventListener('yaah-round-approve', onApprove)
-    // approve closes over the current picks/rows; re-subscribing on
-    // every state change keeps the listener honest.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending.callId, picks, rows, submitting])
-
-  return (
-    <ApprovalCardShell
-      color="orange"
-      icon="▾"
-      title="grill round"
-      sub={`#live · ${rows.length} question${rows.length === 1 ? '' : 's'} · pick, then approve`}
-      err={err}
-    >
-      <div className="lg-sheet" style={{ maxHeight: '40vh', overflowY: 'auto' }}>
-        {rows.map((q, i) => {
-          const rec = resolveRecommended(q)
-          const pick = picks[i]
-          const changed = pick !== null && pick !== rec
-          return (
-            <div key={i}>
-              <button
-                className={`lg-row ${disabledCls(submitting)}`}
-                disabled={submitting}
-                onClick={() => setOpenIdx(openIdx === i ? null : i)}
-                aria-expanded={openIdx === i}
-              >
-                <span aria-hidden="true" className={`lg-key ${pick !== null ? 'lg-key--chosen' : ''}`}>
-                  {pick !== null ? '✓' : '·'}
-                </span>
-                <span className="lg-val">
-                  <span className="lg-opt-label">{q.question}</span>
-                  {pick !== null && (
-                    <span className="lg-opt-desc">
-                      {pick}
-                      {changed && <span className="lg-picked-badge">picked</span>}
-                    </span>
-                  )}
-                </span>
-                {openIdx !== i && q.options.length > 0 && (
-                  <span aria-hidden="true" className="lg-round-more">+{q.options.length} ›</span>
-                )}
-              </button>
-              {openIdx === i && (
-                <div className="lg-round-options">
-                  {q.options.map((o, j) => (
-                    <AskOptionRow
-                      key={j}
-                      label={o.label}
-                      description={o.description}
-                      chosen={picks[i] === o.label}
-                      disabled={submitting}
-                      onClick={() => {
-                        setPicks((prev) => prev.map((p, k) => (k === i ? o.label : p)))
-                        setCustomOpen(false)
-                        setCustom('')
-                      }}
-                    />
-                  ))}
-                  {!customOpen && (
-                    <button
-                      className="lg-row lg-row--else"
-                      disabled={submitting}
-                      onClick={() => { setCustomOpen(true); setCustom('') }}
-                    >
-                      <span aria-hidden="true" className="lg-key lg-key--faint">…</span>
-                      <span className="lg-val lg-else">Type your own answer…</span>
-                    </button>
-                  )}
-                  {customOpen && (
-                    <div className="lg-inputrow">
-                      <span aria-hidden="true" className="lg-key lg-key--faint">✎</span>
-                      <input
-                        autoFocus
-                        className="lg-input"
-                        placeholder="Type your own answer…"
-                        value={custom}
-                        onChange={(e) => setCustom(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && custom.trim()) {
-                            e.preventDefault()
-                            setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
-                            setCustomOpen(false)
-                            setCustom('')
-                          }
-                        }}
-                      />
-                      <button
-                        className="lg-send lg-send--orange"
-                        disabled={!custom.trim() || submitting}
-                        onClick={() => {
-                          setPicks((prev) => prev.map((p, k) => (k === i ? custom.trim() : p)))
-                          setCustomOpen(false)
-                          setCustom('')
-                        }}
-                      >
-                        Set
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )
-        })}
-        <div className="lg-round-footer">
-          <span className="lg-round-hint">
-            {changedCount > 0
-              ? `${changedCount} of ${rows.length} changed · enter = approve round`
-              : `enter = approve round`}
-          </span>
-          {/* Enter approves the round while the card is up, even with the
-              focus in the composer or an option row (the mockup's contract:
-              "enter = approve round"). A focus inside the free-text input
-              keeps its own Enter (set the typed answer). */}
-          <button
-            className="lg-send lg-send--orange"
-            disabled={submitting}
-            onClick={approve}
-          >
-            {submitting ? '…' : `approve all ${rows.length}`}
-          </button>
-        </div>
-      </div>
-    </ApprovalCardShell>
-  )
-}
-
-function disabledCls(submitting: boolean): string {
-  return submitting ? '' : 'cursor-pointer'
-}
 /** Live approval card: a tool call blocked by the access-mode gate (ask
  *  mode). Approve executes it, Deny returns an error to the model; typed
  *  text denies with that text as guidance. Plan mode reuses this card with
@@ -911,73 +670,9 @@ function AskUserTrace({ tc }: { tc: ToolCall }) {
   )
 }
 
-/** #1456: an answered ask_round call as it appears in the trace/history -
- *  one row per question, the answer carrying the amber `picked` badge when
- *  it differs from the model's recommendation. */
-function AskRoundTrace({ tc }: { tc: ToolCall }) {
-  const args = (tc.args ?? {}) as { questions?: unknown }
-  const result = (tc.result ?? {}) as {
-    answers?: Array<{ question?: string; answer?: string; changed?: boolean }> | null
-    note?: string
-    answer?: string | null
-  }
-  const questions = normalizeRoundQuestions(args.questions)
-  const answers = Array.isArray(result.answers) ? result.answers : null
-  if (answers === null) {
-    // Not answered (run stopped / scheduled skip) - or a payload that did
-    // not parse (the backend rode the raw string through as `answer`).
-    const raw = typeof result.answer === 'string' && result.answer ? result.answer : null
-    return (
-      <div>
-        {questions.map((q, i) => (
-          <div className="lg-row" key={i}>
-            <span aria-hidden="true" className="lg-key">Q</span>
-            <p className="lg-val lg-val--q">{q.question}</p>
-          </div>
-        ))}
-        <div className="lg-row">
-          <span aria-hidden="true" className="lg-key lg-key--faint">…</span>
-          <p className="lg-val lg-val--mono">{raw ?? result.note ?? 'not answered'}</p>
-        </div>
-      </div>
-    )
-  }
-  return (
-    <div>
-      {questions.map((q, i) => {
-        const row = answers.find((a) => a.question === q.question)
-        const answer = row && typeof row.answer === 'string' ? row.answer : null
-        const changed = Boolean(row?.changed)
-        const rec = resolveRecommended(q)
-        return (
-          <div key={i}>
-            <div className="lg-row">
-              <span aria-hidden="true" className={`lg-key ${answer !== null ? 'lg-key--chosen' : ''}`}>
-                {answer !== null ? '✓' : '·'}
-              </span>
-              <p className="lg-val lg-val--q">
-                {q.question}
-                {answer !== null && (
-                  <span className="lg-opt-desc">
-                    {answer}
-                    {changed && <span className="lg-picked-badge">picked</span>}
-                  </span>
-                )}
-                {answer === null && rec !== undefined && (
-                  <span className="lg-opt-desc">no answer (recommended: {rec})</span>
-                )}
-              </p>
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
 /** Icon + color identity per tool, so rows read at a glance. */
 function toolGlyph(name: string): string {
-  if (name === 'ask_user' || name === 'ask_round') return '?'
+  if (name === 'ask_user') return '?'
   if (name === 'exit_plan') return '▸'
   if (name === 'spawn_agent') return '⧉'
   if (name === 'read_file') return '▤'
@@ -994,7 +689,7 @@ function toolGlyph(name: string): string {
 }
 
 function toolGlyphColor(name: string): string {
-  if (name === 'ask_user' || name === 'ask_round') return 'text-orange-400'
+  if (name === 'ask_user') return 'text-orange-400'
   if (name === 'exit_plan') return 'text-sky-400'
   if (name === 'spawn_agent') return 'text-fuchsia-400'
   if (name === 'read_file') return 'text-sky-400'
@@ -1215,6 +910,11 @@ function AgentTelemetry({ tape, compact = false }: { tape: string; compact?: boo
  *  turns amber past 30s ("still waiting") to distinguish a hung/slow
  *  provider from a paused run. */
 const MODEL_CALL_GRACE_MS = 5_000
+
+// #1455: the transcript window size — the newest N rows on open and each
+// scroll-up page. A named constant (not a magic number): the backend bound
+// and the UI window agree on this value.
+const TRANSCRIPT_PAGE = 200
 
 function ModelCallWaiting() {
   const mc = useAgent((s) => s.modelCallByConv[s.bufferKey()] ?? null)
@@ -1551,10 +1251,6 @@ export function ToolCallRow({ tc }: { tc: ToolCall }) {
   const body = open ? (() => {
     if (tc.name === 'ask_user') {
       return <AskUserTrace tc={tc} />
-    }
-    if (tc.name === 'ask_round') {
-      // #1456: the answered round renders one row per question.
-      return <AskRoundTrace tc={tc} />
     }
     if (tc.name === 'exit_plan') {
       const result = (tc.result ?? {}) as { decision?: string; feedback?: string; note?: string }
@@ -4217,11 +3913,10 @@ export function RemoteTranscriptDialog({
         // #308 follow-up: a remote ask_user call parks the turn on the same
         // answer future the local loop uses; render the card against the
         // remote key so the user can answer and the row shows the yellow bar.
-        if (ev.name === 'ask_user' || ev.name === 'ask_round') {
+        if (ev.name === 'ask_user') {
           const a = (ev.args ?? {}) as {
             question?: string
             options?: Array<{ label: string; description?: string }>
-            questions?: unknown
           }
           openedQuestionCallIds.add(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion({
@@ -4229,10 +3924,6 @@ export function RemoteTranscriptDialog({
             question: a.question ?? '',
             // #564: normalize the model-owned payload (see askOptions.ts).
             options: normalizeAskOptions(a.options),
-            // #1456: an ask_round frame carries the round rows.
-            ...(ev.name === 'ask_round'
-              ? { round: normalizeRoundQuestions(a.questions) }
-              : {}),
             convKey: remoteKey,
             // #1229 review round 6: the hub frame's tape sequence rides
             // the card - a later tape recovery must never regress it.
@@ -4270,7 +3961,7 @@ export function RemoteTranscriptDialog({
             useAgent.getState().bumpChecklistRevision(remoteKey)
           }
         }
-        if (ev.name === 'ask_user' || ev.name === 'ask_round') {
+        if (ev.name === 'ask_user') {
           openedQuestionCallIds.delete(ev.call_id ?? '')
           useAgent.getState().setPendingQuestion((q) => (q && q.convKey === remoteKey && q.callId === (ev.call_id ?? '') ? null : q))
         }
@@ -4559,16 +4250,10 @@ export function RemoteTranscriptDialog({
                         && tapeSeq <= existingSeq) {
                       // The hub's question is newer: keep it.
                     } else if (!existing || existing.callId !== pq.call_id) {
-                      // #1456: a round registration (kind "ask_round")
-                      // hydrates the round card from its questions.
-                      const isRound = (pq as { kind?: string }).kind === 'ask_round'
                       useAgent.getState().setPendingQuestion({
                         callId: pq.call_id,
                         question: pq.args?.question ?? '',
                         options: normalizeAskOptions(pq.args?.options),
-                        ...(isRound
-                          ? { round: normalizeRoundQuestions((pq.args as { questions?: unknown })?.questions) }
-                          : {}),
                         convKey: remoteKey,
                         // (omitted, not undefined, when the tape
                         // registration carries no sequence - a
@@ -4808,28 +4493,7 @@ export function RemoteTranscriptDialog({
           surface (ledger redesign, 2026-11-05). */}
       {pendingRemoteQuestion && (
         <div className="border-t border-orange-800/60 px-4 pb-3 pt-3">
-          {pendingRemoteQuestion.round && pendingRemoteQuestion.round.length > 0 ? (
-            // #1456: the remote viewer has no round card - fall back to
-            // the single-question card so the run never dead-ends (the
-            // issue's out-of-scope call: remote surface revisited later).
-            <AskUserCard
-              key={pendingRemoteQuestion.callId}
-              pending={{
-                ...pendingRemoteQuestion,
-                question: 'Grill round - answer each question below, one at a time.',
-                round: undefined,
-                options: pendingRemoteQuestion.round.flatMap((q) =>
-                  q.options.map((o) => ({
-                    label: `${q.question} — ${o.label}`,
-                    description: o.description,
-                  })),
-                )
-              }}
-              remote={{ hostId, conversationId }}
-            />
-          ) : (
-            <AskUserCard key={pendingRemoteQuestion.callId} pending={pendingRemoteQuestion} remote={{ hostId, conversationId }} />
-          )}
+          <AskUserCard key={pendingRemoteQuestion.callId} pending={pendingRemoteQuestion} remote={{ hostId, conversationId }} />
         </div>
       )}
       {!editing && (
@@ -5555,15 +5219,25 @@ export function ConversationList({
     // history load so the persistent fold marker survives the reload (the
     // marker row itself is never persisted). The row read is best-effort -
     // a failure degrades to today's no-marker behavior, never blocks open.
-    // The two reads run in parallel; the history load waits on both.
-    Promise.all([getMessages(c.id), getConversation(c.id).catch(() => null)])
+    // #1455: the history read is TAIL-ONLY - the newest TRANSCRIPT_PAGE
+    // rows; the fold watermark (when the row read succeeds) bounds the
+    // window: the fold covers everything at/below the watermark, so a
+    // tail window that reaches it holds every unfolded row. A failed row
+    // read loads the plain tail (no marker reconstruction, as today).
+    Promise.all([
+      getMessagePage(c.id, TRANSCRIPT_PAGE),
+      getConversation(c.id).catch(() => null),
+    ])
       .then(([rows, conv]) =>
         loadHistory(
           c.id,
           rows,
           conv
-            ? { compaction: { watermark: conv.compaction_watermark, summary: conv.compaction_summary } }
-            : undefined,
+            ? {
+                compaction: { watermark: conv.compaction_watermark, summary: conv.compaction_summary },
+                windowed: true,
+              }
+            : { windowed: true },
         ),
       )
       .catch(() => {})
@@ -6667,9 +6341,9 @@ export function Sidebar() {
         // #1217: carry the durable fold metadata for the marker rebuild
         // (same shape as openConversation; absent when the row is old).
         foldMeta = { watermark: conv.compaction_watermark, summary: conv.compaction_summary }
-        return getMessages(convId)
+        return getMessagePage(convId, TRANSCRIPT_PAGE)
       })
-      .then((rows) => loadHistory(convId, rows, foldMeta ? { compaction: foldMeta } : undefined))
+      .then((rows) => loadHistory(convId, rows, { compaction: foldMeta ?? undefined, windowed: true }))
       .catch((e) =>
         setNotice({
           title: 'Failed to open conversation',
@@ -7954,7 +7628,9 @@ export function RunHubMirror() {
       if (mirrorPromptPulled) return
       mirrorPromptPulled = true
       const promptRow = curId
-      getMessages(conversationId)
+      // #1455: tail-only - the triggering prompt is one of the newest rows
+      // of a long transcript; the pull merges it into the window.
+      getMessagePage(conversationId, TRANSCRIPT_PAGE)
         .then((rows) => {
           const st = useAgent.getState()
           if (st.runLiveByConv[key] || curId !== promptRow) return
@@ -7973,7 +7649,10 @@ export function RunHubMirror() {
           const marked = st.mirroredAssistantIds.filter(
             (id) => st.mirroredOwnerByConv[id] === key
           )
-          st.loadHistory(conversationId, rows, { preserveIds: marked })
+          st.loadHistory(conversationId, rows, {
+            preserveIds: marked,
+            ...(st.hasMoreByConv[key] ? { windowed: true } : {}),
+          })
         })
         .catch(() => {})
     }
@@ -8027,10 +7706,12 @@ export function RunHubMirror() {
         // carries the mirror's settle verdict - the run ended, the
         // persisted rows replace the mirrored tail, and the marker
         // prune follows (the protection every other history load keeps).
-        getMessages(conversationId)
+        // #1455: tail-only - the terminal rows are the newest rows.
+        getMessagePage(conversationId, TRANSCRIPT_PAGE)
           .then((rows) =>
             useAgent.getState().loadHistory(conversationId, rows, {
               releaseProtected: true,
+              ...(useAgent.getState().hasMoreByConv[key] ? { windowed: true } : {}),
             }),
           )
           .catch(() => {})
@@ -8109,20 +7790,15 @@ export function RunHubMirror() {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
-        if (!answered && (ev.name === 'ask_user' || ev.name === 'ask_round')) {
+        if (!answered && ev.name === 'ask_user') {
           const a = (ev.args ?? {}) as {
             question?: string
             options?: Array<{ label: string; description?: string }>
-            questions?: unknown
           }
           st.setPendingQuestion({
             callId: ev.call_id ?? '',
             question: a.question ?? '',
             options: normalizeAskOptions(a.options),
-            // #1456: an ask_round frame carries the round rows.
-            ...(ev.name === 'ask_round'
-              ? { round: normalizeRoundQuestions(a.questions) }
-              : {}),
             convKey: key,
           })
         }
@@ -8156,7 +7832,7 @@ export function RunHubMirror() {
           const chunk = tapeChunkForEvent(ev)
           if (chunk) st.appendTape(key, chunk)
         }
-        if (ev.name === 'ask_user' || ev.name === 'ask_round') {
+        if (ev.name === 'ask_user') {
           st.setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
         }
         if (ev.name === 'exit_plan') {
@@ -8423,8 +8099,14 @@ export function RunHubMirror() {
 
         readInFlight = true
         readStartedMs = performance.now()
+        // #1455: the reconcile's history read is TAIL-ONLY - the newest
+        // TRANSCRIPT_PAGE rows. The buffer merge below (preserveIds /
+        // releaseProtected) keeps the window's existing rows by id; the
+        // tail rows land at the end. A terminal reconcile's full-transcript
+        // need is covered by the same window (the newest rows are the
+        // terminal ones); older rows ride in the buffer untouched.
         Promise.all([
-          getMessages(conversationId),
+          getMessagePage(conversationId, TRANSCRIPT_PAGE),
           pull,
         ])
           .then(async ([rows0, tape]) => {
@@ -8460,7 +8142,9 @@ export function RunHubMirror() {
               // verdict is in hand; the existing stale-reconciliation
               // guards below (generation, activity epoch) recheck
               // AFTER this fetch and a superseding start aborts it.
-              rows = await getMessages(conversationId)
+              // #1455: the re-fetch is tail-only too - the terminal rows
+              // are the newest rows.
+              rows = await getMessagePage(conversationId, TRANSCRIPT_PAGE)
               if (disposed || gen !== reconcileGen) return
             }
             const events = tape?.events ?? []
@@ -8579,18 +8263,13 @@ export function RunHubMirror() {
               const a = (pq.args ?? {}) as {
                 question?: string
                 options?: Array<{ label: string; description?: string }>
-                questions?: unknown
               }
               const existing = useAgent.getState().pendingQuestions[key]
               if ((!existing || existing.callId !== pq.call_id) && !questionSnapshotStale) {
-                // #1456: a round registration (kind "ask_round")
-                // hydrates the round card from its questions.
-                const isRound = (pq as { kind?: string }).kind === 'ask_round'
                 st2.setPendingQuestion({
                   callId: pq.call_id,
                   question: a.question ?? '',
                   options: normalizeAskOptions(a.options),
-                  ...(isRound ? { round: normalizeRoundQuestions(a.questions) } : {}),
                   convKey: key,
                 })
               }
@@ -8627,8 +8306,11 @@ export function RunHubMirror() {
               // buffer, drop the placeholder, and leave curId pointing
               // at a removed row (every later text/tool update lost).
               // Carry the live mirrored rows across the merge instead.
+              // #1455: the reconcile's read is tail-only; when the buffer
+              // is already a windowed one the merge keeps it windowed.
               st2.loadHistory(conversationId, rows, {
                 preserveIds: kept,
+                ...(st2.hasMoreByConv[key] ? { windowed: true } : {}),
               })
               // Merge history before setting a fresh viewer active: the
               // running guard would otherwise reject its initial rows.
@@ -8680,7 +8362,12 @@ export function RunHubMirror() {
             // #1182 review round 14: the finished verdict's load carries
             // the release - the run ended, the persisted rows replace
             // the mirrored tail, and the marker prune below follows.
-            st2.loadHistory(conversationId, rows, { releaseProtected: true })
+            // #1455: the read is tail-only; a windowed buffer stays marked
+            // windowed across the settle.
+            st2.loadHistory(conversationId, rows, {
+              releaseProtected: true,
+              ...(st2.hasMoreByConv[key] ? { windowed: true } : {}),
+            })
             // #1204 (rounds 2+3): terminal state is reconciled AND the
             // persisted rows have been issued - only NOW does the wake
             // loop's recovery goal count as met (round 3: the settle
@@ -8798,13 +8485,25 @@ export function AgentChatLiveFollow() {
         )
       }
     }
+    // #1455: the live-follow poll fetches TAIL-ONLY (the newest
+    // TRANSCRIPT_PAGE rows) - the win that matters while a run streams.
+    // The load is a MERGE (preserveIds): the store's reuse pass keeps the
+    // window's existing rows by id, and the tail rows append at the end -
+    // the user's scroll-up window never shrinks (no buffer-trim logic).
+    // The final pull (unmount) keeps the same shape: a windowed buffer is
+    // re-armed as windowed; the windowed flag is absent for full loads so
+    // the store leaves the mark untouched.
     const pull = (final = false) =>
-      getMessages(conversationId)
+      getMessagePage(conversationId, TRANSCRIPT_PAGE)
         .then((rows) => {
           const st = useAgent.getState()
           if ((!alive && !final) || st.runLiveByConv[key]) return
           const preserveIds = st.mirroredAssistantIds.filter((id) => st.mirroredOwnerByConv[id] === key)
-          st.loadHistory(conversationId, rows, { preserveIds })
+          const hasMore = st.hasMoreByConv[key] ?? false
+          st.loadHistory(conversationId, rows, {
+            preserveIds,
+            ...(hasMore ? { windowed: true } : {}),
+          })
         })
         .catch(() => {})
     void pull()
@@ -10344,6 +10043,82 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
     Boolean(pendingQuestion || pendingApproval || pendingPlanApproval),
     [messages],
   )
+  // #1455: scroll-up pagination. The buffer may be a bounded TAIL window
+  // (hasMoreByConv): when the reader is within ~1 viewport of the top and
+  // older rows exist, fetch the next older page (cursor = the oldest row
+  // id in the window), prepend it, and pin the scroll position so the row
+  // being read does not jump. The fetch is guarded (one in flight at a
+  // time); the pin runs in a layout effect once the prepended rows land
+  // in the DOM.
+  const hasMore = useAgent((s) =>
+    s.conversationId === null ? false : (s.hasMoreByConv[String(s.conversationId)] ?? false),
+  )
+  const prependHistory = useAgent((s) => s.prependHistory)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const olderFetchInFlight = useRef(false)
+  // The anchor for the pin: the scrollTop and the container height BEFORE
+  // the prepend; after the rows land, scrollTop += (newHeight - oldHeight).
+  const pinRef = useRef<{ scrollTop: number; height: number } | null>(null)
+  const fetchOlder = useCallback(() => {
+    const cid = conversationId
+    if (cid === null || olderFetchInFlight.current) return
+    const buf = useAgent.getState().messagesByConv[String(cid)] ?? []
+    // Cursor = the oldest PERSISTED row id in the window (`db<row id>`);
+    // a fold marker or live row at the head is skipped.
+    let cursor: number | null = null
+    for (let i = buf.length - 1; i >= 0; i--) {
+      const m = buf[i]
+      if (m.id.startsWith('db')) {
+        const n = Number(m.id.slice(2))
+        if (Number.isFinite(n)) cursor = n
+        break
+      }
+    }
+    if (cursor === null) {
+      // Nothing persisted in the buffer yet (or only live rows): the
+      // window state is unknown — mark exhausted, never spin.
+      prependHistory(cid, [], false)
+      return
+    }
+    olderFetchInFlight.current = true
+    setLoadingOlder(true)
+    const el = transcriptRef.current
+    pinRef.current = el ? { scrollTop: el.scrollTop, height: el.scrollHeight } : null
+    getMessagePage(cid, TRANSCRIPT_PAGE, cursor)
+      .then((rows) => {
+        // #1455: a page that comes back SHORT of the page size means the
+        // oldest row was reached - the window is exhausted (no more pages
+        // server-side). A full page keeps the mark armed.
+        prependHistory(cid, rows, rows.length === TRANSCRIPT_PAGE)
+      })
+      .catch(() => {
+        // A failed page fetch leaves the mark armed (the reader can retry
+        // by scrolling again); the indicator clears either way.
+      })
+      .finally(() => {
+        olderFetchInFlight.current = false
+        setLoadingOlder(false)
+      })
+  }, [conversationId, prependHistory, transcriptRef])
+  // The pin: after the prepended rows render, shift scrollTop by the added
+  // height so the anchored row stays under the reader's eyes.
+  useLayoutEffect(() => {
+    const pin = pinRef.current
+    const el = transcriptRef.current
+    if (!pin || !el) return
+    pinRef.current = null
+    el.scrollTop = pin.scrollTop + (el.scrollHeight - pin.height)
+  }, [messages])
+  const onTranscriptScrollWithOlder = useCallback(
+    () => {
+      onTranscriptScroll()
+      const el = transcriptRef.current
+      if (!hasMore || loadingOlder || !el) return
+      // Within ~1 viewport of the top: fetch the next older page.
+      if (el.scrollTop <= el.clientHeight) fetchOlder()
+    },
+    [onTranscriptScroll, transcriptRef, hasMore, loadingOlder, fetchOlder],
+  )
   const streaming = status === 'thinking' || status === 'running-tool'
   // #201/#276: right-click on an active transcript selection -> ONE custom
   // menu AT THE CURSOR with Copy + "Search on Google". When there is a
@@ -10693,21 +10468,13 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
       messages.find((m) => m.id === lastAssistantId)?.say,
     )
   }, [streaming, lastAssistantId, lastAssistantContent, messages, ttsEnabled, ttsReady, speakMessage, mirroredAssistantIds, runLiveByConv, conversationId])
-  // ask_user appears → speak the question (options stay visual). #1456:
-  // a round card speaks its questions in order (one utterance each, the
-  // player queues them); the card itself stays visual.
+  // ask_user appears → speak the question (options stay visual).
   const spokenQuestionRef = useRef<string | null>(null)
   useEffect(() => {
     if (pendingQuestion && ttsEnabled && ttsReady) {
       if (spokenQuestionRef.current !== pendingQuestion.callId) {
         spokenQuestionRef.current = pendingQuestion.callId
-        if (pendingQuestion.round && pendingQuestion.round.length > 0) {
-          for (const rq of pendingQuestion.round) {
-            speakQuestion(`${pendingQuestion.callId}:${rq.question}`, rq.question)
-          }
-        } else {
-          speakQuestion(pendingQuestion.callId, pendingQuestion.question)
-        }
+        speakQuestion(pendingQuestion.callId, pendingQuestion.question)
       }
     }
   }, [pendingQuestion, ttsEnabled, ttsReady, speakQuestion])
@@ -10758,7 +10525,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
           (session c7914de2) — rendered by Composer now. */}
       <div
         ref={transcriptRef}
-        onScroll={onTranscriptScroll}
+        onScroll={onTranscriptScrollWithOlder}
         onContextMenu={onTranscriptContextMenu}
         className="min-w-0 flex-1 space-y-4 overflow-y-auto p-4"
       >
@@ -10845,6 +10612,13 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
             </p>
           </div>
         )}
+        {/* #1455: the scroll-up loading indicator — the next older page is
+            in flight. Sits above the newest rows (the window's head). */}
+        {loadingOlder && (
+          <div className="py-1 text-center text-[11px] text-zinc-500" role="status">
+            loading older messages…
+          </div>
+        )}
         {/* #892: the inline goal card is gone — the goal surface is the
             floating GoalOverlay below, rendered once a checklist exists. The
             card and the overlay both drew the objective + checklist in the
@@ -10852,7 +10626,7 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
         {messages.map((m) => (
           <MessageView key={m.id} msg={m} live={m.id === liveId} />
         ))}
-        {pendingQuestion && (!pendingQuestion.round || pendingQuestion.round.length === 0) && (
+        {pendingQuestion && (
           <div className="lg-card">
             <div className="lg-head">
               <span aria-hidden="true" className="run-pulse lg-caret">?</span>
@@ -10904,14 +10678,8 @@ export function ChatPanel() {  const conversationId = useAgent((s) => s.conversa
               (above); only the answer affordances render here. key: each
               question mounts a FRESH card — without it React reuses the
               instance across consecutive questions and any stuck local
-              state (submitting, custom text) wedges every later ask.
-              #1456: a round card carries its own questions - the
-              transcript annotation above stays single-question only. */}
-          {pendingQuestion.round && pendingQuestion.round.length > 0 ? (
-            <AskRoundCard key={pendingQuestion.callId} pending={pendingQuestion} />
-          ) : (
-            <AskUserCard key={pendingQuestion.callId} pending={pendingQuestion} />
-          )}
+              state (submitting, custom text) wedges every later ask. */}
+          <AskUserCard key={pendingQuestion.callId} pending={pendingQuestion} />
         </div>
       )}
       {pendingApproval && pendingApproval.convKey === (useAgent.getState().bufferKey()) && (
@@ -11409,30 +11177,6 @@ export function Composer({
       }
       const q = pendingQuestionRef.current
       if (q) {
-        // #1456: a round card's voice answer routes to the row whose
-        // labels match ("question — label" prefixed labels are unique
-        // across the round); a transcript matching nothing stages into
-        // the card's free text through the same event.
-        if (q.round && q.round.length > 0) {
-          const allLabels = q.round.flatMap((rq) =>
-            rq.options.map((o) => `${rq.question} — ${o.label}`),
-          )
-          const picked = matchOptionLabel(text, allLabels, language)
-          if (picked === false) {
-            clearOrphanedDraftPin()
-            pushReject(
-              `Heard "${text.trim().slice(0, 40)}" — dictated in a different language than the options; use one of the labels or Something else…`,
-            )
-            return
-          }
-          clearOrphanedDraftPin()
-          window.dispatchEvent(
-            new CustomEvent('yaah-answer-ask', {
-              detail: { callId: q.callId, answer: picked ?? text.trim() },
-            }),
-          )
-          return
-        }
         const picked = matchOptionLabel(text, q.options.map((o) => o.label), language)
         if (picked === false) {
           clearOrphanedDraftPin()
@@ -11926,21 +11670,16 @@ export function Composer({
       // Telemetry tape: every tool event of the turn flows into one
       // per-conversation line that survives gaps and turn boundaries.
       if (!skipTape) appendTape(bufKey, tapeChunkForEvent(ev) ?? '')
-      if (ev.name === 'ask_user' || ev.name === 'ask_round') {
+      if (ev.name === 'ask_user') {
         const a = (ev.args ?? {}) as {
           question?: string
           options?: Array<{ label: string; description?: string }>
-          questions?: unknown
         }
         setPendingQuestion({
           callId: ev.call_id ?? '',
           question: a.question ?? '',
           // #564: normalize the model-owned payload (see askOptions.ts).
           options: normalizeAskOptions(a.options),
-          // #1456: an ask_round frame carries the round rows.
-          ...(ev.name === 'ask_round'
-            ? { round: normalizeRoundQuestions(a.questions) }
-            : {}),
           convKey: bufKey,
         })
       }
@@ -11989,7 +11728,7 @@ export function Composer({
               : undefined
         if (!skipTape) appendTape(bufKey, tapeChunkForEvent(ev, elapsed) ?? '')
       }
-      if (ev.name === 'ask_user' || ev.name === 'ask_round') {
+      if (ev.name === 'ask_user') {
         setPendingQuestion((q) => (q && q.callId === ev.call_id ? null : q))
       }
       // #855: TodoWrite carries the updated checklist in its result. Keep the
@@ -12383,16 +12122,10 @@ export function Composer({
         // the newer live card (see the pre-drain guard above).
         if (pq && typeof pq.call_id === 'string' && pq.call_id) {
           if ((!existing || existing.callId !== pq.call_id) && !questionSnapshotStale) {
-            // #1456: a round registration (kind "ask_round") hydrates
-            // the round card from its questions.
-            const isRound = (pq as { kind?: string }).kind === 'ask_round'
             useAgent.getState().setPendingQuestion({
               callId: pq.call_id,
               question: pq.args?.question ?? '',
               options: normalizeAskOptions(pq.args?.options),
-              ...(isRound
-                ? { round: normalizeRoundQuestions((pq.args as { questions?: unknown })?.questions) }
-                : {}),
               convKey: key,
             })
           }
@@ -12509,7 +12242,9 @@ export function Composer({
         // the fold marker survives only if the row read succeeds
       }
       if (optsCancelled?.()) return false
-      const rows = await getMessages(cid)
+      // #1455: tail-only - the terminal rows the settle reconciles are
+      // the newest rows; a windowed buffer stays windowed across it.
+      const rows = await getMessagePage(cid, TRANSCRIPT_PAGE)
       if (optsCancelled?.()) return false
       // #1229 review round 5: `releaseProtected` is the documented
       // escape for the live-ownership guard (store.ts): the send's
@@ -12520,6 +12255,7 @@ export function Composer({
         preserveIds: useAgent.getState().mirroredAssistantIds,
         releaseProtected: true,
         ...(compactionMeta ? { compaction: compactionMeta } : {}),
+        ...(useAgent.getState().hasMoreByConv[String(cid)] ? { windowed: true } : {}),
       })
       // #1229 review round 16 (CodeRabbit, components.tsx:10738): the
       // custody record SURVIVES the run's retirement, so a handoff
@@ -13790,11 +13526,6 @@ export function Composer({
                   if (streaming && conversationId !== null) {
 
                     if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
-                else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
-                  // #1456: Enter approves a live grill round (the round
-                  // card's contract); a single question keeps steering.
-                  window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
-                }
 
                   } else {
 
@@ -13835,11 +13566,6 @@ export function Composer({
               if (streaming && conversationId !== null) {
 
                 if (!pendingQuestion && !pendingApproval && !pendingPlanApproval) void steerInput()
-                else if (pendingQuestion?.round && pendingQuestion.round.length > 0 && !pendingQuestion.question) {
-                  // #1456: Enter approves a live grill round (the round
-                  // card's contract); a single question keeps steering.
-                  window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: pendingQuestion.callId } }))
-                }
 
                 return
 
@@ -14308,5 +14034,3 @@ export function LanHostingSettingsCard() {
     </SettingsCard>
   )
 }
-
-
