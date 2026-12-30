@@ -835,6 +835,116 @@ def test_peer_note_header_strips_forgery_characters():
 
 
 @pytest.mark.asyncio
+async def test_same_sender_batch_persists_one_row_per_note(monkeypatch):
+    """Review round 5 (CodeRabbit, thread detached.py:513 follow-up): two
+    notes from the SAME sender are one single-sender batch - the joined
+    shape persists ONE row. The batch must still split: each note fires
+    its own follow-up, so each persists its OWN row (the bot's exact
+    request: a test for two same-sender notes, one row per note)."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
+    cid = 9112
+    loop._message_queues.pop(cid, None)
+    detached._convs[cid] = 5
+    pn = {"sender_conv_id": 11, "sender_name": "A"}
+    note_a = {"id": 1, "text": "[peer note from 'A'] first",
+              "peer_note": dict(pn)}
+    note_b = {"id": 2, "text": "[peer note from 'A'] second",
+              "peer_note": dict(pn)}
+    # Single-sender batch: the meta carries ONE stamp (the batch shape).
+    assert loop._server_batch_user_meta([note_a, note_b]) == {
+        "peer_note": {"sender_conv_id": 11, "sender_name": "A"}}
+    fires: list[tuple] = []
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        fires.append((conv_id, text, kw.get("user_meta")))
+
+        async def _gen():
+            yield {"type": "done"}
+
+        return _gen()
+
+    orig = loop.run_agent
+    loop.run_agent = _fake_run_agent
+    try:
+        await detached._followup_turn(
+            cid, [note_a, note_b],
+            workspace=WS_A, model="", effort=None,
+            subagent_scope="",
+            user_meta=loop._server_batch_user_meta([note_a, note_b]),
+        )
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop.run_agent = orig
+    # TWO fires, one per note - never one joined row.
+    assert len(fires) == 2, fires
+    assert [txt for _, txt, _ in fires] == [
+        "[peer note from 'A'] first", "[peer note from 'A'] second"]
+
+
+@pytest.mark.asyncio
+async def test_split_batch_fires_serialize_on_the_conversation_claim(
+        monkeypatch):
+    """Review round 5 (CodeRabbit, thread tools.py:2079 follow-up): the
+    split schedules one _fire task per note; competing for the same claim,
+    a busy fire re-queues its items and a re-queue after the winner's final
+    drain strands them. The fires now join the conversation's chain: the
+    second fire WAITS for the first instead of racing the claim - and a
+    re-queued item gets its next delivery attempt (the queued branch of
+    the second fire's claim-race path requeues into the winner's drain,
+    which is still running and will drain)."""
+    monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 0)
+    cid = 9113
+    loop._message_queues.pop(cid, None)
+    detached._convs[cid] = 5
+    detached._fire_chains.pop(cid, None)
+    pn = {"sender_conv_id": 11, "sender_name": "A"}
+    note_a = {"id": 1, "text": "first", "peer_note": dict(pn)}
+    note_b = {"id": 2, "text": "second", "peer_note": dict(pn)}
+    order: list[str] = []
+    running = {"n": 0}
+
+    def _fake_run_agent(conv_id, text, workspace, **kw):
+        order.append(f"start:{text}")
+        running["n"] += 1
+        assert running["n"] == 1, (
+            "the second fire must not claim while the first runs")
+
+        async def _gen():
+            await asyncio.sleep(0.05)
+            running["n"] -= 1
+            yield {"type": "done"}
+
+        order.append(f"end:{text}")
+        return _gen()
+
+    orig = loop.run_agent
+    loop.run_agent = _fake_run_agent
+    try:
+        await detached._followup_turn(
+            cid, [note_a, note_b],
+            workspace=WS_A, model="", effort=None,
+            subagent_scope="",
+            user_meta={"peer_note": dict(pn)},
+        )
+        tasks = [t for t in detached._run_tasks if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        loop.run_agent = orig
+        detached._fire_chains.pop(cid, None)
+    # The chain serialized: fire 1 fully ended before fire 2 started.
+    assert order[0] == "start:first"
+    assert "end:first" in order[:2]
+    assert order[-1] == "end:second"
+    assert "start:second" in order
+    # Both notes delivered (each its own fire).
+    texts = [t for t in order if t.startswith("start:")]
+    assert texts == ["start:first", "start:second"]
+
+
+@pytest.mark.asyncio
 async def test_protocol_boundary_inject_labeled_row(patch_model, monkeypatch):
     """Protocol-level: send -> boundary inject -> labeled transcript row,
     in-process, no network. The queued peer note drains at the receiver's

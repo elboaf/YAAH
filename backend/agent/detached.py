@@ -85,6 +85,14 @@ _PENDING_CAP = 500
 _task: asyncio.Task | None = None
 _loop: asyncio.AbstractEventLoop | None = None
 _run_tasks: set[asyncio.Task] = set()
+# #1333 review round 5 (CodeRabbit): the per-conversation fire chain.
+# A split batch (or a rapid re-fire) schedules SEVERAL _fire tasks for
+# one conversation; competing for the same claim, a busy fire re-queues
+# its items and a re-queue landing after the winning run's final drain
+# strands them. The chain serializes: each fire awaits its predecessor
+# before claiming, so the fires run one after another and every item
+# gets its delivery attempt in order.
+_fire_chains: dict[int, asyncio.Task] = {}
 
 
 def note_run_started(conversation_id: int | None) -> None:
@@ -536,10 +544,13 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
     # shape persists two senders in one row.
     _pn_stamps = [it.get("peer_note") for it in items
                   if isinstance(it.get("peer_note"), dict)]
+    # ANY batch carrying more than one peer note splits - same sender or
+    # not: one fire persists ONE row, so a same-sender batch of two notes
+    # must not join them into one (review round 5, CodeRabbit follow-up).
     mixed = (isinstance(user_meta, dict)
              and isinstance(user_meta.get("peer_rows"), list))
     if not mixed and len(_pn_stamps) > 1:
-        mixed = any(p != _pn_stamps[0] for p in _pn_stamps)
+        mixed = True
     if mixed:
         peer_items = [it for it in items
                       if isinstance(it.get("peer_note"), dict)]
@@ -651,7 +662,27 @@ async def _followup_turn(conversation_id: int, items: list[dict], *,
                 # the recovery record -- re-queueing would duplicate it.
                 _requeue_items(conversation_id, pending)
 
-    task = asyncio.create_task(_fire(items))
+    # Review round 5: serialize the fires per conversation. A split batch
+    # (or a rapid re-fire) schedules SEVERAL _fire tasks; competing for the
+    # same claim, a busy fire re-queues its items and a re-queue landing
+    # after the winning run's final drain strands them. The chain holds
+    # each fire's task: a new fire joins the CURRENT chain member (shielded
+    # - the wait never cancels it) and becomes the new tail, so the fires
+    # run one after another and every item gets its delivery attempt in
+    # order. Each fire pops only its own entry (a newer fire's tail stays).
+    prev = _fire_chains.get(conversation_id)
+
+    async def _chained() -> None:
+        try:
+            if prev is not None and not prev.done():
+                await asyncio.shield(prev)
+            await _fire(items)
+        finally:
+            if _fire_chains.get(conversation_id) is task:
+                _fire_chains.pop(conversation_id, None)
+
+    task = asyncio.create_task(_chained())
+    _fire_chains[conversation_id] = task
     _run_tasks.add(task)
     task.add_done_callback(_run_tasks.discard)
 

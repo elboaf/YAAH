@@ -1841,6 +1841,19 @@ def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
                 pn = {"sender_conv_id": int(sender_id),
                       "sender_name": sender_name}
                 item = {"id": item_id, "text": text, "peer_note": pn}
+                # Review round 5 (CodeRabbit): a same-sender BATCH of
+                # peer notes persists ONE row per fire, so the rescue
+                # must never deliver a batch member ALONE. When the
+                # queue holds more peer notes than this rescue's item
+                # (the batch case), hand the WHOLE queue's peer batch
+                # to the metadata-preserving path (one row per note);
+                # a lone queued note keeps the single-item delivery.
+                _others = [it for it in loop_mod.queue_items(conversation_id)
+                           if isinstance(it.get("peer_note"), dict)
+                           and it.get("id") != item_id]
+                if _others:
+                    _peer_notes_at_claim_release(conversation_id)
+                    return
                 detached_mod.deliver_notices(
                     conversation_id, [item],
                     workspace=workspace,
