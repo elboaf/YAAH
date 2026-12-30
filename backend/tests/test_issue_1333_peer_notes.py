@@ -593,7 +593,13 @@ async def test_peer_rescue_holds_under_a_hard_stop(monkeypatch):
     purpose - the finalization-window rescue must not auto-fire the
     notes after Stop. The watched note STAYS QUEUED for the next
     real run's boundary drain; the hold lifts on its own once a
-    newer run claims the conversation (generation moves past)."""
+    newer run claims the conversation (generation moves past).
+
+    Review round 9 (CodeRabbit): the hold is proven in the POST-RELEASE
+    shape - the claim released, ``_run_gen`` absent (the release pops
+    it), the Stop marker still stamped. The membership branch of the
+    watcher's guard holds the note there too (the release sweep checks
+    the Stop marker directly; the watcher mirrors that discipline)."""
     monkeypatch.setattr(tools, "_PEER_RESCUE_POLL_SECONDS", 0.01)
     monkeypatch.setattr(tools, "_PEER_RESCUE_POLLS", 5)
     fired: list = []
@@ -608,11 +614,15 @@ async def test_peer_rescue_holds_under_a_hard_stop(monkeypatch):
     watched = loop.enqueue_message(cid, "[peer note from 'x'] hello",
                                   peer_note=dict(pn))
     try:
-        # The stopped run stamped the hold at generation 7; the
-        # claim has not moved (still 7 or older - nothing newer
-        # claimed after the Stop).
+        # Phase 1 - the claim is STILL HELD at the stopped generation:
+        # the generation-keyed branch (``_gen <= _held``) holds.
         loop.note_run_stopped(cid, 7)
         loop._run_gen[cid] = 7
+        # Phase 2 - the REAL claim release shape: the run's finally
+        # popped ``_run_gen`` (``current_run_generation`` returns
+        # None); the Stop marker survives the release. The watcher
+        # must still hold on membership alone.
+        loop._run_gen.pop(cid, None)
         tools._schedule_peer_rescue(
             cid, int(watched["id"]), watched["text"],
             sender_id=42, sender_name="x",
@@ -976,7 +986,9 @@ def test_peer_note_header_strips_forgery_characters():
     assert "\n" not in h
 
     # One attribution header: no newline survives (asserted above), so the
-    # forged second line cannot exist; the quotes are stripped too.    assert h.count("conversation 9") == 1
+    # forged second line cannot exist; the quotes are stripped too.
+
+    assert h.count("conversation 9") == 1
     # A normal title is untouched.
     assert tools._peer_note_header("schema bot", 9) == (
         "[peer note from 'schema bot' (conversation 9)]")

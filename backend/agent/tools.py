@@ -1837,15 +1837,24 @@ def _schedule_peer_rescue(conversation_id: int, item_id: int, text: str,
                 # Review round 8 (CodeRabbit): a hard Stop holds the
                 # queue on purpose -- nothing auto-fires after Stop (the
                 # release sweep's hold, mirrored here). Peer notes carry
-                # no generation stamp, so the hold is membership-based:
-                # a live Stop hold parks the notes for the next real
-                # run's boundary drain; a newer run moving the claim
+                # no generation stamp, so the hold is membership-based.
+                # Review round 9 (CodeRabbit): the release sweep checks
+                # the Stop marker directly, and the watcher must match
+                # that discipline in the POST-RELEASE shape too -- the
+                # run's finally popped ``_run_gen`` (current_run_generation
+                # returns None) while the marker survives, and the
+                # generation-keyed branch below used to fall through and
+                # deliver. A live Stop hold parks the notes for the next
+                # real run's boundary drain; a newer run moving the claim
                 # past the held generation lifts the hold on its own
                 # (the same key discipline as hold_after_stop).
                 _held = loop_mod._stopped_generations.get(conversation_id)
                 _gen = loop_mod.current_run_generation(conversation_id)
-                if (_held is not None and _gen is not None
-                        and _gen <= _held):
+                if _held is None:
+                    pass  # no Stop hold on this conversation
+                elif _gen is None:
+                    return  # post-release: the marker still holds the queue
+                elif _gen <= _held:
                     return  # hard Stop: the notes stay held
                 # Taken by a consumer (a boundary drain, or the run-end
                 # split's server hand-off)? Deliver -- stay silent.
