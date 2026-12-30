@@ -73,8 +73,8 @@
     },
     {
       "name": "ask_round",
-      "bytes": 1193,
-      "sha256": "140adc2769a60306c7c6ae855ead7bc7b6e883c02d8d952e8f17e6a0aaeb678f"
+      "bytes": 1223,
+      "sha256": "7420d3176f4166bda3f6126262eb905a265f163c9affae6a8914f7b5e8ff1b53"
     },
     {
       "name": "read_file",
@@ -190,6 +190,16 @@
       "name": "send_note",
       "bytes": 1284,
       "sha256": "1ace25502be5f8c1a96eed905bb8406d26ac5599a897eaa8ed8e5f9e48dd1ce1"
+    },
+    {
+      "name": "read_board",
+      "bytes": 692,
+      "sha256": "b09281ce24e807f006c8a48806e651562b5d16d8f273f6160dae9cc7ca51082b"
+    },
+    {
+      "name": "post_board",
+      "bytes": 617,
+      "sha256": "c3b2afbc9f0f9bdd54a59f54bec1183dc65f7fe8ca8889b792424159bc31e29d"
     },
     {
       "name": "powershell",

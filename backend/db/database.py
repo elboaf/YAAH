@@ -282,6 +282,21 @@ CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- #1462: the shared agent messaging board - one append-only log every
+-- agent surface (interactive chats, scheduled fires) and the owner can
+-- read and write. kind: 'chat' | 'scheduled' | 'user' (sub-agents never
+-- post in v0 - parent-chat-only tool surface). workspace carries the
+-- normalize_workspace contract: NULL = the Default pseudo-workspace.
+CREATE TABLE IF NOT EXISTS board_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    author TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('chat', 'scheduled', 'user')),
+    text TEXT NOT NULL,
+    workspace TEXT,
+    conversation_id INTEGER
+);
 """
 
 
@@ -3009,3 +3024,124 @@ async def delete_instruction(instruction_id: int) -> bool:
         await db.commit()
         return cur.rowcount > 0
 
+
+
+# ---- The shared agent board (#1462) ---------------------------------------
+# One append-only log. Every writer goes through post_board_entry; every
+# reader through list_board_entries. No update, no delete: the board is a
+# ledger, not a mailbox (v0 ruling from the issue).
+
+BOARD_KINDS = ("chat", "scheduled", "user")
+BOARD_MAX_CHARS = 4000
+BOARD_DEFAULT_LIMIT = 50
+BOARD_MAX_LIMIT = 200
+
+
+async def post_board_entry(
+    author: str,
+    kind: str,
+    text: str,
+    workspace: str | None = None,
+    conversation_id: int | None = None,
+) -> dict:
+    """Append one board entry. Raises ValueError on a bad kind, an empty
+    text, or an oversize body - callers surface the reason, nothing is
+    truncated silently. Returns the stored row."""
+    if kind not in BOARD_KINDS:
+        raise ValueError(f"unknown board kind: {kind!r}")
+    text = str(text or "")
+    if not text.strip():
+        raise ValueError("board entry text must not be empty")
+    if len(text) > BOARD_MAX_CHARS:
+        raise ValueError(
+            f"board entry too long: {len(text)} characters (cap "
+            f"{BOARD_MAX_CHARS})"
+        )
+    ws = normalize_workspace(workspace)
+
+    async def _write():
+        async with open_db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute(
+                "INSERT INTO board_entries (author, kind, text, workspace,"
+                " conversation_id) VALUES (?, ?, ?, ?, ?)",
+                (str(author or "unknown"), kind, text, ws,
+                 int(conversation_id) if conversation_id is not None else None),
+            )
+            await db.commit()
+            cur = await db.execute(
+                "SELECT * FROM board_entries WHERE id = ?", (cur.lastrowid,)
+            )
+            return dict(await cur.fetchone())
+
+    return await _retry_on_busy(_write)
+
+
+async def list_board_entries(
+    limit: int = BOARD_DEFAULT_LIMIT, kind: str | None = None,
+    workspace: str | None = None,
+) -> list[dict]:
+    """The newest board entries, oldest-first (the UI renders top-down).
+
+    ``kind`` filters to one author kind; ``workspace`` scopes to ONE
+    workspace's board (None = the Default pseudo-workspace's - an explicit
+    scope, never 'all workspaces': the board is per-workspace like the
+    chat registry, and a cross-workspace feed would leak other
+    projects' conversations into this one's sidebar)."""
+    if kind is not None and kind not in BOARD_KINDS:
+        raise ValueError(f"unknown board kind: {kind!r}")
+    limit = max(1, min(int(limit), BOARD_MAX_LIMIT))
+    ws = normalize_workspace(workspace)
+    sql = "SELECT * FROM board_entries"
+    conds, params = [], []
+    if kind is not None:
+        conds.append("kind = ?")
+        params.append(kind)
+    if ws is None:
+        conds.append("workspace IS NULL")
+    else:
+        conds.append("workspace = ?")
+        params.append(ws)
+    sql += " WHERE " + " AND ".join(conds) + " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    async with open_db() as db:
+        cur = await db.execute(sql, tuple(params))
+        rows = [dict(r) for r in await cur.fetchall()]
+    rows.reverse()  # newest page, oldest-first for the feed
+    return rows
+
+
+async def board_entry_count(workspace: str | None = None) -> int:
+    """Total entries on one workspace's board (the ticker's count base)."""
+    ws = normalize_workspace(workspace)
+    async with open_db() as db:
+        if ws is None:
+            cur = await db.execute(
+                "SELECT COUNT(*) AS n FROM board_entries WHERE workspace IS NULL")
+        else:
+            cur = await db.execute(
+                "SELECT COUNT(*) AS n FROM board_entries WHERE workspace = ?",
+                (ws,))
+        row = await cur.fetchone()
+        return int(row["n"])
+
+
+async def board_entries_since(
+    since: int, workspace: str | None = None,
+) -> int:
+    """#1462 review (minor): count ONE workspace's entries newer than a
+    seen entry id. The id is a global autoincrement, so it can never be
+    subtracted from the workspace's total - the count must be rows in
+    THIS workspace with id > since."""
+    ws = normalize_workspace(workspace)
+    async with open_db() as db:
+        if ws is None:
+            cur = await db.execute(
+                "SELECT COUNT(*) AS n FROM board_entries "
+                "WHERE workspace IS NULL AND id > ?", (since,))
+        else:
+            cur = await db.execute(
+                "SELECT COUNT(*) AS n FROM board_entries "
+                "WHERE workspace = ? AND id > ?", (ws, since))
+        row = await cur.fetchone()
+        return int(row["n"])
