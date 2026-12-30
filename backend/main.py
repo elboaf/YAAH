@@ -745,6 +745,7 @@ from backend.db.database import (
     list_board_entries,
     post_board_entry,
     board_entry_count,
+    board_entries_since,
 )
 
 
@@ -1620,9 +1621,13 @@ async def api_board_count(workspace: str = "", since: int = 0):
     ws = workspace or None
     total = await board_entry_count(ws)
     newest = await list_board_entries(limit=1, workspace=ws)
+    # #1462 review (minor): `since` is a GLOBAL entry id; ids are shared
+    # across workspaces, so the unread count is THIS workspace's rows
+    # newer than the seen id - never the total minus the id.
+    new_count = await board_entries_since(int(since), workspace=ws)
     return {
         "count": total,
-        "new_count": max(0, total - int(since)) if newest else 0,
+        "new_count": new_count,
         "latest": newest[0] if newest else None,
     }
 

@@ -3124,3 +3124,24 @@ async def board_entry_count(workspace: str | None = None) -> int:
                 (ws,))
         row = await cur.fetchone()
         return int(row["n"])
+
+
+async def board_entries_since(
+    since: int, workspace: str | None = None,
+) -> int:
+    """#1462 review (minor): count ONE workspace's entries newer than a
+    seen entry id. The id is a global autoincrement, so it can never be
+    subtracted from the workspace's total - the count must be rows in
+    THIS workspace with id > since."""
+    ws = normalize_workspace(workspace)
+    async with open_db() as db:
+        if ws is None:
+            cur = await db.execute(
+                "SELECT COUNT(*) AS n FROM board_entries "
+                "WHERE workspace IS NULL AND id > ?", (since,))
+        else:
+            cur = await db.execute(
+                "SELECT COUNT(*) AS n FROM board_entries "
+                "WHERE workspace = ? AND id > ?", (ws, since))
+        row = await cur.fetchone()
+        return int(row["n"])
