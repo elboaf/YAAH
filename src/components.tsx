@@ -413,29 +413,42 @@ export function resolveRoundHit(
     // repeated labels onto their first occurrence (findIndex), routing the
     // counted position to the wrong row. The position is resolved directly
     // from the transcript here; the row identity is exact.
+    // #1456 review round 6: the same position grammar covers the bare
+    // letter / "option X" form ("option d" = position 4). matchOptionLabel's
+    // bare-letter pass returns label TEXT too, so the letter is re-read
+    // from the transcript and resolved by counted position here - never by
+    // re-finding the matched label text.
     const tOrd = text.trim().toLowerCase().replace(/[.!?,:;]+$/g, '').replace(/\s+$/, '').trim()
     const mOrdinal = tOrd.match(/^(?:the\s+)?(first|second|third|fourth|fifth|sixth)(?:\s+one)?$/)
-    if (mOrdinal) {
-      const ordinals = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
-      const pos = ordinals.indexOf(mOrdinal[1])
-      if (pos >= 0 && pos < allLabels.length) {
-        // Map the counted position to its row through each row's OWN
-        // option count (rows may carry different option counts - a flat
-        // pos/2 would miscount).
-        let row = -1
-        let acc = 0
-        for (let i = 0; i < rows.length; i++) {
-          acc += rows[i].options.length
-          if (pos < acc) { row = i; break }
-        }
-        if (row >= 0) {
-          // Recover the label half from the counted pair (a label may
-          // itself contain the em-dash separator).
-          return { row, label: allLabels[pos].slice(allLabels[pos].indexOf(' — ') + 3) }
-        }
+    const mLetterPos = tOrd.match(/^(?:option\s+)?([a-z])$/)
+    const ordinals = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
+    let pos = -1
+    if (mOrdinal) pos = ordinals.indexOf(mOrdinal[1])
+    else if (mLetterPos) pos = mLetterPos[1].charCodeAt(0) - 97
+    if (pos >= 0 && pos < allLabels.length) {
+      // Map the counted position to its row through each row's OWN
+      // option count (rows may carry different option counts - a flat
+      // pos/2 would miscount).
+      let row = -1
+      let acc = 0
+      for (let i = 0; i < rows.length; i++) {
+        acc += rows[i].options.length
+        if (pos < acc) { row = i; break }
+      }
+      if (row >= 0) {
+        // Recover the label half from the counted pair (a label may
+        // itself contain the em-dash separator).
+        return { row, label: allLabels[pos].slice(allLabels[pos].indexOf(' — ') + 3) }
       }
     }
-    // Non-ordinal: the pair's row identity by text.
+    // Non-positional: the pair's row identity by text. #1456 review
+    // round 6: the split is only trusted when the label half is an actual
+    // label of the named row - a question CONTAINING " — " (e.g.
+    // "Test — the harness?" + label "No") splits into a label that is no
+    // row's label ("the harness? — No"); such a split is rejected and the
+    // bare pass below decides (a unique bare label pins its row, an
+    // ambiguous one resolves to null), instead of the card submitting the
+    // question fragment.
     const idx = rows.findIndex(
       (q) => q.question === qPrefix && q.options.some((o) => o.label === label),
     )

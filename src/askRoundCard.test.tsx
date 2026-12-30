@@ -334,6 +334,35 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     expect(resolveRoundHit('the third one', rows)).toEqual({ row: 0, label: 'Both' })
   })
 
+  // #1456 review round 6: a bare letter / "option X" is a POSITIONAL form
+  // (matchOptionLabel reads it as a position), so resolveRoundHit must
+  // preserve the counted row - text re-matching collapsed repeated rows
+  // onto the first occurrence.
+  it('resolveRoundHit: "option d" routes by counted position across repeated rows', () => {
+    const rows = [
+      { question: 'Yes or No?', options: [{ label: 'Yes' }, { label: 'No' }] },
+      { question: 'Yes or No?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    ]
+    // "option d" = position 3 of [Yes, No, Yes, No] = row 1's "No"; the
+    // label text "No" alone would collapse onto row 0.
+    expect(resolveRoundHit('option d', rows)).toEqual({ row: 1, label: 'No' })
+    expect(resolveRoundHit('d', rows)).toEqual({ row: 1, label: 'No' })
+    expect(resolveRoundHit('option b', rows)).toEqual({ row: 0, label: 'No' })
+  })
+
+  // #1456 review round 6: a question CONTAINING " — " splits into a label
+  // half that is no row's label ("Test — the harness?" + "No" ->
+  // "the harness? — No"). The split is rejected; the bare pass then pins
+  // the unique "No" to its row instead of the card submitting the
+  // question fragment.
+  it('resolveRoundHit: an em-dash-in-question split is rejected, the bare pass decides', () => {
+    const rows = [
+      { question: 'Test — the harness?', options: [{ label: 'No' }] },
+      { question: 'Commit directly?', options: [{ label: 'Yes' }, { label: 'Maybe' }] },
+    ]
+    expect(resolveRoundHit('Test — the harness? — No', rows)).toEqual({ row: 0, label: 'No' })
+  })
+
   it('a shared bare label ("No") reports applied=false: no pick, no approve, and the card explains', async () => {
     setup()
     render(<AskRoundCard pending={SHARED} />)
@@ -349,9 +378,14 @@ describe('round dictate-before-approve (#1456 review round 2)', () => {
     expect(screen.queryByText('picked')).toBeNull()
     expect(fetchMock).not.toHaveBeenCalled()
     // Even a manual approve after the ambiguous dictation must not
-    // submit: the unpicked pin blocks the approve (safety net).
+    // submit: the unpicked pin blocks the approve (safety net). #1456
+    // review round 6: assert NO approve request is dispatched at all -
+    // not merely that the pre-filled answers would not submit - so fetch
+    // is allowed to resolve and the assertion is that no call ever
+    // arrived within the wait window.
+    fetchMock.mockResolvedValue(jsonResponse({ ok: true }))
     window.dispatchEvent(new CustomEvent('yaah-round-approve', { detail: { callId: 'r2' } }))
-    await new Promise((r) => setTimeout(r, 50))
+    await new Promise((r) => setTimeout(r, 200))
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })
